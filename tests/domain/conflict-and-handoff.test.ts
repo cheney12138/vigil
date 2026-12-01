@@ -1,0 +1,373 @@
+import { describe, expect, it } from 'vitest';
+import {
+  buildFileConflictGuardrail,
+  buildWaveHandoffSummary,
+  detectFileConflicts,
+} from '../../src/domain/conflict-and-handoff.js';
+import type { WaveWorkerSummary, WorkWave } from '../../src/domain/types.js';
+
+const TS = 1_760_000_000_000;
+
+function makeWorker(overrides: Partial<WaveWorkerSummary> = {}): WaveWorkerSummary {
+  return {
+    sessionId: 'w-1',
+    agentType: 'pi',
+    roleTitle: '子任务',
+    promptSnippet: '实现模块',
+    liveState: 'idle',
+    isRunning: false,
+    health: 'healthy',
+    evidenceLevel: 'verified_pass',
+    startedAt: TS,
+    endedAt: TS + 30_000,
+    actionCount: 4,
+    mutationCount: 1,
+    verifyPassCount: 1,
+    verifyFailCount: 0,
+    microSteps: [],
+    touchedFiles: ['src/a.ts'],
+    inspectedFiles: [],
+    ...overrides,
+  };
+}
+
+function makeWave(overrides: Partial<WorkWave> = {}): WorkWave {
+  return {
+    id: 'wave:test:1',
+    mode: 'single_turn',
+    title: '抽屉视图重构',
+    summary: '完成抽屉视图重构与测试验证',
+    userPrompt: '重构抽屉视图并补齐单测',
+    agentTypes: ['pi'],
+    startedAt: TS,
+    endedAt: TS + 75_000,
+    isRunning: false,
+    runningWorkerCount: 0,
+    totalWorkerCount: 1,
+    health: 'healthy',
+    evidenceLevel: 'verified_pass',
+    actionCount: 8,
+    mutationCount: 3,
+    verifyPassCount: 1,
+    verifyFailCount: 0,
+    touchedFiles: ['macos/Sources/ExpandedDrawerView.swift'],
+    inspectedFiles: [],
+    primarySessionId: 'sess-1',
+    dominantPhase: 'verifying',
+    microSteps: [],
+    workers: [makeWorker()],
+    ...overrides,
+  };
+}
+
+describe('detectFileConflicts & buildFileConflictGuardrail', () => {
+  it('2 个并发运行中的 worker 修改同一源码文件时精准检出 file_conflict 与红色护栏', () => {
+    const conflicts = detectFileConflicts(
+      [
+        {
+          sessionId: 'w-1',
+          label: '后端 API',
+          isRunning: true,
+          mutatedFiles: ['/Users/dev/proj/src/server.ts', 'src/only-w1.ts'],
+        },
+        {
+          sessionId: 'w-2',
+          label: '类型重构',
+          isRunning: true,
+          mutatedFiles: ['./src/server.ts', 'macos/Sources/DrawerHeaderView.swift'],
+        },
+      ],
+      '/Users/dev/proj',
+    );
+
+    expect(conflicts).toEqual([
+      {
+        filePath: 'src/server.ts',
+        fileName: 'server.ts',
+        sessionIds: ['w-1', 'w-2'],
+        agentLabels: ['后端 API', '类型重构'],
+      },
+    ]);
+
+    const guardrail = buildFileConflictGuardrail(conflicts);
+    expect(guardrail).toBeDefined();
+    expect(guardrail).toMatchObject({
+      code: 'file_conflict',
+      severity: 'red',
+      proactiveBanner: true,
+      reason: '文件撞车：server.ts 被 2 个并发任务同时修改',
+    });
+    expect(guardrail!.steeringPrompt).toContain('server.ts');
+    expect(guardrail!.steeringPrompt).toContain('后端 API、类型重构');
+    expect(guardrail!.steeringPrompt).toContain('git diff');
+  });
+
+  it('多个源码文件同时撞车时按碰撞任务数降序、文件名升序排序并封顶 8 个', () => {
+    const files = Array.from({ length: 10 }, (_, idx) => `src/file-${String(idx).padStart(2, '0')}.ts`);
+    const conflicts = detectFileConflicts([
+      {
+        sessionId: 's-1',
+        label: '任务 A',
+        isRunning: true,
+        mutatedFiles: files,
+      },
+      {
+        sessionId: 's-2',
+        label: '任务 B',
+        isRunning: true,
+        mutatedFiles: files,
+      },
+      {
+        sessionId: 's-3',
+        label: '任务 C',
+        isRunning: false,
+        mutatedFiles: ['src/hot-core.swift'],
+      },
+      {
+        sessionId: 's-1',
+        label: '任务 A',
+        isRunning: true,
+        mutatedFiles: ['src/hot-core.swift'],
+      },
+      {
+        sessionId: 's-2',
+        label: '任务 B',
+        isRunning: true,
+        mutatedFiles: ['src/hot-core.swift'],
+      },
+    ]);
+
+    expect(conflicts).toHaveLength(8);
+    expect(conflicts[0]).toEqual({
+      filePath: 'src/hot-core.swift',
+      fileName: 'hot-core.swift',
+      sessionIds: ['s-1', 's-2', 's-3'],
+      agentLabels: ['任务 A', '任务 B', '任务 C'],
+    });
+    expect(conflicts[1]?.fileName).toBe('file-00.ts');
+
+    const guardrail = buildFileConflictGuardrail(conflicts);
+    expect(guardrail?.reason).toBe('文件撞车：hot-core.swift 等 8 个文件被并发同时修改');
+    expect(guardrail?.steeringPrompt).toContain('等 8 个文件');
+  });
+
+  it('仅触碰 README.md / AGENTS.md / /tmp / .gemini / lockfile 等豁免路径时不误报冲突', () => {
+    const conflicts = detectFileConflicts(
+      [
+        {
+          sessionId: 'w-1',
+          label: '文档任务',
+          isRunning: true,
+          mutatedFiles: [
+            'README.md',
+            'AGENTS.md',
+            '/tmp/foo.ts',
+            '/Users/dev/proj/.gemini/scratch.ts',
+            'package-lock.json',
+          ],
+        },
+        {
+          sessionId: 'w-2',
+          label: '整理任务',
+          isRunning: true,
+          mutatedFiles: [
+            'README.md',
+            'AGENTS.md',
+            '/tmp/foo.ts',
+            '/Users/dev/proj/.gemini/scratch.ts',
+            'package-lock.json',
+          ],
+        },
+      ],
+      '/Users/dev/proj',
+    );
+
+    expect(conflicts).toEqual([]);
+    expect(buildFileConflictGuardrail(conflicts)).toBeUndefined();
+  });
+
+  it('全部碰撞会话都已结束（isRunning: false）时不触发实时冲突', () => {
+    const conflicts = detectFileConflicts([
+      {
+        sessionId: 'old-1',
+        label: '历史任务 1',
+        isRunning: false,
+        mutatedFiles: ['src/work-wave.ts'],
+      },
+      {
+        sessionId: 'old-2',
+        label: '历史任务 2',
+        isRunning: false,
+        mutatedFiles: ['src/work-wave.ts'],
+      },
+    ]);
+
+    expect(conflicts).toEqual([]);
+  });
+
+  it('2 个运行中 worker 各自修改不同文件时零冲突', () => {
+    const conflicts = detectFileConflicts([
+      {
+        sessionId: 'w-1',
+        label: 'UI 层',
+        isRunning: true,
+        mutatedFiles: ['macos/Sources/DrawerView.swift'],
+      },
+      {
+        sessionId: 'w-2',
+        label: '领域层',
+        isRunning: true,
+        mutatedFiles: ['src/domain/work-wave.ts'],
+      },
+    ]);
+
+    expect(conflicts).toEqual([]);
+  });
+});
+
+describe('buildWaveHandoffSummary', () => {
+  it('运行中的波次不生成交接摘要（返回 undefined）', () => {
+    const wave = makeWave({
+      isRunning: true,
+      endedAt: undefined,
+      codeChanges: [
+        {
+          path: 'src/a.ts',
+          addedLines: 10,
+          removedLines: 2,
+          symbols: ['run'],
+          editCount: 1,
+        },
+      ],
+    });
+    expect(buildWaveHandoffSummary(wave)).toBeUndefined();
+  });
+
+  it('已结束的纯只读波次（0 代码改动）不生成交接摘要', () => {
+    const wave = makeWave({
+      isRunning: false,
+      codeChanges: [],
+      deliveryReceipt: {
+        verdict: 'read_only',
+        summary: '',
+        mutatedSourceFiles: 0,
+      },
+    });
+    expect(buildWaveHandoffSummary(wave)).toBeUndefined();
+  });
+
+  it('已实测通过的并行波次生成结构化 0-Token Markdown 摘要（无 +0/-0 噪音）', () => {
+    const wave = makeWave({
+      mode: 'parallel_wave',
+      title: '灵动岛视觉与高度自适应',
+      startedAt: TS,
+      endedAt: TS + 95_000,
+      isRunning: false,
+      deliveryReceipt: {
+        verdict: 'verified_pass',
+        summary: '改 3 文件 · Swift 测试 45/45 通过',
+        mutatedSourceFiles: 3,
+      },
+      codeChanges: [
+        {
+          path: 'macos/Sources/ExpandedDrawerView.swift',
+          addedLines: 120,
+          removedLines: 45,
+          symbols: ['ExpandedDrawerView', 'reportDesiredHeight'],
+          editCount: 3,
+        },
+        {
+          path: 'macos/Sources/DrawerHeaderView.swift',
+          addedLines: 412,
+          removedLines: 0,
+          symbols: [],
+          editCount: 1,
+        },
+        {
+          path: 'macos/Sources/NotchPanel.swift',
+          addedLines: 0,
+          removedLines: 0,
+          symbols: ['updateLayout'],
+          editCount: 1,
+        },
+      ],
+      workers: [
+        makeWorker({
+          sessionId: 'orch-1',
+          role: 'orchestrator',
+          roleTitle: 'Antigravity 主控',
+          touchedFiles: [],
+        }),
+        makeWorker({
+          sessionId: 'child-1',
+          role: 'worker',
+          stageTitle: '抽屉布局视图',
+          touchedFiles: [
+            'macos/Sources/ExpandedDrawerView.swift',
+            'macos/Sources/DrawerHeaderView.swift',
+          ],
+        }),
+        makeWorker({
+          sessionId: 'child-2',
+          role: 'worker',
+          stageTitle: '灵动岛面板适配',
+          touchedFiles: ['macos/Sources/NotchPanel.swift'],
+        }),
+      ],
+    });
+
+    const markdown = buildWaveHandoffSummary(wave);
+    expect(markdown).toBeDefined();
+    expect(markdown).toContain('### 交付摘要：灵动岛视觉与高度自适应');
+    expect(markdown).toContain(
+      '- **验收状态**：✅ 已实测通过（改 3 文件 · Swift 测试 45/45 通过） · 耗时 1m 35s',
+    );
+    expect(markdown).toContain('- **改动文件（3 个，+532/-45）**：');
+    expect(markdown).toContain(
+      '  - `ExpandedDrawerView.swift` (+120/-45) · `ExpandedDrawerView`, `reportDesiredHeight`',
+    );
+    expect(markdown).toContain('  - `DrawerHeaderView.swift` (+412)');
+    expect(markdown).toContain('  - `NotchPanel.swift` · `updateLayout`');
+    expect(markdown).not.toContain('+0/-0');
+    expect(markdown).not.toContain('-0)');
+    expect(markdown).toContain('- **并行子任务（2 个）**：');
+    expect(markdown).toContain('  - 抽屉布局视图（改 2 个文件）');
+    expect(markdown).toContain('  - 灵动岛面板适配（改 1 个文件）');
+    expect(markdown).not.toContain('Antigravity 主控');
+  });
+
+  it('超过 10 个改动文件时截断并追加「…其余 M 个文件」，并按 verdict 渲染未验证 / 失败状态', () => {
+    const manyChanges = Array.from({ length: 12 }, (_, idx) => ({
+      path: `src/module-${idx + 1}.ts`,
+      addedLines: 5,
+      removedLines: 1,
+      symbols: [],
+      editCount: 1,
+    }));
+    const unverified = makeWave({
+      title: '',
+      userPrompt: '这是一个非常长的任务标题用于验证超过六十个字符时是否会被干净截断到合适长度并且带省略号结尾',
+      deliveryReceipt: {
+        verdict: 'unverified_mutation',
+        summary: '改 12 文件 · 末次改动后未跑校验',
+        mutatedSourceFiles: 12,
+      },
+      codeChanges: manyChanges,
+    });
+
+    const unverifiedMd = buildWaveHandoffSummary(unverified)!;
+    expect(unverifiedMd).toContain('⚠️ 未验证交付');
+    expect(unverifiedMd).toContain('…');
+    expect(unverifiedMd).toContain('  - …其余 2 个文件');
+
+    const failing = makeWave({
+      deliveryReceipt: {
+        verdict: 'failing_exit',
+        summary: '改 1 文件 · 末次校验仍失败',
+        mutatedSourceFiles: 1,
+      },
+      codeChanges: [manyChanges[0]!],
+    });
+    expect(buildWaveHandoffSummary(failing)).toContain('❌ 带伤停机');
+  });
+});

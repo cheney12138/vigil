@@ -1,0 +1,1119 @@
+import { describe, expect, it, vi } from 'vitest';
+
+import type {
+  Episode,
+  FactEvent,
+  HealthLevel,
+  L2DiagnosisRequest,
+  LifecycleState,
+  RuleAlert,
+  SemanticAnnotation,
+  SessionProjection,
+  SessionSummary,
+  TurnProjection,
+} from '../src/domain/types.js';
+import type {
+  BeaconEvent,
+  IpcServerHandlers,
+  IpcServerMessage,
+  IpcServerPort,
+  LiveFactsBatch,
+  LiveIngestionPort,
+  LiveSessionSnapshot,
+  SemanticDiagnoserPort,
+  SessionEnginePort,
+} from '../src/ports/index.js';
+import { LiveDaemon } from '../src/app/live-daemon.js';
+import { renderLiveWatchFrame } from '../src/app/live-watch-renderer.js';
+
+/**
+ * Port-level tests only: every collaborator (ingestion / IPC / engine /
+ * diagnoser) is a mock. No adapter is imported and no socket or file is touched,
+ * so the daemon's orchestration logic is verified in isolation.
+ */
+
+const TS = 1_735_000_000_000;
+const SESSION_PATH = '/Users/dev/.pi/agent/sessions/api-server.jsonl';
+const CWD = '/Users/dev/api-server';
+
+// ============================================================================
+// Fact / projection fixtures
+// ============================================================================
+
+function makeEpisode(overrides: Partial<Episode> = {}): Episode {
+  return {
+    id: 'ep-1',
+    turnIndex: 0,
+    phase: 'mutating',
+    startedAt: TS,
+    factIds: ['f2', 'f3'],
+    actionCount: 6,
+    toolsUsed: { edit: 6 },
+    evidenceLevel: 'unverified_mutation',
+    touchedFiles: ['src/auth.ts'],
+    inspectedFiles: [],
+    probeCount: 0,
+    verifyPassCount: 0,
+    verifyFailCount: 0,
+    mutationCount: 6,
+    ruleAlerts: [],
+    ...overrides,
+  };
+}
+
+function makeAlert(overrides: Partial<RuleAlert> = {}): RuleAlert {
+  return {
+    id: 'alert:error_loop:ep-1',
+    code: 'error_loop',
+    severity: 'alert',
+    episodeId: 'ep-1',
+    title: '同一错误反复出现',
+    detail: '同一错误指纹连续出现 3 次，疑似试错原地打转。',
+    factIds: ['f3'],
+    metricValue: 3,
+    threshold: 3,
+    detectedAt: TS,
+    ...overrides,
+  };
+}
+
+function makeAnnotation(request: L2DiagnosisRequest, overrides: Partial<SemanticAnnotation> = {}): SemanticAnnotation {
+  return {
+    id: `ann-${request.episode.id}`,
+    targetEpisodeId: request.episode.id,
+    verdict: 'grounded_progress',
+    confidence: 'high',
+    citedFactIds: request.episode.factIds.slice(0, 2),
+    verificationStatus: 'pending',
+    stageTitle: `阶段 ${request.episode.id}`,
+    whatChanged: '读取 router.ts 后修正了鉴权分支',
+    decisionNote: '先复现再改，避免盲改',
+    oneLineSummary: '修好了登录 500',
+    steeringPrompt: '先跑 npm test 复现，再改 auth.ts',
+    createdAt: TS + 5_000,
+    ...overrides,
+  };
+}
+
+function makeTrigger(episode: Episode, overrides: Partial<L2DiagnosisRequest> = {}): L2DiagnosisRequest {
+  return {
+    sessionId: 'sess-1',
+    userPrompt: '修复登录接口 500',
+    episode,
+    recentFacts: [],
+    alerts: [],
+    reason: 'episode_closed',
+    ...overrides,
+  };
+}
+
+const EMPTY_SUMMARY: SessionSummary = {
+  totalTurns: 0,
+  totalFacts: 0,
+  totalActions: 0,
+  totalMutations: 0,
+  totalVerifies: 0,
+  verifyPassCount: 0,
+  verifyFailCount: 0,
+  probeCount: 0,
+  errorCount: 0,
+  compactionCount: 0,
+  uniqueTouchedFiles: [],
+  durationMs: 0,
+  unverifiedMutationsRemaining: 0,
+};
+
+const META_FACT: FactEvent = {
+  id: 'f1',
+  parentId: null,
+  ts: TS,
+  kind: 'session_meta',
+  sessionId: 'sess-1',
+  cwd: CWD,
+  agentType: 'pi',
+};
+
+const PROMPT_FACT: FactEvent = {
+  id: 'f2',
+  parentId: 'f1',
+  ts: TS + 1_000,
+  kind: 'user_prompt',
+  text: '修复登录接口 500',
+};
+
+const ACTION_FACT: FactEvent = {
+  id: 'f3',
+  parentId: 'f2',
+  ts: TS + 2_000,
+  kind: 'action_started',
+  callId: 'call-1',
+  tool: 'edit',
+  category: 'mutate',
+  targetPath: 'src/auth.ts',
+};
+
+// ============================================================================
+// Mock ports
+// ============================================================================
+
+class MockEngine implements SessionEnginePort {
+  readonly facts = new Map<string, FactEvent>();
+  annotations: SemanticAnnotation[] = [];
+  episodes: Episode[] = [];
+  turns: TurnProjection[] = [];
+  alerts: RuleAlert[] = [];
+  pendingL2Triggers: L2DiagnosisRequest[] = [];
+  plannedTriggers: L2DiagnosisRequest[] = [];
+  lifecycleState: LifecycleState = 'idle';
+  health: HealthLevel = 'healthy';
+  currentTurnPrompt = '';
+  sessionId = 'sess-1';
+  agentType = 'pi';
+  cwd = CWD;
+  private seededTriggers = false;
+
+  append(event: FactEvent): void {
+    if (this.facts.has(event.id)) {
+      return;
+    }
+    this.facts.set(event.id, event);
+    if (event.kind === 'session_meta') {
+      this.sessionId = event.sessionId;
+      this.cwd = event.cwd;
+      this.agentType = event.agentType;
+    }
+    if (event.kind === 'user_prompt') {
+      this.lifecycleState = 'thinking';
+      this.currentTurnPrompt = event.text;
+    }
+    if (event.kind === 'action_started') {
+      this.lifecycleState = 'executing_tool';
+    }
+    if (event.kind === 'action_finished') {
+      this.lifecycleState = 'thinking';
+    }
+    if (event.kind === 'lifecycle') {
+      this.lifecycleState = event.state;
+    }
+  }
+
+  appendAll(events: readonly FactEvent[]): void {
+    for (const event of events) {
+      this.append(event);
+    }
+    if (!this.seededTriggers && this.plannedTriggers.length > 0) {
+      this.seededTriggers = true;
+      this.pendingL2Triggers = [...this.pendingL2Triggers, ...this.plannedTriggers];
+    }
+  }
+
+  attachAnnotation(annotation: SemanticAnnotation): SemanticAnnotation {
+    // Mirrors the kernel contract: uncited or client-side rejected annotations
+    // never get `accepted`, so they can never reach the headline.
+    const verified: SemanticAnnotation =
+      annotation.verificationStatus === 'rejected_hallucination'
+        ? annotation
+        : annotation.citedFactIds.length === 0
+          ? {
+              ...annotation,
+              verificationStatus: 'rejected_hallucination',
+              rejectionReason: '批注未引用任何 FactEvent ID',
+            }
+          : { ...annotation, verificationStatus: 'accepted' };
+    this.annotations = [...this.annotations.filter((item) => item.id !== verified.id), verified];
+    return verified;
+  }
+
+  getFactById(factId: string): FactEvent | undefined {
+    return this.facts.get(factId);
+  }
+
+  getProjection(): SessionProjection {
+    return {
+      sessionId: this.sessionId,
+      agentType: this.agentType,
+      cwd: this.cwd,
+      lifecycleState: this.lifecycleState,
+      health: this.health,
+      currentTurnPrompt: this.currentTurnPrompt,
+      episodes: this.episodes,
+      turns: this.turns,
+      alerts: this.alerts,
+      annotations: this.annotations,
+      summary: { ...EMPTY_SUMMARY, totalFacts: this.facts.size },
+      pendingL2Triggers: this.pendingL2Triggers,
+    };
+  }
+}
+
+class MockIngestion implements LiveIngestionPort {
+  started = false;
+  stopped = false;
+  private onBatch: ((batch: LiveFactsBatch) => void) | undefined;
+
+  async start(onBatch: (batch: LiveFactsBatch) => void): Promise<void> {
+    this.started = true;
+    this.onBatch = onBatch;
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+  }
+
+  emit(batch: LiveFactsBatch): void {
+    this.onBatch?.(batch);
+  }
+}
+
+class MockIpc implements IpcServerPort {
+  readonly socketPath = '/tmp/agentpulse-test.sock';
+  readonly messages: IpcServerMessage[] = [];
+  started = false;
+  stopped = false;
+  handlers: IpcServerHandlers | undefined;
+
+  async start(handlers: IpcServerHandlers): Promise<void> {
+    this.handlers = handlers;
+    this.started = true;
+  }
+
+  broadcast(message: IpcServerMessage): void {
+    this.messages.push(message);
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+  }
+
+  updates(): readonly LiveSessionSnapshot[] {
+    return this.messages
+      .filter((message): message is Extract<IpcServerMessage, { type: 'session_update' }> => message.type === 'session_update')
+      .map((message) => message.session);
+  }
+
+  lastUpdate(): LiveSessionSnapshot | undefined {
+    const updates = this.updates();
+    return updates[updates.length - 1];
+  }
+}
+
+class MockDiagnoser implements SemanticDiagnoserPort {
+  readonly name = 'mock-diagnoser';
+  readonly calls: L2DiagnosisRequest[] = [];
+  private readonly respond: (request: L2DiagnosisRequest) => SemanticAnnotation;
+
+  constructor(respond: (request: L2DiagnosisRequest) => SemanticAnnotation = (request) => makeAnnotation(request)) {
+    this.respond = respond;
+  }
+
+  async diagnose(request: L2DiagnosisRequest): Promise<SemanticAnnotation> {
+    this.calls.push(request);
+    return this.respond(request);
+  }
+}
+
+function batch(events: readonly FactEvent[], overrides: Partial<LiveFactsBatch> = {}): LiveFactsBatch {
+  return {
+    sessionId: 'sess-1',
+    agentType: 'pi',
+    cwd: CWD,
+    sourcePath: SESSION_PATH,
+    events,
+    warnings: [],
+    ...overrides,
+  };
+}
+
+function beacon(overrides: Partial<BeaconEvent> = {}): BeaconEvent {
+  return {
+    kind: 'user_prompt_submit',
+    agentType: 'pi',
+    sessionId: 'sess-1',
+    sessionPath: SESSION_PATH,
+    cwd: CWD,
+    ts: TS + 1_000,
+    ...overrides,
+  };
+}
+
+interface HarnessConfig {
+  readonly maxL2PerSession?: number;
+  readonly stallTimeoutMs?: number;
+  readonly now?: number;
+  readonly seedEngine?: (engine: MockEngine) => void;
+  readonly respond?: (request: L2DiagnosisRequest) => SemanticAnnotation;
+}
+
+function createHarness(config: HarnessConfig = {}) {
+  const ingestion = new MockIngestion();
+  const ipc = new MockIpc();
+  const diagnoser = new MockDiagnoser(config.respond);
+  const engines: MockEngine[] = [];
+  const logs: string[] = [];
+  const watched: string[] = [];
+  let now = config.now ?? TS;
+
+  const daemon = new LiveDaemon({
+    ingestion,
+    ipc,
+    diagnoser,
+    createEngine: () => {
+      const engine = new MockEngine();
+      config.seedEngine?.(engine);
+      engines.push(engine);
+      return engine;
+    },
+    ...(config.maxL2PerSession === undefined ? {} : { maxL2PerSession: config.maxL2PerSession }),
+    ...(config.stallTimeoutMs === undefined ? {} : { stallTimeoutMs: config.stallTimeoutMs }),
+    onWatchFile: (filePath) => {
+      watched.push(filePath);
+    },
+    onLog: (message) => {
+      logs.push(message);
+    },
+    now: () => now,
+  });
+
+  return {
+    daemon,
+    ingestion,
+    ipc,
+    diagnoser,
+    engines,
+    logs,
+    watched,
+    setNow: (value: number) => {
+      now = value;
+    },
+    current: (): MockEngine => engines[engines.length - 1]!,
+  };
+}
+
+// ============================================================================
+// Dual-track fusion (Beacon + JSONL => one session)
+// ============================================================================
+
+describe('LiveDaemon · 双轨合并', () => {
+  it('先收到 Beacon 再收到 JSONL 批次时合并为同一个会话', () => {
+    const harness = createHarness();
+    const { daemon, ipc } = harness;
+
+    daemon.handleBeacon(beacon({ kind: 'session_start', sessionId: 'beacon-only-id' }));
+    expect(daemon.getSnapshots()).toHaveLength(1);
+    expect(harness.watched).toEqual([SESSION_PATH]);
+
+    daemon.handleBatch(batch([META_FACT]));
+
+    const snapshots = daemon.getSnapshots();
+    expect(snapshots).toHaveLength(1);
+    expect(snapshots[0]!.sessionId).toBe('sess-1');
+    expect(snapshots[0]!.sourcePath).toBe(SESSION_PATH);
+    expect(snapshots[0]!.cwd).toBe(CWD);
+    expect(snapshots[0]!.projectName).toBe('api-server');
+    expect(ipc.updates().length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('JSONL 批次先到、Beacon 后到（sessionId 不同但 sessionPath 相同）仍只有一个会话', () => {
+    const harness = createHarness();
+    const { daemon } = harness;
+
+    daemon.handleBatch(
+      batch([META_FACT]),
+    );
+    daemon.handleBeacon(beacon({ kind: 'tool_start', sessionId: 'other-id', toolName: 'bash', commandSnippet: 'npm test' }));
+
+    const snapshots = daemon.getSnapshots();
+    expect(snapshots).toHaveLength(1);
+    expect(snapshots[0]!.liveState).toBe('executing_tool');
+    expect(snapshots[0]!.activeTool?.toolName).toBe('bash');
+  });
+
+  it('batch.reset 会重建引擎并清空阶段状态', () => {
+    const harness = createHarness();
+    const { daemon } = harness;
+
+    daemon.handleBatch(batch([META_FACT]));
+    const firstEngine = harness.current();
+    firstEngine.episodes = [makeEpisode()];
+    expect(daemon.getSnapshots()[0]!.projection.episodes).toHaveLength(1);
+
+    daemon.handleBatch(batch([{ ...META_FACT, id: 'f9' }], { reset: true }));
+    const secondEngine = harness.current();
+    expect(secondEngine).not.toBe(firstEngine);
+    expect(secondEngine.facts.size).toBe(1);
+    expect(daemon.getSnapshots()[0]!.projection.episodes).toHaveLength(0);
+  });
+});
+
+// ============================================================================
+// 工作区聚合（同项目并行 worker 保留 + 归组到同一个 parallel_wave）
+// ============================================================================
+
+describe('LiveDaemon · 工作区聚合', () => {
+  const SESSIONS_DIR = '/Users/dev/.pi/agent/sessions';
+
+  function sessionPathOf(name: string): string {
+    return `${SESSIONS_DIR}/${name}.jsonl`;
+  }
+
+  /** 一个同 cwd 的 worker：先来一条 JSONL 批次（带真实 prompt），再来一条 beacon 决定实时状态。 */
+  function startWorker(
+    harness: ReturnType<typeof createHarness>,
+    config: {
+      readonly sessionId: string;
+      readonly prompt?: string;
+      readonly cwd?: string;
+      readonly beacon?: BeaconEvent;
+    },
+  ): void {
+    const { daemon } = harness;
+    const sourcePath = sessionPathOf(config.sessionId);
+    const cwd = config.cwd ?? CWD;
+    const meta: FactEvent = {
+      ...META_FACT,
+      id: `meta-${config.sessionId}`,
+      sessionId: config.sessionId,
+      cwd,
+    };
+    const events: FactEvent[] =
+      config.prompt === undefined
+        ? [meta]
+        : [meta, { ...PROMPT_FACT, id: `prompt-${config.sessionId}`, text: config.prompt }];
+    daemon.handleBatch(batch(events, { sessionId: config.sessionId, sourcePath, cwd }));
+    if (config.beacon !== undefined) {
+      daemon.handleBeacon(
+        beacon({ sessionPath: sourcePath, cwd, sessionId: config.sessionId, ...config.beacon }),
+      );
+    }
+  }
+
+  it('getSnapshots 保留同项目并行 worker（运行中优先），不再按目录删已结束会话', () => {
+    const harness = createHarness();
+    const { daemon } = harness;
+
+    startWorker(harness, {
+      sessionId: 'worker-wave',
+      prompt: '你是 AgentPulse 后端的分波次聚合实现者。',
+      beacon: { kind: 'tool_start', toolName: 'edit', targetPath: 'src/domain/work-wave.ts', ts: TS + 90_000 },
+    });
+    startWorker(harness, {
+      sessionId: 'worker-logo',
+      prompt: '你是 AgentPulse macOS 灵动岛的原生动效与布局专家。',
+      beacon: { kind: 'user_prompt_submit', ts: TS + 120_000 },
+    });
+    startWorker(harness, {
+      sessionId: 'worker-dedup',
+      beacon: { kind: 'session_end', ts: TS + 100_000 },
+    });
+
+    const snapshots = daemon.getSnapshots();
+    expect(snapshots).toHaveLength(3);
+    // 运行中的两个在前（最近活动降序），已结束的排在后面但仍保留。
+    expect(snapshots.slice(0, 2).map((snapshot) => snapshot.sessionId)).toEqual([
+      'worker-logo',
+      'worker-wave',
+    ]);
+    expect(snapshots[2]!.sessionId).toBe('worker-dedup');
+    expect(snapshots[2]!.liveState).toBe('idle');
+    expect(snapshots.every((snapshot) => snapshot.cwd === CWD)).toBe(true);
+  });
+
+  it('getWorkspaces 把同项目并行 worker 归到 1 个 Workspace 的 1 个 parallel_wave 文件夹', () => {
+    const harness = createHarness();
+    const { daemon } = harness;
+
+    startWorker(harness, {
+      sessionId: 'worker-wave',
+      prompt: '你是 AgentPulse 后端的分波次聚合实现者。',
+      beacon: { kind: 'tool_start', toolName: 'edit', targetPath: 'src/domain/work-wave.ts', ts: TS + 90_000 },
+    });
+    startWorker(harness, {
+      sessionId: 'worker-logo',
+      prompt: '你是 AgentPulse macOS 灵动岛的原生动效与布局专家。',
+      beacon: { kind: 'user_prompt_submit', ts: TS + 120_000 },
+    });
+    startWorker(harness, {
+      sessionId: 'worker-dedup',
+      beacon: { kind: 'session_end', ts: TS + 100_000 },
+    });
+
+    const workspaces = daemon.getWorkspaces();
+    expect(workspaces).toHaveLength(1);
+    const workspace = workspaces[0]!;
+    expect(workspace.id).toBe(CWD);
+    expect(workspace.projectName).toBe('api-server');
+    expect(workspace.totalSessionCount).toBe(3);
+    expect(workspace.isBusy).toBe(true);
+    expect(workspace.activeWorkerCount).toBe(2);
+
+    expect(workspace.waves).toHaveLength(1);
+    const wave = workspace.waves[0]!;
+    expect(wave.mode).toBe('parallel_wave');
+    expect(wave.totalWorkerCount).toBe(3);
+    expect(wave.runningWorkerCount).toBe(2);
+    expect(wave.isRunning).toBe(true);
+    expect(wave.title).toBe('并行推进 3 个子任务（1 已完成）');
+    expect(wave.workers.map((worker) => worker.roleTitle)).toEqual(
+      expect.arrayContaining(['后端分波次聚合', 'macOS 灵动岛动效与布局']),
+    );
+    expect(wave.workers.map((worker) => worker.sessionId).sort()).toEqual([
+      'worker-dedup',
+      'worker-logo',
+      'worker-wave',
+    ]);
+  });
+
+  it('session_update 广播携带 workspaces，且不同项目分属不同 workspace', () => {
+    const harness = createHarness();
+    const { daemon, ipc } = harness;
+
+    startWorker(harness, { sessionId: 'worker-a', beacon: { kind: 'user_prompt_submit', ts: TS + 1_000 } });
+    startWorker(harness, {
+      sessionId: 'worker-b',
+      cwd: '/Users/dev/billing-svc',
+      beacon: { kind: 'session_end', ts: TS + 2_000 },
+    });
+
+    const workspaces = daemon.getWorkspaces();
+    expect(workspaces).toHaveLength(2);
+
+    const updates = ipc.messages.filter(
+      (message): message is Extract<IpcServerMessage, { type: 'session_update' }> =>
+        message.type === 'session_update',
+    );
+    expect(updates.length).toBeGreaterThan(0);
+    expect(updates[updates.length - 1]!.workspaces).toHaveLength(2);
+  });
+});
+
+// ============================================================================
+// Beacon state machine & headline
+// ============================================================================
+
+describe('LiveDaemon · Beacon 实时状态流转', () => {
+  it('覆盖工具执行、等待弹窗、压缩、settled 与 session_end', () => {
+    const harness = createHarness();
+    const { daemon, ipc } = harness;
+
+    daemon.handleBeacon(beacon({ kind: 'user_prompt_submit' }));
+    expect(daemon.getSnapshots()[0]!.liveState).toBe('thinking');
+
+    daemon.handleBeacon(
+      beacon({
+        kind: 'tool_start',
+        toolName: 'bash',
+        toolCallId: 'call-1',
+        commandSnippet: 'npm test -- --watch=false',
+        ts: TS + 2_000,
+      }),
+    );
+    let snapshot = daemon.getSnapshots()[0]!;
+    expect(snapshot.liveState).toBe('executing_tool');
+    expect(snapshot.activeTool).toMatchObject({ toolName: 'bash', callId: 'call-1' });
+    expect(snapshot.headline).toBe('正在 bash · npm test -- --watch=false');
+
+    daemon.handleBeacon(beacon({ kind: 'tool_end', toolName: 'bash', ts: TS + 3_000 }));
+    snapshot = daemon.getSnapshots()[0]!;
+    expect(snapshot.liveState).toBe('thinking');
+    expect(snapshot.activeTool).toBeUndefined();
+
+    daemon.handleBeacon(
+      beacon({ kind: 'ui_prompt_start', promptMessage: '允许执行 npm test?', ts: TS + 4_000 }),
+    );
+    snapshot = daemon.getSnapshots()[0]!;
+    expect(snapshot.liveState).toBe('waiting_user');
+    expect(snapshot.waitingPrompt).toBe('允许执行 npm test?');
+    expect(snapshot.headline).toBe('等待确认 · 允许执行 npm test?');
+
+    daemon.handleBeacon(beacon({ kind: 'ui_prompt_end', ts: TS + 5_000 }));
+    expect(daemon.getSnapshots()[0]!.liveState).toBe('thinking');
+
+    daemon.handleBeacon(beacon({ kind: 'compact_start', ts: TS + 6_000 }));
+    expect(daemon.getSnapshots()[0]!.liveState).toBe('compacting');
+    daemon.handleBeacon(beacon({ kind: 'compact_end', ts: TS + 7_000 }));
+    expect(daemon.getSnapshots()[0]!.liveState).toBe('thinking');
+
+    daemon.handleBeacon(beacon({ kind: 'agent_settled', ts: TS + 8_000 }));
+    snapshot = daemon.getSnapshots()[0]!;
+    expect(snapshot.liveState).toBe('idle');
+    expect(snapshot.isActive).toBe(true);
+
+    daemon.handleBeacon(beacon({ kind: 'session_end', ts: TS + 9_000 }));
+    snapshot = daemon.getSnapshots()[0]!;
+    expect(snapshot.liveState).toBe('idle');
+    expect(snapshot.isActive).toBe(false);
+
+    // Every beacon produced a broadcast push.
+    expect(ipc.updates().length).toBe(9);
+  });
+
+  it('保留 parentSessionId / subagentType 供 M4 折叠子 Agent（含 session_meta.parentSession）', () => {
+    const harness = createHarness();
+    harness.daemon.handleBeacon(
+      beacon({
+        sessionId: 'child-1',
+        sessionPath: '/Users/dev/.pi/agent/sessions/child-1.jsonl',
+        parentSessionId: 'sess-1',
+        subagentType: 'worker',
+      }),
+    );
+    const snapshot = harness.daemon.getSnapshots()[0]!;
+    expect(snapshot.parentSessionId).toBe('sess-1');
+    expect(snapshot.subagentType).toBe('worker');
+
+    // 纯事实流（AGY / Pi JSONL）通过 session_meta.parentSession 也能同步 parentSessionId
+    harness.daemon.handleBatch(
+      batch(
+        [
+          {
+            ...META_FACT,
+            id: 'meta-agy-child',
+            sessionId: 'agy-child-1',
+            agentType: 'antigravity',
+            parentSession: 'agy-parent-1',
+          },
+        ],
+        { sessionId: 'agy-child-1', agentType: 'antigravity', sourcePath: '/tmp/agy-child-1.jsonl' },
+      ),
+    );
+    const agyChild = harness.daemon.getSnapshots().find((s) => s.sessionId === 'agy-child-1');
+    expect(agyChild?.parentSessionId).toBe('agy-parent-1');
+  });
+
+  it('headline 优先级：等待确认 > 运行中红灯护栏 > L2 阶段标题 > 工具 > 实时播报 > 阶段动作数（绝不泄漏告警比值）', () => {
+    const harness = createHarness();
+    const { daemon } = harness;
+
+    // 1) deterministic phase fallback
+    daemon.handleBatch(batch([META_FACT]));
+    harness.current().episodes = [makeEpisode({ phase: 'exploring', actionCount: 12, mutationCount: 0 })];
+    expect(daemon.getSnapshots()[0]!.headline).toBe('探索代码 · 12 步');
+
+    // 2) legacy RuleAlert (duplicate_read / unverified_mutation_streak) NEVER hijacks headline with ⚠ (N/M)
+    harness.current().alerts = [
+      makeAlert({ code: 'duplicate_read', title: '同区间重复读取', metricValue: 11, threshold: 3 }),
+    ];
+    harness.current().health = 'watch';
+    daemon.handleBeacon(beacon({ kind: 'user_prompt_submit', ts: TS + 10_000 }));
+    expect(daemon.getSnapshots()[0]!.headline).toBe('探索代码 · 12 步');
+    expect(daemon.getSnapshots()[0]!.headline).not.toContain('⚠');
+    expect(daemon.getSnapshots()[0]!.headline).not.toContain('11/3');
+
+    // 3) running turn liveProgressNote works when no tool/stageTitle/red guardrail
+    harness.current().turns = [
+      {
+        id: 'turn-1',
+        turnIndex: 0,
+        userPrompt: '排查问题',
+        startedAt: TS,
+        isRunning: true,
+        dominantPhase: 'exploring',
+        evidenceLevel: 'static_only',
+        microSteps: [],
+        episodeIds: ['ep-1'],
+        representativeEpisodeId: 'ep-1',
+        actionCount: 12,
+        mutationCount: 0,
+        verifyPassCount: 0,
+        verifyFailCount: 0,
+        probeCount: 0,
+        toolsUsed: {},
+        touchedFiles: [],
+        inspectedFiles: [],
+        activeAlertCount: 0,
+        contentHash: 'h1',
+        liveProgressNote: '正在定位 AGY 子任务嵌套展示异常原因',
+      },
+    ];
+    expect(daemon.getSnapshots()[0]!.headline).toBe('正在定位 AGY 子任务嵌套展示异常原因');
+
+    // 4) red activeGuardrail on running turn beats stageTitle & liveProgressNote with clean Chinese reason
+    harness.current().annotations = [
+      makeAnnotation(makeTrigger(makeEpisode()), { verificationStatus: 'accepted', stageTitle: '修嵌套逻辑' }),
+    ];
+    harness.current().turns = [
+      {
+        ...harness.current().turns[0]!,
+        activeGuardrail: {
+          code: 'error_loop',
+          severity: 'red',
+          proactiveBanner: true,
+          reason: '同一报错连续重试 3 次，建议更换排查思路',
+          steeringPrompt: '停止重试并检查上下文',
+        },
+      },
+    ];
+    expect(daemon.getSnapshots()[0]!.headline).toBe('同一报错连续重试 3 次，建议更换排查思路');
+
+    // 5) waiting user wins over red guardrail
+    daemon.handleBeacon(beacon({ kind: 'ui_prompt_start', promptMessage: '允许写文件?', ts: TS + 11_000 }));
+    expect(daemon.getSnapshots()[0]!.headline).toBe('等待确认 · 允许写文件?');
+  });
+
+  it('验证阶段的中文摘要', () => {
+    const harness = createHarness();
+    harness.daemon.handleBatch(batch([META_FACT]));
+    harness.current().episodes = [makeEpisode({ phase: 'verifying', verifyPassCount: 1, actionCount: 3 })];
+    expect(harness.daemon.getSnapshots()[0]!.headline).toBe('编译验证 · 已通过');
+  });
+});
+
+// ============================================================================
+// Async L2 scheduling
+// ============================================================================
+
+describe('LiveDaemon · 异步 L2 叙事', () => {
+  it('诊断完成后 headline 自动升级为 stageTitle 并再次广播', async () => {
+    const episode = makeEpisode();
+    const harness = createHarness({
+      seedEngine: (engine) => {
+        engine.episodes = [episode];
+        engine.plannedTriggers = [makeTrigger(episode)];
+      },
+    });
+    const { daemon, ipc, diagnoser } = harness;
+
+    daemon.handleBatch(batch([PROMPT_FACT, ACTION_FACT]));
+    // Broadcast #1: deterministic headline, L2 not applied yet.
+    expect(ipc.lastUpdate()!.headline).toBe('修改实现 · 6 步');
+
+    await vi.waitFor(() => {
+      expect(diagnoser.calls).toHaveLength(1);
+      expect(daemon.getSnapshots()[0]!.projection.annotations).toHaveLength(1);
+    });
+
+    const snapshot = daemon.getSnapshots()[0]!;
+    expect(snapshot.projection.annotations[0]!.verificationStatus).toBe('accepted');
+    expect(snapshot.headline).toBe('阶段 ep-1');
+    // Broadcast #2 after the annotation landed.
+    expect(ipc.updates().length).toBe(2);
+    expect(ipc.lastUpdate()!.headline).toBe('阶段 ep-1');
+    expect(diagnoser.calls[0]!.reason).toBe('episode_closed');
+  });
+
+  it('同一 episode 只诊断一次，且受 maxL2PerSession 预算约束', async () => {
+    const first = makeEpisode({ id: 'ep-1' });
+    const second = makeEpisode({ id: 'ep-2', startedAt: TS + 10 });
+    const harness = createHarness({
+      maxL2PerSession: 1,
+      seedEngine: (engine) => {
+        engine.episodes = [first, second];
+        engine.plannedTriggers = [makeTrigger(first), makeTrigger(second)];
+      },
+    });
+    const { daemon, diagnoser } = harness;
+
+    daemon.handleBatch(batch([PROMPT_FACT]));
+    await vi.waitFor(() => {
+      expect(diagnoser.calls).toHaveLength(1);
+    });
+    // Budget consumed: a second batch must not fan out another call.
+    daemon.handleBatch(batch([ACTION_FACT]));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(diagnoser.calls).toHaveLength(1);
+    expect(diagnoser.calls[0]!.episode.id).toBe('ep-2');
+  });
+
+  it('内核驳回的批注不会污染 headline', async () => {
+    const episode = makeEpisode();
+    const harness = createHarness({
+      respond: (request) =>
+        makeAnnotation(request, {
+          verificationStatus: 'rejected_hallucination',
+          rejectionReason: '引用了不存在的 FactEvent',
+          stageTitle: '幻觉标题',
+        }),
+      seedEngine: (engine) => {
+        engine.episodes = [episode];
+        engine.plannedTriggers = [makeTrigger(episode)];
+      },
+    });
+    const { daemon, diagnoser, logs } = harness;
+
+    daemon.handleBatch(batch([PROMPT_FACT]));
+    await vi.waitFor(() => {
+      expect(diagnoser.calls).toHaveLength(1);
+    });
+
+    expect(daemon.getSnapshots()[0]!.headline).toBe('修改实现 · 6 步');
+    expect(logs.some((line) => line.includes('内核驳回'))).toBe(true);
+  });
+
+  it('requestDiagnose 按需触发手动诊断', async () => {
+    const episode = makeEpisode();
+    const harness = createHarness({
+      seedEngine: (engine) => {
+        engine.episodes = [episode];
+      },
+    });
+    const { daemon, diagnoser } = harness;
+
+    daemon.handleBatch(batch([PROMPT_FACT]));
+    expect(diagnoser.calls).toHaveLength(0);
+
+    await daemon.requestDiagnose('sess-1');
+    expect(diagnoser.calls).toHaveLength(1);
+    expect(diagnoser.calls[0]!.reason).toBe('manual_request');
+    expect(daemon.getSnapshots()[0]!.headline).toBe('阶段 ep-1');
+  });
+
+  it('requestDiagnose 对未知会话/无阶段会话安全降级', async () => {
+    const harness = createHarness();
+    await harness.daemon.requestDiagnose('does-not-exist');
+    harness.daemon.handleBatch(batch([META_FACT]));
+    await harness.daemon.requestDiagnose('sess-1');
+    expect(harness.diagnoser.calls).toHaveLength(0);
+    expect(harness.logs.length).toBeGreaterThanOrEqual(2);
+  });
+});
+
+// ============================================================================
+// Watchdog
+// ============================================================================
+
+describe('LiveDaemon · stalled 看门狗', () => {
+  it('长时间无活动且处于 thinking 时标记 stalled 并广播', () => {
+    const harness = createHarness({ stallTimeoutMs: 5_000 });
+    const { daemon, ipc, setNow } = harness;
+
+    daemon.handleBeacon(beacon({ kind: 'user_prompt_submit', ts: TS }));
+    expect(daemon.getSnapshots()[0]!.liveState).toBe('thinking');
+
+    setNow(TS + 4_000);
+    daemon.checkStalled();
+    expect(daemon.getSnapshots()[0]!.liveState).toBe('thinking');
+
+    setNow(TS + 6_000);
+    daemon.checkStalled();
+    const snapshot = daemon.getSnapshots()[0]!;
+    expect(snapshot.liveState).toBe('stalled');
+    expect(ipc.lastUpdate()!.liveState).toBe('stalled');
+    expect(harness.logs.some((line) => line.includes('stalled'))).toBe(true);
+  });
+
+  it('等待用户/已结束的会话不会被误判为卡住', () => {
+    const harness = createHarness({ stallTimeoutMs: 1_000 });
+    const { daemon, setNow } = harness;
+
+    daemon.handleBeacon(beacon({ kind: 'ui_prompt_start', promptMessage: '允许执行?' }));
+    setNow(TS + 60_000);
+    daemon.checkStalled();
+    expect(daemon.getSnapshots()[0]!.liveState).toBe('waiting_user');
+  });
+
+  it('stalled 之后新的 JSONL 事实会把会话拉回活跃状态', () => {
+    const harness = createHarness({ stallTimeoutMs: 1_000 });
+    const { daemon, setNow } = harness;
+
+    daemon.handleBatch(batch([META_FACT, PROMPT_FACT]));
+    setNow(TS + 10_000);
+    daemon.checkStalled();
+    expect(daemon.getSnapshots()[0]!.liveState).toBe('stalled');
+
+    harness.current().lifecycleState = 'executing_tool';
+    daemon.handleBatch(batch([ACTION_FACT]));
+    expect(daemon.getSnapshots()[0]!.liveState).toBe('executing_tool');
+  });
+
+  it('确定性 JSONL 轮次已结束但 beacon 滞留 thinking 时，>10s 后 checkStalled 校正回 idle（绝不标 stalled）且 notch.isBouncing === false', async () => {
+    const harness = createHarness({ stallTimeoutMs: 5_000 });
+    const { daemon, ipc, setNow } = harness;
+    await daemon.start();
+
+    // 1) JSONL 回放已收口：lifecycleState === 'idle', lastTurn.isRunning === false
+    daemon.handleBatch(batch([META_FACT, PROMPT_FACT]));
+    harness.current().lifecycleState = 'idle';
+    harness.current().turns = [
+      {
+        id: 'turn-1',
+        turnIndex: 0,
+        userPrompt: '修复登录接口 500',
+        startedAt: TS,
+        endedAt: TS + 3_000,
+        isRunning: false,
+        dominantPhase: 'mutating',
+        evidenceLevel: 'verified_pass',
+        microSteps: [],
+        episodeIds: ['ep-1'],
+        representativeEpisodeId: 'ep-1',
+        actionCount: 2,
+        mutationCount: 1,
+        verifyPassCount: 1,
+        verifyFailCount: 0,
+        probeCount: 0,
+        toolsUsed: { edit: 1 },
+        touchedFiles: ['src/auth.ts'],
+        inspectedFiles: [],
+        activeAlertCount: 0,
+        contentHash: 'h-done',
+      },
+    ];
+
+    // 2) 一个迟到的 tool_end / thinking beacon 把 liveState 污染成了 'thinking'
+    daemon.handleBeacon(beacon({ kind: 'tool_end', toolName: 'edit', ts: TS + 4_000 }));
+    expect(daemon.getSnapshots()[0]!.liveState).toBe('thinking');
+
+    // 3) 6s 时虽超过 stallTimeoutMs(5s)，但确定性投影已收口，绝不能晋升为 stalled
+    setNow(TS + 10_000);
+    daemon.checkStalled();
+    expect(daemon.getSnapshots()[0]!.liveState).toBe('thinking');
+
+    // 4) 超过 10s 宽限后，checkStalled 主动把残留 thinking 校正回 idle，且 notch.isBouncing === false
+    setNow(TS + 15_000);
+    daemon.checkStalled();
+    const reconciled = daemon.getSnapshots()[0]!;
+    expect(reconciled.liveState).toBe('idle');
+    expect(ipc.lastUpdate()!.liveState).toBe('idle');
+
+    const lastMessage = ipc.messages[ipc.messages.length - 1]!;
+    expect(lastMessage.type).toBe('session_update');
+    if (lastMessage.type === 'session_update') {
+      expect(lastMessage.notch).toBeDefined();
+      expect(lastMessage.notch!.isBouncing).toBe(false);
+      expect(lastMessage.notch!.activeTaskCount).toBe(0);
+    }
+
+    const notch = ipc.handlers!.getNotch!();
+    expect(notch.isBouncing).toBe(false);
+    expect(notch.activeTaskCount).toBe(0);
+    await daemon.stop();
+  });
+});
+
+// ============================================================================
+// Lifecycle wiring (start/stop through ports only)
+// ============================================================================
+
+describe('LiveDaemon · 端口接线', () => {
+  it('start 把 handlers 接到 IPC，stop 双向关闭', async () => {
+    const harness = createHarness();
+    const { daemon, ingestion, ipc } = harness;
+
+    await daemon.start();
+    expect(ingestion.started).toBe(true);
+    expect(ipc.started).toBe(true);
+    expect(ipc.handlers).toBeDefined();
+
+    ipc.handlers!.onBeacon(beacon({ kind: 'tool_start', toolName: 'edit', targetPath: 'src/auth.ts' }));
+    expect(ipc.handlers!.getSnapshot()).toHaveLength(1);
+    expect(ipc.handlers!.getSnapshot()[0]!.headline).toBe('正在 edit · src/auth.ts');
+
+    ingestion.emit(batch([META_FACT]));
+    expect(daemon.getSnapshots()).toHaveLength(1);
+
+    await daemon.stop();
+    expect(ingestion.stopped).toBe(true);
+    expect(ipc.stopped).toBe(true);
+  });
+});
+
+// ============================================================================
+// Watch renderer
+// ============================================================================
+
+describe('renderLiveWatchFrame', () => {
+  function frameWith(harness: ReturnType<typeof createHarness>, options?: { noColor?: boolean }): string {
+    return renderLiveWatchFrame(harness.daemon.getSnapshots(), {
+      socketPath: '/tmp/agentpulse.sock',
+      connected: true,
+      noColor: options?.noColor ?? true,
+      now: TS + 30_000,
+    });
+  }
+
+  it('无会话时给出友好的等待提示', () => {
+    const frame = renderLiveWatchFrame([], { socketPath: '/tmp/agentpulse.sock', connected: true, noColor: true });
+    expect(frame).toContain('AgentPulse Live Watch');
+    expect(frame).toContain('已连接 daemon');
+    expect(frame).toContain('/tmp/agentpulse.sock');
+    expect(frame).toContain('等待 Agent 活动');
+    expect(frame).toContain('install-pi-beacon');
+    expect(frame).not.toContain('\u001b[');
+  });
+
+  it('多会话按最近活动倒序、标出红绿灯与焦点会话详情', () => {
+    const harness = createHarness();
+    const { daemon } = harness;
+
+    daemon.handleBeacon(
+      beacon({
+        kind: 'tool_start',
+        sessionId: 'sess-1',
+        sessionPath: SESSION_PATH,
+        cwd: CWD,
+        toolName: 'bash',
+        commandSnippet: 'npm test',
+        ts: TS + 20_000,
+      }),
+    );
+    daemon.handleBatch(batch([META_FACT]));
+    harness.current().episodes = [
+      makeEpisode({ id: 'ep-0', startedAt: TS, phase: 'exploring', actionCount: 4, mutationCount: 0 }),
+      makeEpisode({ id: 'ep-1', startedAt: TS + 10, actionCount: 6 }),
+    ];
+    harness.current().alerts = [makeAlert()];
+    harness.current().health = 'alert';
+    harness.current().annotations = [
+      makeAnnotation(makeTrigger(makeEpisode({ id: 'ep-0' })), {
+        id: 'ann-0',
+        targetEpisodeId: 'ep-0',
+        verificationStatus: 'accepted',
+        stageTitle: '定位登录 500 根因',
+        whatChanged: '读取 router.ts 与 auth.ts',
+        decisionNote: '先复现再改',
+      }),
+    ];
+
+    daemon.handleBeacon(
+      beacon({
+        kind: 'user_prompt_submit',
+        sessionId: 'sess-2',
+        sessionPath: '/Users/dev/.pi/agent/sessions/web-client.jsonl',
+        cwd: '/Users/dev/web-client',
+        ts: TS + 5_000,
+      }),
+    );
+
+    const frame = frameWith(harness);
+    // Header + socket + counts
+    expect(frame).toContain('socket');
+    expect(frame).toContain('会话');
+    // Switch bar shows both projects, newest activity first (web-client at TS+5000 vs api-server TS+20000?)
+    expect(frame).toContain('api-server');
+    expect(frame).toContain('web-client');
+    // Focus detail = most recent activity session
+    expect(frame).toContain('焦点会话');
+    expect(frame).toContain('[1]');
+    // Storyline with L2 narrative and L1 alert
+    expect(frame).toContain('阶段故事线');
+    expect(frame).toContain('定位登录 500 根因');
+    expect(frame).toContain('读取 router.ts 与 auth.ts');
+    expect(frame).toContain('活跃告警');
+    expect(frame).toContain('同一错误反复出现');
+    // Steering preview
+    expect(frame).toContain('一键纠偏药方');
+    expect(frame).toContain('先跑 npm test 复现');
+    // no ANSI escapes when noColor
+    expect(frame).not.toContain('\u001b[');
+    // every line stays within the frame width
+    for (const line of frame.split('\n')) {
+      expect(line.length).toBeLessThanOrEqual(120);
+    }
+  });
+
+  it('彩色模式会带上 ANSI，且焦点是该会话的最新 headline', () => {
+    const harness = createHarness();
+    harness.daemon.handleBatch(batch([META_FACT]));
+    harness.current().episodes = [makeEpisode({ phase: 'exploring', actionCount: 12, mutationCount: 0 })];
+
+    const colored = renderLiveWatchFrame(harness.daemon.getSnapshots(), { noColor: false, now: TS });
+    expect(colored).toContain('\u001b[');
+    expect(colored).toContain('探索代码 · 12 步');
+    expect(colored).toContain('api-server');
+  });
+
+  it('未连接时顶栏显示红色未连接状态', () => {
+    const frame = renderLiveWatchFrame([], { connected: false, noColor: true });
+    expect(frame).toContain('未连接 daemon');
+  });
+});

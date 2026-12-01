@@ -1,0 +1,56 @@
+/**
+ * AgentPulse pure domain kernel.
+ *
+ * Everything exported here is deterministic and side-effect free: no Node I/O,
+ * no adapters, no clocks, no LLMs. Feeds on `FactEvent[]` and emits Layer 2
+ * projections plus the Layer 3 verification guardrails.
+ */
+
+export * from './types.js';
+export { classifyAction, normalizeErrorFingerprint } from './action-classifier.js';
+export {
+  analyzeCodeEdit,
+  computeLineDelta,
+  extractSymbolsFromCode,
+  extractVerificationSummary,
+  isNoiseFilePath,
+} from './code-change-analyzer.js';
+export type { CodeEditAnalysis } from './code-change-analyzer.js';
+export { LifecycleFSM } from './lifecycle-fsm.js';
+export { EpisodeProjector } from './episode-projector.js';
+export { buildTurnProjections, computeTurnContentHash } from './turn-projector.js';
+export type { TurnContentHashInput } from './turn-projector.js';
+export { cleanPromptText, extractWorkerRoleTitle } from './prompt-cleaner.js';
+export { buildWorkspaceSummaries, buildNotchPillState } from './work-wave.js';
+export type { WorkWaveOptions, WorkWaveSessionInput } from './work-wave.js';
+export { buildSteeringGuidance } from './steering-guidance.js';
+export type { SteeringGuidanceInput } from './steering-guidance.js';
+export { AnomalyEngine, verifyAnnotation, DEFAULT_ANOMALY_THRESHOLDS } from './anomaly-engine.js';
+export type { AnomalyThresholds } from './anomaly-engine.js';
+export {
+  detectFileTechStack,
+  detectVerifyCommandStacks,
+  evaluateDeliveryReceipt,
+  evaluateRuntimeGuardrails,
+  extractExplicitPromptScopes,
+  formatTechStackName,
+  formatTechStackVerifyHint,
+  isExemptDocOrConfigPath,
+} from './quality-guard.js';
+export type { DeliveryReceiptInput, RuntimeGuardrailInput } from './quality-guard.js';
+export * from './git-reconciler.js';
+export {
+  buildStalledCommandDiagnosis,
+  evaluateCommandSlo,
+  extractCommandKey,
+  formatCompactDuration,
+} from './command-slo.js';
+export type { StalledDiagnosisInput } from './command-slo.js';
+export { reconcileWaveWithPolicy } from './policy-reconciler.js';
+export {
+  detectFileConflicts,
+  buildFileConflictGuardrail,
+  buildWaveHandoffSummary,
+} from './conflict-and-handoff.js';
+export type { ConflictParticipant } from './conflict-and-handoff.js';
+export { SessionEngine } from './session-engine.js';

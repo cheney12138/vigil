@@ -1,0 +1,3324 @@
+import { describe, expect, it } from 'vitest';
+
+import type {
+  ActionCategory,
+  FactEvent,
+  LifecycleState,
+  RuleAlert,
+  RuleAlertCode,
+  SemanticAnnotation,
+  SessionProjection,
+  SessionSummary,
+  TurnProjection,
+  TurnTimelineStep,
+  WorkspaceGitInput,
+} from '../../src/domain/types.js';
+import { cleanPromptText, extractWorkerRoleTitle, summarizeAssistantNote } from '../../src/domain/prompt-cleaner.js';
+import { EpisodeProjector, buildNotchPillState, buildTurnProjections } from '../../src/domain/index.js';
+import { buildWorkspaceSummaries } from '../../src/domain/work-wave.js';
+import type { WorkWaveSessionInput } from '../../src/domain/work-wave.js';
+
+/**
+ * 纯领域单测：WorkWave 聚合 + prompt 净化。零 I/O、零 LLM、零时钟。
+ */
+
+const TS = 1_735_000_000_000;
+const CWD = '/Users/dev/agent-pulse';
+
+const EMPTY_SUMMARY: SessionSummary = {
+  totalTurns: 0,
+  totalFacts: 0,
+  totalActions: 0,
+  totalMutations: 0,
+  totalVerifies: 0,
+  verifyPassCount: 0,
+  verifyFailCount: 0,
+  probeCount: 0,
+  errorCount: 0,
+  compactionCount: 0,
+  uniqueTouchedFiles: [],
+  durationMs: 0,
+  unverifiedMutationsRemaining: 0,
+};
+
+function makeTurn(overrides: Partial<TurnProjection> = {}): TurnProjection {
+  return {
+    id: 'turn-1',
+    turnIndex: 0,
+    userPrompt: '',
+    startedAt: TS,
+    endedAt: TS + 60_000,
+    isRunning: false,
+    dominantPhase: 'mutating',
+    evidenceLevel: 'verified_pass',
+    microSteps: [],
+    episodeIds: ['ep-1'],
+    representativeEpisodeId: 'ep-1',
+    actionCount: 8,
+    mutationCount: 3,
+    verifyPassCount: 1,
+    verifyFailCount: 0,
+    probeCount: 0,
+    toolsUsed: {},
+    touchedFiles: ['src/a.ts'],
+    inspectedFiles: ['src/b.ts'],
+    activeAlertCount: 0,
+    contentHash: 'hash-1',
+    ...overrides,
+  };
+}
+
+function makeAnnotation(overrides: Partial<SemanticAnnotation> = {}): SemanticAnnotation {
+  return {
+    id: 'ann-1',
+    targetEpisodeId: 'ep-1',
+    verificationStatus: 'accepted',
+    verdict: 'grounded_progress',
+    confidence: 'high',
+    citedFactIds: ['f1'],
+    oneLineSummary: '做完了',
+    createdAt: TS + 1_000,
+    ...overrides,
+  };
+}
+
+function makeProjection(overrides: Partial<SessionProjection> = {}): SessionProjection {
+  return {
+    sessionId: 'sess-1',
+    agentType: 'pi',
+    cwd: CWD,
+    lifecycleState: 'idle',
+    health: 'healthy',
+    currentTurnPrompt: '',
+    episodes: [],
+    turns: [],
+    alerts: [],
+    annotations: [],
+    summary: EMPTY_SUMMARY,
+    pendingL2Triggers: [],
+    ...overrides,
+  };
+}
+
+function makeSession(overrides: Partial<WorkWaveSessionInput> = {}): WorkWaveSessionInput {
+  return {
+    sessionId: 'sess-1',
+    agentType: 'pi',
+    cwd: CWD,
+    projectName: 'agent-pulse',
+    liveState: 'idle',
+    lastActivityAt: TS + 60_000,
+    headline: '空闲 · 等待指令',
+    projection: makeProjection(),
+    ...overrides,
+  };
+}
+
+// ============================================================================
+// prompt 净化
+// ============================================================================
+
+const HERDR_PROMPT = `You are a focused implementation worker running interactively inside a Herdr terminal.
+
+Rules:
+- Follow repository rules (e.g. AGENTS.md if present) and stay strictly within the assigned file scope.
+- Do not git commit or git push unless explicitly instructed in the task.
+
+Task:
+你是 AgentPulse v0.5「抽象任务波次 (WorkWave) 与项目工作区聚合」的后端会话列表去重实现者。
+共享契约已定稿在 src/domain/types.ts。`;
+
+describe('cleanPromptText', () => {
+  it('剥离 Herdr worker 英文系统前缀，只留中文角色使命', () => {
+    const cleaned = cleanPromptText(HERDR_PROMPT);
+    expect(cleaned).toBe('后端会话列表去重');
+    expect(cleaned).not.toContain('You are');
+    expect(cleaned).not.toContain('Herdr');
+  });
+
+  it('净化 WeType / tmp 截图路径', () => {
+    expect(
+      cleanPromptText(
+        '这个日历样式不对 /Users/dev/Library/Caches/WeType/dsclp/1795833996754.png 帮忙看看',
+      ),
+    ).toBe('这个日历样式不对 📎 [截图] 帮忙看看');
+    expect(cleanPromptText('/var/folders/xy/T/tmp123456.png')).toBe('📎 发送了截图');
+    expect(cleanPromptText('file:///tmp/screenshot-1.png')).toBe('📎 发送了截图');
+  });
+
+  it('收敛空行与多余空白', () => {
+    expect(cleanPromptText('  修复登录\n\n\n报错   ')).toBe('修复登录\n报错');
+  });
+
+  it('对普通中文 prompt 保持原样', () => {
+    expect(cleanPromptText('修复登录接口 500')).toBe('修复登录接口 500');
+    expect(cleanPromptText('')).toBe('');
+  });
+
+  it('剥掉【具体实现要求】标记与行首编号', () => {
+    const cleaned = cleanPromptText('【具体实现要求】\n\n1. 新建 prompt-cleaner.ts\n2. 改 truncatePrompt');
+    expect(cleaned.startsWith('新建 prompt-cleaner.ts')).toBe(true);
+    expect(cleaned).not.toContain('【具体实现要求】');
+  });
+});
+
+describe('extractWorkerRoleTitle', () => {
+  it('从中英文角色句里抽出精炼中文角色名', () => {
+    expect(extractWorkerRoleTitle('你是 AgentPulse 后端的会话列表去重实现者。')).toBe(
+      '后端会话列表去重',
+    );
+    expect(extractWorkerRoleTitle('你是 AgentPulse macOS 灵动岛的原生动效与布局专家。')).toBe(
+      'macOS 灵动岛动效与布局',
+    );
+  });
+
+  it('已通过校验的短 stageTitle 优先级最高', () => {
+    expect(extractWorkerRoleTitle(HERDR_PROMPT, '会话列表去重')).toBe('会话列表去重');
+  });
+
+  it('拿不到任何信息时兜底为「并行子任务」', () => {
+    expect(extractWorkerRoleTitle('')).toBe('并行子任务');
+  });
+
+  it('英文任务按词边界截断，不把单词切成两半', () => {
+    const role = extractWorkerRoleTitle('Implement the WaveWorkerSummary aggregation.');
+    expect(role).toBe('Implement the');
+    expect(role).not.toContain('WaveWor');
+  });
+});
+
+// ============================================================================
+// 并发波次聚合
+// ============================================================================
+
+describe('buildWorkspaceSummaries · 并发波次聚类', () => {
+  it('同项目 3 个并行 worker 聚合成 1 个进行中的 parallel_wave', () => {
+    const sessions: WorkWaveSessionInput[] = [
+      makeSession({
+        sessionId: 'worker-wave',
+        liveState: 'executing_tool',
+        lastActivityAt: TS + 90_000,
+        projection: makeProjection({
+          sessionId: 'worker-wave',
+          lifecycleState: 'executing_tool',
+          turns: [makeTurn({ id: 'turn-1', startedAt: TS, endedAt: undefined, isRunning: true })],
+          annotations: [makeAnnotation({ targetTurnId: 'turn-1', stageTitle: '波次聚合' })],
+        }),
+      }),
+      makeSession({
+        sessionId: 'worker-logo',
+        liveState: 'thinking',
+        lastActivityAt: TS + 120_000,
+        projection: makeProjection({
+          sessionId: 'worker-logo',
+          lifecycleState: 'thinking',
+          turns: [
+            makeTurn({
+              id: 'turn-1',
+              startedAt: TS + 60_000,
+              endedAt: undefined,
+              isRunning: true,
+              userPrompt: '你是 AgentPulse macOS 灵动岛的原生动效与布局专家。',
+            }),
+          ],
+        }),
+      }),
+      makeSession({
+        sessionId: 'worker-dedup',
+        liveState: 'idle',
+        lastActivityAt: TS + 100_000,
+        projection: makeProjection({
+          sessionId: 'worker-dedup',
+          lifecycleState: 'idle',
+          turns: [makeTurn({ id: 'turn-1', startedAt: TS + 30_000, endedAt: TS + 100_000 })],
+          annotations: [
+            makeAnnotation({
+              targetTurnId: 'turn-1',
+              stageTitle: '会话列表去重',
+              whatChanged: 'getSnapshots 改按项目目录保留并行 worker',
+            }),
+          ],
+        }),
+      }),
+    ];
+
+    const workspaces = buildWorkspaceSummaries(sessions);
+    expect(workspaces).toHaveLength(1);
+    const workspace = workspaces[0]!;
+    expect(workspace.id).toBe(CWD);
+    expect(workspace.projectName).toBe('agent-pulse');
+    expect(workspace.isBusy).toBe(true);
+    expect(workspace.activeWorkerCount).toBe(2);
+    expect(workspace.totalSessionCount).toBe(3);
+
+    expect(workspace.waves).toHaveLength(1);
+    const wave = workspace.waves[0]!;
+    expect(wave.mode).toBe('parallel_wave');
+    expect(wave.totalWorkerCount).toBe(3);
+    expect(wave.runningWorkerCount).toBe(2);
+    expect(wave.isRunning).toBe(true);
+    expect(wave.title).toBe('并行推进 3 个子任务（1 已完成）');
+    expect(wave.summary).toContain('进行中：');
+    expect(wave.summary).toContain('macOS 灵动岛动效与布局');
+    expect(wave.summary).toContain('已完成：会话列表去重');
+    expect(wave.agentTypes).toEqual(['pi']);
+    expect(wave.workers.map((worker) => worker.sessionId).sort()).toEqual([
+      'worker-dedup',
+      'worker-logo',
+      'worker-wave',
+    ]);
+    // 运行中的 worker 排在前面，并带上可读角色名。
+    expect(wave.workers[0]!.isRunning).toBe(true);
+    expect(wave.workers.map((worker) => worker.roleTitle)).toContain('macOS 灵动岛动效与布局');
+    // 汇总统计按 worker 累加。
+    expect(wave.actionCount).toBe(24);
+    expect(wave.mutationCount).toBe(9);
+    expect(wave.verifyPassCount).toBe(3);
+  });
+
+  it('全部结束后标题合并各 worker 阶段名，摘要汇聚交付物', () => {
+    const sessions: WorkWaveSessionInput[] = [
+      makeSession({
+        sessionId: 'worker-wave',
+        lastActivityAt: TS + 200_000,
+        projection: makeProjection({
+          sessionId: 'worker-wave',
+          turns: [makeTurn({ id: 'turn-1', startedAt: TS, endedAt: TS + 150_000 })],
+          annotations: [
+            makeAnnotation({
+              targetTurnId: 'turn-1',
+              stageTitle: '会话列表去重',
+              whatChanged: '同项目并行 worker 归组到同一波次',
+            }),
+          ],
+        }),
+      }),
+      makeSession({
+        sessionId: 'worker-logo',
+        lastActivityAt: TS + 220_000,
+        projection: makeProjection({
+          sessionId: 'worker-logo',
+          turns: [
+            makeTurn({
+              id: 'turn-1',
+              startedAt: TS + 20_000,
+              endedAt: TS + 220_000,
+              evidenceLevel: 'unverified_mutation',
+            }),
+          ],
+          annotations: [
+            makeAnnotation({
+              id: 'ann-2',
+              targetTurnId: 'turn-1',
+              stageTitle: '灵动岛动效与高度自适应',
+              whatChanged: '自适应高度按内容测量',
+            }),
+          ],
+        }),
+      }),
+    ];
+
+    const wave = buildWorkspaceSummaries(sessions)[0]!.waves[0]!;
+    expect(wave.mode).toBe('parallel_wave');
+    expect(wave.isRunning).toBe(false);
+    expect(wave.title).toBe('会话列表去重、灵动岛动效与高度自适应');
+    expect(wave.summary).toContain('同项目并行 worker 归组到同一波次');
+    expect(wave.summary).toContain('自适应高度按内容测量');
+    expect(wave.summary.length).toBeLessThanOrEqual(110);
+    expect(wave.endedAt).toBe(TS + 220_000);
+    // 混合证据等级：存在未验证改动 => unverified_mutation（不会误报 verified_pass）。
+    expect(wave.evidenceLevel).toBe('unverified_mutation');
+    // 有已通过的 stageTitle / whatChanged => 已具备 AI 叙事。
+    expect(wave.hasAiNarrative).toBe(true);
+  });
+});
+
+describe('buildWorkspaceSummaries · 单会话串行多轮', () => {
+  it('91 轮串行会话拆成多个 single_turn 波次，不混成一个大波次', () => {
+    const turns: TurnProjection[] = Array.from({ length: 9 }, (_, index) =>
+      makeTurn({
+        id: `turn-${index + 1}`,
+        turnIndex: index,
+        startedAt: TS + index * 120_000,
+        endedAt: TS + index * 120_000 + 90_000,
+        contentHash: `hash-${index + 1}`,
+        userPrompt: `第 ${index + 1} 步：继续改`,
+      }),
+    );
+    const session = makeSession({
+      sessionId: 'deep-analysis',
+      lastActivityAt: TS + 9 * 120_000,
+      projection: makeProjection({ sessionId: 'deep-analysis', turns }),
+    });
+
+    const workspace = buildWorkspaceSummaries([session], { maxWavesPerWorkspace: 6 })[0]!;
+    expect(workspace.waves).toHaveLength(6);
+    expect(workspace.waves.every((wave) => wave.mode === 'single_turn')).toBe(true);
+    expect(workspace.waves.every((wave) => wave.totalWorkerCount === 1)).toBe(true);
+    // 最新轮次在最上面。
+    expect(workspace.waves[0]!.turnNumber).toBe(9);
+    expect(workspace.waves.map((wave) => wave.turnNumber)).toEqual([9, 8, 7, 6, 5, 4]);
+    expect(workspace.isBusy).toBe(false);
+  });
+
+  it('时间窗隔开的两个会话不会被塞进同一个波次', () => {
+    const first = makeSession({
+      sessionId: 'sess-early',
+      lastActivityAt: TS + 60_000,
+      projection: makeProjection({
+        sessionId: 'sess-early',
+        turns: [makeTurn({ id: 'turn-1', startedAt: TS, endedAt: TS + 60_000 })],
+      }),
+    });
+    const second = makeSession({
+      sessionId: 'sess-late',
+      lastActivityAt: TS + 3 * 60 * 60 * 1000,
+      projection: makeProjection({
+        sessionId: 'sess-late',
+        turns: [
+          makeTurn({
+            id: 'turn-1',
+            startedAt: TS + 3 * 60 * 60 * 1000,
+            endedAt: TS + 3 * 60 * 60 * 1000 + 60_000,
+          }),
+        ],
+      }),
+    });
+
+    const waves = buildWorkspaceSummaries([first, second])[0]!.waves;
+    expect(waves).toHaveLength(2);
+    expect(waves.every((wave) => wave.mode === 'single_turn')).toBe(true);
+    expect(waves[0]!.primarySessionId).toBe('sess-late');
+  });
+});
+
+describe('buildWorkspaceSummaries · 不同项目分属不同工作区', () => {
+  it('按规范化 cwd 分组，顶层不出现重复同名项目', () => {
+    const sessions: WorkWaveSessionInput[] = [
+      makeSession({ sessionId: 'a-1', cwd: '/Users/dev/agent-pulse/', projectName: 'agent-pulse' }),
+      makeSession({ sessionId: 'a-2', cwd: '/Users/dev/agent-pulse', projectName: 'agent-pulse' }),
+      makeSession({ sessionId: 'b-1', cwd: '/Users/dev/billing-svc', projectName: 'billing-svc' }),
+      makeSession({
+        sessionId: 'c-1',
+        cwd: '',
+        projectName: 'unknown',
+        projection: makeProjection({ sessionId: 'c-1', cwd: '' }),
+      }),
+      makeSession({
+        sessionId: 'c-2',
+        cwd: '',
+        projectName: 'unknown',
+        projection: makeProjection({ sessionId: 'c-2', cwd: '' }),
+      }),
+    ];
+
+    const workspaces = buildWorkspaceSummaries(sessions);
+    // 空 cwd 用 sessionId 兜底 => 两个无名会话各自独立，绝不糊成一个。
+    expect(workspaces).toHaveLength(4);
+    const agentPulse = workspaces.filter((workspace) => workspace.id === CWD);
+    expect(agentPulse).toHaveLength(1);
+    expect(agentPulse[0]!.totalSessionCount).toBe(2);
+    expect(workspaces.map((workspace) => workspace.projectName)).toEqual([
+      'agent-pulse',
+      'billing-svc',
+      'unknown',
+      'unknown',
+    ]);
+  });
+});
+
+// ============================================================================
+// 主控（Antigravity / Gemini）驱动的协作波次
+// ============================================================================
+
+const AGY = 'antigravity';
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function makeAgySession(overrides: Partial<WorkWaveSessionInput> = {}): WorkWaveSessionInput {
+  return makeSession({
+    sessionId: 'agy-main',
+    agentType: AGY,
+    projectName: 'agent-pulse',
+    ...overrides,
+    projection: makeProjection({
+      sessionId: 'agy-main',
+      agentType: AGY,
+      ...(overrides.projection ?? {}),
+    }),
+  });
+}
+
+function makePiSession(
+  sessionId: string,
+  turn: Partial<TurnProjection>,
+  overrides: Partial<WorkWaveSessionInput> = {},
+): WorkWaveSessionInput {
+  const startedAt = turn.startedAt ?? TS;
+  const lastActivityAt = turn.endedAt ?? startedAt + 60_000;
+  return makeSession({
+    sessionId,
+    lastActivityAt,
+    ...overrides,
+    projection: makeProjection({
+      sessionId,
+      ...(overrides.projection ?? {}),
+      turns: [makeTurn({ id: `${sessionId}-turn-1`, ...turn })],
+    }),
+  });
+}
+
+describe('buildWorkspaceSummaries · 主控纯聊天轮次过滤', () => {
+  it('AGY 0 工具调用且未在运行的纯聊天轮次不进波次卡片', () => {
+    const agy = makeAgySession({
+      lastActivityAt: TS + 10_000,
+      projection: makeProjection({
+        sessionId: 'agy-main',
+        agentType: AGY,
+        turns: [
+          makeTurn({
+            id: 'agy-chat-1',
+            turnIndex: 0,
+            startedAt: TS,
+            endedAt: TS + 10_000,
+            actionCount: 0,
+            mutationCount: 0,
+            verifyPassCount: 0,
+            userPrompt: '这个方案你觉得怎么样？',
+          }),
+        ],
+      }),
+    });
+
+    const workspace = buildWorkspaceSummaries([agy])[0]!;
+    expect(workspace.waves).toHaveLength(0);
+    expect(workspace.isBusy).toBe(false);
+    expect(workspace.activeWorkerCount).toBe(0);
+    // 主控品牌仍然排第一，只是没有干活卡片可展示。
+    expect(workspace.agentTypes).toEqual([AGY]);
+  });
+
+  it('正在思考中的 0 工具调用 Turn 保留，并标成运行中', () => {
+    const agy = makeAgySession({
+      agentType: 'gemini',
+      liveState: 'thinking',
+      lastActivityAt: TS + 5_000,
+      projection: makeProjection({
+        sessionId: 'agy-main',
+        agentType: 'gemini',
+        lifecycleState: 'thinking',
+        turns: [
+          makeTurn({
+            id: 'agy-thinking-1',
+            turnIndex: 0,
+            startedAt: TS,
+            endedAt: undefined,
+            isRunning: true,
+            actionCount: 0,
+            mutationCount: 0,
+            verifyPassCount: 0,
+            userPrompt: '帮我规划一下这次重构的顺序',
+          }),
+        ],
+      }),
+    });
+
+    const workspace = buildWorkspaceSummaries([agy])[0]!;
+    expect(workspace.waves).toHaveLength(1);
+    const wave = workspace.waves[0]!;
+    expect(wave.mode).toBe('single_turn');
+    expect(wave.isRunning).toBe(true);
+    expect(wave.orchestratorAgentType).toBe('gemini');
+    expect(wave.agentTypes).toEqual(['gemini']);
+    expect(wave.workers[0]!.role).toBe('orchestrator');
+    expect(wave.totalWorkerCount).toBe(1);
+    expect(workspace.activeWorkerCount).toBe(1);
+    expect(workspace.isBusy).toBe(true);
+    expect(workspace.agentTypes[0]).toBe('gemini');
+  });
+
+  it('主控在运行但还没有任何 Turn 时给占位波次，运行中立刻可见', () => {
+    const agy = makeAgySession({
+      liveState: 'executing_tool',
+      lastActivityAt: TS + 2_000,
+      projection: makeProjection({
+        sessionId: 'agy-main',
+        agentType: AGY,
+        lifecycleState: 'executing_tool',
+        turns: [],
+      }),
+    });
+
+    const workspace = buildWorkspaceSummaries([agy])[0]!;
+    expect(workspace.waves).toHaveLength(1);
+    const wave = workspace.waves[0]!;
+    expect(wave.isRunning).toBe(true);
+    expect(wave.orchestratorAgentType).toBe(AGY);
+    expect(wave.workers[0]!.role).toBe('orchestrator');
+    expect(workspace.activeWorkerCount).toBe(1);
+    expect(workspace.isBusy).toBe(true);
+  });
+});
+
+describe('buildWorkspaceSummaries · AGY 跨天多轮各归各轮', () => {
+  it('跨 2 天、不同轮次各派 2 个 Pi worker：准确各归各轮，绝不合并', () => {
+    const day1 = TS;
+    const day2 = TS + 2 * DAY_MS;
+    const agy = makeAgySession({
+      lastActivityAt: day2 + 600_000,
+      projection: makeProjection({
+        sessionId: 'agy-main',
+        agentType: AGY,
+        turns: [
+          makeTurn({
+            id: 'agy-t1',
+            turnIndex: 0,
+            startedAt: day1,
+            endedAt: day1 + 600_000,
+            actionCount: 6,
+            userPrompt: '先把波次聚类拆成三层',
+          }),
+          makeTurn({
+            id: 'agy-t2',
+            turnIndex: 1,
+            startedAt: day2,
+            endedAt: day2 + 600_000,
+            actionCount: 4,
+            userPrompt: '再把主控品牌排到第一位',
+          }),
+        ],
+      }),
+    });
+
+    const sessions: WorkWaveSessionInput[] = [
+      agy,
+      makePiSession('pi-d1-a', {
+        startedAt: day1 + 60_000,
+        endedAt: day1 + 300_000,
+        userPrompt: '实现三层结构',
+      }),
+      makePiSession('pi-d1-b', {
+        startedAt: day1 + 90_000,
+        endedAt: day1 + 330_000,
+        userPrompt: '实现工作区聚合',
+      }),
+      makePiSession('pi-d2-a', {
+        startedAt: day2 + 60_000,
+        endedAt: day2 + 300_000,
+        userPrompt: '调整品牌排序',
+      }),
+      makePiSession('pi-d2-b', {
+        startedAt: day2 + 120_000,
+        endedAt: day2 + 360_000,
+        userPrompt: '补充回归测试',
+      }),
+    ];
+
+    const workspace = buildWorkspaceSummaries(sessions)[0]!;
+    expect(workspace.waves).toHaveLength(2);
+    const [latest, earlier] = workspace.waves;
+    expect(latest!.primaryTurnId).toBe('agy-t2');
+    expect(latest!.userPrompt).toBe('再把主控品牌排到第一位');
+    expect(
+      latest!.workers
+        .filter((worker) => worker.role === 'worker')
+        .map((worker) => worker.sessionId)
+        .sort(),
+    ).toEqual(['pi-d2-a', 'pi-d2-b']);
+    expect(latest!.totalWorkerCount).toBe(2);
+
+    expect(earlier!.primaryTurnId).toBe('agy-t1');
+    expect(earlier!.userPrompt).toBe('先把波次聚类拆成三层');
+    expect(
+      earlier!.workers
+        .filter((worker) => worker.role === 'worker')
+        .map((worker) => worker.sessionId)
+        .sort(),
+    ).toEqual(['pi-d1-a', 'pi-d1-b']);
+    expect(earlier!.totalWorkerCount).toBe(2);
+
+    // 每一轮都只有自己的 2 个子任务 + 1 个主控行，没有糊成一个巨波次。
+    expect(latest!.workers).toHaveLength(3);
+    expect(earlier!.workers).toHaveLength(3);
+  });
+});
+
+describe('buildWorkspaceSummaries · 主从协作 parallel_wave', () => {
+  it('AGY Turn + 2 个 Pi worker：主控永远排第一，totalWorkerCount 只算子任务', () => {
+    const agyPrompt = '请派两个 worker 并行把样式和单测补上';
+    const agy = makeAgySession({
+      liveState: 'thinking',
+      lastActivityAt: TS + 600_000,
+      projection: makeProjection({
+        sessionId: 'agy-main',
+        agentType: AGY,
+        lifecycleState: 'thinking',
+        turns: [
+          makeTurn({
+            id: 'agy-t1',
+            turnIndex: 3,
+            startedAt: TS,
+            endedAt: undefined,
+            isRunning: true,
+            actionCount: 5,
+            mutationCount: 1,
+            verifyPassCount: 1,
+            touchedFiles: ['src/domain/work-wave.ts'],
+            userPrompt: agyPrompt,
+          }),
+        ],
+      }),
+    });
+
+    const sessions: WorkWaveSessionInput[] = [
+      agy,
+      makePiSession(
+        'pi-style',
+        {
+          startedAt: TS + 30_000,
+          endedAt: undefined,
+          isRunning: true,
+          actionCount: 4,
+          mutationCount: 2,
+          userPrompt: '调整卡片间距',
+        },
+        { liveState: 'executing_tool' },
+      ),
+      makePiSession(
+        'pi-tests',
+        {
+          startedAt: TS + 60_000,
+          endedAt: undefined,
+          isRunning: true,
+          actionCount: 2,
+          mutationCount: 1,
+          userPrompt: '补波次回归测试',
+        },
+        { liveState: 'thinking' },
+      ),
+    ];
+
+    const workspace = buildWorkspaceSummaries(sessions)[0]!;
+    expect(workspace.waves).toHaveLength(1);
+    const wave = workspace.waves[0]!;
+    expect(wave.mode).toBe('parallel_wave');
+    expect(wave.orchestratorAgentType).toBe(AGY);
+    expect(wave.agentTypes).toEqual([AGY, 'pi']);
+    expect(wave.userPrompt).toBe(agyPrompt);
+    expect(wave.title).toBe(agyPrompt);
+    expect(wave.summary).toContain('2 个子任务并行中');
+    expect(wave.summary).toContain('进行中：');
+
+    expect(wave.workers[0]!.sessionId).toBe('agy-main');
+    expect(wave.workers[0]!.role).toBe('orchestrator');
+    expect(wave.workers[0]!.roleTitle).toBe('Antigravity 主控');
+    expect(wave.workers[0]!.agentType).toBe(AGY);
+    expect(wave.workers.slice(1).map((worker) => worker.role)).toEqual(['worker', 'worker']);
+    expect(wave.workers.slice(1).map((worker) => worker.sessionId)).toEqual([
+      'pi-style',
+      'pi-tests',
+    ]);
+
+    expect(wave.totalWorkerCount).toBe(2);
+    expect(wave.runningWorkerCount).toBe(2);
+    expect(wave.isRunning).toBe(true);
+    expect(wave.primarySessionId).toBe('agy-main');
+    expect(wave.primaryTurnId).toBe('agy-t1');
+    expect(wave.turnNumber).toBe(4);
+    // 主控 Turn 与子任务指标合并。
+    expect(wave.actionCount).toBe(11);
+    expect(wave.mutationCount).toBe(4);
+
+    expect(workspace.agentTypes).toEqual([AGY, 'pi']);
+    expect(workspace.activeWorkerCount).toBe(2);
+    expect(workspace.isBusy).toBe(true);
+  });
+
+  it('AGY 只派 1 个 Pi worker 也能成波次，结束态用汇总式摘要', () => {
+    const sessions: WorkWaveSessionInput[] = [
+      makeAgySession({
+        lastActivityAt: TS + 600_000,
+        projection: makeProjection({
+          sessionId: 'agy-main',
+          agentType: AGY,
+          turns: [
+            makeTurn({
+              id: 'agy-t1',
+              turnIndex: 0,
+              startedAt: TS,
+              endedAt: TS + 600_000,
+              actionCount: 3,
+              userPrompt: '让 worker 把领域层改完',
+            }),
+          ],
+          annotations: [makeAnnotation({ targetTurnId: 'agy-t1', stageTitle: '重构波次聚合' })],
+        }),
+      }),
+      makePiSession('pi-solo', {
+        startedAt: TS + 60_000,
+        endedAt: TS + 300_000,
+        userPrompt: '改领域层',
+      }),
+    ];
+
+    const wave = buildWorkspaceSummaries(sessions)[0]!.waves[0]!;
+    expect(wave.mode).toBe('parallel_wave');
+    expect(wave.isRunning).toBe(false);
+    expect(wave.totalWorkerCount).toBe(1);
+    expect(wave.runningWorkerCount).toBe(0);
+    expect(wave.endedAt).toBe(TS + 600_000);
+    // 有已通过的 L2 stageTitle 时，标题优先用它（而不是被截断的 prompt）。
+    expect(wave.title).toBe('重构波次聚合');
+    expect(wave.summary.startsWith('主控统筹 + 1 个子任务交付：')).toBe(true);
+    expect(wave.evidenceLevel).toBe('verified_pass');
+  });
+
+  it('主控在跑但子任务已全部结束：activeWorkerCount 只算主控 1 个', () => {
+    const sessions: WorkWaveSessionInput[] = [
+      makeAgySession({
+        liveState: 'thinking',
+        lastActivityAt: TS + 700_000,
+        projection: makeProjection({
+          sessionId: 'agy-main',
+          agentType: AGY,
+          lifecycleState: 'thinking',
+          turns: [
+            makeTurn({
+              id: 'agy-t1',
+              turnIndex: 0,
+              startedAt: TS,
+              endedAt: undefined,
+              isRunning: true,
+              actionCount: 2,
+              userPrompt: '两个 worker 都回来了，接着总结',
+            }),
+          ],
+        }),
+      }),
+      makePiSession('pi-a', { startedAt: TS + 30_000, endedAt: TS + 200_000 }),
+      makePiSession('pi-b', { startedAt: TS + 60_000, endedAt: TS + 260_000 }),
+    ];
+
+    const workspace = buildWorkspaceSummaries(sessions)[0]!;
+    const wave = workspace.waves[0]!;
+    expect(wave.isRunning).toBe(true);
+    expect(wave.runningWorkerCount).toBe(0);
+    expect(wave.totalWorkerCount).toBe(2);
+    expect(workspace.activeWorkerCount).toBe(1);
+    expect(workspace.isBusy).toBe(true);
+  });
+});
+
+describe('buildWorkspaceSummaries · 0 Token 交付摘要与 AI 叙事标记', () => {
+  const PROMPT = '把退改弹窗从底部弹出改回居中弹窗';
+
+  it('无 AI 叙事的单轮卡片：title 不复读 userPrompt，summary 用 assistant_note 交付结论', () => {
+    const assistantSummary = '已把退改弹窗改回居中弹窗，并同步还原遮罩样式';
+    const session = makeSession({
+      sessionId: 'sess-factual',
+      lastActivityAt: TS + 60_000,
+      projection: makeProjection({
+        sessionId: 'sess-factual',
+        turns: [makeTurn({ userPrompt: PROMPT, assistantSummary })],
+      }),
+    });
+
+    const workspace = buildWorkspaceSummaries([session])[0]!;
+    const wave = workspace.waves[0]!;
+    expect(wave.mode).toBe('single_turn');
+    expect(wave.hasAiNarrative).toBe(false);
+    // 没有 AI 叙事时标题留空（绝不把 userPrompt / roleTitle 抄进卡片）。
+    expect(wave.title).toBe('');
+    expect(wave.title).not.toContain(PROMPT);
+    expect(wave.summary).toBe(assistantSummary);
+    expect(wave.summary).not.toBe(PROMPT);
+    // 用户原话仍然留在 userPrompt 里（封面需要），只是不进标题/摘要。
+    expect(wave.userPrompt).toContain('退改弹窗');
+    // 工作区头部也不复读用户提问，而是交代真实交付。
+    expect(workspace.headline).toBe(assistantSummary);
+  });
+
+  it('无 assistant_note 的已结束轮次：从改动文件 / 验证次数拼确定性事实摘要', () => {
+    const session = makeSession({
+      sessionId: 'sess-files',
+      lastActivityAt: TS + 60_000,
+      projection: makeProjection({
+        sessionId: 'sess-files',
+        turns: [
+          makeTurn({
+            userPrompt: PROMPT,
+            actionCount: 8,
+            verifyPassCount: 1,
+            touchedFiles: [
+              '/Users/dev/agent-pulse/scripts/build-app.sh',
+              '/Users/dev/agent-pulse/macos/AgentPulse/AgentLogoView.swift',
+              '/Users/dev/agent-pulse/src/domain/work-wave.ts',
+              '/Users/dev/agent-pulse/tests/domain/work-wave.test.ts',
+            ],
+          }),
+        ],
+      }),
+    });
+
+    const wave = buildWorkspaceSummaries([session])[0]!.waves[0]!;
+    expect(wave.hasAiNarrative).toBe(false);
+    expect(wave.title).toBe('');
+    expect(wave.summary).toBe('改动 build-app.sh、AgentLogoView.swift 等 4 文件 · 验证通过 1 次');
+    expect(wave.summary).not.toContain(PROMPT);
+  });
+
+  it('只读了文件没有改动：摘要说「阅读 N 个文件 · 共 M 次动作」', () => {
+    const session = makeSession({
+      sessionId: 'sess-read',
+      lastActivityAt: TS + 60_000,
+      projection: makeProjection({
+        sessionId: 'sess-read',
+        turns: [
+          makeTurn({
+            userPrompt: PROMPT,
+            actionCount: 5,
+            mutationCount: 0,
+            verifyPassCount: 0,
+            touchedFiles: [],
+            inspectedFiles: ['/p/src/a.ts', '/p/src/b.ts', '/p/src/c.ts'],
+          }),
+        ],
+      }),
+    });
+
+    const wave = buildWorkspaceSummaries([session])[0]!.waves[0]!;
+    expect(wave.summary).toBe('阅读 3 个文件 · 共 5 次动作');
+  });
+
+  it('进行中且还没有 assistant_note：摘要报进行中状态，不复读 userPrompt', () => {
+    const running = makeSession({
+      sessionId: 'sess-running',
+      liveState: 'executing_tool',
+      lastActivityAt: TS + 60_000,
+      projection: makeProjection({
+        sessionId: 'sess-running',
+        lifecycleState: 'executing_tool',
+        turns: [
+          makeTurn({
+            userPrompt: PROMPT,
+            endedAt: undefined,
+            isRunning: true,
+            actionCount: 5,
+            touchedFiles: [],
+            inspectedFiles: [],
+          }),
+        ],
+      }),
+    });
+
+    const wave = buildWorkspaceSummaries([running])[0]!.waves[0]!;
+    expect(wave.isRunning).toBe(true);
+    expect(wave.hasAiNarrative).toBe(false);
+    expect(wave.title).toBe('');
+    expect(wave.summary).toBe('进行中 · 已执行 5 次动作');
+
+    const runningWithEdits = makeSession({
+      sessionId: 'sess-running-edits',
+      liveState: 'executing_tool',
+      lastActivityAt: TS + 60_000,
+      projection: makeProjection({
+        sessionId: 'sess-running-edits',
+        lifecycleState: 'executing_tool',
+        turns: [
+          makeTurn({
+            userPrompt: PROMPT,
+            endedAt: undefined,
+            isRunning: true,
+            touchedFiles: ['/p/scripts/build-app.sh', '/p/src/b.ts', '/p/src/c.ts'],
+          }),
+        ],
+      }),
+    });
+
+    const editsWave = buildWorkspaceSummaries([runningWithEdits])[0]!.waves[0]!;
+    expect(editsWave.summary).toBe('进行中 · 已改动 build-app.sh、b.ts 等 3 文件');
+  });
+
+  it('有 AI 叙事的单轮卡片：hasAiNarrative=true，标题/摘要用 stageTitle 与 whatChanged', () => {
+    const session = makeSession({
+      sessionId: 'sess-ai',
+      lastActivityAt: TS + 60_000,
+      projection: makeProjection({
+        sessionId: 'sess-ai',
+        turns: [makeTurn({ id: 'turn-1', userPrompt: PROMPT })],
+        annotations: [
+          makeAnnotation({
+            targetTurnId: 'turn-1',
+            stageTitle: '弹窗位置回滚',
+            whatChanged: '改回居中弹窗并还原样式',
+          }),
+        ],
+      }),
+    });
+
+    const workspace = buildWorkspaceSummaries([session])[0]!;
+    const wave = workspace.waves[0]!;
+    expect(wave.hasAiNarrative).toBe(true);
+    expect(wave.title).toBe('弹窗位置回滚');
+    expect(wave.summary).toBe('改回居中弹窗并还原样式');
+    expect(workspace.headline).toBe('弹窗位置回滚');
+  });
+});
+
+describe('summarizeAssistantNote', () => {
+  it('把 Markdown 链接还原成文本，剥粗体 / 行内代码', () => {
+    const raw =
+      '**完成**：见 [build-app.sh](file:///Users/dev/agent-pulse/scripts/build-app.sh) 与 [验证日志](https://ci.example.com/1)';
+    expect(summarizeAssistantNote(raw)).toBe('完成：见 build-app.sh 与 验证日志');
+  });
+
+  it('剔除标题井号 / 分割线 / 代码围栏行，取前 2 行人话用「；」衔接', () => {
+    const raw = ['### 结论', '---', '```bash', '```', '- **已重新签名**', '- `mcak dev` 已上屏'].join('\n');
+    expect(summarizeAssistantNote(raw)).toBe('结论；已重新签名');
+  });
+
+  it('去掉列表项前缀，并只为 1~2 行有效内容', () => {
+    expect(summarizeAssistantNote('1. 修好弹窗位置\n2. 补完回归验证\n3. 第三行不该出现')).toBe(
+      '修好弹窗位置；补完回归验证',
+    );
+  });
+
+  it('没有有效内容返回空串，超长截到 110 字以内', () => {
+    expect(summarizeAssistantNote('')).toBe('');
+    expect(summarizeAssistantNote('   \n\n---\n   ')).toBe('');
+    const long = summarizeAssistantNote('改'.repeat(300));
+    expect(long.length).toBeLessThanOrEqual(110);
+  });
+});
+
+describe('buildWorkspaceSummaries · 独立 Pi 不与主控波次混在一起', () => {
+  it('同工作区既有 AGY 调度波次，又有独立 Pi 会话：各自成波次，独立 Pi 不被吞并', () => {
+    const loneStart = TS + 3 * 60 * 60 * 1000;
+    const sessions: WorkWaveSessionInput[] = [
+      makeAgySession({
+        lastActivityAt: TS + 600_000,
+        projection: makeProjection({
+          sessionId: 'agy-main',
+          agentType: AGY,
+          turns: [
+            makeTurn({
+              id: 'agy-t1',
+              turnIndex: 0,
+              startedAt: TS,
+              endedAt: TS + 600_000,
+              actionCount: 4,
+              userPrompt: '派两个 worker 并行推进',
+            }),
+          ],
+        }),
+      }),
+      makePiSession('pi-child-a', { startedAt: TS + 30_000, endedAt: TS + 300_000 }),
+      makePiSession('pi-child-b', { startedAt: TS + 60_000, endedAt: TS + 320_000 }),
+      makePiSession('lone-pi', {
+        startedAt: loneStart,
+        endedAt: loneStart + 300_000,
+        userPrompt: '我自己单独改一个别的模块',
+      }),
+    ];
+
+    const workspace = buildWorkspaceSummaries(sessions)[0]!;
+    expect(workspace.waves).toHaveLength(2);
+
+    const orchestrated = workspace.waves.find(
+      (wave) => wave.orchestratorAgentType !== undefined,
+    );
+    expect(orchestrated).toBeDefined();
+    expect(orchestrated!.primarySessionId).toBe('agy-main');
+    expect(orchestrated!.totalWorkerCount).toBe(2);
+    expect(
+      orchestrated!.workers
+        .filter((worker) => worker.role === 'worker')
+        .map((worker) => worker.sessionId)
+        .sort(),
+    ).toEqual(['pi-child-a', 'pi-child-b']);
+
+    const loneWaves = workspace.waves.filter(
+      (wave) => wave.primarySessionId === 'lone-pi',
+    );
+    expect(loneWaves).toHaveLength(1);
+    const lone = loneWaves[0]!;
+    expect(lone.mode).toBe('single_turn');
+    expect(lone.orchestratorAgentType).toBeUndefined();
+    expect(lone.agentTypes).toEqual(['pi']);
+    expect(lone.workers.map((worker) => worker.role)).toEqual([undefined]);
+    expect(workspace.activeWorkerCount).toBe(0);
+  });
+});
+
+describe('cleanPromptText · 编排器元信息块', () => {
+  it('剥掉 <CONTEXT_SUMMARY> / <ADDITIONAL_METADATA>，只留 <USER_REQUEST> 里的人类原话', () => {
+    const raw = `<CONTEXT_SUMMARY>previous turns: 一堆历史</CONTEXT_SUMMARY>
+<ADDITIONAL_METADATA>agent: antigravity; workspace: /Users/dev/agent-pulse</ADDITIONAL_METADATA>
+<USER_REQUEST>把退改弹窗改成底部弹出</USER_REQUEST>`;
+    expect(cleanPromptText(raw)).toBe('把退改弹窗改成底部弹出');
+  });
+
+  it('未闭合的元信息块不把半截机器上下文漏到标题上', () => {
+    const raw = '<USER_REQUEST>修一下盾牌图标</USER_REQUEST>\n<CONTEXT_SUMMARY>\n被截断的历史';
+    expect(cleanPromptText(raw)).toBe('修一下盾牌图标');
+  });
+
+  it('整条只剩元信息时返回空串（卡片回落到 headline 兜底）', () => {
+    expect(cleanPromptText('<ADDITIONAL_METADATA>only metadata</ADDITIONAL_METADATA>')).toBe('');
+  });
+
+  it('主控波次封面展示净化后的 AGY 中文原话', () => {
+    const sessions: WorkWaveSessionInput[] = [
+      makeAgySession({
+        lastActivityAt: TS + 600_000,
+        projection: makeProjection({
+          sessionId: 'agy-main',
+          agentType: AGY,
+          turns: [
+            makeTurn({
+              id: 'agy-t1',
+              turnIndex: 0,
+              startedAt: TS,
+              endedAt: TS + 600_000,
+              actionCount: 3,
+              userPrompt:
+                '<CONTEXT_SUMMARY>历史上下文</CONTEXT_SUMMARY>\n<USER_REQUEST>把工作区封面换成 Gemini 品牌</USER_REQUEST>',
+            }),
+          ],
+        }),
+      }),
+      makePiSession('pi-brand', { startedAt: TS + 60_000, endedAt: TS + 300_000 }),
+    ];
+
+    const wave = buildWorkspaceSummaries(sessions)[0]!.waves[0]!;
+    expect(wave.userPrompt).toBe('把工作区封面换成 Gemini 品牌');
+    expect(wave.title).toBe('把工作区封面换成 Gemini 品牌');
+    expect(wave.title).not.toContain('CONTEXT_SUMMARY');
+  });
+});
+
+// ============================================================================
+// 0 Token 关键节点时间线 / 符号级代码改动 / subagent / 主动告警横幅
+// ============================================================================
+
+function makeAlert(overrides: Partial<RuleAlert> & { code: RuleAlertCode }): RuleAlert {
+  return {
+    id: `alert-${overrides.code}`,
+    severity: 'alert',
+    episodeId: 'ep-1',
+    title: '告警',
+    detail: '告警详情',
+    factIds: [],
+    metricValue: 3,
+    threshold: 1,
+    detectedAt: TS,
+    ...overrides,
+  };
+}
+
+type LifecycleInput = Extract<LifecycleState, 'idle' | 'executing_tool' | 'thinking' | 'waiting_user' | 'stalled'>;
+
+interface EditStats {
+  readonly addedLines: number;
+  readonly removedLines: number;
+  readonly symbols?: readonly string[];
+}
+
+interface FinishOptions {
+  readonly isError?: boolean;
+  readonly errorSummary?: string;
+  readonly errorFingerprint?: string;
+  readonly outputSummary?: string;
+  readonly durationMs?: number;
+}
+
+interface SubagentOptions {
+  readonly outputSummary?: string;
+  readonly isError?: boolean;
+  readonly finish?: boolean;
+}
+
+/** Layer 1 事实构造器：只造领域事实，不碰适配器。 */
+class FactTimelineBuilder {
+  readonly facts: FactEvent[] = [];
+  private t = 10_000;
+  private n = 0;
+  private callSeq = 0;
+
+  private nextId(): string {
+    this.n += 1;
+    return `tf${this.n}`;
+  }
+
+  private nextTs(): number {
+    this.t += 1_000;
+    return this.t;
+  }
+
+  prompt(text: string): this {
+    this.facts.push({
+      id: this.nextId(),
+      parentId: null,
+      ts: this.nextTs(),
+      kind: 'user_prompt',
+      text,
+    });
+    return this;
+  }
+
+  lifecycle(state: LifecycleInput): this {
+    this.facts.push({ id: this.nextId(), parentId: null, ts: this.nextTs(), kind: 'lifecycle', state });
+    return this;
+  }
+
+  private start(options: {
+    tool: string;
+    category: ActionCategory;
+    targetPath?: string;
+    command?: string;
+    addedLines?: number;
+    removedLines?: number;
+    changedSymbols?: readonly string[];
+    subagentName?: string;
+    subagentTask?: string;
+    subagentId?: string;
+  }): string {
+    this.callSeq += 1;
+    const callId = `call-${this.callSeq}`;
+    this.facts.push({
+      id: this.nextId(),
+      parentId: null,
+      ts: this.nextTs(),
+      kind: 'action_started',
+      callId,
+      ...options,
+    });
+    return callId;
+  }
+
+  private finish(callId: string, tool: string, options?: FinishOptions): this {
+    this.facts.push({
+      id: this.nextId(),
+      parentId: null,
+      ts: this.nextTs(),
+      kind: 'action_finished',
+      callId,
+      tool,
+      isError: options?.isError ?? false,
+      ...(options?.errorSummary === undefined ? {} : { errorSummary: options.errorSummary }),
+      ...(options?.errorFingerprint === undefined
+        ? {}
+        : { errorFingerprint: options.errorFingerprint }),
+      ...(options?.outputSummary === undefined ? {} : { outputSummary: options.outputSummary }),
+      ...(options?.durationMs === undefined ? {} : { durationMs: options.durationMs }),
+    });
+    return this;
+  }
+
+  edit(targetPath: string, stats: EditStats): this {
+    const callId = this.start({
+      tool: 'edit',
+      category: 'mutate',
+      targetPath,
+      addedLines: stats.addedLines,
+      removedLines: stats.removedLines,
+      ...(stats.symbols === undefined ? {} : { changedSymbols: stats.symbols }),
+    });
+    return this.finish(callId, 'edit', { durationMs: 120 });
+  }
+
+  verify(command: string, options?: FinishOptions): this {
+    const callId = this.start({ tool: 'bash', category: 'verify', command });
+    return this.finish(callId, 'bash', options);
+  }
+
+  runningVerify(command: string): this {
+    this.start({ tool: 'bash', category: 'verify', command });
+    return this;
+  }
+
+  subagent(name: string, task: string, options?: SubagentOptions): this {
+    this.callSeq += 1;
+    const subagentId = `sa-${this.callSeq}`;
+    const callId = this.start({
+      tool: 'subagent',
+      category: 'other',
+      subagentName: name,
+      subagentTask: task,
+      subagentId,
+    });
+    if (options?.finish === false) {
+      return this;
+    }
+    return this.finish(callId, 'subagent', {
+      ...(options?.isError === undefined ? {} : { isError: options.isError }),
+      ...(options?.outputSummary === undefined ? {} : { outputSummary: options.outputSummary }),
+    });
+  }
+
+  inspect(targetPath: string): this {
+    const callId = this.start({ tool: 'read', category: 'inspect', targetPath });
+    return this.finish(callId, 'read');
+  }
+}
+
+function projectTurns(
+  facts: readonly FactEvent[],
+  lifecycleState: LifecycleState = 'idle',
+): TurnProjection[] {
+  const projector = new EpisodeProjector();
+  for (const fact of facts) {
+    projector.apply(fact);
+  }
+  const current = projector.getCurrentEpisode();
+  const episodes = [...projector.getEpisodes(), ...(current === undefined ? [] : [current])];
+  return buildTurnProjections(episodes, projector.getTurnPrompts(), [], lifecycleState, { facts });
+}
+
+describe('buildTurnProjections · 0 Token 细节投影', () => {
+  it('按文件聚合增删行数与符号、过滤 /tmp 截图，连续报错折叠 count', () => {
+    const builder = new FactTimelineBuilder();
+    builder.prompt('把波次聚合改完');
+    builder.edit('src/domain/work-wave.ts', {
+      addedLines: 10,
+      removedLines: 2,
+      symbols: ['buildParallelWave'],
+    });
+    // 临时截图：必须完全排除在 codeChanges / timeline 之外。
+    builder.edit('/tmp/h1_ov.png', { addedLines: 400, removedLines: 0 });
+    builder.edit('src/domain/work-wave.ts', {
+      addedLines: 3,
+      removedLines: 0,
+      symbols: ['mergeTimelines'],
+    });
+    const failure = {
+      isError: true,
+      errorSummary: 'TS2339: Property x does not exist',
+      errorFingerprint: 'property <n> does not exist',
+    } as const;
+    builder.verify('cd /Users/dev/agentBuild && npm test', failure);
+    builder.verify('npm test', failure);
+    builder.verify('npm test', failure);
+    builder.subagent('reviewer', '审查领域层实现');
+    builder.lifecycle('idle');
+
+    const turns = projectTurns(builder.facts);
+    expect(turns).toHaveLength(1);
+    const turn = turns[0]!;
+    expect(turn.isRunning).toBe(false);
+
+    // 代码改动：只留项目文件，两次编辑合并成 +13/-2 且符号去重合并。
+    expect(turn.codeChanges).toHaveLength(1);
+    const change = turn.codeChanges![0]!;
+    expect(change.path).toBe('src/domain/work-wave.ts');
+    expect(change.addedLines).toBe(13);
+    expect(change.removedLines).toBe(2);
+    expect(change.editCount).toBe(2);
+    expect(change.symbols).toEqual(['buildParallelWave', 'mergeTimelines']);
+
+    // 时间线：相邻同文件编辑折叠 count=2；三次同样报错折叠 count=3；子任务一条。
+    const timeline = turn.timeline ?? [];
+    expect(timeline.map((step) => step.kind)).toEqual(['edit', 'verify', 'subagent']);
+    const edit = timeline[0]!;
+    expect(edit.label).toBe('修改 work-wave.ts (+13/-2)');
+    expect(edit.detail).toBe('buildParallelWave, mergeTimelines');
+    expect(edit.count).toBe(2);
+    const verify = timeline[1]!;
+    expect(verify.label).toBe('npm test');
+    expect(verify.status).toBe('fail');
+    expect(verify.count).toBe(3);
+    expect(verify.detail).toContain('TS2339');
+    const subagentStep = timeline[2]!;
+    expect(subagentStep.label).toBe('子任务 reviewer');
+    expect(subagentStep.detail).toBe('审查领域层实现');
+
+    // 本轮已结束：subagent 绝不留假进行中。
+    expect(turn.subagents).toHaveLength(1);
+    expect(turn.subagents![0]!.name).toBe('reviewer');
+    expect(turn.subagents![0]!.status).toBe('done');
+    expect(turn.currentStepLabel).toBeUndefined();
+  });
+
+  it('运行中的验证动作留在最后一条，并写入 currentStepStartedAt / currentStepLabel', () => {
+    const builder = new FactTimelineBuilder();
+    builder.prompt('跑一下测试');
+    builder.edit('src/domain/work-wave.ts', { addedLines: 1, removedLines: 0 });
+    builder.runningVerify('npm test');
+
+    const turn = projectTurns(builder.facts, 'executing_tool')[0]!;
+    expect(turn.isRunning).toBe(true);
+    const timeline = turn.timeline ?? [];
+    expect(timeline).toHaveLength(2);
+    expect(timeline[1]!.status).toBe('running');
+    expect(timeline[1]!.label).toBe('正在运行 npm test');
+    expect(turn.currentStepLabel).toBe('正在运行 npm test');
+    expect(turn.currentStepStartedAt).toBe(timeline[1]!.ts);
+  });
+
+  it('运行中但没有未完成工具调用时，当前步骤标为「思考与规划中」', () => {
+    const builder = new FactTimelineBuilder();
+    builder.prompt('先想清楚再改');
+    builder.edit('src/domain/work-wave.ts', { addedLines: 1, removedLines: 0 });
+    builder.lifecycle('executing_tool');
+
+    const turn = projectTurns(builder.facts, 'executing_tool')[0]!;
+    expect(turn.isRunning).toBe(true);
+    expect(turn.currentStepLabel).toBe('思考与规划中');
+    const timeline = turn.timeline ?? [];
+    expect(timeline[timeline.length - 1]!.status).toBe('running');
+    expect(typeof turn.currentStepStartedAt).toBe('number');
+  });
+
+  it('异步 subagent 启动回执保持 running，读回产物或本轮结束才收敛为 done', () => {
+    const asyncLaunch = 'subagent started in background, id: 12345';
+
+    const runningBuilder = new FactTimelineBuilder();
+    runningBuilder.prompt('派个子任务');
+    runningBuilder.subagent('reviewer', '审查领域层', { outputSummary: asyncLaunch });
+    runningBuilder.lifecycle('executing_tool');
+    const runningTurn = projectTurns(runningBuilder.facts, 'executing_tool')[0]!;
+    expect(runningTurn.subagents![0]!.status).toBe('running');
+
+    const artifactBuilder = new FactTimelineBuilder();
+    artifactBuilder.prompt('派个子任务');
+    artifactBuilder.subagent('reviewer', '审查领域层', { outputSummary: asyncLaunch });
+    artifactBuilder.inspect('/Users/dev/agentBuild/.subagent-artifacts/abc.txt');
+    artifactBuilder.lifecycle('executing_tool');
+    const artifactTurn = projectTurns(artifactBuilder.facts, 'executing_tool')[0]!;
+    expect(artifactTurn.subagents![0]!.status).toBe('done');
+
+    const doneBuilder = new FactTimelineBuilder();
+    doneBuilder.prompt('派个子任务');
+    doneBuilder.subagent('reviewer', '审查领域层', { outputSummary: asyncLaunch });
+    doneBuilder.lifecycle('idle');
+    const doneTurn = projectTurns(doneBuilder.facts)[0]!;
+    expect(doneTurn.subagents![0]!.status).toBe('done');
+  });
+  it('纯探索轮次至少保留一条具体阅读节点，且时间线最多 6 条', () => {
+    const inspectOnly = new FactTimelineBuilder();
+    inspectOnly.prompt('先看看代码');
+    inspectOnly.inspect('src/domain/work-wave.ts');
+    inspectOnly.lifecycle('idle');
+    const onlyTurn = projectTurns(inspectOnly.facts)[0]!;
+    expect(onlyTurn.timeline).toHaveLength(1);
+    expect(onlyTurn.timeline![0]!.label).toBe('阅读 work-wave.ts');
+
+    const many = new FactTimelineBuilder();
+    many.prompt('连续改很多文件');
+    for (let index = 0; index < 9; index += 1) {
+      many.edit(`src/file-${index}.ts`, { addedLines: index + 1, removedLines: 0 });
+    }
+    many.lifecycle('idle');
+    const manyTurn = projectTurns(many.facts)[0]!;
+    expect(manyTurn.timeline).toHaveLength(6);
+    // 只留最新 6 条（file-3 .. file-8）。
+    expect(manyTurn.timeline![0]!.label).toBe('修改 file-3.ts (+4/-0)');
+    expect(manyTurn.timeline![5]!.label).toBe('修改 file-8.ts (+9/-0)');
+  });
+});
+
+describe('buildWorkspaceSummaries · 关键节点 / 代码改动透传与告警横幅', () => {
+  const TIMELINE = [
+    {
+      id: 's1',
+      ts: TS,
+      kind: 'edit' as const,
+      label: '修改 work-wave.ts (+10/-2)',
+      detail: 'buildParallelWave',
+      status: 'ok' as const,
+      count: 2,
+    },
+    {
+      id: 's2',
+      ts: TS + 1_000,
+      kind: 'verify' as const,
+      label: 'npm test',
+      detail: 'TS2339: Property x does not exist',
+      status: 'fail' as const,
+      count: 3,
+    },
+  ];
+
+  function makeLiveSession(overrides: Partial<WorkWaveSessionInput> = {}, turnOverrides: Partial<TurnProjection> = {}) {
+    return makeSession({
+      sessionId: 'sess-live',
+      liveState: 'executing_tool',
+      lastActivityAt: TS + 120_000,
+      ...overrides,
+      projection: makeProjection({
+        sessionId: 'sess-live',
+        lifecycleState: 'executing_tool',
+        ...(overrides.projection ?? {}),
+        turns: [
+          makeTurn({
+            userPrompt: '把波次卡片换成关键节点流',
+            isRunning: true,
+            endedAt: undefined,
+            timeline: TIMELINE,
+            codeChanges: [
+              {
+                path: 'src/domain/work-wave.ts',
+                addedLines: 10,
+                removedLines: 2,
+                symbols: ['buildParallelWave'],
+                editCount: 2,
+              },
+              {
+                path: '/tmp/h1_ov.png',
+                addedLines: 400,
+                removedLines: 0,
+                symbols: [],
+                editCount: 1,
+              },
+            ],
+            subagents: [
+              {
+                id: 'sa-1',
+                name: 'reviewer',
+                taskSnippet: '审查领域层',
+                status: 'running',
+                startedAt: TS + 2_000,
+              },
+            ],
+            currentStepStartedAt: TS + 2_000,
+            currentStepLabel: '正在等待子任务 reviewer',
+            touchedFiles: ['src/domain/work-wave.ts', '/tmp/h1_ov.png'],
+            inspectedFiles: ['src/domain/types.ts', '/var/folders/xy/T/a.png'],
+            ...turnOverrides,
+          }),
+        ],
+      }),
+    });
+  }
+
+  it('单轮卡片透传 timeline / codeChanges / subagents / 当前步骤，并过滤噪音文件', () => {
+    const workspace = buildWorkspaceSummaries([makeLiveSession()])[0]!;
+    const wave = workspace.waves[0]!;
+
+    expect(wave.timeline).toEqual(TIMELINE);
+    expect(wave.codeChanges).toHaveLength(1);
+    expect(wave.codeChanges![0]!.path).toBe('src/domain/work-wave.ts');
+    expect(wave.codeChanges![0]!.addedLines).toBe(10);
+    expect(wave.subagents).toHaveLength(1);
+    expect(wave.subagents![0]!.status).toBe('running');
+    expect(wave.currentStepLabel).toBe('正在等待子任务 reviewer');
+    expect(wave.currentStepStartedAt).toBe(TS + 2_000);
+    // 临时截图 / 缓存不污染文件展开列表。
+    expect(wave.touchedFiles).toEqual(['src/domain/work-wave.ts']);
+    expect(wave.inspectedFiles).toEqual(['src/domain/types.ts']);
+    expect(wave.activeAlertBanner).toBeUndefined();
+  });
+
+  it('未解决红色 error_loop 生成一句极简横幅，并冒泡到工作区', () => {
+    const session = makeLiveSession(
+      {
+        projection: makeProjection({
+          sessionId: 'sess-live',
+          lifecycleState: 'executing_tool',
+          alerts: [
+            makeAlert({
+              code: 'error_loop',
+              metricValue: 3,
+              detail: '同一错误指纹连续出现 3 次',
+            }),
+          ],
+        }),
+      },
+      { episodeIds: ['ep-1'] },
+    );
+
+    const workspace = buildWorkspaceSummaries([session])[0]!;
+    const wave = workspace.waves[0]!;
+    expect(wave.activeAlertBanner).toBe('连续报错 3 次：TS2339: Property x does not exist');
+    expect(workspace.activeAlertBanner).toBe(wave.activeAlertBanner);
+  });
+
+  it('启发式告警（file_churn / duplicate_read / scope_drift / unverified_mutation_streak）全部静默', () => {
+    const heuristics = [
+      'file_churn',
+      'duplicate_read',
+      'scope_drift',
+      'unverified_mutation_streak',
+    ] as const;
+    for (const code of heuristics) {
+      const session = makeLiveSession(
+        {
+          projection: makeProjection({
+            sessionId: 'sess-live',
+            lifecycleState: 'executing_tool',
+            alerts: [makeAlert({ code, metricValue: 10 })],
+          }),
+        },
+        { episodeIds: ['ep-1'], activeAlertCount: 1 },
+      );
+
+      const workspace = buildWorkspaceSummaries([session])[0]!;
+      const wave = workspace.waves[0]!;
+      // 不亮灯、不冒泡、不弹纠偏卡。
+      expect(wave.activeAlertBanner).toBeUndefined();
+      expect(workspace.activeAlertBanner).toBeUndefined();
+      expect(wave.steeringGuidance).toBeUndefined();
+      expect(workspace.steeringGuidance).toBeUndefined();
+      expect(wave.health).toBe('healthy');
+      expect(workspace.health).toBe('healthy');
+    }
+  });
+
+  it('等待用户确认优先于红色告警', () => {
+    const session = makeLiveSession(
+      {
+        liveState: 'waiting_user',
+        projection: makeProjection({
+          sessionId: 'sess-live',
+          lifecycleState: 'waiting_user',
+          alerts: [makeAlert({ code: 'unverified_mutation_streak', metricValue: 4 })],
+        }),
+      },
+      { episodeIds: ['ep-1'] },
+    );
+
+    const wave = buildWorkspaceSummaries([session])[0]!.waves[0]!;
+    expect(wave.activeAlertBanner).toBe('等待你确认操作');
+  });
+
+  it('stalled 时主动冒泡「可能已卡住」', () => {
+    const session = makeLiveSession({
+      liveState: 'stalled',
+      projection: makeProjection({ sessionId: 'sess-live', lifecycleState: 'stalled' }),
+    });
+
+    const workspace = buildWorkspaceSummaries([session])[0]!;
+    const wave = workspace.waves[0]!;
+    expect(wave.activeAlertBanner).toBe('当前步骤「正在等待子任务 reviewer」长时间无响应');
+    expect(workspace.activeAlertBanner).toBe(wave.activeAlertBanner);
+  });
+
+  it('并行波次按 ts 合并时间线、按文件合并改动、合并 subagent', () => {
+    const first = makeSession({
+      sessionId: 'worker-a',
+      liveState: 'executing_tool',
+      lastActivityAt: TS + 120_000,
+      projection: makeProjection({
+        sessionId: 'worker-a',
+        lifecycleState: 'executing_tool',
+        turns: [
+          makeTurn({
+            id: 'turn-1',
+            isRunning: true,
+            endedAt: undefined,
+            timeline: [
+              { id: 'a1', ts: TS, kind: 'edit', label: '修改 a.ts (+1/-0)', status: 'ok' },
+            ],
+            codeChanges: [
+              { path: 'src/a.ts', addedLines: 1, removedLines: 0, symbols: ['a'], editCount: 1 },
+              { path: '/tmp/shot.png', addedLines: 9, removedLines: 0, symbols: [], editCount: 1 },
+            ],
+            subagents: [
+              { id: 'sa-a', name: 'scout', taskSnippet: '探路', status: 'running', startedAt: TS },
+            ],
+            currentStepStartedAt: TS + 1_000,
+            currentStepLabel: '正在修改 a.ts',
+          }),
+        ],
+      }),
+    });
+    const second = makeSession({
+      sessionId: 'worker-b',
+      liveState: 'executing_tool',
+      lastActivityAt: TS + 150_000,
+      projection: makeProjection({
+        sessionId: 'worker-b',
+        lifecycleState: 'executing_tool',
+        turns: [
+          makeTurn({
+            id: 'turn-1',
+            isRunning: true,
+            endedAt: undefined,
+            timeline: [
+              { id: 'b1', ts: TS + 30_000, kind: 'verify', label: 'vitest', status: 'ok' },
+            ],
+            codeChanges: [
+              { path: 'src/a.ts', addedLines: 2, removedLines: 0, symbols: ['b'], editCount: 1 },
+            ],
+            subagents: [
+              { id: 'sa-b', name: 'reviewer', taskSnippet: '审查', status: 'done', startedAt: TS + 2_000 },
+            ],
+            currentStepStartedAt: TS + 40_000,
+            currentStepLabel: '正在运行 vitest',
+          }),
+        ],
+      }),
+    });
+
+    const workspace = buildWorkspaceSummaries([first, second])[0]!;
+    const wave = workspace.waves[0]!;
+    expect(wave.mode).toBe('parallel_wave');
+    expect(wave.timeline!.map((step) => step.label)).toEqual([
+      '修改 a.ts (+1/-0)',
+      'vitest',
+    ]);
+    // 合并后 id 前缀会话，避免跨会话 React key 冲突。
+    expect(wave.timeline![0]!.id).toContain('worker-a');
+    expect(wave.codeChanges).toHaveLength(1);
+    expect(wave.codeChanges![0]).toMatchObject({
+      path: 'src/a.ts',
+      addedLines: 3,
+      removedLines: 0,
+      editCount: 2,
+      symbols: ['a', 'b'],
+    });
+    expect(wave.subagents!.map((activity) => activity.name).sort()).toEqual(['reviewer', 'scout']);
+    // 当前步骤取开始时间更晚的那个 worker。
+    expect(wave.currentStepLabel).toBe('正在运行 vitest');
+  });
+
+  it('主从协作波次 userPrompt 永远有值且干净，不泄漏机器上下文', () => {
+    const agy = makeAgySession({
+      headline: '',
+      lastActivityAt: TS + 600_000,
+      projection: makeProjection({
+        sessionId: 'agy-main',
+        agentType: AGY,
+        turns: [
+          makeTurn({
+            id: 'agy-t1',
+            turnIndex: 0,
+            startedAt: TS,
+            endedAt: TS + 600_000,
+            actionCount: 2,
+            userPrompt: '<CONTEXT_SUMMARY>一堆历史</CONTEXT_SUMMARY>',
+          }),
+        ],
+      }),
+    });
+
+    const wave = buildWorkspaceSummaries([agy, makePiSession('pi-solo', { startedAt: TS + 60_000, endedAt: TS + 300_000 })])[0]!.waves[0]!;
+    expect(wave.mode).toBe('parallel_wave');
+    expect(wave.userPrompt.length).toBeGreaterThan(0);
+    expect(wave.userPrompt).not.toContain('CONTEXT_SUMMARY');
+  });
+});
+
+// ============================================================================
+// v0.8 焦点减噪：告警/纠偏只绑「当前运行中的这一轮」
+// ============================================================================
+
+const LIVE_FAIL_TIMELINE: readonly TurnTimelineStep[] = [
+  {
+    id: 'live-1',
+    ts: TS + 1_000,
+    kind: 'verify',
+    label: 'npm test',
+    detail: 'TS2339: Property x does not exist',
+    status: 'fail',
+    count: 3,
+  },
+];
+
+describe('buildWorkspaceSummaries · v0.8 焦点减噪（纠偏卡只绑当前运行轮次）', () => {
+  function runningSession(
+    alerts: readonly RuleAlert[],
+    liveState: LifecycleState = 'executing_tool',
+    turnOverrides: Partial<TurnProjection> = {},
+    projectionOverrides: Partial<SessionProjection> = {},
+  ): WorkWaveSessionInput {
+    return makeSession({
+      sessionId: 'sess-live',
+      liveState,
+      lastActivityAt: TS + 120_000,
+      projection: makeProjection({
+        sessionId: 'sess-live',
+        lifecycleState: liveState,
+        alerts,
+        ...projectionOverrides,
+        turns: [
+          makeTurn({
+            userPrompt: '把波次卡片换成关键节点流',
+            isRunning: true,
+            endedAt: undefined,
+            episodeIds: ['ep-1'],
+            timeline: LIVE_FAIL_TIMELINE,
+            currentStepStartedAt: TS + 2_000,
+            currentStepLabel: '正在等待子任务 reviewer',
+            ...turnOverrides,
+          }),
+        ],
+      }),
+    });
+  }
+
+  it('运行轮次命中未解决 error_loop：给针对本轮的重试导向纠偏卡', () => {
+    const session = runningSession([makeAlert({ code: 'error_loop', metricValue: 3 })]);
+
+    const workspace = buildWorkspaceSummaries([session])[0]!;
+    const wave = workspace.waves[0]!;
+    expect(wave.isRunning).toBe(true);
+    expect(wave.health).toBe('alert');
+    expect(wave.workers[0]!.steeringGuidance).toEqual(wave.steeringGuidance);
+
+    const guidance = wave.steeringGuidance;
+    expect(guidance?.decision).toBe('intervene');
+    expect(guidance?.headline).toBe('同一报错连续重试 3 次');
+    expect(guidance?.detail).toContain('TS2339: Property x does not exist');
+    expect(guidance?.steeringPrompt).toContain('不要再按原思路重试');
+    expect(guidance?.alertCodes).toEqual(['error_loop']);
+    expect(wave.activeAlertBanner).toBe('连续报错 3 次：TS2339: Property x does not exist');
+    expect(workspace.steeringGuidance).toEqual(guidance);
+  });
+
+  it('stalled：纠偏卡点名卡住的步骤，并给「汇报进度 / 中止卡住命令」指令', () => {
+    const session = runningSession([], 'stalled');
+
+    const wave = buildWorkspaceSummaries([session])[0]!.waves[0]!;
+    expect(wave.steeringGuidance?.headline).toBe('当前步骤长时间无响应');
+    expect(wave.steeringGuidance?.detail).toContain('正在等待子任务 reviewer');
+    expect(wave.steeringGuidance?.steeringPrompt).toContain('中止');
+    expect(wave.activeAlertBanner).toBe('当前步骤「正在等待子任务 reviewer」长时间无响应');
+  });
+
+  it('waiting_user：纠偏卡提示切回终端 / 对话确认', () => {
+    const session = runningSession([], 'waiting_user');
+
+    const wave = buildWorkspaceSummaries([session])[0]!.waves[0]!;
+    expect(wave.steeringGuidance?.headline).toBe('等待你确认操作');
+    expect(wave.steeringGuidance?.detail).toContain('确认');
+    expect(wave.activeAlertBanner).toBe('等待你确认操作');
+  });
+
+  it('已结束的波次不挂纠偏卡 / 告警横幅，health 回归 healthy', () => {
+    const session = makeSession({
+      sessionId: 'sess-done',
+      liveState: 'idle',
+      projection: makeProjection({
+        sessionId: 'sess-done',
+        lifecycleState: 'idle',
+        alerts: [makeAlert({ code: 'error_loop' })],
+        turns: [makeTurn({ isRunning: false, timeline: LIVE_FAIL_TIMELINE })],
+      }),
+    });
+
+    const workspace = buildWorkspaceSummaries([session])[0]!;
+    const wave = workspace.waves[0]!;
+    expect(wave.isRunning).toBe(false);
+    expect(wave.steeringGuidance).toBeUndefined();
+    expect(wave.activeAlertBanner).toBeUndefined();
+    expect(wave.health).toBe('healthy');
+    expect(workspace.steeringGuidance).toBeUndefined();
+    expect(workspace.activeAlertBanner).toBeUndefined();
+    expect(workspace.health).toBe('healthy');
+  });
+
+  it('绝不透传整场会话级 steeringGuidance（昨天的告警不能挂到今天这轮）', () => {
+    const session = runningSession(
+      [makeAlert({ code: 'duplicate_read', episodeId: 'ep-13' })],
+      'executing_tool',
+      { episodeIds: ['ep-33'] },
+      {
+        steeringGuidance: {
+          decision: 'intervene',
+          headline: '重复读取同一文件',
+          detail: '第 13 轮里同一处内容被重复读取 5 次',
+          recommendedAction: '观察',
+          alertCodes: ['duplicate_read'],
+        },
+      },
+    );
+
+    const wave = buildWorkspaceSummaries([session])[0]!.waves[0]!;
+    expect(wave.isRunning).toBe(true);
+    expect(wave.steeringGuidance).toBeUndefined();
+    expect(wave.activeAlertBanner).toBeUndefined();
+  });
+});
+
+// ============================================================================
+// v0.8 顶部工作区收口：空目录过滤 / 空闲窗口 / 数量上限
+// ============================================================================
+
+describe('buildWorkspaceSummaries · v0.8 顶部工作区收口', () => {
+  it('filterUnknownWorkspaces 过滤空 cwd 与 unknown 项目，默认不过滤', () => {
+    const known = makeSession({ sessionId: 'known', cwd: CWD, projectName: 'agent-pulse' });
+    const noCwd = makeSession({ sessionId: 'no-cwd', cwd: '   ', projectName: 'unknown' });
+    const unknownName = makeSession({
+      sessionId: 'unknown-name',
+      cwd: '/Users/dev/nowhere',
+      projectName: 'unknown',
+    });
+
+    expect(buildWorkspaceSummaries([known, noCwd, unknownName])).toHaveLength(3);
+    const filtered = buildWorkspaceSummaries([known, noCwd, unknownName], {
+      filterUnknownWorkspaces: true,
+    });
+    expect(filtered).toHaveLength(1);
+    expect(filtered[0]!.id).toBe(CWD);
+  });
+
+  it('空闲窗口外的会话被丢弃，忙碌工作区无论多久都保留', () => {
+    const busyOld = makeSession({
+      sessionId: 'busy-old',
+      cwd: '/w/busy',
+      liveState: 'executing_tool',
+      lastActivityAt: TS,
+    });
+    const idleFresh = makeSession({
+      sessionId: 'idle-fresh',
+      cwd: '/w/fresh',
+      lastActivityAt: TS + 60_000,
+    });
+    const idleStale = makeSession({
+      sessionId: 'idle-stale',
+      cwd: '/w/stale',
+      lastActivityAt: TS + 60_000,
+    });
+
+    const workspaces = buildWorkspaceSummaries([busyOld, idleFresh, idleStale], {
+      nowMs: TS + 3 * 60 * 60 * 1000,
+    });
+    expect(workspaces.map((workspace) => workspace.id)).toEqual(['/w/busy']);
+  });
+
+  it('超过 maxWorkspaces 时按「忙碌优先 → 最近活动降序」截断，忙碌项不裁剪', () => {
+    const sessions = [
+      makeSession({ sessionId: 'b1', cwd: '/w/b1', liveState: 'executing_tool', lastActivityAt: TS + 10 }),
+      makeSession({ sessionId: 'b2', cwd: '/w/b2', liveState: 'thinking', lastActivityAt: TS + 9 }),
+      makeSession({ sessionId: 'i1', cwd: '/w/i1', lastActivityAt: TS + 100 }),
+      makeSession({ sessionId: 'i2', cwd: '/w/i2', lastActivityAt: TS + 90 }),
+      makeSession({ sessionId: 'i3', cwd: '/w/i3', lastActivityAt: TS + 80 }),
+    ];
+
+    const workspaces = buildWorkspaceSummaries(sessions, { nowMs: TS + 1_000, maxWorkspaces: 3 });
+    expect(workspaces.map((workspace) => workspace.id)).toEqual(['/w/b1', '/w/b2', '/w/i1']);
+  });
+
+  it('忙碌工作区超过上限时全部保留（不裁剪忙碌项）', () => {
+    const sessions = [
+      makeSession({ sessionId: 'b1', cwd: '/w/b1', liveState: 'executing_tool', lastActivityAt: TS + 10 }),
+      makeSession({ sessionId: 'b2', cwd: '/w/b2', liveState: 'thinking', lastActivityAt: TS + 9 }),
+      makeSession({ sessionId: 'b3', cwd: '/w/b3', liveState: 'waiting_user', lastActivityAt: TS + 8 }),
+      makeSession({ sessionId: 'i1', cwd: '/w/i1', lastActivityAt: TS + 100 }),
+    ];
+
+    const workspaces = buildWorkspaceSummaries(sessions, { nowMs: TS + 1_000, maxWorkspaces: 2 });
+    expect(workspaces.map((workspace) => workspace.id)).toEqual(['/w/b1', '/w/b2', '/w/b3']);
+  });
+
+  it('全部过期且无忙碌项时保留最新 1 个有效工作区，避免顶部空白', () => {
+    const newer = makeSession({ sessionId: 'stale-new', cwd: '/w/new', lastActivityAt: TS + 200 });
+    const older = makeSession({ sessionId: 'stale-old', cwd: '/w/old', lastActivityAt: TS + 100 });
+
+    const workspaces = buildWorkspaceSummaries([older, newer], {
+      nowMs: TS + 5 * 60 * 60 * 1000,
+    });
+    expect(workspaces).toHaveLength(1);
+    expect(workspaces[0]!.id).toBe('/w/new');
+  });
+});
+
+// ============================================================================
+// v1.0 长任务 0-Token 进度透视（TurnProjection / WorkWave）
+// ============================================================================
+
+describe('buildWorkspaceSummaries · v1.0 liveProgressNote 与 planSteps 透传', () => {
+  it('并行主从波次运行中优先透传主控 liveProgressNote，回退到活跃 worker，结束后隐藏 liveProgressNote 但保留 planSteps', () => {
+    const steps = [
+      { title: '设计接口', status: 'done' as const },
+      { title: '实现核心逻辑', status: 'in_progress' as const },
+      { title: '运行测试', status: 'pending' as const },
+    ];
+    const agyRunning = makeSession({
+      sessionId: 'agy-orch',
+      agentType: 'antigravity',
+      liveState: 'executing_tool',
+      lastActivityAt: TS + 30_000,
+      projection: makeProjection({
+        sessionId: 'agy-orch',
+        agentType: 'antigravity',
+        lifecycleState: 'executing_tool',
+        turns: [
+          makeTurn({
+            id: 'turn-1',
+            startedAt: TS,
+            endedAt: undefined,
+            isRunning: true,
+            liveProgressNote: '主控正在协调两个子任务',
+            planSteps: steps,
+          }),
+        ],
+      }),
+    });
+    const piWorker = makeSession({
+      sessionId: 'pi-worker-1',
+      agentType: 'pi',
+      parentSessionId: 'agy-orch',
+      liveState: 'executing_tool',
+      lastActivityAt: TS + 40_000,
+      projection: makeProjection({
+        sessionId: 'pi-worker-1',
+        agentType: 'pi',
+        lifecycleState: 'executing_tool',
+        turns: [
+          makeTurn({
+            id: 'turn-1',
+            startedAt: TS + 5_000,
+            endedAt: undefined,
+            isRunning: true,
+            liveProgressNote: '子任务正在修改文件',
+          }),
+        ],
+      }),
+    });
+
+    const waveWithOrchNote = buildWorkspaceSummaries([agyRunning, piWorker])[0]!.waves[0]!;
+    expect(waveWithOrchNote.mode).toBe('parallel_wave');
+    expect(waveWithOrchNote.isRunning).toBe(true);
+    expect(waveWithOrchNote.liveProgressNote).toBe('主控正在协调两个子任务');
+    expect(waveWithOrchNote.planSteps).toEqual(steps);
+
+    // 主控没有播报时回退到活跃子任务的 liveProgressNote
+    const agyWithoutNote = {
+      ...agyRunning,
+      projection: {
+        ...agyRunning.projection,
+        turns: [
+          makeTurn({
+            id: 'turn-1',
+            startedAt: TS,
+            endedAt: undefined,
+            isRunning: true,
+            planSteps: steps,
+          }),
+        ],
+      },
+    };
+    const waveFallback = buildWorkspaceSummaries([agyWithoutNote, piWorker])[0]!.waves[0]!;
+    expect(waveFallback.liveProgressNote).toBe('子任务正在修改文件');
+
+    // 波次结束后：不再展示 liveProgressNote，但仍保留 planSteps
+    const agyDone = makeSession({
+      sessionId: 'agy-orch',
+      agentType: 'antigravity',
+      liveState: 'idle',
+      lastActivityAt: TS + 90_000,
+      projection: makeProjection({
+        sessionId: 'agy-orch',
+        agentType: 'antigravity',
+        lifecycleState: 'idle',
+        turns: [
+          makeTurn({
+            id: 'turn-1',
+            startedAt: TS,
+            endedAt: TS + 90_000,
+            isRunning: false,
+            liveProgressNote: '最终总结',
+            planSteps: steps,
+          }),
+        ],
+      }),
+    });
+    const piDone = makeSession({
+      sessionId: 'pi-worker-1',
+      agentType: 'pi',
+      parentSessionId: 'agy-orch',
+      liveState: 'idle',
+      lastActivityAt: TS + 80_000,
+      projection: makeProjection({
+        sessionId: 'pi-worker-1',
+        agentType: 'pi',
+        lifecycleState: 'idle',
+        turns: [
+          makeTurn({
+            id: 'turn-1',
+            startedAt: TS + 5_000,
+            endedAt: TS + 80_000,
+            isRunning: false,
+            liveProgressNote: '子任务完成',
+          }),
+        ],
+      }),
+    });
+    const doneWave = buildWorkspaceSummaries([agyDone, piDone])[0]!.waves[0]!;
+    expect(doneWave.isRunning).toBe(false);
+    expect(doneWave.liveProgressNote).toBeUndefined();
+    expect(doneWave.planSteps).toEqual(steps);
+  });
+});
+
+// ============================================================================
+// v1.1 交付质检单 & 分级护栏集成
+// ============================================================================
+
+describe('buildWorkspaceSummaries · v1.1 交付质检单与分级护栏', () => {
+  it('红灯护栏同时点亮 activeGuardrail（alert）与 activeAlertBanner；黄灯 unverified_burst 仅设 watch 不弹出横幅', () => {
+    const redSession = makeSession({
+      sessionId: 'sess-red',
+      liveState: 'executing_tool',
+      lastActivityAt: TS + 30_000,
+      projection: makeProjection({
+        sessionId: 'sess-red',
+        lifecycleState: 'executing_tool',
+        turns: [
+          makeTurn({
+            id: 'turn-1',
+            isRunning: true,
+            endedAt: undefined,
+            activeGuardrail: {
+              code: 'explicit_scope_drift',
+              severity: 'red',
+              proactiveBanner: true,
+              reason: '疑似越界改动：修改了范围外文件 types.ts',
+              steeringPrompt: '请还原范围外改动',
+            },
+          }),
+        ],
+      }),
+    });
+
+    const redWorkspace = buildWorkspaceSummaries([redSession])[0]!;
+    const redWave = redWorkspace.waves[0]!;
+    expect(redWave.activeGuardrail?.code).toBe('explicit_scope_drift');
+    expect(redWave.activeAlertBanner).toBe('疑似越界改动：修改了范围外文件 types.ts');
+    expect(redWorkspace.activeAlertBanner).toBe('疑似越界改动：修改了范围外文件 types.ts');
+    expect(redWave.health).toBe('alert');
+    expect(redWorkspace.health).toBe('alert');
+
+    const amberSession = makeSession({
+      sessionId: 'sess-amber',
+      liveState: 'executing_tool',
+      lastActivityAt: TS + 30_000,
+      projection: makeProjection({
+        sessionId: 'sess-amber',
+        lifecycleState: 'executing_tool',
+        turns: [
+          makeTurn({
+            id: 'turn-1',
+            isRunning: true,
+            endedAt: undefined,
+            activeGuardrail: {
+              code: 'unverified_burst',
+              severity: 'amber',
+              proactiveBanner: false,
+              reason: '已连续修改 5 个源码文件尚未运行校验',
+              steeringPrompt: '建议先运行一次编译或测试',
+            },
+          }),
+        ],
+      }),
+    });
+
+    const amberWorkspace = buildWorkspaceSummaries([amberSession])[0]!;
+    const amberWave = amberWorkspace.waves[0]!;
+    expect(amberWave.activeGuardrail?.code).toBe('unverified_burst');
+    expect(amberWave.activeGuardrail?.severity).toBe('amber');
+    expect(amberWave.health).toBe('watch');
+    expect(amberWorkspace.health).toBe('watch');
+    // 黄灯护栏严禁弹出收起态横幅
+    expect(amberWave.activeAlertBanner).toBeUndefined();
+    expect(amberWorkspace.activeAlertBanner).toBeUndefined();
+  });
+
+  it('已结束波次透传单轮或聚合并行波次的 deliveryReceipt，并按最严结论定级 health', () => {
+    const doneSingle = makeSession({
+      sessionId: 'sess-receipt',
+      liveState: 'idle',
+      projection: makeProjection({
+        sessionId: 'sess-receipt',
+        lifecycleState: 'idle',
+        turns: [
+          makeTurn({
+            id: 'turn-1',
+            isRunning: false,
+            deliveryReceipt: {
+              verdict: 'verified_pass',
+              summary: '改 3 文件 · Swift 测试 45/45 通过',
+              mutatedSourceFiles: 3,
+            },
+          }),
+        ],
+      }),
+    });
+    const singleWave = buildWorkspaceSummaries([doneSingle])[0]!.waves[0]!;
+    expect(singleWave.deliveryReceipt?.verdict).toBe('verified_pass');
+    expect(singleWave.deliveryReceipt?.summary).toBe('改 3 文件 · Swift 测试 45/45 通过');
+    expect(singleWave.health).toBe('healthy');
+    expect(singleWave.activeGuardrail).toBeUndefined();
+
+    // 并行波次：1 个通过 + 1 个验证后又改未重测 -> 合并为 unverified_mutation 且保留补测 prompt
+    const w1 = makeSession({
+      sessionId: 'w1',
+      lastActivityAt: TS + 50_000,
+      projection: makeProjection({
+        sessionId: 'w1',
+        turns: [
+          makeTurn({
+            id: 'turn-1',
+            startedAt: TS,
+            endedAt: TS + 50_000,
+            touchedFiles: ['src/a.ts', 'src/b.ts'],
+            deliveryReceipt: {
+              verdict: 'verified_pass',
+              summary: '改 2 文件 · 测试 8 项通过',
+              mutatedSourceFiles: 2,
+            },
+          }),
+        ],
+      }),
+    });
+    const w2 = makeSession({
+      sessionId: 'w2',
+      lastActivityAt: TS + 60_000,
+      projection: makeProjection({
+        sessionId: 'w2',
+        turns: [
+          makeTurn({
+            id: 'turn-1',
+            startedAt: TS + 5_000,
+            endedAt: TS + 60_000,
+            touchedFiles: ['src/c.ts'],
+            deliveryReceipt: {
+              verdict: 'unverified_mutation',
+              summary: '改 1 文件 · 末次改动后未跑校验',
+              mutatedSourceFiles: 1,
+              followUpPrompt: '请补跑 src/c.ts 对应测试',
+            },
+          }),
+        ],
+      }),
+    });
+    const parallelWave = buildWorkspaceSummaries([w1, w2])[0]!.waves[0]!;
+    expect(parallelWave.mode).toBe('parallel_wave');
+    expect(parallelWave.deliveryReceipt?.verdict).toBe('unverified_mutation');
+    expect(parallelWave.deliveryReceipt?.mutatedSourceFiles).toBe(3);
+    expect(parallelWave.deliveryReceipt?.summary).toBe('改 3 文件 · 末次改动后未跑校验');
+    expect(parallelWave.deliveryReceipt?.followUpPrompt).toBe('请补跑 src/c.ts 对应测试');
+    expect(parallelWave.health).toBe('watch');
+  });
+});
+
+// ============================================================================
+// AGY Hydrogen 子任务嵌套 & 英文子任务标题净化
+// ============================================================================
+
+describe('buildWorkspaceSummaries · AGY Hydrogen 子任务嵌套与标题净化', () => {
+  it('AGY 主控暂停等子任务（idle）+ 2 个运行中 AGY 子会话 → 1 个运行中的主从波次，不折叠进历史', () => {
+    const planSteps = [
+      { title: '排查波次折叠', status: 'done' as const },
+      { title: '修复父子嵌套', status: 'in_progress' as const },
+      { title: '运行全量单测', status: 'pending' as const },
+    ];
+    const parent = makeAgySession({
+      sessionId: 'agy-parent',
+      agentType: 'antigravity',
+      liveState: 'idle',
+      lastActivityAt: TS + 20_000,
+      projection: makeProjection({
+        sessionId: 'agy-parent',
+        agentType: 'antigravity',
+        lifecycleState: 'idle',
+        turns: [
+          makeTurn({
+            id: 'turn-1',
+            turnIndex: 0,
+            startedAt: TS,
+            endedAt: TS + 10_000,
+            isRunning: false,
+            actionCount: 0,
+            userPrompt: '修复 3 个高优后端 UX Bug',
+            planSteps,
+          }),
+        ],
+      }),
+    });
+
+    const child1 = makeAgySession({
+      sessionId: 'agy-child-1',
+      agentType: 'antigravity',
+      parentSessionId: 'agy-parent',
+      liveState: 'executing_tool',
+      lastActivityAt: TS + 90_000,
+      headline: '⚠ 同区间重复读取 (11/3)',
+      projection: makeProjection({
+        sessionId: 'agy-child-1',
+        agentType: 'antigravity',
+        lifecycleState: 'executing_tool',
+        turns: [
+          makeTurn({
+            id: 'c1-t1',
+            startedAt: TS + 25_000,
+            endedAt: undefined,
+            isRunning: true,
+            actionCount: 4,
+            userPrompt:
+              'You are implementing **WorkWave Parent Nesting** in `/Users/dev/agent-pulse`.\n\n## Rules\n- Keep domain pure',
+          }),
+        ],
+      }),
+    });
+
+    const child2 = makeAgySession({
+      sessionId: 'agy-child-2',
+      agentType: 'antigravity',
+      parentSessionId: 'agy-parent',
+      liveState: 'thinking',
+      lastActivityAt: TS + 100_000,
+      headline: '⚠ 连续修改无实证 (8/6)',
+      projection: makeProjection({
+        sessionId: 'agy-child-2',
+        agentType: 'antigravity',
+        lifecycleState: 'thinking',
+        turns: [
+          makeTurn({
+            id: 'c2-t1',
+            startedAt: TS + 30_000,
+            endedAt: undefined,
+            isRunning: true,
+            actionCount: 2,
+            liveProgressNote: '正在修复 agy-hook.ts 项目名解析',
+            userPrompt: '<CONTEXT_SUMMARY>internal</CONTEXT_SUMMARY>',
+          }),
+        ],
+      }),
+    });
+
+    const workspace = buildWorkspaceSummaries([parent, child1, child2])[0]!;
+    expect(workspace.isBusy).toBe(true);
+    expect(workspace.activeWorkerCount).toBe(2);
+    expect(workspace.waves).toHaveLength(1);
+
+    const wave = workspace.waves[0]!;
+    expect(wave.mode).toBe('parallel_wave');
+    expect(wave.isRunning).toBe(true);
+    expect(wave.endedAt).toBeUndefined();
+    expect(wave.primarySessionId).toBe('agy-parent');
+    expect(wave.userPrompt).toBe('修复 3 个高优后端 UX Bug');
+    expect(wave.planSteps).toEqual(planSteps);
+    expect(wave.runningWorkerCount).toBe(2);
+    expect(wave.totalWorkerCount).toBe(2);
+
+    expect(wave.workers).toHaveLength(3);
+    expect(wave.workers[0]!.sessionId).toBe('agy-parent');
+    expect(wave.workers[0]!.role).toBe('orchestrator');
+    expect(wave.workers.slice(1).map((w) => w.role)).toEqual(['worker', 'worker']);
+
+    const w1 = wave.workers.find((w) => w.sessionId === 'agy-child-1')!;
+    const w2 = wave.workers.find((w) => w.sessionId === 'agy-child-2')!;
+    expect(w1.promptSnippet).toBe('WorkWave Parent Nesting');
+    expect(w2.promptSnippet).toBe('正在修复 agy-hook.ts 项目名解析');
+    // 绝不透出 ⚠ (N/M) 告警比值串
+    expect(w1.promptSnippet).not.toContain('⚠');
+    expect(w2.promptSnippet).not.toContain('⚠');
+    expect(workspace.headline).not.toContain('⚠');
+  });
+
+  it('父会话不在快照窗口时，AGY 子会话优雅降级为独立波次，不报错且不被无关主控误吞', () => {
+    const unrelatedParent = makeAgySession({
+      sessionId: 'agy-other',
+      agentType: 'antigravity',
+      liveState: 'idle',
+      lastActivityAt: TS + 50_000,
+      projection: makeProjection({
+        sessionId: 'agy-other',
+        agentType: 'antigravity',
+        turns: [
+          makeTurn({
+            id: 'other-t1',
+            startedAt: TS,
+            endedAt: TS + 50_000,
+            userPrompt: '别的任务',
+          }),
+        ],
+      }),
+    });
+    const orphanChild = makeAgySession({
+      sessionId: 'agy-orphan',
+      agentType: 'antigravity',
+      parentSessionId: 'agy-missing-parent',
+      liveState: 'executing_tool',
+      lastActivityAt: TS + 30_000,
+      headline: '⚠ 同区间重复读取 (11/3)',
+      projection: makeProjection({
+        sessionId: 'agy-orphan',
+        agentType: 'antigravity',
+        lifecycleState: 'executing_tool',
+        turns: [
+          makeTurn({
+            id: 'orphan-t1',
+            startedAt: TS + 10_000,
+            endedAt: undefined,
+            isRunning: true,
+            dominantPhase: 'mutating',
+            userPrompt: '',
+          }),
+        ],
+      }),
+    });
+
+    const workspace = buildWorkspaceSummaries([unrelatedParent, orphanChild])[0]!;
+    expect(workspace.waves).toHaveLength(2);
+    const orphanWave = workspace.waves.find((w) => w.primarySessionId === 'agy-orphan')!;
+    expect(orphanWave).toBeDefined();
+    expect(orphanWave.isRunning).toBe(true);
+    expect(orphanWave.workers[0]!.promptSnippet).toBe('修改实现');
+    expect(orphanWave.userPrompt).not.toContain('11/3');
+  });
+
+  it('cleanPromptText 对英文子 agent 模板提取干净标题', () => {
+    const p1 =
+      'You are fixing 3 high-priority backend UX bugs in `/Users/dev/work/agentBuild`.\n\n## Strict File Ownership & Redlines\n- **Allowed to edit**: `src/**`';
+    expect(cleanPromptText(p1)).toBe('Fixing 3 high-priority backend UX bugs');
+
+    const p2 =
+      'You are a focused implementation worker.\n\nImplement **AGY Hook Project Name** in `src/app/agy-hook.ts`.';
+    expect(cleanPromptText(p2)).toBe('AGY Hook Project Name');
+  });
+});
+
+// ============================================================================
+// SSOT 守恒律与灵动岛收起态 buildNotchPillState
+// ============================================================================
+
+describe('buildWorkspaceSummaries & buildNotchPillState · SSOT 守恒不变量', () => {
+  it('lastTurn.isRunning === false 时即使残留 liveState=thinking 或 stalled，工作区与灵动岛也绝不虚胖跳动', () => {
+    for (const staleState of ['thinking', 'stalled'] as const) {
+      for (const actionCount of [4, 0] as const) {
+        const session = makeSession({
+          sessionId: `sess-${staleState}-${actionCount}`,
+          agentType: 'pi',
+          liveState: staleState,
+          projection: makeProjection({
+            sessionId: `sess-${staleState}-${actionCount}`,
+            agentType: 'pi',
+            lifecycleState: 'idle',
+            turns: [
+              makeTurn({
+                id: 'turn-done',
+                isRunning: false,
+                actionCount,
+                endedAt: TS + 30_000,
+              }),
+            ],
+          }),
+        });
+
+        const workspaces = buildWorkspaceSummaries([session]);
+        expect(workspaces).toHaveLength(1);
+        const workspace = workspaces[0]!;
+        expect(workspace.waves.filter((wave) => wave.isRunning)).toHaveLength(0);
+        expect(workspace.activeWorkerCount).toBe(0);
+        expect(workspace.isBusy).toBe(false);
+
+        const notch = buildNotchPillState(workspaces);
+        expect(notch.isBouncing).toBe(false);
+        expect(notch.activeTaskCount).toBe(0);
+      }
+    }
+  });
+
+  it('buildNotchPillState：全空闲 / unverified_mutation / failing_exit 的状态点与焦点推导', () => {
+    expect(buildNotchPillState([])).toEqual({
+      isBouncing: false,
+      dotTone: 'idle',
+      brandAgentType: 'pi',
+      activeTaskCount: 0,
+      workspaceCount: 0,
+    });
+
+    const idleClean = makeSession({
+      sessionId: 'idle-clean',
+      cwd: '/Users/dev/proj-clean',
+      projectName: 'proj-clean',
+      lastActivityAt: TS + 10_000,
+      projection: makeProjection({
+        sessionId: 'idle-clean',
+        turns: [
+          makeTurn({
+            isRunning: false,
+            deliveryReceipt: {
+              verdict: 'verified_pass',
+              mutatedSourceFiles: 1,
+              verifyPassAfterLastMutation: true,
+              verifyFailAfterLastMutation: false,
+              summary: '已验证通过',
+            },
+          }),
+        ],
+      }),
+    });
+    const cleanWorkspaces = buildWorkspaceSummaries([idleClean]);
+    expect(buildNotchPillState(cleanWorkspaces)).toEqual({
+      isBouncing: false,
+      dotTone: 'idle',
+      brandAgentType: 'pi',
+      activeTaskCount: 0,
+      focusWorkspaceId: '/Users/dev/proj-clean',
+      workspaceCount: 1,
+    });
+
+    const idleUnverified = makeSession({
+      sessionId: 'idle-unverified',
+      cwd: '/Users/dev/proj-unverified',
+      projectName: 'proj-unverified',
+      lastActivityAt: TS + 20_000,
+      projection: makeProjection({
+        sessionId: 'idle-unverified',
+        turns: [
+          makeTurn({
+            isRunning: false,
+            verifyPassCount: 0,
+            deliveryReceipt: {
+              verdict: 'unverified_mutation',
+              mutatedSourceFiles: 1,
+              verifyPassAfterLastMutation: false,
+              verifyFailAfterLastMutation: false,
+              summary: '改 1 文件 · 末次改动后未跑校验',
+            },
+          }),
+        ],
+      }),
+    });
+    expect(buildNotchPillState(buildWorkspaceSummaries([idleUnverified]))).toMatchObject({
+      isBouncing: false,
+      dotTone: 'watch',
+      activeTaskCount: 0,
+      focusWorkspaceId: '/Users/dev/proj-unverified',
+    });
+
+    const idleFailing = makeSession({
+      sessionId: 'idle-failing',
+      cwd: '/Users/dev/proj-failing',
+      projectName: 'proj-failing',
+      lastActivityAt: TS + 5_000,
+      projection: makeProjection({
+        sessionId: 'idle-failing',
+        turns: [
+          makeTurn({
+            isRunning: false,
+            verifyPassCount: 0,
+            verifyFailCount: 1,
+            deliveryReceipt: {
+              verdict: 'failing_exit',
+              mutatedSourceFiles: 1,
+              verifyPassAfterLastMutation: false,
+              verifyFailAfterLastMutation: true,
+              summary: '校验失败',
+            },
+          }),
+        ],
+      }),
+    });
+    expect(
+      buildNotchPillState(buildWorkspaceSummaries([idleClean, idleFailing])),
+    ).toMatchObject({
+      isBouncing: false,
+      dotTone: 'alert',
+      activeTaskCount: 0,
+      focusWorkspaceId: '/Users/dev/proj-failing',
+      workspaceCount: 2,
+    });
+  });
+
+  it('buildNotchPillState：1 个忙碌工作区带 2 个活跃 worker、以及红/黄 guardrail 状态点', () => {
+    const busyWorker1 = makeSession({
+      sessionId: 'bw-1',
+      cwd: '/Users/dev/proj-busy',
+      projectName: 'proj-busy',
+      liveState: 'executing_tool',
+      lastActivityAt: TS + 50_000,
+      projection: makeProjection({
+        sessionId: 'bw-1',
+        lifecycleState: 'executing_tool',
+        turns: [
+          makeTurn({
+            id: 't1',
+            isRunning: true,
+            endedAt: undefined,
+            touchedFiles: ['src/bw1.ts'],
+          }),
+        ],
+      }),
+    });
+    const busyWorker2 = makeSession({
+      sessionId: 'bw-2',
+      cwd: '/Users/dev/proj-busy',
+      projectName: 'proj-busy',
+      liveState: 'thinking',
+      lastActivityAt: TS + 60_000,
+      projection: makeProjection({
+        sessionId: 'bw-2',
+        lifecycleState: 'thinking',
+        turns: [
+          makeTurn({
+            id: 't2',
+            isRunning: true,
+            endedAt: undefined,
+            touchedFiles: ['src/bw2.ts'],
+          }),
+        ],
+      }),
+    });
+
+    const busyWorkspaces = buildWorkspaceSummaries([busyWorker1, busyWorker2]);
+    expect(buildNotchPillState(busyWorkspaces)).toEqual({
+      isBouncing: true,
+      dotTone: 'active',
+      brandAgentType: 'pi',
+      activeTaskCount: 2,
+      focusWorkspaceId: '/Users/dev/proj-busy',
+      workspaceCount: 1,
+    });
+
+    const redBusy = makeSession({
+      sessionId: 'red-1',
+      agentType: 'antigravity',
+      cwd: '/Users/dev/proj-red',
+      projectName: 'proj-red',
+      liveState: 'executing_tool',
+      lastActivityAt: TS + 70_000,
+      projection: makeProjection({
+        sessionId: 'red-1',
+        agentType: 'antigravity',
+        lifecycleState: 'executing_tool',
+        turns: [
+          makeTurn({
+            id: 't-red',
+            isRunning: true,
+            endedAt: undefined,
+            activeGuardrail: {
+              code: 'error_loop',
+              severity: 'red',
+              proactiveBanner: true,
+              reason: '连续报错 3 次',
+              steeringPrompt: '更换排查思路',
+            },
+          }),
+        ],
+      }),
+    });
+
+    const redWorkspaces = buildWorkspaceSummaries([redBusy]);
+    expect(buildNotchPillState(redWorkspaces)).toEqual({
+      isBouncing: true,
+      dotTone: 'alert',
+      brandAgentType: 'antigravity',
+      activeTaskCount: 1,
+      focusWorkspaceId: '/Users/dev/proj-red',
+      workspaceCount: 1,
+    });
+  });
+});
+
+// ============================================================================
+// AGY 主控唤醒续跑 & 子目录 worker 归并
+// ============================================================================
+
+describe('buildWorkspaceSummaries · AGY 主控唤醒续跑与子目录归并', () => {
+  it('Fix A: AGY 最新轮次 turn.isRunning=false 但 DB 状态唤醒为 thinking 时，波次与灵动岛保持运行中（历史旧轮次不误标）', () => {
+    const agy = makeAgySession({
+      sessionId: 'agy-wakeup',
+      liveState: 'thinking',
+      lastActivityAt: TS + 100_000,
+      projection: makeProjection({
+        sessionId: 'agy-wakeup',
+        agentType: AGY,
+        lifecycleState: 'thinking',
+        turns: [
+          makeTurn({
+            id: 'turn-old',
+            turnIndex: 0,
+            userPrompt: '第一轮先调研',
+            startedAt: TS - 600_000,
+            endedAt: TS - 500_000,
+            isRunning: false,
+            actionCount: 3,
+          }),
+          makeTurn({
+            id: 'turn-latest',
+            turnIndex: 1,
+            userPrompt: '派发两路子任务并在完成后复核',
+            startedAt: TS,
+            endedAt: TS + 40_000,
+            isRunning: false,
+            actionCount: 4,
+          }),
+        ],
+      }),
+    });
+
+    const pi1 = makePiSession('pi-done-1', {
+      userPrompt: '子任务 A',
+      startedAt: TS + 5_000,
+      endedAt: TS + 80_000,
+      isRunning: false,
+      actionCount: 5,
+    });
+    const pi2 = makePiSession('pi-done-2', {
+      userPrompt: '子任务 B',
+      startedAt: TS + 7_000,
+      endedAt: TS + 85_000,
+      isRunning: false,
+      actionCount: 6,
+    });
+
+    const workspaces = buildWorkspaceSummaries([agy, pi1, pi2]);
+    expect(workspaces).toHaveLength(1);
+    const workspace = workspaces[0]!;
+    expect(workspace.isBusy).toBe(true);
+
+    const latestWave = workspace.waves.find((wave) => wave.primaryTurnId === 'turn-latest')!;
+    expect(latestWave).toBeDefined();
+    expect(latestWave.mode).toBe('parallel_wave');
+    expect(latestWave.isRunning).toBe(true);
+    expect(latestWave.endedAt).toBeUndefined();
+    const masterRow = latestWave.workers.find((worker) => worker.role === 'orchestrator')!;
+    expect(masterRow.isRunning).toBe(true);
+    expect(masterRow.liveState).toBe('thinking');
+    expect(masterRow.endedAt).toBeUndefined();
+
+    const oldWave = workspace.waves.find((wave) => wave.primaryTurnId === 'turn-old')!;
+    expect(oldWave).toBeDefined();
+    expect(oldWave.isRunning).toBe(false);
+
+    const notch = buildNotchPillState(workspaces);
+    expect(notch.isBouncing).toBe(true);
+    expect(notch.brandAgentType).toBe(AGY);
+  });
+
+  it('Fix B: 主控在父目录而 Pi worker 在子目录时，窗口内的归并进父工作区，窗口外的独立留存', () => {
+    const parentCwd = '/Users/x/work/screenshot';
+    const childCwd = '/Users/x/work/screenshot/snapcut';
+    const unrelatedCwd = '/Users/x/work/screenshot/other';
+
+    const agy = makeAgySession({
+      sessionId: 'agy-parent',
+      cwd: parentCwd,
+      projectName: 'screenshot',
+      liveState: 'idle',
+      lastActivityAt: TS + 120_000,
+      projection: makeProjection({
+        sessionId: 'agy-parent',
+        agentType: AGY,
+        cwd: parentCwd,
+        lifecycleState: 'idle',
+        turns: [
+          makeTurn({
+            id: 'turn-parent',
+            turnIndex: 0,
+            userPrompt: '实现 snapcut 截图裁剪',
+            startedAt: TS,
+            endedAt: TS + 120_000,
+            isRunning: false,
+            actionCount: 5,
+          }),
+        ],
+      }),
+    });
+
+    const childPi1 = makePiSession(
+      'pi-sub-1',
+      {
+        userPrompt: '实现选区框',
+        startedAt: TS + 5_000,
+        endedAt: TS + 60_000,
+        isRunning: true,
+        actionCount: 4,
+      },
+      {
+        cwd: childCwd,
+        projectName: 'snapcut',
+        liveState: 'executing_tool',
+        lastActivityAt: TS + 60_000,
+      },
+    );
+    const childPi2 = makePiSession(
+      'pi-sub-2',
+      {
+        userPrompt: '实现导出逻辑',
+        startedAt: TS + 8_000,
+        endedAt: TS + 65_000,
+        isRunning: true,
+        actionCount: 3,
+      },
+      {
+        cwd: childCwd,
+        projectName: 'snapcut',
+        liveState: 'thinking',
+        lastActivityAt: TS + 65_000,
+      },
+    );
+
+    const laterTs = TS + 4 * 60 * 60 * 1000;
+    const unrelatedPi = makePiSession(
+      'pi-unrelated',
+      {
+        userPrompt: '独立分析 other 子项目',
+        startedAt: laterTs,
+        endedAt: laterTs + 30_000,
+        isRunning: false,
+        actionCount: 3,
+      },
+      {
+        cwd: unrelatedCwd,
+        projectName: 'other',
+        liveState: 'idle',
+        lastActivityAt: laterTs + 30_000,
+      },
+    );
+
+    const workspaces = buildWorkspaceSummaries([agy, childPi1, childPi2, unrelatedPi]);
+    expect(workspaces.map((workspace) => workspace.projectName)).toEqual(['screenshot', 'other']);
+    expect(workspaces.find((workspace) => workspace.projectName === 'snapcut')).toBeUndefined();
+
+    const screenshotWs = workspaces.find((workspace) => workspace.projectName === 'screenshot')!;
+    expect(screenshotWs.id).toBe(parentCwd);
+    expect(screenshotWs.cwd).toBe(parentCwd);
+    expect(screenshotWs.waves).toHaveLength(1);
+    const wave = screenshotWs.waves[0]!;
+    expect(wave.mode).toBe('parallel_wave');
+    expect(wave.orchestratorAgentType).toBe(AGY);
+    expect(wave.totalWorkerCount).toBe(2);
+    expect(wave.workers.filter((worker) => worker.role === 'worker').map((w) => w.sessionId).sort()).toEqual([
+      'pi-sub-1',
+      'pi-sub-2',
+    ]);
+
+    const otherWs = workspaces.find((workspace) => workspace.projectName === 'other')!;
+    expect(otherWs.id).toBe(unrelatedCwd);
+    expect(otherWs.waves).toHaveLength(1);
+    expect(otherWs.waves[0]!.orchestratorAgentType).toBeUndefined();
+  });
+});
+
+// ============================================================================
+// v1.2 跨 Agent 文件撞车雷达 & 0-Token 波次交接摘要
+// ============================================================================
+
+describe('buildWorkspaceSummaries · v1.2 跨 Agent 文件撞车雷达与 0-Token 交接摘要', () => {
+  it('同工作区内 2 个独立运行波次修改同一源码文件时，点亮工作区与波次冲突告警并抬升灵动岛为 alert', () => {
+    const wave1Session = makeSession({
+      sessionId: 'pi-wave-1',
+      cwd: CWD,
+      projectName: 'agent-pulse',
+      liveState: 'executing_tool',
+      lastActivityAt: TS + 10_000,
+      projection: makeProjection({
+        sessionId: 'pi-wave-1',
+        lifecycleState: 'executing_tool',
+        turns: [
+          makeTurn({
+            id: 't-w1',
+            userPrompt: '修改工作区聚合逻辑',
+            startedAt: TS,
+            endedAt: undefined,
+            isRunning: true,
+            touchedFiles: [`${CWD}/src/domain/work-wave.ts`],
+            activeGuardrail: {
+              code: 'unverified_burst',
+              severity: 'amber',
+              proactiveBanner: false,
+              reason: '连续修改 5 次尚未校验',
+              steeringPrompt: '建议先运行测试',
+            },
+          }),
+        ],
+      }),
+    });
+
+    // 相隔 10 分钟（> 5min 默认波次窗），形成第二个独立的运行中波次
+    const later = TS + 10 * 60 * 1000;
+    const wave2Session = makeSession({
+      sessionId: 'pi-wave-2',
+      cwd: CWD,
+      projectName: 'agent-pulse',
+      liveState: 'thinking',
+      lastActivityAt: later + 5_000,
+      projection: makeProjection({
+        sessionId: 'pi-wave-2',
+        lifecycleState: 'thinking',
+        turns: [
+          makeTurn({
+            id: 't-w2',
+            userPrompt: '同步扩展 work-wave 类型',
+            startedAt: later,
+            endedAt: undefined,
+            isRunning: true,
+            touchedFiles: ['src/domain/work-wave.ts'],
+          }),
+        ],
+      }),
+    });
+
+    // 同工作区里还有一条历史已结束波次也改过该文件，不能干扰 live 归因
+    const oldTs = TS - 60 * 60 * 1000;
+    const oldSession = makeSession({
+      sessionId: 'pi-old',
+      cwd: CWD,
+      projectName: 'agent-pulse',
+      liveState: 'idle',
+      lastActivityAt: oldTs + 30_000,
+      projection: makeProjection({
+        sessionId: 'pi-old',
+        lifecycleState: 'idle',
+        turns: [
+          makeTurn({
+            id: 't-old',
+            startedAt: oldTs,
+            endedAt: oldTs + 30_000,
+            isRunning: false,
+            touchedFiles: ['src/domain/work-wave.ts'],
+          }),
+        ],
+      }),
+    });
+
+    const workspaces = buildWorkspaceSummaries([wave1Session, wave2Session, oldSession]);
+    expect(workspaces).toHaveLength(1);
+    const workspace = workspaces[0]!;
+
+    expect(workspace.isBusy).toBe(true);
+    expect(workspace.health).toBe('alert');
+    expect(workspace.activeAlertBanner).toContain('文件撞车');
+    expect(workspace.activeAlertBanner).toContain('work-wave.ts');
+    expect(workspace.fileConflicts).toHaveLength(1);
+    expect(workspace.fileConflicts![0]).toMatchObject({
+      filePath: 'src/domain/work-wave.ts',
+      fileName: 'work-wave.ts',
+    });
+    expect([...workspace.fileConflicts![0]!.sessionIds].sort()).toEqual([
+      'pi-wave-1',
+      'pi-wave-2',
+    ]);
+    expect(workspace.fileConflicts![0]!.sessionIds).not.toContain('pi-old');
+    expect(workspace.fileConflicts![0]!.agentLabels).toHaveLength(2);
+    expect(workspace.activeConflictPrompt).toContain('work-wave.ts');
+
+    const runningWaves = workspace.waves.filter((wave) => wave.isRunning);
+    expect(runningWaves).toHaveLength(2);
+    for (const wave of runningWaves) {
+      expect(wave.fileConflicts).toHaveLength(1);
+      expect(wave.health).toBe('alert');
+      expect(wave.activeGuardrail?.code).toBe('file_conflict');
+      expect(wave.activeGuardrail?.severity).toBe('red');
+      expect(wave.activeAlertBanner).toContain('文件撞车');
+      expect(wave.handoffSummary).toBeUndefined();
+    }
+
+    const notch = buildNotchPillState(workspaces);
+    expect(notch.isBouncing).toBe(true);
+    expect(notch.dotTone).toBe('alert');
+    expect(notch.activeTaskCount).toBe(2);
+  });
+
+  it('buildWorkspaceSummaries 为已结束且有代码改动的波次附带 handoffSummary，纯只读波次不附带', () => {
+    const editedSession = makeSession({
+      sessionId: 'pi-done-edit',
+      cwd: CWD,
+      projectName: 'agent-pulse',
+      liveState: 'idle',
+      lastActivityAt: TS + 90_000,
+      projection: makeProjection({
+        sessionId: 'pi-done-edit',
+        lifecycleState: 'idle',
+        turns: [
+          makeTurn({
+            id: 't-edit',
+            userPrompt: '实现冲突雷达模块',
+            startedAt: TS,
+            endedAt: TS + 90_000,
+            isRunning: false,
+            touchedFiles: ['src/domain/conflict-and-handoff.ts'],
+            codeChanges: [
+              {
+                path: 'src/domain/conflict-and-handoff.ts',
+                addedLines: 180,
+                removedLines: 0,
+                symbols: ['detectFileConflicts', 'buildWaveHandoffSummary'],
+                editCount: 2,
+              },
+            ],
+            deliveryReceipt: {
+              verdict: 'verified_pass',
+              summary: '改 1 文件 · vitest 通过',
+              mutatedSourceFiles: 1,
+            },
+          }),
+        ],
+      }),
+    });
+
+    const readOnlySession = makeSession({
+      sessionId: 'pi-done-ro',
+      cwd: '/Users/dev/proj-readonly',
+      projectName: 'proj-readonly',
+      liveState: 'idle',
+      lastActivityAt: TS + 40_000,
+      projection: makeProjection({
+        sessionId: 'pi-done-ro',
+        cwd: '/Users/dev/proj-readonly',
+        lifecycleState: 'idle',
+        turns: [
+          makeTurn({
+            id: 't-ro',
+            userPrompt: '只读排查日志',
+            startedAt: TS,
+            endedAt: TS + 40_000,
+            isRunning: false,
+            mutationCount: 0,
+            touchedFiles: [],
+            codeChanges: [],
+            deliveryReceipt: {
+              verdict: 'read_only',
+              summary: '',
+              mutatedSourceFiles: 0,
+            },
+          }),
+        ],
+      }),
+    });
+
+    const workspaces = buildWorkspaceSummaries([editedSession, readOnlySession]);
+    const editedWs = workspaces.find((ws) => ws.projectName === 'agent-pulse')!;
+    const editedWave = editedWs.waves[0]!;
+    expect(editedWave.handoffSummary).toBeDefined();
+    expect(editedWave.handoffSummary).toContain('### 交付摘要：');
+    expect(editedWave.handoffSummary).toContain('✅ 已实测通过（改 1 文件 · vitest 通过）');
+    expect(editedWave.handoffSummary).toContain(
+      '`conflict-and-handoff.ts` (+180) · `detectFileConflicts`, `buildWaveHandoffSummary`',
+    );
+
+    const readOnlyWs = workspaces.find((ws) => ws.projectName === 'proj-readonly')!;
+    expect(readOnlyWs.waves[0]!.handoffSummary).toBeUndefined();
+  });
+});
+
+// ============================================================================
+// v1.3 Git 工作区真值对账集成（只改最新波次，绝不污染历史波次）
+// ============================================================================
+
+describe('buildWorkspaceSummaries · v1.3 Git 真值对账集成', () => {
+  it('仅对最新波次 waves[0] 对账并附带 gitSummary，历史波次 waves[1..] 原封不动', () => {
+    const session = makeSession({
+      sessionId: 'pi-git-multi',
+      cwd: `${CWD}/`,
+      projectName: 'agent-pulse',
+      liveState: 'idle',
+      lastActivityAt: TS + 200_000,
+      projection: makeProjection({
+        sessionId: 'pi-git-multi',
+        lifecycleState: 'idle',
+        turns: [
+          makeTurn({
+            id: 'turn-1',
+            turnIndex: 0,
+            userPrompt: '历史第一轮',
+            startedAt: TS,
+            endedAt: TS + 50_000,
+            isRunning: false,
+            touchedFiles: ['src/old.ts'],
+            codeChanges: [
+              { path: 'src/old.ts', addedLines: 0, removedLines: 0, symbols: [], editCount: 1 },
+            ],
+            deliveryReceipt: {
+              verdict: 'verified_pass',
+              summary: '改 1 文件 · vitest 通过',
+              mutatedSourceFiles: 1,
+              verifiedStacks: ['ts'],
+            },
+          }),
+          makeTurn({
+            id: 'turn-2',
+            turnIndex: 1,
+            userPrompt: '最新第二轮',
+            startedAt: TS + 100_000,
+            endedAt: TS + 200_000,
+            isRunning: false,
+            touchedFiles: ['src/latest.ts'],
+            codeChanges: [
+              { path: 'src/latest.ts', addedLines: 0, removedLines: 0, symbols: [], editCount: 1 },
+            ],
+            deliveryReceipt: {
+              verdict: 'verified_pass',
+              summary: '改 1 文件 · vitest 通过',
+              mutatedSourceFiles: 1,
+              verifiedStacks: ['ts'],
+            },
+          }),
+        ],
+      }),
+    });
+
+    const gitTruthByCwd = new Map<string, WorkspaceGitInput>([
+      [
+        CWD,
+        {
+          baselineWaveKey: 'turn-2',
+          baseline: {
+            cwd: CWD,
+            isGitRepo: true,
+            branch: 'main',
+            headCommit: 'h1',
+            modifiedFiles: ['src/old.ts'],
+            untrackedFiles: [],
+            fileDeltas: [
+              { path: 'src/old.ts', status: 'modified', addedLines: 9, removedLines: 1 },
+            ],
+            capturedAt: TS + 99_000,
+          },
+          latest: {
+            cwd: CWD,
+            isGitRepo: true,
+            branch: 'main',
+            headCommit: 'h1',
+            modifiedFiles: ['src/old.ts', 'src/latest.ts'],
+            untrackedFiles: ['macos/Extra.swift'],
+            fileDeltas: [
+              { path: 'src/old.ts', status: 'modified', addedLines: 9, removedLines: 1 },
+              { path: 'src/latest.ts', status: 'modified', addedLines: 22, removedLines: 4 },
+              { path: 'macos/Extra.swift', status: 'untracked', addedLines: 35, removedLines: 0 },
+            ],
+            capturedAt: TS + 205_000,
+          },
+        },
+      ],
+    ]);
+
+    const workspaces = buildWorkspaceSummaries([session], { gitTruthByCwd });
+    expect(workspaces).toHaveLength(1);
+    const ws = workspaces[0]!;
+    expect(ws.isBusy).toBe(false);
+    expect(ws.gitSummary).toEqual({
+      branch: 'main',
+      dirtyFileCount: 3,
+      untrackedCount: 1,
+      totalAddedLines: 66,
+      totalRemovedLines: 5,
+      capturedAt: TS + 205_000,
+    });
+
+    expect(ws.waves).toHaveLength(2);
+    const latestWave = ws.waves[0]!;
+    expect(latestWave.primaryTurnId).toBe('turn-2');
+    expect(latestWave.codeChanges?.find((c) => c.path === 'src/latest.ts')).toMatchObject({
+      addedLines: 22,
+      removedLines: 4,
+      fromGit: true,
+    });
+    expect(latestWave.codeChanges?.find((c) => c.path === 'macos/Extra.swift')).toMatchObject({
+      addedLines: 35,
+      removedLines: 0,
+      fromGit: true,
+    });
+    expect(latestWave.deliveryReceipt).toMatchObject({
+      verdict: 'unverified_mutation',
+      mutatedSourceFiles: 2,
+      uncoveredStacks: ['swift'],
+      gitReconciled: true,
+    });
+
+    // 历史波次 waves[1] 保持原样，不回填、不降级、不标 gitReconciled
+    const oldWave = ws.waves[1]!;
+    expect(oldWave.primaryTurnId).toBe('turn-1');
+    expect(oldWave.codeChanges).toEqual([
+      { path: 'src/old.ts', addedLines: 0, removedLines: 0, symbols: [], editCount: 1 },
+    ]);
+    expect(oldWave.deliveryReceipt?.verdict).toBe('verified_pass');
+    expect(oldWave.deliveryReceipt?.gitReconciled).toBeUndefined();
+  });
+
+  it('parallel_wave 的 mergeCodeChanges / mergeDeliveryReceipts 保留 fromGit、verifiedStacks、uncoveredStacks 与 gitReconciled', () => {
+    const w1 = makeSession({
+      sessionId: 'w-ts',
+      lastActivityAt: TS + 50_000,
+      projection: makeProjection({
+        sessionId: 'w-ts',
+        turns: [
+          makeTurn({
+            id: 't1',
+            startedAt: TS,
+            endedAt: TS + 50_000,
+            touchedFiles: ['src/a.ts'],
+            codeChanges: [
+              { path: 'src/a.ts', addedLines: 10, removedLines: 2, symbols: [], editCount: 1, fromGit: true },
+            ],
+            deliveryReceipt: {
+              verdict: 'verified_pass',
+              summary: '改 1 文件 · vitest 通过',
+              mutatedSourceFiles: 1,
+              verifiedStacks: ['ts'],
+              gitReconciled: true,
+            },
+          }),
+        ],
+      }),
+    });
+    const w2 = makeSession({
+      sessionId: 'w-swift',
+      lastActivityAt: TS + 60_000,
+      projection: makeProjection({
+        sessionId: 'w-swift',
+        turns: [
+          makeTurn({
+            id: 't2',
+            startedAt: TS + 10_000,
+            endedAt: TS + 60_000,
+            touchedFiles: ['macos/B.swift'],
+            codeChanges: [
+              { path: 'macos/B.swift', addedLines: 20, removedLines: 0, symbols: [], editCount: 1 },
+            ],
+            deliveryReceipt: {
+              verdict: 'unverified_mutation',
+              summary: '改 1 文件 · 改动含 Swift，但未跑 Swift/Xcode 校验',
+              mutatedSourceFiles: 1,
+              uncoveredStacks: ['swift'],
+              followUpPrompt: '请跑 swift test',
+            },
+          }),
+        ],
+      }),
+    });
+
+    const workspaces = buildWorkspaceSummaries([w1, w2]);
+    const wave = workspaces[0]!.waves[0]!;
+    expect(wave.codeChanges?.find((c) => c.path === 'src/a.ts')?.fromGit).toBe(true);
+    expect(wave.deliveryReceipt).toMatchObject({
+      verdict: 'unverified_mutation',
+      mutatedSourceFiles: 2,
+      uncoveredStacks: ['swift'],
+      gitReconciled: true,
+    });
+  });
+
+  it('主控在子任务结束后跑通覆盖同栈的 verify，替未自测子任务兜底升格为 verified_pass（含纯派发 0 自改主控）', () => {
+    const worker = makeSession({
+      sessionId: 'pi-worker-swift',
+      agentType: 'pi',
+      parentSessionId: 'agy-orch-cover',
+      liveState: 'idle',
+      lastActivityAt: TS + 40_000,
+      projection: makeProjection({
+        sessionId: 'pi-worker-swift',
+        agentType: 'pi',
+        lifecycleState: 'idle',
+        turns: [
+          makeTurn({
+            id: 'turn-1',
+            startedAt: TS + 5_000,
+            endedAt: TS + 40_000,
+            isRunning: false,
+            evidenceLevel: 'unverified_mutation',
+            touchedFiles: ['macos/Sources/A.swift', 'macos/Sources/B.swift'],
+            deliveryReceipt: {
+              verdict: 'unverified_mutation',
+              summary: '改 2 文件 · 末次改动后未跑校验',
+              mutatedSourceFiles: 2,
+              followUpPrompt: '请跑 swift test',
+            },
+          }),
+        ],
+      }),
+    });
+
+    // 场景 A：纯派发主控（0 自改文件，read_only）在子任务结束后跑通 swift test
+    const pureOrch = makeSession({
+      sessionId: 'agy-orch-cover',
+      agentType: 'antigravity',
+      liveState: 'idle',
+      lastActivityAt: TS + 70_000,
+      projection: makeProjection({
+        sessionId: 'agy-orch-cover',
+        agentType: 'antigravity',
+        lifecycleState: 'idle',
+        turns: [
+          makeTurn({
+            id: 'turn-1',
+            startedAt: TS,
+            endedAt: TS + 70_000,
+            isRunning: false,
+            evidenceLevel: 'verified_pass',
+            verifyPassCount: 1,
+            touchedFiles: [],
+            deliveryReceipt: {
+              verdict: 'read_only',
+              summary: '',
+              mutatedSourceFiles: 0,
+              verifiedStacks: ['swift'],
+              lastVerifyPassTs: TS + 65_000,
+              lastVerifyPassSummary: 'swift test 通过',
+            },
+          }),
+        ],
+      }),
+    });
+
+    const waveA = buildWorkspaceSummaries([pureOrch, worker])[0]!.waves[0]!;
+    expect(waveA.deliveryReceipt).toMatchObject({
+      verdict: 'verified_pass',
+      summary: '改 2 文件 · swift test 通过',
+      mutatedSourceFiles: 2,
+      verifiedStacks: ['swift'],
+    });
+    expect(waveA.evidenceLevel).toBe('verified_pass');
+    expect(waveA.health).toBe('healthy');
+
+    // 场景 B：跨栈护栏依然生效——子任务改 Swift，主控只跑 TS 校验不能兜底
+    const wrongStackOrch = makeSession({
+      sessionId: 'agy-orch-cover',
+      agentType: 'antigravity',
+      liveState: 'idle',
+      lastActivityAt: TS + 70_000,
+      projection: makeProjection({
+        sessionId: 'agy-orch-cover',
+        agentType: 'antigravity',
+        lifecycleState: 'idle',
+        turns: [
+          makeTurn({
+            id: 'turn-1',
+            startedAt: TS,
+            endedAt: TS + 70_000,
+            isRunning: false,
+            verifyPassCount: 1,
+            deliveryReceipt: {
+              verdict: 'read_only',
+              summary: '',
+              mutatedSourceFiles: 0,
+              verifiedStacks: ['ts'],
+              lastVerifyPassTs: TS + 65_000,
+              lastVerifyPassSummary: 'vitest 通过',
+            },
+          }),
+        ],
+      }),
+    });
+    const waveB = buildWorkspaceSummaries([wrongStackOrch, worker])[0]!.waves[0]!;
+    expect(waveB.deliveryReceipt?.verdict).toBe('unverified_mutation');
+
+    // 场景 C：时序护栏依然生效——主控 verify 早于子任务结束不能兜底
+    const earlyOrch = makeSession({
+      sessionId: 'agy-orch-cover',
+      agentType: 'antigravity',
+      liveState: 'idle',
+      lastActivityAt: TS + 70_000,
+      projection: makeProjection({
+        sessionId: 'agy-orch-cover',
+        agentType: 'antigravity',
+        lifecycleState: 'idle',
+        turns: [
+          makeTurn({
+            id: 'turn-1',
+            startedAt: TS,
+            endedAt: TS + 70_000,
+            isRunning: false,
+            verifyPassCount: 1,
+            deliveryReceipt: {
+              verdict: 'read_only',
+              summary: '',
+              mutatedSourceFiles: 0,
+              verifiedStacks: ['swift'],
+              lastVerifyPassTs: TS + 20_000,
+              lastVerifyPassSummary: 'swift test 通过',
+            },
+          }),
+        ],
+      }),
+    });
+    const waveC = buildWorkspaceSummaries([earlyOrch, worker])[0]!.waves[0]!;
+    expect(waveC.deliveryReceipt?.verdict).toBe('unverified_mutation');
+  });
+});

@@ -1,0 +1,577 @@
+// ============================================================================
+// Pi JSONL 实时增量尾随监听适配器（LiveIngestionPort 的 Pi 实现）
+//
+// 设计要点：
+// 1. 增量字节偏移尾随：每个文件只维护 byteOffset + 半行缓冲（Buffer，避免
+//    多字节字符被分片切断），绝不每次全量重读。首开 / 截断 / 分支回跳时才做
+//    一次全量 parsePiSessionJsonl（保证树形 active branch 100% 准确）。
+// 2. 单行增量解析复用 parser.ts 的确定性抽取逻辑（不复制事实构造逻辑）：
+//    新行被包进「合成 session 头 + 父节点占位行」的迷你文件里解析，随后把
+//    第一条事实的 parentId 接回上一批的尾部事实，形成连续 FactEvent 链。
+// 3. 安全降级重放：stat.size < byteOffset（截断/重写）、追加行 type 为
+//    branch_summary、或 parentId 回跳到非最新叶子（Pi `/tree` 切分支）时，
+//    自动全量重放并以 reset: true 发射，让下游整段重投影。
+// 4. 轮询（setInterval）而非 fs.watch：跨平台稳定、零漏事件，stop() 时彻底
+//    clearInterval 不泄漏句柄；所有读取失败 / 文件被删都优雅忽略不崩溃。
+// ============================================================================
+
+import { open, readdir, readFile, stat } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+
+import type { ActionCategory, FactEvent } from '../../domain/types.js';
+import type { LiveFactsBatch, LiveIngestionPort } from '../../ports/live.js';
+import { parsePiSessionJsonl } from './parser.js';
+import type { PiParserOptions } from './parser.js';
+
+const PI_AGENT_TYPE = 'pi';
+const DEFAULT_POLL_INTERVAL_MS = 800;
+const DEFAULT_MAX_ACTIVE_FILES = 16;
+const DEFAULT_ACTIVE_WINDOW_MS = 12 * 60 * 60 * 1000;
+const MAX_WALK_DEPTH = 3;
+const NEWLINE = 0x0a;
+
+export interface PiLiveTailerOptions {
+  /** 会话根目录，默认 path.join(os.homedir(), '.pi', 'agent', 'sessions')。 */
+  readonly sessionsRoot?: string;
+  /** 轮询间隔（毫秒），默认 800。 */
+  readonly pollIntervalMs?: number;
+  /** 同时跟踪的活跃会话文件上限（不含 watchFile 显式接入），默认 16。 */
+  readonly maxActiveFiles?: number;
+  /** 只跟踪最近该窗口内修改过的会话文件，默认 2 小时。 */
+  readonly activeWindowMs?: number;
+  readonly classifyAction?: (tool: string, args?: Record<string, unknown>) => ActionCategory;
+  readonly normalizeErrorFingerprint?: (text: string) => string;
+}
+
+// ============================================================================
+// 单文件尾随游标
+// ============================================================================
+
+interface FileCursor {
+  readonly filePath: string;
+  sessionId: string;
+  cwd: string;
+  /**
+   * 已消费到的绝对字节偏移：即 remainder 第一个字节在文件中的位置。
+   * 因此「已读取到的文件末尾」= byteOffset + remainder.length。
+   */
+  byteOffset: number;
+  /** 尚未以 `\n` 结尾的半行原始字节（Buffer：不会切断多字节字符）。 */
+  remainder: Buffer;
+  /** 文件里物理最后一条 entry 的 id（新追加行的 parentId 应指向它）。 */
+  lastEntryId: string | null;
+  /** 已发射的尾部事实 id，用于把新增事实接成连续链。 */
+  previousFactId: string | null;
+  seenEntryIds: Set<string>;
+  /** 尚未收到 toolResult 的 toolCall（callId → tool）。 */
+  callIndex: Map<string, string>;
+  lastTs: number;
+  /** 是否已完成过至少一次全量解析。 */
+  ready: boolean;
+}
+
+function createCursor(filePath: string): FileCursor {
+  return {
+    filePath,
+    sessionId: '',
+    cwd: '',
+    byteOffset: 0,
+    remainder: Buffer.alloc(0),
+    lastEntryId: null,
+    previousFactId: null,
+    seenEntryIds: new Set<string>(),
+    callIndex: new Map<string, string>(),
+    lastTs: 0,
+    ready: false,
+  };
+}
+
+// ============================================================================
+// 宽松 JSON 访问器
+// ============================================================================
+
+type JsonObject = Record<string, unknown>;
+
+function asObject(value: unknown): JsonObject | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  return value as JsonObject;
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+function tryParseObject(line: string): JsonObject | undefined {
+  try {
+    return asObject(JSON.parse(line) as unknown);
+  } catch {
+    return undefined;
+  }
+}
+
+/** 增量单行解析产生的树形告警（占位父行造成）对下游无意义，过滤掉。 */
+function isTreeNoise(warning: string): boolean {
+  return (
+    warning.includes('active branch') ||
+    warning.includes('已过滤') ||
+    warning.includes('session 头行')
+  );
+}
+
+function reattachParent(fact: FactEvent, parentId: string | null): FactEvent {
+  return { ...fact, parentId };
+}
+
+function withKnownTool(fact: FactEvent, tool: string): FactEvent {
+  return fact.kind === 'action_finished' ? { ...fact, tool } : fact;
+}
+
+function updateCallIndex(index: Map<string, string>, facts: readonly FactEvent[]): void {
+  for (const fact of facts) {
+    if (fact.kind === 'action_started') index.set(fact.callId, fact.tool);
+    else if (fact.kind === 'action_finished') index.delete(fact.callId);
+  }
+}
+
+/** 单遍扫描已完整成行的内容，取出全部 entry id 与物理最后一条 entry id。 */
+function scanEntryIndex(content: string): {
+  seenIds: Set<string>;
+  lastEntryId: string | null;
+} {
+  const seenIds = new Set<string>();
+  let lastEntryId: string | null = null;
+  for (const rawLine of content.split('\n')) {
+    const line = rawLine.trim();
+    if (line.length === 0) continue;
+    const obj = tryParseObject(line);
+    if (!obj) continue;
+    const type = asString(obj['type']);
+    if (type === undefined || type === 'session') continue;
+    const id = asString(obj['id']);
+    if (id === undefined || id.length === 0) continue;
+    seenIds.add(id);
+    lastEntryId = id;
+  }
+  return { seenIds, lastEntryId };
+}
+
+/**
+ * 把单条追加行包进迷你文件解析：合成 session 头（丢弃其 session_meta）+ 父节点占位行
+ * （`custom` 类型不产生任何事实，只用于让 active branch 回溯不报断链）。
+ */
+function buildIsolatedContent(
+  cursor: FileCursor,
+  parentId: string | null | undefined,
+  line: string,
+): string {
+  const rows: string[] = [
+    JSON.stringify({
+      type: 'session',
+      version: 3,
+      id: cursor.sessionId.length > 0 ? cursor.sessionId : 'unknown-session',
+      cwd: cursor.cwd,
+      timestamp: cursor.lastTs,
+    }),
+  ];
+  if (
+    typeof parentId === 'string' &&
+    cursor.lastEntryId !== null &&
+    parentId === cursor.lastEntryId
+  ) {
+    rows.push(
+      JSON.stringify({
+        type: 'custom',
+        id: parentId,
+        parentId: null,
+        timestamp: cursor.lastTs,
+      }),
+    );
+  }
+  rows.push(line);
+  return `${rows.join('\n')}\n`;
+}
+
+// ============================================================================
+// 适配器
+// ============================================================================
+
+export class PiLiveTailer implements LiveIngestionPort {
+  private readonly sessionsRoot: string;
+  private readonly pollIntervalMs: number;
+  private readonly maxActiveFiles: number;
+  private readonly activeWindowMs: number;
+  private readonly parserOptions: PiParserOptions;
+
+  private readonly tracked = new Map<string, FileCursor>();
+  private readonly pendingWatch = new Set<string>();
+
+  private onBatch: ((batch: LiveFactsBatch) => void) | undefined;
+  private timer: ReturnType<typeof setInterval> | undefined;
+  private ticking = false;
+  private running = false;
+
+  constructor(options?: PiLiveTailerOptions) {
+    this.sessionsRoot =
+      options?.sessionsRoot ?? path.join(os.homedir(), '.pi', 'agent', 'sessions');
+    this.pollIntervalMs =
+      options?.pollIntervalMs !== undefined && options.pollIntervalMs > 0
+        ? Math.floor(options.pollIntervalMs)
+        : DEFAULT_POLL_INTERVAL_MS;
+    this.maxActiveFiles =
+      options?.maxActiveFiles !== undefined && options.maxActiveFiles > 0
+        ? Math.floor(options.maxActiveFiles)
+        : DEFAULT_MAX_ACTIVE_FILES;
+    this.activeWindowMs =
+      options?.activeWindowMs !== undefined && options.activeWindowMs > 0
+        ? Math.floor(options.activeWindowMs)
+        : DEFAULT_ACTIVE_WINDOW_MS;
+    this.parserOptions = {
+      ...(options?.classifyAction !== undefined ? { classifyAction: options.classifyAction } : {}),
+      ...(options?.normalizeErrorFingerprint !== undefined
+        ? { normalizeErrorFingerprint: options.normalizeErrorFingerprint }
+        : {}),
+    };
+  }
+
+  // --------------------------------------------------------------------------
+  // LiveIngestionPort
+  // --------------------------------------------------------------------------
+
+  async start(onBatch: (batch: LiveFactsBatch) => void): Promise<void> {
+    if (this.running) return;
+    this.onBatch = onBatch;
+    this.running = true;
+
+    await this.loadExplicitFiles(this.pendingWatch);
+    this.pendingWatch.clear();
+    await this.discoverNewFiles();
+
+    if (!this.running) return;
+    this.timer = setInterval(() => {
+      void this.tick();
+    }, this.pollIntervalMs);
+    // 不让轮询定时器把宿主进程（CLI / 测试）钉住不退出。
+    const timer = this.timer as { unref?: () => void };
+    timer.unref?.();
+  }
+
+  async stop(): Promise<void> {
+    this.running = false;
+    if (this.timer !== undefined) {
+      clearInterval(this.timer);
+      this.timer = undefined;
+    }
+    this.onBatch = undefined;
+    this.ticking = false;
+    this.tracked.clear();
+    this.pendingWatch.clear();
+  }
+
+  /**
+   * 外部显式接入（如收到 Pi beacon 的 sessionPath）：立即纳入监控并读取一次。
+   * 显式接入不受 maxActiveFiles 上限约束——用户意图优先于自动发现。
+   */
+  async watchFile(filePath: string): Promise<void> {
+    const resolved = path.resolve(filePath);
+    if (!this.running) {
+      this.pendingWatch.add(resolved);
+      return;
+    }
+    const existing = this.tracked.get(resolved);
+    if (existing !== undefined) {
+      await this.refresh(existing);
+      return;
+    }
+    const cursor = createCursor(resolved);
+    this.tracked.set(resolved, cursor);
+    await this.replayFull(cursor);
+  }
+
+  // --------------------------------------------------------------------------
+  // 轮询
+  // --------------------------------------------------------------------------
+
+  private async tick(): Promise<void> {
+    if (!this.running || this.ticking) return;
+    this.ticking = true;
+    try {
+      for (const cursor of [...this.tracked.values()]) {
+        if (!this.running) return;
+        await this.refresh(cursor);
+      }
+      if (!this.running) return;
+      await this.discoverNewFiles();
+    } finally {
+      this.ticking = false;
+    }
+  }
+
+  private async refresh(cursor: FileCursor): Promise<void> {
+    let info;
+    try {
+      info = await stat(cursor.filePath);
+    } catch {
+      // 文件被删除 / 不可读：优雅退出跟踪，不崩溃。
+      this.tracked.delete(cursor.filePath);
+      return;
+    }
+
+    if (!cursor.ready || info.size < cursor.byteOffset + cursor.remainder.length) {
+      // 首次解析未成功，或文件被截断 / 重写（已读区域越界）：全量重放。
+      await this.replayFull(cursor);
+      return;
+    }
+    if (info.size === cursor.byteOffset + cursor.remainder.length) return;
+    await this.readIncremental(cursor);
+  }
+
+  // --------------------------------------------------------------------------
+  // 文件发现
+  // --------------------------------------------------------------------------
+
+  private async scanActiveFiles(now: number): Promise<readonly string[]> {
+    const threshold = now - this.activeWindowMs;
+    const found: { filePath: string; modifiedAt: number }[] = [];
+
+    const walk = async (dir: string, depth: number): Promise<void> => {
+      let entries;
+      try {
+        entries = await readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        const fullPath = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (depth < MAX_WALK_DEPTH) await walk(fullPath, depth + 1);
+          continue;
+        }
+        if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue;
+        try {
+          const info = await stat(fullPath);
+          if (info.mtimeMs >= threshold) found.push({ filePath: fullPath, modifiedAt: info.mtimeMs });
+        } catch {
+          // 并发删除等：跳过单个文件。
+        }
+      }
+    };
+
+    await walk(this.sessionsRoot, 0);
+    found.sort((left, right) => right.modifiedAt - left.modifiedAt);
+    return found.map((candidate) => candidate.filePath);
+  }
+
+  private async discoverNewFiles(): Promise<void> {
+    const candidates = await this.scanActiveFiles(Date.now());
+    for (const filePath of candidates) {
+      if (!this.running) return;
+      if (this.tracked.has(filePath)) continue;
+      if (this.tracked.size >= this.maxActiveFiles) return;
+      const cursor = createCursor(filePath);
+      this.tracked.set(filePath, cursor);
+      await this.replayFull(cursor);
+    }
+  }
+
+  private async loadExplicitFiles(paths: Iterable<string>): Promise<void> {
+    for (const filePath of paths) {
+      if (!this.running) return;
+      if (this.tracked.has(filePath)) continue;
+      const cursor = createCursor(filePath);
+      this.tracked.set(filePath, cursor);
+      await this.replayFull(cursor);
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // 全量重放（首开 / 截断 / 分支回跳）：reset = true
+  // --------------------------------------------------------------------------
+
+  private async replayFull(cursor: FileCursor): Promise<void> {
+    let buffer: Buffer;
+    try {
+      buffer = await readFile(cursor.filePath);
+    } catch {
+      this.tracked.delete(cursor.filePath);
+      return;
+    }
+
+    const lastNewline = buffer.lastIndexOf(NEWLINE);
+    const completeEnd = lastNewline >= 0 ? lastNewline + 1 : 0;
+    const completeText = completeEnd > 0 ? buffer.subarray(0, completeEnd).toString('utf8') : '';
+    const tail = completeEnd > 0 ? buffer.subarray(completeEnd) : buffer;
+
+    cursor.byteOffset = completeEnd;
+    // 复制一份，避免长期持有整个文件 buffer。
+    cursor.remainder = Buffer.from(tail);
+
+    if (completeEnd === 0) {
+      // 还没有任何完整行（刚创建 / 首行仍在写入）：等下一次追加。
+      return;
+    }
+
+    const parsed = parsePiSessionJsonl(completeText, cursor.filePath, this.parserOptions);
+    cursor.sessionId = parsed.sessionId;
+    cursor.cwd = parsed.cwd;
+    cursor.ready = true;
+
+    const index = scanEntryIndex(completeText);
+    cursor.seenEntryIds = index.seenIds;
+    cursor.lastEntryId = index.lastEntryId;
+
+    cursor.callIndex.clear();
+    updateCallIndex(cursor.callIndex, parsed.events);
+
+    cursor.previousFactId = parsed.events.at(-1)?.id ?? null;
+    cursor.lastTs = parsed.events.at(-1)?.ts ?? cursor.lastTs;
+
+    this.emit(parsed.events, parsed.warnings, true, cursor);
+  }
+
+  // --------------------------------------------------------------------------
+  // 增量尾随：只读 [byteOffset + remainder.length, size) 新增字节，reset = false
+  // --------------------------------------------------------------------------
+
+  private async readIncremental(cursor: FileCursor): Promise<void> {
+    let size: number;
+    try {
+      size = (await stat(cursor.filePath)).size;
+    } catch {
+      this.tracked.delete(cursor.filePath);
+      return;
+    }
+    const consumedEnd = cursor.byteOffset + cursor.remainder.length;
+    if (!cursor.ready || size < consumedEnd || size === consumedEnd) {
+      if (!cursor.ready || size < consumedEnd) await this.replayFull(cursor);
+      return;
+    }
+
+    const start = consumedEnd;
+    const length = size - start;
+    const chunk = Buffer.allocUnsafe(length);
+    let bytesRead = 0;
+    try {
+      const handle = await open(cursor.filePath, 'r');
+      try {
+        bytesRead = (await handle.read(chunk, 0, length, start)).bytesRead;
+      } finally {
+        await handle.close().catch(() => undefined);
+      }
+    } catch {
+      return;
+    }
+    if (bytesRead <= 0) return;
+
+    const merged = Buffer.concat([cursor.remainder, chunk.subarray(0, bytesRead)]);
+    const lastNewline = merged.lastIndexOf(NEWLINE);
+    if (lastNewline < 0) {
+      // 仍然没有完整行：整段留作 remainder，byteOffset 不动（它指向 remainder 首字节）。
+      cursor.remainder = Buffer.from(merged);
+      return;
+    }
+
+    const completeEnd = lastNewline + 1;
+    const completeText = merged.subarray(0, completeEnd).toString('utf8');
+    cursor.remainder = Buffer.from(merged.subarray(completeEnd));
+    cursor.byteOffset += completeEnd;
+
+    const facts: FactEvent[] = [];
+    const warnings: string[] = [];
+    let expectedParent = cursor.lastEntryId;
+
+    for (const rawLine of completeText.split('\n')) {
+      const line = rawLine.trim();
+      if (line.length === 0) continue;
+
+      const obj = tryParseObject(line);
+      if (!obj) {
+        warnings.push(`追加行 JSON 解析失败，已跳过（${cursor.filePath}）`);
+        continue;
+      }
+      const type = asString(obj['type']);
+      if (type === undefined || type === 'session') continue;
+
+      const id = asString(obj['id']);
+      const parentRaw = obj['parentId'];
+      const parentId =
+        parentRaw === null ? null : typeof parentRaw === 'string' ? parentRaw : undefined;
+
+      // `/tree` 切分支（branch_summary 或 parentId 回跳非最新叶子）→ 全量重放保证树形一致。
+      const branchJumped =
+        type === 'branch_summary' ||
+        (typeof parentId === 'string' &&
+          expectedParent !== null &&
+          parentId !== expectedParent);
+      if (branchJumped) {
+        await this.replayFull(cursor);
+        return;
+      }
+
+      if (id !== undefined && id.length > 0) {
+        if (cursor.seenEntryIds.has(id)) {
+          // 重复行（append-only 日志不该出现）：跳过避免事实 id 冲突。
+          expectedParent = id;
+          continue;
+        }
+        cursor.seenEntryIds.add(id);
+        cursor.lastEntryId = id;
+        expectedParent = id;
+      }
+
+      const isolated = parsePiSessionJsonl(
+        buildIsolatedContent(cursor, parentId, line),
+        cursor.filePath,
+        this.parserOptions,
+      );
+      for (const warning of isolated.warnings) {
+        if (!isTreeNoise(warning)) warnings.push(warning);
+      }
+
+      let first = true;
+      for (const fact of isolated.events) {
+        if (fact.kind === 'session_meta') continue;
+        let next = first ? reattachParent(fact, cursor.previousFactId) : fact;
+        if (next.kind === 'action_finished' && next.tool === 'unknown') {
+          const known = cursor.callIndex.get(next.callId);
+          if (known !== undefined) next = withKnownTool(next, known);
+        }
+        first = false;
+        facts.push(next);
+        cursor.previousFactId = next.id;
+        cursor.lastTs = Math.max(cursor.lastTs, next.ts);
+        updateCallIndex(cursor.callIndex, [next]);
+      }
+    }
+
+    if (facts.length > 0) this.emit(facts, warnings, false, cursor);
+  }
+
+  // --------------------------------------------------------------------------
+  // 发射
+  // --------------------------------------------------------------------------
+
+  private emit(
+    events: readonly FactEvent[],
+    warnings: readonly string[],
+    reset: boolean,
+    cursor: FileCursor,
+  ): void {
+    const onBatch = this.onBatch;
+    if (!this.running || onBatch === undefined) return;
+    const batch: LiveFactsBatch = {
+      sessionId: cursor.sessionId,
+      agentType: PI_AGENT_TYPE,
+      cwd: cursor.cwd,
+      sourcePath: cursor.filePath,
+      events,
+      reset,
+      warnings,
+    };
+    try {
+      onBatch(batch);
+    } catch {
+      // 消费者异常不能中断尾随循环。
+    }
+  }
+}

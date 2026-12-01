@@ -1,0 +1,104 @@
+import type {
+  CommandBaselineStats,
+  DiscoveredSession,
+  FactEvent,
+  L2DiagnosisRequest,
+  ProcessProbeResult,
+  SemanticAnnotation,
+  SessionProjection,
+  WorkspaceGroundTruth,
+} from '../domain/types.js';
+
+export interface IngestedSessionData {
+  readonly sessionId: string;
+  readonly cwd: string;
+  readonly agentType: string;
+  readonly events: readonly FactEvent[];
+  readonly warnings: readonly string[];
+}
+
+/**
+ * Inbound Port: Normalizes any external Agent log/stream into canonical FactEvents.
+ */
+export interface EventIngestionPort {
+  readonly agentType: string;
+  ingestFromSource(sourcePath: string): Promise<IngestedSessionData>;
+  discoverSessions?(options?: { limit?: number }): Promise<readonly DiscoveredSession[]>;
+}
+
+/**
+ * Outbound Port: Optional probabilistic semantic diagnoser (L2).
+ * Must return structured annotations grounded in FactEvent IDs.
+ */
+export interface SemanticDiagnoserPort {
+  readonly name: string;
+  diagnose(request: L2DiagnosisRequest): Promise<SemanticAnnotation>;
+}
+
+/**
+ * Outbound Port: Read-only ground-truth inspector for real workspace state (e.g. git status/diff).
+ */
+export interface GroundTruthPort {
+  inspect(cwd: string): Promise<WorkspaceGroundTruth>;
+}
+
+/**
+ * Core Domain Port: Deterministic session ledger & projection engine.
+ */
+export interface SessionEnginePort {
+  append(event: FactEvent): void;
+  appendAll(events: readonly FactEvent[]): void;
+  attachAnnotation(annotation: SemanticAnnotation): SemanticAnnotation;
+  getProjection(): SessionProjection;
+  getFactById(factId: string): FactEvent | undefined;
+}
+
+import type { LlmUsageRecord, LlmUsageSummary } from './live.js';
+
+/**
+ * Outbound Port: Persistent local cache for L2 semantic annotations.
+ * Keyed by deterministic content fingerprints so restarts trigger zero duplicate LLM calls.
+ */
+export interface SemanticCachePort {
+  get(cacheKey: string): SemanticAnnotation | undefined;
+  set(cacheKey: string, annotation: SemanticAnnotation): void;
+  flush?(): Promise<void>;
+}
+
+/**
+ * Outbound Port: Append-only audit ledger and live aggregator for LLM token & cache usage.
+ */
+export interface UsageLedgerPort {
+  record(entry: LlmUsageRecord): void;
+  getSummary(): LlmUsageSummary;
+}
+
+/**
+ * Outbound Port: Read-only historical command duration P50/P95 baseline loader
+ * (e.g. from SmartFlow ~/.smartflow/trace.db).
+ */
+export interface CommandBaselinesPort {
+  loadBaselines(): ReadonlyMap<string, CommandBaselineStats>;
+}
+
+/**
+ * Outbound Port: On-demand lightweight OS process probe triggered ONLY when a
+ * running command exceeds its dynamic SLO threshold (never polls in steady state).
+ */
+export interface ProcessProbePort {
+  probeCommand(input: {
+    readonly command: string;
+    readonly commandKey: string;
+    readonly cwd?: string;
+  }): Promise<ProcessProbeResult>;
+}
+
+/**
+ * Outbound Port: Append-only flight-recorder trace for AgentPulse/Vigil itself
+ * (crash post-mortems, watchdog decisions, policy blocks, delivery verdicts).
+ */
+export interface TraceRecorderPort {
+  record(event: string, data?: Readonly<Record<string, unknown>>): void;
+}
+
+export * from './live.js';

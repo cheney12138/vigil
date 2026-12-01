@@ -1,0 +1,774 @@
+import SwiftUI
+import Foundation
+
+// ============================================================================
+// WaveSubsections — WaveCard 内部的独立子区块视图
+//   - PlanStepsSection: 结构化清单进度（v1.0）
+//   - TimelineSection: 具象关键节点流程
+//   - CodeChangesSection: 0-Token 代码级改动汇总
+//   - SubtasksSection: 子任务 / Subagent 折叠区
+//   - WaveConclusionSection: 交付结论 / AI 深度解读
+//
+// macOS 26 避坑：不使用 `.blur(...)` / `.compositingGroup()`；
+// 内部 Logo 一律保持静止（isProcessing: false）。
+// ============================================================================
+
+/// 结构化任务清单进度（默认折叠，标题行直接展示当前进行中步骤）。
+struct WavePlanStepsSection: View {
+    let steps: [PlanStepItem]
+    @Binding var isExpanded: Bool
+
+    var body: some View {
+        if !steps.isEmpty {
+            let doneCount = steps.filter(\.isDone).count
+            let allDone = doneCount == steps.count
+            let inProgressStep = steps.first(where: \.isInProgress)
+            let ratio = max(0.0, min(1.0, Double(doneCount) / Double(steps.count)))
+
+            VStack(alignment: .leading, spacing: 5) {
+                Button {
+                    isExpanded.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 6.5, weight: .bold))
+                            .foregroundStyle(PulsePalette.secondaryText)
+
+                        Text("清单进度 \(doneCount)/\(steps.count)")
+                            .font(.system(size: 9, weight: .semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(PulsePalette.secondaryText)
+                            .fixedSize()
+
+                        if let current = inProgressStep {
+                            Text("· 正在：\(current.title)")
+                                .font(.system(size: 9, weight: .medium))
+                                .foregroundStyle(PulsePalette.primaryText)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        } else if allDone {
+                            Text("· 已全部完成")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(PulsePalette.emerald)
+                                .lineLimit(1)
+                        }
+
+                        Spacer(minLength: 0)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                GeometryReader { proxy in
+                    ZStack(alignment: .leading) {
+                        Capsule(style: .continuous)
+                            .fill(Color.white.opacity(0.08))
+                        if ratio > 0 {
+                            Capsule(style: .continuous)
+                                .fill(allDone ? PulsePalette.emerald : PulsePalette.sky)
+                                .frame(width: max(3, proxy.size.width * ratio))
+                        }
+                    }
+                }
+                .frame(height: 3)
+
+                if isExpanded {
+                    VStack(alignment: .leading, spacing: 3.5) {
+                        ForEach(Array(steps.enumerated()), id: \.offset) { _, step in
+                            planStepRow(step)
+                        }
+                    }
+                    .padding(.top, 1)
+                    .padding(.leading, 4)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func planStepRow(_ step: PlanStepItem) -> some View {
+        HStack(spacing: 6) {
+            Group {
+                if step.isDone {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(PulsePalette.emerald)
+                } else if step.isInProgress {
+                    StatusDot(color: PulsePalette.sky, size: 6, glowing: true)
+                } else if step.isFailed {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(PulsePalette.coral)
+                } else {
+                    Image(systemName: "circle")
+                        .font(.system(size: 8, weight: .medium))
+                        .foregroundStyle(PulsePalette.tertiaryText)
+                }
+            }
+            .frame(width: 10, alignment: .center)
+
+            Text(step.title)
+                .font(.system(size: 9, weight: step.isInProgress ? .semibold : .regular))
+                .foregroundStyle(
+                    step.isInProgress
+                        ? PulsePalette.primaryText
+                        : (step.isFailed ? PulsePalette.coral : PulsePalette.secondaryText)
+                )
+                .lineLimit(2)
+                .truncationMode(.tail)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Spacer(minLength: 0)
+        }
+    }
+}
+
+/// 具象关键节点流程（取代「探索 8 > 修改 12」彩虹条）。
+struct WaveTimelineSection: View {
+    let allSteps: [TurnTimelineStep]
+    let isWaveRunning: Bool
+    let waveStartedAtMs: Double
+    let liveStepStartedAtMs: Double
+    let sourceChanges: [FileChangeSummary]
+    @Binding var isExpanded: Bool
+
+    private static let runningTimelineLimit = 5
+    private static let finishedTimelineLimit = 3
+
+    private var visibleSteps: [TurnTimelineStep] {
+        guard !allSteps.isEmpty else { return [] }
+        if isWaveRunning { return Array(allSteps.suffix(Self.runningTimelineLimit)) }
+        if isExpanded { return allSteps }
+        return Array(allSteps.suffix(Self.finishedTimelineLimit))
+    }
+
+    private var canExpand: Bool {
+        !isWaveRunning && allSteps.count > Self.finishedTimelineLimit
+    }
+
+    var body: some View {
+        let steps = visibleSteps
+        if !steps.isEmpty {
+            VStack(alignment: .leading, spacing: 4.5) {
+                ForEach(steps) { step in
+                    timelineRow(step)
+                }
+                if canExpand {
+                    timelineToggle
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func timelineRow(_ step: TurnTimelineStep) -> some View {
+        let tint = timelineTint(step)
+        let startedAt = step.ts > 0 ? step.ts : liveStepStartedAtMs
+
+        return HStack(alignment: .top, spacing: 5) {
+            Image(systemName: timelineIcon(step))
+                .font(.system(size: 7.5, weight: .bold))
+                .foregroundStyle(tint)
+                .frame(width: 10, alignment: .center)
+                .padding(.top, 1.5)
+
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 4) {
+                    Text(timelineLabel(step))
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(PulsePalette.bodyText)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    if let change = matchingChange(step) {
+                        // +0 -0 一律不渲染：只展示真实存在的增删行。
+                        if let added = LineDeltaText.added(change.addedLines) {
+                            Text(added)
+                                .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(PulsePalette.emerald)
+                        }
+                        if let removed = LineDeltaText.removed(change.removedLines) {
+                            Text(removed)
+                                .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(PulsePalette.coral)
+                        }
+                    }
+
+                    if let times = repeatCount(step) {
+                        let badgeTint = step.isFailed ? PulsePalette.coral : PulsePalette.secondaryText
+                        Text("×\(times)")
+                            .font(.system(size: 8, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(badgeTint)
+                            .padding(.horizontal, 3.5)
+                            .padding(.vertical, 0.5)
+                            .background(Capsule(style: .continuous).fill(badgeTint.opacity(step.isFailed ? 0.18 : 0.14)))
+                            .fixedSize()
+                    }
+
+                    if step.isRunning, startedAt > 0 {
+                        LiveElapsedText(
+                            startedAtMs: startedAt,
+                            waveStartedAtMs: waveStartedAtMs > 0 ? waveStartedAtMs : nil
+                        )
+                    }
+
+                    Spacer(minLength: 0)
+                }
+
+                if let detail = timelineDetail(step) {
+                    Text(detail)
+                        .font(.system(size: 8.5))
+                        .foregroundStyle(PulsePalette.tertiaryText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var timelineToggle: some View {
+        Button {
+            isExpanded.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                    .font(.system(size: 6.5, weight: .bold))
+                Text(isExpanded ? "收起节点" : "展开全部 \(allSteps.count) 个节点")
+                    .font(.system(size: 8.5, weight: .medium))
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(PulsePalette.metaText)
+            .padding(.vertical, 1)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    /// 思考类节点：后端 kind 偶尔会错标成 command，但文案里明确写着「思考」——
+    /// 一律按紫色星芒渲染，绝不让终端图标出现在思考上。
+    private func isThinkingStep(_ step: TurnTimelineStep) -> Bool {
+        if step.kind == "thinking" { return true }
+        guard step.kind == "command" else { return false }
+        let text = singleLinePrompt(step.label).lowercased()
+        return text.contains("思考") || text.contains("thinking")
+    }
+
+    private func timelineIcon(_ step: TurnTimelineStep) -> String {
+        if step.isFailed { return "xmark.octagon.fill" }
+        if isThinkingStep(step) { return "sparkles" }
+        switch step.kind {
+        case "edit": return "pencil"
+        case "verify": return "checkmark.seal.fill"
+        case "command": return "terminal"
+        case "thinking": return "sparkles"
+        case "subagent": return "person.2.fill"
+        case "alert": return "exclamationmark.triangle.fill"
+        default: return "circle.dashed"
+        }
+    }
+
+    private func timelineTint(_ step: TurnTimelineStep) -> Color {
+        if step.isFailed { return PulsePalette.coral }
+        if isThinkingStep(step) { return PulsePalette.violet }
+        if step.isRunning { return step.kind == "command" ? PulsePalette.emerald : PulsePalette.sky }
+        switch step.kind {
+        case "edit": return PulsePalette.violet
+        case "verify": return PulsePalette.emerald
+        case "alert": return PulsePalette.amber
+        default: return PulsePalette.secondaryText
+        }
+    }
+
+    private func timelineLabel(_ step: TurnTimelineStep) -> String {
+        let raw = readableWaveText(step.label) ?? readableWaveText(step.detail ?? "") ?? "执行中"
+        // 若右侧已渲染彩色 `+N -M` 行数胶囊，剥掉后端 label 自带的 `(+a/-b)` 尾巴，避免一行出现两套行数。
+        guard matchingChange(step) != nil else { return raw }
+        return raw.replacingOccurrences(
+            of: #"\s*\(\+\d+/-\d+\)\s*$"#,
+            with: "",
+            options: .regularExpression
+        )
+    }
+
+    private func timelineDetail(_ step: TurnTimelineStep) -> String? {
+        // 编辑节点优先亮出「改了哪些符号」，比再复读一遍文件路径有用。
+        if let change = matchingChange(step), !change.symbols.isEmpty {
+            return change.symbols.prefix(3).joined(separator: " · ")
+        }
+        guard let detail = readableWaveText(step.detail ?? "") else { return nil }
+        if isDuplicateText(detail, of: timelineLabel(step)) { return nil }
+        return detail
+    }
+
+    private func repeatCount(_ step: TurnTimelineStep) -> Int? {
+        guard let count = step.count, count > 1 else { return nil }
+        return count
+    }
+
+    private func matchingChange(_ step: TurnTimelineStep) -> FileChangeSummary? {
+        guard step.kind == "edit" else { return nil }
+        let haystack = step.label + " " + (step.detail ?? "")
+        return sourceChanges.first { change in
+            let name = change.path.split(separator: "/").last.map(String.init) ?? change.path
+            guard !name.isEmpty else { return false }
+            return haystack.contains(name)
+        }
+    }
+}
+
+/// 0-Token 代码级改动汇总（过滤噪音后；焦点卡默认展开前 3 个文件）。
+struct WaveCodeChangesSection: View {
+    let sourceChanges: [FileChangeSummary]
+    let isFocusCard: Bool
+    var isGitReconciled: Bool = false
+    @Binding var overrideExpanded: Bool?
+    @Binding var showAll: Bool
+
+    private static let maxCodeChangeRows = 8
+    /// 焦点卡默认先亮的文件数（再多就收成一行「展开其余 M 个文件」）。
+    private static let focusCodeChangePreview = 3
+
+    private var totalAddedLines: Int { sourceChanges.reduce(0) { $0 + max(0, $1.addedLines) } }
+    private var totalRemovedLines: Int { sourceChanges.reduce(0) { $0 + max(0, $1.removedLines) } }
+
+    /// 代码改动是否展开：焦点卡默认展开，历史卡默认收起（省空间）。
+    private var isExpanded: Bool { overrideExpanded ?? isFocusCard }
+
+    /// 焦点卡默认只亮前 3 个文件；点过「展开其余」后最多 8 个；历史卡一次最多 8 行。
+    private var visibleCodeChanges: [FileChangeSummary] {
+        let limit = isFocusCard && !showAll
+            ? Self.focusCodeChangePreview
+            : Self.maxCodeChangeRows
+        return Array(sourceChanges.prefix(limit))
+    }
+
+    /// 焦点卡还有被收起来的文件（点一下就看得到更多）。
+    private var canExpandRemainingChanges: Bool {
+        isFocusCard
+            && !showAll
+            && sourceChanges.count > Self.focusCodeChangePreview
+    }
+
+    var body: some View {
+        if !sourceChanges.isEmpty {
+            VStack(alignment: .leading, spacing: 3) {
+                Button {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) {
+                        overrideExpanded = !isExpanded
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 6.5, weight: .bold))
+                        Text("代码改动 · \(sourceChanges.count) 文件")
+                            .font(.system(size: 9, weight: .semibold))
+                        // 汇总行同样不摆 +0 / -0：没有增行就不亮绿，没有删行就不亮红。
+                        if let added = LineDeltaText.added(totalAddedLines) {
+                            Text(added)
+                                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                .foregroundStyle(PulsePalette.emerald)
+                        }
+                        if let removed = LineDeltaText.removed(totalRemovedLines) {
+                            Text(removed)
+                                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                .foregroundStyle(PulsePalette.coral)
+                        }
+                        if isGitReconciled {
+                            Text("Git 核验")
+                                .font(.system(size: 7.5, weight: .semibold))
+                                .foregroundStyle(PulsePalette.emerald)
+                                .padding(.horizontal, 4.5)
+                                .padding(.vertical, 1)
+                                .background(Capsule(style: .continuous).fill(PulsePalette.emerald.opacity(0.14)))
+                                .fixedSize()
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .foregroundStyle(PulsePalette.secondaryText)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(isExpanded ? "收起代码改动明细" : "展开代码改动明细")
+
+                if isExpanded {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(visibleCodeChanges) { change in
+                            codeChangeRow(change)
+                        }
+                        if canExpandRemainingChanges {
+                            expandRemainingChangesButton(sourceChanges.count - Self.focusCodeChangePreview)
+                        } else if sourceChanges.count > Self.maxCodeChangeRows {
+                            Text("另有 \(sourceChanges.count - Self.maxCodeChangeRows) 个文件未展开")
+                                .font(.system(size: 8))
+                                .foregroundStyle(PulsePalette.tertiaryText)
+                        }
+                    }
+                    .padding(.leading, 12)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 2)
+        }
+    }
+
+    /// 焦点卡下方那行「展开其余 M 个文件」（最多放到 8 个）。
+    private func expandRemainingChangesButton(_ remaining: Int) -> some View {
+        Button {
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) {
+                showAll = true
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 6.5, weight: .bold))
+                Text("展开其余 \(remaining) 个文件")
+                    .font(.system(size: 8, weight: .medium))
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(PulsePalette.tertiaryText)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func codeChangeRow(_ change: FileChangeSummary) -> some View {
+        HStack(spacing: 5) {
+            Text(fileName(change.path))
+                .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                .foregroundStyle(PulsePalette.bodyText)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            // 纯符号改名 / 空改动时后端会下发 0/0：绝不渲染「+0 -0」这种假零。
+            if let added = LineDeltaText.added(change.addedLines) {
+                Text(added)
+                    .font(.system(size: 8, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(PulsePalette.emerald)
+            }
+            if let removed = LineDeltaText.removed(change.removedLines) {
+                Text(removed)
+                    .font(.system(size: 8, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(PulsePalette.coral)
+            }
+            if !change.symbols.isEmpty {
+                Text(change.symbols.prefix(4).joined(separator: ", "))
+                    .font(.system(size: 8))
+                    .foregroundStyle(PulsePalette.metaText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            } else if change.fromGit == true {
+                Text("Git")
+                    .font(.system(size: 7.5, weight: .medium))
+                    .foregroundStyle(PulsePalette.tertiaryText)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 0.5)
+                    .background(Capsule(style: .continuous).fill(Color.white.opacity(0.07)))
+                    .fixedSize()
+            }
+            Spacer(minLength: 0)
+        }
+    }
+}
+
+/// 子任务 / Subagent（统一折叠文件夹区）。
+struct WaveSubtasksSection: View {
+    let wave: WorkWave
+    var conflictingSessionIds: Set<String> = []
+    @Binding var overrideExpanded: Bool?
+
+    private struct SubtaskRow: Identifiable {
+        let id: String
+        let agentType: String
+        let title: String
+        let isRunning: Bool
+        let isStalled: Bool
+        let isFailed: Bool
+        let isConflicting: Bool
+        let detail: String?
+    }
+
+    /// 统一承载：并行波次的 worker（AGY 派出的 hc Pi workers）+ 会话内置 subagent。
+    private var subtaskRows: [SubtaskRow] {
+        var rows: [SubtaskRow] = []
+
+        // 只有真正的并行/编排波次才把 worker 列表展成「子任务」；
+        // 串行单会话（single_turn）里 workers[0] 就是自己本身，绝不能把自己误报成「1 个子任务」。
+        let workers: [WaveWorkerSummary]
+        if wave.mode == .parallelWave {
+            workers = wave.isOrchestrated ? wave.childWorkers : wave.workers
+        } else {
+            workers = []
+        }
+        for worker in workers {
+            rows.append(
+                SubtaskRow(
+                    id: "worker-\(worker.sessionId)",
+                    agentType: worker.agentType,
+                    title: workerTitle(worker),
+                    isRunning: worker.isRunning,
+                    isStalled: worker.liveState == .stalled,
+                    isFailed: !worker.isRunning && worker.liveState != .stalled && worker.verifyFailCount > 0,
+                    isConflicting: conflictingSessionIds.contains(worker.sessionId),
+                    detail: workerProgress(worker)
+                )
+            )
+        }
+
+        for activity in wave.subagents ?? [] {
+            rows.append(
+                SubtaskRow(
+                    id: "subagent-\(activity.id)",
+                    agentType: piBrandType,
+                    title: readableWaveText(activity.name)
+                        ?? readableWaveText(activity.taskSnippet)
+                        ?? "子任务",
+                    isRunning: activity.isRunning,
+                    isStalled: false,
+                    isFailed: activity.isFailed,
+                    isConflicting: false,
+                    detail: readableWaveText(activity.detail ?? "")
+                        ?? readableWaveText(activity.taskSnippet)
+                )
+            )
+        }
+        return rows
+    }
+
+    /// 内置 subagent 的品牌：波次里有 Pi 就用 Pi，否则兜底 pi。
+    private var piBrandType: String {
+        wave.agentTypes.first { AgentBrand(agentType: $0) == .pi } ?? "pi"
+    }
+
+    private var runningSubtaskCount: Int {
+        subtaskRows.reduce(0) { $1.isRunning ? $0 + 1 : $0 }
+    }
+
+    private var stalledSubtaskCount: Int {
+        subtaskRows.reduce(0) { $1.isStalled ? $0 + 1 : $0 }
+    }
+
+    private var isExpanded: Bool {
+        overrideExpanded ?? (wave.isRunning || runningSubtaskCount > 0 || stalledSubtaskCount > 0)
+    }
+
+    private func workerTitle(_ worker: WaveWorkerSummary) -> String {
+        if let role = readableWaveText(worker.roleTitle) { return role }
+        if let snippet = readableWaveText(worker.promptSnippet) { return snippet }
+        let suffix = String(worker.sessionId.suffix(4))
+        return suffix.isEmpty ? "并行子任务" : "子任务 #\(suffix)"
+    }
+
+    private func workerProgress(_ worker: WaveWorkerSummary) -> String? {
+        if let stage = readableWaveText(worker.stageTitle ?? "") { return stage }
+        if let changed = readableWaveText(worker.whatChanged ?? "") { return changed }
+        if !worker.touchedFiles.isEmpty { return "改动 \(worker.touchedFiles.count) 个文件" }
+        return nil
+    }
+
+    var body: some View {
+        let rows = subtaskRows
+        if !rows.isEmpty {
+            VStack(alignment: .leading, spacing: 3) {
+                Button {
+                    overrideExpanded = !isExpanded
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 6.5, weight: .bold))
+                        Text(subtasksToggleLabel(rows))
+                            .font(.system(size: 9, weight: .semibold))
+                        if stalledSubtaskCount > 0 {
+                            Text("● \(stalledSubtaskCount) 个疑似卡住")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .foregroundStyle(PulsePalette.coral)
+                        } else if runningSubtaskCount > 0 {
+                            Text("● \(runningSubtaskCount) 个在跑")
+                                .font(.system(size: 8.5, weight: .medium))
+                                .foregroundStyle(PulsePalette.sky)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .foregroundStyle(PulsePalette.secondaryText)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if isExpanded {
+                    VStack(spacing: 2) {
+                        ForEach(rows) { row in
+                            subtaskRow(row)
+                        }
+                    }
+                    .padding(.leading, 4)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func subtasksToggleLabel(_ rows: [SubtaskRow]) -> String {
+        if isExpanded { return "收起 \(rows.count) 个子任务" }
+        let stalled = rows.reduce(0) { $1.isStalled ? $0 + 1 : $0 }
+        let done = rows.reduce(0) { ($1.isRunning || $1.isStalled) ? $0 : $0 + 1 }
+        if stalled > 0 {
+            return "\(stalled) 个疑似卡住 · \(done)/\(rows.count) 完成"
+        }
+        return "\(done) 个子任务已完成"
+    }
+
+    private func subtaskRow(_ row: SubtaskRow) -> some View {
+        HStack(spacing: 5) {
+            AgentLogoView(agentType: row.agentType, isProcessing: false, size: 10)
+
+            Text(row.title)
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(PulsePalette.primaryText)
+                .lineLimit(1)
+
+            HStack(spacing: 3) {
+                if row.isStalled {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 7, weight: .bold))
+                } else if row.isRunning {
+                    StatusDot(color: PulsePalette.sky, size: 4.5, glowing: true)
+                } else {
+                    Image(systemName: row.isFailed ? "xmark.circle.fill" : "checkmark.circle.fill")
+                        .font(.system(size: 7, weight: .bold))
+                }
+                Text(row.isStalled ? "疑似卡住" : (row.isRunning ? "运行中" : (row.isFailed ? "失败" : "完成")))
+                    .font(.system(size: 8.5, weight: .semibold))
+            }
+            .foregroundStyle(
+                row.isStalled
+                    ? PulsePalette.coral
+                    : (row.isRunning
+                        ? PulsePalette.sky
+                        : (row.isFailed ? PulsePalette.coral : PulsePalette.emerald))
+            )
+            .fixedSize()
+
+            if row.isConflicting {
+                Text("撞车")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(PulsePalette.coral)
+                    .padding(.horizontal, 4.5)
+                    .padding(.vertical, 1)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(PulsePalette.coral.opacity(0.18))
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .stroke(PulsePalette.coral.opacity(0.35), lineWidth: 0.75)
+                    )
+                    .fixedSize()
+            }
+
+            Spacer(minLength: 4)
+
+            if let detail = row.detail, !detail.isEmpty {
+                Text(detail)
+                    .font(.system(size: 8.5))
+                    .foregroundStyle(PulsePalette.tertiaryText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(Color.white.opacity(0.04))
+        )
+    }
+}
+
+/// 交付结论 / AI 深度解读。
+struct WaveConclusionSection: View {
+    let wave: WorkWave
+    let promptText: String?
+    let activeDeliveryReceipt: DeliveryReceipt?
+
+    var body: some View {
+        let prompt = promptText ?? ""
+        let summary = readableWaveText(wave.summary)
+        let decision = readableWaveText(wave.decisionNote ?? "")
+
+        if wave.hasRealAiNarrative {
+            let change = summary.flatMap { isDuplicateText($0, of: prompt) ? nil : $0 }
+            let tradeoff = decision.flatMap { candidate in
+                isDuplicateText(candidate, of: prompt) || isDuplicateText(candidate, of: change ?? "")
+                    ? nil
+                    : candidate
+            }
+            if change != nil || tradeoff != nil {
+                HStack(alignment: .top, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        if let change {
+                            LabeledLine(
+                                icon: "wrench.and.screwdriver.fill",
+                                label: "实质改动",
+                                text: change,
+                                tint: PulsePalette.sky,
+                                lineLimit: 2
+                            )
+                        }
+                        if let tradeoff {
+                            LabeledLine(
+                                icon: "arrow.triangle.branch",
+                                label: "关键取舍",
+                                text: tradeoff,
+                                tint: PulsePalette.violet,
+                                lineLimit: 2
+                            )
+                        }
+                    }
+                    Spacer(minLength: 0)
+                    aiNarrativeMarker
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        } else if !wave.isRunning,
+                  activeDeliveryReceipt == nil,
+                  let summary,
+                  !isDuplicateText(summary, of: prompt) {
+            // 0-Token 模式的交付结论：一行干净的绿色 ✓，绝不复读用户提问。
+            deliveryLine(summary)
+        }
+    }
+
+    /// 卡片角落的一枚极简标记：只有真的跑过 AI 解读才出现，
+    /// 不再用底部常驻的「模型 · 远程 N 次 · … tok」开发调试条占位。
+    private var aiNarrativeMarker: some View {
+        let cached = wave.cacheHit == true
+        return Text(cached ? "DeepSeek · 缓存命中" : "DeepSeek")
+            .font(.system(size: 7.5, weight: .semibold))
+            .foregroundStyle(PulsePalette.tertiaryText)
+            .padding(.horizontal, 3.5)
+            .padding(.vertical, 0.5)
+            .background(Capsule(style: .continuous).fill(Color.white.opacity(0.07)))
+            .fixedSize()
+            .help(cached
+                  ? "这条解读直接命中本地缓存，没有产生模型调用"
+                  : "这条解读由 DeepSeek 生成（0-Token 之外的按需解读）")
+    }
+
+    private func deliveryLine(_ text: String) -> some View {
+        HStack(alignment: .top, spacing: 5) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 8.5, weight: .bold))
+                .foregroundStyle(PulsePalette.emerald)
+                .padding(.top, 1.5)
+            Text(text)
+                .font(.system(size: 10))
+                .foregroundStyle(PulsePalette.bodyText)
+                .lineLimit(2)
+                .truncationMode(.tail)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}

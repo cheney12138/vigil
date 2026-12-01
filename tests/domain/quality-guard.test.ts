@@ -1,0 +1,674 @@
+import { describe, expect, it } from 'vitest';
+
+import {
+  SessionEngine,
+  classifyAction,
+  detectFileTechStack,
+  detectVerifyCommandStacks,
+  evaluateDeliveryReceipt,
+  evaluateRuntimeGuardrails,
+  extractExplicitPromptScopes,
+  formatTechStackName,
+  formatTechStackVerifyHint,
+  isExemptDocOrConfigPath,
+} from '../../src/domain/index.js';
+import type { ActionCategory, FactEvent } from '../../src/domain/types.js';
+
+const CWD = '/Users/dev/agentBuild';
+
+class FactBuilder {
+  readonly facts: FactEvent[] = [];
+  private ts = 1_735_000_000_000;
+  private seq = 0;
+  private callSeq = 0;
+
+  private nextId(): string {
+    this.seq += 1;
+    return `f${this.seq}`;
+  }
+
+  private nextTs(step = 1_000): number {
+    this.ts += step;
+    return this.ts;
+  }
+
+  meta(cwd = CWD, sessionId = 'sess-qg', agentType = 'pi'): this {
+    this.facts.push({
+      id: this.nextId(),
+      parentId: null,
+      ts: this.nextTs(),
+      kind: 'session_meta',
+      sessionId,
+      cwd,
+      agentType,
+    });
+    return this;
+  }
+
+  prompt(text: string): this {
+    this.facts.push({
+      id: this.nextId(),
+      parentId: null,
+      ts: this.nextTs(),
+      kind: 'user_prompt',
+      text,
+    });
+    return this;
+  }
+
+  edit(targetPath: string, tool = 'edit'): this {
+    this.callSeq += 1;
+    const callId = `call-${this.callSeq}`;
+    this.facts.push({
+      id: this.nextId(),
+      parentId: null,
+      ts: this.nextTs(),
+      kind: 'action_started',
+      callId,
+      tool,
+      category: 'mutate',
+      targetPath,
+    });
+    this.facts.push({
+      id: this.nextId(),
+      parentId: null,
+      ts: this.nextTs(),
+      kind: 'action_finished',
+      callId,
+      tool,
+      isError: false,
+    });
+    return this;
+  }
+
+  verify(
+    command: string,
+    options: { isError?: boolean; outputSummary?: string; errorSummary?: string } = {},
+  ): this {
+    this.callSeq += 1;
+    const callId = `call-${this.callSeq}`;
+    this.facts.push({
+      id: this.nextId(),
+      parentId: null,
+      ts: this.nextTs(),
+      kind: 'action_started',
+      callId,
+      tool: 'bash',
+      category: classifyAction('bash', { command }),
+      command,
+    });
+    this.facts.push({
+      id: this.nextId(),
+      parentId: null,
+      ts: this.nextTs(),
+      kind: 'action_finished',
+      callId,
+      tool: 'bash',
+      isError: options.isError ?? false,
+      ...(options.outputSummary === undefined ? {} : { outputSummary: options.outputSummary }),
+      ...(options.errorSummary === undefined ? {} : { errorSummary: options.errorSummary }),
+    });
+    return this;
+  }
+
+  action(
+    tool: string,
+    category: ActionCategory,
+    extra: { targetPath?: string; command?: string; isError?: boolean } = {},
+  ): this {
+    this.callSeq += 1;
+    const callId = `call-${this.callSeq}`;
+    this.facts.push({
+      id: this.nextId(),
+      parentId: null,
+      ts: this.nextTs(),
+      kind: 'action_started',
+      callId,
+      tool,
+      category,
+      ...(extra.targetPath === undefined ? {} : { targetPath: extra.targetPath }),
+      ...(extra.command === undefined ? {} : { command: extra.command }),
+    });
+    this.facts.push({
+      id: this.nextId(),
+      parentId: null,
+      ts: this.nextTs(),
+      kind: 'action_finished',
+      callId,
+      tool,
+      isError: extra.isError ?? false,
+    });
+    return this;
+  }
+
+  finishNote(text = '已完成修改并验证通过'): this {
+    this.facts.push({
+      id: this.nextId(),
+      parentId: null,
+      ts: this.nextTs(),
+      kind: 'assistant_note',
+      text,
+      hasThinking: false,
+      stopReason: 'stop',
+    });
+    return this;
+  }
+}
+
+// ============================================================================
+// 1. ActionClassifier: visual / frontend / macOS build & capture scripts
+// ============================================================================
+
+describe('classifyAction · 视觉与构建验证命令扩展', () => {
+  const verifyCommands = [
+    'node scripts/cap.js',
+    'node scripts/cap.mjs --url http://localhost:5173',
+    './macos/scripts/build-app.sh release',
+    'bash scripts/capture.sh',
+    './scripts/screenshot.sh',
+    'npx vite build',
+    'vite build',
+    'npx tsc --noEmit',
+    'xcodebuild -scheme AgentPulse test',
+    'mcak dev',
+    'mcak doctor',
+    'npx playwright test',
+    'playwright test tests/e2e.spec.ts',
+    'mrn-verify --page payment',
+    'npx mrn-verify',
+    'npx vitest run',
+    'swift test',
+    'swift build',
+    'swift scripts/check-architecture.swift',
+    './scripts/check-architecture.swift',
+    'swift scripts/verify-foo.swift',
+    'scripts/check-all.sh',
+    'swift run check-arch',
+    'swift run my-test',
+  ];
+
+  for (const command of verifyCommands) {
+    it(`将 "${command}" 归类为 verify`, () => {
+      expect(classifyAction('bash', { command })).toBe('verify');
+    });
+  }
+
+  it('不把读文件、删文件、probe 或 git status 误判为 verify', () => {
+    expect(classifyAction('read_file', { targetPath: 'scripts/cap.js' })).toBe('inspect');
+    expect(classifyAction('bash', { command: 'cat scripts/cap.js' })).toBe('inspect');
+    expect(classifyAction('bash', { command: 'rm -rf screenshot.png' })).toBe('mutate');
+    expect(classifyAction('bash', { command: 'git status --short' })).toBe('inspect');
+    expect(classifyAction('bash', { command: 'node repro.js' })).toBe('probe');
+    expect(classifyAction('bash', { command: 'swift repro.swift' })).toBe('probe');
+    expect(classifyAction('bash', { command: 'swift run AgentPulse' })).toBe('probe');
+  });
+});
+
+// ============================================================================
+// 2. Exemption rules
+// ============================================================================
+
+describe('isExemptDocOrConfigPath', () => {
+  it('豁免纯文档、元数据、锁文件及噪音路径', () => {
+    expect(isExemptDocOrConfigPath('README.md')).toBe(true);
+    expect(isExemptDocOrConfigPath('/Users/dev/agentBuild/AGENTS.md')).toBe(true);
+    expect(isExemptDocOrConfigPath('docs/ARCHITECTURE.md')).toBe(true);
+    expect(isExemptDocOrConfigPath('notes.txt')).toBe(true);
+    expect(isExemptDocOrConfigPath('package-lock.json')).toBe(true);
+    expect(isExemptDocOrConfigPath('pnpm-lock.yaml')).toBe(true);
+    expect(isExemptDocOrConfigPath('Package.resolved')).toBe(true);
+    expect(isExemptDocOrConfigPath('/tmp/foo.ts')).toBe(true);
+    expect(isExemptDocOrConfigPath('/Users/dev/.gemini/scratch/a.ts')).toBe(true);
+    expect(isExemptDocOrConfigPath('artifacts/shot.png')).toBe(true);
+  });
+
+  it('不豁免源码与可执行配置', () => {
+    expect(isExemptDocOrConfigPath('src/domain/types.ts')).toBe(false);
+    expect(isExemptDocOrConfigPath('macos/Sources/App.swift')).toBe(false);
+    expect(isExemptDocOrConfigPath('package.json')).toBe(false);
+    expect(isExemptDocOrConfigPath('project.yml')).toBe(false);
+    expect(isExemptDocOrConfigPath('scripts/build-app.sh')).toBe(false);
+  });
+});
+
+// ============================================================================
+// 3. DeliveryReceipt (Strict Post-Last-Mutation QA)
+// ============================================================================
+
+describe('evaluateDeliveryReceipt', () => {
+  it('源码改动后跑过同栈通过校验 -> verified_pass，带 verifiedStacks 且无 followUpPrompt', () => {
+    const facts = new FactBuilder()
+      .edit(`${CWD}/macos/A.swift`)
+      .edit(`${CWD}/macos/B.swift`)
+      .edit(`${CWD}/macos/C.swift`)
+      .verify('swift test', { isError: false, outputSummary: 'Swift 测试 45/45 通过' })
+      .facts;
+
+    const receipt = evaluateDeliveryReceipt({ facts, cwd: CWD });
+    expect(receipt.verdict).toBe('verified_pass');
+    expect(receipt.mutatedSourceFiles).toBe(3);
+    expect(receipt.summary).toBe('改 3 文件 · Swift 测试 45/45 通过');
+    expect(receipt.verifiedStacks).toEqual(['swift']);
+    expect(receipt.followUpPrompt).toBeUndefined();
+  });
+
+  it('校验通过后又修改源码且未重测 -> unverified_mutation（验证后又改 1 文件未重测）', () => {
+    const facts = new FactBuilder()
+      .edit(`${CWD}/src/a.ts`)
+      .verify('npx vitest run', { isError: false, outputSummary: '测试 12 项通过' })
+      .edit(`${CWD}/src/b.ts`)
+      .facts;
+
+    const receipt = evaluateDeliveryReceipt({ facts, cwd: CWD });
+    expect(receipt.verdict).toBe('unverified_mutation');
+    expect(receipt.mutatedSourceFiles).toBe(2);
+    expect(receipt.summary).toBe('改 2 文件 · 验证后又改 1 文件未重测');
+    expect(receipt.followUpPrompt).toContain('b.ts');
+    expect(receipt.followUpPrompt).toContain('重新验证');
+  });
+
+  it('修改源码后零校验 -> unverified_mutation（点名具体文件名）', () => {
+    const facts = new FactBuilder()
+      .edit(`${CWD}/src/domain/quality-guard.ts`)
+      .edit(`${CWD}/src/domain/work-wave.ts`)
+      .facts;
+
+    const receipt = evaluateDeliveryReceipt({ facts, cwd: CWD });
+    expect(receipt.verdict).toBe('unverified_mutation');
+    expect(receipt.mutatedSourceFiles).toBe(2);
+    expect(receipt.summary).toBe('改 2 文件 · 末次改动后未跑校验');
+    expect(receipt.followUpPrompt).toContain('quality-guard.ts');
+    expect(receipt.followUpPrompt).toContain('work-wave.ts');
+  });
+
+  it('修改源码且末次校验失败 -> failing_exit（带报错摘要的补救指令）', () => {
+    const facts = new FactBuilder()
+      .edit(`${CWD}/src/domain/types.ts`)
+      .verify('npm run typecheck', {
+        isError: true,
+        errorSummary: 'TS2339: Property deliveryReceipt does not exist',
+      })
+      .facts;
+
+    const receipt = evaluateDeliveryReceipt({ facts, cwd: CWD });
+    expect(receipt.verdict).toBe('failing_exit');
+    expect(receipt.mutatedSourceFiles).toBe(1);
+    expect(receipt.summary).toContain('改 1 文件 · 末次校验仍失败');
+    expect(receipt.followUpPrompt).toContain('types.ts');
+    expect(receipt.followUpPrompt).toContain('TS2339');
+  });
+
+  it('只改 .md / AGENTS.md / /tmp/foo.ts -> read_only（豁免文档与临时文件）', () => {
+    const facts = new FactBuilder()
+      .edit(`${CWD}/README.md`)
+      .edit(`${CWD}/AGENTS.md`)
+      .edit('/tmp/foo.ts')
+      .facts;
+
+    const receipt = evaluateDeliveryReceipt({ facts, cwd: CWD });
+    expect(receipt.verdict).toBe('read_only');
+    expect(receipt.mutatedSourceFiles).toBe(0);
+    expect(receipt.summary).toBe('');
+    expect(receipt.followUpPrompt).toBeUndefined();
+  });
+
+  it('源码改动后运行视觉截图或 macOS 构建脚本 -> 识别为 verify 并给出 verified_pass', () => {
+    const cases: ReadonlyArray<readonly [string, string]> = [
+      [`${CWD}/src/App.tsx`, 'node scripts/cap.js'],
+      [`${CWD}/macos/Sources/App.swift`, './macos/scripts/build-app.sh release'],
+      [`${CWD}/src/App.tsx`, 'npx vite build'],
+    ];
+    for (const [filePath, cmd] of cases) {
+      const facts = new FactBuilder()
+        .edit(filePath)
+        .verify(cmd, { isError: false, outputSummary: '构建成功' })
+        .facts;
+      const receipt = evaluateDeliveryReceipt({ facts, cwd: CWD });
+      expect(receipt.verdict).toBe('verified_pass');
+      expect(receipt.mutatedSourceFiles).toBe(1);
+      expect(receipt.followUpPrompt).toBeUndefined();
+    }
+  });
+
+  it('swift 脚本验证（swift scripts/check-architecture.swift）回执显示脚本名，且时间线标签为 check-architecture.swift', () => {
+    const builder = new FactBuilder()
+      .meta(CWD)
+      .prompt('检查架构规则')
+      .edit(`${CWD}/macos/Sources/App.swift`)
+      .verify('swift scripts/check-architecture.swift', {
+        isError: false,
+        outputSummary: '校验通过',
+      })
+      .finishNote('检查通过');
+
+    const receipt = evaluateDeliveryReceipt({ facts: builder.facts, cwd: CWD });
+    expect(receipt.verdict).toBe('verified_pass');
+    expect(receipt.summary).toBe('改 1 文件 · check-architecture.swift 通过');
+    expect(receipt.verifiedStacks).toEqual(['swift']);
+
+    const engine = new SessionEngine();
+    engine.appendAll(builder.facts);
+    const turn = engine.getProjection().turns[0]!;
+    const verifyStep = turn.timeline?.find((step) => step.kind === 'verify');
+    expect(verifyStep?.label).toBe('check-architecture.swift');
+  });
+
+  it('跨栈覆盖校验：改 TS + Swift 仅跑 npm run typecheck -> 降级 unverified_mutation 并点名 Swift', () => {
+    const facts = new FactBuilder()
+      .edit(`${CWD}/src/domain/work-wave.ts`)
+      .edit(`${CWD}/macos/Sources/HotkeyTap.swift`)
+      .verify('npm run typecheck', { isError: false, outputSummary: '执行成功' })
+      .facts;
+
+    const receipt = evaluateDeliveryReceipt({ facts, cwd: CWD });
+    expect(receipt.verdict).toBe('unverified_mutation');
+    expect(receipt.mutatedSourceFiles).toBe(2);
+    expect(receipt.uncoveredStacks).toEqual(['swift']);
+    expect(receipt.summary).toBe('改 2 文件 · 改动含 Swift，但未跑 Swift/Xcode 校验');
+    expect(receipt.followUpPrompt).toContain('HotkeyTap.swift');
+    expect(receipt.followUpPrompt).toContain('swift test / xcodebuild');
+  });
+
+  it('跨栈覆盖校验：联合命令 npm run typecheck && swift test 覆盖 TS + Swift -> verified_pass', () => {
+    const facts = new FactBuilder()
+      .edit(`${CWD}/src/domain/work-wave.ts`)
+      .edit(`${CWD}/macos/Sources/HotkeyTap.swift`)
+      .verify('npm run typecheck && swift test', { isError: false, outputSummary: '执行成功' })
+      .facts;
+
+    const receipt = evaluateDeliveryReceipt({ facts, cwd: CWD });
+    expect(receipt.verdict).toBe('verified_pass');
+    expect(receipt.verifiedStacks).toEqual(['ts', 'swift']);
+    expect(receipt.uncoveredStacks).toBeUndefined();
+    expect(receipt.followUpPrompt).toBeUndefined();
+  });
+
+  it('跨栈覆盖校验：分别在各自末次改动后通过（TS->vitest, Swift->swift test）-> verified_pass', () => {
+    const facts = new FactBuilder()
+      .edit(`${CWD}/src/a.ts`)
+      .verify('npx vitest run', { isError: false })
+      .edit(`${CWD}/macos/A.swift`)
+      .verify('swift test', { isError: false })
+      .facts;
+
+    const receipt = evaluateDeliveryReceipt({ facts, cwd: CWD });
+    expect(receipt.verdict).toBe('verified_pass');
+    expect(receipt.verifiedStacks).toEqual(['swift']);
+  });
+
+  it('跨栈覆盖校验：通用/E2E/中性脚本（cap.js / verify.sh）覆盖全栈；中性配置文件不触发跨栈误报', () => {
+    const swiftCap = new FactBuilder()
+      .edit(`${CWD}/macos/A.swift`)
+      .verify('node scripts/cap.js', { isError: false })
+      .facts;
+    const capReceipt = evaluateDeliveryReceipt({ facts: swiftCap, cwd: CWD });
+    expect(capReceipt.verdict).toBe('verified_pass');
+    expect(capReceipt.verifiedStacks).toEqual(['all']);
+
+    const neutralAndTs = new FactBuilder()
+      .edit(`${CWD}/package.json`)
+      .edit(`${CWD}/src/a.ts`)
+      .verify('npm run typecheck', { isError: false })
+      .facts;
+    expect(evaluateDeliveryReceipt({ facts: neutralAndTs, cwd: CWD }).verdict).toBe(
+      'verified_pass',
+    );
+  });
+});
+
+describe('技术栈识别辅助函数', () => {
+  it('detectFileTechStack 准确识别语言并忽略中性配置文件', () => {
+    expect(detectFileTechStack('src/a.ts')).toBe('ts');
+    expect(detectFileTechStack('src/App.tsx')).toBe('ts');
+    expect(detectFileTechStack('src/Page.vue')).toBe('ts');
+    expect(detectFileTechStack('macos/App.swift')).toBe('swift');
+    expect(detectFileTechStack('scripts/tool.py')).toBe('python');
+    expect(detectFileTechStack('cmd/main.go')).toBe('go');
+    expect(detectFileTechStack('src/lib.rs')).toBe('rust');
+    expect(detectFileTechStack('src/Main.java')).toBe('java');
+    expect(detectFileTechStack('src/Main.kt')).toBe('java');
+    expect(detectFileTechStack('package.json')).toBeUndefined();
+    expect(detectFileTechStack('scripts/build.sh')).toBeUndefined();
+    expect(detectFileTechStack('Info.plist')).toBeUndefined();
+  });
+
+  it('detectVerifyCommandStacks 支持联合命令、单栈命令与通用命令', () => {
+    expect(detectVerifyCommandStacks('npm run typecheck && swift test')).toEqual(
+      new Set(['ts', 'swift']),
+    );
+    expect(detectVerifyCommandStacks('pytest && go test ./...')).toEqual(
+      new Set(['python', 'go']),
+    );
+    expect(detectVerifyCommandStacks('cargo test')).toEqual(new Set(['rust']));
+    expect(detectVerifyCommandStacks('./gradlew test')).toEqual(new Set(['java']));
+    expect(detectVerifyCommandStacks('swift scripts/check-architecture.swift')).toEqual(
+      new Set(['swift']),
+    );
+    expect(detectVerifyCommandStacks('./macos/scripts/build-app.sh release')).toEqual(
+      new Set(['swift']),
+    );
+    expect(detectVerifyCommandStacks('node scripts/cap.js')).toBe('all');
+    expect(detectVerifyCommandStacks('npx playwright test')).toBe('all');
+    expect(detectVerifyCommandStacks('./scripts/verify.sh')).toBe('all');
+    expect(detectVerifyCommandStacks(undefined)).toBe('all');
+    expect(formatTechStackName('swift')).toBe('Swift');
+    expect(formatTechStackVerifyHint('ts')).toBe('npm run typecheck / vitest');
+  });
+});
+
+// ============================================================================
+// 4. Runtime Guardrails
+// ============================================================================
+
+describe('evaluateRuntimeGuardrails', () => {
+  it('churn_while_failing：无失败的健康连改 3 次不误报；夹杂校验失败后连改 3 次标红；再次通过后清零', () => {
+    const healthyEdits = new FactBuilder()
+      .edit(`${CWD}/src/a.ts`)
+      .edit(`${CWD}/src/a.ts`)
+      .edit(`${CWD}/src/a.ts`)
+      .facts;
+    expect(
+      evaluateRuntimeGuardrails({ facts: healthyEdits, userPrompt: '优化一下逻辑', cwd: CWD }),
+    ).toBeUndefined();
+
+    const failingChurn = new FactBuilder()
+      .edit(`${CWD}/src/a.ts`)
+      .verify('npm test', { isError: true, errorSummary: 'AssertionError: expected 1 to be 2' })
+      .edit(`${CWD}/src/a.ts`)
+      .edit(`${CWD}/src/a.ts`)
+      .facts;
+    const alert = evaluateRuntimeGuardrails({
+      facts: failingChurn,
+      userPrompt: '修一下测试',
+      cwd: CWD,
+    });
+    expect(alert).toBeDefined();
+    expect(alert!.code).toBe('churn_while_failing');
+    expect(alert!.severity).toBe('red');
+    expect(alert!.proactiveBanner).toBe(true);
+    expect(alert!.reason).toContain('a.ts');
+    expect(alert!.steeringPrompt).toContain('a.ts');
+    expect(alert!.steeringPrompt).toContain('AssertionError');
+
+    const recovered = new FactBuilder()
+      .edit(`${CWD}/src/a.ts`)
+      .verify('npm test', { isError: true, errorSummary: 'fail' })
+      .edit(`${CWD}/src/a.ts`)
+      .edit(`${CWD}/src/a.ts`)
+      .verify('npm test', { isError: false, outputSummary: '测试 5 项通过' })
+      .facts;
+    expect(
+      evaluateRuntimeGuardrails({ facts: recovered, userPrompt: '修一下测试', cwd: CWD }),
+    ).toBeUndefined();
+  });
+
+  it('已停用基于自然语言 prompt 的 explicit_scope_drift：散文含目录名或跨目录修改不再误报', () => {
+    expect(
+      extractExplicitPromptScopes('用 Node.js 帮我优化一下 pass/fail 状态判断 /plan', CWD),
+    ).toEqual([]);
+
+    const proseFacts = new FactBuilder().edit(`${CWD}/macos/Sources/HotkeyTap.swift`).facts;
+    expect(
+      evaluateRuntimeGuardrails({
+        facts: proseFacts,
+        userPrompt: 'app/产品的迭代过程中，先看看快捷键监听怎么优化',
+        cwd: CWD,
+      }),
+    ).toBeUndefined();
+
+    const crossDirFacts = new FactBuilder().edit(`${CWD}/macos/Foo.swift`).facts;
+    expect(
+      evaluateRuntimeGuardrails({
+        facts: crossDirFacts,
+        userPrompt: '请只修改 src/domain/ 目录',
+        cwd: CWD,
+      }),
+    ).toBeUndefined();
+  });
+
+  it('unverified_burst：改 4 文件静默；改 5 个源码文件未验证触发黄灯（proactiveBanner: false）；5 个 .md 豁免；验证后清零', () => {
+    const fourFiles = new FactBuilder()
+      .edit(`${CWD}/src/f1.ts`)
+      .edit(`${CWD}/src/f2.ts`)
+      .edit(`${CWD}/src/f3.ts`)
+      .edit(`${CWD}/src/f4.ts`)
+      .facts;
+    expect(
+      evaluateRuntimeGuardrails({ facts: fourFiles, userPrompt: '重构模块', cwd: CWD }),
+    ).toBeUndefined();
+
+    const fiveFiles = new FactBuilder()
+      .edit(`${CWD}/src/f1.ts`)
+      .edit(`${CWD}/src/f2.ts`)
+      .edit(`${CWD}/src/f3.ts`)
+      .edit(`${CWD}/src/f4.ts`)
+      .edit(`${CWD}/src/f5.ts`)
+      .facts;
+    const burst = evaluateRuntimeGuardrails({
+      facts: fiveFiles,
+      userPrompt: '重构模块',
+      cwd: CWD,
+    });
+    expect(burst).toBeDefined();
+    expect(burst!.code).toBe('unverified_burst');
+    expect(burst!.severity).toBe('amber');
+    expect(burst!.proactiveBanner).toBe(false);
+    expect(burst!.reason).toContain('5 个源码文件');
+    expect(burst!.steeringPrompt).toContain('f1.ts');
+
+    const fiveDocs = new FactBuilder()
+      .edit(`${CWD}/docs/d1.md`)
+      .edit(`${CWD}/docs/d2.md`)
+      .edit(`${CWD}/docs/d3.md`)
+      .edit(`${CWD}/docs/d4.md`)
+      .edit(`${CWD}/docs/d5.md`)
+      .facts;
+    expect(
+      evaluateRuntimeGuardrails({ facts: fiveDocs, userPrompt: '补文档', cwd: CWD }),
+    ).toBeUndefined();
+
+    const burstThenVerify = new FactBuilder()
+      .edit(`${CWD}/src/f1.ts`)
+      .edit(`${CWD}/src/f2.ts`)
+      .edit(`${CWD}/src/f3.ts`)
+      .edit(`${CWD}/src/f4.ts`)
+      .edit(`${CWD}/src/f5.ts`)
+      .verify('npm run typecheck', { isError: false })
+      .facts;
+    expect(
+      evaluateRuntimeGuardrails({ facts: burstThenVerify, userPrompt: '重构模块', cwd: CWD }),
+    ).toBeUndefined();
+  });
+
+  it('严格优先级：stalled > error_loop > churn_while_failing > unverified_burst', () => {
+    const facts = new FactBuilder()
+      .edit(`${CWD}/src/f1.ts`)
+      .verify('npm test', { isError: true, errorSummary: 'err' })
+      .edit(`${CWD}/src/f1.ts`)
+      .edit(`${CWD}/src/f1.ts`)
+      .edit(`${CWD}/src/f2.ts`)
+      .edit(`${CWD}/src/f3.ts`)
+      .edit(`${CWD}/src/f4.ts`)
+      .edit(`${CWD}/src/f5.ts`)
+      .facts;
+
+    const topStalled = evaluateRuntimeGuardrails({
+      facts,
+      userPrompt: '只改 macos/',
+      cwd: CWD,
+      stalledInfo: { stepLabel: '正在运行 npm test' },
+      errorLoopInfo: { count: 3, errorSummary: 'err' },
+    });
+    expect(topStalled!.code).toBe('stalled');
+
+    const topLoop = evaluateRuntimeGuardrails({
+      facts,
+      userPrompt: '只改 macos/',
+      cwd: CWD,
+      errorLoopInfo: { count: 3, errorSummary: 'err' },
+    });
+    expect(topLoop!.code).toBe('error_loop');
+
+    const topChurn = evaluateRuntimeGuardrails({
+      facts,
+      userPrompt: '只改 macos/',
+      cwd: CWD,
+    });
+    expect(topChurn!.code).toBe('churn_while_failing');
+
+    const burstFacts = new FactBuilder()
+      .edit(`${CWD}/src/f1.ts`)
+      .edit(`${CWD}/src/f2.ts`)
+      .edit(`${CWD}/src/f3.ts`)
+      .edit(`${CWD}/src/f4.ts`)
+      .edit(`${CWD}/src/f5.ts`)
+      .facts;
+    const topBurst = evaluateRuntimeGuardrails({
+      facts: burstFacts,
+      userPrompt: '只改 macos/',
+      cwd: CWD,
+    });
+    expect(topBurst!.code).toBe('unverified_burst');
+  });
+});
+
+// ============================================================================
+// 5. SessionEngine + TurnProjection Integration
+// ============================================================================
+
+describe('SessionEngine · 交付质检单与证据一致性', () => {
+  it('校验通过后再次修改源码时，TurnProjection 的 deliveryReceipt 与 evidenceLevel 同步降级为 unverified_mutation', () => {
+    const builder = new FactBuilder()
+      .meta(CWD)
+      .prompt('更新质检引擎')
+      .edit(`${CWD}/src/a.ts`)
+      .verify('npx vitest run', { isError: false, outputSummary: '测试 10 项通过' })
+      .edit(`${CWD}/src/b.ts`)
+      .finishNote('已完成');
+
+    const engine = new SessionEngine();
+    engine.appendAll(builder.facts);
+    const turn = engine.getProjection().turns[0]!;
+
+    expect(turn.deliveryReceipt?.verdict).toBe('unverified_mutation');
+    expect(turn.deliveryReceipt?.summary).toBe('改 2 文件 · 验证后又改 1 文件未重测');
+    expect(turn.evidenceLevel).toBe('unverified_mutation');
+  });
+
+  it('源码修改后执行 node scripts/cap.js 通过，交付质检单为 verified_pass', () => {
+    const builder = new FactBuilder()
+      .meta(CWD)
+      .prompt('修复样式并截图验证')
+      .edit(`${CWD}/src/ui.tsx`)
+      .verify('node scripts/cap.js', { isError: false, outputSummary: '校验通过' })
+      .finishNote('已修复并截图确认');
+
+    const engine = new SessionEngine();
+    engine.appendAll(builder.facts);
+    const turn = engine.getProjection().turns[0]!;
+
+    expect(turn.deliveryReceipt?.verdict).toBe('verified_pass');
+    expect(turn.deliveryReceipt?.mutatedSourceFiles).toBe(1);
+    expect(turn.evidenceLevel).toBe('verified_pass');
+  });
+});

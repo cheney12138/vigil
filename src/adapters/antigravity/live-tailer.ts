@@ -1,0 +1,521 @@
+// ============================================================================
+// Antigravity (AGY) 实时增量尾随监听适配器（LiveIngestionPort 的 AGY 实现）
+//
+// 与 PiLiveTailer 完全同构的「只读观测」：不写 AGY 任何文件、不装 hook、不改配置。
+//
+// 数据来源两条：
+//   1) conversation_summaries.db（只读）→ 有哪些会话、工作区、真实运行状态；
+//   2) brain/<convId>/.system_generated/logs/transcript.jsonl → 原子步骤日志。
+//
+// 每轮 poll：
+//   a) 从 DB 取近期会话；DB 不可用（为空）时兜底扫描 brain/*/ 下的 transcript；
+//   b) 每个会话按 byte-offset 增量读取，首次读取 emit session_meta（reset=true）；
+//   c) 权威状态同步：用 DB 的 isRunning 修正 liveState —— AGY 在 `hc wait`
+//      等子进程时 transcript 可能长时间没有新行，只有 DB 知道它仍在运行，
+//      这也是本适配器相对纯日志尾随的关键增量价值。
+// ============================================================================
+
+import { open, readdir, readFile, stat } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+
+import type { ActionCategory, FactEvent, LifecycleState } from '../../domain/types.js';
+import type { LiveFactsBatch, LiveIngestionPort } from '../../ports/live.js';
+import {
+  ANTIGRAVITY_AGENT_TYPE,
+  AntigravityTranscriptParser,
+  type AntigravityParserOptions,
+} from './parser.js';
+import {
+  defaultAntigravityRoot,
+  defaultAntigravityDbPath,
+  readAntigravityConversations,
+  type AntigravityConversationMeta,
+} from './db-reader.js';
+
+const DEFAULT_POLL_INTERVAL_MS = 1200;
+const DEFAULT_ACTIVE_WINDOW_MS = 12 * 60 * 60 * 1000;
+const DEFAULT_MAX_ACTIVE_CONVERSATIONS = 10;
+const TRANSCRIPT_SEGMENTS: readonly string[] = ['.system_generated', 'logs', 'transcript.jsonl'];
+const NEWLINE = 0x0a;
+/**
+ * 「向用户提问」类工具：在途时 AGY 真正在等的是**用户回答**，
+ * 不能报成 `executing_tool`（否则灵动岛会写「正在调用 ask_question」，还带计时器误导）。
+ */
+const USER_QUESTION_TOOLS: ReadonlySet<string> = new Set(['ask_question', 'ask_user']);
+const WAITING_ANSWER_DETAIL = '等待你回答问题';
+
+function isUserQuestionTool(toolName: string): boolean {
+  return USER_QUESTION_TOOLS.has(toolName.trim().toLowerCase());
+}
+
+export interface AntigravityLiveTailerOptions {
+  /** AGY 根目录，默认 `~/.gemini/antigravity`。 */
+  readonly antigravityRoot?: string;
+  /** conversation_summaries.db 路径，默认 `<antigravityRoot>/conversation_summaries.db`。 */
+  readonly dbPath?: string;
+  /** 轮询间隔（毫秒），默认 1200。 */
+  readonly pollIntervalMs?: number;
+  /** 只跟踪最近该窗口内修改过的会话，默认 12 小时。 */
+  readonly activeWindowMs?: number;
+  /** 同时跟踪的活跃会话上限，默认 10。 */
+  readonly maxActiveConversations?: number;
+  readonly classifyAction?: (tool: string, args?: Record<string, unknown>) => ActionCategory;
+  readonly normalizeErrorFingerprint?: (text: string) => string;
+  readonly now?: () => number;
+}
+
+interface ConversationTarget {
+  readonly conversationId: string;
+  readonly transcriptPath: string;
+  readonly cwd: string;
+  /** undefined = 状态未知（兜底扫描发现，DB 里没有记录）。 */
+  readonly isRunning?: boolean;
+  readonly parentConversationId?: string;
+}
+
+interface ConversationCursor {
+  readonly conversationId: string;
+  readonly transcriptPath: string;
+  readonly parser: AntigravityTranscriptParser;
+  /** DB 提供的权威 cwd（空串表示未知，回退 parser 推断值）。 */
+  cwd: string;
+  parentConversationId?: string;
+  byteOffset: number;
+  remainder: Buffer;
+  ready: boolean;
+  /** 最近一次发射的 lifecycle 状态，用于「状态变化才补事件」。 */
+  lastLifecycleState?: LifecycleState;
+}
+
+function createCursor(target: ConversationTarget, parserOptions: AntigravityParserOptions): ConversationCursor {
+  return {
+    conversationId: target.conversationId,
+    transcriptPath: target.transcriptPath,
+    parser: new AntigravityTranscriptParser({
+      ...parserOptions,
+      sessionId: target.conversationId,
+      cwd: target.cwd,
+    }),
+    cwd: target.cwd,
+    ...(target.parentConversationId === undefined ? {} : { parentConversationId: target.parentConversationId }),
+    byteOffset: 0,
+    remainder: Buffer.alloc(0),
+    ready: false,
+  };
+}
+
+export class AntigravityLiveTailer implements LiveIngestionPort {
+  private readonly antigravityRoot: string;
+  private readonly dbPath: string;
+  private readonly pollIntervalMs: number;
+  private readonly activeWindowMs: number;
+  private readonly maxActiveConversations: number;
+  private readonly parserOptions: AntigravityParserOptions;
+  private readonly now: () => number;
+
+  private readonly tracked = new Map<string, ConversationCursor>();
+
+  private onBatch: ((batch: LiveFactsBatch) => void) | undefined;
+  private timer: ReturnType<typeof setInterval> | undefined;
+  private ticking = false;
+  private running = false;
+
+  constructor(options?: AntigravityLiveTailerOptions) {
+    this.antigravityRoot = options?.antigravityRoot ?? defaultAntigravityRoot();
+    this.dbPath = options?.dbPath ?? defaultAntigravityDbPath(this.antigravityRoot);
+    this.pollIntervalMs =
+      options?.pollIntervalMs !== undefined && options.pollIntervalMs > 0
+        ? Math.floor(options.pollIntervalMs)
+        : DEFAULT_POLL_INTERVAL_MS;
+    this.activeWindowMs =
+      options?.activeWindowMs !== undefined && options.activeWindowMs > 0
+        ? Math.floor(options.activeWindowMs)
+        : DEFAULT_ACTIVE_WINDOW_MS;
+    this.maxActiveConversations =
+      options?.maxActiveConversations !== undefined && options.maxActiveConversations > 0
+        ? Math.floor(options.maxActiveConversations)
+        : DEFAULT_MAX_ACTIVE_CONVERSATIONS;
+    this.now = options?.now ?? (() => Date.now());
+    this.parserOptions = {
+      ...(options?.classifyAction === undefined ? {} : { classifyAction: options.classifyAction }),
+      ...(options?.normalizeErrorFingerprint === undefined
+        ? {}
+        : { normalizeErrorFingerprint: options.normalizeErrorFingerprint }),
+    };
+  }
+
+  // --------------------------------------------------------------------------
+  // LiveIngestionPort
+  // --------------------------------------------------------------------------
+
+  async start(onBatch: (batch: LiveFactsBatch) => void): Promise<void> {
+    if (this.running) return;
+    this.onBatch = onBatch;
+    this.running = true;
+
+    await this.tick();
+
+    if (!this.running) return;
+    this.timer = setInterval(() => {
+      void this.tick();
+    }, this.pollIntervalMs);
+    // 不让轮询定时器把宿主进程（CLI / 测试）钉住不退出。
+    const timer = this.timer as { unref?: () => void };
+    timer.unref?.();
+  }
+
+  async stop(): Promise<void> {
+    this.running = false;
+    if (this.timer !== undefined) {
+      clearInterval(this.timer);
+      this.timer = undefined;
+    }
+    this.onBatch = undefined;
+    this.ticking = false;
+    this.tracked.clear();
+  }
+
+  /** 测试 / 手动触发一次完整轮询（不等待定时器）。 */
+  async pollOnce(): Promise<void> {
+    await this.tick();
+  }
+
+  // --------------------------------------------------------------------------
+  // 轮询主体
+  // --------------------------------------------------------------------------
+
+  private async tick(): Promise<void> {
+    if (!this.running || this.ticking) return;
+    this.ticking = true;
+    try {
+      const targets = await this.resolveTargets();
+      for (const target of targets) {
+        if (!this.running) return;
+        await this.refresh(target);
+      }
+    } finally {
+      this.ticking = false;
+    }
+  }
+
+  private async refresh(target: ConversationTarget): Promise<void> {
+    const cursor = this.ensureCursor(target);
+
+    let info;
+    try {
+      info = await stat(cursor.transcriptPath);
+    } catch {
+      // transcript 尚未写入 / 已被删除：不崩溃，也不留无效游标。
+      this.tracked.delete(cursor.conversationId);
+      return;
+    }
+
+    const events: FactEvent[] = [];
+    const warnings: string[] = [];
+    let reset = false;
+
+    const consumedEnd = cursor.byteOffset + cursor.remainder.length;
+    if (!cursor.ready || info.size < consumedEnd) {
+      const replayed = await this.replayFull(cursor);
+      if (replayed === undefined) return;
+      events.push(...replayed.events);
+      warnings.push(...replayed.warnings);
+      reset = true;
+    } else if (info.size > consumedEnd) {
+      const incremental = await this.readIncremental(cursor, info.size);
+      events.push(...incremental.events);
+      warnings.push(...incremental.warnings);
+    }
+
+    // 权威状态同步：DB 的 isRunning 决定 running/idle，未配对工具决定 executing_tool。
+    const targetCwd = this.effectiveCwd(cursor, target);
+    if (targetCwd.length > 0) {
+      cursor.cwd = targetCwd;
+      cursor.parser.setKnownCwd(targetCwd);
+    }
+
+    const focus = cursor.parser.takePendingFocus();
+    const pendingTools = cursor.parser.pendingTools;
+    const askingUser = pendingTools.some((tool) => isUserQuestionTool(tool));
+    const desired: LifecycleState | undefined =
+      targetCwd.length > 0 && target.isRunning !== undefined
+        ? target.isRunning
+          ? askingUser
+            ? 'waiting_user'
+            : cursor.parser.pendingToolCount > 0
+              ? 'executing_tool'
+              : 'thinking'
+          : 'idle'
+        : undefined;
+
+    // 一批最多只发 **一条** lifecycle，且它必定代表最后生效的状态：
+    // 否则 update_focus 的 thinking 会把 executing_tool 盖掉，下游 liveState 就失真了。
+    const focusDetail = focus === undefined ? undefined : `focus · ${focus.detail}`;
+    const desiredChanged = desired !== undefined && desired !== cursor.lastLifecycleState;
+    const lifecycleState: LifecycleState | undefined =
+      desired ?? (focus === undefined ? undefined : 'thinking');
+    // 只要本批有新事件（例如等待后台任务时的 PLANNER_RESPONSE），即使 desired 未变化也要补发权威
+    // lifecycle，防止下游 LiveDaemon 把 DB `not_fully_idle = 1` 的在途子任务误覆写回 idle。
+    if (lifecycleState !== undefined && (desiredChanged || focus !== undefined || events.length > 0)) {
+      const detail =
+        focusDetail ??
+        (lifecycleState === 'waiting_user' && askingUser
+          ? WAITING_ANSWER_DETAIL
+          : lifecycleState === 'executing_tool' && pendingTools.length > 0
+            ? pendingTools.join(', ')
+            : lifecycleState === 'idle'
+              ? 'AGY 空闲'
+              : undefined);
+      // 首次回放的 idle / 历史 focus / 同态补发用日志真实时间戳，避免把卡住的会话刷成「刚刚活跃」。
+      const ts =
+        desired === undefined && focus !== undefined
+          ? focus.ts
+          : (!desiredChanged || (lifecycleState === 'idle' && reset)) && cursor.parser.lastTimestamp > 0
+            ? cursor.parser.lastTimestamp
+            : this.now();
+      events.push(cursor.parser.createLifecycleFact(lifecycleState, detail, ts));
+      if (desired !== undefined) cursor.lastLifecycleState = desired;
+    }
+
+    if (targetCwd.length === 0) {
+      // 无法确定工作目录：保留解析进度但不上报，等后续行里出现线索。
+      return;
+    }
+    cursor.cwd = targetCwd;
+
+    const incomingParentId =
+      target.parentConversationId !== undefined && target.parentConversationId.length > 0
+        ? target.parentConversationId
+        : undefined;
+    const parentId = incomingParentId ?? cursor.parentConversationId;
+    const parentAppeared =
+      cursor.ready &&
+      !reset &&
+      incomingParentId !== undefined &&
+      cursor.parentConversationId !== incomingParentId;
+
+    if (parentId !== undefined) {
+      cursor.parentConversationId = parentId;
+    }
+
+    if (reset) {
+      const metaTs = cursor.parser.lastTimestamp > 0 ? cursor.parser.lastTimestamp : this.now();
+      const meta = cursor.parser.buildSessionMeta(metaTs, targetCwd, parentId);
+      const head = events[0];
+      if (head !== undefined && head.parentId === null) {
+        // 让链首事实挂在 session_meta 下，保持 parentId 链连续。
+        events[0] = { ...head, parentId: meta.id } as FactEvent;
+      }
+      events.unshift(meta);
+    } else if (parentAppeared) {
+      const metaTs = cursor.parser.lastTimestamp > 0 ? cursor.parser.lastTimestamp : this.now();
+      const meta = cursor.parser.buildSessionMeta(metaTs, targetCwd, incomingParentId);
+      const head = events[0];
+      if (head !== undefined && head.parentId === null) {
+        events[0] = { ...head, parentId: meta.id } as FactEvent;
+      }
+      events.unshift(meta);
+    }
+
+    if (events.length === 0) return;
+    this.emit({
+      sessionId: cursor.conversationId,
+      agentType: ANTIGRAVITY_AGENT_TYPE,
+      cwd: targetCwd,
+      sourcePath: cursor.transcriptPath,
+      events,
+      reset,
+      warnings,
+    });
+  }
+
+  private effectiveCwd(cursor: ConversationCursor, target: ConversationTarget): string {
+    const fromDb = target.cwd.length > 0 ? target.cwd : cursor.cwd;
+    if (fromDb.length > 0) return fromDb;
+    return cursor.parser.knownCwd;
+  }
+
+  private ensureCursor(target: ConversationTarget): ConversationCursor {
+    const existing = this.tracked.get(target.conversationId);
+    if (existing !== undefined) {
+      if (target.cwd.length > 0) existing.cwd = target.cwd;
+      return existing;
+    }
+    const cursor = createCursor(target, this.parserOptions);
+    this.tracked.set(target.conversationId, cursor);
+    return cursor;
+  }
+
+  // --------------------------------------------------------------------------
+  // 目标发现：DB 优先，brain/ 目录兜底
+  // --------------------------------------------------------------------------
+
+  private async resolveTargets(): Promise<readonly ConversationTarget[]> {
+    const now = this.now();
+    const threshold = now - this.activeWindowMs;
+    const metas = readAntigravityConversations({
+      dbPath: this.dbPath,
+      limit: this.maxActiveConversations * 4,
+    });
+
+    const targets: ConversationTarget[] = [];
+    const seen = new Set<string>();
+
+    for (const meta of metas) {
+      if (targets.length >= this.maxActiveConversations) break;
+      if (!this.isWithinWindow(meta, threshold)) {
+        // 超窗口的历史会话反过来可以清掉游标，避免长期运行无限增长。
+        this.tracked.delete(meta.conversationId);
+        continue;
+      }
+      const target = this.targetFromMeta(meta);
+      if (target === undefined) continue;
+      seen.add(target.conversationId);
+      targets.push(target);
+    }
+
+    if (targets.length > 0) return targets;
+    return this.discoverFromBrain(threshold);
+  }
+
+  private isWithinWindow(meta: AntigravityConversationMeta, threshold: number): boolean {
+    if (meta.isRunning) return true;
+    if (meta.lastModifiedAt <= 0) return true;
+    return meta.lastModifiedAt >= threshold;
+  }
+
+  private targetFromMeta(meta: AntigravityConversationMeta): ConversationTarget | undefined {
+    if (meta.conversationId.length === 0) return undefined;
+    return {
+      conversationId: meta.conversationId,
+      transcriptPath: this.transcriptPathOf(meta.conversationId),
+      cwd: meta.cwd,
+      isRunning: meta.isRunning,
+      ...(meta.parentConversationId === undefined ? {} : { parentConversationId: meta.parentConversationId }),
+    };
+  }
+
+  /** DB 不可用时的兜底：直接扫 brain/<convId>/.system_generated/logs/transcript.jsonl。 */
+  private async discoverFromBrain(threshold: number): Promise<readonly ConversationTarget[]> {
+    const brainRoot = path.join(this.antigravityRoot, 'brain');
+    let entries;
+    try {
+      entries = await readdir(brainRoot, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+
+    const found: { conversationId: string; transcriptPath: string; modifiedAt: number }[] = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const transcriptPath = this.transcriptPathOf(entry.name);
+      try {
+        const info = await stat(transcriptPath);
+        if (info.mtimeMs >= threshold) {
+          found.push({ conversationId: entry.name, transcriptPath, modifiedAt: info.mtimeMs });
+        }
+      } catch {
+        // 该会话没有 transcript：跳过。
+      }
+    }
+    found.sort((left, right) => right.modifiedAt - left.modifiedAt);
+
+    return found.slice(0, this.maxActiveConversations).map((candidate) => ({
+      conversationId: candidate.conversationId,
+      transcriptPath: candidate.transcriptPath,
+      // 兜底路径没有 DB 元信息：cwd 交给 transcript 自行推断，状态未知。
+      cwd: '',
+    }));
+  }
+
+  private transcriptPathOf(conversationId: string): string {
+    return path.join(this.antigravityRoot, 'brain', conversationId, ...TRANSCRIPT_SEGMENTS);
+  }
+
+  // --------------------------------------------------------------------------
+  // 全量重放（首开 / 文件被截断）：reset = true
+  // --------------------------------------------------------------------------
+
+  private async replayFull(
+    cursor: ConversationCursor,
+  ): Promise<{ events: FactEvent[]; warnings: string[] } | undefined> {
+    let buffer: Buffer;
+    try {
+      buffer = await readFile(cursor.transcriptPath);
+    } catch {
+      this.tracked.delete(cursor.conversationId);
+      return undefined;
+    }
+
+    const lastNewline = buffer.lastIndexOf(NEWLINE);
+    const completeEnd = lastNewline >= 0 ? lastNewline + 1 : 0;
+    const completeText = completeEnd > 0 ? buffer.subarray(0, completeEnd).toString('utf8') : '';
+    const tail = completeEnd > 0 ? buffer.subarray(completeEnd) : buffer;
+
+    cursor.byteOffset = completeEnd;
+    cursor.remainder = Buffer.from(tail);
+    cursor.ready = true;
+
+    if (completeText.length === 0) return { events: [], warnings: [] };
+    const parsed = cursor.parser.feed(completeText);
+    return { events: [...parsed.events], warnings: [...parsed.warnings] };
+  }
+
+  // --------------------------------------------------------------------------
+  // 增量尾随
+  // --------------------------------------------------------------------------
+
+  private async readIncremental(
+    cursor: ConversationCursor,
+    size: number,
+  ): Promise<{ events: FactEvent[]; warnings: string[] }> {
+    const consumedEnd = cursor.byteOffset + cursor.remainder.length;
+    if (size <= consumedEnd) return { events: [], warnings: [] };
+
+    const start = consumedEnd;
+    const length = size - start;
+    const chunk = Buffer.allocUnsafe(length);
+    let bytesRead = 0;
+    try {
+      const handle = await open(cursor.transcriptPath, 'r');
+      try {
+        bytesRead = (await handle.read(chunk, 0, length, start)).bytesRead;
+      } finally {
+        await handle.close().catch(() => undefined);
+      }
+    } catch {
+      return { events: [], warnings: [] };
+    }
+    if (bytesRead <= 0) return { events: [], warnings: [] };
+
+    const merged = Buffer.concat([cursor.remainder, chunk.subarray(0, bytesRead)]);
+    const lastNewline = merged.lastIndexOf(NEWLINE);
+    if (lastNewline < 0) {
+      cursor.remainder = Buffer.from(merged);
+      return { events: [], warnings: [] };
+    }
+
+    const completeEnd = lastNewline + 1;
+    const completeText = merged.subarray(0, completeEnd).toString('utf8');
+    cursor.remainder = Buffer.from(merged.subarray(completeEnd));
+    cursor.byteOffset += completeEnd;
+
+    const parsed = cursor.parser.feed(completeText);
+    return { events: [...parsed.events], warnings: [...parsed.warnings] };
+  }
+
+  // --------------------------------------------------------------------------
+  // 发射
+  // --------------------------------------------------------------------------
+
+  private emit(batch: LiveFactsBatch): void {
+    const onBatch = this.onBatch;
+    if (!this.running || onBatch === undefined) return;
+    try {
+      onBatch(batch);
+    } catch {
+      // 消费者异常不能中断尾随循环。
+    }
+  }
+}

@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+
+# Build artifacts
+dist/
+packages/*/dist/
+apps/*/dist/
+*.tsbuildinfo
+
+# Swift / macOS build artifacts
+macos/.build/
+macos/.swiftpm/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+
+# Runtime / Logs / Local secrets
+*.log
+.env
+.env.local
+.DS_Store
+Thumbs.db
+coverage/
+.vitest/
+
+# Local personal validation reports (keep local only)
+docs/smartflow/VALIDATION_REPORT_30D.md
+

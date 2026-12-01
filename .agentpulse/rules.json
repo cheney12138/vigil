@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "commandGuards": [
+    {
+      "id": "no-git-commit-push",
+      "pattern": "\\bgit\\s+(?:commit|push)\\b",
+      "action": "confirm",
+      "reason": "仓库红线：严禁擅自 git commit / push，必须经人工确认"
+    },
+    {
+      "id": "no-pkill-9",
+      "pattern": "\\bpkill\\s+(?:-[A-Za-z]+\\s+)*-9\\b",
+      "action": "deny",
+      "reason": "禁止 pkill -9 强杀进程，请使用 SIGTERM（pkill -TERM）优雅退出"
+    },
+    {
+      "id": "no-adhoc-codesign",
+      "pattern": "\\bcodesign\\b[^\\n]*--sign\\s+-(?:\\s|$)",
+      "action": "deny",
+      "reason": "macOS 签名红线：严禁 ad-hoc 签名（--sign -），请锚定固定签名证书或使用 mcak"
+    }
+  ],
+  "codeRules": [
+    {
+      "id": "domain-no-node-io",
+      "files": [
+        "src/domain/**/*.ts",
+        "packages/policy/src/**/*.ts",
+        "packages/smartflow-core/domain/**/*.ts"
+      ],
+      "forbidPattern": "from\\s+['\"](?:node:|\\.\\./adapters|\\.\\./app)",
+      "ignoreCommentLines": true,
+      "severity": "red",
+      "reason": "六边形架构红线：纯领域内核严禁引入 Node I/O 或外层适配器/应用层依赖"
+    },
+    {
+      "id": "macos26-no-blur",
+      "files": ["macos/Sources/**/*.swift"],
+      "forbidPattern": "\\.(?:blur|compositingGroup)\\s*\\(",
+      "ignoreCommentLines": true,
+      "severity": "red",
+      "reason": "macOS 26 渲染红线：严禁使用 .blur() 或 .compositingGroup()"
+    }
+  ],
+  "deliveryContracts": [
+    {
+      "id": "ts-src-build",
+      "whenModified": ["src/**/*.ts", "packages/**/*.ts", "apps/**/*.ts"],
+      "requireVerify": ["npm\\s+run\\s+build|npm\\s+run\\s+typecheck|\\btsc\\b"],
+      "label": "TypeScript 编译构建",
+      "verifyHint": "npm run build"
+    },
+    {
+      "id": "macos-swift-build",
+      "whenModified": ["macos/Sources/**/*.swift"],
+      "requireVerify": ["build-app\\.sh|swift\\s+build|xcodebuild|mcak\\s+(?:dev|release)"],
+      "label": "macOS Swift 编译构建",
+      "verifyHint": "./macos/scripts/build-app.sh release"
+    }
+  ]
+}

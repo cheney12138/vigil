@@ -1,0 +1,1044 @@
+import { isNoiseFilePath } from './code-change-analyzer.js';
+import type {
+  ActionStartedFact,
+  DeliveryReceipt,
+  FactEvent,
+  GuardrailAlert,
+  GuardrailCode,
+  TechStack,
+} from './types.js';
+
+// ============================================================================
+// Pure 0-Token Delivery QA Receipt & Runtime Guardrail Engine
+//
+// Zero Node I/O, zero clocks, zero LLM calls, 100% deterministic.
+// ============================================================================
+
+const EXEMPT_EXTENSIONS: ReadonlySet<string> = new Set<string>([
+  '.md',
+  '.mdx',
+  '.txt',
+  '.rst',
+  '.adoc',
+  '.log',
+]);
+
+const EXEMPT_BASENAMES: ReadonlySet<string> = new Set<string>([
+  '.gitignore',
+  '.gitattributes',
+  '.editorconfig',
+  '.prettierrc',
+  '.npmrc',
+  'license',
+  'license.md',
+  'changelog.md',
+  'readme',
+  'readme.md',
+  'agents.md',
+  'claude.md',
+  'design.md',
+  'product.md',
+  'todo.md',
+  'package-lock.json',
+  'yarn.lock',
+  'pnpm-lock.yaml',
+  'package.resolved',
+]);
+
+const CODE_FILE_EXTENSIONS: ReadonlySet<string> = new Set<string>([
+  'ts',
+  'tsx',
+  'js',
+  'jsx',
+  'mjs',
+  'cjs',
+  'mts',
+  'cts',
+  'swift',
+  'py',
+  'go',
+  'rs',
+  'java',
+  'kt',
+  'kts',
+  'c',
+  'cc',
+  'cpp',
+  'h',
+  'hpp',
+  'cs',
+  'rb',
+  'php',
+  'css',
+  'scss',
+  'less',
+  'html',
+  'vue',
+  'svelte',
+  'sql',
+  'sh',
+  'bash',
+  'zsh',
+  'json',
+  'yaml',
+  'yml',
+  'toml',
+  'plist',
+  'xml',
+  'proto',
+  'graphql',
+]);
+
+const KNOWN_SCOPE_ROOT_DIRS: ReadonlySet<string> = new Set<string>([
+  'src',
+  'test',
+  'tests',
+  'macos',
+  'extension',
+  'extensions',
+  'app',
+  'apps',
+  'packages',
+  'package',
+  'pkg',
+  'lib',
+  'cmd',
+  'internal',
+  'scripts',
+  'config',
+  'public',
+  'assets',
+  'components',
+  'pages',
+  'views',
+  'sources',
+  'dist',
+  'server',
+  'client',
+  'web',
+  'ios',
+  'android',
+]);
+
+const PROSE_SLASH_PAIRS: ReadonlySet<string> = new Set<string>([
+  'pass/fail',
+  'true/false',
+  'red/amber',
+  'yes/no',
+  'on/off',
+  'read/write',
+  'and/or',
+  'cli/app',
+  'api/sdk',
+  'ui/ux',
+  'ios/macos',
+  'macos/ios',
+  'html/css',
+  'json/yaml',
+  'http/https',
+  'get/post',
+  'l1/l2',
+  't1/t2',
+  'input/output',
+  'start/end',
+  'before/after',
+  'good/bad',
+  'bad/good',
+]);
+
+const FRAMEWORK_PROSE_NAMES: ReadonlySet<string> = new Set<string>([
+  'Node.js',
+  'Next.js',
+  'Vue.js',
+  'React.js',
+  'Nuxt.js',
+  'Express.js',
+  'Electron.js',
+  'Three.js',
+  'Angular.js',
+  'Ember.js',
+  'Nest.js',
+  'Bun.js',
+  'Deno.js',
+  'D3.js',
+  'Chart.js',
+]);
+
+const CHURN_WHILE_FAILING_THRESHOLD = 3;
+const UNVERIFIED_BURST_THRESHOLD = 5;
+const MAX_FAIL_SUMMARY_CHARS = 48;
+
+export interface DeliveryReceiptInput {
+  readonly facts: readonly FactEvent[];
+  readonly hasErrorLoop?: boolean;
+  readonly cwd?: string;
+}
+
+export interface RuntimeGuardrailInput {
+  readonly facts: readonly FactEvent[];
+  readonly userPrompt: string;
+  readonly cwd?: string;
+  readonly errorLoopInfo?: {
+    readonly count: number;
+    readonly errorSummary?: string;
+  };
+  readonly stalledInfo?: {
+    readonly stepLabel?: string;
+    readonly elapsedSec?: number;
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Shared Pure Helpers
+// ---------------------------------------------------------------------------
+
+function normalizePath(filePath: string): string {
+  return filePath
+    .trim()
+    .replace(/\\/gu, '/')
+    .replace(/^\.\//u, '')
+    .replace(/\/+/gu, '/');
+}
+
+function normalizeDir(dirPath: string): string {
+  const norm = dirPath.trim().replace(/\\/gu, '/').replace(/\/+$/u, '');
+  return norm;
+}
+
+function basenameOf(filePath: string): string {
+  const norm = filePath.trim().replace(/\\/gu, '/').replace(/\/+$/u, '');
+  const idx = norm.lastIndexOf('/');
+  const tail = idx >= 0 ? norm.slice(idx + 1) : norm;
+  return tail.length > 0 ? tail : norm;
+}
+
+function extensionOf(fileName: string): string {
+  const idx = fileName.lastIndexOf('.');
+  if (idx <= 0 || idx === fileName.length - 1) {
+    return '';
+  }
+  return fileName.slice(idx).toLowerCase();
+}
+
+function clipText(text: string, max: number): string {
+  const cleaned = text.replace(/\s+/gu, ' ').trim();
+  if (cleaned.length <= max) {
+    return cleaned;
+  }
+  return `${cleaned.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
+}
+
+function nonEmptyText(value: string | undefined): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed.length === 0 ? undefined : trimmed;
+}
+
+function toProjectRelativePath(filePath: string, cwd?: string): string {
+  const normFile = normalizePath(filePath);
+  if (cwd === undefined) {
+    return normFile;
+  }
+  const normCwd = normalizeDir(cwd);
+  if (normCwd.length === 0) {
+    return normFile;
+  }
+  if (normFile === normCwd) {
+    return '.';
+  }
+  const prefix = `${normCwd}/`;
+  if (normFile.startsWith(prefix)) {
+    return normFile.slice(prefix.length);
+  }
+  return normFile;
+}
+
+export const GUARDRAIL_PRIORITY: Readonly<Record<GuardrailCode, number>> = {
+  unverified_burst: 1,
+  explicit_scope_drift: 2,
+  churn_while_failing: 3,
+  error_loop: 4,
+  policy_violation: 5,
+  file_conflict: 5,
+  stalled: 6,
+};
+
+export function formatTopFileNames(paths: readonly string[], limit = 3): string {
+  const names: string[] = [];
+  for (const filePath of paths) {
+    const name = basenameOf(filePath);
+    if (name.length > 0 && !names.includes(name)) {
+      names.push(name);
+    }
+  }
+  if (names.length === 0) {
+    return '相关文件';
+  }
+  if (names.length <= limit) {
+    return names.join('、');
+  }
+  return `${names.slice(0, limit).join('、')} 等 ${names.length} 个文件`;
+}
+
+/**
+ * 组合命令（如 `npx vite build && git push ... && ... | grep ...`）中，
+ * 前半段编译已明确打印成功标志，仅末尾管道/grep 退出码为 1 时，不应把整个波次误判为「带伤停机」。
+ */
+function isCompoundVerifyPassedDespiteTrailingExit(
+  command: string | undefined,
+  output: string | undefined,
+): boolean {
+  if (command === undefined || output === undefined) {
+    return false;
+  }
+  const hasCompoundChain = command.includes('&&') || /\|\s*grep\b/u.test(command);
+  if (!hasCompoundChain) {
+    return false;
+  }
+  const hasPassProof =
+    /✓\s*built in\s+\d/iu.test(output) ||
+    /\bBuild complete!/u.test(output) ||
+    /\b0 failed\b/iu.test(output);
+  if (!hasPassProof) {
+    return false;
+  }
+  const hasFailureMarker =
+    /\b(?:FAIL|FAILED|error TS\d+|SyntaxError|ReferenceError|TypeError|Build failed|compilation failed|Cannot find module)\b/u.test(
+      output,
+    );
+  return !hasFailureMarker;
+}
+
+function firstCleanErrorLine(raw: string | undefined): string | undefined {
+  const text = nonEmptyText(raw);
+  if (text === undefined) {
+    return undefined;
+  }
+  const firstLine = text
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  if (firstLine === undefined) {
+    return undefined;
+  }
+  return clipText(firstLine, 64);
+}
+
+function shortVerifyCommandName(started: ActionStartedFact): string | undefined {
+  const raw = (started.command ?? '').replace(/\s+/gu, ' ').trim();
+  if (raw.length === 0) {
+    return undefined;
+  }
+  const lowered = raw.toLowerCase();
+  const pkg = /\b(npm|pnpm|yarn|bun)\s+(run\s+)?([a-z0-9:_-]+)/u.exec(lowered);
+  if (pkg !== null && pkg[1] !== undefined && pkg[3] !== undefined) {
+    return `${pkg[1]} ${pkg[2] === undefined ? '' : 'run '}${pkg[3]}`;
+  }
+  const known: readonly (readonly [RegExp, string])[] = [
+    [/\bswift\s+test\b/u, 'swift test'],
+    [/\bswift\s+build\b/u, 'swift build'],
+    [/\bxcodebuild\b/u, 'xcodebuild'],
+    [/\bvitest\b/u, 'vitest'],
+    [/\btsc\b/u, 'tsc'],
+    [/\bvite\s+build\b/u, 'vite build'],
+    [/\bmrn-verify\b/u, 'mrn-verify'],
+    [/\bplaywright\b/u, 'playwright'],
+    [/\bmcak\s+dev\b/u, 'mcak dev'],
+    [/\bmcak\s+doctor\b/u, 'mcak doctor'],
+    [/\bpytest\b/u, 'pytest'],
+    [/\bgo\s+test\b/u, 'go test'],
+    [/\bcargo\s+test\b/u, 'cargo test'],
+  ];
+  for (const [pattern, label] of known) {
+    if (pattern.test(lowered)) {
+      return label;
+    }
+  }
+  const scriptMatch = /([\w./-]+\.(?:sh|bash|mjs|cjs|js|ts|py|swift))\b/u.exec(raw);
+  if (scriptMatch?.[1] !== undefined) {
+    return basenameOf(scriptMatch[1]);
+  }
+  return undefined;
+}
+
+function formatVerifyPassSummary(
+  started: ActionStartedFact,
+  outputSummary: string | undefined,
+): string {
+  const cleaned = nonEmptyText(outputSummary);
+  if (cleaned !== undefined) {
+    if (cleaned === '执行成功' || cleaned === '校验通过') {
+      const cmd = shortVerifyCommandName(started);
+      return cmd === undefined ? '验证通过' : `${cmd} 通过`;
+    }
+    return clipText(cleaned, 36);
+  }
+  const cmd = shortVerifyCommandName(started);
+  return cmd === undefined ? '验证通过' : `${cmd} 通过`;
+}
+
+function sortFactsChronologically(facts: readonly FactEvent[]): FactEvent[] {
+  return [...facts].sort((left, right) => left.ts - right.ts);
+}
+
+// ---------------------------------------------------------------------------
+// A. Document / Config / Noise Exemption
+// ---------------------------------------------------------------------------
+
+/**
+ * Returns true for scratch/noise files, pure documentation, or lockfiles that
+ * should NOT count as project source mutations for DeliveryReceipt or guardrails.
+ */
+export function isExemptDocOrConfigPath(filePath: string): boolean {
+  if (isNoiseFilePath(filePath)) {
+    return true;
+  }
+  const base = basenameOf(filePath).toLowerCase();
+  if (base.length === 0) {
+    return true;
+  }
+  if (EXEMPT_BASENAMES.has(base)) {
+    return true;
+  }
+  const ext = extensionOf(base);
+  return EXEMPT_EXTENSIONS.has(ext);
+}
+
+// ---------------------------------------------------------------------------
+// B. Cross-Stack Detection & Strict Post-Last-Mutation Delivery QA Receipt
+// ---------------------------------------------------------------------------
+
+const FILE_TECH_STACK_BY_EXT: Readonly<Record<string, TechStack>> = {
+  '.ts': 'ts',
+  '.tsx': 'ts',
+  '.js': 'ts',
+  '.jsx': 'ts',
+  '.mjs': 'ts',
+  '.cjs': 'ts',
+  '.mts': 'ts',
+  '.cts': 'ts',
+  '.vue': 'ts',
+  '.svelte': 'ts',
+  '.swift': 'swift',
+  '.py': 'python',
+  '.go': 'go',
+  '.rs': 'rust',
+  '.java': 'java',
+  '.kt': 'java',
+  '.kts': 'java',
+};
+
+const TECH_STACK_NAME: Readonly<Record<TechStack, string>> = {
+  ts: 'TypeScript/JS',
+  swift: 'Swift',
+  python: 'Python',
+  go: 'Go',
+  rust: 'Rust',
+  java: 'Java/Kotlin',
+};
+
+const TECH_STACK_VERIFY_HINT: Readonly<Record<TechStack, string>> = {
+  ts: 'npm run typecheck / vitest',
+  swift: 'swift test / xcodebuild',
+  python: 'pytest',
+  go: 'go test',
+  rust: 'cargo test',
+  java: 'mvn test / gradle test',
+};
+
+const GENERIC_VERIFY_RUNNER_PATTERN =
+  /\b(?:make|gmake|just|bazel|buck|playwright|cypress|mrn-verify)\b|(?:^|[\s/])(?:cap(?=[._-]|\b)|capture[\w.-]*|screenshot[\w.-]*)/iu;
+
+const TS_VERIFY_PATTERN =
+  /\b(?:npm|pnpm|yarn|bun|npx|pnpx|bunx|tsc|vitest|jest|eslint|biome|oxlint|tsup|rollup|webpack|tsx|ts-node)\b|\bvite\s+build\b|\bnode\b[^;&|\n]*\s--test\b|[\w./-]+\.(?:ts|tsx|js|jsx|mjs|cjs|mts|cts)\b/iu;
+
+const SWIFT_VERIFY_PATTERN =
+  /\bswift\s+(?:build|test|package|run)\b|\bxcodebuild\b|\bswiftlint\b|\bmcak\b|[\w./-]+\.swift\b|(?:^|[\s/'"])(?:\.\/)?macos\/[\w./-]+/iu;
+
+const PYTHON_VERIFY_PATTERN =
+  /\b(?:pytest|mypy|pyright|ruff|flake8|pylint)\b|\bpython3?\s+-m\b|[\w./-]+\.py\b/iu;
+
+const GO_VERIFY_PATTERN =
+  /\bgo\s+(?:test|build|vet)\b|\b(?:golangci-lint|staticcheck)\b/iu;
+
+const RUST_VERIFY_PATTERN = /\bcargo\b/iu;
+
+const JAVA_VERIFY_PATTERN =
+  /\b(?:mvn|mvnw|gradle|gradlew|kotlinc|javac)\b/iu;
+
+/**
+ * Detects the source tech stack of a file path by extension.
+ * Neutral config/shell/markup files return `undefined` so they never trigger cross-stack mismatches.
+ */
+export function detectFileTechStack(filePath: string): TechStack | undefined {
+  const base = basenameOf(filePath).toLowerCase();
+  if (base.length === 0) {
+    return undefined;
+  }
+  const ext = extensionOf(base);
+  return ext.length === 0 ? undefined : FILE_TECH_STACK_BY_EXT[ext];
+}
+
+/**
+ * Scans a verification command for all tech stack hints it covers.
+ * Generic multi-stack / E2E / visual runners or commands with no specific stack hint return `'all'`.
+ */
+export function detectVerifyCommandStacks(
+  command: string | undefined,
+): 'all' | ReadonlySet<TechStack> {
+  const cleaned = nonEmptyText(command);
+  if (cleaned === undefined) {
+    return 'all';
+  }
+  if (GENERIC_VERIFY_RUNNER_PATTERN.test(cleaned)) {
+    return 'all';
+  }
+  const stacks = new Set<TechStack>();
+  if (TS_VERIFY_PATTERN.test(cleaned)) {
+    stacks.add('ts');
+  }
+  if (SWIFT_VERIFY_PATTERN.test(cleaned)) {
+    stacks.add('swift');
+  }
+  if (PYTHON_VERIFY_PATTERN.test(cleaned)) {
+    stacks.add('python');
+  }
+  if (GO_VERIFY_PATTERN.test(cleaned)) {
+    stacks.add('go');
+  }
+  if (RUST_VERIFY_PATTERN.test(cleaned)) {
+    stacks.add('rust');
+  }
+  if (JAVA_VERIFY_PATTERN.test(cleaned)) {
+    stacks.add('java');
+  }
+  return stacks.size === 0 ? 'all' : stacks;
+}
+
+export function formatTechStackName(stack: TechStack): string {
+  return TECH_STACK_NAME[stack];
+}
+
+export function formatTechStackVerifyHint(stack: TechStack): string {
+  return TECH_STACK_VERIFY_HINT[stack];
+}
+
+export function buildCrossStackUncoveredReceipt(
+  mutatedSourceFiles: number,
+  uncoveredStacks: readonly TechStack[],
+  uncoveredFiles: readonly string[],
+  gitReconciled = false,
+): DeliveryReceipt {
+  const isSwiftOnly = uncoveredStacks.length === 1 && uncoveredStacks[0] === 'swift';
+  const stackNames = uncoveredStacks.map(formatTechStackName).join('、');
+  const displayStack = isSwiftOnly ? 'Swift' : stackNames;
+  const verifyTarget = isSwiftOnly ? 'Swift/Xcode' : stackNames;
+  const topUncovered = formatTopFileNames(uncoveredFiles, 3);
+  const hints = uncoveredStacks.map(formatTechStackVerifyHint).join(' / ');
+  return {
+    verdict: 'unverified_mutation',
+    summary: `改 ${mutatedSourceFiles} 文件 · 改动含 ${displayStack}，但未跑 ${verifyTarget} 校验`,
+    mutatedSourceFiles,
+    uncoveredStacks: [...uncoveredStacks],
+    followUpPrompt: `你修改了 ${topUncovered}，但尚未运行 ${verifyTarget} 相关校验。请补跑 ${hints} 确认无回归后再交付。`,
+    ...(gitReconciled ? { gitReconciled: true } : {}),
+  };
+}
+
+/**
+ * Computes a deterministic 0-token delivery QA receipt from one turn's facts.
+ * Any non-exempt source mutation strictly after the latest passing verify, or any
+ * mutated tech stack lacking a matching passing verify after its last mutation,
+ * downgrades the verdict to `unverified_mutation`.
+ */
+export function evaluateDeliveryReceipt(input: DeliveryReceiptInput): DeliveryReceipt {
+  const facts = sortFactsChronologically(input.facts);
+  const callMap = new Map<string, ActionStartedFact>();
+  const mutatedSourceFiles: string[] = [];
+  let mutationsAfterLastPass: string[] = [];
+
+  const lastMutatedOrderByStack = new Map<TechStack, number>();
+  const mutatedFilesByStack = new Map<TechStack, string[]>();
+  const lastVerifyPassOrderByStack = new Map<TechStack, number>();
+  let lastAllVerifyPassOrder = -1;
+  let verifiedStacksAfterLastMutation: (TechStack | 'all')[] = [];
+  let passedVerifyCommandsAfterLastMutation: string[] = [];
+
+  let lastSourceMutationTs = 0;
+  let lastSourceMutationOrder = -1;
+  let lastVerifyPassTs = 0;
+  let lastVerifyPassOrder = -1;
+  let lastVerifyPassSummary: string | undefined;
+  let lastVerifyFailTs = 0;
+  let lastVerifyFailOrder = -1;
+  let lastVerifyFailSummary: string | undefined;
+
+  for (let order = 0; order < facts.length; order += 1) {
+    const fact = facts[order];
+    if (fact === undefined) {
+      continue;
+    }
+    if (fact.kind === 'action_started') {
+      callMap.set(fact.callId, fact);
+      if (fact.category === 'mutate' && fact.targetPath !== undefined && !isExemptDocOrConfigPath(fact.targetPath)) {
+        const relPath = toProjectRelativePath(fact.targetPath, input.cwd);
+        if (!mutatedSourceFiles.includes(relPath)) {
+          mutatedSourceFiles.push(relPath);
+        }
+        lastSourceMutationTs = fact.ts;
+        lastSourceMutationOrder = order;
+        verifiedStacksAfterLastMutation = [];
+        passedVerifyCommandsAfterLastMutation = [];
+        const stack = detectFileTechStack(relPath);
+        if (stack !== undefined) {
+          lastMutatedOrderByStack.set(stack, order);
+          const list = mutatedFilesByStack.get(stack);
+          if (list === undefined) {
+            mutatedFilesByStack.set(stack, [relPath]);
+          } else if (!list.includes(relPath)) {
+            list.push(relPath);
+          }
+        }
+        if (lastVerifyPassOrder >= 0) {
+          if (!mutationsAfterLastPass.includes(relPath)) {
+            mutationsAfterLastPass.push(relPath);
+          }
+        }
+      }
+      continue;
+    }
+
+    if (fact.kind === 'action_finished') {
+      const started = callMap.get(fact.callId);
+      if (started?.category !== 'verify') {
+        continue;
+      }
+      const verifyEffectivelyPassed =
+        !fact.isError ||
+        isCompoundVerifyPassedDespiteTrailingExit(
+          started.command,
+          fact.errorSummary ?? fact.outputSummary,
+        );
+      if (verifyEffectivelyPassed) {
+        lastVerifyPassTs = fact.ts;
+        lastVerifyPassOrder = order;
+        lastVerifyPassSummary = formatVerifyPassSummary(started, fact.outputSummary);
+        mutationsAfterLastPass = [];
+
+        const trimmedCmd = started.command?.trim();
+        if (
+          trimmedCmd !== undefined &&
+          trimmedCmd.length > 0 &&
+          !passedVerifyCommandsAfterLastMutation.includes(trimmedCmd)
+        ) {
+          passedVerifyCommandsAfterLastMutation.push(trimmedCmd);
+        }
+
+        const cmdStacks = detectVerifyCommandStacks(started.command);
+        if (cmdStacks === 'all') {
+          lastAllVerifyPassOrder = order;
+          verifiedStacksAfterLastMutation = ['all'];
+        } else {
+          for (const stack of cmdStacks) {
+            lastVerifyPassOrderByStack.set(stack, order);
+            if (
+              !verifiedStacksAfterLastMutation.includes('all') &&
+              !verifiedStacksAfterLastMutation.includes(stack)
+            ) {
+              verifiedStacksAfterLastMutation.push(stack);
+            }
+          }
+        }
+      } else {
+        lastVerifyFailTs = fact.ts;
+        lastVerifyFailOrder = order;
+        lastVerifyFailSummary = firstCleanErrorLine(fact.errorSummary ?? fact.outputSummary);
+      }
+    }
+  }
+
+  const verifyFailedAfterPass =
+    lastVerifyFailOrder >= 0 &&
+    (lastVerifyPassOrder < 0 ||
+      lastVerifyFailTs > lastVerifyPassTs ||
+      (lastVerifyFailTs === lastVerifyPassTs && lastVerifyFailOrder > lastVerifyPassOrder));
+
+  const mutatedCount = mutatedSourceFiles.length;
+  if (mutatedCount === 0) {
+    const cleanPassOnly =
+      !verifyFailedAfterPass && input.hasErrorLoop !== true && lastVerifyPassOrder >= 0;
+    return {
+      verdict: 'read_only',
+      summary: '',
+      mutatedSourceFiles: 0,
+      ...(cleanPassOnly && verifiedStacksAfterLastMutation.length > 0
+        ? { verifiedStacks: verifiedStacksAfterLastMutation }
+        : {}),
+      ...(cleanPassOnly && passedVerifyCommandsAfterLastMutation.length > 0
+        ? { passedVerifyCommands: passedVerifyCommandsAfterLastMutation }
+        : {}),
+      ...(cleanPassOnly && lastVerifyPassTs > 0 ? { lastVerifyPassTs } : {}),
+      ...(cleanPassOnly && lastVerifyPassSummary !== undefined ? { lastVerifyPassSummary } : {}),
+    };
+  }
+
+  const topFiles = formatTopFileNames(mutatedSourceFiles);
+
+  if (input.hasErrorLoop === true || verifyFailedAfterPass) {
+    const baseSummary = `改 ${mutatedCount} 文件 · 末次校验仍失败`;
+    let summary = baseSummary;
+    if (lastVerifyFailSummary !== undefined) {
+      const candidate = `${baseSummary}（${lastVerifyFailSummary}）`;
+      if (candidate.length <= MAX_FAIL_SUMMARY_CHARS) {
+        summary = candidate;
+      }
+    }
+    const errHint =
+      lastVerifyFailSummary === undefined ? '' : `（${clipText(lastVerifyFailSummary, 48)}）`;
+    return {
+      verdict: 'failing_exit',
+      summary,
+      mutatedSourceFiles: mutatedCount,
+      followUpPrompt: `本轮修改了 ${topFiles}，但末次校验仍处于失败状态${errHint}。请先定位并修复该报错，重新运行编译/测试确认全绿后再交付。`,
+    };
+  }
+
+  const passedAfterLastMutation =
+    lastVerifyPassOrder >= 0 &&
+    (lastVerifyPassTs > lastSourceMutationTs ||
+      (lastVerifyPassTs === lastSourceMutationTs && lastVerifyPassOrder >= lastSourceMutationOrder));
+
+  if (passedAfterLastMutation) {
+    const uncoveredStacks: TechStack[] = [];
+    const uncoveredFiles: string[] = [];
+    for (const [stack, mutatedOrder] of lastMutatedOrderByStack) {
+      const stackPassOrder = Math.max(
+        lastVerifyPassOrderByStack.get(stack) ?? -1,
+        lastAllVerifyPassOrder,
+      );
+      if (stackPassOrder < mutatedOrder) {
+        uncoveredStacks.push(stack);
+        for (const file of mutatedFilesByStack.get(stack) ?? []) {
+          if (!uncoveredFiles.includes(file)) {
+            uncoveredFiles.push(file);
+          }
+        }
+      }
+    }
+
+    if (uncoveredStacks.length > 0) {
+      return buildCrossStackUncoveredReceipt(mutatedCount, uncoveredStacks, uncoveredFiles);
+    }
+
+    const detail = lastVerifyPassSummary ?? '末次改动后验证通过';
+    return {
+      verdict: 'verified_pass',
+      summary: `改 ${mutatedCount} 文件 · ${detail}`,
+      mutatedSourceFiles: mutatedCount,
+      ...(verifiedStacksAfterLastMutation.length > 0
+        ? { verifiedStacks: verifiedStacksAfterLastMutation }
+        : {}),
+      ...(passedVerifyCommandsAfterLastMutation.length > 0
+        ? { passedVerifyCommands: passedVerifyCommandsAfterLastMutation }
+        : {}),
+      ...(lastVerifyPassTs > 0 ? { lastVerifyPassTs } : {}),
+      ...(lastVerifyPassSummary !== undefined ? { lastVerifyPassSummary } : {}),
+    };
+  }
+
+  if (lastVerifyPassOrder >= 0) {
+    const afterFilesList =
+      mutationsAfterLastPass.length > 0 ? mutationsAfterLastPass : mutatedSourceFiles;
+    const afterCount = afterFilesList.length;
+    const afterNames = formatTopFileNames(afterFilesList);
+    return {
+      verdict: 'unverified_mutation',
+      summary: `改 ${mutatedCount} 文件 · 验证后又改 ${afterCount} 文件未重测`,
+      mutatedSourceFiles: mutatedCount,
+      followUpPrompt: `你刚才在校验通过后又修改了 ${afterNames}，尚未重新验证。请补跑对应的编译与测试检查确认通过后再交付。`,
+    };
+  }
+
+  return {
+    verdict: 'unverified_mutation',
+    summary: `改 ${mutatedCount} 文件 · 末次改动后未跑校验`,
+    mutatedSourceFiles: mutatedCount,
+    followUpPrompt: `你刚才修改了 ${topFiles}，但尚未运行任何编译或测试校验。请补跑对应验证确认无回归后再交付。`,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// C. Explicit Scope Extraction & Matching
+// ---------------------------------------------------------------------------
+
+function sanitizePromptForScopeScan(userPrompt: string): string {
+  return userPrompt
+    .replace(/https?:\/\/[^\s"'`<>)\]]+/giu, ' ')
+    .replace(/file:\/\/[^\s"'`<>)\]]+/giu, ' ')
+    .replace(/(?:^|[\s(（])\/[a-z][a-z0-9_-]{1,24}(?![/.\w-])/gu, ' ');
+}
+
+function trimPunctuation(token: string): string {
+  return token.replace(/^['"`(\[（【《]+|['"`),.;:!?，。；：！？\]）】》]+$/gu, '').trim();
+}
+
+function isRealSlashScope(token: string): boolean {
+  if (token.length === 0 || isNoiseFilePath(token)) {
+    return false;
+  }
+  const lowered = token.toLowerCase();
+  if (PROSE_SLASH_PAIRS.has(lowered)) {
+    return false;
+  }
+  // Pure numeric ratios like 45/45 or dates like 2026/12/01
+  if (/^\d+(?:\/\d+)+$/u.test(token)) {
+    return false;
+  }
+  // Ignore bare root slash or things like /dev/null
+  if (token === '/' || lowered === '/dev/null') {
+    return false;
+  }
+  // Exempt doc paths such as docs/README.md if exempt by filename
+  if (isExemptDocOrConfigPath(token) && !token.endsWith('/')) {
+    return false;
+  }
+  if (
+    token.startsWith('~/') ||
+    token.startsWith('/') ||
+    token.startsWith('./') ||
+    token.startsWith('../') ||
+    token.endsWith('/')
+  ) {
+    return true;
+  }
+  const parts = token.split('/').filter((part) => part.length > 0);
+  if (parts.length >= 3) {
+    return true;
+  }
+  const first = (parts[0] ?? '').toLowerCase();
+  const last = parts[parts.length - 1] ?? '';
+  const lastExt = extensionOf(last).slice(1);
+  if (CODE_FILE_EXTENSIONS.has(lastExt)) {
+    return true;
+  }
+  if (KNOWN_SCOPE_ROOT_DIRS.has(first)) {
+    return true;
+  }
+  if (first.includes('-') || first.includes('_') || first.includes('.')) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Extracts explicit directory/file path scopes named in the user prompt.
+ * Returns `[]` whenever the prompt specifies no concrete path or source file,
+ * guaranteeing zero false-positive scope drift alarms on open-ended prompts.
+ */
+export function extractExplicitPromptScopes(userPrompt: string, cwd?: string): string[] {
+  if (userPrompt.trim().length === 0) {
+    return [];
+  }
+  const cleaned = sanitizePromptForScopeScan(userPrompt);
+  const scopes: string[] = [];
+  const addScope = (raw: string): void => {
+    const token = trimPunctuation(raw).replace(/\\/gu, '/');
+    if (token.length === 0 || isNoiseFilePath(token)) {
+      return;
+    }
+    const resolved = cwd === undefined ? token : toScopeCanonical(token, cwd);
+    if (!scopes.includes(resolved)) {
+      scopes.push(resolved);
+    }
+  };
+
+  // 1. Path segments containing `/` (absolute, ~/, relative, or directory/)
+  const slashTokenRegex =
+    /(?:^|[\s"'`(\[（【：:,，])((?:~\/|\/|\.{1,2}\/)?[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._*-]*)+)/gu;
+  let match: RegExpExecArray | null;
+  while ((match = slashTokenRegex.exec(cleaned)) !== null) {
+    const raw = trimPunctuation(match[1] ?? '');
+    if (isRealSlashScope(raw)) {
+      addScope(raw);
+    }
+  }
+
+  // 2. Explicit standalone source filenames with known code/config extensions
+  const fileTokenRegex =
+    /(?:^|[\s"'`(\[（【：:,，])([A-Za-z0-9._-]+\.[A-Za-z0-9]{1,10})(?=$|[\s"'`)\]）】,.，。；：:!?/])/gu;
+  while ((match = fileTokenRegex.exec(cleaned)) !== null) {
+    const raw = trimPunctuation(match[1] ?? '');
+    if (raw.length === 0 || raw.includes('/')) {
+      continue;
+    }
+    if (FRAMEWORK_PROSE_NAMES.has(raw)) {
+      continue;
+    }
+    if (isExemptDocOrConfigPath(raw)) {
+      continue;
+    }
+    const ext = extensionOf(raw).slice(1);
+    if (!CODE_FILE_EXTENSIONS.has(ext)) {
+      continue;
+    }
+    // Skip version-like tokens e.g. v1.1 or 1.2
+    if (/^v?\d+(?:\.\d+)+$/iu.test(raw)) {
+      continue;
+    }
+    // Avoid duplicating a basename already covered by a fuller path scope
+    const alreadyCovered = scopes.some((scope) => basenameOf(scope) === raw);
+    if (!alreadyCovered) {
+      addScope(raw);
+    }
+  }
+
+  return scopes;
+}
+
+function expandHomeToken(token: string, cwd?: string): string {
+  if (!token.startsWith('~/')) {
+    return token;
+  }
+  if (cwd !== undefined) {
+    const homeMatch = /^(\/(?:Users|home)\/[^/]+)/u.exec(normalizeDir(cwd));
+    if (homeMatch?.[1] !== undefined) {
+      return `${homeMatch[1]}${token.slice(1)}`;
+    }
+  }
+  return token;
+}
+
+function toScopeCanonical(token: string, cwd: string): string {
+  const expanded = expandHomeToken(token, cwd);
+  const normCwd = normalizeDir(cwd);
+  const hasTrailingSlash = expanded.endsWith('/');
+  const norm = normalizeDir(expanded);
+  if (normCwd.length > 0 && (norm === normCwd || norm.startsWith(`${normCwd}/`))) {
+    const rel = norm === normCwd ? '.' : norm.slice(normCwd.length + 1);
+    return hasTrailingSlash && rel !== '.' ? `${rel}/` : rel;
+  }
+  return hasTrailingSlash ? `${norm}/` : norm;
+}
+
+// ---------------------------------------------------------------------------
+// D. High-Precision Runtime Guardrails
+// ---------------------------------------------------------------------------
+
+/**
+ * Evaluates live runtime guardrails in strict priority order:
+ *   1. `stalled` (red, proactiveBanner: true)
+ *   2. `error_loop` (red, proactiveBanner: true)
+ *   3. `churn_while_failing` (red, proactiveBanner: true)
+ *   4. `unverified_burst` (amber, proactiveBanner: false)
+ */
+export function evaluateRuntimeGuardrails(
+  input: RuntimeGuardrailInput,
+): GuardrailAlert | undefined {
+  // 1. stalled (red)
+  if (input.stalledInfo !== undefined) {
+    const stepLabel = nonEmptyText(input.stalledInfo.stepLabel) ?? '当前步骤';
+    return {
+      code: 'stalled',
+      severity: 'red',
+      proactiveBanner: true,
+      reason: `当前步骤「${stepLabel}」长时间无响应`,
+      steeringPrompt: `刚才卡住的步骤「${stepLabel}」已手动中止（命令长时间无响应）。请先说明卡住原因，然后缩小范围或改用更快、带排除目录/超时的命令重试。`,
+    };
+  }
+
+  // 2. error_loop (red)
+  if (input.errorLoopInfo !== undefined) {
+    const count = Math.max(2, Math.round(input.errorLoopInfo.count));
+    const err = firstCleanErrorLine(input.errorLoopInfo.errorSummary);
+    const shortErr = err === undefined ? '' : `：${clipText(err, 42)}`;
+    return {
+      code: 'error_loop',
+      severity: 'red',
+      proactiveBanner: true,
+      reason: `同一报错连续重试 ${count} 次${shortErr}`,
+      steeringPrompt: `你已经在同一个报错上连续重试了 ${count} 次${shortErr}。请停下来重新定位根因，换一种修复方案后再运行验证。`,
+    };
+  }
+
+  // Chronological scan for churn_while_failing and unverified_burst
+  const facts = sortFactsChronologically(input.facts);
+  const callMap = new Map<string, ActionStartedFact>();
+
+  const sinceLastPass = new Map<string, number>();
+  let sawVerifyFailSinceLastPass = false;
+  let lastFailSnippet: string | undefined;
+
+  let unverifiedBurstFiles: string[] = [];
+
+  for (const fact of facts) {
+    if (fact.kind === 'action_started') {
+      callMap.set(fact.callId, fact);
+      if (fact.category === 'mutate' && fact.targetPath !== undefined && !isExemptDocOrConfigPath(fact.targetPath)) {
+        const normPath = toProjectRelativePath(fact.targetPath, input.cwd);
+        sinceLastPass.set(normPath, (sinceLastPass.get(normPath) ?? 0) + 1);
+        if (!unverifiedBurstFiles.includes(normPath)) {
+          unverifiedBurstFiles.push(normPath);
+        }
+      }
+      continue;
+    }
+
+    if (fact.kind === 'action_finished') {
+      const started = callMap.get(fact.callId);
+      if (started?.category !== 'verify') {
+        continue;
+      }
+      // Any verify run (pass or fail) resets blind burst editing
+      unverifiedBurstFiles = [];
+      if (!fact.isError) {
+        sinceLastPass.clear();
+        sawVerifyFailSinceLastPass = false;
+        lastFailSnippet = undefined;
+      } else {
+        sawVerifyFailSinceLastPass = true;
+        lastFailSnippet = firstCleanErrorLine(fact.errorSummary ?? fact.outputSummary);
+      }
+    }
+  }
+
+  // 3. churn_while_failing (red)
+  if (sawVerifyFailSinceLastPass) {
+    let worstFile: string | undefined;
+    let worstCount = 0;
+    for (const [filePath, count] of sinceLastPass) {
+      if (count >= CHURN_WHILE_FAILING_THRESHOLD && count >= worstCount) {
+        worstFile = filePath;
+        worstCount = count;
+      }
+    }
+    if (worstFile !== undefined) {
+      const fileName = basenameOf(worstFile);
+      const failHint =
+        lastFailSnippet === undefined ? '' : `（最近报错：${clipText(lastFailSnippet, 42)}）`;
+      return {
+        code: 'churn_while_failing',
+        severity: 'red',
+        proactiveBanner: true,
+        reason: `${fileName} 反复修改 ${worstCount} 次且校验仍失败`,
+        steeringPrompt: `文件 ${fileName} 已经反复修改了 ${worstCount} 次但校验仍未通过${failHint}。请先暂停继续试错，梳理清根因和最小修复路径后再改代码。`,
+      };
+    }
+  }
+
+  // 4. unverified_burst (amber, quiet: proactiveBanner = false)
+  if (unverifiedBurstFiles.length >= UNVERIFIED_BURST_THRESHOLD) {
+    const count = unverifiedBurstFiles.length;
+    const topFiles = formatTopFileNames(unverifiedBurstFiles, 3);
+    return {
+      code: 'unverified_burst',
+      severity: 'amber',
+      proactiveBanner: false,
+      reason: `已连续修改 ${count} 个源码文件尚未运行校验`,
+      steeringPrompt: `已经连续修改了 ${topFiles} 等 ${count} 个源码文件但尚未跑任何校验，建议先运行一次编译或测试确认无回归，再继续后续修改。`,
+    };
+  }
+
+  return undefined;
+}

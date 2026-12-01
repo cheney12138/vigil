@@ -1,0 +1,3211 @@
+import type {
+  DeliveryReceipt,
+  DeliveryVerdict,
+  EpisodePhase,
+  EvidenceLevel,
+  FileChangeSummary,
+  FileConflictDetail,
+  GuardrailAlert,
+  GuardrailCode,
+  HealthLevel,
+  LifecycleState,
+  NotchDotTone,
+  NotchPillState,
+  PlanStepItem,
+  RuleAlert,
+  RuleAlertCode,
+  SemanticAnnotation,
+  SessionProjection,
+  StalledCommandDiagnosis,
+  SteeringGuidance,
+  SubagentActivity,
+  TechStack,
+  TurnMicroStep,
+  TurnProjection,
+  TurnTimelineStep,
+  WaveWorkerSummary,
+  WorkWave,
+  WorkspaceGitInput,
+  WorkspaceHistoricalTrapInput,
+  WorkspacePolicyEvaluation,
+  WorkspaceSummary,
+} from './types.js';
+import { cleanPromptText, extractWorkerRoleTitle } from './prompt-cleaner.js';
+import { isNoiseFilePath } from './code-change-analyzer.js';
+import {
+  detectFileTechStack,
+  GUARDRAIL_PRIORITY,
+  isExemptDocOrConfigPath,
+} from './quality-guard.js';
+import { reconcileWaveWithPolicy } from './policy-reconciler.js';
+import {
+  buildFileConflictGuardrail,
+  buildWaveHandoffSummary,
+  detectFileConflicts,
+  type ConflictParticipant,
+} from './conflict-and-handoff.js';
+import {
+  buildWorkspaceGitSummary,
+  reconcileWaveWithGitTruth,
+} from './git-reconciler.js';
+
+/**
+ * 抽象任务波次（WorkWave）+ 项目工作区聚合（纯领域，零 I/O）。
+ *
+ * 灵动岛顶部如果按「会话」平铺，跑 4 个并行 worker 就会变成 4 个同名项目标签；
+ * 用户真正想看到的是「这一轮并行推进了几个子任务、各自交付了什么」。所以这里做两层折叠：
+ *
+ *   Workspace（= 一个项目目录） → WorkWave（= 一轮抽象任务） → WaveWorkerSummary（= 单个子 agent）
+ *
+ * 两种波次模式：
+ *  - `parallel_wave`：同一时间窗内并行启动的多个 worker（并发派发），折叠成一张「并行推进 N 个子任务」卡片；
+ *  - `single_turn`：单会话串行多轮（例如一次 91 轮的深度分析），逐轮平铺，保留「第 N 轮」极简卡片体验。
+ *
+ * 输入刻意只依赖内核类型（不复用 `src/ports` 的 LiveSessionSnapshot），保证依赖方向向内。
+ */
+
+export interface WorkWaveActiveToolInput {
+  readonly toolName: string;
+  readonly startedAt: number;
+  readonly detail?: string;
+}
+
+export interface WorkWaveSessionInput {
+  readonly sessionId: string;
+  readonly agentType: string;
+  readonly cwd: string;
+  readonly projectName: string;
+  readonly parentSessionId?: string;
+  readonly liveState: LifecycleState;
+  readonly lastActivityAt: number;
+  readonly headline: string;
+  readonly activeTool?: WorkWaveActiveToolInput;
+  readonly stalledDiagnosis?: StalledCommandDiagnosis;
+  readonly projection: SessionProjection;
+}
+
+export interface WorkWaveOptions {
+  /** 启动时间相差多少毫秒以内、或执行区间有重叠，就算同一并发波次。默认 5 分钟。 */
+  readonly waveGapMs?: number;
+  /** 每个工作区最多保留多少个波次（最新在前）。默认 6。 */
+  readonly maxWavesPerWorkspace?: number;
+  /**
+   * 过滤「空目录纯聊天」会话：`cwd` 为空或 `projectName === 'unknown'`。
+   * 默认 `false`（不破坏既有单测）；LiveDaemon 真实运行时传 `true`，
+   * 否则一堆没有工作目录的聊天会话会在灵动岛顶部占位置。
+   */
+  readonly filterUnknownWorkspaces?: boolean;
+  /**
+   * 当前时间（毫秒）。传入后才启用「空闲窗口 + 工作区数量上限」收口；
+   * 不传则完全保持旧行为（纯领域函数拿不到时钟，只能由调用方注入）。
+   */
+  readonly nowMs?: number;
+  /** 空闲工作区保留窗口，默认 2 小时。 */
+  readonly idleWindowMs?: number;
+  /** 顶层工作区数量上限（忙碌工作区不裁剪），默认 4。 */
+  readonly maxWorkspaces?: number;
+  /** 可选：由外部只读适配器采样注入的按 cwd 归类的 Git 工作区真值（纯数据，无 I/O）。 */
+  readonly gitTruthByCwd?: ReadonlyMap<string, WorkspaceGitInput>;
+  /** 可选：由外部策略适配器评估注入的按 cwd 归类的声明式仓库红线与交付契约结果（纯数据，无 I/O）。 */
+  readonly policyEvaluationByCwd?: ReadonlyMap<string, WorkspacePolicyEvaluation>;
+  /** 可选：由 SmartFlow 只读 SQLite 适配器检索注入的历史踩坑回魂结果（纯数据，无 I/O）。 */
+  readonly historicalTrapByCwd?: ReadonlyMap<string, WorkspaceHistoricalTrapInput>;
+}
+
+const DEFAULT_WAVE_GAP_MS = 5 * 60 * 1000;
+const DEFAULT_MAX_WAVES_PER_WORKSPACE = 6;
+const DEFAULT_IDLE_WINDOW_MS = 2 * 60 * 60 * 1000;
+const DEFAULT_MAX_WORKSPACES = 4;
+const UNKNOWN_PROJECT_NAME = 'unknown';
+const MAX_WAVE_TITLE_CHARS = 28;
+const MAX_WAVE_SUMMARY_CHARS = 110;
+const MAX_PROMPT_SNIPPET_CHARS = 80;
+const MAX_WORKER_TITLES_IN_WAVE_TITLE = 3;
+/** 主控（orchestrator）识别关键词：Antigravity / Gemini / AGY，大小写不敏感。 */
+const ORCHESTRATOR_AGENT_HINTS: readonly string[] = ['antigravity', 'gemini', 'agy'];
+/** 子任务启动时间比 Turn 起点早多少仍算「这一轮派发的」（hc 派发有抖动）。 */
+const ORCHESTRATOR_START_TOLERANCE_MS = 10_000;
+/** 子任务启动时间晚于 Turn 结束多少仍算命中（主控收尾前后子任务才起跑）。 */
+const ORCHESTRATOR_TAIL_TOLERANCE_MS = 60_000;
+const ORCHESTRATOR_ROLE_TITLE = 'Antigravity 主控';
+
+const BUSY_STATES: readonly LifecycleState[] = [
+  'thinking',
+  'executing_tool',
+  'compacting',
+  'waiting_user',
+];
+
+const LIVE_STATE_TEXT: Readonly<Record<LifecycleState, string>> = {
+  idle: '空闲',
+  thinking: '思考中',
+  executing_tool: '执行工具',
+  waiting_user: '等待确认',
+  compacting: '压缩上下文',
+  aborted: '已中断',
+  stalled: '疑似卡住',
+};
+
+const PHASE_TEXT: Readonly<Record<EpisodePhase, string>> = {
+  exploring: '探索代码',
+  mutating: '修改实现',
+  verifying: '编译验证',
+  recovering: '故障恢复',
+};
+
+function isLegacyAlertRatioHeadline(text: string): boolean {
+  return /^⚠\s*.*\(\d+\/\d+\)\s*$/u.test(text.trim());
+}
+
+const HEALTH_SEVERITY: Readonly<Record<HealthLevel, number>> = {
+  healthy: 0,
+  watch: 1,
+  alert: 2,
+};
+
+// ---------------------------------------------------------------------------
+// 小工具
+// ---------------------------------------------------------------------------
+
+function isRunningState(state: LifecycleState): boolean {
+  return BUSY_STATES.includes(state);
+}
+
+function collapse(text: string): string {
+  return text.replace(/\s+/gu, ' ').trim();
+}
+
+function clip(text: string, max: number): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= max) {
+    return trimmed;
+  }
+  return `${trimmed.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
+}
+
+function nonEmpty(value: string | undefined): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed.length === 0 ? undefined : trimmed;
+}
+
+function addUnique(target: string[], values: readonly string[]): void {
+  for (const value of values) {
+    if (value.length > 0 && !target.includes(value)) {
+      target.push(value);
+    }
+  }
+}
+
+function worstHealth(levels: readonly HealthLevel[]): HealthLevel {
+  let worst: HealthLevel = 'healthy';
+  for (const level of levels) {
+    if (HEALTH_SEVERITY[level] > HEALTH_SEVERITY[worst]) {
+      worst = level;
+    }
+  }
+  return worst;
+}
+
+/** 闭环汇总：有掉坑优先掉坑，全员验证通过才算 verified_pass，否则按最强证据降级。 */
+function mergeEvidenceLevels(levels: readonly EvidenceLevel[]): EvidenceLevel {
+  if (levels.length === 0) {
+    return 'static_only';
+  }
+  if (levels.includes('failing_loop')) {
+    return 'failing_loop';
+  }
+  if (levels.every((level) => level === 'verified_pass')) {
+    return 'verified_pass';
+  }
+  if (levels.includes('verified_pass') && !levels.includes('unverified_mutation')) {
+    return 'verified_pass';
+  }
+  if (levels.includes('unverified_mutation')) {
+    return 'unverified_mutation';
+  }
+  if (levels.includes('runtime_probed')) {
+    return 'runtime_probed';
+  }
+  return 'static_only';
+}
+
+/** 稳定的项目去重键：反斜杠转正斜杠、去尾斜杠；空目录用 sessionId 兜底。 */
+function normalizeWorkspaceId(cwd: string, sessionId: string): string {
+  const normalized = cwd.replace(/\\/gu, '/').replace(/\/+$/u, '').trim();
+  return normalized.length > 0 ? normalized : `session:${sessionId}`;
+}
+
+/** Readable project label: turn bare home dir (`/Users/foo`) into `~ 主目录` instead of username. */
+function projectNameOf(cwd: string): string {
+  const normalized = cwd.replace(/\\/gu, '/').replace(/\/+$/u, '');
+  if (normalized.length === 0) {
+    return UNKNOWN_PROJECT_NAME;
+  }
+  if (/^\/(?:Users|home)\/[^/]+$/u.test(normalized)) {
+    return '~ 主目录';
+  }
+  const index = normalized.lastIndexOf('/');
+  const tail = index >= 0 ? normalized.slice(index + 1) : normalized;
+  return tail.length === 0 ? normalized : tail;
+}
+
+/**
+ * 主控（orchestrator）识别：长会话里通过 hc 派发子任务的那一端。
+ *
+ * Antigravity / Gemini / AGY 三种写法都归为同一类，大小写不敏感；
+ * 独立跑的 Pi（或其它 agent）永远不算主控，保持既有并发聚类行为不变。
+ */
+export function isOrchestratorAgent(agentType: string): boolean {
+  const lowered = (typeof agentType === 'string' ? agentType : '').toLowerCase();
+  return ORCHESTRATOR_AGENT_HINTS.some((hint) => lowered.includes(hint));
+}
+
+// ---------------------------------------------------------------------------
+// 会话时间区间 & 并发聚类
+// ---------------------------------------------------------------------------
+
+interface SessionInterval {
+  readonly start: number;
+  readonly end: number;
+}
+
+function intervalOf(session: WorkWaveSessionInput): SessionInterval {
+  const turns = session.projection.turns ?? [];
+  const first = turns[0];
+  const last = turns[turns.length - 1];
+  const rawStart = first?.startedAt ?? session.lastActivityAt;
+  const rawEnd = last?.endedAt ?? session.lastActivityAt;
+  const start = Math.min(rawStart, rawEnd, session.lastActivityAt);
+  return { start, end: Math.max(rawStart, rawEnd, session.lastActivityAt) };
+}
+
+interface SessionCluster {
+  readonly sessions: WorkWaveSessionInput[];
+  readonly sessionIds: Set<string>;
+  start: number;
+  end: number;
+}
+
+function clusterByTime(
+  sessions: readonly WorkWaveSessionInput[],
+  waveGapMs: number,
+): SessionCluster[] {
+  const ordered = [...sessions].sort((left, right) => {
+    const delta = intervalOf(left).start - intervalOf(right).start;
+    return delta !== 0 ? delta : left.sessionId.localeCompare(right.sessionId);
+  });
+
+  const clusters: SessionCluster[] = [];
+  for (const session of ordered) {
+    const interval = intervalOf(session);
+    const current = clusters[clusters.length - 1];
+    // 启动间隔 <= waveGapMs 或者执行区间有重叠 => 同一波次。
+    if (current !== undefined && interval.start <= current.end + waveGapMs) {
+      current.sessions.push(session);
+      current.sessionIds.add(session.sessionId);
+      current.start = Math.min(current.start, interval.start);
+      current.end = Math.max(current.end, interval.end);
+      continue;
+    }
+    clusters.push({
+      sessions: [session],
+      sessionIds: new Set([session.sessionId]),
+      start: interval.start,
+      end: interval.end,
+    });
+  }
+  return mergeParentLinked(clusters);
+}
+
+/** 主子会话（parentSessionId）无论时间是否贴近，都必须落在同一波次里。 */
+function mergeParentLinked(clusters: SessionCluster[]): SessionCluster[] {
+  const parentOf = new Map<string, string>();
+  for (const cluster of clusters) {
+    for (const session of cluster.sessions) {
+      const parent = nonEmpty(session.parentSessionId);
+      if (parent !== undefined) {
+        parentOf.set(session.sessionId, parent);
+      }
+    }
+  }
+  if (parentOf.size === 0) {
+    return clusters;
+  }
+
+  let merged = true;
+  let working = clusters;
+  while (merged) {
+    merged = false;
+    outer: for (let left = 0; left < working.length; left += 1) {
+      const target = working[left];
+      if (target === undefined) {
+        continue;
+      }
+      for (let right = left + 1; right < working.length; right += 1) {
+        const candidate = working[right];
+        if (candidate === undefined) {
+          continue;
+        }
+        if (!clustersLinked(target, candidate, parentOf)) {
+          continue;
+        }
+        target.sessions.push(...candidate.sessions);
+        for (const id of candidate.sessionIds) {
+          target.sessionIds.add(id);
+        }
+        target.start = Math.min(target.start, candidate.start);
+        target.end = Math.max(target.end, candidate.end);
+        working = working.filter((cluster) => cluster !== candidate);
+        merged = true;
+        break outer;
+      }
+    }
+  }
+  return working;
+}
+
+function clustersLinked(
+  left: SessionCluster,
+  right: SessionCluster,
+  parentOf: ReadonlyMap<string, string>,
+): boolean {
+  for (const [child, parent] of parentOf) {
+    if (left.sessionIds.has(child) && right.sessionIds.has(parent)) {
+      return true;
+    }
+    if (right.sessionIds.has(child) && left.sessionIds.has(parent)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// Worker 视图
+// ---------------------------------------------------------------------------
+
+interface AnnotationView {
+  readonly stageTitle?: string;
+  readonly whatChanged?: string;
+  readonly decisionNote?: string;
+  readonly cacheHit?: boolean;
+}
+
+function latestAccepted(
+  annotations: readonly SemanticAnnotation[],
+): SemanticAnnotation | undefined {
+  let best: SemanticAnnotation | undefined;
+  for (const annotation of annotations) {
+    if (annotation.verificationStatus !== 'accepted') {
+      continue;
+    }
+    if (best === undefined || annotation.createdAt >= best.createdAt) {
+      best = annotation;
+    }
+  }
+  return best;
+}
+
+/**
+ * 只贴「与这一轮/这个阶段对得上」的 L2 批注：串行多轮时，别把上一轮的标题贴到这一轮头上。
+ * 没有 turn 的单轮兜底场景才退化为「最新一条已通过批注」。
+ */
+function annotationViewFor(
+  projection: SessionProjection,
+  turn: TurnProjection | undefined,
+): AnnotationView {
+  const accepted = projection.annotations.filter(
+    (annotation) => annotation.verificationStatus === 'accepted',
+  );
+  if (accepted.length === 0) {
+    return {};
+  }
+
+  let chosen: SemanticAnnotation | undefined;
+  if (turn === undefined) {
+    chosen = latestAccepted(accepted);
+  } else {
+    const episodeIds = new Set(turn.episodeIds);
+    const scoped = accepted.filter(
+      (annotation) =>
+        annotation.targetTurnId === turn.id ||
+        (annotation.targetTurnId === undefined && episodeIds.has(annotation.targetEpisodeId)),
+    );
+    chosen = latestAccepted(scoped);
+  }
+  if (chosen === undefined) {
+    return {};
+  }
+  return {
+    ...(nonEmpty(chosen.stageTitle) === undefined
+      ? {}
+      : { stageTitle: collapse(chosen.stageTitle ?? '') }),
+    ...(nonEmpty(chosen.whatChanged) === undefined ? {} : { whatChanged: collapse(chosen.whatChanged ?? '') }),
+    ...(nonEmpty(chosen.decisionNote) === undefined
+      ? {}
+      : { decisionNote: collapse(chosen.decisionNote ?? '') }),
+    ...(chosen.cacheHit === undefined ? {} : { cacheHit: chosen.cacheHit }),
+  };
+}
+
+function representativeTurn(session: WorkWaveSessionInput): TurnProjection | undefined {
+  const turns = session.projection.turns ?? [];
+  for (let index = turns.length - 1; index >= 0; index -= 1) {
+    const turn = turns[index];
+    if (turn !== undefined && turn.isRunning) {
+      return turn;
+    }
+  }
+  return turns.length === 0 ? undefined : turns[turns.length - 1];
+}
+
+/**
+ * 本轮健康度只看「真异常」：`error_loop`。
+ *
+ * `duplicate_read` / `scope_drift` / `file_churn` / `unverified_mutation_streak`
+ * 这四条启发式规则误报太多，v0.8 起在灵动岛视图里全部静默忽略：不亮红灯、不亮黄灯。
+ */
+function turnHealthFor(
+  projection: SessionProjection,
+  turn: TurnProjection | undefined,
+): HealthLevel {
+  const alerts = projection.alerts ?? [];
+  if (turn === undefined) {
+    // 没有 Turn 可归属：只有存在未解决真异常时才降级，否则按健康算。
+    return alerts.some((alert) => alert.code === 'error_loop' && alert.resolved !== true)
+      ? 'alert'
+      : 'healthy';
+  }
+  const episodeSet = new Set(turn.episodeIds);
+  for (const alert of alerts) {
+    if (alert.resolved === true || alert.code !== 'error_loop') {
+      continue;
+    }
+    if (!episodeSet.has(alert.episodeId)) {
+      continue;
+    }
+    return 'alert';
+  }
+  return 'healthy';
+}
+
+function buildWorker(
+  session: WorkWaveSessionInput,
+  turn: TurnProjection | undefined,
+): WaveWorkerSummary {
+  const projection = session.projection;
+  const view = annotationViewFor(projection, turn);
+  const promptSource = turn?.userPrompt ?? projection.currentTurnPrompt ?? '';
+  const cleanedPrompt = cleanPromptText(promptSource);
+  const roleTitle = extractWorkerRoleTitle(promptSource, view.stageTitle);
+  const episodes = projection.episodes;
+  const lastEpisode = episodes[episodes.length - 1];
+  const turns = projection.turns ?? [];
+  const latestTurn = turns[turns.length - 1];
+  const deterministicallySettled =
+    turn === undefined &&
+    session.agentType !== 'antigravity' &&
+    latestTurn !== undefined &&
+    !latestTurn.isRunning &&
+    (projection.lifecycleState === 'idle' || projection.lifecycleState === 'aborted');
+  const isLatestSessionTurn =
+    turn !== undefined && latestTurn !== undefined && turn.id === latestTurn.id;
+  // AGY 以 DB `not_fully_idle` / Daemon watchdog 为权威活跃源：子任务或主控在等待后台命令期间
+  // 可能先输出无 tool_calls 的 PLANNER_RESPONSE 让 turn.isRunning 提前变 false，最新一轮绝不能把
+  // 正在跑或已标红 stalled 的权威 liveState 抹回 idle。
+  const liveAgyOverride =
+    isLatestSessionTurn &&
+    session.agentType === 'antigravity' &&
+    (isRunningState(session.liveState) || session.liveState === 'stalled');
+  const isRunning =
+    turn !== undefined
+      ? turn.isRunning || (liveAgyOverride && isRunningState(session.liveState))
+      : deterministicallySettled
+        ? false
+        : isRunningState(session.liveState);
+  // 历史已结束的 Turn 绝不能继承当前正在跑的 session.liveState，否则旧轮次会全部显示「进行中」。
+  const liveState: LifecycleState =
+    turn === undefined
+      ? deterministicallySettled
+        ? projection.lifecycleState
+        : session.liveState
+      : liveAgyOverride
+        ? session.liveState
+        : isRunning
+          ? session.liveState
+          : 'idle';
+  const safeHeadline = isLegacyAlertRatioHeadline(session.headline)
+    ? undefined
+    : nonEmpty(session.headline);
+  const phaseLabel =
+    turn !== undefined
+      ? PHASE_TEXT[turn.dominantPhase]
+      : lastEpisode !== undefined
+        ? PHASE_TEXT[lastEpisode.phase]
+        : undefined;
+  const fallbackSnippet =
+    nonEmpty(turn?.liveProgressNote) ?? safeHeadline ?? phaseLabel ?? LIVE_STATE_TEXT[liveState];
+  const promptSnippet =
+    cleanedPrompt.length > 0
+      ? clip(cleanedPrompt, MAX_PROMPT_SNIPPET_CHARS)
+      : clip(fallbackSnippet, MAX_PROMPT_SNIPPET_CHARS);
+  const health = turnHealthFor(projection, turn);
+  const startedAt = turn?.startedAt ?? episodes[0]?.startedAt ?? session.lastActivityAt;
+  const endedAt = turn?.endedAt ?? (isRunning ? undefined : session.lastActivityAt);
+
+  const actionCount = turn?.actionCount ?? projection.summary.totalActions;
+  const mutationCount = turn?.mutationCount ?? projection.summary.totalMutations;
+  const verifyPassCount = turn?.verifyPassCount ?? projection.summary.verifyPassCount;
+  const verifyFailCount = turn?.verifyFailCount ?? projection.summary.verifyFailCount;
+  const microSteps: readonly TurnMicroStep[] = turn?.microSteps ?? [];
+  // 临时截图 / 缓存 / 子任务产物路径不进文件列表（否则 `/tmp/*.png` 会刷屏）。
+  const touchedFiles = (turn?.touchedFiles ?? projection.summary.uniqueTouchedFiles).filter(
+    (file) => !isNoiseFilePath(file),
+  );
+  const inspectedFiles = (turn?.inspectedFiles ?? []).filter((file) => !isNoiseFilePath(file));
+  // 纠偏卡片严格绑定「当前运行中的这一轮」：已结束的轮次一律不给。
+  const steeringGuidance = buildLiveSteering({
+    liveState,
+    isRunning,
+    projection,
+    turn,
+    timeline: turn?.timeline ?? [],
+  });
+
+  return {
+    sessionId: session.sessionId,
+    agentType: session.agentType,
+    roleTitle,
+    promptSnippet,
+    liveState,
+    isRunning,
+    health,
+    evidenceLevel: turn?.evidenceLevel ?? lastEpisode?.evidenceLevel ?? 'static_only',
+    ...(turn === undefined ? {} : { turnId: turn.id }),
+    representativeEpisodeId: turn?.representativeEpisodeId ?? lastEpisode?.id ?? '',
+    ...(view.stageTitle === undefined ? {} : { stageTitle: view.stageTitle }),
+    ...(view.whatChanged === undefined ? {} : { whatChanged: view.whatChanged }),
+    ...(view.decisionNote === undefined ? {} : { decisionNote: view.decisionNote }),
+    ...(view.cacheHit === undefined ? {} : { cacheHit: view.cacheHit }),
+    startedAt,
+    ...(endedAt === undefined ? {} : { endedAt }),
+    actionCount,
+    mutationCount,
+    verifyPassCount,
+    verifyFailCount,
+    microSteps,
+    touchedFiles,
+    inspectedFiles,
+    ...(steeringGuidance === undefined ? {} : { steeringGuidance }),
+  };
+}
+
+interface WorkerEntry {
+  readonly session: WorkWaveSessionInput;
+  readonly turn: TurnProjection | undefined;
+  readonly worker: WaveWorkerSummary;
+}
+
+function workerIsRunning(entry: WorkerEntry): boolean {
+  return entry.worker.isRunning || isRunningState(entry.worker.liveState);
+}
+
+function compareEntries(left: WorkerEntry, right: WorkerEntry): number {
+  const leftRunning = workerIsRunning(left);
+  const rightRunning = workerIsRunning(right);
+  if (leftRunning !== rightRunning) {
+    return leftRunning ? -1 : 1;
+  }
+  if (left.worker.startedAt !== right.worker.startedAt) {
+    return left.worker.startedAt - right.worker.startedAt;
+  }
+  return left.worker.sessionId.localeCompare(right.worker.sessionId);
+}
+
+function workerLabel(worker: WaveWorkerSummary): string {
+  const label =
+    nonEmpty(worker.stageTitle) ??
+    nonEmpty(worker.roleTitle) ??
+    LIVE_STATE_TEXT[worker.liveState];
+  return collapse(label).replace(/[。.]+$/u, '');
+}
+
+function uniqueLabels(workers: readonly WaveWorkerSummary[]): string[] {
+  const labels: string[] = [];
+  for (const worker of workers) {
+    const label = workerLabel(worker);
+    if (label.length > 0 && !labels.includes(label)) {
+      labels.push(label);
+    }
+  }
+  return labels;
+}
+
+function buildRunningWaveTitle(totalWorkerCount: number, completedCount: number): string {
+  const base = `并行推进 ${totalWorkerCount} 个子任务`;
+  return completedCount > 0 ? `${base}（${completedCount} 已完成）` : base;
+}
+
+function buildRunningWaveSummary(workers: readonly WaveWorkerSummary[]): string {
+  return joinWithin(waveStatusParts(workers), MAX_WAVE_SUMMARY_CHARS);
+}
+
+/** 「进行中：…；已完成：…」两段式状态，运行中卡片共用。 */
+function waveStatusParts(workers: readonly WaveWorkerSummary[]): string[] {
+  const running: string[] = [];
+  const done: string[] = [];
+  for (const worker of workers) {
+    const label = workerLabel(worker);
+    if (label.length === 0) {
+      continue;
+    }
+    const bucket = worker.isRunning || isRunningState(worker.liveState) ? running : done;
+    if (!bucket.includes(label)) {
+      bucket.push(label);
+    }
+  }
+  const parts: string[] = [];
+  if (running.length > 0) {
+    parts.push(`进行中：${running.join('、')}`);
+  }
+  if (done.length > 0) {
+    parts.push(`已完成：${done.join('、')}`);
+  }
+  return parts;
+}
+
+/**
+ * 按「整句/整条标签」累加：装不下就停，宁短勿断——绝不把「实现 U…」这种半词标题交给 UI。
+ */
+function joinWithin(parts: readonly string[], max: number, separator = '；'): string {
+  if (parts.length === 0) {
+    return '';
+  }
+  let joined = '';
+  for (const part of parts) {
+    const next = joined.length === 0 ? part : `${joined}${separator}${part}`;
+    if (next.length > max) {
+      if (joined.length === 0) {
+        return clip(part, max);
+      }
+      return joined.length < max ? `${joined}…` : joined;
+    }
+    joined = next;
+  }
+  return joined;
+}
+
+/**
+ * 单个 worker 是否有可用的 AI 叙事（已过内核校验的 `stageTitle` / `whatChanged`）。
+ * false 说明卡片上的字全来自确定性事实，前端按钮应显示「AI 解读」而非「重新解读」。
+ */
+function workerHasNarrative(worker: WaveWorkerSummary): boolean {
+  return nonEmpty(worker.stageTitle) !== undefined || nonEmpty(worker.whatChanged) !== undefined;
+}
+
+function anyWorkerHasNarrative(workers: readonly WaveWorkerSummary[]): boolean {
+  return workers.some((worker) => workerHasNarrative(worker));
+}
+
+/** 只取文件名，卡片里不塞整条绝对路径。 */
+function fileNameOf(filePath: string): string {
+  const normalized = filePath.trim().replace(/\\/gu, '/');
+  const index = normalized.lastIndexOf('/');
+  const tail = index >= 0 ? normalized.slice(index + 1) : normalized;
+  return tail.length > 0 ? tail : normalized;
+}
+
+function uniqueFileNames(files: readonly string[]): string[] {
+  const names: string[] = [];
+  for (const file of files) {
+    const name = fileNameOf(file);
+    if (name.length > 0 && !names.includes(name)) {
+      names.push(name);
+    }
+  }
+  return names;
+}
+
+const MAX_FACT_FILE_NAMES = 2;
+
+/** `改动 a.sh、b.swift 等 4 文件` / `改动 a.sh`（≤2 个时不啰啦总数）。 */
+function describeFiles(lead: string, files: readonly string[]): string {
+  const unique = [...new Set(files.map((file) => file.trim()).filter((file) => file.length > 0))];
+  const names = uniqueFileNames(unique);
+  if (names.length === 0) {
+    return '';
+  }
+  if (unique.length <= MAX_FACT_FILE_NAMES) {
+    return `${lead} ${names.join('、')}`;
+  }
+  return `${lead} ${names.slice(0, MAX_FACT_FILE_NAMES).join('、')} 等 ${unique.length} 文件`;
+}
+
+/**
+ * 0 Token 确定性事实摘要：这轮到底交付了什么。
+ *
+ * 优先用 Layer 1 `assistant_note` 抽出的真实交付结论；没有（如进行中）就拼改动文件 / 动作数。
+ * **任何情况下都不回落到 userPrompt**（否则用户同一句话在卡片上复读四遍）。
+ */
+function buildFactualTurnSummary(
+  turn: TurnProjection | undefined,
+  worker: WaveWorkerSummary,
+): string {
+  if (worker.isRunning) {
+    const changed = describeFiles('已改动', worker.touchedFiles);
+    if (changed.length > 0) {
+      return clip(`进行中 · ${changed}`, MAX_WAVE_SUMMARY_CHARS);
+    }
+    return clip(`进行中 · 已执行 ${worker.actionCount} 次动作`, MAX_WAVE_SUMMARY_CHARS);
+  }
+
+  const assistantSummary = nonEmpty(turn?.assistantSummary);
+  if (assistantSummary !== undefined) {
+    return clip(assistantSummary, MAX_WAVE_SUMMARY_CHARS);
+  }
+
+  const parts: string[] = [];
+  const changed = describeFiles('改动', worker.touchedFiles);
+  if (changed.length > 0) {
+    parts.push(changed);
+  } else {
+    const inspectedCount = new Set(
+      worker.inspectedFiles.map((file) => file.trim()).filter((file) => file.length > 0),
+    ).size;
+    if (inspectedCount > 0) {
+      parts.push(`阅读 ${inspectedCount} 个文件`);
+    }
+  }
+  if (worker.verifyPassCount > 0) {
+    parts.push(`验证通过 ${worker.verifyPassCount} 次`);
+  }
+  if (parts.length === 0 && worker.actionCount === 0) {
+    return '';
+  }
+  if (worker.verifyPassCount === 0 && worker.actionCount > 0) {
+    parts.push(`共 ${worker.actionCount} 次动作`);
+  }
+  return clip(parts.join(' · '), MAX_WAVE_SUMMARY_CHARS);
+}
+
+function buildFinishedWaveTitle(workers: readonly WaveWorkerSummary[]): string {
+  const labels = uniqueLabels(workers);
+  if (labels.length === 0) {
+    return '并行子任务已结束';
+  }
+  const total = labels.length;
+  let title = '';
+  let used = 0;
+  for (const label of labels) {
+    if (used >= MAX_WORKER_TITLES_IN_WAVE_TITLE) {
+      break;
+    }
+    const next = title.length === 0 ? label : `${title}、${label}`;
+    if (next.length > MAX_WAVE_TITLE_CHARS) {
+      if (title.length === 0) {
+        title = clip(label, MAX_WAVE_TITLE_CHARS);
+        used += 1;
+      }
+      break;
+    }
+    title = next;
+    used += 1;
+  }
+  // 还有没展示的 worker：用副标题尾缀交代总共几项，别让用户以为只有这些。
+  return used < total ? `${title} 等 ${total} 项` : title;
+}
+
+/**
+ * 全部结束后的交付摘要：不点开文件夹也能一眼看全每个 worker 交付了什么。
+ * 优先用 L2 的 whatChanged（真改了什么），退化到 stageTitle → promptSnippet → roleTitle。
+ * promptSnippet 保留完整任务句，比被 22 字截断的 roleTitle 信息量更足。
+ */
+function buildFinishedWaveSummary(workers: readonly WaveWorkerSummary[]): string {
+  return joinWithin(deliveryParts(workers), MAX_WAVE_SUMMARY_CHARS);
+}
+
+/** 每个 worker 的交付物短语（whatChanged 优先，退化到 stageTitle → promptSnippet → roleTitle）。 */
+function deliveryParts(workers: readonly WaveWorkerSummary[]): string[] {
+  const parts: string[] = [];
+  for (const worker of workers) {
+    const text =
+      nonEmpty(worker.whatChanged) ??
+      nonEmpty(worker.stageTitle) ??
+      nonEmpty(worker.promptSnippet) ??
+      nonEmpty(worker.roleTitle);
+    if (text === undefined) {
+      continue;
+    }
+    const cleaned = collapse(text).replace(/[。.]+$/u, '').replace(/…+$/u, '').trim();
+    if (cleaned.length > 0 && !parts.includes(cleaned)) {
+      parts.push(cleaned);
+    }
+  }
+  return parts;
+}
+
+function steeringPriority(guidance: SteeringGuidance | undefined): number {
+  if (guidance === undefined) {
+    return -1;
+  }
+  return (guidance.decision === 'intervene' ? 4 : 1) + Math.min(3, guidance.alertCodes.length);
+}
+
+/** 波次级 steering：优先「正在跑且要求介入」的 worker，其次最严重的那条。 */
+function pickSteering(entries: readonly WorkerEntry[]): SteeringGuidance | undefined {
+  let best: WorkerEntry | undefined;
+  for (const entry of entries) {
+    const guidance = entry.worker.steeringGuidance;
+    if (guidance === undefined) {
+      continue;
+    }
+    if (best === undefined) {
+      best = entry;
+      continue;
+    }
+    const current = steeringPriority(entry.worker.steeringGuidance);
+    const incumbent = steeringPriority(best.worker.steeringGuidance);
+    const running = workerIsRunning(entry);
+    const bestRunning = workerIsRunning(best);
+    if (running !== bestRunning) {
+      if (running) {
+        best = entry;
+      }
+      continue;
+    }
+    if (current !== incumbent) {
+      if (current > incumbent) {
+        best = entry;
+      }
+      continue;
+    }
+    if (entry.worker.startedAt > best.worker.startedAt) {
+      best = entry;
+    }
+  }
+  return best?.worker.steeringGuidance;
+}
+
+interface WaveTotals {
+  readonly actionCount: number;
+  readonly mutationCount: number;
+  readonly verifyPassCount: number;
+  readonly verifyFailCount: number;
+  readonly touchedFiles: readonly string[];
+  readonly inspectedFiles: readonly string[];
+  readonly agentTypes: readonly string[];
+}
+
+function sumWorkers(entries: readonly WorkerEntry[]): WaveTotals {
+  let actionCount = 0;
+  let mutationCount = 0;
+  let verifyPassCount = 0;
+  let verifyFailCount = 0;
+  const touchedFiles: string[] = [];
+  const inspectedFiles: string[] = [];
+  const agentTypes: string[] = [];
+  for (const entry of entries) {
+    const worker = entry.worker;
+    actionCount += worker.actionCount;
+    mutationCount += worker.mutationCount;
+    verifyPassCount += worker.verifyPassCount;
+    verifyFailCount += worker.verifyFailCount;
+    addUnique(touchedFiles, worker.touchedFiles);
+    addUnique(inspectedFiles, worker.inspectedFiles);
+    addUnique(agentTypes, [worker.agentType]);
+  }
+  return { actionCount, mutationCount, verifyPassCount, verifyFailCount, touchedFiles, inspectedFiles, agentTypes };
+}
+
+function dominantPhaseOf(turn: TurnProjection | undefined): EpisodePhase {
+  return turn?.dominantPhase ?? 'exploring';
+}
+
+function workerCounts(entries: readonly WorkerEntry[]): {
+  readonly isRunning: boolean;
+  readonly running: number;
+  readonly total: number;
+} {
+  let running = 0;
+  for (const entry of entries) {
+    if (workerIsRunning(entry)) {
+      running += 1;
+    }
+  }
+  return { isRunning: running > 0, running, total: entries.length };
+}
+
+// ---------------------------------------------------------------------------
+// 0 Token 关键节点 / 代码改动 / 子任务 / 主动告警横幅
+// ---------------------------------------------------------------------------
+
+const MAX_WAVE_TIMELINE_STEPS = 6;
+const MAX_WAVE_SYMBOLS = 6;
+const MAX_BANNER_DETAIL_CHARS = 60;
+const STALLED_BANNER = '当前步骤长时间无响应，可能已卡住';
+const WAITING_USER_BANNER = '等待你确认操作';
+/**
+ * 「思考中」标签：这两个都是「没有在调具体工具」的占位标签，
+ * 只能当当前步骤文案，绝不能互相覆盖，也不能冒充真实工具节点。
+ */
+const THINKING_STEP_LABELS: ReadonlySet<string> = new Set([
+  '思考与规划中',
+  'LLM 深度思考中',
+]);
+/** 「向用户提问」类工具：在途时真实语义是等用户回答。 */
+const USER_QUESTION_TOOL_NAMES: ReadonlySet<string> = new Set(['ask_question', 'ask_user']);
+const WAITING_ANSWER_STEP_LABEL = '等待你回答问题';
+
+/** 能上「主动冒泡横幅」的红色告警码：v0.8 只留 `error_loop` 一条真异常。 */
+const RED_ALERT_CODES: ReadonlySet<RuleAlertCode> = new Set<RuleAlertCode>(['error_loop']);
+
+/** 同一条红色告警里，谁的横幅更该先冒（只剩错误循环了）。 */
+const RED_ALERT_BANNER_PRIORITY: Readonly<Record<string, number>> = {
+  error_loop: 3,
+};
+
+function firstNonEmpty(values: readonly (string | undefined)[]): string | undefined {
+  for (const value of values) {
+    const trimmed = nonEmpty(value);
+    if (trimmed !== undefined) {
+      return trimmed;
+    }
+  }
+  return undefined;
+}
+
+/** 该轮未解决的红色告警（看 episode 归属，绝不把别的轮次/已解决的告警算进来）。 */
+function redAlertsFor(
+  projection: SessionProjection,
+  turn: TurnProjection | undefined,
+): RuleAlert[] {
+  const alerts = projection.alerts ?? [];
+  if (alerts.length === 0) {
+    return [];
+  }
+  const episodeIds = new Set(turn?.episodeIds ?? []);
+  const scoped: RuleAlert[] = [];
+  for (const alert of alerts) {
+    if (alert.resolved === true) {
+      continue;
+    }
+    if (alert.severity !== 'alert') {
+      continue;
+    }
+    if (!RED_ALERT_CODES.has(alert.code)) {
+      continue;
+    }
+    if (episodeIds.size > 0 && !episodeIds.has(alert.episodeId)) {
+      continue;
+    }
+    scoped.push(alert);
+  }
+  return scoped;
+}
+
+function mergeRedAlerts(entries: readonly WorkerEntry[]): RuleAlert[] {
+  const seen = new Set<string>();
+  const merged: RuleAlert[] = [];
+  for (const entry of entries) {
+    for (const alert of redAlertsFor(entry.session.projection, entry.turn)) {
+      if (seen.has(alert.id)) {
+        continue;
+      }
+      seen.add(alert.id);
+      merged.push(alert);
+    }
+  }
+  return merged;
+}
+
+/** 时间线里最后一条失败节点的具体报错首行（没有则 undefined）。 */
+function lastFailureDetail(timeline: readonly TurnTimelineStep[]): string | undefined {
+  for (let index = timeline.length - 1; index >= 0; index -= 1) {
+    const step = timeline[index];
+    if (step === undefined || step.status !== 'fail') {
+      continue;
+    }
+    const detail = nonEmpty(step.detail);
+    if (detail !== undefined) {
+      return detail;
+    }
+  }
+  return undefined;
+}
+
+/** 一句极简中文告警：带最近一条真实报错首行。 */
+function bannerForAlert(
+  alert: RuleAlert,
+  timeline: readonly TurnTimelineStep[],
+): string {
+  const count = Math.max(2, Math.round(alert.metricValue));
+  if (alert.code === 'error_loop') {
+    const detail = lastFailureDetail(timeline);
+    const suffix = detail === undefined ? '' : `：${clip(detail, MAX_BANNER_DETAIL_CHARS)}`;
+    return `连续报错 ${count} 次${suffix}`;
+  }
+  return `连续 ${count} 次改动未验证`;
+}
+
+const LIVE_INTERVENE_ACTION =
+  '建议切回终端把下方纠偏指令发给 Agent，先停手验证或换个思路。';
+const LIVE_OBSERVE_ACTION = '切回终端或对话窗口确认即可，确认后本轮会自动继续。';
+
+/**
+ * 「当前运行中的这一轮」专属纠偏卡片：
+ *  - 当前轮命中未解决 `error_loop` → 同一报错连续重试 N 次（带具体报错首行）；
+ *  - `stalled` → 当前步骤长时间无响应（带卡住步骤名）；
+ *  - `waiting_user` → 等待你确认操作。
+ *
+ * 绝不透传整场会话级的 `projection.steeringGuidance`（那会把昨天第 13 轮的重复读
+ * 告警挂到今天第 33 轮头上）。已结束的轮次一律不给纠偏卡片。
+ */
+function buildLiveSteering(input: {
+  readonly liveState: LifecycleState;
+  readonly isRunning: boolean;
+  readonly projection: SessionProjection;
+  readonly turn: TurnProjection | undefined;
+  readonly timeline: readonly TurnTimelineStep[];
+}): SteeringGuidance | undefined {
+  if (!input.isRunning) {
+    return undefined;
+  }
+  const turn = input.turn;
+  const episodeSet = new Set(turn?.episodeIds ?? []);
+  let loop: RuleAlert | undefined;
+  for (const alert of input.projection.alerts ?? []) {
+    if (alert.resolved === true || alert.code !== 'error_loop') {
+      continue;
+    }
+    if (episodeSet.size > 0 && !episodeSet.has(alert.episodeId)) {
+      continue;
+    }
+    if (loop === undefined || alert.detectedAt >= loop.detectedAt) {
+      loop = alert;
+    }
+  }
+  const relatedTurn = turn === undefined ? {} : { relatedTurnId: turn.id };
+
+  if (loop !== undefined) {
+    const count = Math.max(2, Math.round(loop.metricValue));
+    const failure = lastFailureDetail(input.timeline);
+    const where = turn === undefined ? '当前这一轮' : `第 ${turn.turnIndex + 1} 轮`;
+    return {
+      decision: 'intervene',
+      headline: `同一报错连续重试 ${count} 次`,
+      detail: `${where}里同一个报错已经连续出现 ${count} 次${failure === undefined ? '' : `：${clip(failure, MAX_BANNER_DETAIL_CHARS)}`}，Agent 还在用同样的方式重试，基本可以确定是在原地打转。`,
+      recommendedAction: LIVE_INTERVENE_ACTION,
+      steeringPrompt:
+        '先不要再按原思路重试了。把最近的完整报错原文贴出来，列出至少两个可能原因，再按优先级逐个验证；每次只改一处，改完立刻跑验证。',
+      relatedEpisodeId: loop.episodeId,
+      ...relatedTurn,
+      alertCodes: ['error_loop'],
+    };
+  }
+
+  if (input.liveState === 'stalled') {
+    const step = nonEmpty(turn?.currentStepLabel) ?? '当前步骤';
+    return {
+      decision: 'intervene',
+      headline: '当前步骤长时间无响应',
+      detail: `${step}已经很久没有回响应，可能卡在交互提示或长命令上。`,
+      recommendedAction: LIVE_INTERVENE_ACTION,
+      steeringPrompt:
+        '请汇报当前进度：卡在哪一步、已经等了多久；如果卡在长命令上就中止它，换一条更短、能输出中间结果的命令重试。',
+      ...relatedTurn,
+      alertCodes: [],
+    };
+  }
+
+  if (input.liveState === 'waiting_user') {
+    return {
+      decision: 'observe',
+      headline: '等待你确认操作',
+      detail:
+        'Agent 正在等你切回终端或对话窗口确认（弹窗 / 权限请求 / 是否继续），不处理就会一直停在这里。',
+      recommendedAction: LIVE_OBSERVE_ACTION,
+      steeringPrompt: '请在终端/对话里确认该操作；如果不需要，可以要求它换个方案。',
+      ...relatedTurn,
+      alertCodes: [],
+    };
+  }
+
+  return undefined;
+}
+
+/**
+ * 主动告警横幅（供灵动岛收起态主动冒泡提醒，纯确定性）：
+ * 等用户确认 > 卡住 > 未解决 `error_loop`（错误循环）。已结束的波次不调用本函数。
+ */
+function buildActiveAlertBanner(
+  liveStates: readonly LifecycleState[],
+  alerts: readonly RuleAlert[],
+  timeline: readonly TurnTimelineStep[],
+): string | undefined {
+  if (liveStates.includes('stalled')) {
+    return STALLED_BANNER;
+  }
+  if (liveStates.includes('waiting_user')) {
+    return WAITING_USER_BANNER;
+  }
+  const ordered = [...alerts].sort((left, right) => {
+    const leftPriority = RED_ALERT_BANNER_PRIORITY[left.code] ?? 0;
+    const rightPriority = RED_ALERT_BANNER_PRIORITY[right.code] ?? 0;
+    if (rightPriority !== leftPriority) {
+      return rightPriority - leftPriority;
+    }
+    if (right.detectedAt !== left.detectedAt) {
+      return right.detectedAt - left.detectedAt;
+    }
+    return left.id.localeCompare(right.id);
+  });
+  const top = ordered[0];
+  return top === undefined ? undefined : bannerForAlert(top, timeline);
+}
+
+/** 真正「活着」的 worker 状态（已结束的历史波次不再冒充等待 / 卡住）。 */
+function liveStatesOf(entries: readonly WorkerEntry[]): LifecycleState[] {
+  const states: LifecycleState[] = [];
+  for (const entry of entries) {
+    const state = entry.worker.liveState;
+    if (workerIsRunning(entry) || state === 'stalled') {
+      states.push(state);
+    }
+  }
+  return states;
+}
+
+/** 合并相邻同语义节点（例如连续跑 3 次 `swift test` 折叠成 1 条 `×3`），避免把真正的代码改动挤出默认视图。 */
+function collapseDuplicateTimelineSteps(
+  steps: readonly TurnTimelineStep[],
+): TurnTimelineStep[] {
+  const collapsed: TurnTimelineStep[] = [];
+  for (const step of steps) {
+    const prev = collapsed[collapsed.length - 1];
+    const sameStep =
+      prev !== undefined &&
+      prev.kind === step.kind &&
+      prev.status === step.status &&
+      prev.status !== 'running' &&
+      prev.label === step.label;
+    if (sameStep) {
+      const mergedCount = (prev.count ?? 1) + (step.count ?? 1);
+      collapsed[collapsed.length - 1] = {
+        ...prev,
+        ts: Math.max(prev.ts, step.ts),
+        ...(step.detail !== undefined && step.detail.length > 0 ? { detail: step.detail } : {}),
+        count: mergedCount,
+      };
+      continue;
+    }
+    collapsed.push(step);
+  }
+  return collapsed;
+}
+
+/** 多 worker / 主从波次：合并各方高信号节点，折叠连续重复验证，按 ts 排序只留最新 6 条。 */
+function mergeTimelines(entries: readonly WorkerEntry[]): TurnTimelineStep[] {
+  const steps: TurnTimelineStep[] = [];
+  for (const entry of entries) {
+    for (const step of entry.turn?.timeline ?? []) {
+      steps.push({ ...step, id: `${entry.worker.sessionId}:${step.id}` });
+    }
+  }
+  steps.sort((left, right) => {
+    if (left.ts !== right.ts) {
+      return left.ts - right.ts;
+    }
+    return left.id.localeCompare(right.id);
+  });
+  return collapseDuplicateTimelineSteps(steps).slice(-MAX_WAVE_TIMELINE_STEPS);
+}
+
+/** 多 worker 代码改动：按文件合并增删行数 / 符号 / 编辑次数（过滤噪音路径）。 */
+function mergeCodeChanges(entries: readonly WorkerEntry[]): FileChangeSummary[] {
+  const byPath = new Map<
+    string,
+    { added: number; removed: number; symbols: string[]; editCount: number; fromGit: boolean }
+  >();
+  for (const entry of entries) {
+    for (const change of entry.turn?.codeChanges ?? []) {
+      if (isNoiseFilePath(change.path)) {
+        continue;
+      }
+      let target = byPath.get(change.path);
+      if (target === undefined) {
+        target = { added: 0, removed: 0, symbols: [], editCount: 0, fromGit: false };
+        byPath.set(change.path, target);
+      }
+      target.added += Math.max(0, change.addedLines);
+      target.removed += Math.max(0, change.removedLines);
+      target.editCount += Math.max(0, change.editCount);
+      if (change.fromGit === true) {
+        target.fromGit = true;
+      }
+      for (const symbol of change.symbols) {
+        const name = symbol.trim();
+        if (name.length === 0 || target.symbols.includes(name)) {
+          continue;
+        }
+        if (target.symbols.length >= MAX_WAVE_SYMBOLS) {
+          break;
+        }
+        target.symbols.push(name);
+      }
+    }
+  }
+  return [...byPath.entries()]
+    .map(([path, entry]) => ({
+      path,
+      addedLines: entry.added,
+      removedLines: entry.removed,
+      symbols: entry.symbols,
+      editCount: entry.editCount,
+      ...(entry.fromGit ? { fromGit: true } : {}),
+    }))
+    .sort((left, right) => {
+      if (right.editCount !== left.editCount) {
+        return right.editCount - left.editCount;
+      }
+      const rightTotal = right.addedLines + right.removedLines;
+      const leftTotal = left.addedLines + left.removedLines;
+      if (rightTotal !== leftTotal) {
+        return rightTotal - leftTotal;
+      }
+      return left.path.localeCompare(right.path);
+    });
+}
+
+function mergeSubagents(entries: readonly WorkerEntry[]): SubagentActivity[] {
+  const seen = new Set<string>();
+  const activities: SubagentActivity[] = [];
+  for (const entry of entries) {
+    for (const activity of entry.turn?.subagents ?? []) {
+      const key = `${entry.worker.sessionId}:${activity.id}`;
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      activities.push(activity);
+    }
+  }
+  return activities.sort((left, right) => left.startedAt - right.startedAt);
+}
+
+function shortToolTarget(detail: string): string {
+  const trimmed = collapse(detail);
+  if (trimmed.includes('/')) {
+    const normalized = trimmed.replace(/\\/gu, '/').replace(/\/+$/u, '');
+    const slash = normalized.lastIndexOf('/');
+    const base = slash >= 0 ? normalized.slice(slash + 1) : normalized;
+    if (base.length > 0 && base.length <= 40) {
+      return base;
+    }
+  }
+  return clip(trimmed, 42);
+}
+
+function formatLiveToolStep(tool: WorkWaveActiveToolInput): string {
+  const name = tool.toolName.trim().toLowerCase();
+  const detail = nonEmpty(tool.detail);
+  if (name === 'subagent') {
+    return detail === undefined ? '等待子任务返回' : `等待子任务：${clip(collapse(detail), 36)}`;
+  }
+  if (
+    name === 'bash' ||
+    name === 'run_command' ||
+    name === 'run_shell_command' ||
+    name.includes('run_checks')
+  ) {
+    return detail === undefined ? '执行终端命令' : `调用命令：${clip(collapse(detail), 42)}`;
+  }
+  if (
+    name === 'edit' ||
+    name === 'edit_file' ||
+    name === 'write' ||
+    name === 'write_file' ||
+    name.includes('apply_edits')
+  ) {
+    return detail === undefined ? '修改代码文件' : `修改文件：${shortToolTarget(detail)}`;
+  }
+  if (
+    name === 'read' ||
+    name === 'read_file' ||
+    name === 'grep' ||
+    name === 'find' ||
+    name.includes('search') ||
+    name.includes('outline') ||
+    name.includes('read_slices')
+  ) {
+    return detail === undefined ? '检索代码文件' : `检索阅读：${shortToolTarget(detail)}`;
+  }
+  return detail === undefined
+    ? `调用工具：${tool.toolName.trim() || 'tool'}`
+    : `调用工具：${tool.toolName.trim()}（${shortToolTarget(detail)}）`;
+}
+
+function isUserQuestionToolName(toolName: string): boolean {
+  return USER_QUESTION_TOOL_NAMES.has(toolName.trim().toLowerCase());
+}
+
+/**
+ * 精准区分「正在调用工具」与「LLM 深度思考」：
+ *   1. `ask_question` / `ask_user` 在途 = 在等用户回答，绝不报成「调用工具中」；
+ *   2. Beacon / 实时 activeTool（executing_tool）最权威，直接报出正在调哪个工具/命令/文件；
+ *   3. 其次看 JSONL 中尚未配对 finished 的 running 节点（跳过伪思考节点）；
+ *   4. 最后严格按 session.liveState 区分 executing_tool / compacting / waiting_user / thinking，
+ *      绝不再把所有状态一锅粥标成「思考与规划中」。
+ */
+function resolveEntryCurrentStep(entry: WorkerEntry): {
+  readonly currentStepStartedAt?: number;
+  readonly currentStepLabel?: string;
+} {
+  if (!workerIsRunning(entry) && entry.worker.liveState !== 'stalled') {
+    return {};
+  }
+  const { session, turn } = entry;
+  const activeTool = session.activeTool;
+  if (activeTool !== undefined && isUserQuestionToolName(activeTool.toolName)) {
+    return {
+      currentStepStartedAt: activeTool.startedAt,
+      currentStepLabel: WAITING_ANSWER_STEP_LABEL,
+    };
+  }
+  if (
+    (session.liveState === 'executing_tool' || session.liveState === 'stalled') &&
+    activeTool !== undefined
+  ) {
+    return {
+      currentStepStartedAt: activeTool.startedAt,
+      currentStepLabel: formatLiveToolStep(activeTool),
+    };
+  }
+  const runningTimelineStep = (turn?.timeline ?? []).find(
+    (step) => step.status === 'running' && !THINKING_STEP_LABELS.has(step.label),
+  );
+  if (runningTimelineStep !== undefined) {
+    return {
+      currentStepStartedAt: runningTimelineStep.ts,
+      currentStepLabel: runningTimelineStep.label,
+    };
+  }
+  const fallbackTs = turn?.currentStepStartedAt ?? session.lastActivityAt;
+  const rawTurnLabel = nonEmpty(turn?.currentStepLabel);
+  // 思考类标签只是占位：下面按 liveState 重新定档，避免「思考」盖掉「压缩/等回答」。
+  const turnLabel =
+    rawTurnLabel !== undefined && !THINKING_STEP_LABELS.has(rawTurnLabel)
+      ? rawTurnLabel
+      : undefined;
+  if (turnLabel !== undefined) {
+    return { currentStepStartedAt: fallbackTs, currentStepLabel: turnLabel };
+  }
+  switch (session.liveState) {
+    case 'executing_tool':
+      return { currentStepStartedAt: fallbackTs, currentStepLabel: '调用工具中' };
+    case 'compacting':
+      return { currentStepStartedAt: fallbackTs, currentStepLabel: '压缩上下文中' };
+    case 'waiting_user':
+      return { currentStepStartedAt: fallbackTs, currentStepLabel: '等待你确认操作' };
+    case 'thinking':
+      return { currentStepStartedAt: fallbackTs, currentStepLabel: 'LLM 深度思考中' };
+    default:
+      return {};
+  }
+}
+
+/** 多 worker 运行中的当前步骤：优先真正在调用工具的 worker，其次取最晚开始的那个。 */
+function mergeCurrentStep(entries: readonly WorkerEntry[]): {
+  readonly currentStepStartedAt?: number;
+  readonly currentStepLabel?: string;
+} {
+  let best: { ts: number; label: string; isTool: boolean } | undefined;
+  for (const entry of entries) {
+    if (!workerIsRunning(entry)) {
+      continue;
+    }
+    const step = resolveEntryCurrentStep(entry);
+    if (step.currentStepLabel === undefined || step.currentStepStartedAt === undefined) {
+      continue;
+    }
+    // 真正在调工具 / 在等人回答的 worker 优先：比隔壁 worker 的「思考中」信息量高得多。
+    const isTool =
+      entry.session.liveState === 'executing_tool' || entry.session.liveState === 'waiting_user';
+    if (
+      best === undefined ||
+      (isTool && !best.isTool) ||
+      (isTool === best.isTool && step.currentStepStartedAt > best.ts)
+    ) {
+      best = { ts: step.currentStepStartedAt, label: step.currentStepLabel, isTool };
+    }
+  }
+  return best === undefined
+    ? {}
+    : { currentStepStartedAt: best.ts, currentStepLabel: best.label };
+}
+
+function pickLiveProgressNote(entries: readonly WorkerEntry[]): string | undefined {
+  const orchestrator = entries.find((entry) => entry.worker.role === 'orchestrator');
+  const orchestratorNote = nonEmpty(orchestrator?.turn?.liveProgressNote);
+  if (orchestratorNote !== undefined) {
+    return orchestratorNote;
+  }
+  let best: { note: string; ts: number } | undefined;
+  for (const entry of entries) {
+    if (!workerIsRunning(entry)) {
+      continue;
+    }
+    const note = nonEmpty(entry.turn?.liveProgressNote);
+    if (note === undefined) {
+      continue;
+    }
+    const ts = entry.turn?.currentStepStartedAt ?? entry.session.lastActivityAt;
+    if (best === undefined || ts >= best.ts) {
+      best = { note, ts };
+    }
+  }
+  return best?.note;
+}
+
+function pickPlanSteps(
+  primaryTurn: TurnProjection | undefined,
+  entries?: readonly WorkerEntry[],
+): readonly PlanStepItem[] | undefined {
+  const primarySteps = primaryTurn?.planSteps;
+  if (primarySteps !== undefined && primarySteps.length > 0) {
+    return primarySteps;
+  }
+  if (entries !== undefined) {
+    const orchestrator = entries.find((entry) => entry.worker.role === 'orchestrator');
+    const orchSteps = orchestrator?.turn?.planSteps;
+    if (orchSteps !== undefined && orchSteps.length > 0) {
+      return orchSteps;
+    }
+  }
+  return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Wave 构建
+// ---------------------------------------------------------------------------
+
+const VERDICT_SEVERITY: Readonly<Record<DeliveryVerdict, number>> = {
+  read_only: 0,
+  verified_pass: 1,
+  unverified_mutation: 2,
+  failing_exit: 3,
+};
+
+function workerMutatedStacks(
+  entry: WorkerEntry,
+  receipt: DeliveryReceipt,
+): readonly TechStack[] {
+  const stacks: TechStack[] = [];
+  const files = entry.turn?.touchedFiles ?? entry.worker.touchedFiles;
+  for (const file of files) {
+    if (isExemptDocOrConfigPath(file)) {
+      continue;
+    }
+    const stack = detectFileTechStack(file);
+    if (stack !== undefined && !stacks.includes(stack)) {
+      stacks.push(stack);
+    }
+  }
+  for (const stack of receipt.uncoveredStacks ?? []) {
+    if (!stacks.includes(stack)) {
+      stacks.push(stack);
+    }
+  }
+  return stacks;
+}
+
+function isWorkerCoveredByOrchestratorPass(
+  workerItem: { readonly entry: WorkerEntry; readonly receipt: DeliveryReceipt },
+  orchestratorPassTs: number | undefined,
+  orchestratorStacks: readonly (TechStack | 'all')[] | undefined,
+): boolean {
+  if (
+    workerItem.entry.worker.role === 'orchestrator' ||
+    workerItem.receipt.verdict !== 'unverified_mutation'
+  ) {
+    return false;
+  }
+  if (
+    orchestratorPassTs === undefined ||
+    orchestratorPassTs <= 0 ||
+    orchestratorStacks === undefined ||
+    orchestratorStacks.length === 0
+  ) {
+    return false;
+  }
+  const workerEndTs =
+    workerItem.entry.turn?.endedAt ??
+    workerItem.entry.worker.endedAt ??
+    workerItem.entry.worker.startedAt;
+  if (orchestratorPassTs < workerEndTs) {
+    return false;
+  }
+  if (orchestratorStacks.includes('all')) {
+    return true;
+  }
+  const mutatedStacks = workerMutatedStacks(workerItem.entry, workerItem.receipt);
+  return mutatedStacks.every((stack) => orchestratorStacks.includes(stack));
+}
+
+function mergeDeliveryReceipts(entries: readonly WorkerEntry[]): DeliveryReceipt | undefined {
+  const withReceipts = entries
+    .map((entry) => ({ entry, receipt: entry.turn?.deliveryReceipt }))
+    .filter(
+      (item): item is { readonly entry: WorkerEntry; readonly receipt: DeliveryReceipt } =>
+        item.receipt !== undefined,
+    );
+  if (withReceipts.length === 0) {
+    return undefined;
+  }
+
+  const orchestratorItem = withReceipts.find(
+    (item) => item.entry.worker.role === 'orchestrator',
+  );
+  const orchestratorHasCleanPass =
+    orchestratorItem !== undefined &&
+    (orchestratorItem.receipt.verdict === 'verified_pass' ||
+      orchestratorItem.receipt.verdict === 'read_only') &&
+    orchestratorItem.receipt.verifiedStacks !== undefined &&
+    orchestratorItem.receipt.verifiedStacks.length > 0;
+  const orchestratorPassTs = orchestratorHasCleanPass
+    ? (orchestratorItem.receipt.lastVerifyPassTs ??
+      (orchestratorItem.receipt.verdict === 'verified_pass'
+        ? (orchestratorItem.entry.turn?.endedAt ?? orchestratorItem.entry.worker.endedAt)
+        : undefined))
+    : undefined;
+  const orchestratorStacks = orchestratorHasCleanPass
+    ? orchestratorItem.receipt.verifiedStacks
+    : undefined;
+
+  const coveredItems = new Set<(typeof withReceipts)[number]>();
+  if (orchestratorPassTs !== undefined && orchestratorStacks !== undefined) {
+    for (const item of withReceipts) {
+      if (isWorkerCoveredByOrchestratorPass(item, orchestratorPassTs, orchestratorStacks)) {
+        coveredItems.add(item);
+      }
+    }
+  }
+
+  const effectiveItems = withReceipts.filter((item) => !coveredItems.has(item));
+  let offending = effectiveItems[0] ?? withReceipts[0]!;
+  for (const item of effectiveItems) {
+    const itemSeverity = VERDICT_SEVERITY[item.receipt.verdict];
+    const offendingSeverity = VERDICT_SEVERITY[offending.receipt.verdict];
+    if (itemSeverity > offendingSeverity) {
+      offending = item;
+      continue;
+    }
+    if (
+      itemSeverity === offendingSeverity &&
+      offending.receipt.followUpPrompt === undefined &&
+      item.receipt.followUpPrompt !== undefined
+    ) {
+      offending = item;
+    }
+  }
+
+  let winningVerdict: DeliveryVerdict = offending.receipt.verdict;
+  const upgradedByOrchestratorPass =
+    winningVerdict === 'read_only' && coveredItems.size > 0 && orchestratorItem !== undefined;
+  if (upgradedByOrchestratorPass) {
+    winningVerdict = 'verified_pass';
+  }
+  if (winningVerdict === 'read_only') {
+    return { verdict: 'read_only', summary: '', mutatedSourceFiles: 0 };
+  }
+
+  const nonExemptPerEntry = withReceipts.map((item) => {
+    const sourceFiles = (item.entry.turn?.touchedFiles ?? item.entry.worker.touchedFiles).filter(
+      (file) => !isExemptDocOrConfigPath(file),
+    );
+    return {
+      files: sourceFiles.map((file) => file.trim().replace(/\\/gu, '/')),
+      reported: item.receipt.mutatedSourceFiles,
+    };
+  });
+  const canDeduplicateByPath = nonExemptPerEntry.every(
+    (item) => item.files.length >= item.reported,
+  );
+  let totalMutated: number;
+  if (canDeduplicateByPath) {
+    const unique = new Set<string>();
+    for (const item of nonExemptPerEntry) {
+      for (const file of item.files) {
+        if (file.length > 0) {
+          unique.add(file);
+        }
+      }
+    }
+    totalMutated = Math.max(unique.size, offending.receipt.mutatedSourceFiles);
+  } else {
+    totalMutated = withReceipts.reduce((sum, item) => sum + item.receipt.mutatedSourceFiles, 0);
+  }
+
+  let summary = upgradedByOrchestratorPass
+    ? `改 ${totalMutated} 文件 · ${orchestratorItem.receipt.lastVerifyPassSummary ?? '主控回归验证通过'}`
+    : offending.receipt.summary;
+  if (totalMutated !== offending.receipt.mutatedSourceFiles && /^改 \d+ 文件/u.test(summary)) {
+    summary = summary.replace(/^改 \d+ 文件/u, `改 ${totalMutated} 文件`);
+  }
+
+  const needsFollowUp =
+    winningVerdict === 'failing_exit' || winningVerdict === 'unverified_mutation';
+  const gitReconciled = withReceipts.some((item) => item.receipt.gitReconciled === true);
+
+  const uncoveredStacks: TechStack[] = [];
+  if (winningVerdict === 'unverified_mutation') {
+    for (const item of effectiveItems) {
+      if (item.receipt.verdict !== 'unverified_mutation') {
+        continue;
+      }
+      for (const stack of item.receipt.uncoveredStacks ?? []) {
+        if (!uncoveredStacks.includes(stack)) {
+          uncoveredStacks.push(stack);
+        }
+      }
+    }
+  }
+
+  let verifiedStacks: (TechStack | 'all')[] | undefined;
+  if (winningVerdict === 'verified_pass') {
+    const passWithStacks = withReceipts.filter(
+      (item) =>
+        (item.receipt.verdict === 'verified_pass' ||
+          (upgradedByOrchestratorPass && item === orchestratorItem)) &&
+        item.receipt.verifiedStacks !== undefined &&
+        item.receipt.verifiedStacks.length > 0,
+    );
+    if (passWithStacks.length > 0) {
+      if (passWithStacks.length === 1) {
+        verifiedStacks = [...passWithStacks[0]!.receipt.verifiedStacks!];
+      } else if (passWithStacks.every((item) => item.receipt.verifiedStacks!.includes('all'))) {
+        verifiedStacks = ['all'];
+      } else {
+        const union: (TechStack | 'all')[] = [];
+        for (const item of passWithStacks) {
+          for (const stack of item.receipt.verifiedStacks!) {
+            if (stack !== 'all' && !union.includes(stack)) {
+              union.push(stack);
+            }
+          }
+        }
+        if (union.length > 0) {
+          verifiedStacks = union;
+        }
+      }
+    }
+  }
+
+  const passedVerifyCommands: string[] = [];
+  for (const item of withReceipts) {
+    const isPassingEntry =
+      item.receipt.verdict === 'verified_pass' ||
+      (orchestratorHasCleanPass && item === orchestratorItem);
+    if (!isPassingEntry) {
+      continue;
+    }
+    for (const cmd of item.receipt.passedVerifyCommands ?? []) {
+      const trimmed = cmd.trim();
+      if (trimmed.length > 0 && !passedVerifyCommands.includes(trimmed)) {
+        passedVerifyCommands.push(trimmed);
+      }
+    }
+  }
+
+  return {
+    verdict: winningVerdict,
+    summary,
+    mutatedSourceFiles: totalMutated,
+    ...(needsFollowUp && offending.receipt.followUpPrompt !== undefined
+      ? { followUpPrompt: offending.receipt.followUpPrompt }
+      : {}),
+    ...(uncoveredStacks.length > 0 ? { uncoveredStacks } : {}),
+    ...(verifiedStacks !== undefined && verifiedStacks.length > 0 ? { verifiedStacks } : {}),
+    ...(passedVerifyCommands.length > 0 ? { passedVerifyCommands } : {}),
+    ...(gitReconciled ? { gitReconciled: true } : {}),
+  };
+}
+
+function buildStalledDiagnosisGuardrail(
+  entry: WorkerEntry,
+  diagnosis: StalledCommandDiagnosis,
+): GuardrailAlert {
+  const isChildWorker = entry.worker.role === 'worker';
+  const workerName = nonEmpty(entry.worker.roleTitle);
+  const reason =
+    isChildWorker &&
+    workerName !== undefined &&
+    !diagnosis.diagnosisHeadline.includes('子任务「')
+      ? `子任务「${clip(workerName, 24)}」：${diagnosis.diagnosisHeadline}`
+      : diagnosis.diagnosisHeadline;
+  return {
+    code: 'stalled',
+    severity: 'red',
+    proactiveBanner: true,
+    reason,
+    steeringPrompt: diagnosis.steeringPrompt,
+  };
+}
+
+function collectGuardrailCandidates(
+  entries: readonly WorkerEntry[],
+  timeline: readonly TurnTimelineStep[],
+): GuardrailAlert[] {
+  const candidates: GuardrailAlert[] = [];
+  for (const entry of entries) {
+    const active = entry.worker.isRunning || entry.worker.liveState === 'stalled';
+    if (!active) {
+      continue;
+    }
+    const diagnosis = entry.session.stalledDiagnosis;
+    if (entry.turn?.activeGuardrail !== undefined) {
+      if (
+        entry.turn.activeGuardrail.code === 'stalled' &&
+        entry.worker.liveState === 'stalled' &&
+        diagnosis !== undefined
+      ) {
+        candidates.push(buildStalledDiagnosisGuardrail(entry, diagnosis));
+      } else {
+        candidates.push(entry.turn.activeGuardrail);
+      }
+    }
+    if (entry.worker.liveState === 'stalled' && entry.turn?.activeGuardrail?.code !== 'stalled') {
+      if (diagnosis !== undefined) {
+        candidates.push(buildStalledDiagnosisGuardrail(entry, diagnosis));
+      } else {
+        const liveStepLabel = nonEmpty(resolveEntryCurrentStep(entry).currentStepLabel);
+        const turnStepLabel = nonEmpty(entry.turn?.currentStepLabel);
+        const concreteStep =
+          (liveStepLabel !== undefined && !THINKING_STEP_LABELS.has(liveStepLabel)
+            ? liveStepLabel
+            : undefined) ??
+          (turnStepLabel !== undefined && !THINKING_STEP_LABELS.has(turnStepLabel)
+            ? turnStepLabel
+            : undefined);
+        const isChildWorker = entry.worker.role === 'worker';
+        // 严格边界：没有具体命令诊断、也抓不到具体卡住步骤的非子任务空壳（会渲染成「当前步骤『当前步骤』」），
+        // 绝不弹红框噪音（只有直属子任务卡死或拿到了具体步骤/命令才报警）。
+        if (!isChildWorker && concreteStep === undefined) {
+          continue;
+        }
+        const stepLabel = concreteStep ?? '当前步骤';
+        const workerName = nonEmpty(entry.worker.roleTitle);
+        const subject =
+          isChildWorker && workerName !== undefined
+            ? `子任务「${clip(workerName, 28)}」`
+            : '当前步骤';
+        const reason =
+          isChildWorker && workerName !== undefined
+            ? stepLabel === '当前步骤'
+              ? `${subject}长时间无响应`
+              : `${subject}卡在「${stepLabel}」长时间无响应`
+            : `当前步骤「${stepLabel}」长时间无响应`;
+        candidates.push({
+          code: 'stalled',
+          severity: 'red',
+          proactiveBanner: true,
+          reason,
+          steeringPrompt: `刚才${reason}，已手动中止该命令。请先说明卡住原因，然后缩小范围或改用更快、带排除目录/超时的命令重试。`,
+        });
+      }
+    }
+    const redAlerts = redAlertsFor(entry.session.projection, entry.turn);
+    for (const alert of redAlerts) {
+      if (alert.code === 'error_loop' && entry.turn?.activeGuardrail?.code !== 'error_loop') {
+        const count = Math.max(2, Math.round(alert.metricValue));
+        const detail = lastFailureDetail(timeline);
+        const suffix = detail === undefined ? '' : `：${clip(detail, MAX_BANNER_DETAIL_CHARS)}`;
+        candidates.push({
+          code: 'error_loop',
+          severity: 'red',
+          proactiveBanner: true,
+          reason: `同一报错连续重试 ${count} 次${suffix}`,
+          steeringPrompt: `你已经在同一个报错上连续重试了 ${count} 次${suffix}。请停下来重新定位根因，换一种修复方案后再运行验证。`,
+        });
+      }
+    }
+  }
+  return candidates;
+}
+
+function resolveWaveGuardrailAndBanner(
+  entries: readonly WorkerEntry[],
+  isRunning: boolean,
+  timeline: readonly TurnTimelineStep[],
+): {
+  readonly activeGuardrail?: GuardrailAlert;
+  readonly activeAlertBanner?: string;
+} {
+  const hasStalled = entries.some((entry) => entry.worker.liveState === 'stalled');
+  if (!isRunning && !hasStalled) {
+    return {};
+  }
+  const candidates = collectGuardrailCandidates(entries, timeline);
+  let activeGuardrail: GuardrailAlert | undefined;
+  for (const candidate of candidates) {
+    if (
+      activeGuardrail === undefined ||
+      GUARDRAIL_PRIORITY[candidate.code] > GUARDRAIL_PRIORITY[activeGuardrail.code]
+    ) {
+      activeGuardrail = candidate;
+    }
+  }
+
+  const states = liveStatesOf(entries);
+  const redAlerts = mergeRedAlerts(entries);
+  let activeAlertBanner: string | undefined;
+
+  if (
+    activeGuardrail?.code === 'stalled' &&
+    activeGuardrail.reason !== '当前步骤「当前步骤」长时间无响应'
+  ) {
+    activeAlertBanner = activeGuardrail.reason;
+  } else if (activeGuardrail?.code === 'stalled') {
+    activeAlertBanner = STALLED_BANNER;
+  } else if (states.includes('waiting_user')) {
+    activeAlertBanner = WAITING_USER_BANNER;
+  } else if (activeGuardrail !== undefined && activeGuardrail.proactiveBanner) {
+    if (activeGuardrail.code === 'error_loop' && redAlerts.length > 0) {
+      activeAlertBanner = buildActiveAlertBanner(states, redAlerts, timeline);
+    } else {
+      activeAlertBanner = activeGuardrail.reason;
+    }
+  }
+
+  return {
+    ...(activeGuardrail === undefined ? {} : { activeGuardrail }),
+    ...(activeAlertBanner === undefined ? {} : { activeAlertBanner }),
+  };
+}
+
+function resolveWaveHealth(
+  isRunning: boolean,
+  workerHealths: readonly HealthLevel[],
+  activeGuardrail: GuardrailAlert | undefined,
+  deliveryReceipt: DeliveryReceipt | undefined,
+): HealthLevel {
+  if (isRunning) {
+    const base = worstHealth(workerHealths);
+    if (activeGuardrail?.severity === 'red') {
+      return 'alert';
+    }
+    if (activeGuardrail?.severity === 'amber') {
+      return worstHealth([base, 'watch']);
+    }
+    return base;
+  }
+  if (activeGuardrail?.code === 'stalled') {
+    return 'alert';
+  }
+  if (deliveryReceipt?.verdict === 'failing_exit') {
+    return 'alert';
+  }
+  if (deliveryReceipt?.verdict === 'unverified_mutation') {
+    return 'watch';
+  }
+  return 'healthy';
+}
+
+function buildParallelWave(
+  sessions: readonly WorkWaveSessionInput[],
+): WorkWave {
+  const entries: WorkerEntry[] = sessions
+    .map((session) => {
+      const turn = representativeTurn(session);
+      return { session, turn, worker: buildWorker(session, turn) };
+    })
+    .sort(compareEntries);
+
+  const workers = entries.map((entry) => entry.worker);
+  const counts = workerCounts(entries);
+  const totals = sumWorkers(entries);
+  const primary = entries[0];
+  const startedAt = Math.min(...entries.map((entry) => entry.worker.startedAt));
+  const endCandidates = entries
+    .map((entry) => entry.worker.endedAt)
+    .filter((value): value is number => typeof value === 'number');
+  const endedAt =
+    counts.isRunning || endCandidates.length === 0 ? undefined : Math.max(...endCandidates);
+  const completed = workers.filter((worker) => !worker.isRunning).length;
+  const title = counts.isRunning
+    ? buildRunningWaveTitle(counts.total, completed)
+    : buildFinishedWaveTitle(workers);
+  const summary = counts.isRunning
+    ? buildRunningWaveSummary(workers)
+    : buildFinishedWaveSummary(workers);
+  const primaryWorker = primary?.worker;
+  const primaryTurn = primary?.turn;
+  const decisionNote = entries
+    .map((entry) => nonEmpty(entry.worker.decisionNote))
+    .find((value): value is string => value !== undefined);
+  const steeringGuidance = pickSteering(entries);
+  const timeline = mergeTimelines(entries);
+  const codeChanges = mergeCodeChanges(entries);
+  const subagents = mergeSubagents(entries);
+  const currentStep = mergeCurrentStep(entries);
+  const liveProgressNote = counts.isRunning ? pickLiveProgressNote(entries) : undefined;
+  const planSteps = pickPlanSteps(primaryTurn, entries);
+  const deliveryReceipt = mergeDeliveryReceipts(entries);
+  // 已结束的波次不挂告警横幅：昨天的 red 告警不能冒泡到今天。
+  const { activeGuardrail, activeAlertBanner } = resolveWaveGuardrailAndBanner(
+    entries,
+    counts.isRunning,
+    timeline,
+  );
+  const health = resolveWaveHealth(
+    counts.isRunning,
+    workers.map((worker) => worker.health),
+    activeGuardrail,
+    deliveryReceipt,
+  );
+
+  return {
+    id: `wave:parallel:${entries
+      .map((entry) => entry.worker.sessionId)
+      .sort()
+      .join('+')}`,
+    mode: 'parallel_wave',
+    title,
+    summary,
+    hasAiNarrative: anyWorkerHasNarrative(workers),
+    ...(decisionNote === undefined ? {} : { decisionNote }),
+    userPrompt: primaryWorker?.promptSnippet ?? '',
+    agentTypes: totals.agentTypes,
+    startedAt,
+    ...(endedAt === undefined ? {} : { endedAt }),
+    isRunning: counts.isRunning,
+    runningWorkerCount: counts.running,
+    totalWorkerCount: counts.total,
+    health,
+    evidenceLevel: mergeEvidenceLevels(workers.map((worker) => worker.evidenceLevel)),
+    actionCount: totals.actionCount,
+    mutationCount: totals.mutationCount,
+    verifyPassCount: totals.verifyPassCount,
+    verifyFailCount: totals.verifyFailCount,
+    touchedFiles: totals.touchedFiles,
+    inspectedFiles: totals.inspectedFiles,
+    primarySessionId: primaryWorker?.sessionId ?? sessions[0]?.sessionId ?? '',
+    ...(primaryWorker?.turnId === undefined ? {} : { primaryTurnId: primaryWorker.turnId }),
+    ...(primaryTurn === undefined ? {} : { turnNumber: primaryTurn.turnIndex + 1 }),
+    dominantPhase: dominantPhaseOf(primaryTurn),
+    microSteps: primaryWorker?.microSteps ?? [],
+    cacheHit: workers.length > 0 && workers.every((worker) => worker.cacheHit === true),
+    workers,
+    ...(steeringGuidance === undefined ? {} : { steeringGuidance }),
+    ...(timeline.length === 0 ? {} : { timeline }),
+    ...(codeChanges.length === 0 ? {} : { codeChanges }),
+    ...(subagents.length === 0 ? {} : { subagents }),
+    ...currentStep,
+    ...(activeAlertBanner === undefined ? {} : { activeAlertBanner }),
+    ...(liveProgressNote === undefined ? {} : { liveProgressNote }),
+    ...(planSteps === undefined ? {} : { planSteps }),
+    ...(deliveryReceipt === undefined ? {} : { deliveryReceipt }),
+    ...(activeGuardrail === undefined ? {} : { activeGuardrail }),
+  };
+}
+
+function buildSingleTurnWave(
+  session: WorkWaveSessionInput,
+  turn: TurnProjection | undefined,
+): WorkWave {
+  const worker = buildWorker(session, turn);
+  const entry: WorkerEntry = { session, turn, worker };
+  const turnNumber = turn === undefined ? undefined : turn.turnIndex + 1;
+  const promptSnippet = nonEmpty(worker.promptSnippet);
+  const stageTitle = nonEmpty(worker.stageTitle);
+  const hasAiNarrative = workerHasNarrative(worker);
+  // 没有 AI 叙事时绝不复读 userPrompt（同一句话会在卡片内重复 4 次）；只剩「第 N 轮」兜底。
+  const title = stageTitle ?? (promptSnippet === undefined ? `第 ${turnNumber ?? 1} 轮` : '');
+  const summary =
+    nonEmpty(worker.whatChanged) ??
+    nonEmpty(worker.decisionNote) ??
+    buildFactualTurnSummary(turn, worker);
+  const isRunning = workerIsRunning(entry);
+  const timeline: readonly TurnTimelineStep[] = collapseDuplicateTimelineSteps(turn?.timeline ?? []);
+  // 透传也要过一遍噪音过滤：卡片绝不能把 /tmp 截图算成代码改动。
+  const codeChanges: readonly FileChangeSummary[] = (turn?.codeChanges ?? []).filter(
+    (change) => !isNoiseFilePath(change.path),
+  );
+  const subagents: readonly SubagentActivity[] = turn?.subagents ?? [];
+  const currentStep = isRunning ? resolveEntryCurrentStep(entry) : {};
+  const liveProgressNote = isRunning ? nonEmpty(turn?.liveProgressNote) : undefined;
+  const planSteps = pickPlanSteps(turn);
+  const deliveryReceipt = turn?.deliveryReceipt;
+  const { activeGuardrail, activeAlertBanner } = resolveWaveGuardrailAndBanner(
+    [entry],
+    isRunning,
+    timeline,
+  );
+  const health = resolveWaveHealth(isRunning, [worker.health], activeGuardrail, deliveryReceipt);
+  // 封面永远有值且干净：promptSnippet -> 标题 -> 「第 N 轮」，绝不出现空串。
+  const userPrompt =
+    firstNonEmpty([
+      promptSnippet,
+      clip(title, MAX_PROMPT_SNIPPET_CHARS),
+      `第 ${turnNumber ?? 1} 轮`,
+    ]) ?? '未命名任务';
+
+  return {
+    id: `wave:single:${session.sessionId}:${turn?.id ?? 'latest'}`,
+    mode: 'single_turn',
+    title,
+    summary,
+    hasAiNarrative,
+    ...(worker.decisionNote === undefined ? {} : { decisionNote: worker.decisionNote }),
+    userPrompt,
+    agentTypes: [worker.agentType],
+    startedAt: worker.startedAt,
+    ...(worker.endedAt === undefined ? {} : { endedAt: worker.endedAt }),
+    isRunning,
+    runningWorkerCount: isRunning ? 1 : 0,
+    totalWorkerCount: 1,
+    health,
+    evidenceLevel: worker.evidenceLevel,
+    actionCount: worker.actionCount,
+    mutationCount: worker.mutationCount,
+    verifyPassCount: worker.verifyPassCount,
+    verifyFailCount: worker.verifyFailCount,
+    touchedFiles: worker.touchedFiles,
+    inspectedFiles: worker.inspectedFiles,
+    primarySessionId: session.sessionId,
+    ...(worker.turnId === undefined ? {} : { primaryTurnId: worker.turnId }),
+    ...(turnNumber === undefined ? {} : { turnNumber }),
+    dominantPhase: dominantPhaseOf(turn),
+    microSteps: worker.microSteps,
+    ...(worker.cacheHit === undefined ? {} : { cacheHit: worker.cacheHit }),
+    workers: [worker],
+    ...(worker.steeringGuidance === undefined
+      ? {}
+      : { steeringGuidance: worker.steeringGuidance }),
+    ...(timeline.length === 0 ? {} : { timeline }),
+    ...(codeChanges.length === 0 ? {} : { codeChanges }),
+    ...(subagents.length === 0 ? {} : { subagents }),
+    ...currentStep,
+    ...(activeAlertBanner === undefined ? {} : { activeAlertBanner }),
+    ...(liveProgressNote === undefined ? {} : { liveProgressNote }),
+    ...(planSteps === undefined ? {} : { planSteps }),
+    ...(deliveryReceipt === undefined ? {} : { deliveryReceipt }),
+    ...(activeGuardrail === undefined ? {} : { activeGuardrail }),
+  };
+}
+
+/**
+ * 单会话串行多轮：逐轮平铺，绝不把 91 轮揉成「一个巨大的波次」。
+ * 只取最近 maxWaves 个有动作的轮次。
+ */
+function buildSingleSessionWaves(
+  session: WorkWaveSessionInput,
+  maxWaves: number,
+): WorkWave[] {
+  const turns = (session.projection.turns ?? []).filter(
+    (turn) => turn.actionCount > 0 || turn.isRunning,
+  );
+  if (turns.length === 0) {
+    return [buildSingleTurnWave(session, undefined)];
+  }
+  if (turns.length === 1) {
+    return [buildSingleTurnWave(session, turns[0])];
+  }
+  return turns.slice(-maxWaves).map((turn) => buildSingleTurnWave(session, turn));
+}
+
+function buildWavesForCluster(
+  cluster: SessionCluster,
+  maxWaves: number,
+): WorkWave[] {
+  if (cluster.sessions.length >= 2) {
+    return [buildParallelWave(cluster.sessions)];
+  }
+  const session = cluster.sessions[0];
+  return session === undefined ? [] : buildSingleSessionWaves(session, maxWaves);
+}
+
+// ---------------------------------------------------------------------------
+// 主控驱动的协作波次（Antigravity / Gemini 通过 hc 派发 Pi 子任务）
+// ---------------------------------------------------------------------------
+
+/**
+ * 一个「主控 Turn 时间窗」。
+ *
+ * 主控会话可以横跨数天、几十轮，绝不能按整段会话区间粗暴聚类（否则历史上所有 Pi 波次
+ * 都会被糊成一个巨波次）。所以波次宿主是主控的**单个 Turn**：只收编启动/执行落在
+ * 该 Turn 时间窗内的同项目子任务。
+ */
+interface OrchestratorWindow {
+  readonly orchestrator: WorkWaveSessionInput;
+  readonly turn: TurnProjection;
+  readonly isLatestTurn: boolean;
+  readonly start: number;
+  /** 匹配窗口上界（已被下一个有效 Turn 的 startedAt 夹住，避免误吸下一轮的子任务）。 */
+  readonly effectiveEnd: number;
+  /** 候选判定上界 = effectiveEnd + 尾随容差。 */
+  readonly matchEnd: number;
+}
+
+interface OrchestratorPlan {
+  readonly windows: readonly OrchestratorWindow[];
+  /** 主控正在运行但还没任何有效 Turn：用会话占位波次，保证运行中立即可见。 */
+  readonly placeholderRunning: boolean;
+}
+
+/** 有效 Turn：真的干了事（有工具调用），或者正在跑，或者带 planSteps/subagents，或主控已有显式子会话挂载。 */
+function validTurnsOf(
+  session: WorkWaveSessionInput,
+  hasLinkedChildren = false,
+): TurnProjection[] {
+  const turns = session.projection.turns ?? [];
+  const latestTurnId = turns[turns.length - 1]?.id;
+  return turns
+    .filter(
+      (turn) =>
+        turn.actionCount > 0 ||
+        turn.isRunning ||
+        (turn.planSteps !== undefined && turn.planSteps.length > 0) ||
+        (turn.subagents !== undefined && turn.subagents.length > 0) ||
+        (hasLinkedChildren && turn.id === latestTurnId),
+    )
+    .sort((left, right) => {
+      const delta = left.startedAt - right.startedAt;
+      return delta !== 0 ? delta : left.turnIndex - right.turnIndex;
+    });
+}
+
+function planOrchestrator(
+  orchestrator: WorkWaveSessionInput,
+  hasLinkedChildren = false,
+): OrchestratorPlan {
+  const valid = validTurnsOf(orchestrator, hasLinkedChildren);
+  if (valid.length === 0) {
+    if (hasLinkedChildren) {
+      const running = isRunningState(orchestrator.liveState);
+      const fallbackTurn: TurnProjection = {
+        id: 'turn-1',
+        turnIndex: 0,
+        userPrompt: orchestrator.projection.currentTurnPrompt,
+        startedAt: orchestrator.lastActivityAt,
+        ...(running ? {} : { endedAt: orchestrator.lastActivityAt }),
+        isRunning: running,
+        dominantPhase: 'exploring',
+        evidenceLevel: 'static_only',
+        microSteps: [],
+        episodeIds: [],
+        representativeEpisodeId: '',
+        actionCount: 0,
+        mutationCount: 0,
+        verifyPassCount: 0,
+        verifyFailCount: 0,
+        probeCount: 0,
+        toolsUsed: {},
+        touchedFiles: [],
+        inspectedFiles: [],
+        activeAlertCount: 0,
+        contentHash: 'synthetic-0',
+      };
+      return {
+        windows: [
+          {
+            orchestrator,
+            turn: fallbackTurn,
+            isLatestTurn: true,
+            start: fallbackTurn.startedAt,
+            effectiveEnd: fallbackTurn.endedAt ?? fallbackTurn.startedAt,
+            matchEnd: (fallbackTurn.endedAt ?? fallbackTurn.startedAt) + ORCHESTRATOR_TAIL_TOLERANCE_MS,
+          },
+        ],
+        placeholderRunning: false,
+      };
+    }
+    return { windows: [], placeholderRunning: isRunningState(orchestrator.liveState) };
+  }
+
+  const windows: OrchestratorWindow[] = [];
+  for (let index = 0; index < valid.length; index += 1) {
+    const turn = valid[index];
+    if (turn === undefined) {
+      continue;
+    }
+    const isLatestTurn = index === valid.length - 1;
+    const tStart = turn.startedAt;
+    const isTurnRunning =
+      turn.isRunning ||
+      (isLatestTurn &&
+        isOrchestratorAgent(orchestrator.agentType) &&
+        isRunningState(orchestrator.liveState));
+    const rawEnd = isTurnRunning
+      ? Math.max(turn.endedAt ?? tStart, orchestrator.lastActivityAt)
+      : (turn.endedAt ?? tStart);
+    const nextStart = valid[index + 1]?.startedAt;
+    const effectiveEnd = Math.max(
+      tStart,
+      nextStart === undefined ? rawEnd : Math.min(rawEnd, nextStart),
+    );
+    windows.push({
+      orchestrator,
+      turn,
+      isLatestTurn,
+      start: tStart,
+      effectiveEnd,
+      matchEnd: effectiveEnd + ORCHESTRATOR_TAIL_TOLERANCE_MS,
+    });
+  }
+  return { windows, placeholderRunning: false };
+}
+
+/** 候选条件：有显式 parentSessionId 时严格归属对应主控；否则按 Turn 时间窗附近聚类。 */
+function windowMatchesWorker(
+  window: OrchestratorWindow,
+  worker: WorkWaveSessionInput,
+): boolean {
+  const parentId = nonEmpty(worker.parentSessionId);
+  if (parentId !== undefined) {
+    return parentId === window.orchestrator.sessionId;
+  }
+  const interval = intervalOf(worker);
+  if (
+    interval.start >= window.start - ORCHESTRATOR_START_TOLERANCE_MS &&
+    interval.start <= window.matchEnd
+  ) {
+    return true;
+  }
+  return interval.start <= window.effectiveEnd && interval.end >= window.start;
+}
+
+/**
+ * 命中多个 Turn 时：父子关系优先；否则取「startedAt <= 子任务启动 + 容差」中离它最近的那轮，
+ * 保证同一子任务只会被一个 Turn 收编。
+ */
+function pickWindowForWorker(
+  worker: WorkWaveSessionInput,
+  windows: readonly OrchestratorWindow[],
+): OrchestratorWindow | undefined {
+  const matches = windows.filter((window) => windowMatchesWorker(window, worker));
+  if (matches.length === 0) {
+    return undefined;
+  }
+  const parentLinked = matches.filter(
+    (window) => worker.parentSessionId === window.orchestrator.sessionId,
+  );
+  const pool = parentLinked.length > 0 ? parentLinked : matches;
+  const workerStart = intervalOf(worker).start;
+  const ahead = pool.filter(
+    (window) => window.start <= workerStart + ORCHESTRATOR_START_TOLERANCE_MS,
+  );
+  const candidates = ahead.length > 0 ? ahead : pool;
+  return candidates.reduce((best, current) => {
+    const bestDelta = Math.abs(best.start - workerStart);
+    const currentDelta = Math.abs(current.start - workerStart);
+    if (currentDelta !== bestDelta) {
+      return currentDelta < bestDelta ? current : best;
+    }
+    // 距离相同取更晚那轮（更可能是「这一轮派发的」）。
+    return current.start > best.start ? current : best;
+  });
+}
+
+/** 子任务自己的哪一轮落在该窗口里：取离窗口起点最近的那一轮做展示。 */
+function childTurnForWindow(
+  worker: WorkWaveSessionInput,
+  window: OrchestratorWindow,
+): TurnProjection | undefined {
+  let best: TurnProjection | undefined;
+  for (const turn of worker.projection.turns ?? []) {
+    if (turn.startedAt < window.start - ORCHESTRATOR_START_TOLERANCE_MS) {
+      continue;
+    }
+    if (turn.startedAt > window.matchEnd) {
+      continue;
+    }
+    if (
+      best === undefined ||
+      Math.abs(turn.startedAt - window.start) < Math.abs(best.startedAt - window.start)
+    ) {
+      best = turn;
+    }
+  }
+  return best ?? representativeTurn(worker);
+}
+
+function buildOrchestratorRunningSummary(children: readonly WaveWorkerSummary[]): string {
+  const prefix = `${children.length} 个子任务并行中`;
+  const body = joinWithin(
+    waveStatusParts(children),
+    Math.max(0, MAX_WAVE_SUMMARY_CHARS - prefix.length - 1),
+  );
+  return body.length === 0 ? prefix : `${prefix}，${body}`;
+}
+
+function buildOrchestratorFinishedSummary(children: readonly WaveWorkerSummary[]): string {
+  const prefix = `主控统筹 + ${children.length} 个子任务交付：`;
+  const body = joinWithin(
+    deliveryParts(children),
+    Math.max(0, MAX_WAVE_SUMMARY_CHARS - prefix.length),
+  );
+  return body.length === 0 ? prefix.replace(/[：:]$/u, '') : `${prefix}${body}`;
+}
+
+/** 主控行的公共形态：主控永远排第一，且角色标题固定为「Antigravity 主控」。 */
+function orchestratorEntry(window: OrchestratorWindow): WorkerEntry {
+  const worker = buildWorker(window.orchestrator, window.turn);
+  return {
+    session: window.orchestrator,
+    turn: window.turn,
+    worker: { ...worker, role: 'orchestrator', roleTitle: ORCHESTRATOR_ROLE_TITLE },
+  };
+}
+
+/** 主控正在跑却还没有有效 Turn：先给一张占位单轮卡片，别让用户以为没在干活。 */
+function buildOrchestratorPlaceholderWave(orchestrator: WorkWaveSessionInput): WorkWave {
+  const base = buildSingleTurnWave(orchestrator, undefined);
+  const master = base.workers[0];
+  const workers: readonly WaveWorkerSummary[] =
+    master === undefined ? base.workers : [{ ...master, role: 'orchestrator' }];
+  return {
+    ...base,
+    id: `wave:orchestrated:${orchestrator.sessionId}:latest`,
+    isRunning: true,
+    runningWorkerCount: 1,
+    orchestratorAgentType: orchestrator.agentType,
+    agentTypes: [orchestrator.agentType],
+    workers,
+  };
+}
+
+function runningTurnOf(turn: TurnProjection): TurnProjection {
+  const { endedAt: _endedAt, ...rest } = turn;
+  return { ...rest, isRunning: true };
+}
+
+/**
+ * 一个主控 Turn 一张卡：
+ *  - 收到 >= 1 个子任务 => `parallel_wave` 主从协作波次（主控行 + 子任务行）；
+ *  - 收到 0 个子任务 => 复用单轮卡片，只标上主控品牌。
+ */
+function buildOrchestratedWave(
+  window: OrchestratorWindow,
+  rawChildren: readonly WorkerEntry[],
+): WorkWave {
+  const { orchestrator, turn } = window;
+  const orchestratorRunning =
+    turn.isRunning ||
+    (window.isLatestTurn &&
+      isOrchestratorAgent(orchestrator.agentType) &&
+      isRunningState(orchestrator.liveState));
+  const effectiveTurn = orchestratorRunning && !turn.isRunning ? runningTurnOf(turn) : turn;
+
+  if (rawChildren.length === 0) {
+    const base = buildSingleTurnWave(orchestrator, effectiveTurn);
+    const master = base.workers[0];
+    const workers: readonly WaveWorkerSummary[] =
+      master === undefined ? base.workers : [{ ...master, role: 'orchestrator' }];
+    return {
+      ...base,
+      id: `wave:orchestrated:${orchestrator.sessionId}:${turn.id}`,
+      orchestratorAgentType: orchestrator.agentType,
+      agentTypes: [orchestrator.agentType],
+      workers,
+    };
+  }
+
+  const children = rawChildren
+    .map((entry) => ({ ...entry, worker: { ...entry.worker, role: 'worker' as const } }))
+    .sort(compareEntries);
+  const rawMaster = orchestratorEntry({ ...window, turn: effectiveTurn });
+  // 子任务口径：主控不算 worker（totalWorkerCount 只数派出去的子任务）。
+  const counts = workerCounts(children);
+  // 双保险：只要还有活子任务在跑，主控等待回执绝不算卡住，抹掉残留的 orchestrator stalled 状态。
+  const master: WorkerEntry =
+    counts.running > 0 && rawMaster.worker.liveState === 'stalled'
+      ? {
+          ...rawMaster,
+          worker: { ...rawMaster.worker, liveState: 'thinking', isRunning: true },
+        }
+      : rawMaster;
+  const entries: readonly WorkerEntry[] = [master, ...children];
+  const childWorkers = children.map((entry) => entry.worker);
+  const totals = sumWorkers(entries);
+  const hasStalledChild = children.some((entry) => entry.worker.liveState === 'stalled');
+  const isRunning = orchestratorRunning || counts.running > 0 || hasStalledChild;
+  const startedAt = Math.min(
+    master.worker.startedAt,
+    ...childWorkers.map((worker) => worker.startedAt),
+  );
+  const endCandidates = entries
+    .map((entry) => entry.worker.endedAt)
+    .filter((value): value is number => typeof value === 'number');
+  const endedAt = isRunning || endCandidates.length === 0 ? undefined : Math.max(...endCandidates);
+
+  const view = annotationViewFor(orchestrator.projection, turn);
+  const cleanedPrompt = cleanPromptText(turn.userPrompt);
+  const stageTitle = nonEmpty(view.stageTitle);
+  const title =
+    stageTitle ??
+    (cleanedPrompt.length > 0
+      ? clip(cleanedPrompt, MAX_WAVE_TITLE_CHARS)
+      : `协作推进 ${childWorkers.length} 个子任务`);
+  const summary = isRunning
+    ? buildOrchestratorRunningSummary(childWorkers)
+    : buildOrchestratorFinishedSummary(childWorkers);
+  const decisionNote = entries
+    .map((entry) => nonEmpty(entry.worker.decisionNote))
+    .find((value): value is string => value !== undefined);
+  const steeringGuidance = pickSteering(entries);
+  const timeline = mergeTimelines(entries);
+  const codeChanges = mergeCodeChanges(entries);
+  const subagents = mergeSubagents(entries);
+  const currentStep = mergeCurrentStep(entries);
+  const liveProgressNote = isRunning ? pickLiveProgressNote(entries) : undefined;
+  const planSteps = pickPlanSteps(turn, entries);
+  const deliveryReceipt = mergeDeliveryReceipts(entries);
+  const { activeGuardrail, activeAlertBanner } = resolveWaveGuardrailAndBanner(
+    entries,
+    isRunning,
+    timeline,
+  );
+  const health = resolveWaveHealth(
+    isRunning,
+    entries.map((entry) => entry.worker.health),
+    activeGuardrail,
+    deliveryReceipt,
+  );
+  // 封面永远有值且干净（主控中文原话 -> 主控 promptSnippet -> 标题 -> 兜底）。
+  const userPrompt =
+    firstNonEmpty([
+      cleanedPrompt,
+      master.worker.promptSnippet,
+      clip(title, MAX_PROMPT_SNIPPET_CHARS),
+      `协作推进 ${childWorkers.length} 个子任务`,
+    ]) ?? '协作推进任务';
+
+  return {
+    id: `wave:orchestrated:${orchestrator.sessionId}:${turn.id}`,
+    mode: 'parallel_wave',
+    title,
+    summary,
+    hasAiNarrative: anyWorkerHasNarrative(entries.map((entry) => entry.worker)),
+    ...(decisionNote === undefined ? {} : { decisionNote }),
+    // 封面显示主控会话里用户自己写的中文原话。
+    userPrompt,
+    agentTypes: totals.agentTypes,
+    startedAt,
+    ...(endedAt === undefined ? {} : { endedAt }),
+    isRunning,
+    runningWorkerCount: counts.running,
+    totalWorkerCount: childWorkers.length,
+    health,
+    evidenceLevel:
+      deliveryReceipt?.verdict === 'verified_pass'
+        ? 'verified_pass'
+        : mergeEvidenceLevels(entries.map((entry) => entry.worker.evidenceLevel)),
+    actionCount: totals.actionCount,
+    mutationCount: totals.mutationCount,
+    verifyPassCount: totals.verifyPassCount,
+    verifyFailCount: totals.verifyFailCount,
+    touchedFiles: totals.touchedFiles,
+    inspectedFiles: totals.inspectedFiles,
+    primarySessionId: orchestrator.sessionId,
+    primaryTurnId: turn.id,
+    turnNumber: turn.turnIndex + 1,
+    orchestratorAgentType: orchestrator.agentType,
+    dominantPhase: dominantPhaseOf(turn),
+    microSteps: master.worker.microSteps,
+    cacheHit: entries.every((entry) => entry.worker.cacheHit === true),
+    workers: [master.worker, ...childWorkers],
+    ...(steeringGuidance === undefined ? {} : { steeringGuidance }),
+    ...(timeline.length === 0 ? {} : { timeline }),
+    ...(codeChanges.length === 0 ? {} : { codeChanges }),
+    ...(subagents.length === 0 ? {} : { subagents }),
+    ...currentStep,
+    ...(activeAlertBanner === undefined ? {} : { activeAlertBanner }),
+    ...(liveProgressNote === undefined ? {} : { liveProgressNote }),
+    ...(planSteps === undefined ? {} : { planSteps }),
+    ...(deliveryReceipt === undefined ? {} : { deliveryReceipt }),
+    ...(activeGuardrail === undefined ? {} : { activeGuardrail }),
+  };
+}
+
+interface OrchestratorWavesResult {
+  readonly waves: readonly WorkWave[];
+  readonly claimedSessionIds: ReadonlySet<string>;
+}
+
+/** 收集所有主控的有效 Turn 窗口，把子任务各归各轮；没被认领的会话交回调用方。 */
+function buildOrchestratorWaves(
+  orchestrators: readonly WorkWaveSessionInput[],
+  workers: readonly WorkWaveSessionInput[],
+): OrchestratorWavesResult {
+  const linkedOrchestratorIds = new Set<string>();
+  for (const worker of workers) {
+    const parentId = nonEmpty(worker.parentSessionId);
+    if (parentId !== undefined) {
+      linkedOrchestratorIds.add(parentId);
+    }
+  }
+  const windows: OrchestratorWindow[] = [];
+  const placeholderWaves: WorkWave[] = [];
+  for (const orchestrator of orchestrators) {
+    const plan = planOrchestrator(orchestrator, linkedOrchestratorIds.has(orchestrator.sessionId));
+    windows.push(...plan.windows);
+    if (plan.placeholderRunning) {
+      placeholderWaves.push(buildOrchestratorPlaceholderWave(orchestrator));
+    }
+  }
+
+  const childrenByWindow = new Map<OrchestratorWindow, WorkerEntry[]>();
+  const claimed = new Set<string>();
+  for (const worker of workers) {
+    const window = pickWindowForWorker(worker, windows);
+    if (window === undefined) {
+      continue;
+    }
+    const turn = childTurnForWindow(worker, window);
+    const entry: WorkerEntry = { session: worker, turn, worker: buildWorker(worker, turn) };
+    const bucket = childrenByWindow.get(window);
+    if (bucket === undefined) {
+      childrenByWindow.set(window, [entry]);
+    } else {
+      bucket.push(entry);
+    }
+    claimed.add(worker.sessionId);
+  }
+
+  const waves: WorkWave[] = [...placeholderWaves];
+  for (const window of windows) {
+    waves.push(buildOrchestratedWave(window, childrenByWindow.get(window) ?? []));
+  }
+  return { waves, claimedSessionIds: claimed };
+}
+
+// ---------------------------------------------------------------------------
+// Workspace 构建
+// ---------------------------------------------------------------------------
+
+/** 会话优先级：在跑的优先，其次最近活动时间倒序（稳定去重键）。 */
+function compareSessionPriority(left: WorkWaveSessionInput, right: WorkWaveSessionInput): number {
+  const leftRunning = isRunningState(left.liveState);
+  const rightRunning = isRunningState(right.liveState);
+  if (leftRunning !== rightRunning) {
+    return leftRunning ? -1 : 1;
+  }
+  if (right.lastActivityAt !== left.lastActivityAt) {
+    return right.lastActivityAt - left.lastActivityAt;
+  }
+  return left.sessionId.localeCompare(right.sessionId);
+}
+
+function primarySessionOf(sessions: readonly WorkWaveSessionInput[]): WorkWaveSessionInput {
+  const ordered = [...sessions].sort(compareSessionPriority);
+  return ordered[0] as WorkWaveSessionInput;
+}
+
+/** 横幅紧急度：卡住 > 等用户 > 红色告警（仅用于工作区挑最该冒的那一条）。 */
+function bannerPriorityOf(wave: WorkWave): number {
+  let priority = 0;
+  for (const worker of wave.workers) {
+    if (worker.liveState === 'stalled') {
+      priority = Math.max(priority, 4);
+    } else if (worker.liveState === 'waiting_user') {
+      priority = Math.max(priority, 3);
+    }
+  }
+  if (wave.health === 'alert') {
+    priority = Math.max(priority, 2);
+  }
+  return priority;
+}
+
+/** 工作区级主动冒泡横幅：优先运行中波次，运行中没告警时看最新波次是否还是 red。 */
+function pickWorkspaceBanner(waves: readonly WorkWave[]): string | undefined {
+  const candidates = waves.filter((wave) => nonEmpty(wave.activeAlertBanner) !== undefined);
+  candidates.sort((left, right) => {
+    const leftPriority = bannerPriorityOf(left);
+    const rightPriority = bannerPriorityOf(right);
+    if (rightPriority !== leftPriority) {
+      return rightPriority - leftPriority;
+    }
+    if (right.startedAt !== left.startedAt) {
+      return right.startedAt - left.startedAt;
+    }
+    return left.id.localeCompare(right.id);
+  });
+  return nonEmpty(candidates[0]?.activeAlertBanner);
+}
+
+/**
+ * 活跃 worker 数（灵动岛右耳的 ×N）：
+ *  - 主从协作波次：只数在跑的子任务（AGY 等 2 个 Pi => 2）；只有主控在跑 => 1；
+ *  - 其它波次：保持既有口径（按会话去重数在跑的 worker）。
+ */
+function countActiveWorkers(waves: readonly WorkWave[]): number {
+  const running = new Set<string>();
+  let total = 0;
+  for (const wave of waves) {
+    const orchestrated = wave.orchestratorAgentType !== undefined && wave.mode === 'parallel_wave';
+    if (orchestrated) {
+      let runningChildren = 0;
+      for (const worker of wave.workers) {
+        if (worker.role !== 'worker') {
+          continue;
+        }
+        if (worker.isRunning || isRunningState(worker.liveState)) {
+          running.add(worker.sessionId);
+          runningChildren += 1;
+        }
+      }
+      if (runningChildren > 0) {
+        total += runningChildren;
+      } else if (wave.isRunning) {
+        // 主控在跑、子任务还没起来：右耳不显示 ×N，左耳正常跳 Gemini。
+        total += 1;
+      }
+      continue;
+    }
+    for (const worker of wave.workers) {
+      if (!worker.isRunning && !isRunningState(worker.liveState)) {
+        continue;
+      }
+      if (running.has(worker.sessionId)) {
+        continue;
+      }
+      running.add(worker.sessionId);
+      total += 1;
+    }
+  }
+  if (total === 0 && waves.some((wave) => wave.isRunning)) {
+    return 1;
+  }
+  return total;
+}
+
+function lookupByCwd<T>(
+  map: ReadonlyMap<string, T> | undefined,
+  cwd: string,
+  workspaceId: string,
+): T | undefined {
+  if (map === undefined || map.size === 0) {
+    return undefined;
+  }
+  const direct = map.get(cwd) ?? map.get(workspaceId);
+  if (direct !== undefined) {
+    return direct;
+  }
+  const normCwd = normalizeCwdKey(cwd);
+  const normId = normalizeCwdKey(workspaceId);
+  const normalizedDirect =
+    (normCwd.length > 0 ? map.get(normCwd) : undefined) ??
+    (normId.length > 0 ? map.get(normId) : undefined);
+  if (normalizedDirect !== undefined) {
+    return normalizedDirect;
+  }
+  for (const [key, value] of map) {
+    const normKey = normalizeCwdKey(key);
+    if (normKey.length === 0) {
+      continue;
+    }
+    if (normKey === normCwd || normKey === normId) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+function buildWorkspaceSummary(
+  workspaceId: string,
+  sessions: readonly WorkWaveSessionInput[],
+  waveGapMs: number,
+  maxWaves: number,
+  gitTruthByCwd?: ReadonlyMap<string, WorkspaceGitInput>,
+  policyEvaluationByCwd?: ReadonlyMap<string, WorkspacePolicyEvaluation>,
+  historicalTrapByCwd?: ReadonlyMap<string, WorkspaceHistoricalTrapInput>,
+): WorkspaceSummary {
+  const orchestrators = sessions
+    .filter(
+      (session) =>
+        isOrchestratorAgent(session.agentType) && nonEmpty(session.parentSessionId) === undefined,
+    )
+    .sort(compareSessionPriority);
+  const workers = sessions.filter(
+    (session) =>
+      !isOrchestratorAgent(session.agentType) || nonEmpty(session.parentSessionId) !== undefined,
+  );
+
+  const waves: WorkWave[] = [];
+  if (orchestrators.length === 0) {
+    // 没有任何主控：完全走既有路径，零改动风险。
+    for (const cluster of clusterByTime(sessions, waveGapMs)) {
+      waves.push(...buildWavesForCluster(cluster, maxWaves));
+    }
+  } else {
+    // 有主控：波次宿主是主控的单轮 Turn，只收编落在该 Turn 时间窗内的子任务。
+    const orchestrated = buildOrchestratorWaves(orchestrators, workers);
+    waves.push(...orchestrated.waves);
+    // 没被任何主控 Turn 认领的（独立跑的 Pi）照常聚类，绝不吞并。
+    const remaining = workers.filter(
+      (worker) => !orchestrated.claimedSessionIds.has(worker.sessionId),
+    );
+    for (const cluster of clusterByTime(remaining, waveGapMs)) {
+      waves.push(...buildWavesForCluster(cluster, maxWaves));
+    }
+  }
+  waves.sort((left, right) => {
+    if (left.isRunning !== right.isRunning) {
+      return left.isRunning ? -1 : 1;
+    }
+    if (right.startedAt !== left.startedAt) {
+      return right.startedAt - left.startedAt;
+    }
+    if (right.totalWorkerCount !== left.totalWorkerCount) {
+      return right.totalWorkerCount - left.totalWorkerCount;
+    }
+    return left.id.localeCompare(right.id);
+  });
+
+  const trimmedWaves = waves.slice(0, maxWaves);
+  const initialRunningWaves = trimmedWaves.filter((wave) => wave.isRunning);
+  const primary = primarySessionOf(sessions);
+  const workspaceOwner =
+    normalizeWorkspaceId(primary.cwd, primary.sessionId) === workspaceId
+      ? primary
+      : (orchestrators.find(
+          (session) => normalizeWorkspaceId(session.cwd, session.sessionId) === workspaceId,
+        ) ??
+        sessions.find(
+          (session) => normalizeWorkspaceId(session.cwd, session.sessionId) === workspaceId,
+        ) ??
+        primary);
+
+  const conflictParticipants: ConflictParticipant[] = [];
+  for (const wave of initialRunningWaves) {
+    for (const worker of wave.workers) {
+      conflictParticipants.push({
+        sessionId: worker.sessionId,
+        label: workerLabel(worker),
+        isRunning: worker.isRunning || isRunningState(worker.liveState),
+        mutatedFiles: worker.touchedFiles,
+      });
+    }
+  }
+  const workspaceConflicts = detectFileConflicts(conflictParticipants, workspaceOwner.cwd);
+  const workspaceConflictGuardrail = buildFileConflictGuardrail(workspaceConflicts);
+
+  const enrichedWaves: WorkWave[] = trimmedWaves.map((wave) => {
+    if (!wave.isRunning) {
+      const handoffSummary = buildWaveHandoffSummary(wave);
+      return handoffSummary === undefined ? wave : { ...wave, handoffSummary };
+    }
+    if (workspaceConflicts.length === 0) {
+      return wave;
+    }
+    const waveSessionIds = new Set(wave.workers.map((worker) => worker.sessionId));
+    const waveConflicts = workspaceConflicts.filter((conflict) =>
+      conflict.sessionIds.some((id) => waveSessionIds.has(id)),
+    );
+    if (waveConflicts.length === 0) {
+      return wave;
+    }
+    const waveConflictGuardrail = buildFileConflictGuardrail(waveConflicts)!;
+    const shouldElevateGuardrail =
+      wave.activeGuardrail === undefined ||
+      GUARDRAIL_PRIORITY[waveConflictGuardrail.code] >
+        GUARDRAIL_PRIORITY[wave.activeGuardrail.code];
+    const activeGuardrail = shouldElevateGuardrail
+      ? waveConflictGuardrail
+      : wave.activeGuardrail;
+    const hasStalledWorker = wave.workers.some((worker) => worker.liveState === 'stalled');
+    const activeAlertBanner = hasStalledWorker
+      ? wave.activeAlertBanner
+      : waveConflictGuardrail.reason;
+    return {
+      ...wave,
+      health: 'alert',
+      fileConflicts: waveConflicts,
+      ...(activeGuardrail === undefined ? {} : { activeGuardrail }),
+      ...(activeAlertBanner === undefined ? {} : { activeAlertBanner }),
+    };
+  });
+
+  const gitInput = lookupByCwd(gitTruthByCwd, workspaceOwner.cwd, workspaceId);
+  if (gitInput !== undefined && enrichedWaves.length > 0) {
+    enrichedWaves[0] = reconcileWaveWithGitTruth(enrichedWaves[0]!, gitInput, workspaceOwner.cwd);
+  }
+  const policyEval = lookupByCwd(policyEvaluationByCwd, workspaceOwner.cwd, workspaceId);
+  if (policyEval !== undefined && enrichedWaves.length > 0) {
+    enrichedWaves[0] = reconcileWaveWithPolicy(enrichedWaves[0]!, policyEval);
+  }
+  const trapInput = lookupByCwd(historicalTrapByCwd, workspaceOwner.cwd, workspaceId);
+  if (trapInput !== undefined && enrichedWaves.length > 0) {
+    const headWave = enrichedWaves[0]!;
+    if (
+      trapInput.waveId === headWave.id &&
+      (headWave.isRunning ||
+        headWave.deliveryReceipt?.verdict === 'failing_exit' ||
+        headWave.health === 'alert')
+    ) {
+      enrichedWaves[0] = {
+        ...headWave,
+        historicalTrap: trapInput.match,
+      };
+    }
+  }
+  const gitSummary = buildWorkspaceGitSummary(gitInput?.latest);
+
+  const runningWaves = enrichedWaves.filter((wave) => wave.isRunning);
+  const activeWorkerCount = countActiveWorkers(runningWaves);
+  const isBusy = runningWaves.length > 0;
+  const agentTypes: string[] = [];
+  // 外面（工作区与封面）优先展示主控品牌：Gemini 在前，子任务品牌在后。
+  for (const orchestrator of orchestrators) {
+    addUnique(agentTypes, [orchestrator.agentType]);
+  }
+  for (const session of sessions) {
+    addUnique(agentTypes, [session.agentType]);
+  }
+  if (orchestrators.length === 0) {
+    const brand = enrichedWaves[0]?.orchestratorAgentType;
+    if (brand !== undefined) {
+      const index = agentTypes.indexOf(brand);
+      if (index > 0) {
+        agentTypes.splice(index, 1);
+        agentTypes.unshift(brand);
+      } else if (index < 0) {
+        agentTypes.unshift(brand);
+      }
+    }
+  }
+  const lastActivityAt = sessions.reduce(
+    (latest, session) => Math.max(latest, session.lastActivityAt),
+    0,
+  );
+  const latestWave = enrichedWaves[0];
+  let health: HealthLevel;
+  if (isBusy) {
+    health = worstHealth(runningWaves.map((wave) => wave.health));
+  } else {
+    // 已结束的任务全部收口成 healthy：历史告警不得让工作区常亮黄/红。
+    health = 'healthy';
+  }
+  const safePrimaryHeadline = isLegacyAlertRatioHeadline(primary.headline)
+    ? (nonEmpty(latestWave?.userPrompt) ?? LIVE_STATE_TEXT[primary.liveState])
+    : primary.headline;
+  const headline =
+    (latestWave?.hasAiNarrative === true ? nonEmpty(latestWave.title) : undefined) ??
+    nonEmpty(latestWave?.summary) ??
+    safePrimaryHeadline;
+  // 已结束工作区不挂纠偏卡片 / 不挂告警横幅（它们只绑定当前运行中的波次）。
+  const steeringGuidance = isBusy
+    ? runningWaves.map((wave) => wave.steeringGuidance).find((value) => value !== undefined)
+    : undefined;
+  const activeAlertBanner = pickWorkspaceBanner(runningWaves);
+
+  return {
+    id: workspaceId,
+    projectName: nonEmpty(workspaceOwner.projectName) ?? projectNameOf(workspaceOwner.cwd),
+    cwd: workspaceOwner.cwd,
+    agentTypes,
+    primarySessionId: primary.sessionId,
+    isBusy,
+    activeWorkerCount,
+    totalSessionCount: sessions.length,
+    health,
+    lastActivityAt,
+    headline,
+    waves: enrichedWaves,
+    ...(steeringGuidance === undefined ? {} : { steeringGuidance }),
+    ...(activeAlertBanner === undefined ? {} : { activeAlertBanner }),
+    ...(workspaceConflicts.length === 0 ? {} : { fileConflicts: workspaceConflicts }),
+    ...(workspaceConflictGuardrail === undefined
+      ? {}
+      : { activeConflictPrompt: workspaceConflictGuardrail.steeringPrompt }),
+    ...(gitSummary === undefined ? {} : { gitSummary }),
+  };
+}
+
+function resolveGapMs(options: WorkWaveOptions | undefined): number {
+  const value = options?.waveGapMs;
+  return value === undefined || !Number.isFinite(value) || value < 0
+    ? DEFAULT_WAVE_GAP_MS
+    : Math.floor(value);
+}
+
+function resolveMaxWaves(options: WorkWaveOptions | undefined): number {
+  const value = options?.maxWavesPerWorkspace;
+  return value === undefined || !Number.isFinite(value) || value < 1
+    ? DEFAULT_MAX_WAVES_PER_WORKSPACE
+    : Math.floor(value);
+}
+
+function resolveNowMs(options: WorkWaveOptions | undefined): number | undefined {
+  const value = options?.nowMs;
+  return value === undefined || !Number.isFinite(value) ? undefined : value;
+}
+
+function resolveIdleWindowMs(options: WorkWaveOptions | undefined): number {
+  const value = options?.idleWindowMs;
+  return value === undefined || !Number.isFinite(value) || value <= 0
+    ? DEFAULT_IDLE_WINDOW_MS
+    : Math.floor(value);
+}
+
+function resolveMaxWorkspaces(options: WorkWaveOptions | undefined): number {
+  const value = options?.maxWorkspaces;
+  return value === undefined || !Number.isFinite(value) || value < 1
+    ? DEFAULT_MAX_WORKSPACES
+    : Math.floor(value);
+}
+
+/** 空目录纯聊天会话：没有 cwd 或项目名识别不出来。 */
+function isUnknownWorkspace(session: WorkWaveSessionInput): boolean {
+  return (
+    (session.cwd ?? '').trim().length === 0 ||
+    (session.projectName ?? '').trim() === UNKNOWN_PROJECT_NAME
+  );
+}
+
+/**
+ * 顶部工作区收口：忙碌优先、最近活动降序，空闲窗口外的直接丢弃，
+ * 再按 `maxWorkspaces` 截断（忙碌工作区永不被裁剪）。
+ *
+ * 全部都过期且没有忙碌项时，保留最新 1 个避免顶部空白。
+ */
+function trimWorkspaces(
+  summaries: readonly WorkspaceSummary[],
+  nowMs: number,
+  idleWindowMs: number,
+  maxWorkspaces: number,
+): WorkspaceSummary[] {
+  const cutoff = nowMs - idleWindowMs;
+  const busy: WorkspaceSummary[] = [];
+  const idle: WorkspaceSummary[] = [];
+  for (const summary of summaries) {
+    if (summary.isBusy) {
+      busy.push(summary);
+    } else if (summary.lastActivityAt >= cutoff) {
+      idle.push(summary);
+    }
+  }
+  const budget = Math.max(0, maxWorkspaces - busy.length);
+  const kept = [...busy, ...idle.slice(0, budget)];
+  if (kept.length > 0) {
+    return kept;
+  }
+  const fallback = summaries[0];
+  return fallback === undefined ? [] : [fallback];
+}
+
+function normalizeCwdKey(cwd: string): string {
+  return cwd.replace(/\\/gu, '/').replace(/\/+$/u, '').trim();
+}
+
+function buildOrchestratorWindowsByCwd(
+  sessions: readonly WorkWaveSessionInput[],
+): ReadonlyMap<string, readonly OrchestratorWindow[]> {
+  const linkedOrchestratorIds = new Set<string>();
+  for (const session of sessions) {
+    const parentId = nonEmpty(session.parentSessionId);
+    if (parentId !== undefined) {
+      linkedOrchestratorIds.add(parentId);
+    }
+  }
+  const byCwd = new Map<string, OrchestratorWindow[]>();
+  for (const session of sessions) {
+    if (!isOrchestratorAgent(session.agentType) || nonEmpty(session.parentSessionId) !== undefined) {
+      continue;
+    }
+    const cwdKey = normalizeCwdKey(session.cwd);
+    if (cwdKey.length === 0) {
+      continue;
+    }
+    const plan = planOrchestrator(session, linkedOrchestratorIds.has(session.sessionId));
+    if (plan.windows.length === 0) {
+      continue;
+    }
+    const bucket = byCwd.get(cwdKey);
+    if (bucket === undefined) {
+      byCwd.set(cwdKey, [...plan.windows]);
+    } else {
+      bucket.push(...plan.windows);
+    }
+  }
+  return byCwd;
+}
+
+function findParentOrchestratorWorkspaceId(
+  session: WorkWaveSessionInput,
+  windowsByCwd: ReadonlyMap<string, readonly OrchestratorWindow[]>,
+  sortedOrchCwds: readonly string[],
+): string | undefined {
+  if (isOrchestratorAgent(session.agentType) && nonEmpty(session.parentSessionId) === undefined) {
+    return undefined;
+  }
+  const workerCwd = normalizeCwdKey(session.cwd);
+  if (workerCwd.length === 0) {
+    return undefined;
+  }
+  for (const orchCwd of sortedOrchCwds) {
+    const prefix = orchCwd === '/' ? '/' : `${orchCwd}/`;
+    if (workerCwd === orchCwd || !workerCwd.startsWith(prefix)) {
+      continue;
+    }
+    const windows = windowsByCwd.get(orchCwd);
+    if (windows !== undefined && windows.some((window) => windowMatchesWorker(window, session))) {
+      return orchCwd;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * 把一堆会话折叠成「项目工作区 → 任务波次 → 子任务」三层人类视图。
+ *
+ * 工作区按规范化 cwd 分组（空 cwd 用 sessionId 兜底，绝不把两个无名会话糊在一起）；
+ * 落在一个顶层主控 Turn 时间窗内的子目录 worker 会归并到该主控所属工作区；
+ * 工作区排序：正在干活优先，其次最近活动时间降序。
+ *
+ * 传入 `nowMs` 时才启用「空闲窗口 + 数量上限」收口，保持纯函数可测试性。
+ */
+export function buildWorkspaceSummaries(
+  sessions: readonly WorkWaveSessionInput[],
+  options?: WorkWaveOptions,
+): WorkspaceSummary[] {
+  const waveGapMs = resolveGapMs(options);
+  const maxWaves = resolveMaxWaves(options);
+  const filterUnknown = options?.filterUnknownWorkspaces === true;
+  const nowMs = resolveNowMs(options);
+  const idleWindowMs = resolveIdleWindowMs(options);
+  const maxWorkspaces = resolveMaxWorkspaces(options);
+
+  const filteredSessions = filterUnknown
+    ? sessions.filter((session) => !isUnknownWorkspace(session))
+    : sessions;
+  const windowsByCwd = buildOrchestratorWindowsByCwd(filteredSessions);
+  const sortedOrchCwds = [...windowsByCwd.keys()].sort(
+    (left, right) => right.length - left.length || left.localeCompare(right),
+  );
+
+  const grouped = new Map<string, WorkWaveSessionInput[]>();
+  for (const session of filteredSessions) {
+    const workspaceId =
+      findParentOrchestratorWorkspaceId(session, windowsByCwd, sortedOrchCwds) ??
+      normalizeWorkspaceId(session.cwd, session.sessionId);
+    const bucket = grouped.get(workspaceId);
+    if (bucket === undefined) {
+      grouped.set(workspaceId, [session]);
+    } else {
+      bucket.push(session);
+    }
+  }
+
+  const summaries: WorkspaceSummary[] = [];
+  for (const [workspaceId, groupSessions] of grouped) {
+    summaries.push(
+      buildWorkspaceSummary(
+        workspaceId,
+        groupSessions,
+        waveGapMs,
+        maxWaves,
+        options?.gitTruthByCwd,
+        options?.policyEvaluationByCwd,
+        options?.historicalTrapByCwd,
+      ),
+    );
+  }
+
+  summaries.sort((left, right) => {
+    if (left.isBusy !== right.isBusy) {
+      return left.isBusy ? -1 : 1;
+    }
+    if (right.lastActivityAt !== left.lastActivityAt) {
+      return right.lastActivityAt - left.lastActivityAt;
+    }
+    return left.id.localeCompare(right.id);
+  });
+
+  return nowMs === undefined
+    ? summaries
+    : trimWorkspaces(summaries, nowMs, idleWindowMs, maxWorkspaces);
+}
+
+/**
+ * 计算灵动岛收起态 & 顶栏品牌展示的权威状态（Single Source of Truth）。
+ *
+ * macOS 客户端直接消费该结构，绝不再从原始会话列表自行重算 isBouncing / dotTone / activeTaskCount。
+ */
+export function buildNotchPillState(workspaces: readonly WorkspaceSummary[]): NotchPillState {
+  const workspaceCount = workspaces.length;
+  const activeTaskCount = workspaces.reduce(
+    (sum, workspace) => sum + (workspace.isBusy ? Math.max(1, workspace.activeWorkerCount) : 0),
+    0,
+  );
+  const isBouncing = activeTaskCount > 0;
+
+  const focusWorkspace =
+    workspaces.find((workspace) => workspace.isBusy) ??
+    workspaces.find(
+      (workspace) =>
+        workspace.health === 'alert' ||
+        workspace.waves[0]?.deliveryReceipt?.verdict === 'failing_exit',
+    ) ??
+    workspaces[0];
+
+  const busyWorkspaces = workspaces.filter((workspace) => workspace.isBusy);
+  const hasBusyAlert = busyWorkspaces.some(
+    (workspace) =>
+      workspace.health === 'alert' ||
+      workspace.waves.some(
+        (wave) => wave.isRunning && wave.activeGuardrail?.severity === 'red',
+      ),
+  );
+  const hasBusyWatch = busyWorkspaces.some(
+    (workspace) =>
+      workspace.health === 'watch' ||
+      workspace.waves.some(
+        (wave) => wave.isRunning && wave.activeGuardrail?.severity === 'amber',
+      ),
+  );
+  const focusLatestVerdict = focusWorkspace?.waves[0]?.deliveryReceipt?.verdict;
+
+  let dotTone: NotchDotTone;
+  if (hasBusyAlert) {
+    dotTone = 'alert';
+  } else if (
+    !isBouncing &&
+    (focusLatestVerdict === 'failing_exit' ||
+      focusWorkspace?.waves[0]?.activeGuardrail?.code === 'stalled')
+  ) {
+    dotTone = 'alert';
+  } else if (hasBusyWatch) {
+    dotTone = 'watch';
+  } else if (!isBouncing && focusLatestVerdict === 'unverified_mutation') {
+    dotTone = 'watch';
+  } else if (isBouncing) {
+    dotTone = 'active';
+  } else {
+    dotTone = 'idle';
+  }
+
+  let brandAgentType = 'pi';
+  if (focusWorkspace !== undefined) {
+    const firstRunningWave = focusWorkspace.waves.find((wave) => wave.isRunning);
+    const latestWave = focusWorkspace.waves[0];
+    brandAgentType =
+      nonEmpty(firstRunningWave?.orchestratorAgentType) ??
+      nonEmpty(latestWave?.orchestratorAgentType) ??
+      nonEmpty(focusWorkspace.agentTypes[0]) ??
+      'pi';
+  }
+
+  return {
+    isBouncing,
+    dotTone,
+    brandAgentType,
+    activeTaskCount,
+    ...(focusWorkspace === undefined ? {} : { focusWorkspaceId: focusWorkspace.id }),
+    workspaceCount,
+  };
+}

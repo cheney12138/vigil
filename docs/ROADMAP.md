@@ -1,0 +1,35 @@
+# AgentPulse 产品演进路线图 (Roadmap)
+
+## 产品愿景
+给重度使用 Coding Agent 跑长任务/疑难排障的开发者装一台 **macOS 原生轻量「心电监护仪」**：
+零侵入旁观执行过程，将黑盒工具调用压缩为人类秒懂的阶段脉络，在 Agent 陷入**无实证盲猜 / 死循环 / 范围失控 / 上下文失忆**的瞬间亮灯告警，并一键开出高密度「纠偏药方」。
+
+---
+
+## Milestone 1（当前阶段）：六边形 TS 内核 + Pi JSONL 离线回放验证
+**目标**：在零 LLM、零 UI 干扰下，把核心数据结构、三大正交确定性状态机和 Pi Adapter 打磨到高准确率、低误报。
+- [ ] 建立六边形架构骨架（`domain` / `ports` / `adapters` / `app`）与严格依赖红线
+- [ ] 实现统一 `FactEvent` 账本与三层隔离数据结构
+- [ ] 实现 L1 确定性内核：`ActionClassifier`、`LifecycleFSM`、`EpisodeWorkFSM`、`AnomalyEngine`（5 大硬指标）+ `verifyAnnotation` 反查护栏
+- [ ] 实现 `PiJsonlAdapter`（支持 Pi v3 树形分支重建、toolCall/toolResult 关联、`durationMs` 与 `edit.details.diff` 提取、compaction 处理）
+- [ ] 实现 `NoOpDiagnoserAdapter`（纯确定性兜底与模板纠偏药方）
+- [ ] 实现离线回放 CLI（`list` / `replay`），使用本机真实 Pi 长会话进行准确率与误报率调优
+
+## Milestone 2：L2 旁路语义诊断闸门 + 黄金回放评估集
+**目标**：受控引入轻量旁路模型（兼容云端快模型 & Apple Silicon 本地模型），压低 L1 误报并生成高质量语义摘要与纠偏药方。
+- [ ] 实现 `InterventionGate` 节流调度（仅在 L1 黄/红灯复核、阶段闭环、用户主动请求时放行）
+- [ ] 实现 `CloudFastModelAdapter` & `LocalMLXAdapter`（严格 JSON Schema + `citedFactIds` 证据锚定）
+- [ ] 实现 `GitGroundTruthAdapter`（阶段边界读取 `git diff --stat` 校验客观变动）
+- [ ] 沉淀脱敏黄金回放测试集（Golden Fixtures），建立抗模型漂移自动回归基准
+
+## Milestone 3：实时监听 Daemon + Pi 轻量心跳扩展 + 本地 IPC
+**目标**：从“事后离线回放”升级为“毫秒级实时盯盘”。
+- [ ] 文件尾部增量流监听（`fs.watch` + offset checkpoint），实时增量更新多会话状态
+- [ ] 编写 `~/.pi/agent/extensions/agent-pulse-beacon.ts` 只读轻量心跳扩展（补齐思考中/长命令/权限弹窗/`agent_settled`/子 Agent 归属）
+- [ ] 暴露本地 Unix Domain Socket / WebSocket 订阅服务（推送不可变 `SessionProjection` 视图快照）
+
+## Milestone 4：macOS 原生 SwiftUI 伴生壳 + 多 Agent 扩展
+**目标**：交付高质感、低打扰的日常主力工具，并横向打通主流 Agent 生态。
+- [ ] SwiftUI 菜单栏状态灯 + 迷你悬浮胶囊（3 级渐进式信息披露）
+- [ ] 单会话深度诊断面板 + 顶部极简多会话红绿灯切换 + 一键复制纠偏药方
+- [ ] 横向新增适配器：`ClaudeCodeAdapter`、`CodexAdapter`、`OpenCodeAdapter`、`ACPAdapter`

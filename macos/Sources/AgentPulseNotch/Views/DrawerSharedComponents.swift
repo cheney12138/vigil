@@ -1,0 +1,1561 @@
+import SwiftUI
+import Foundation
+
+// ============================================================================
+// DrawerSharedComponents — 展开抽屉共享原语、格式化工具与旧版兼容卡片
+//
+// macOS 26 避坑：全文件不使用 `.compositingGroup()` 与 `.blur(...)`；
+// 所有动效只用 `.opacity` + `.spring(...)`；内部 Logo 一律保持静止（isProcessing: false）。
+// ============================================================================
+
+/// 图标 + 标签 + 正文的紧凑一行（实质改动 / 关键取舍 / 建议动作）。
+struct LabeledLine: View {
+    let icon: String
+    let label: String
+    let text: String
+    let tint: Color
+    /// 正文最大行数（nil = 不限制）；叙事卡传入 2，收住小作文的压迫感。
+    var lineLimit: Int? = nil
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 5) {
+            Image(systemName: icon)
+                .font(.system(size: 7.5, weight: .bold))
+                .foregroundStyle(tint)
+                .frame(width: 10, alignment: .center)
+                .padding(.top, 2.5)
+            Text(label)
+                .font(.system(size: 8.5, weight: .semibold))
+                .foregroundStyle(tint.opacity(0.9))
+                .padding(.top, 1.5)
+                .fixedSize()
+            Text(text)
+                .font(.system(size: 9.5))
+                .foregroundStyle(PulsePalette.bodyText)
+                .lineLimit(lineLimit)
+                .truncationMode(.tail)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+    }
+}
+
+/// 一行紧凑告警条：红/琥珀左竖线 + 一句具体原因 + （可选）小巧的「复制纠偏指令」。
+///
+/// v0.8 降噪核心：告警只以这个形态贴在卡片内部，绝不再独立成一块占半屏的大红 / 大黄卡。
+struct CompactAlertStrip: View {
+    let reason: String
+    let isCritical: Bool
+    /// 只有真正拿到了纠偏指令，右侧才会出现复制按钮（否则整条只有一句原因）。
+    var steeringPrompt: String? = nil
+    var onCopy: (String) -> Void
+
+    private var tint: Color { isCritical ? PulsePalette.coral : PulsePalette.amber }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 5) {
+            Text(reason)
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(PulsePalette.bodyText)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: 4)
+
+            if let prompt = steeringPrompt, !prompt.isEmpty {
+                copyButton(prompt)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6.5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(tint.opacity(0.08))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(tint.opacity(0.22), lineWidth: 1)
+        )
+    }
+
+    private func copyButton(_ prompt: String) -> some View {
+        Button {
+            onCopy(prompt)
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "doc.on.doc")
+                    .font(.system(size: 7, weight: .bold))
+                Text("复制纠偏指令")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(tint)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1.5)
+            .background(Capsule(style: .continuous).fill(tint.opacity(0.16)))
+            .contentShape(Capsule(style: .continuous))
+            .fixedSize()
+        }
+        .buttonStyle(.plain)
+        .help("把这条纠偏指令复制到剪贴板，直接粘给 Agent")
+    }
+}
+
+/// v1.2 跨 Agent 并发文件撞车横幅：克制的深珊瑚警示条 + 撞车文件胶囊 + 一键复制协调指令。
+struct FileConflictBanner: View {
+    let conflicts: [FileConflictDetail]
+    let activeConflictPrompt: String?
+    var onCopyPrompt: (String) -> Void
+
+    private var uniqueFileNames: [String] {
+        var seen = Set<String>()
+        var names: [String] = []
+        for conflict in conflicts {
+            let trimmedName = conflict.fileName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolved = trimmedName.isEmpty ? fileName(conflict.filePath) : trimmedName
+            guard !resolved.isEmpty, seen.insert(resolved).inserted else { continue }
+            names.append(resolved)
+        }
+        return names
+    }
+
+    private var uniqueAgentLabels: [String] {
+        var seen = Set<String>()
+        var labels: [String] = []
+        for conflict in conflicts {
+            for raw in conflict.agentLabels {
+                let label = singleLinePrompt(raw)
+                guard !label.isEmpty, seen.insert(label).inserted else { continue }
+                labels.append(label)
+            }
+        }
+        return labels
+    }
+
+    private var trimmedPrompt: String? {
+        guard let raw = activeConflictPrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        return raw
+    }
+
+    var body: some View {
+        let files = uniqueFileNames
+        let visibleFiles = Array(files.prefix(3))
+        let labels = uniqueAgentLabels
+
+        VStack(alignment: .leading, spacing: 3.5) {
+            HStack(alignment: .center, spacing: 5) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(PulsePalette.coral)
+
+                Text("并发文件撞车")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(PulsePalette.coral)
+                    .fixedSize()
+
+                ForEach(visibleFiles, id: \.self) { name in
+                    Text(name)
+                        .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(PulsePalette.primaryText)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(Color.white.opacity(0.08))
+                        )
+                }
+
+                if files.count > 3 {
+                    Text("等 \(files.count) 个")
+                        .font(.system(size: 8.5, weight: .medium))
+                        .foregroundStyle(PulsePalette.secondaryText)
+                        .fixedSize()
+                }
+
+                Spacer(minLength: 4)
+
+                if let prompt = trimmedPrompt {
+                    Button {
+                        onCopyPrompt(prompt)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "doc.on.doc")
+                                .font(.system(size: 7, weight: .bold))
+                            Text("复制协调")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(PulsePalette.coral)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(PulsePalette.coral.opacity(0.16))
+                        )
+                        .contentShape(Capsule(style: .continuous))
+                        .fixedSize()
+                    }
+                    .buttonStyle(.plain)
+                    .help("复制协调指令到剪贴板，发给 Agent 避免文件覆盖冲突")
+                }
+            }
+
+            if !labels.isEmpty {
+                Text("涉及：\(labels.joined(separator: " · "))")
+                    .font(.system(size: 8.5, weight: .medium))
+                    .foregroundStyle(PulsePalette.secondaryText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7.5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(PulsePalette.coral.opacity(0.08))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(PulsePalette.coral.opacity(0.24), lineWidth: 1)
+        )
+    }
+}
+
+/// v1.1 三秒交付质检单条：左竖线 + 结论图标 + 一行交付凭据 + （可选）右侧「复制摘要」与「复制追问」。
+struct DeliveryReceiptStrip: View {
+    let receipt: DeliveryReceipt?
+    var handoffSummary: String? = nil
+    var onCopyFollowUp: (String) -> Void
+    var onCopyHandoff: ((String) -> Void)? = nil
+
+    private var tint: Color {
+        guard let receipt else { return PulsePalette.secondaryText }
+        if receipt.isFailingExit { return PulsePalette.coral }
+        if receipt.isUnverifiedMutation || receipt.hasUncoveredStacks { return PulsePalette.amber }
+        if receipt.isVerifiedPass { return PulsePalette.emerald }
+        return PulsePalette.secondaryText
+    }
+
+    private var icon: String {
+        guard let receipt else { return "doc.text.fill" }
+        if receipt.isFailingExit { return "xmark.octagon.fill" }
+        if receipt.isUnverifiedMutation || receipt.hasUncoveredStacks { return "exclamationmark.triangle.fill" }
+        if receipt.isVerifiedPass { return "checkmark.seal.fill" }
+        return "info.circle.fill"
+    }
+
+    private var summaryText: String {
+        if let receipt {
+            let trimmed = receipt.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return "已完成本轮代码改动"
+    }
+
+    private var followUpPrompt: String? {
+        guard let receipt,
+              receipt.isUnverifiedMutation || receipt.isFailingExit || receipt.hasUncoveredStacks else { return nil }
+        guard let prompt = receipt.followUpPrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !prompt.isEmpty else { return nil }
+        return prompt
+    }
+
+    private var trimmedHandoff: String? {
+        guard let raw = handoffSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        return raw
+    }
+
+    var body: some View {
+        let content = HStack(alignment: .center, spacing: 8) {
+            Image(systemName: icon)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(tint)
+
+            Text(summaryText)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(PulsePalette.primaryText.opacity(0.92))
+                .lineLimit(receipt?.hasUncoveredStacks == true ? 3 : 2)
+                .truncationMode(.tail)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Spacer(minLength: 6)
+
+            if trimmedHandoff != nil || followUpPrompt != nil {
+                HStack(spacing: 5) {
+                    if let handoff = trimmedHandoff, let onCopyHandoff {
+                        handoffCopyButton(handoff, action: onCopyHandoff)
+                    }
+                    if let prompt = followUpPrompt {
+                        followUpCopyButton(prompt)
+                    }
+                }
+                .fixedSize()
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7.5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(tint.opacity(0.08))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(tint.opacity(0.22), lineWidth: 1)
+        )
+
+        if receipt?.gitReconciled == true {
+            content.help("已与本地 Git 工作区只读核验")
+        } else {
+            content
+        }
+    }
+
+    private func handoffCopyButton(_ handoff: String, action: @escaping (String) -> Void) -> some View {
+        Button {
+            action(handoff)
+        } label: {
+            Text("复制摘要")
+                .font(.system(size: 9, weight: .medium))
+                .lineLimit(1)
+                .foregroundStyle(PulsePalette.secondaryText)
+                .padding(.horizontal, 7.5)
+                .padding(.vertical, 3.5)
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.white.opacity(0.055)))
+                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(PulsePalette.hairline, lineWidth: 1))
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .fixedSize()
+        }
+        .buttonStyle(.plain)
+        .help("复制 0-Token 交付摘要，可直接贴进 PR 描述或对话交接")
+    }
+
+    private func followUpCopyButton(_ prompt: String) -> some View {
+        Button {
+            onCopyFollowUp(prompt)
+        } label: {
+            HStack(spacing: 3.5) {
+                Image(systemName: "doc.on.doc")
+                    .font(.system(size: 7.5, weight: .semibold))
+                Text("复制追问")
+                    .font(.system(size: 9, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(tint)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(tint.opacity(0.18)))
+            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(tint.opacity(0.36), lineWidth: 1))
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .fixedSize()
+        }
+        .buttonStyle(.plain)
+        .help("复制追问指令，直接粘给 Agent 补跑验证或修复报错")
+    }
+}
+
+/// 跨会话历史踩坑提醒条：天蓝左竖线 + 历史踩坑元数据 + 历史解法摘要 + 一键复制历史解法按钮。
+struct HistoricalTrapStrip: View {
+    let trap: HistoricalTrapMatch
+    var onCopySuggestion: (String) -> Void
+
+    private var metadataText: String {
+        let project = trap.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let date = trap.shortSolvedDate
+        var parts: [String] = []
+        if !project.isEmpty { parts.append(project) }
+        if !date.isEmpty { parts.append(date) }
+        var base = parts.joined(separator: " · ")
+        if trap.occurrenceCount > 1 {
+            base = base.isEmpty ? "×\(trap.occurrenceCount)" : "\(base) ×\(trap.occurrenceCount)"
+        }
+        return base
+    }
+
+    private var summaryText: String {
+        trap.fixSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var trimmedPrompt: String? {
+        let prompt = trap.suggestionPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        return prompt.isEmpty ? nil : prompt
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 6) {
+            Image(systemName: "clock.arrow.circlepath")
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(PulsePalette.sky)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    Text("历史踩过同坑")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(PulsePalette.sky)
+                        .fixedSize()
+
+                    if !metadataText.isEmpty {
+                        Text(metadataText)
+                            .font(.system(size: 8.5, weight: .medium))
+                            .foregroundStyle(PulsePalette.metaText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+
+                if !summaryText.isEmpty {
+                    Text(summaryText)
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(PulsePalette.bodyText)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if let prompt = trimmedPrompt {
+                copySuggestionButton(prompt)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7.5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(PulsePalette.sky.opacity(0.07))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(PulsePalette.sky.opacity(0.20), lineWidth: 1)
+        )
+    }
+
+    private func copySuggestionButton(_ prompt: String) -> some View {
+        Button {
+            onCopySuggestion(prompt)
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "doc.on.doc")
+                    .font(.system(size: 7.5, weight: .bold))
+                Text("复制历史解法")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(PulsePalette.sky)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2.5)
+            .background(Capsule(style: .continuous).fill(PulsePalette.sky.opacity(0.16)))
+            .contentShape(Capsule(style: .continuous))
+            .fixedSize()
+        }
+        .buttonStyle(.plain)
+        .help("复制历史已验证解法，直接粘给 Agent 少走弯路")
+    }
+}
+
+/// 统一异常条目：把并发撞车、仓库红线、运行期护栏收束为同一视觉语言，避免堆出多个重复红框和多个复制按钮。
+struct UnifiedAlertEntry: Identifiable, Equatable {
+    enum Kind: Equatable {
+        case conflict
+        case policy
+        case guardrail
+    }
+
+    let id: String
+    let kind: Kind
+    let isRed: Bool
+    let badge: String
+    let location: String?
+    let reason: String
+    let prompt: String
+}
+
+/// 统一异常纠偏面板：所有当前异常逐行去重展示，右上角永远只有 1 个主操作按钮（单条「复制纠偏」，多条「复制全部纠偏 (N)」）。
+struct UnifiedAlertPanel: View {
+    let entries: [UnifiedAlertEntry]
+    var onCopyPrompt: (String) -> Void
+
+    private var hasRed: Bool {
+        entries.contains(where: \.isRed)
+    }
+
+    private var tint: Color {
+        hasRed ? PulsePalette.coral : PulsePalette.amber
+    }
+
+    private var combinedPrompt: String? {
+        var uniquePrompts: [String] = []
+        for entry in entries {
+            let trimmed = entry.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, !uniquePrompts.contains(trimmed) {
+                uniquePrompts.append(trimmed)
+            }
+        }
+        guard !uniquePrompts.isEmpty else { return nil }
+        if uniquePrompts.count == 1 {
+            return uniquePrompts[0]
+        }
+        let lines = uniquePrompts.enumerated().map { idx, text in
+            "\(idx + 1). \(text)"
+        }
+        return "请先处理以下 \(uniquePrompts.count) 个问题再继续：\n" + lines.joined(separator: "\n")
+    }
+
+    private var buttonLabel: String {
+        entries.count > 1 ? "复制全部纠偏 (\(entries.count))" : "复制纠偏"
+    }
+
+    var body: some View {
+        if !entries.isEmpty {
+            let visible = Array(entries.prefix(3))
+            let overflowCount = max(0, entries.count - visible.count)
+
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 4.5) {
+                    ForEach(visible) { item in
+                        entryRow(item)
+                    }
+
+                    if overflowCount > 0 {
+                        Text("另有 \(overflowCount) 条异常（点击右侧一次复制全部）")
+                            .font(.system(size: 8.5, weight: .medium))
+                            .foregroundStyle(PulsePalette.metaText)
+                            .padding(.leading, 14)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if let prompt = combinedPrompt {
+                    Button {
+                        onCopyPrompt(prompt)
+                    } label: {
+                        HStack(spacing: 3.5) {
+                            Image(systemName: "doc.on.doc")
+                                .font(.system(size: 7.5, weight: .semibold))
+                            Text(buttonLabel)
+                                .font(.system(size: 9, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(tint)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(tint.opacity(0.18)))
+                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(tint.opacity(0.36), lineWidth: 1))
+                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .fixedSize()
+                    }
+                    .buttonStyle(.plain)
+                    .help(entries.count > 1 ? "将全部 \(entries.count) 条异常合并为一条编号指令复制到剪贴板" : "复制纠偏指令，直接粘给 Agent 修复")
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(tint.opacity(0.08))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(tint.opacity(0.24), lineWidth: 1)
+            )
+        }
+    }
+
+    private func iconName(for item: UnifiedAlertEntry) -> String {
+        switch item.kind {
+        case .conflict:
+            return "exclamationmark.triangle.fill"
+        case .policy:
+            return item.isRed ? "shield.slash.fill" : "exclamationmark.shield.fill"
+        case .guardrail:
+            return item.isRed ? "exclamationmark.octagon.fill" : "exclamationmark.circle.fill"
+        }
+    }
+
+    private func entryRow(_ item: UnifiedAlertEntry) -> some View {
+        let itemTint = item.isRed ? PulsePalette.coral : PulsePalette.amber
+        return HStack(alignment: .top, spacing: 5) {
+            Image(systemName: iconName(for: item))
+                .font(.system(size: 8.5, weight: .bold))
+                .foregroundStyle(itemTint)
+                .frame(width: 10, alignment: .center)
+                .padding(.top, 2)
+
+            VStack(alignment: .leading, spacing: 1.5) {
+                HStack(spacing: 4) {
+                    Text(item.badge)
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(itemTint)
+                        .fixedSize()
+
+                    if let location = item.location, !location.isEmpty {
+                        Text(location)
+                            .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(PulsePalette.primaryText)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 0.5)
+                            .background(Capsule(style: .continuous).fill(itemTint.opacity(0.16)))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+
+                Text(item.reason)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(PulsePalette.bodyText)
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
+/// v1.4 规则红线 / 契约违约条：用于已结束波次补充展示精准行号明细（避免和交付质检单抢按钮）。
+struct PolicyViolationsStrip: View {
+    let violations: [PolicyViolationItem]
+    var showCopyButtons: Bool = true
+    var onCopyFix: (String) -> Void
+
+    private var hasRed: Bool {
+        violations.contains(where: \.isRed)
+    }
+
+    private var containerTint: Color {
+        hasRed ? PulsePalette.coral : PulsePalette.amber
+    }
+
+    var body: some View {
+        if !violations.isEmpty {
+            let visible = Array(violations.prefix(3))
+            let overflowCount = max(0, violations.count - visible.count)
+
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(Array(visible.enumerated()), id: \.offset) { entry in
+                    violationRow(entry.element)
+                }
+
+                if overflowCount > 0 {
+                    Text("另有 \(overflowCount) 条规则违约")
+                        .font(.system(size: 8.5, weight: .medium))
+                        .foregroundStyle(PulsePalette.metaText)
+                        .padding(.leading, 14)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(containerTint.opacity(0.08))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(containerTint.opacity(0.22), lineWidth: 1)
+            )
+        }
+    }
+
+    private func violationRow(_ item: PolicyViolationItem) -> some View {
+        let itemTint = item.isRed ? PulsePalette.coral : PulsePalette.amber
+        let reasonText = stripRedundantLocationSuffix(item.reason, location: item.locationLabel)
+        let trimmedFix = item.fixPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return HStack(alignment: .top, spacing: 5) {
+            Image(systemName: item.isRed ? "shield.slash.fill" : "exclamationmark.shield.fill")
+                .font(.system(size: 8.5, weight: .bold))
+                .foregroundStyle(itemTint)
+                .frame(width: 10, alignment: .center)
+                .padding(.top, 2)
+
+            VStack(alignment: .leading, spacing: 1.5) {
+                if let location = item.locationLabel {
+                    Text(location)
+                        .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(itemTint.opacity(0.95))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                Text(reasonText.isEmpty ? item.ruleId : reasonText)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(PulsePalette.bodyText)
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 4)
+
+            if showCopyButtons, !trimmedFix.isEmpty {
+                copyFixButton(trimmedFix, tint: itemTint)
+            }
+        }
+    }
+
+    private func copyFixButton(_ prompt: String, tint: Color) -> some View {
+        Button {
+            onCopyFix(prompt)
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "doc.on.doc")
+                    .font(.system(size: 7, weight: .bold))
+                Text("复制修复")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(tint)
+            .padding(.horizontal, 5.5)
+            .padding(.vertical, 2)
+            .background(Capsule(style: .continuous).fill(tint.opacity(0.16)))
+            .contentShape(Capsule(style: .continuous))
+            .fixedSize()
+        }
+        .buttonStyle(.plain)
+        .help("复制红线修复指令到剪贴板，直接粘给 Agent 修复")
+    }
+}
+
+/// 去掉文案末尾与上方 `locationLabel` 重复的 `（order.ts:3）` / `(order.ts:3)`。
+func stripRedundantLocationSuffix(_ rawReason: String, location: String?) -> String {
+    let trimmed = rawReason.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let location, !location.isEmpty else { return trimmed }
+    for suffix in ["（\(location)）", "(\(location))", "（\(location))", "(\(location)）"] {
+        if trimmed.hasSuffix(suffix) {
+            return String(trimmed.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+    return trimmed
+}
+
+/// 极小的「缓存」胶囊：提示这条叙事直接命中本地缓存，没有产生模型调用。
+struct CacheHitCapsule: View {
+    var body: some View {
+        Text("缓存")
+            .font(.system(size: 7.5, weight: .bold))
+            .foregroundStyle(PulsePalette.metaText)
+            .padding(.horizontal, 3.5)
+            .padding(.vertical, 0.5)
+            .background(Capsule(style: .continuous).fill(Color.white.opacity(0.08)))
+            .fixedSize()
+    }
+}
+
+/// 每秒重绘一次的「已耗时」小字：只重绘这一行，不牵动整张卡片。
+/// 超过 120s 转琥珀色，提示「这一步可能卡住了」。
+struct LiveElapsedText: View {
+    let startedAtMs: Double
+    var tint: Color = PulsePalette.secondaryText
+    var prefix: String = "已耗时 "
+    var stuckThresholdSeconds: Double = 120
+    /// 传入整波开始时间时，当总耗时 > 60s 且与本步耗时差值 ≥ 10s，自动切换为「本步 XXs」。
+    var waveStartedAtMs: Double? = nil
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1.0)) { context in
+            let nowSeconds = context.date.timeIntervalSince1970
+            let elapsed = max(0, nowSeconds - startedAtMs / 1000.0)
+            let stuck = elapsed > stuckThresholdSeconds
+            let effectivePrefix = resolvedPrefix(stepElapsed: elapsed, nowSeconds: nowSeconds)
+            Text("\(effectivePrefix)\(compactDurationText(elapsed))")
+                .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(stuck ? PulsePalette.amber : tint)
+                .lineLimit(1)
+                .fixedSize()
+        }
+    }
+
+    private func resolvedPrefix(stepElapsed: Double, nowSeconds: Double) -> String {
+        guard let waveStartedAtMs, waveStartedAtMs > 0 else { return prefix }
+        let totalElapsed = max(0, nowSeconds - waveStartedAtMs / 1000.0)
+        if totalElapsed > 60 && abs(totalElapsed - stepElapsed) >= 10 {
+            return "本步 "
+        }
+        return prefix
+    }
+}
+
+func drawerCardBackground(radius: CGFloat) -> some View {
+    RoundedRectangle(cornerRadius: radius, style: .continuous)
+        .fill(PulsePalette.cardFill)
+        .overlay(
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .stroke(PulsePalette.hairline, lineWidth: 1)
+        )
+}
+
+// ============================================================================
+// 文本与时长格式化工具
+// ============================================================================
+
+func abbreviateHome(_ path: String) -> String {
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    if path == home { return "~" }
+    if path.hasPrefix(home + "/") {
+        return "~" + String(path.dropFirst(home.count))
+    }
+    return path
+}
+
+func shortDurationText(_ seconds: Double) -> String {
+    if seconds < 60 { return String(format: "%.0fs", seconds) }
+    let total = Int(seconds.rounded())
+    return String(format: "%d:%02d", total / 60, total % 60)
+}
+
+/// 「2m 14s / 42s / 1h 3m」这种人话短时长。
+func compactDurationText(_ seconds: Double) -> String {
+    let total = Int(max(0, seconds).rounded())
+    if total < 60 { return "\(total)s" }
+    if total < 3600 { return "\(total / 60)m \(total % 60)s" }
+    return "\(total / 3600)h \((total % 3600) / 60)m"
+}
+
+func singleLinePrompt(_ text: String) -> String {
+    text
+        .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+func shortFilePath(_ path: String) -> String {
+    let parts = path.split(separator: "/")
+    guard parts.count > 2 else { return path }
+    return parts.suffix(2).joined(separator: "/")
+}
+
+/// 文件行只显示文件名（`NotchGeometry.swift`），目录靠 help / 折叠明细去看。
+func fileName(_ path: String) -> String {
+    path.split(separator: "/").last.map(String.init) ?? path
+}
+
+/// 两段文案是否「其实说的是同一句话」（去重口径）。
+/// 去首尾空白与引号 / 标点后完全相同，或一方以另一方的前 12 个字符开头，就算重复。
+func isDuplicateText(_ candidate: String, of baseline: String) -> Bool {
+    let lhs = dedupeKey(candidate)
+    let rhs = dedupeKey(baseline)
+    guard !lhs.isEmpty, !rhs.isEmpty else { return false }
+    if lhs == rhs { return true }
+    let rhsHead = String(rhs.prefix(12))
+    if lhs.hasPrefix(rhsHead) { return true }
+    let lhsHead = String(lhs.prefix(12))
+    return rhs.hasPrefix(lhsHead)
+}
+
+/// 去重用的归一化键：先压成一行，再剔掉首尾的引号 / 标点 / 空白（不看标点差异）。
+func dedupeKey(_ raw: String) -> String {
+    let noise = CharacterSet(
+        charactersIn: "“”\"'‘’「」『』《》…—·.,;:!?。，、；：！？()（）[]【】-– "
+    )
+    return singleLinePrompt(raw).trimmingCharacters(in: noise)
+}
+
+/// 波次叙事文本清洗：压成一行、去掉英文模板前缀，全空返回 nil。
+func readableWaveText(_ raw: String) -> String? {
+    let normalized = singleLinePrompt(raw)
+    guard !normalized.isEmpty else { return nil }
+    let lowered = normalized.lowercased()
+    let templatePrefixes = [
+        "you are a", "you are an", "you're a", "your task is",
+        "as an ai", "please act as", "# instructions", "instructions:",
+    ]
+    if templatePrefixes.contains(where: { lowered.hasPrefix($0) }) { return nil }
+    // 纯英文工程模板（无任何 CJK）且很长时也不上台面。
+    if normalized.count > 48, !containsCJKText(normalized) { return nil }
+    return normalized
+}
+
+func containsCJKText(_ text: String) -> Bool {
+    text.unicodeScalars.contains { scalar in
+        (0x4E00...0x9FFF).contains(scalar.value) || (0x3400...0x4DBF).contains(scalar.value)
+    }
+}
+
+// ============================================================================
+// 增删行展示规则（代码改动汇总 / 单文件行 / 时间线节点三处共用）
+// ============================================================================
+
+/// 增删行文案规则：**0 行一律不展示**。
+///
+/// 纯符号改名、只删不改的极端场景里 daemon 会下发 `addedLines: 0 / removedLines: 0`，
+/// 旧实现会直接渲染成 `+0 -0` —— 看起来像“改动了 0 行”的假信号，视觉上是噪点。
+/// 统一收在这里：`> 0` 才给 `+N` / `-M`，否则返回 nil，UI 侧 `if let` 整个 Text 都不占位。
+public enum LineDeltaText {
+    public static func added(_ lines: Int) -> String? {
+        lines > 0 ? "+\(lines)" : nil
+    }
+
+    public static func removed(_ lines: Int) -> String? {
+        lines > 0 ? "-\(lines)" : nil
+    }
+}
+
+// ============================================================================
+// 旧版 daemon 兼容回落卡片（无 workspaces 时使用）
+// ============================================================================
+
+/// 旧版会话摘要卡。
+struct SessionSummaryCard: View {
+    let session: LiveSessionSnapshot
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 7) {
+                AgentLogoView(
+                    agentType: session.agentType,
+                    isProcessing: false,
+                    size: 13
+                )
+
+                Text(session.projectName)
+                    .font(.system(size: 14, weight: .semibold, design: .rounded))
+                    .foregroundStyle(PulsePalette.primaryText)
+                    .lineLimit(1)
+
+                agentBadge(session.agentType)
+
+                Spacer(minLength: 6)
+
+                vitalsBadge(for: session)
+            }
+
+            if !session.cwd.isEmpty {
+                HStack(spacing: 4) {
+                    Image(systemName: "folder")
+                        .font(.system(size: 8.5, weight: .medium))
+                        .foregroundStyle(PulsePalette.metaText)
+                    Text(abbreviateHome(session.cwd))
+                        .font(.system(size: 9, weight: .medium, design: .monospaced))
+                        .foregroundStyle(PulsePalette.tertiaryText)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+
+            if !session.projection.currentTurnPrompt.isEmpty {
+                Text(session.projection.currentTurnPrompt)
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(PulsePalette.secondaryText)
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+            }
+
+            HStack(spacing: 5) {
+                metricChip("动作", "\(session.projection.summary.totalActions)", tint: nil)
+                metricChip("改动", "\(session.projection.summary.uniqueTouchedFiles.count)", tint: nil)
+                metricChip(
+                    "验证通过/失败",
+                    "\(session.projection.summary.verifyPassCount)/\(session.projection.summary.verifyFailCount)",
+                    tint: session.projection.summary.verifyFailCount > 0 ? PulsePalette.coral : PulsePalette.emerald
+                )
+                metricChip(
+                    "未验证改动",
+                    "\(session.projection.summary.unverifiedMutationsRemaining)",
+                    tint: session.projection.summary.unverifiedMutationsRemaining > 0 ? PulsePalette.amber : nil
+                )
+                Spacer(minLength: 0)
+            }
+
+            if session.liveState == .waitingUser, let prompt = session.waitingPrompt, !prompt.isEmpty {
+                HStack(alignment: .top, spacing: 5) {
+                    Image(systemName: "hand.raised.fill")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(PulsePalette.amber)
+                        .padding(.top, 1.5)
+                    Text(prompt)
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(PulsePalette.bodyText)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+        .padding(11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(drawerCardBackground(radius: 12))
+    }
+
+    /// 品牌标签：替代原来干瘪的小灰字，让 Pi / Gemini 一眼可辨。
+    private func agentBadge(_ agentType: String) -> some View {
+        let brand = AgentBrand(agentType: agentType)
+        let tint = brand == .gemini ? PulsePalette.sky : PulsePalette.coral
+        return Text(AgentBrand.displayName(for: agentType))
+            .font(.system(size: 8.5, weight: .semibold, design: .rounded))
+            .foregroundStyle(tint.opacity(0.92))
+            .lineLimit(1)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(Capsule(style: .continuous).fill(tint.opacity(0.14)))
+            .fixedSize()
+    }
+
+    private func vitalsBadge(for session: LiveSessionSnapshot) -> some View {
+        let state = session.liveState
+        let tint = lifecycleColor(state)
+        var label = state.label
+        if state == .executingTool, let tool = session.activeTool, !tool.toolName.isEmpty {
+            label = "\(state.label) · \(tool.toolName)"
+        }
+        let elapsed: String? = state == .executingTool
+            ? session.activeTool.flatMap { elapsedText(for: $0) }
+            : nil
+
+        return HStack(spacing: 5) {
+            StatusDot(color: tint, size: 6, glowing: state.isBusy)
+            Text(label)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(PulsePalette.primaryText)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            if let elapsed {
+                Text(elapsed)
+                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(PulsePalette.tertiaryText)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3.5)
+        .background(Capsule(style: .continuous).fill(tint.opacity(0.15)))
+        .overlay(Capsule(style: .continuous).stroke(tint.opacity(0.32), lineWidth: 1))
+        .frame(maxWidth: 260, alignment: .trailing)
+    }
+
+    private func metricChip(_ label: String, _ value: String, tint: Color?) -> some View {
+        HStack(spacing: 3) {
+            Text(label)
+                .font(.system(size: 8.5, weight: .medium))
+                .foregroundStyle(PulsePalette.metaText)
+            Text(value)
+                .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(tint ?? PulsePalette.bodyText)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2.5)
+        .background(
+            RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                .fill(PulsePalette.cardFill)
+        )
+        .fixedSize()
+    }
+
+    private func elapsedText(for tool: ActiveToolStatus) -> String? {
+        let started = Date(timeIntervalSince1970: tool.startedAt / 1000.0)
+        let seconds = Date().timeIntervalSince(started)
+        guard seconds >= 0 else { return nil }
+        return shortDurationText(seconds)
+    }
+}
+
+/// TurnCard / EpisodeCard 共用的折叠文件清单。
+private struct LegacyFileListSection: View {
+    let touchedFiles: [String]
+    let inspectedFiles: [String]
+    @Binding var isExpanded: Bool
+
+    var body: some View {
+        Hairline()
+        filesToggle
+        if isExpanded {
+            fileList
+        }
+    }
+
+    private var filesToggle: some View {
+        Button {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) { isExpanded.toggle() }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 7, weight: .bold))
+                Text("改动 \(touchedFiles.count) 文件")
+                    .font(.system(size: 8.5, weight: .medium))
+                if !inspectedFiles.isEmpty {
+                    Text("· 阅读 \(inspectedFiles.count) 文件")
+                        .font(.system(size: 8.5, weight: .medium))
+                }
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(PulsePalette.metaText)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var fileList: some View {
+        VStack(alignment: .leading, spacing: 2.5) {
+            ForEach(Array(touchedFiles.prefix(10).enumerated()), id: \.offset) { item in
+                fileRow(item.element, tint: PulsePalette.amber, badge: "改")
+            }
+            ForEach(Array(inspectedFiles.prefix(10).enumerated()), id: \.offset) { item in
+                fileRow(item.element, tint: PulsePalette.tertiaryText, badge: "读")
+            }
+        }
+        .padding(.leading, 2)
+    }
+
+    private func fileRow(_ path: String, tint: Color, badge: String) -> some View {
+        HStack(spacing: 5) {
+            Text(badge)
+                .font(.system(size: 7.5, weight: .bold))
+                .foregroundStyle(tint)
+                .frame(width: 10, alignment: .center)
+            Text(shortFilePath(path))
+                .font(.system(size: 8.5, design: .monospaced))
+                .foregroundStyle(PulsePalette.secondaryText)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 0)
+        }
+    }
+}
+
+/// 旧版 TurnCard — 一轮任务的主卡片（紧凑高密度：轮次 + 阶段轨迹 + 叙事 + 文件）。
+struct TurnCard: View {
+    let store: PulseStore
+    let session: LiveSessionSnapshot
+    let turn: TurnProjection
+
+    @State private var showFiles = false
+
+    private var annotation: SemanticAnnotation? {
+        session.projection.annotation(forTurn: turn)
+    }
+
+    private var effectiveRunning: Bool {
+        turn.isRunning && session.liveState.isBusy
+    }
+
+    private var durationText: String {
+        guard let seconds = turn.durationSeconds else {
+            return effectiveRunning ? "进行中" : "已结束"
+        }
+        let base = shortDurationText(seconds)
+        return effectiveRunning ? "已跑 \(base)" : base
+    }
+
+    private var renderableSteps: [TurnMicroStep] {
+        turn.microSteps.filter(\.isRenderable)
+    }
+
+    private var hasFiles: Bool {
+        !turn.touchedFiles.isEmpty || !turn.inspectedFiles.isEmpty
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            headerRow
+            promptLine
+            if !renderableSteps.isEmpty { microStepStrip }
+            narrativeBlock
+            if hasFiles {
+                LegacyFileListSection(
+                    touchedFiles: turn.touchedFiles,
+                    inspectedFiles: turn.inspectedFiles,
+                    isExpanded: $showFiles
+                )
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(effectiveRunning ? Color.white.opacity(0.075) : PulsePalette.cardFill)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(effectiveRunning ? Color.white.opacity(0.16) : PulsePalette.hairline, lineWidth: 1)
+        )
+    }
+
+    private var headerRow: some View {
+        HStack(spacing: 5) {
+            Text("第 \(turn.displayNumber) 轮")
+                .font(.system(size: 9, weight: .bold))
+                .monospacedDigit()
+                .foregroundStyle(PulsePalette.secondaryText)
+                .padding(.horizontal, 5.5)
+                .padding(.vertical, 1.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(PulsePalette.cardFillStrong)
+                )
+
+            phaseChip(turn.dominantPhase)
+            evidenceBadge(turn.evidenceLevel)
+
+            if turn.isRunning {
+                StatusDot(color: lifecycleColor(.executingTool), size: 5, glowing: true)
+            }
+
+            Spacer(minLength: 4)
+
+            Text("\(durationText) · \(turn.actionCount) 动作")
+                .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(PulsePalette.tertiaryText)
+                .lineLimit(1)
+                .fixedSize()
+
+            narrateButton
+        }
+    }
+
+    private func phaseChip(_ phase: EpisodePhase) -> some View {
+        let tint = phaseColor(phase)
+        return Text(phase.label)
+            .font(.system(size: 8.5, weight: .semibold))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1.5)
+            .background(
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(tint.opacity(0.15))
+            )
+            .fixedSize()
+    }
+
+    private func evidenceBadge(_ level: EvidenceLevel) -> some View {
+        let tint = evidenceColor(level)
+        return HStack(spacing: 3) {
+            Image(systemName: evidenceIcon(level))
+                .font(.system(size: 7.5, weight: .bold))
+            Text(level.badgeLabel)
+                .font(.system(size: 8.5, weight: .semibold))
+        }
+        .foregroundStyle(tint)
+        .padding(.horizontal, 5)
+        .padding(.vertical, 1.5)
+        .background(Capsule(style: .continuous).fill(tint.opacity(0.13)))
+        .fixedSize()
+    }
+
+    private var narrateButton: some View {
+        let episodeId = turn.representativeEpisodeId.isEmpty ? nil : turn.representativeEpisodeId
+        return Button {
+            store.requestDiagnose(
+                sessionId: session.sessionId,
+                episodeId: annotation == nil ? episodeId : nil,
+                turnId: turn.id
+            )
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 7.5, weight: .bold))
+                Text(annotation == nil ? "AI 解读" : "重译")
+                    .font(.system(size: 8.5, weight: .semibold))
+            }
+            .foregroundStyle(PulsePalette.sky)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1.5)
+            .background(Capsule(style: .continuous).fill(PulsePalette.sky.opacity(0.14)))
+            .contentShape(Capsule(style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .help("为这一轮任务补写「阶段标题 / 实质改动 / 关键取舍」")
+    }
+
+    @ViewBuilder
+    private var promptLine: some View {
+        let text = singleLinePrompt(turn.userPrompt)
+        if !text.isEmpty {
+            Text("“\(text)”")
+                .font(.system(size: 9.5))
+                .foregroundStyle(PulsePalette.secondaryText)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var microStepStrip: some View {
+        let steps = renderableSteps
+        let visible = Array(steps.prefix(6))
+        let overflow = steps.count - visible.count
+
+        return HStack(spacing: 4) {
+            ForEach(Array(visible.enumerated()), id: \.offset) { item in
+                microStepChip(item.element)
+                if item.offset < visible.count - 1 {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 6, weight: .bold))
+                        .foregroundStyle(PulsePalette.tertiaryText)
+                }
+            }
+            if overflow > 0 {
+                Text("+\(overflow)")
+                    .font(.system(size: 8, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(PulsePalette.tertiaryText)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(Capsule(style: .continuous).fill(PulsePalette.cardFill))
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func microStepChip(_ step: TurnMicroStep) -> some View {
+        let tint = phaseColor(step.phase)
+        return Text(microStepLabel(step))
+            .font(.system(size: 8.5, weight: .semibold))
+            .monospacedDigit()
+            .foregroundStyle(tint)
+            .padding(.horizontal, 4.5)
+            .padding(.vertical, 1)
+            .background(Capsule(style: .continuous).fill(tint.opacity(0.14)))
+            .fixedSize()
+    }
+
+    private func microStepLabel(_ step: TurnMicroStep) -> String {
+        switch step.phase {
+        case .verifying:
+            if step.verifyFailCount > 0 { return "验证✗ \(step.verifyFailCount)" }
+            if step.verifyPassCount > 0 { return "验证✓ \(step.verifyPassCount)" }
+            return "验证 \(step.actionCount)"
+        case .exploring:
+            return "探索 \(step.actionCount)"
+        case .mutating:
+            return "修改 \(step.actionCount)"
+        case .recovering:
+            return "排错 \(step.actionCount)"
+        }
+    }
+
+    @ViewBuilder
+    private var narrativeBlock: some View {
+        if let annotation {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 5) {
+                    if let title = annotation.stageTitle, !title.isEmpty {
+                        Text(title)
+                            .font(.system(size: 11.5, weight: .bold))
+                            .foregroundStyle(PulsePalette.primaryText)
+                            .lineLimit(2)
+                    }
+                    if annotation.cacheHit == true {
+                        CacheHitCapsule()
+                    }
+                    Spacer(minLength: 0)
+                }
+                if let changed = annotation.whatChanged, !changed.isEmpty {
+                    LabeledLine(
+                        icon: "pencil",
+                        label: "实质改动",
+                        text: changed,
+                        tint: PulsePalette.emerald,
+                        lineLimit: 2
+                    )
+                }
+                if let decision = annotation.decisionNote, !decision.isEmpty {
+                    LabeledLine(
+                        icon: "arrow.triangle.branch",
+                        label: "关键取舍",
+                        text: decision,
+                        tint: PulsePalette.sky,
+                        lineLimit: 2
+                    )
+                }
+            }
+        } else {
+            HStack(alignment: .top, spacing: 5) {
+                Image(systemName: "text.append")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(PulsePalette.tertiaryText)
+                    .padding(.top, 2)
+                Text(turn.toolsSummary)
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(PulsePalette.secondaryText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 0)
+            }
+        }
+    }
+}
+
+/// 旧版 EpisodeCard — 阶段卡片（老版本 daemon 不发 turns 时的优雅回落）。
+struct EpisodeCard: View {
+    let store: PulseStore
+    let session: LiveSessionSnapshot
+    let episode: Episode
+    let ordinal: Int
+
+    @State private var showFiles = false
+
+    private var annotation: SemanticAnnotation? {
+        session.projection.annotation(for: episode.id)
+    }
+
+    private var durationText: String {
+        guard let seconds = episode.durationSeconds else { return "进行中" }
+        return shortDurationText(seconds)
+    }
+
+    private var toolsSummary: String {
+        guard !episode.toolsUsed.isEmpty else { return "本阶段没有工具调用，仅有静默推理。" }
+        let parts = episode.toolsUsed
+            .sorted { lhs, rhs in
+                lhs.value == rhs.value ? lhs.key < rhs.key : lhs.value > rhs.value
+            }
+            .prefix(4)
+            .map { "\($0.key) ×\($0.value)" }
+        return "工具轨迹：" + parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            headerRow
+            annotationBlock
+            if !episode.touchedFiles.isEmpty || !episode.inspectedFiles.isEmpty {
+                LegacyFileListSection(
+                    touchedFiles: episode.touchedFiles,
+                    inspectedFiles: episode.inspectedFiles,
+                    isExpanded: $showFiles
+                )
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(PulsePalette.cardFill)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(PulsePalette.hairline, lineWidth: 1)
+        )
+    }
+
+    private var headerRow: some View {
+        HStack(spacing: 5) {
+            Text(String(format: "T%02d", ordinal))
+                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(PulsePalette.tertiaryText)
+
+            phaseChip
+            evidenceBadge
+
+            Spacer(minLength: 4)
+
+            Text("\(durationText) · \(episode.actionCount) 动作")
+                .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(PulsePalette.tertiaryText)
+                .lineLimit(1)
+                .fixedSize()
+
+            narrateButton
+        }
+    }
+
+    private var phaseChip: some View {
+        let tint = phaseColor(episode.phase)
+        return Text(episode.phase.label)
+            .font(.system(size: 8.5, weight: .semibold))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1.5)
+            .background(
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(tint.opacity(0.15))
+            )
+            .fixedSize()
+    }
+
+    private var evidenceBadge: some View {
+        let tint = evidenceColor(episode.evidenceLevel)
+        return HStack(spacing: 3) {
+            Image(systemName: evidenceIcon(episode.evidenceLevel))
+                .font(.system(size: 7.5, weight: .bold))
+            Text(episode.evidenceLevel.badgeLabel)
+                .font(.system(size: 8.5, weight: .semibold))
+        }
+        .foregroundStyle(tint)
+        .padding(.horizontal, 5)
+        .padding(.vertical, 1.5)
+        .background(Capsule(style: .continuous).fill(tint.opacity(0.13)))
+        .fixedSize()
+    }
+
+    private var narrateButton: some View {
+        Button {
+            store.requestDiagnose(sessionId: session.sessionId, episodeId: episode.id)
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 7.5, weight: .bold))
+                Text(annotation == nil ? "AI 解读" : "重译")
+                    .font(.system(size: 8.5, weight: .semibold))
+            }
+            .foregroundStyle(PulsePalette.sky)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1.5)
+            .background(Capsule(style: .continuous).fill(PulsePalette.sky.opacity(0.14)))
+            .contentShape(Capsule(style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .help("为这个阶段补写「阶段标题 / 实质改动 / 关键取舍」")
+    }
+
+    @ViewBuilder
+    private var annotationBlock: some View {
+        if let annotation {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 5) {
+                    if let title = annotation.stageTitle, !title.isEmpty {
+                        Text(title)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(PulsePalette.primaryText)
+                            .lineLimit(2)
+                    }
+                    if annotation.cacheHit == true {
+                        CacheHitCapsule()
+                    }
+                    Spacer(minLength: 0)
+                }
+                if let changed = annotation.whatChanged, !changed.isEmpty {
+                    LabeledLine(
+                        icon: "pencil",
+                        label: "实质改动",
+                        text: changed,
+                        tint: PulsePalette.emerald
+                    )
+                }
+                if let decision = annotation.decisionNote, !decision.isEmpty {
+                    LabeledLine(
+                        icon: "arrow.triangle.branch",
+                        label: "关键取舍",
+                        text: decision,
+                        tint: PulsePalette.sky
+                    )
+                }
+            }
+        } else {
+            HStack(alignment: .top, spacing: 5) {
+                Image(systemName: "text.append")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(PulsePalette.tertiaryText)
+                    .padding(.top, 2)
+                Text(toolsSummary)
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(PulsePalette.secondaryText)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+            }
+        }
+    }
+}

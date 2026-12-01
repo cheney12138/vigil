@@ -1,0 +1,1150 @@
+import type {
+  ActionFinishedFact,
+  ActionStartedFact,
+  DeliveryReceipt,
+  Episode,
+  EpisodePhase,
+  EvidenceLevel,
+  FactEvent,
+  FileChangeSummary,
+  GuardrailAlert,
+  LifecycleState,
+  PlanStepItem,
+  RuleAlert,
+  SubagentActivity,
+  TimelineStepKind,
+  TimelineStepStatus,
+  TurnMicroStep,
+  TurnProjection,
+  TurnTimelineStep,
+} from './types.js';
+import { cleanPromptText, summarizeAssistantNote } from './prompt-cleaner.js';
+import { isNoiseFilePath } from './code-change-analyzer.js';
+import { evaluateDeliveryReceipt, evaluateRuntimeGuardrails } from './quality-guard.js';
+
+/**
+ * Turn-level roll-up (Layer 2, pure deterministic projection).
+ *
+ * A *turn* is everything the agent did for one user prompt. The episode
+ * projector slices that work into phase episodes; this module folds those
+ * episodes back into a single story so a turn that "mutated, then verified"
+ * reads as `verified_pass` instead of "unverified mutation" — the episode-level
+ * badge only ever sees its own slice of the work, which is exactly the bug a
+ * turn-level verdict fixes.
+ *
+ * Everything here is a pure function of `(episodes, turnPrompts, alerts)`:
+ * no I/O, no clock, no LLM. The `contentHash` is a deterministic FNV-1a
+ * fingerprint of the turn's shape so a local cache can skip duplicate LLM calls.
+ */
+
+const MAX_PROMPT_CHARS = 300;
+const FNV_OFFSET_BASIS = 0x811c9dc5;
+const FNV_PRIME = 0x01000193;
+
+export interface TurnProjectionOptions {
+  /** 每轮最后一条 agent 最终回复（Layer 1 `assistant_note` 原文），用于抽 0 Token 交付摘要。 */
+  readonly turnAssistantNotes?: ReadonlyMap<number, string>;
+  /** 每轮最新 0-Token 进度播报原文（含 `stopReason='tool_use'` 中途播报），用于抽 `liveProgressNote`。 */
+  readonly turnProgressNotes?: ReadonlyMap<number, string>;
+  /** 每轮最新 `update_steps` 检查清单（0-Token）。 */
+  readonly turnPlanSteps?: ReadonlyMap<number, readonly PlanStepItem[]>;
+  /**
+   * 完整 Layer 1 事实账本（append-only）。Turn 投影只读它抽取 0 Token 细节：
+   * 代码增删行数 / 触达符号 / subagent 活动 / 关键节点时间线 / 当前步骤。
+   * 不传则退化为旧行为（只有轮次统计），绝不引入 I/O。
+   */
+  readonly facts?: readonly FactEvent[];
+  /** 项目根目录（用于范围对齐与相对路径格式化，纯字符串处理无 I/O）。 */
+  readonly cwd?: string;
+}
+
+export interface TurnContentHashInput {
+  readonly turnIndex: number;
+  readonly isRunning: boolean;
+  readonly actionCount: number;
+  readonly mutationCount: number;
+  readonly verifyPassCount: number;
+  readonly verifyFailCount: number;
+  readonly probeCount: number;
+  readonly evidenceLevel: EvidenceLevel;
+  readonly activeAlertCount: number;
+  readonly touchedFiles: readonly string[];
+  readonly episodeIds: readonly string[];
+}
+
+function fnv1a32Hex(input: string): string {
+  let hash = FNV_OFFSET_BASIS;
+  for (let index = 0; index < input.length; index += 1) {
+    hash = (hash ^ input.charCodeAt(index)) >>> 0;
+    hash = Math.imul(hash, FNV_PRIME) >>> 0;
+  }
+  return hash.toString(16).padStart(8, '0');
+}
+
+/**
+ * Pure-JS FNV-1a 32-bit fingerprint rendered as 8 hex chars.
+ * Deliberately avoids `node:crypto`: the kernel has zero Node dependencies and
+ * the hash only needs to be stable within a session, not cryptographic.
+ */
+export function computeTurnContentHash(input: TurnContentHashInput): string {
+  const canonical = [
+    `turnIndex=${input.turnIndex}`,
+    `isRunning=${input.isRunning ? 1 : 0}`,
+    `actionCount=${input.actionCount}`,
+    `mutationCount=${input.mutationCount}`,
+    `verifyPassCount=${input.verifyPassCount}`,
+    `verifyFailCount=${input.verifyFailCount}`,
+    `probeCount=${input.probeCount}`,
+    `evidenceLevel=${input.evidenceLevel}`,
+    `activeAlertCount=${input.activeAlertCount}`,
+    `touchedFiles=${input.touchedFiles.join(',')}`,
+    `episodeIds=${input.episodeIds.join(',')}`,
+  ].join('|');
+  return fnv1a32Hex(canonical);
+}
+
+function collapseWhitespace(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * 任意「绝对路径 + 图片扩展名」与英文系统提示词模板的净化都收进 `prompt-cleaner`，
+ * 这样单 Turn 卡片与并行波次 worker 卡片共用同一套口径，绝不把
+ * `You are a focused implementation worker ... Rules: ...` 漏到用户眼前。
+ */
+function truncatePrompt(text: string): string {
+  const collapsed = collapseWhitespace(cleanPromptText(text));
+  return collapsed.length <= MAX_PROMPT_CHARS ? collapsed : collapsed.slice(0, MAX_PROMPT_CHARS);
+}
+
+function addUnique(target: string[], values: readonly string[]): void {
+  for (const value of values) {
+    if (value.length > 0 && !target.includes(value)) {
+      target.push(value);
+    }
+  }
+}
+
+/** An episode closed with nothing observable in it; it never becomes a micro step. */
+function isEmptyShell(episode: Episode): boolean {
+  return episode.actionCount === 0 && episode.endedAt !== undefined;
+}
+
+function lastOf(episodes: readonly Episode[]): Episode | undefined {
+  return episodes.length === 0 ? undefined : episodes[episodes.length - 1];
+}
+
+function lastVerificationFailed(episodes: readonly Episode[]): boolean {
+  for (let index = episodes.length - 1; index >= 0; index -= 1) {
+    const episode = episodes[index];
+    if (episode === undefined) {
+      continue;
+    }
+    if (episode.verifyPassCount + episode.verifyFailCount === 0) {
+      continue;
+    }
+    // The last verification-bearing episode is the newest evidence available;
+    // if it only ever failed, the loop was never actually closed.
+    return episode.verifyFailCount > 0 && episode.verifyPassCount === 0;
+  }
+  return false;
+}
+
+interface TurnTotals {
+  readonly actionCount: number;
+  readonly mutationCount: number;
+  readonly verifyPassCount: number;
+  readonly verifyFailCount: number;
+  readonly probeCount: number;
+}
+
+function sumTotals(episodes: readonly Episode[]): TurnTotals {
+  let actionCount = 0;
+  let mutationCount = 0;
+  let verifyPassCount = 0;
+  let verifyFailCount = 0;
+  let probeCount = 0;
+  for (const episode of episodes) {
+    actionCount += episode.actionCount;
+    mutationCount += episode.mutationCount;
+    verifyPassCount += episode.verifyPassCount;
+    verifyFailCount += episode.verifyFailCount;
+    probeCount += episode.probeCount;
+  }
+  return { actionCount, mutationCount, verifyPassCount, verifyFailCount, probeCount };
+}
+
+function computeDominantPhase(episodes: readonly Episode[], totals: TurnTotals): EpisodePhase {
+  const last = lastOf(episodes);
+  if (totals.mutationCount > 0) {
+    const unrecoveredFail =
+      last !== undefined && last.verifyFailCount > 0 && last.verifyPassCount === 0;
+    if (last !== undefined && last.phase === 'recovering' && unrecoveredFail) {
+      return 'recovering';
+    }
+    return 'mutating';
+  }
+  if (totals.verifyPassCount + totals.verifyFailCount > 0) {
+    return 'verifying';
+  }
+  if (last !== undefined && last.phase === 'recovering') {
+    return 'recovering';
+  }
+  return 'exploring';
+}
+
+/**
+ * Turn-level closure verdict.
+ *
+ * The episode badge answers "did *this slice* have evidence?"; this answers
+ * "did *the whole turn* close the loop?" — mutating in one episode and verifying
+ * in the next is a `verified_pass` turn, and a red-loop alert anywhere in the
+ * turn beats everything else.
+ */
+function computeTurnEvidenceLevel(
+  episodes: readonly Episode[],
+  totals: TurnTotals,
+  activeAlerts: readonly RuleAlert[],
+  deliveryReceipt?: DeliveryReceipt,
+): EvidenceLevel {
+  const hasErrorLoop = activeAlerts.some((alert) => alert.code === 'error_loop');
+  if (
+    hasErrorLoop ||
+    lastVerificationFailed(episodes) ||
+    deliveryReceipt?.verdict === 'failing_exit'
+  ) {
+    return 'failing_loop';
+  }
+  if (deliveryReceipt?.verdict === 'unverified_mutation') {
+    return 'unverified_mutation';
+  }
+  if (totals.verifyPassCount > 0) {
+    return 'verified_pass';
+  }
+  if (totals.probeCount > 0) {
+    return 'runtime_probed';
+  }
+  if (totals.mutationCount > 0) {
+    return 'unverified_mutation';
+  }
+  return 'static_only';
+}
+
+function buildMicroSteps(episodes: readonly Episode[]): TurnMicroStep[] {
+  const steps: TurnMicroStep[] = [];
+  for (const episode of episodes) {
+    if (episode.actionCount === 0) {
+      continue;
+    }
+    const previous = steps.length === 0 ? undefined : steps[steps.length - 1];
+    if (previous !== undefined && previous.phase === episode.phase) {
+      // Adjacent same-phase episodes collapse into one readable step.
+      steps[steps.length - 1] = {
+        phase: previous.phase,
+        actionCount: previous.actionCount + episode.actionCount,
+        verifyPassCount: previous.verifyPassCount + episode.verifyPassCount,
+        verifyFailCount: previous.verifyFailCount + episode.verifyFailCount,
+        mutationCount: previous.mutationCount + episode.mutationCount,
+        probeCount: previous.probeCount + episode.probeCount,
+      };
+      continue;
+    }
+    steps.push({
+      phase: episode.phase,
+      actionCount: episode.actionCount,
+      verifyPassCount: episode.verifyPassCount,
+      verifyFailCount: episode.verifyFailCount,
+      mutationCount: episode.mutationCount,
+      probeCount: episode.probeCount,
+    });
+  }
+  return steps;
+}
+
+// ---------------------------------------------------------------------------
+// 0 Token 细节投影：关键节点时间线 / 符号级代码改动 / subagent 活动
+//
+// 全部只读 Layer 1 事实，纯确定性，无时钟、无 I/O、无 LLM。目标是干掉
+// 「探索 8 > 修改 12」这种零信息量彩虹条，换成「改了哪个文件几行、跑什么命令
+// 报了什么错、派了哪个子任务、现在卡在哪一步」。
+// ---------------------------------------------------------------------------
+
+const MAX_TIMELINE_STEPS = 6;
+const MAX_FILE_SYMBOLS = 6;
+const MAX_DETAIL_CHARS = 88;
+const MAX_TASK_SNIPPET_CHARS = 60;
+const THINKING_STEP_LABEL = '思考与规划中';
+/**
+ * 真正的「思考中」标签：只写进 `currentStepLabel`，**绝不再往时间线里塞一条伪 command 节点**。
+ * 卡片头部已经用 `✨ LLM 思考中 · 17s` 表达了同一件事，再挂一个带终端图标 `[>_]` 的
+ * 「思考与规划中」节点既是重复信息又难看。
+ */
+const THINKING_DEEP_STEP_LABEL = 'LLM 深度思考中';
+const COMPACTING_STEP_LABEL = '压缩上下文中';
+const WAITING_USER_STEP_LABEL = '等待你确认操作';
+/** Pi 异步 subagent 启动回执的特征词：出现即说明子任务还在后台跑。 */
+const ASYNC_LAUNCH_HINT =
+  /(?:^|[\s(（\[])(?:still\s+)?(?:running|started|background|bg)\b|(?:^|\s)id\s*[:：]|\basync\s+subagent\b/iu;
+
+function basenameOfPath(filePath: string): string {
+  const normalized = filePath.trim().replace(/\\/gu, '/');
+  const index = normalized.lastIndexOf('/');
+  const tail = index >= 0 ? normalized.slice(index + 1) : normalized;
+  return tail.length > 0 ? tail : normalized;
+}
+
+function clipText(text: string, max: number): string {
+  const collapsed = text.replace(/\s+/gu, ' ').trim();
+  return collapsed.length <= max ? collapsed : `${collapsed.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
+}
+
+function nonEmptyText(value: string | undefined): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed.length === 0 ? undefined : trimmed;
+}
+
+/** 合并符号名，去重并封顶（同一文件多次编辑不重复屯符号）。 */
+function addSymbols(target: string[], values: readonly string[] | undefined): void {
+  if (values === undefined) {
+    return;
+  }
+  for (const value of values) {
+    const name = value.trim();
+    if (name.length === 0 || target.includes(name)) {
+      continue;
+    }
+    if (target.length >= MAX_FILE_SYMBOLS) {
+      return;
+    }
+    target.push(name);
+  }
+}
+
+/** 精简命令名（`cd x && npm run test -- --foo` -> `npm run test`；`swift test` / `tsc` 原样）。 */
+function commandLabel(started: ActionStartedFact): string {
+  const raw = (started.command ?? '').replace(/\s+/gu, ' ').trim();
+  const lowered = raw.toLowerCase();
+  const pkg = /\b(npm|pnpm|yarn|bun)\s+(run\s+)?([a-z0-9:_-]+)/u.exec(lowered);
+  if (pkg !== null && pkg[1] !== undefined && pkg[3] !== undefined) {
+    return `${pkg[1]} ${pkg[2] === undefined ? '' : 'run '}${pkg[3]}`;
+  }
+  const known: readonly (readonly [RegExp, string])[] = [
+    [/\bswift\s+test\b/u, 'swift test'],
+    [/\bswift\s+build\b/u, 'swift build'],
+    [/\bxcodebuild\b/u, 'xcodebuild'],
+    [/\bvitest\b/u, 'vitest'],
+    [/\btsc\b/u, 'tsc'],
+    [/\bmake\b/u, 'make'],
+    [/\bpytest\b/u, 'pytest'],
+    [/\bgo\s+test\b/u, 'go test'],
+    [/\bcargo\s+test\b/u, 'cargo test'],
+  ];
+  for (const [pattern, label] of known) {
+    if (pattern.test(lowered)) {
+      return label;
+    }
+  }
+  const scriptMatch = /([\w./-]+\.(?:sh|bash|mjs|cjs|js|ts|py|swift))\b/u.exec(raw);
+  if (scriptMatch?.[1] !== undefined) {
+    return basenameOfPath(scriptMatch[1]);
+  }
+  if (raw.length === 0) {
+    return started.tool.trim().length === 0 ? '验证' : started.tool.trim();
+  }
+  const segment = raw.split(/\s*(?:&&|;|\|\|)\s*/u).find((part) => !/^cd\b/u.test(part)) ?? raw;
+  return clipText(segment.split(' ').slice(0, 2).join(' '), 24);
+}
+
+function editStepLabel(targetPath: string, added: number, removed: number): string {
+  const base = `修改 ${basenameOfPath(targetPath)}`;
+  return added + removed > 0 ? `${base} (+${added}/-${removed})` : base;
+}
+
+function isSubagentCall(started: ActionStartedFact): boolean {
+  return (
+    started.subagentName !== undefined ||
+    started.subagentId !== undefined ||
+    started.tool.trim().toLowerCase() === 'subagent'
+  );
+}
+
+function subagentDisplayName(started: ActionStartedFact): string {
+  return (
+    nonEmptyText(started.subagentName) ??
+    nonEmptyText(started.subagentId) ??
+    '并行子任务'
+  );
+}
+
+function isAsyncLaunchDigest(summary: string | undefined): boolean {
+  return summary !== undefined && ASYNC_LAUNCH_HINT.test(summary);
+}
+
+interface ActionPair {
+  readonly started: ActionStartedFact;
+  readonly finished?: ActionFinishedFact;
+}
+
+/** 该 Turn 拥有的全部事实（按 episode.factIds 收集，按 ts 排序）。 */
+function turnFactsOf(
+  episodes: readonly Episode[],
+  factById: ReadonlyMap<string, FactEvent>,
+): FactEvent[] {
+  const seen = new Set<string>();
+  const facts: FactEvent[] = [];
+  for (const episode of episodes) {
+    for (const factId of episode.factIds) {
+      if (seen.has(factId)) {
+        continue;
+      }
+      const fact = factById.get(factId);
+      if (fact === undefined) {
+        continue;
+      }
+      seen.add(factId);
+      facts.push(fact);
+    }
+  }
+  return facts.sort((left, right) => left.ts - right.ts);
+}
+
+/** 按 callId 配对 action_started / action_finished（跨 episode 也能配上）。 */
+function actionPairsOf(
+  facts: readonly FactEvent[],
+  finishedByCallId: ReadonlyMap<string, ActionFinishedFact>,
+): ActionPair[] {
+  const pairs: ActionPair[] = [];
+  for (const fact of facts) {
+    if (fact.kind !== 'action_started') {
+      continue;
+    }
+    const finished = finishedByCallId.get(fact.callId);
+    pairs.push(finished === undefined ? { started: fact } : { started: fact, finished });
+  }
+  return pairs;
+}
+
+/** 是否读过 subagent 产物（读到产物 = 子任务已交付，绝不能还显示「运行中」）。 */
+function artifactReadAt(facts: readonly FactEvent[]): number | undefined {
+  let latest: number | undefined;
+  for (const fact of facts) {
+    if (fact.kind !== 'action_started') {
+      continue;
+    }
+    const target = fact.targetPath ?? fact.command ?? '';
+    if (!/subagent-artifacts/u.test(target)) {
+      continue;
+    }
+    if (latest === undefined || fact.ts > latest) {
+      latest = fact.ts;
+    }
+  }
+  return latest;
+}
+
+/** 按文件聚合 0 Token 代码改动（过滤 /tmp、缓存、截图等噪音路径）。 */
+function buildCodeChanges(pairs: readonly ActionPair[]): FileChangeSummary[] {
+  const byPath = new Map<
+    string,
+    { added: number; removed: number; symbols: string[]; editCount: number }
+  >();
+  for (const pair of pairs) {
+    const { started, finished } = pair;
+    if (started.category !== 'mutate') {
+      continue;
+    }
+    const target = nonEmptyText(started.targetPath);
+    if (target === undefined || isNoiseFilePath(target)) {
+      continue;
+    }
+    let entry = byPath.get(target);
+    if (entry === undefined) {
+      entry = { added: 0, removed: 0, symbols: [], editCount: 0 };
+      byPath.set(target, entry);
+    }
+    let added = Math.max(0, started.addedLines ?? 0);
+    let removed = Math.max(0, started.removedLines ?? 0);
+    if (added === 0 && removed === 0) {
+      // 参数被截断时 action_started 拿不到行数，但 adapter 会从工具输出回填
+      // `diffLines`（正数=净增、负数=净删），别让卡片永远是 `+0 -0`。
+      const diffLines = finished?.diffLines;
+      if (diffLines !== undefined && diffLines !== 0) {
+        if (diffLines > 0) {
+          added = diffLines;
+        } else {
+          removed = -diffLines;
+        }
+      }
+    }
+    entry.added += added;
+    entry.removed += removed;
+    entry.editCount += 1;
+    addSymbols(entry.symbols, started.changedSymbols);
+  }
+  return [...byPath.entries()]
+    .map(([path, entry]) => ({
+      path,
+      addedLines: entry.added,
+      removedLines: entry.removed,
+      symbols: entry.symbols,
+      editCount: entry.editCount,
+    }))
+    .sort((left, right) => {
+      if (right.editCount !== left.editCount) {
+        return right.editCount - left.editCount;
+      }
+      const rightTotal = right.addedLines + right.removedLines;
+      const leftTotal = left.addedLines + left.removedLines;
+      if (rightTotal !== leftTotal) {
+        return rightTotal - leftTotal;
+      }
+      return left.path.localeCompare(right.path);
+    });
+}
+
+/** 内置 subagent 活动（Pi `subagent` 工具）：运行中 / 完成 / 失败 + 起止时间。 */
+function buildSubagents(
+  pairs: readonly ActionPair[],
+  turnRunning: boolean,
+  artifactTs: number | undefined,
+): SubagentActivity[] {
+  const byId = new Map<string, SubagentActivity>();
+  const order: string[] = [];
+  for (const pair of pairs) {
+    const { started, finished } = pair;
+    if (!isSubagentCall(started)) {
+      continue;
+    }
+    const id = nonEmptyText(started.subagentId) ?? started.callId;
+    let status: SubagentActivity['status'];
+    if (finished === undefined) {
+      status = 'running';
+    } else if (finished.isError) {
+      status = 'fail';
+    } else if (isAsyncLaunchDigest(nonEmptyText(finished.outputSummary))) {
+      // 异步启动回执只是「已派出去」，子任务仍在后台跑。
+      status = 'running';
+    } else {
+      status = 'done';
+    }
+    const sawArtifact = artifactTs !== undefined && artifactTs > started.ts;
+    if (status === 'running' && (sawArtifact || !turnRunning)) {
+      // 本轮已结束或已读回产物：绝不留假「进行中」。
+      status = 'done';
+    }
+    const detail =
+      nonEmptyText(finished?.outputSummary) ?? nonEmptyText(finished?.errorSummary);
+    const endedAt = finished?.ts ?? (status !== 'running' && sawArtifact ? artifactTs : undefined);
+    const existing = byId.get(id);
+    if (existing === undefined) {
+      order.push(id);
+      byId.set(id, {
+        id,
+        name: subagentDisplayName(started),
+        taskSnippet: clipText(
+          nonEmptyText(started.subagentTask) ?? subagentDisplayName(started),
+          MAX_TASK_SNIPPET_CHARS,
+        ),
+        status,
+        startedAt: started.ts,
+        ...(endedAt === undefined ? {} : { endedAt }),
+        ...(detail === undefined ? {} : { detail }),
+      });
+      continue;
+    }
+    // 同一 subagentId 的后续动作（status 检查 / 收尾）：保留最早起点，收敛状态。
+    if (existing.status === 'running' && status !== 'running') {
+      byId.set(id, {
+        ...existing,
+        status,
+        ...(endedAt === undefined ? {} : { endedAt }),
+        ...(detail === undefined ? {} : { detail }),
+      });
+    }
+  }
+  return order
+    .map((id) => byId.get(id))
+    .filter((activity): activity is SubagentActivity => activity !== undefined);
+}
+
+interface TimelineDraft {
+  id: string;
+  ts: number;
+  kind: TimelineStepKind;
+  label: string;
+  detail?: string;
+  status: TimelineStepStatus;
+  count?: number;
+  durationMs?: number;
+  /** 相邻同类合并键 */
+  pathKey: string;
+  failFingerprint: string;
+  failSummary: string;
+  added: number;
+  removed: number;
+  symbols: string[];
+}
+
+interface TimelineBuildResult {
+  readonly steps: readonly TurnTimelineStep[];
+  readonly currentStepStartedAt?: number;
+  readonly currentStepLabel?: string;
+}
+
+function newDraft(overrides: Partial<TimelineDraft> & { id: string; ts: number; kind: TimelineStepKind; label: string }): TimelineDraft {
+  return {
+    status: 'ok',
+    pathKey: '',
+    failFingerprint: '',
+    failSummary: '',
+    added: 0,
+    removed: 0,
+    symbols: [],
+    ...overrides,
+  };
+}
+
+function appendEditStep(
+  drafts: TimelineDraft[],
+  started: ActionStartedFact,
+  finished: ActionFinishedFact,
+): void {
+  const target = nonEmptyText(started.targetPath);
+  if (target === undefined || isNoiseFilePath(target)) {
+    return;
+  }
+  let added = Math.max(0, started.addedLines ?? 0);
+  let removed = Math.max(0, started.removedLines ?? 0);
+  if (added === 0 && removed === 0) {
+    // 参数被截断时 adapter 会从工具输出回填 `diffLines`：别在时间线上显示 `+0/-0`。
+    const diffLines = finished.diffLines;
+    if (diffLines !== undefined && diffLines !== 0) {
+      if (diffLines > 0) {
+        added = diffLines;
+      } else {
+        removed = -diffLines;
+      }
+    }
+  }
+  const previous = drafts[drafts.length - 1];
+  if (
+    previous !== undefined &&
+    previous.kind === 'edit' &&
+    previous.pathKey === target &&
+    previous.status === (finished.isError ? 'fail' : 'ok')
+  ) {
+    // 相邻连续修改同一文件：合并计数与行数，避免 10 张「修改 X」刷屏。
+    previous.added += added;
+    previous.removed += removed;
+    previous.count = (previous.count ?? 1) + 1;
+    previous.ts = started.ts;
+    previous.label = editStepLabel(target, previous.added, previous.removed);
+    addSymbols(previous.symbols, started.changedSymbols);
+    previous.detail =
+      previous.symbols.length === 0 ? undefined : previous.symbols.join(', ');
+    return;
+  }
+  const symbols: string[] = [];
+  addSymbols(symbols, started.changedSymbols);
+  drafts.push(
+    newDraft({
+      id: `step-${started.id}`,
+      ts: started.ts,
+      kind: 'edit',
+      label: editStepLabel(target, added, removed),
+      ...(symbols.length === 0 ? {} : { detail: symbols.join(', ') }),
+      status: finished.isError ? 'fail' : 'ok',
+      count: 1,
+      ...(finished.durationMs === undefined ? {} : { durationMs: finished.durationMs }),
+      pathKey: target,
+      added,
+      removed,
+      symbols,
+    }),
+  );
+}
+
+function appendVerifyStep(
+  drafts: TimelineDraft[],
+  started: ActionStartedFact,
+  finished: ActionFinishedFact,
+): void {
+  const status: TimelineStepStatus = finished.isError ? 'fail' : 'ok';
+  const failureFingerprint = status === 'fail' ? (nonEmptyText(finished.errorFingerprint) ?? '') : '';
+  const failureSummary = status === 'fail' ? (nonEmptyText(finished.errorSummary) ?? '') : '';
+  const detail =
+    nonEmptyText(finished.outputSummary) ?? nonEmptyText(finished.errorSummary);
+  const previous = drafts[drafts.length - 1];
+  const sameFailure =
+    previous !== undefined &&
+    previous.kind === 'verify' &&
+    previous.status === 'fail' &&
+    status === 'fail' &&
+    ((failureFingerprint.length > 0 && previous.failFingerprint === failureFingerprint) ||
+      (failureSummary.length > 0 && previous.failSummary === failureSummary));
+  if (previous !== undefined && sameFailure) {
+    // 连续同一个报错：折叠成一条并累加次数（连续第 3 次同样的错）。
+    previous.count = (previous.count ?? 1) + 1;
+    previous.ts = started.ts;
+    if (detail !== undefined) {
+      previous.detail = detail;
+    }
+    if (finished.durationMs !== undefined) {
+      previous.durationMs = finished.durationMs;
+    }
+    return;
+  }
+  drafts.push(
+    newDraft({
+      id: `step-${started.id}`,
+      ts: started.ts,
+      kind: 'verify',
+      label: commandLabel(started),
+      ...(detail === undefined ? {} : { detail }),
+      status,
+      count: 1,
+      ...(finished.durationMs === undefined ? {} : { durationMs: finished.durationMs }),
+      failFingerprint: failureFingerprint,
+      failSummary: failureSummary,
+    }),
+  );
+}
+
+function appendSubagentStep(
+  drafts: TimelineDraft[],
+  started: ActionStartedFact,
+  finished: ActionFinishedFact,
+): void {
+  const detail =
+    nonEmptyText(started.subagentTask) ??
+    nonEmptyText(finished.outputSummary) ??
+    nonEmptyText(finished.errorSummary);
+  drafts.push(
+    newDraft({
+      id: `step-${started.id}`,
+      ts: started.ts,
+      kind: 'subagent',
+      label: `子任务 ${subagentDisplayName(started)}`,
+      ...(detail === undefined ? {} : { detail: clipText(detail, MAX_DETAIL_CHARS) }),
+      status: finished.isError ? 'fail' : 'ok',
+      ...(finished.durationMs === undefined ? {} : { durationMs: finished.durationMs }),
+    }),
+  );
+}
+
+function appendFailedCommandStep(
+  drafts: TimelineDraft[],
+  started: ActionStartedFact,
+  finished: ActionFinishedFact,
+): void {
+  const detail = nonEmptyText(finished.errorSummary) ?? nonEmptyText(finished.outputSummary);
+  drafts.push(
+    newDraft({
+      id: `step-${started.id}`,
+      ts: started.ts,
+      kind: 'command',
+      label: commandLabel(started),
+      ...(detail === undefined ? {} : { detail: clipText(detail, MAX_DETAIL_CHARS) }),
+      status: 'fail',
+      ...(finished.durationMs === undefined ? {} : { durationMs: finished.durationMs }),
+    }),
+  );
+}
+
+function runningStepOf(started: ActionStartedFact): { label: string; kind: TimelineStepKind; detail?: string } {
+  if (isSubagentCall(started)) {
+    const detail = nonEmptyText(started.subagentTask);
+    return {
+      label: `正在等待子任务 ${subagentDisplayName(started)}`,
+      kind: 'subagent',
+      ...(detail === undefined ? {} : { detail: clipText(detail, MAX_DETAIL_CHARS) }),
+    };
+  }
+  const target = nonEmptyText(started.targetPath);
+  switch (started.category) {
+    case 'mutate': {
+      return {
+        label: `正在修改 ${target === undefined ? '文件' : basenameOfPath(target)}`,
+        kind: 'edit',
+      };
+    }
+    case 'verify': {
+      return { label: `正在运行 ${commandLabel(started)}`, kind: 'verify' };
+    }
+    case 'inspect': {
+      return {
+        label: `正在阅读 ${target === undefined ? '文件' : basenameOfPath(target)}`,
+        kind: 'command',
+      };
+    }
+    default: {
+      return {
+        label: `正在执行 ${started.tool.trim().length === 0 ? '工具' : started.tool.trim()}`,
+        kind: 'command',
+      };
+    }
+  }
+}
+
+/**
+ * 高信号关键节点流（最多 6 条，0 Token）：
+ * 只留「改了哪个文件 / 跑了什么验证及真实报错首行 / 派了哪个子任务 / 当前在跑什么」；
+ * 连续同类失败折叠 `count`，相邻同文件编辑折叠行数。
+ */
+function buildTimeline(
+  pairs: readonly ActionPair[],
+  turnRunning: boolean,
+  lastEventTs: number | undefined,
+  lifecycleState: LifecycleState | undefined,
+): TimelineBuildResult {
+  const drafts: TimelineDraft[] = [];
+  let runningPair: ActionPair | undefined;
+
+  for (const pair of pairs) {
+    const { started, finished } = pair;
+    if (finished === undefined) {
+      if (turnRunning) {
+        runningPair = pair;
+      }
+      continue;
+    }
+    if (isSubagentCall(started)) {
+      appendSubagentStep(drafts, started, finished);
+      continue;
+    }
+    if (started.category === 'mutate') {
+      appendEditStep(drafts, started, finished);
+      continue;
+    }
+    if (started.category === 'verify') {
+      appendVerifyStep(drafts, started, finished);
+      continue;
+    }
+    if (finished.isError) {
+      appendFailedCommandStep(drafts, started, finished);
+    }
+    // 纯 inspect（read/grep/ls）默认不进时间线：留着只会把关键节点挤掉。
+  }
+
+  let currentStepStartedAt: number | undefined;
+  let currentStepLabel: string | undefined;
+
+  if (drafts.length === 0) {
+    // 只有探索、没有任何高信号动作时，保留最后一条具体阅读节点，别给空时间线。
+    const lastInspect = [...pairs]
+      .reverse()
+      .find((pair) => pair.started.category === 'inspect' && pair.finished !== undefined);
+    if (lastInspect !== undefined) {
+      const target = nonEmptyText(lastInspect.started.targetPath);
+      drafts.push(
+        newDraft({
+          id: `step-${lastInspect.started.id}`,
+          ts: lastInspect.started.ts,
+          kind: 'command',
+          label: `阅读 ${target === undefined ? '文件' : basenameOfPath(target)}`,
+          status: 'ok',
+        }),
+      );
+    }
+  }
+
+  if (runningPair !== undefined) {
+    const running = runningStepOf(runningPair.started);
+    drafts.push(
+      newDraft({
+        id: `step-running-${runningPair.started.id}`,
+        ts: runningPair.started.ts,
+        kind: running.kind,
+        label: running.label,
+        ...(running.detail === undefined ? {} : { detail: running.detail }),
+        status: 'running',
+      }),
+    );
+    currentStepStartedAt = runningPair.started.ts;
+    currentStepLabel = running.label;
+  } else if (turnRunning && lifecycleState === 'waiting_user') {
+    currentStepStartedAt = lastEventTs;
+    currentStepLabel = WAITING_USER_STEP_LABEL;
+  } else if (turnRunning && lifecycleState === 'compacting') {
+    currentStepStartedAt = lastEventTs;
+    currentStepLabel = COMPACTING_STEP_LABEL;
+  } else if (turnRunning && lastEventTs !== undefined) {
+    currentStepStartedAt = lastEventTs;
+    currentStepLabel = THINKING_DEEP_STEP_LABEL;
+    // 历史兼容：`executing_tool` 却没有在途工具属于事实滞后（日志比 beacon 慢一拍），
+    // 保留旧节点/旧标签形态；真正的思考态（thinking）不再伪造 command 节点。
+    if (lifecycleState === 'executing_tool') {
+      drafts.push(
+        newDraft({
+          id: `step-thinking-${lastEventTs}`,
+          ts: lastEventTs,
+          kind: 'command',
+          label: THINKING_STEP_LABEL,
+          status: 'running',
+        }),
+      );
+      currentStepLabel = THINKING_STEP_LABEL;
+    }
+  }
+
+  const steps: TurnTimelineStep[] = drafts.slice(-MAX_TIMELINE_STEPS).map((draft) => ({
+    id: draft.id,
+    ts: draft.ts,
+    kind: draft.kind,
+    label: draft.label,
+    ...(draft.detail === undefined ? {} : { detail: draft.detail }),
+    status: draft.status,
+    ...(draft.count === undefined || draft.count <= 1 ? {} : { count: draft.count }),
+    ...(draft.durationMs === undefined ? {} : { durationMs: draft.durationMs }),
+  }));
+
+  return {
+    steps,
+    ...(currentStepStartedAt === undefined ? {} : { currentStepStartedAt }),
+    ...(currentStepLabel === undefined ? {} : { currentStepLabel }),
+  };
+}
+
+function mergeToolsUsed(episodes: readonly Episode[]): Readonly<Record<string, number>> {
+  const merged = new Map<string, number>();
+  for (const episode of episodes) {
+    for (const [tool, count] of Object.entries(episode.toolsUsed)) {
+      merged.set(tool, (merged.get(tool) ?? 0) + count);
+    }
+  }
+  return Object.fromEntries(merged);
+}
+
+function representativeEpisodeId(episodes: readonly Episode[], last: Episode): string {
+  for (let index = episodes.length - 1; index >= 0; index -= 1) {
+    const episode = episodes[index];
+    if (episode !== undefined && episode.mutationCount > 0) {
+      return episode.id;
+    }
+  }
+  return last.id;
+}
+
+interface TurnGroup {
+  readonly turnIndex: number;
+  readonly episodes: Episode[];
+}
+
+function groupByTurn(episodes: readonly Episode[]): TurnGroup[] {
+  const byTurn = new Map<number, Episode[]>();
+  for (const episode of episodes) {
+    if (isEmptyShell(episode)) {
+      continue;
+    }
+    const bucket = byTurn.get(episode.turnIndex);
+    if (bucket === undefined) {
+      byTurn.set(episode.turnIndex, [episode]);
+    } else {
+      bucket.push(episode);
+    }
+  }
+  return [...byTurn.entries()]
+    .map(([turnIndex, group]) => ({ turnIndex, episodes: group }))
+    .sort((left, right) => left.turnIndex - right.turnIndex);
+}
+
+function lastTimelineFailSummary(steps: readonly TurnTimelineStep[]): string | undefined {
+  for (let index = steps.length - 1; index >= 0; index -= 1) {
+    const step = steps[index];
+    if (step !== undefined && step.status === 'fail' && step.detail !== undefined && step.detail.trim().length > 0) {
+      return step.detail;
+    }
+  }
+  return undefined;
+}
+
+function buildTurn(
+  group: TurnGroup,
+  turnPrompts: ReadonlyMap<number, string>,
+  alerts: readonly RuleAlert[],
+  sessionSettled: boolean,
+  turnAssistantNotes: ReadonlyMap<number, string> | undefined,
+  turnProgressNotes: ReadonlyMap<number, string> | undefined,
+  turnPlanSteps: ReadonlyMap<number, readonly PlanStepItem[]> | undefined,
+  factById: ReadonlyMap<string, FactEvent>,
+  finishedByCallId: ReadonlyMap<string, ActionFinishedFact>,
+  lifecycleState: LifecycleState | undefined,
+  hasFactsLedger: boolean,
+  cwd: string | undefined,
+): TurnProjection | undefined {
+  const episodes = group.episodes;
+  const last = lastOf(episodes);
+  if (last === undefined) {
+    return undefined;
+  }
+
+  const totals = sumTotals(episodes);
+  const episodeIdSet = new Set(episodes.map((episode) => episode.id));
+  const activeAlerts = alerts.filter(
+    (alert) => !alert.resolved && episodeIdSet.has(alert.episodeId),
+  );
+  const isRunning = !sessionSettled && last.endedAt === undefined;
+  const resolvedEndedAt = isRunning ? undefined : (last.endedAt ?? last.startedAt);
+  const touchedFiles: string[] = [];
+  const inspectedFiles: string[] = [];
+  for (const episode of episodes) {
+    addUnique(touchedFiles, episode.touchedFiles.filter((file) => !isNoiseFilePath(file)));
+    addUnique(inspectedFiles, episode.inspectedFiles.filter((file) => !isNoiseFilePath(file)));
+  }
+  const episodeIds = episodes.map((episode) => episode.id);
+  const rawPrompt = turnPrompts.get(group.turnIndex) ?? '';
+  const note = turnAssistantNotes?.get(group.turnIndex);
+  const assistantSummary = note === undefined ? '' : summarizeAssistantNote(note);
+  const rawProgressNote = turnProgressNotes?.get(group.turnIndex);
+  const liveProgressNote = rawProgressNote === undefined ? '' : summarizeAssistantNote(rawProgressNote);
+  const planSteps = turnPlanSteps?.get(group.turnIndex);
+
+  // --- 0 Token 细节投影（全部来自 Layer 1 事实） -------------------------
+  const turnFacts = turnFactsOf(episodes, factById);
+  const pairs = actionPairsOf(turnFacts, finishedByCallId);
+  const codeChanges = buildCodeChanges(pairs);
+  const subagents = buildSubagents(pairs, isRunning, artifactReadAt(turnFacts));
+  const lastEventTs =
+    turnFacts.length > 0
+      ? turnFacts[turnFacts.length - 1]?.ts
+      : (last.endedAt ?? last.startedAt);
+  const timelineResult = buildTimeline(pairs, isRunning, lastEventTs, lifecycleState);
+
+  const errorLoopAlert = activeAlerts.find((alert) => alert.code === 'error_loop');
+  const hasErrorLoop = errorLoopAlert !== undefined;
+  const hasTurnFacts = hasFactsLedger && (turnFacts.length > 0 || totals.actionCount === 0);
+  const deliveryReceipt = hasTurnFacts
+    ? evaluateDeliveryReceipt({
+        facts: turnFacts,
+        hasErrorLoop,
+        ...(cwd === undefined ? {} : { cwd }),
+      })
+    : undefined;
+  const evidenceLevel = computeTurnEvidenceLevel(episodes, totals, activeAlerts, deliveryReceipt);
+
+  let activeGuardrail: GuardrailAlert | undefined;
+  if (isRunning && hasFactsLedger) {
+    const errorLoopInfo =
+      errorLoopAlert === undefined
+        ? undefined
+        : {
+            count: Math.max(2, Math.round(errorLoopAlert.metricValue)),
+            ...(lastTimelineFailSummary(timelineResult.steps) === undefined
+              ? {}
+              : { errorSummary: lastTimelineFailSummary(timelineResult.steps) }),
+          };
+    const stalledInfo =
+      lifecycleState === 'stalled'
+        ? {
+            ...(timelineResult.currentStepLabel === undefined
+              ? {}
+              : { stepLabel: timelineResult.currentStepLabel }),
+          }
+        : undefined;
+    activeGuardrail = evaluateRuntimeGuardrails({
+      facts: turnFacts,
+      userPrompt: rawPrompt,
+      ...(cwd === undefined ? {} : { cwd }),
+      ...(errorLoopInfo === undefined ? {} : { errorLoopInfo }),
+      ...(stalledInfo === undefined ? {} : { stalledInfo }),
+    });
+  }
+
+  return {
+    id: `turn-${String(group.turnIndex + 1)}`,
+    turnIndex: group.turnIndex,
+    userPrompt: truncatePrompt(rawPrompt),
+    startedAt: episodes[0]?.startedAt ?? last.startedAt,
+    ...(resolvedEndedAt === undefined ? {} : { endedAt: resolvedEndedAt }),
+    isRunning,
+    dominantPhase: computeDominantPhase(episodes, totals),
+    evidenceLevel,
+    microSteps: buildMicroSteps(episodes),
+    episodeIds,
+    representativeEpisodeId: representativeEpisodeId(episodes, last),
+    actionCount: totals.actionCount,
+    mutationCount: totals.mutationCount,
+    verifyPassCount: totals.verifyPassCount,
+    verifyFailCount: totals.verifyFailCount,
+    probeCount: totals.probeCount,
+    toolsUsed: mergeToolsUsed(episodes),
+    touchedFiles,
+    inspectedFiles,
+    activeAlertCount: activeAlerts.length,
+    contentHash: computeTurnContentHash({
+      turnIndex: group.turnIndex,
+      isRunning,
+      actionCount: totals.actionCount,
+      mutationCount: totals.mutationCount,
+      verifyPassCount: totals.verifyPassCount,
+      verifyFailCount: totals.verifyFailCount,
+      probeCount: totals.probeCount,
+      evidenceLevel,
+      activeAlertCount: activeAlerts.length,
+      touchedFiles,
+      episodeIds,
+    }),
+    ...(assistantSummary.length === 0 ? {} : { assistantSummary }),
+    ...(liveProgressNote.length === 0 ? {} : { liveProgressNote }),
+    ...(planSteps === undefined || planSteps.length === 0 ? {} : { planSteps }),
+    ...(timelineResult.steps.length === 0 ? {} : { timeline: timelineResult.steps }),
+    ...(codeChanges.length === 0 ? {} : { codeChanges }),
+    ...(subagents.length === 0 ? {} : { subagents }),
+    ...(timelineResult.currentStepStartedAt === undefined
+      ? {}
+      : { currentStepStartedAt: timelineResult.currentStepStartedAt }),
+    ...(timelineResult.currentStepLabel === undefined
+      ? {}
+      : { currentStepLabel: timelineResult.currentStepLabel }),
+    ...(deliveryReceipt === undefined ? {} : { deliveryReceipt }),
+    ...(activeGuardrail === undefined ? {} : { activeGuardrail }),
+  };
+}
+
+/**
+ * Fold phase episodes into 1-based turn projections, ordered by `turnIndex`.
+ * Empty shells (closed with zero actions) are dropped so the timeline never
+ * shows a turn that did nothing.
+ */
+export function buildTurnProjections(
+  episodes: readonly Episode[],
+  turnPrompts: ReadonlyMap<number, string>,
+  alerts: readonly RuleAlert[],
+  lifecycleState?: LifecycleState,
+  options?: TurnProjectionOptions,
+): TurnProjection[] {
+  const sessionSettled = lifecycleState === 'idle' || lifecycleState === 'aborted';
+  const factById = new Map<string, FactEvent>();
+  const finishedByCallId = new Map<string, ActionFinishedFact>();
+  const hasFactsLedger = options?.facts !== undefined;
+  for (const fact of options?.facts ?? []) {
+    factById.set(fact.id, fact);
+    if (fact.kind === 'action_finished') {
+      finishedByCallId.set(fact.callId, fact);
+    }
+  }
+  const turns: TurnProjection[] = [];
+  for (const group of groupByTurn(episodes)) {
+    const turn = buildTurn(
+      group,
+      turnPrompts,
+      alerts,
+      sessionSettled,
+      options?.turnAssistantNotes,
+      options?.turnProgressNotes,
+      options?.turnPlanSteps,
+      factById,
+      finishedByCallId,
+      lifecycleState,
+      hasFactsLedger,
+      options?.cwd,
+    );
+    if (turn !== undefined) {
+      turns.push(turn);
+    }
+  }
+  return turns;
+}

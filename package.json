@@ -1,0 +1,33 @@
+{
+  "name": "agent-pulse",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Hexagonal real-time observability, declarative policy enforcement, and SmartFlow engineering control plane for coding agents",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build:workspaces": "npm run build -w @agentpulse/policy && npm run build -w @smartflow/core && npm run build -w @smartflow/adapters && npm run build -w @smartflow/cli",
+    "build": "npm run build:workspaces && tsc",
+    "typecheck": "npm run build:workspaces && npm run typecheck --workspaces --if-present && tsc --noEmit",
+    "test:pulse": "vitest run tests",
+    "test:smartflow": "NODE_OPTIONS='--no-warnings' tsx --test packages/smartflow-core/test/*.test.ts packages/smartflow-adapters/test/*.test.ts",
+    "test": "npm run test:pulse && npm run test:smartflow",
+    "check:purity": "! grep -rnE \"from ['\\\"](node:|\\.\\./adapters|\\.\\./app)\" src/domain/ packages/policy/src/ packages/smartflow-core/domain/",
+    "replay": "tsx src/app/cli.ts",
+    "sf": "NODE_OPTIONS='--no-warnings' tsx apps/smartflow-cli/src/index.ts"
+  },
+  "dependencies": {
+    "@agentpulse/policy": "*",
+    "@smartflow/core": "*",
+    "@smartflow/adapters": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.5"
+  }
+}

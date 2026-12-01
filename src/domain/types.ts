@@ -1,0 +1,738 @@
+// ============================================================================
+// Layer 1: Immutable Atomic Facts (Append-only, 100% deterministic)
+// ============================================================================
+
+export type ActionCategory = 'inspect' | 'probe' | 'mutate' | 'verify' | 'other';
+
+export type LifecycleState =
+  | 'idle'
+  | 'thinking'
+  | 'executing_tool'
+  | 'waiting_user'
+  | 'compacting'
+  | 'aborted'
+  | 'stalled';
+
+export interface FactBase {
+  readonly id: string;
+  readonly parentId: string | null;
+  readonly ts: number;
+}
+
+export interface SessionMetaFact extends FactBase {
+  readonly kind: 'session_meta';
+  readonly sessionId: string;
+  readonly cwd: string;
+  readonly agentType: string;
+  readonly parentSession?: string;
+}
+
+export interface UserPromptFact extends FactBase {
+  readonly kind: 'user_prompt';
+  readonly text: string;
+}
+
+export interface AssistantNoteFact extends FactBase {
+  readonly kind: 'assistant_note';
+  readonly text: string;
+  readonly hasThinking: boolean;
+  readonly stopReason?: string;
+  readonly model?: string;
+}
+
+export interface ActionStartedFact extends FactBase {
+  readonly kind: 'action_started';
+  readonly callId: string;
+  readonly tool: string;
+  readonly category: ActionCategory;
+  readonly targetPath?: string;
+  readonly readRange?: string;
+  readonly command?: string;
+  /** Pure 0-token edit stats extracted from edit/write/apply_edits payloads. */
+  readonly addedLines?: number;
+  readonly removedLines?: number;
+  readonly changedSymbols?: readonly string[];
+  /** Pure 0-token subagent metadata (e.g. Pi built-in `subagent` tool). */
+  readonly subagentName?: string;
+  readonly subagentTask?: string;
+  readonly subagentId?: string;
+}
+
+export interface ActionFinishedFact extends FactBase {
+  readonly kind: 'action_finished';
+  readonly callId: string;
+  readonly tool: string;
+  readonly isError: boolean;
+  readonly durationMs?: number;
+  readonly errorSummary?: string;
+  readonly errorFingerprint?: string;
+  readonly diffLines?: number;
+  /** Concise deterministic 1-line digest of verify/build/subagent output (0-Token). */
+  readonly outputSummary?: string;
+}
+
+export interface CompactionFact extends FactBase {
+  readonly kind: 'compaction';
+  readonly tokensBefore?: number;
+  readonly summarySnippet?: string;
+}
+
+export interface BranchSwitchedFact extends FactBase {
+  readonly kind: 'branch_switched';
+  readonly fromId: string;
+  readonly summarySnippet?: string;
+}
+
+export type PlanStepStatus = 'pending' | 'in_progress' | 'done' | 'skipped' | 'failed';
+
+export interface PlanStepItem {
+  readonly title: string;
+  readonly status: PlanStepStatus;
+}
+
+export interface PlanUpdatedFact extends FactBase {
+  readonly kind: 'plan_updated';
+  readonly steps: readonly PlanStepItem[];
+}
+
+export interface LifecycleFact extends FactBase {
+  readonly kind: 'lifecycle';
+  readonly state: LifecycleState;
+  readonly detail?: string;
+}
+
+export type FactEvent =
+  | SessionMetaFact
+  | UserPromptFact
+  | AssistantNoteFact
+  | ActionStartedFact
+  | ActionFinishedFact
+  | CompactionFact
+  | BranchSwitchedFact
+  | PlanUpdatedFact
+  | LifecycleFact;
+
+// ============================================================================
+// Layer 2: Derived Deterministic State (Pure projection from FactEvent[])
+// ============================================================================
+
+export type EpisodePhase = 'exploring' | 'mutating' | 'verifying' | 'recovering';
+
+export type EvidenceLevel =
+  | 'runtime_probed'
+  | 'verified_pass'
+  | 'unverified_mutation'
+  | 'failing_loop'
+  | 'static_only';
+
+export type HealthLevel = 'healthy' | 'watch' | 'alert';
+
+export type RuleAlertCode =
+  | 'unverified_mutation_streak'
+  | 'error_loop'
+  | 'file_churn'
+  | 'scope_drift'
+  | 'duplicate_read';
+
+export interface RuleAlert {
+  readonly id: string;
+  readonly code: RuleAlertCode;
+  readonly severity: 'watch' | 'alert';
+  readonly episodeId: string;
+  readonly title: string;
+  readonly detail: string;
+  readonly factIds: readonly string[];
+  readonly metricValue: number;
+  readonly threshold: number;
+  readonly detectedAt: number;
+  readonly resolved?: boolean;
+}
+
+export interface Episode {
+  readonly id: string;
+  readonly turnIndex: number;
+  readonly phase: EpisodePhase;
+  readonly startedAt: number;
+  readonly endedAt?: number;
+  readonly factIds: readonly string[];
+  readonly actionCount: number;
+  readonly toolsUsed: Readonly<Record<string, number>>;
+  readonly evidenceLevel: EvidenceLevel;
+  readonly touchedFiles: readonly string[];
+  readonly inspectedFiles: readonly string[];
+  readonly probeCount: number;
+  readonly verifyPassCount: number;
+  readonly verifyFailCount: number;
+  readonly mutationCount: number;
+  readonly ruleAlerts: readonly RuleAlert[];
+}
+
+export interface TurnMicroStep {
+  readonly phase: EpisodePhase;
+  readonly actionCount: number;
+  readonly verifyPassCount: number;
+  readonly verifyFailCount: number;
+  readonly mutationCount: number;
+  readonly probeCount: number;
+}
+
+export type TimelineStepKind = 'edit' | 'verify' | 'command' | 'subagent' | 'thinking' | 'alert';
+export type TimelineStepStatus = 'running' | 'ok' | 'fail';
+
+/** 具象关键执行节点（取代无信息的「探索 8 > 修改 12」彩虹计数条，0 Token）。 */
+export interface TurnTimelineStep {
+  readonly id: string;
+  readonly ts: number;
+  readonly kind: TimelineStepKind;
+  readonly label: string;
+  readonly detail?: string;
+  readonly status: TimelineStepStatus;
+  readonly count?: number;
+  readonly durationMs?: number;
+}
+
+/** 单文件 0-Token 代码级改动汇总（增删行数 + 触达的函数/类/结构体符号）。 */
+export interface FileChangeSummary {
+  readonly path: string;
+  readonly addedLines: number;
+  readonly removedLines: number;
+  readonly symbols: readonly string[];
+  readonly editCount: number;
+  /** True when this file or its line delta was reconciled from read-only Git worktree truth. */
+  readonly fromGit?: boolean;
+}
+
+/** 会话内置 subagent 活动（如 Pi 的 `subagent` 工具）。 */
+export interface SubagentActivity {
+  readonly id: string;
+  readonly name: string;
+  readonly taskSnippet: string;
+  readonly status: 'running' | 'done' | 'fail';
+  readonly startedAt: number;
+  readonly endedAt?: number;
+  readonly detail?: string;
+}
+
+export type TechStack = 'ts' | 'swift' | 'python' | 'go' | 'rust' | 'java';
+
+export type DeliveryVerdict =
+  | 'verified_pass'
+  | 'unverified_mutation'
+  | 'failing_exit'
+  | 'read_only';
+
+export interface DeliveryReceipt {
+  readonly verdict: DeliveryVerdict;
+  /** 1-line human Chinese QA summary, e.g. "改 3 文件 · Swift 测试 45/45 通过" or "改 2 文件 · 末次改动后未跑校验" */
+  readonly summary: string;
+  /** Count of mutated non-exempt project source files */
+  readonly mutatedSourceFiles: number;
+  /** Populated ONLY for unverified_mutation / failing_exit: 0-token surgical follow-up prompt */
+  readonly followUpPrompt?: string;
+  /** Stacks mutated in this turn that lacked a matching passing verification after mutation. */
+  readonly uncoveredStacks?: readonly TechStack[];
+  /** Stacks verified by a passing command after the last mutation (for pure Git reconciliation). */
+  readonly verifiedStacks?: readonly (TechStack | 'all')[];
+  /** Raw verify commands that passed after the last mutation (used for declarative delivery contracts). */
+  readonly passedVerifyCommands?: readonly string[];
+  /** Timestamp of the latest passing verify command in this turn (when not superseded by a failure). */
+  readonly lastVerifyPassTs?: number;
+  /** Concise summary of the latest passing verify command (for orchestrator post-verification of workers). */
+  readonly lastVerifyPassSummary?: string;
+  /** True when codeChanges / mutatedSourceFiles were cross-checked against read-only Git worktree truth. */
+  readonly gitReconciled?: boolean;
+  /** Count of declarative repository policy violations (code redlines / missing delivery contracts). */
+  readonly policyViolationCount?: number;
+}
+
+export type GuardrailCode =
+  | 'error_loop'
+  | 'stalled'
+  | 'file_conflict'
+  | 'policy_violation'
+  | 'churn_while_failing'
+  | 'explicit_scope_drift'
+  | 'unverified_burst';
+
+export interface PolicyViolationItem {
+  readonly ruleId: string;
+  readonly kind: 'code' | 'path' | 'contract';
+  readonly severity: 'red' | 'amber';
+  readonly filePath?: string;
+  readonly line?: number;
+  readonly reason: string;
+  readonly fixPrompt: string;
+  readonly assetId?: string;
+}
+
+export interface DeliveryContractGapItem {
+  readonly contractId: string;
+  readonly label: string;
+  readonly missingPatterns: readonly string[];
+  readonly matchedFiles: readonly string[];
+  readonly verifyHint: string;
+  readonly assetId?: string;
+}
+
+/** 0-Token historical solved trap recalled from SmartFlow SQLite trace.db (<2ms). */
+export interface HistoricalTrapMatch {
+  readonly fingerprint: string;
+  readonly projectName: string;
+  readonly solvedAt: number;
+  readonly cmdPrefix: string;
+  readonly errorSnippet: string;
+  readonly fixSummary: string;
+  readonly fixCommand?: string;
+  readonly editedFiles?: readonly string[];
+  readonly suggestionPrompt: string;
+  readonly occurrenceCount: number;
+}
+
+/** Pure data input attaching a recalled historical trap to a workspace's latest wave. */
+export interface WorkspaceHistoricalTrapInput {
+  readonly waveId: string;
+  readonly match: HistoricalTrapMatch;
+}
+
+/** Pure policy evaluation snapshot computed by the adapter for a workspace's latest wave. */
+export interface WorkspacePolicyEvaluation {
+  readonly waveId: string;
+  readonly codeViolations: readonly PolicyViolationItem[];
+  readonly contractGaps: readonly DeliveryContractGapItem[];
+  readonly ruleCount: number;
+}
+
+export interface FileConflictDetail {
+  readonly filePath: string;
+  readonly fileName: string;
+  readonly sessionIds: readonly string[];
+  readonly agentLabels: readonly string[];
+}
+
+export interface GuardrailAlert {
+  readonly code: GuardrailCode;
+  readonly severity: 'red' | 'amber';
+  /** Only red guardrails may pop a 6s collapsed notch ribbon; amber stays quiet inside card + dot */
+  readonly proactiveBanner: boolean;
+  /** Concise human Chinese reason */
+  readonly reason: string;
+  /** Surgical 0-token steering prompt naming exact files/errors */
+  readonly steeringPrompt: string;
+}
+
+export interface TurnProjection {
+  readonly id: string;
+  readonly turnIndex: number;
+  readonly userPrompt: string;
+  readonly startedAt: number;
+  readonly endedAt?: number;
+  readonly isRunning: boolean;
+  readonly dominantPhase: EpisodePhase;
+  readonly evidenceLevel: EvidenceLevel;
+  readonly microSteps: readonly TurnMicroStep[];
+  readonly episodeIds: readonly string[];
+  readonly representativeEpisodeId: string;
+  readonly actionCount: number;
+  readonly mutationCount: number;
+  readonly verifyPassCount: number;
+  readonly verifyFailCount: number;
+  readonly probeCount: number;
+  readonly toolsUsed: Readonly<Record<string, number>>;
+  readonly touchedFiles: readonly string[];
+  readonly inspectedFiles: readonly string[];
+  readonly activeAlertCount: number;
+  /** 纯确定性内容指纹（无 I/O），用于本地磁盘缓存键，避免相同内容重复调 LLM */
+  readonly contentHash: string;
+  /**
+   * 本轮结束时 agent 给用户的最终中文回复，经 `summarizeAssistantNote()` 净化的交付摘要。
+   * 0 Token（alerts_only）模式下单轮卡片的 summary 直接用它，绝不复读 userPrompt。
+   */
+  readonly assistantSummary?: string;
+  /** Latest 0-token mid-turn progress broadcast from the agent (e.g. AGY PLANNER_RESPONSE content alongside tool_calls). */
+  readonly liveProgressNote?: string;
+  /** Latest 0-token checklist steps (e.g. from AGY `update_steps`). */
+  readonly planSteps?: readonly PlanStepItem[];
+  /** High-signal concrete timeline milestones (max ~6, 0-token). */
+  readonly timeline?: readonly TurnTimelineStep[];
+  /** Filtered project source code changes with +added/-removed lines and symbol names (0-token). */
+  readonly codeChanges?: readonly FileChangeSummary[];
+  /** In-session subagent runs (e.g. Pi `subagent` tool). */
+  readonly subagents?: readonly SubagentActivity[];
+  /** Timestamp when the currently executing step/subagent started (for live stuck timer). */
+  readonly currentStepStartedAt?: number;
+  /** Concise human label for the currently executing step/subagent. */
+  readonly currentStepLabel?: string;
+  /** Deterministic 3-second delivery QA receipt (0-Token, post-last-mutation strict verdict). */
+  readonly deliveryReceipt?: DeliveryReceipt;
+  /** Highest-priority active runtime guardrail while running (red/amber tiered). */
+  readonly activeGuardrail?: GuardrailAlert;
+}
+
+export type SteeringDecision = 'observe' | 'intervene';
+
+export interface SteeringGuidance {
+  readonly decision: SteeringDecision;
+  readonly headline: string;
+  readonly detail: string;
+  readonly recommendedAction: string;
+  readonly steeringPrompt?: string;
+  readonly relatedTurnId?: string;
+  readonly relatedEpisodeId?: string;
+  readonly alertCodes: readonly RuleAlertCode[];
+}
+
+export type L2TriggerReason = 'alert_review' | 'episode_closed' | 'manual_request';
+
+export interface L2DiagnosisRequest {
+  readonly sessionId: string;
+  readonly userPrompt: string;
+  readonly episode: Episode;
+  readonly turn?: TurnProjection;
+  readonly recentFacts: readonly FactEvent[];
+  readonly alerts: readonly RuleAlert[];
+  readonly reason: L2TriggerReason;
+}
+
+export interface SessionSummary {
+  readonly totalTurns: number;
+  readonly totalFacts: number;
+  readonly totalActions: number;
+  readonly totalMutations: number;
+  readonly totalVerifies: number;
+  readonly verifyPassCount: number;
+  readonly verifyFailCount: number;
+  readonly probeCount: number;
+  readonly errorCount: number;
+  readonly compactionCount: number;
+  readonly uniqueTouchedFiles: readonly string[];
+  readonly durationMs: number;
+  readonly unverifiedMutationsRemaining: number;
+}
+
+// ============================================================================
+// Layer 3: Probabilistic Semantic Annotations (Optional overlay, never mutates L1/L2)
+// ============================================================================
+
+export type SemanticVerdict =
+  | 'grounded_progress'
+  | 'speculative_guessing'
+  | 'stuck_loop'
+  | 'scope_drift'
+  | 'uncertain';
+
+export type AnnotationVerificationStatus =
+  | 'pending'
+  | 'accepted'
+  | 'rejected_hallucination'
+  | 'degraded_offline';
+
+export interface SemanticAnnotation {
+  readonly id: string;
+  readonly targetEpisodeId: string;
+  readonly targetTurnId?: string;
+  readonly contentHash?: string;
+  readonly cacheHit?: boolean;
+  readonly verdict: SemanticVerdict;
+  readonly confidence: 'high' | 'medium' | 'low';
+  readonly citedFactIds: readonly string[];
+  readonly verificationStatus: AnnotationVerificationStatus;
+  readonly rejectionReason?: string;
+  readonly stageTitle?: string;
+  readonly whatChanged?: string;
+  readonly decisionNote?: string;
+  readonly oneLineSummary: string;
+  readonly steeringPrompt?: string;
+  readonly createdAt: number;
+}
+
+export type GitFileStatus = 'modified' | 'added' | 'deleted' | 'renamed' | 'untracked';
+
+export interface GitFileDelta {
+  readonly path: string;
+  readonly status: GitFileStatus;
+  readonly addedLines: number;
+  readonly removedLines: number;
+}
+
+export interface WorkspaceGroundTruth {
+  readonly cwd: string;
+  readonly isGitRepo: boolean;
+  readonly branch?: string;
+  readonly headCommit?: string;
+  readonly modifiedFiles: readonly string[];
+  readonly untrackedFiles: readonly string[];
+  /** Per-file line deltas from `git diff --numstat` (+ capped line counts for untracked text files). */
+  readonly fileDeltas?: readonly GitFileDelta[];
+  readonly diffStatSummary?: string;
+  readonly capturedAt: number;
+}
+
+/** Pure input pairing a workspace's latest Git snapshot with an optional turn/wave baseline. */
+export interface WorkspaceGitInput {
+  readonly latest: WorkspaceGroundTruth;
+  readonly baseline?: WorkspaceGroundTruth;
+  /** Wave/turn key that `baseline` belongs to; prevents applying baseline deltas to older waves. */
+  readonly baselineWaveKey?: string;
+}
+
+/** Concise read-only Git workspace digest surfaced on WorkspaceSummary (0-Token). */
+export interface WorkspaceGitSummary {
+  readonly branch?: string;
+  readonly dirtyFileCount: number;
+  readonly untrackedCount: number;
+  readonly totalAddedLines: number;
+  readonly totalRemovedLines: number;
+  readonly capturedAt: number;
+}
+
+// ============================================================================
+// Unified Projection & Discovery Models
+// ============================================================================
+
+export interface SessionProjection {
+  readonly sessionId: string;
+  readonly agentType: string;
+  readonly cwd: string;
+  readonly lifecycleState: LifecycleState;
+  readonly health: HealthLevel;
+  readonly currentTurnPrompt: string;
+  readonly episodes: readonly Episode[];
+  readonly turns: readonly TurnProjection[];
+  readonly alerts: readonly RuleAlert[];
+  readonly steeringGuidance?: SteeringGuidance;
+  readonly annotations: readonly SemanticAnnotation[];
+  readonly summary: SessionSummary;
+  readonly pendingL2Triggers: readonly L2DiagnosisRequest[];
+}
+
+// ============================================================================
+// High-Level Human View: WorkWave (Abstract Task Round) & Workspace Grouping
+// ============================================================================
+
+export type WorkWaveMode = 'single_turn' | 'parallel_wave';
+
+export interface WaveWorkerSummary {
+  readonly sessionId: string;
+  readonly agentType: string;
+  /**
+   * 主从协作波次里的角色：`orchestrator` = 派活的主控（Antigravity / Gemini 长会话），
+   * `worker` = 被 hc 派发的短会话子任务。独立运行的会话保持 undefined。
+   */
+  readonly role?: 'orchestrator' | 'worker';
+  readonly roleTitle: string;
+  readonly promptSnippet: string;
+  readonly liveState: LifecycleState;
+  readonly isRunning: boolean;
+  readonly health: HealthLevel;
+  readonly evidenceLevel: EvidenceLevel;
+  readonly turnId?: string;
+  readonly representativeEpisodeId?: string;
+  readonly stageTitle?: string;
+  readonly whatChanged?: string;
+  readonly decisionNote?: string;
+  readonly cacheHit?: boolean;
+  readonly startedAt: number;
+  readonly endedAt?: number;
+  readonly actionCount: number;
+  readonly mutationCount: number;
+  readonly verifyPassCount: number;
+  readonly verifyFailCount: number;
+  readonly microSteps: readonly TurnMicroStep[];
+  readonly touchedFiles: readonly string[];
+  readonly inspectedFiles: readonly string[];
+  readonly steeringGuidance?: SteeringGuidance;
+}
+
+export interface WorkWave {
+  readonly id: string;
+  readonly mode: WorkWaveMode;
+  readonly title: string;
+  readonly summary: string;
+  readonly decisionNote?: string;
+  readonly userPrompt: string;
+  readonly agentTypes: readonly string[];
+  readonly startedAt: number;
+  readonly endedAt?: number;
+  readonly isRunning: boolean;
+  readonly runningWorkerCount: number;
+  readonly totalWorkerCount: number;
+  readonly health: HealthLevel;
+  readonly evidenceLevel: EvidenceLevel;
+  readonly actionCount: number;
+  readonly mutationCount: number;
+  readonly verifyPassCount: number;
+  readonly verifyFailCount: number;
+  readonly touchedFiles: readonly string[];
+  readonly inspectedFiles: readonly string[];
+  /** Primary session/turn metadata for single-turn cards & manual re-diagnose */
+  readonly primarySessionId: string;
+  readonly primaryTurnId?: string;
+  readonly turnNumber?: number;
+  /**
+   * 主从协作波次的主控 agent 类型（如 `antigravity`）。
+   * 外层工作区 / 封面据此优先展示主控品牌，文件夹内部再看每个子任务。
+   */
+  readonly orchestratorAgentType?: string;
+  readonly dominantPhase: EpisodePhase;
+  readonly microSteps: readonly TurnMicroStep[];
+  readonly cacheHit?: boolean;
+  /** Populated for parallel_wave (and 1-element optional detail for single_turn) */
+  readonly workers: readonly WaveWorkerSummary[];
+  readonly steeringGuidance?: SteeringGuidance;
+  /**
+   * 本波次是否已有可用的 AI 叙事（accepted 的 `stageTitle` / `whatChanged`）。
+   * false 时卡片标题/摘要来自确定性事实摘要，前端按钮应显示「AI 解读」而不是「重新解读」。
+   */
+  readonly hasAiNarrative?: boolean;
+  /** High-signal concrete milestone timeline (replaces rainbow micro-step counts). */
+  readonly timeline?: readonly TurnTimelineStep[];
+  /** Merged 0-token symbol-level code change summary (project source files only). */
+  readonly codeChanges?: readonly FileChangeSummary[];
+  /** In-session subagent activities (e.g. Pi `subagent` tool). */
+  readonly subagents?: readonly SubagentActivity[];
+  /** Currently running step start time & label (for live stuck/elapsed timer). */
+  readonly currentStepStartedAt?: number;
+  readonly currentStepLabel?: string;
+  /** Concise 1-line proactive alert reason when stuck, looping, or waiting for user. */
+  readonly activeAlertBanner?: string;
+  /** Latest 0-token mid-turn progress broadcast from the agent (e.g. AGY PLANNER_RESPONSE content alongside tool_calls). */
+  readonly liveProgressNote?: string;
+  /** Latest 0-token checklist steps (e.g. from AGY `update_steps`). */
+  readonly planSteps?: readonly PlanStepItem[];
+  /** Deterministic 3-second delivery QA receipt (0-Token, post-last-mutation strict verdict). */
+  readonly deliveryReceipt?: DeliveryReceipt;
+  /** Highest-priority active runtime guardrail while running (red/amber tiered). */
+  readonly activeGuardrail?: GuardrailAlert;
+  /** Active cross-agent concurrent file mutation conflicts involving this wave (0-Token). */
+  readonly fileConflicts?: readonly FileConflictDetail[];
+  /** Ready-to-paste 0-Token Markdown delivery/PR handoff summary (finished waves with code changes). */
+  readonly handoffSummary?: string;
+  /** Declarative repository policy violations detected on this wave's mutated files (0-Token). */
+  readonly policyViolations?: readonly PolicyViolationItem[];
+  /** Historical solved trap recalled from SmartFlow trace.db when this wave hits a matching error (0-Token). */
+  readonly historicalTrap?: HistoricalTrapMatch;
+}
+
+export interface WorkspaceSummary {
+  readonly id: string;
+  readonly projectName: string;
+  readonly cwd: string;
+  readonly agentTypes: readonly string[];
+  readonly primarySessionId: string;
+  readonly isBusy: boolean;
+  readonly activeWorkerCount: number;
+  readonly totalSessionCount: number;
+  readonly health: HealthLevel;
+  readonly lastActivityAt: number;
+  readonly headline: string;
+  readonly waves: readonly WorkWave[];
+  readonly steeringGuidance?: SteeringGuidance;
+  /** Highest-priority active alert banner across this workspace's live waves. */
+  readonly activeAlertBanner?: string;
+  /** Active cross-agent file conflicts across running tasks/workers in this workspace. */
+  readonly fileConflicts?: readonly FileConflictDetail[];
+  /** 0-Token coordination steering prompt when active file conflicts exist. */
+  readonly activeConflictPrompt?: string;
+  /** Concise read-only Git worktree digest for Git repositories (0-Token). */
+  readonly gitSummary?: WorkspaceGitSummary;
+}
+
+export type NotchDotTone = 'idle' | 'active' | 'watch' | 'alert';
+
+/**
+ * Authoritative collapsed-notch & header-brand display state computed purely in
+ * the domain kernel (Single Source of Truth). The macOS client MUST render this
+ * directly instead of re-deriving busy/bouncing flags from raw sessions.
+ */
+export interface NotchPillState {
+  /** Strictly === (activeTaskCount > 0). Finished/stalled ghosts NEVER bounce. */
+  readonly isBouncing: boolean;
+  /** Authoritative status dot tone for the collapsed notch. */
+  readonly dotTone: NotchDotTone;
+  /** Brand logo to display on collapsed notch & drawer header (e.g. 'antigravity' | 'pi'). */
+  readonly brandAgentType: string;
+  /** Total running tasks/workers across all workspaces (drives ×N badge when > 1 & header status). */
+  readonly activeTaskCount: number;
+  /** Workspace ID represented by the collapsed notch (first busy workspace, else alert, else first). */
+  readonly focusWorkspaceId?: string;
+  /** Total valid workspaces shown in header. */
+  readonly workspaceCount: number;
+}
+
+export type CommandBudgetTier =
+  | 'T0_instant'
+  | 'T1_search'
+  | 'T2_script_net'
+  | 'T3_build_test'
+  | 'T4_daemon_wait';
+
+export type CommandAntiPatternCode =
+  | 'broad_dir_unexcluded_scan'
+  | 'unexcluded_recursive_grep'
+  | 'pipe_head_full_scan'
+  | 'curl_without_timeout'
+  | 'missing_input_stdin_wait'
+  | 'interactive_remote_cmd';
+
+export interface CommandBaselineStats {
+  readonly sampleCount: number;
+  readonly p50Ms: number;
+  readonly p95Ms: number;
+}
+
+export interface CommandSloEvaluation {
+  /** Normalized command key (e.g. 'grep', 'git diff', 'swift build', 'npm run test'). */
+  readonly commandKey: string;
+  readonly tier: CommandBudgetTier;
+  /** True for intentional daemons / explicit long waits (never auto-marked stalled). */
+  readonly exempt: boolean;
+  readonly baseBudgetMs: number;
+  readonly historicalP95Ms?: number;
+  /** Final dynamic timeout threshold in milliseconds. */
+  readonly effectiveTimeoutMs: number;
+  readonly antiPatterns: readonly CommandAntiPatternCode[];
+  /** Optional concise Chinese attribution for why this command is expected to hang/run away. */
+  readonly reasonSummary?: string;
+  /** Targeted Chinese fix suggestion tailored to the detected anti-pattern. */
+  readonly targetedFixHint?: string;
+}
+
+export type ProcessProbeVerdict =
+  | 'waiting_io_or_input'
+  | 'cpu_spin_runaway'
+  | 'active_build_tree'
+  | 'not_found';
+
+export interface ProcessProbeResult {
+  readonly verdict: ProcessProbeVerdict;
+  readonly pid?: number;
+  readonly cpuPercent?: number;
+  readonly state?: string;
+  readonly detail?: string;
+}
+
+export interface StalledCommandDiagnosis {
+  readonly commandKey: string;
+  readonly tier: CommandBudgetTier;
+  readonly elapsedMs: number;
+  readonly expectedP95Ms?: number;
+  readonly effectiveTimeoutMs: number;
+  readonly antiPatterns: readonly CommandAntiPatternCode[];
+  readonly probeVerdict?: ProcessProbeVerdict;
+  readonly probeDetail?: string;
+  /** 1-line human-readable Chinese diagnosis headline for card/banner display. */
+  readonly diagnosisHeadline: string;
+  /** Targeted post-Esc steering prompt tailored to the anti-pattern & probe verdict. */
+  readonly steeringPrompt: string;
+}
+
+export interface DiscoveredSession {
+  readonly sessionId: string;
+  readonly agentType: string;
+  readonly sourcePath: string;
+  readonly cwd: string;
+  readonly modifiedAt: number;
+  readonly sizeBytes: number;
+  readonly estimatedTools?: number;
+  readonly estimatedErrors?: number;
+}

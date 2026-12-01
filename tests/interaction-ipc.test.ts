@@ -1,0 +1,626 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createConnection } from 'node:net';
+import type { Socket } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+import { afterEach, describe, expect, it } from 'vitest';
+
+import { AntigravityLiveTailer } from '../src/adapters/antigravity/live-tailer.js';
+import { UnixSocketClient } from '../src/adapters/ipc/unix-socket-client.js';
+import { UnixSocketServer } from '../src/adapters/ipc/unix-socket-server.js';
+import { LiveDaemon } from '../src/app/live-daemon.js';
+import { SessionEngine } from '../src/domain/index.js';
+import type {
+  InteractionRequest,
+  InteractionResponse,
+  IpcServerMessage,
+  L2DiagnosisRequest,
+  LiveFactsBatch,
+  LiveIngestionPort,
+  SemanticAnnotation,
+  SemanticDiagnoserPort,
+} from '../src/ports/index.js';
+
+/**
+ * 双向交互总线端到端测试（真实临时 Unix Socket + 真实 LiveDaemon）。
+ *
+ * 覆盖三个真实的进程级风险：
+ *  1. 没有灵动岛订阅者时，hook 必须 **零延迟** 回退原生弹窗（绝不干等超时）；
+ *  2. UI 回执必须单播回发起请求的 socket，answers 完整无损；
+ *  3. 任何一条死路（超时 / hook 断连 / Daemon 停机）都必须广播 `interaction_resolved`，
+ *     否则灵动岛上会挂着永远没人能回答的幽灵确认卡。
+ */
+
+const TS = 1_735_000_000_000;
+const CLEANUP: Array<() => Promise<void> | void> = [];
+const TEMP_DIRS: string[] = [];
+
+afterEach(async () => {
+  for (const fn of CLEANUP.splice(0).reverse()) {
+    try {
+      await fn();
+    } catch {
+      /* 清理失败不掩盖真实断言结果 */
+    }
+  }
+  for (const dir of TEMP_DIRS.splice(0)) {
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+// ============================================================================
+// 脚手架
+// ============================================================================
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitFor<T>(
+  probe: () => T | undefined | null | false,
+  label: string,
+  timeoutMs = 4000,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const value = probe();
+    if (value) return value;
+    if (Date.now() > deadline) {
+      throw new Error(`等待「${label}」超时（${timeoutMs}ms）`);
+    }
+    await delay(15);
+  }
+}
+
+async function tempSocketPath(): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'agentpulse-ia-'));
+  TEMP_DIRS.push(dir);
+  return path.join(dir, 'pulse.sock');
+}
+
+class NoopIngestion implements LiveIngestionPort {
+  started = false;
+
+  async start(onBatch: (batch: LiveFactsBatch) => void): Promise<void> {
+    void onBatch;
+    this.started = true;
+  }
+
+  async stop(): Promise<void> {
+    this.started = false;
+  }
+}
+
+class NoopDiagnoser implements SemanticDiagnoserPort {
+  readonly name = 'noop-diagnoser';
+
+  async diagnose(request: L2DiagnosisRequest): Promise<SemanticAnnotation> {
+    return {
+      id: `noop:${request.sessionId}`,
+      targetEpisodeId: request.episode.id,
+      verdict: 'uncertain',
+      confidence: 'low',
+      citedFactIds: [],
+      verificationStatus: 'degraded_offline',
+      oneLineSummary: '本地 stub 未接入模型',
+      createdAt: Date.now(),
+    };
+  }
+}
+
+interface Bus {
+  readonly socketPath: string;
+  readonly daemon: LiveDaemon;
+  readonly server: UnixSocketServer;
+}
+
+async function startBus(ingestion: LiveIngestionPort = new NoopIngestion()): Promise<Bus> {
+  const socketPath = await tempSocketPath();
+  const server = new UnixSocketServer({ socketPath });
+  const daemon = new LiveDaemon({
+    ingestion,
+    ipc: server,
+    diagnoser: new NoopDiagnoser(),
+    createEngine: () => new SessionEngine(),
+    onLog: () => {
+      /* 测试不关心日志 */
+    },
+  });
+  await daemon.start();
+  CLEANUP.push(async () => {
+    await daemon.stop();
+  });
+  return { socketPath, daemon, server };
+}
+
+/** 灵动岛侧（订阅 + 收广播 + 发回执）。 */
+interface UiProbe {
+  readonly client: UnixSocketClient;
+  readonly messages: IpcServerMessage[];
+  send(payload: unknown): void;
+}
+
+async function connectUi(socketPath: string): Promise<UiProbe> {
+  const client = new UnixSocketClient({ socketPath, autoSubscribe: true, reconnect: false });
+  const messages: IpcServerMessage[] = [];
+  client.onMessage((message) => messages.push(message));
+  CLEANUP.push(() => client.close());
+  await client.connect();
+  // 收到 snapshot 说明服务端已经把它登记为订阅者（hasSubscribers 才会是 true）。
+  await waitFor(() => messages.find((message) => message.type === 'snapshot'), 'UI 收到 snapshot');
+  return {
+    client,
+    messages,
+    send: (payload: unknown) => {
+      client.send(payload as never);
+    },
+  };
+}
+
+/** hook / 扩展侧（短连接发完等回执，不订阅）。 */
+class RawHook {
+  readonly messages: IpcServerMessage[] = [];
+  private readonly socket: Socket;
+  private buffer = '';
+
+  private constructor(socket: Socket) {
+    this.socket = socket;
+    socket.on('data', (chunk: Buffer) => this.consume(chunk));
+    socket.on('error', () => {
+      /* 关闭期的 EPIPE 不该让测试炸掉 */
+    });
+  }
+
+  static async connect(socketPath: string): Promise<RawHook> {
+    const socket = createConnection(socketPath);
+    const hook = new RawHook(socket);
+    CLEANUP.push(() => hook.close());
+    await new Promise<void>((resolve, reject) => {
+      socket.once('connect', () => resolve());
+      socket.once('error', (error: Error) => reject(error));
+    });
+    return hook;
+  }
+
+  send(payload: unknown): void {
+    this.socket.write(`${JSON.stringify(payload)}\n`);
+  }
+
+  close(): void {
+    if (!this.socket.destroyed) this.socket.destroy();
+  }
+
+  results(): readonly Extract<IpcServerMessage, { type: 'interaction_result' }>[] {
+    return this.messages.filter(
+      (message): message is Extract<IpcServerMessage, { type: 'interaction_result' }> =>
+        message.type === 'interaction_result',
+    );
+  }
+
+  private consume(chunk: Buffer): void {
+    this.buffer += chunk.toString('utf8');
+    for (;;) {
+      const index = this.buffer.indexOf('\n');
+      if (index < 0) return;
+      const line = this.buffer.slice(0, index).trim();
+      this.buffer = this.buffer.slice(index + 1);
+      if (line.length === 0) continue;
+      try {
+        const parsed = JSON.parse(line) as IpcServerMessage;
+        if (typeof parsed === 'object' && parsed !== null) this.messages.push(parsed);
+      } catch {
+        /* 坏行丢弃 */
+      }
+    }
+  }
+}
+
+function permissionRequest(overrides: Partial<InteractionRequest> = {}): InteractionRequest {
+  return {
+    requestId: 'req-perm-1',
+    kind: 'permission',
+    agentType: 'pi',
+    sessionId: 'sess-1',
+    cwd: '/Users/dev/proj',
+    projectName: 'proj',
+    toolName: 'run_command',
+    command: 'rm -rf dist && npm run build',
+    reason: '需要执行会改动磁盘的命令',
+    createdAt: TS,
+    expiresAt: TS + 120_000,
+    ...overrides,
+  };
+}
+
+function questionRequest(overrides: Partial<InteractionRequest> = {}): InteractionRequest {
+  return {
+    requestId: 'req-q-1',
+    kind: 'question',
+    agentType: 'antigravity',
+    sessionId: 'sess-q',
+    cwd: '/Users/dev/proj',
+    projectName: 'proj',
+    toolName: 'ask_question',
+    createdAt: TS,
+    expiresAt: TS + 120_000,
+    questions: [
+      { question: '要不要顺带升级依赖？', options: ['升级', '保持现状'], isMultiSelect: false },
+      { question: '先验证哪几项？', options: ['typecheck', 'vitest', 'e2e'], isMultiSelect: true },
+    ],
+    ...overrides,
+  };
+}
+
+// ============================================================================
+// 1) 无 UI 订阅者：立刻回退原生弹窗
+// ============================================================================
+
+describe('交互总线 · 无 UI 订阅者', () => {
+  it('interaction_request 零延迟返回 fallback_native（不干等 120s 超时）', async () => {
+    const bus = await startBus();
+    const hook = await RawHook.connect(bus.socketPath);
+
+    const started = Date.now();
+    hook.send({ type: 'interaction_request', request: permissionRequest() });
+    const result = await waitFor(() => hook.results()[0], 'hook 收到 interaction_result', 2000);
+    const elapsed = Date.now() - started;
+
+    expect(result.response.action).toBe('fallback_native');
+    expect(result.response.reason).toBe('no_ui_subscribers');
+    // 立刻返回：绝不能等到 expiresAt（120s）或默认超时。
+    expect(elapsed).toBeLessThan(1000);
+    expect(bus.daemon.getPendingInteractions()).toHaveLength(0);
+  });
+});
+
+// ============================================================================
+// 2) 权限确认：UI 回执单播回 hook
+// ============================================================================
+
+describe('交互总线 · 权限确认往返', () => {
+  it('UI 收到 interaction_prompt，回 allow 后 hook 收到 interaction_result(allow)', async () => {
+    const bus = await startBus();
+    const ui = await connectUi(bus.socketPath);
+    const hook = await RawHook.connect(bus.socketPath);
+
+    hook.send({ type: 'interaction_request', request: permissionRequest() });
+
+    const prompt = await waitFor(
+      () => ui.messages.find((message) => message.type === 'interaction_prompt'),
+      'UI 收到 interaction_prompt',
+    );
+    expect(prompt.type).toBe('interaction_prompt');
+    if (prompt.type === 'interaction_prompt') {
+      expect(prompt.request.requestId).toBe('req-perm-1');
+      expect(prompt.request.command).toContain('npm run build');
+    }
+    // 挂起期间 snapshot 视图里能看到它
+    expect(bus.daemon.getPendingInteractions().map((request) => request.requestId)).toEqual([
+      'req-perm-1',
+    ]);
+
+    ui.send({
+      type: 'interaction_response',
+      response: { requestId: 'req-perm-1', action: 'allow' },
+    });
+
+    const result = await waitFor(() => hook.results()[0], 'hook 收到 interaction_result');
+    expect(result.response.requestId).toBe('req-perm-1');
+    expect(result.response.action).toBe('allow');
+
+    const resolved = await waitFor(
+      () => ui.messages.find((message) => message.type === 'interaction_resolved'),
+      'UI 收到 interaction_resolved',
+    );
+    expect(resolved.type === 'interaction_resolved' ? resolved.requestId : '').toBe('req-perm-1');
+    expect(resolved.type === 'interaction_resolved' ? resolved.action : '').toBe('allow');
+
+    const ack = await waitFor(
+      () => ui.messages.find((message) => message.type === 'ack'),
+      'UI 收到 ack',
+    );
+    expect(ack.type === 'ack' ? ack.ok : false).toBe(true);
+    expect(ack.type === 'ack' ? ack.requestType : '').toBe('interaction_response');
+    expect(bus.daemon.getPendingInteractions()).toHaveLength(0);
+  });
+});
+
+// ============================================================================
+// 3) 提问（多题 / 多选）：answers 完整无损
+// ============================================================================
+
+describe('交互总线 · 提问往返', () => {
+  it('多题单选 + 多选的 answers 逐字段透传给 hook', async () => {
+    const bus = await startBus();
+    const ui = await connectUi(bus.socketPath);
+    const hook = await RawHook.connect(bus.socketPath);
+
+    hook.send({ type: 'interaction_request', request: questionRequest() });
+    const prompt = await waitFor(
+      () => ui.messages.find((message) => message.type === 'interaction_prompt'),
+      'UI 收到 interaction_prompt',
+    );
+    expect(prompt.type === 'interaction_prompt' ? prompt.request.kind : '').toBe('question');
+    expect(prompt.type === 'interaction_prompt' ? prompt.request.questions : []).toHaveLength(2);
+
+    const answers = [
+      { questionIndex: 0, selectedOptions: ['保持现状'], customText: '先不升级' },
+      { questionIndex: 1, selectedOptions: ['typecheck', 'vitest'], skipped: false },
+    ];
+    const response: InteractionResponse = {
+      requestId: 'req-q-1',
+      action: 'answer',
+      answers,
+    };
+    ui.send({ type: 'interaction_response', response });
+
+    const result = await waitFor(() => hook.results()[0], 'hook 收到 interaction_result');
+    expect(result.response.action).toBe('answer');
+    expect(result.response.answers).toEqual(answers);
+  });
+});
+
+// ============================================================================
+// 4) 超时：自动 fallback_native + 广播 interaction_resolved
+// ============================================================================
+
+describe('交互总线 · 超时', () => {
+  it('expiresAt 到期自动回退原生弹窗并清理 UI 上的确认卡', async () => {
+    const bus = await startBus();
+    const ui = await connectUi(bus.socketPath);
+    const hook = await RawHook.connect(bus.socketPath);
+
+    // 服务端把 TTL 夹到 [1s, 300s]，这里给它 1.2s。
+    const expiresAt = Date.now() + 1_200;
+    hook.send({
+      type: 'interaction_request',
+      request: permissionRequest({ requestId: 'req-timeout', createdAt: Date.now(), expiresAt }),
+    });
+
+    await waitFor(
+      () => ui.messages.find((message) => message.type === 'interaction_prompt'),
+      'UI 收到 interaction_prompt',
+    );
+
+    const result = await waitFor(() => hook.results()[0], 'hook 收到超时回退', 5000);
+    expect(result.response.requestId).toBe('req-timeout');
+    expect(result.response.action).toBe('fallback_native');
+    expect(result.response.reason).toBe('timeout');
+
+    const resolved = await waitFor(
+      () => ui.messages.find((message) => message.type === 'interaction_resolved'),
+      'UI 收到 interaction_resolved',
+    );
+    expect(resolved.type === 'interaction_resolved' ? resolved.action : '').toBe(
+      'fallback_native',
+    );
+    expect(bus.daemon.getPendingInteractions()).toHaveLength(0);
+  });
+});
+
+// ============================================================================
+// 5) hook 中途断连：清理 UI 幽灵卡
+// ============================================================================
+
+describe('交互总线 · hook 断连', () => {
+  it('请求 socket 中途断开时广播 interaction_resolved 并清空挂起队列', async () => {
+    const bus = await startBus();
+    const ui = await connectUi(bus.socketPath);
+    const hook = await RawHook.connect(bus.socketPath);
+
+    hook.send({ type: 'interaction_request', request: permissionRequest({ requestId: 'req-drop' }) });
+    await waitFor(
+      () => ui.messages.find((message) => message.type === 'interaction_prompt'),
+      'UI 收到 interaction_prompt',
+    );
+    expect(bus.daemon.getPendingInteractions()).toHaveLength(1);
+
+    hook.close();
+
+    const resolved = await waitFor(
+      () => ui.messages.find((message) => message.type === 'interaction_resolved'),
+      'UI 收到 interaction_resolved',
+    );
+    expect(resolved.type === 'interaction_resolved' ? resolved.requestId : '').toBe('req-drop');
+    expect(resolved.type === 'interaction_resolved' ? resolved.action : '').toBe(
+      'fallback_native',
+    );
+    await waitFor(
+      () => bus.daemon.getPendingInteractions().length === 0,
+      '挂起队列被清空',
+    );
+  });
+});
+
+// ============================================================================
+// 6) Daemon 停机：释放所有挂起请求
+// ============================================================================
+
+describe('交互总线 · Daemon 停机', () => {
+  it('stop() 把所有挂起交互 resolve 为 fallback_native，不留悬置 Promise', async () => {
+    const bus = await startBus();
+    const ui = await connectUi(bus.socketPath);
+    const hook = await RawHook.connect(bus.socketPath);
+
+    hook.send({ type: 'interaction_request', request: permissionRequest({ requestId: 'req-stop' }) });
+    await waitFor(
+      () => ui.messages.find((message) => message.type === 'interaction_prompt'),
+      'UI 收到 interaction_prompt',
+    );
+
+    await bus.daemon.stop();
+
+    const result = await waitFor(() => hook.results()[0], 'hook 收到停机回退', 2000);
+    expect(result.response.requestId).toBe('req-stop');
+    expect(result.response.action).toBe('fallback_native');
+    expect(bus.daemon.getPendingInteractions()).toHaveLength(0);
+  });
+});
+
+// ============================================================================
+// 7) snapshot 携带挂起中的 pendingInteractions
+// ============================================================================
+
+describe('交互总线 · snapshot', () => {
+  it('后连上来的 UI 能从 snapshot 重建未处理的确认卡', async () => {
+    const bus = await startBus();
+    const firstUi = await connectUi(bus.socketPath);
+    const hook = await RawHook.connect(bus.socketPath);
+
+    hook.send({ type: 'interaction_request', request: permissionRequest({ requestId: 'req-snap' }) });
+    await waitFor(
+      () => firstUi.messages.find((message) => message.type === 'interaction_prompt'),
+      'UI 收到 interaction_prompt',
+    );
+
+    const lateUi = await connectUi(bus.socketPath);
+    const snapshot = await waitFor(
+      () => lateUi.messages.find((message) => message.type === 'snapshot'),
+      '新 UI 收到 snapshot',
+    );
+    expect(snapshot.type).toBe('snapshot');
+    if (snapshot.type === 'snapshot') {
+      expect(snapshot.pendingInteractions?.map((request) => request.requestId)).toEqual([
+        'req-snap',
+      ]);
+      expect(snapshot.pendingInteractions?.[0]?.command).toContain('npm run build');
+    }
+
+    // 让挂起项收口，避免 afterEach 里的 stop 与断言互相干扰
+    firstUi.send({
+      type: 'interaction_response',
+      response: { requestId: 'req-snap', action: 'deny' },
+    });
+    await waitFor(() => bus.daemon.getPendingInteractions().length === 0, '挂起队列被清空');
+  });
+});
+
+// ============================================================================
+// 8) AGY ask_question 在途：状态是 waiting_user，不是「调用工具中」
+// ============================================================================
+
+interface TempAgy {
+  readonly root: string;
+  readonly dbPath: string;
+  readonly transcriptPath: string;
+}
+
+async function makeTempAgy(conversationId: string, cwd: string): Promise<TempAgy> {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'agentpulse-agy-'));
+  TEMP_DIRS.push(root);
+  const brainDir = path.join(root, 'brain', conversationId, '.system_generated', 'logs');
+  await mkdir(brainDir, { recursive: true });
+  return {
+    root,
+    dbPath: path.join(root, 'conversation_summaries.db'),
+    transcriptPath: path.join(brainDir, 'transcript.jsonl'),
+  };
+}
+
+function agyTimestamp(date: Date): string {
+  return date.toISOString().replace('T', ' ').replace('Z', '+00:00');
+}
+
+function seedRunningConversation(dbPath: string, conversationId: string, cwd: string): void {
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    CREATE TABLE conversation_summaries (
+      conversation_id text PRIMARY KEY,
+      title text,
+      status text,
+      not_fully_idle numeric,
+      last_modified_time datetime,
+      workspace_uris text,
+      parent_conversation_id text,
+      killed numeric
+    );
+  `);
+  db.prepare(
+    `INSERT INTO conversation_summaries
+     (conversation_id, title, status, not_fully_idle, last_modified_time, workspace_uris, parent_conversation_id, killed)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    conversationId,
+    '交互总线会话',
+    'CASCADE_RUN_STATUS_RUNNING',
+    1,
+    agyTimestamp(new Date()),
+    JSON.stringify([`file://${cwd}`]),
+    '',
+    0,
+  );
+  db.close();
+}
+
+/** AGY 的 args 每个值都被再 JSON 字符串化一次。 */
+function agyArgs(entries: readonly (readonly [string, unknown])[]): Record<string, string> {
+  const args: Record<string, string> = {};
+  for (const [key, value] of entries) {
+    args[key] = JSON.stringify(value);
+  }
+  return args;
+}
+
+describe('AGY 提问状态精度', () => {
+  it('ask_question 在途时 liveState 为 waiting_user，当前步骤是「等待你回答问题」', async () => {
+    const conversationId = 'conv-ask';
+    const cwd = '/Users/dev/ask-proj';
+    const temp = await makeTempAgy(conversationId, cwd);
+    seedRunningConversation(temp.dbPath, conversationId, cwd);
+    await writeFile(
+      temp.transcriptPath,
+      `${[
+        {
+          step_index: 0,
+          source: 'USER_EXPLICIT',
+          type: 'USER_INPUT',
+          status: 'DONE',
+          created_at: new Date(TS).toISOString(),
+          content: '把依赖升级一下',
+        },
+        {
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: new Date(TS + 1_000).toISOString(),
+          content: '',
+          tool_calls: [
+            {
+              name: 'ask_question',
+              args: agyArgs([['Question', '要不要顺带升级 react 依赖？']]),
+            },
+          ],
+        },
+      ]
+        .map((row) => JSON.stringify(row))
+        .join('\n')}\n`,
+    );
+
+    const tailer = new AntigravityLiveTailer({
+      antigravityRoot: temp.root,
+      dbPath: temp.dbPath,
+      // 只靠首次 start() 的 tick，避免定时器带来时序抖动
+      pollIntervalMs: 60_000,
+    });
+    const bus = await startBus(tailer);
+
+    const snapshot = await waitFor(
+      () => bus.daemon.getSnapshots().find((item) => item.sessionId === conversationId),
+      'AGY 会话出现在快照里',
+    );
+    expect(snapshot.liveState).toBe('waiting_user');
+    // 待收尾的 ask_question 不再是「正在执行的工具」
+    expect(snapshot.activeTool?.toolName).toBe('ask_question');
+
+    const workspaces = bus.daemon.getWorkspaces();
+    const wave = workspaces
+      .flatMap((workspace) => workspace.waves)
+      .find((item) => item.primarySessionId === conversationId);
+    expect(wave).toBeDefined();
+    expect(wave?.currentStepLabel).toBe('等待你回答问题');
+    expect(wave?.activeAlertBanner).toBe('等待你确认操作');
+  });
+});

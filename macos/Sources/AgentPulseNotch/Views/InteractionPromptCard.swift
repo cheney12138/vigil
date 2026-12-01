@@ -1,0 +1,809 @@
+import SwiftUI
+
+// ============================================================================
+// InteractionPromptCard — 灵动岛里的「就地交互」卡
+// ----------------------------------------------------------------------------
+// Agent 需要用户确认命令或做单选/多选问答时，直接钉在展开态抽屉顶部就地处理：
+//   - 所有选项文案与命令/原因 100% 完整展示（不截断、不依赖 hover tooltip）；
+//   - 克制深色原生卡片层级（中性底色 + 细描边 + 原生单选圆环/复选框）；
+//   - 多题与多条请求共用右上角紧凑翻页器。
+//
+// macOS 26 渲染红线：本文件严禁使用 `.blur(...)` 与 `.compositingGroup()`；
+// Logo 保持静态（`isProcessing: false`）。
+// ============================================================================
+
+struct InteractionPromptCard: View {
+    let store: PulseStore
+    let requests: [InteractionRequest]
+
+    /// 用户手动翻到的那一条（nil = 用默认排序的第一条）。
+    @State private var selectedRequestId: String?
+
+    // MARK: - 排队口径
+
+    /// 已过期的请求不再展示（僵尸卡片绝不能长期占着岛体）。
+    private var aliveRequests: [InteractionRequest] {
+        requests.filter { !$0.isExpired() }
+    }
+
+    /// 当前选中项目的请求优先（用户正在盯的项目最该先处理），其余按到达顺序排在后面。
+    private var orderedRequests: [InteractionRequest] {
+        let alive = aliveRequests
+        guard let workspace = store.selectedWorkspace else { return alive }
+        let mine = alive.filter { Self.belongs($0, to: workspace) }
+        let others = alive.filter { !Self.belongs($0, to: workspace) }
+        return mine + others
+    }
+
+    private static func belongs(_ request: InteractionRequest, to workspace: WorkspaceSummary) -> Bool {
+        if !request.cwd.isEmpty, request.cwd == workspace.cwd { return true }
+        return request.displayProjectName == workspace.projectName
+    }
+
+    private func resolvedIndex(in list: [InteractionRequest]) -> Int? {
+        guard !list.isEmpty else { return nil }
+        let preferred = selectedRequestId ?? store.focusedInteractionRequestId
+        if let preferred,
+           let index = list.firstIndex(where: { $0.requestId == preferred }) {
+            return index
+        }
+        return 0
+    }
+
+    // MARK: - Body
+
+    var body: some View {
+        let list = orderedRequests
+        if let index = resolvedIndex(in: list) {
+            let request = list[index]
+            InteractionCardBody(
+                store: store,
+                request: request,
+                position: index + 1,
+                total: list.count,
+                onStep: { delta in step(delta, in: list, from: index) }
+            )
+            // 请求切换时整体重置卡内态（选中项 / 补充输入 / 题目游标 / 自适应测量高度）。
+            .id(request.requestId)
+        }
+    }
+
+    private func step(_ delta: Int, in list: [InteractionRequest], from index: Int) {
+        guard !list.isEmpty else { return }
+        let count = list.count
+        let next = ((index + delta) % count + count) % count
+        withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) {
+            selectedRequestId = list[next].requestId
+        }
+    }
+}
+
+// ============================================================================
+// 自适应滚动高度测量 Key（内容短时紧凑贴合，超限时内部滚动并显示滚动条）
+// ============================================================================
+
+private struct InteractionOptionsHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+private struct InteractionCommandHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+// ============================================================================
+// InteractionCardBody — 单条请求的实体卡
+// ============================================================================
+
+private struct InteractionCardBody: View {
+    let store: PulseStore
+    let request: InteractionRequest
+    let position: Int
+    let total: Int
+    let onStep: (Int) -> Void
+
+    /// 当前正在看第几题（多题时才有意义）。
+    @State private var questionIndex = 0
+    /// 单选题：questionIndex → 选中的选项下标。
+    @State private var singleChoices: [Int: Int] = [:]
+    /// 多选题：questionIndex → 选中的选项下标集合。
+    @State private var multiChoices: [Int: Set<Int>] = [:]
+    /// 补充输入：questionIndex → 自定义文本。
+    @State private var customTexts: [Int: String] = [:]
+    /// 被用户显式「跳过」的题号。
+    @State private var skippedQuestions: Set<Int> = []
+    /// 实测选项区与命令区自然内容高度。
+    @State private var optionsContentHeight: CGFloat = 0
+    @State private var commandContentHeight: CGFloat = 0
+
+    private static let optionsMaxHeight: CGFloat = 300
+    private static let commandMaxHeight: CGFloat = 130
+
+    private var questions: [InteractionQuestionItem] { request.questions ?? [] }
+    private var isPermission: Bool { request.kind == .permission }
+
+    private var clampedQuestionIndex: Int {
+        guard !questions.isEmpty else { return 0 }
+        return min(max(0, questionIndex), questions.count - 1)
+    }
+
+    // MARK: - Body
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            header
+
+            if isPermission {
+                permissionSection
+            } else {
+                questionSection
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color.white.opacity(0.06))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(Color.white.opacity(0.14), lineWidth: 1)
+        )
+        .animation(.spring(response: 0.26, dampingFraction: 0.9), value: clampedQuestionIndex)
+    }
+
+    // MARK: - ① 头部（状态点 + 静态 Logo + 项目名 + 状态说明 + 翻页/倒计时/去原窗口）
+
+    private var header: some View {
+        HStack(spacing: 6) {
+            StatusDot(color: PulsePalette.amber, size: 6, glowing: true)
+
+            AgentLogoView(agentType: request.agentType, isProcessing: false, size: 12)
+
+            Text(request.displayProjectName)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(PulsePalette.primaryText)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .layoutPriority(1)
+
+            Text(isPermission ? "· 请求执行命令" : "· 请选择")
+                .font(.system(size: 10, weight: .regular))
+                .foregroundStyle(PulsePalette.secondaryText)
+                .lineLimit(1)
+                .fixedSize()
+
+            Spacer(minLength: 6)
+
+            if !isPermission, questions.count > 1 {
+                questionPager
+            }
+
+            if total > 1 {
+                requestPager
+            }
+
+            if isPermission, request.expiresTimestampMs > 0 {
+                InteractionCountdownText(expiresAtMs: request.expiresTimestampMs)
+            }
+
+            fallbackNativeButton()
+        }
+    }
+
+    private var questionPager: some View {
+        HStack(spacing: 2) {
+            pagerArrow("chevron.left", enabled: clampedQuestionIndex > 0) {
+                stepQuestion(-1)
+            }
+            Text("\(clampedQuestionIndex + 1)/\(questions.count)")
+                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(PulsePalette.secondaryText)
+            pagerArrow("chevron.right", enabled: clampedQuestionIndex < questions.count - 1) {
+                stepQuestion(1)
+            }
+        }
+        .fixedSize()
+    }
+
+    private var requestPager: some View {
+        HStack(spacing: 2) {
+            pagerArrow("chevron.left", enabled: total > 1) { onStep(-1) }
+            Text("\(position)/\(total)")
+                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(PulsePalette.metaText)
+                .fixedSize()
+            pagerArrow("chevron.right", enabled: total > 1) { onStep(1) }
+        }
+        .fixedSize()
+    }
+
+    private func pagerArrow(_ symbol: String, enabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 8, weight: .semibold))
+                .foregroundStyle(enabled ? PulsePalette.secondaryText : PulsePalette.tertiaryText.opacity(0.6))
+                .frame(width: 14, height: 14)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+    }
+
+    private func stepQuestion(_ delta: Int) {
+        guard !questions.isEmpty else { return }
+        let count = questions.count
+        let next = ((clampedQuestionIndex + delta) % count + count) % count
+        withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) {
+            questionIndex = next
+        }
+    }
+
+    // MARK: - ② 权限确认形态
+
+    private var permissionSection: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Text(request.permissionHeadline)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(PulsePalette.primaryText)
+                .lineSpacing(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            commandBlock
+
+            if let reason = cleanText(request.reason) {
+                HStack(alignment: .top, spacing: 5) {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(PulsePalette.secondaryText)
+                        .padding(.top, 2)
+                    Text(reason)
+                        .font(.system(size: 10.5))
+                        .lineSpacing(2)
+                        .foregroundStyle(PulsePalette.secondaryText)
+                        .lineLimit(nil)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+
+            permissionButtons
+        }
+    }
+
+    /// 深色等宽命令块：完整可选择文本，超过 130pt 内部滚动并显示滚动条。
+    private var commandBlock: some View {
+        let command = cleanText(request.command) ?? "（这条请求没有附带命令文本）"
+
+        return ScrollView(.vertical, showsIndicators: true) {
+            Text(command)
+                .font(.system(size: 11, weight: .regular, design: .monospaced))
+                .lineSpacing(2)
+                .foregroundStyle(PulsePalette.primaryText)
+                .textSelection(.enabled)
+                .lineLimit(nil)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .background(
+                    GeometryReader { proxy in
+                        Color.clear.preference(key: InteractionCommandHeightKey.self, value: proxy.size.height)
+                    }
+                )
+        }
+        .frame(height: commandContentHeight > 0 ? min(commandContentHeight, Self.commandMaxHeight) : nil)
+        .frame(maxHeight: Self.commandMaxHeight)
+        .onPreferenceChange(InteractionCommandHeightKey.self) { height in
+            guard height > 0, abs(height - commandContentHeight) >= 0.5 else { return }
+            commandContentHeight = height
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.black.opacity(0.45))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(Color.white.opacity(0.10), lineWidth: 1)
+        )
+    }
+
+    private var permissionButtons: some View {
+        HStack(spacing: 8) {
+            Spacer(minLength: 0)
+
+            InteractionActionButton(
+                title: "拒绝",
+                tint: PulsePalette.coral,
+                style: .outline
+            ) {
+                respond(action: .deny)
+            }
+
+            InteractionActionButton(
+                title: "允许执行",
+                tint: PulsePalette.emerald,
+                style: .filled
+            ) {
+                respond(action: .allow)
+            }
+        }
+    }
+
+    // MARK: - ③ 问答形态
+
+    @ViewBuilder
+    private var questionSection: some View {
+        if questions.isEmpty {
+            noQuestionFallback
+        } else {
+            let index = clampedQuestionIndex
+            let item = questions[index]
+
+            VStack(alignment: .leading, spacing: 9) {
+                Text(cleanText(item.question) ?? "请选择一个选项")
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineSpacing(2)
+                    .foregroundStyle(PulsePalette.primaryText)
+                    .lineLimit(nil)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                optionsList(item: item, questionIndex: index)
+
+                if item.isMultiSelect {
+                    Text(multiSelectionSummary(questionIndex: index))
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(PulsePalette.secondaryText)
+                }
+
+                questionBottomBar(questionIndex: index)
+            }
+        }
+    }
+
+    private var noQuestionFallback: some View {
+        Text("这条请求没有可展示的选项，点击右上角「去原窗口」处理。")
+            .font(.system(size: 10.5))
+            .foregroundStyle(PulsePalette.secondaryText)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func optionsList(item: InteractionQuestionItem, questionIndex: Int) -> some View {
+        ScrollView(.vertical, showsIndicators: true) {
+            VStack(spacing: 6) {
+                ForEach(Array(item.options.enumerated()), id: \.offset) { entry in
+                    optionRow(
+                        raw: entry.element,
+                        optionIndex: entry.offset,
+                        item: item,
+                        questionIndex: questionIndex
+                    )
+                }
+            }
+            .background(
+                GeometryReader { proxy in
+                    Color.clear.preference(key: InteractionOptionsHeightKey.self, value: proxy.size.height)
+                }
+            )
+        }
+        .frame(height: optionsContentHeight > 0 ? min(optionsContentHeight, Self.optionsMaxHeight) : nil)
+        .frame(maxHeight: Self.optionsMaxHeight)
+        .onPreferenceChange(InteractionOptionsHeightKey.self) { height in
+            guard height > 0, abs(height - optionsContentHeight) >= 0.5 else { return }
+            optionsContentHeight = height
+        }
+    }
+
+    private func optionRow(
+        raw: String,
+        optionIndex: Int,
+        item: InteractionQuestionItem,
+        questionIndex: Int
+    ) -> some View {
+        let split = Self.splitRecommendation(raw)
+        let selected = isSelected(optionIndex: optionIndex, item: item, questionIndex: questionIndex)
+
+        return Button {
+            toggle(optionIndex: optionIndex, item: item, questionIndex: questionIndex)
+        } label: {
+            HStack(alignment: .top, spacing: 8) {
+                marker(isSelected: selected, isMultiSelect: item.isMultiSelect)
+                    .padding(.top, 2)
+
+                Text(split.text)
+                    .font(.system(size: 11, weight: selected ? .medium : .regular))
+                    .lineSpacing(2.5)
+                    .foregroundStyle(selected ? PulsePalette.primaryText : PulsePalette.bodyText)
+                    .lineLimit(nil)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                if split.isRecommended {
+                    Text("推荐")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(PulsePalette.secondaryText)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(Color.white.opacity(0.09))
+                        )
+                        .fixedSize()
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(selected ? PulsePalette.sky.opacity(0.14) : Color.white.opacity(0.035))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(
+                        selected ? PulsePalette.sky.opacity(0.5) : Color.white.opacity(0.08),
+                        lineWidth: 1
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func marker(isSelected: Bool, isMultiSelect: Bool) -> some View {
+        if isMultiSelect {
+            RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                .fill(isSelected ? PulsePalette.sky : Color.white.opacity(0.04))
+                .frame(width: 14, height: 14)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                        .stroke(isSelected ? PulsePalette.sky : PulsePalette.secondaryText.opacity(0.5), lineWidth: 1.2)
+                )
+                .overlay(
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(Color.black.opacity(0.88))
+                        .opacity(isSelected ? 1 : 0)
+                )
+        } else {
+            ZStack {
+                Circle()
+                    .fill(isSelected ? PulsePalette.sky.opacity(0.18) : Color.clear)
+                    .frame(width: 14, height: 14)
+                Circle()
+                    .stroke(isSelected ? PulsePalette.sky : PulsePalette.secondaryText.opacity(0.5), lineWidth: 1.25)
+                    .frame(width: 14, height: 14)
+                if isSelected {
+                    Circle()
+                        .fill(PulsePalette.sky)
+                        .frame(width: 6, height: 6)
+                }
+            }
+            .frame(width: 14, height: 14)
+        }
+    }
+
+    /// 底部：补充输入 + [跳过] + [下一题 →] / [提交]
+    private func questionBottomBar(questionIndex: Int) -> some View {
+        let isLast = questionIndex >= questions.count - 1
+        let ready = hasAnswer(questionIndex: questionIndex)
+
+        return HStack(spacing: 8) {
+            TextField("补充说明（可选）…", text: customTextBinding(questionIndex))
+                .textFieldStyle(.plain)
+                .font(.system(size: 10.5))
+                .foregroundStyle(PulsePalette.primaryText)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5.5)
+                .frame(maxWidth: .infinity)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color.black.opacity(0.35))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .stroke(Color.white.opacity(0.10), lineWidth: 1)
+                )
+
+            Button {
+                skipCurrent()
+            } label: {
+                Text("跳过")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(PulsePalette.secondaryText)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 5)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isLast || questions.count == 1 {
+                InteractionActionButton(
+                    title: "提交",
+                    tint: PulsePalette.sky,
+                    style: ready ? .filled : .subtle
+                ) {
+                    submit()
+                }
+            } else {
+                InteractionActionButton(
+                    title: "下一题 →",
+                    tint: PulsePalette.sky,
+                    style: .outline
+                ) {
+                    stepQuestion(1)
+                }
+            }
+        }
+    }
+
+    // MARK: - 共享动作
+
+    /// 一键退让：把这条请求交回原窗口处理。
+    private func fallbackNativeButton() -> some View {
+        Button {
+            respond(action: .fallbackNative)
+        } label: {
+            Text("去原窗口")
+                .font(.system(size: 9.5, weight: .medium))
+                .lineLimit(1)
+                .foregroundStyle(PulsePalette.secondaryText)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.white.opacity(0.06))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(Color.white.opacity(0.12), lineWidth: 1)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .fixedSize()
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func respond(action: InteractionAction) {
+        store.respondToInteraction(
+            InteractionResponse(requestId: request.requestId, action: action)
+        )
+    }
+
+    private func respond(action: InteractionAction, answers: [InteractionAnswer]) {
+        store.respondToInteraction(
+            InteractionResponse(requestId: request.requestId, action: action, answers: answers)
+        )
+    }
+
+    // MARK: - 选择态
+
+    private func isSelected(optionIndex: Int, item: InteractionQuestionItem, questionIndex: Int) -> Bool {
+        if item.isMultiSelect {
+            return (multiChoices[questionIndex] ?? []).contains(optionIndex)
+        }
+        return singleChoices[questionIndex] == optionIndex
+    }
+
+    private func toggle(optionIndex: Int, item: InteractionQuestionItem, questionIndex: Int) {
+        if item.isMultiSelect {
+            var picks = multiChoices[questionIndex] ?? []
+            if picks.contains(optionIndex) {
+                picks.remove(optionIndex)
+            } else {
+                picks.insert(optionIndex)
+            }
+            multiChoices[questionIndex] = picks
+            skippedQuestions.remove(questionIndex)
+            return
+        }
+
+        singleChoices[questionIndex] = optionIndex
+        skippedQuestions.remove(questionIndex)
+        if questions.count > 1, questionIndex < questions.count - 1 {
+            withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) {
+                self.questionIndex = questionIndex + 1
+            }
+        }
+    }
+
+    private func customTextBinding(_ index: Int) -> Binding<String> {
+        Binding(
+            get: { customTexts[index] ?? "" },
+            set: { customTexts[index] = $0 }
+        )
+    }
+
+    private func multiSelectionSummary(questionIndex: Int) -> String {
+        let count = (multiChoices[questionIndex] ?? []).count
+        return count == 0 ? "可勾选多项 · 已选 0 项" : "可勾选多项 · 已选 \(count) 项"
+    }
+
+    private func hasAnswer(questionIndex: Int) -> Bool {
+        guard questions.indices.contains(questionIndex) else { return false }
+        let item = questions[questionIndex]
+        let picked: Bool
+        if item.isMultiSelect {
+            picked = !(multiChoices[questionIndex] ?? []).isEmpty
+        } else {
+            picked = singleChoices[questionIndex] != nil
+        }
+        if picked { return true }
+        return !(customTexts[questionIndex] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// 当前题选中的原始选项文案（回传用后端原字符串，不做推荐前缀剥壳）。
+    private func pickedOptions(questionIndex: Int) -> [String] {
+        guard questions.indices.contains(questionIndex) else { return [] }
+        let item = questions[questionIndex]
+        let indices: [Int]
+        if item.isMultiSelect {
+            indices = (multiChoices[questionIndex] ?? []).sorted()
+        } else if let single = singleChoices[questionIndex] {
+            indices = [single]
+        } else {
+            indices = []
+        }
+        return indices.compactMap { index in
+            guard item.options.indices.contains(index) else { return nil }
+            return item.options[index].trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
+    // MARK: - 提交 / 跳过
+
+    private func skipCurrent() {
+        let index = clampedQuestionIndex
+        skippedQuestions.insert(index)
+        singleChoices[index] = nil
+        multiChoices[index] = nil
+        customTexts[index] = ""
+
+        if index < questions.count - 1 {
+            withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) {
+                questionIndex = index + 1
+            }
+        } else {
+            submit()
+        }
+    }
+
+    private func submit() {
+        var answers: [InteractionAnswer] = []
+        for (index, _) in questions.enumerated() {
+            let picks = pickedOptions(questionIndex: index)
+            let text = (customTexts[index] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let isBlank = picks.isEmpty && text.isEmpty
+            let wasSkipped = skippedQuestions.contains(index) || isBlank
+            answers.append(
+                InteractionAnswer(
+                    questionIndex: index,
+                    selectedOptions: picks,
+                    customText: text.isEmpty ? nil : text,
+                    skipped: wasSkipped ? true : nil
+                )
+            )
+        }
+        respond(action: .answer, answers: answers)
+    }
+
+    // MARK: - 文本辅助
+
+    private func cleanText(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// 自动识别 `(Recommended)` / `(推荐)` 前缀：剥掉前缀文本，另行渲染一枚柔和「推荐」标签。
+    static func splitRecommendation(_ raw: String) -> (text: String, isRecommended: Bool) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ("", false) }
+        let lowered = trimmed.lowercased()
+        let prefixes = ["(recommended)", "[recommended]", "（recommended）", "(推荐)", "（推荐）", "[推荐]"]
+        for prefix in prefixes where lowered.hasPrefix(prefix) {
+            let rest = String(trimmed.dropFirst(prefix.count))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return (rest.isEmpty ? trimmed : rest, true)
+        }
+        return (trimmed, false)
+    }
+}
+
+// ============================================================================
+// 小原语：原生风格操作按钮 / 倒计时
+// ============================================================================
+
+private struct InteractionActionButton: View {
+    enum Style {
+        case filled
+        case outline
+        case subtle
+    }
+
+    let title: String
+    let tint: Color
+    let style: Style
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 10.5, weight: .semibold))
+                .lineLimit(1)
+                .foregroundStyle(foreground)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 5.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(background)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .stroke(stroke, lineWidth: 1)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .fixedSize()
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var foreground: Color {
+        switch style {
+        case .filled: return Color.black.opacity(0.88)
+        case .outline: return tint
+        case .subtle: return tint.opacity(0.75)
+        }
+    }
+
+    private var background: Color {
+        switch style {
+        case .filled: return tint.opacity(0.92)
+        case .outline: return tint.opacity(0.10)
+        case .subtle: return tint.opacity(0.12)
+        }
+    }
+
+    private var stroke: Color {
+        switch style {
+        case .filled: return tint.opacity(0.95)
+        case .outline: return tint.opacity(0.45)
+        case .subtle: return tint.opacity(0.32)
+        }
+    }
+}
+
+/// 每秒刷新一次的实时倒计时（只重绘这一小段，不牵动整张卡）。
+private struct InteractionCountdownText: View {
+    let expiresAtMs: Double
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1.0)) { context in
+            let remaining = Self.remainingSeconds(expiresAtMs: expiresAtMs, now: context.date)
+            Text(remaining > 0 ? "\(remaining)s" : "已超时")
+                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(remaining <= 10 ? PulsePalette.coral : PulsePalette.secondaryText)
+                .lineLimit(1)
+                .fixedSize()
+        }
+    }
+
+    private static func remainingSeconds(expiresAtMs: Double, now: Date) -> Int {
+        let remainingMs = expiresAtMs - now.timeIntervalSince1970 * 1000
+        return max(0, Int((remainingMs / 1000).rounded(.up)))
+    }
+}

@@ -1,0 +1,336 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import {
+  evaluateCodeRules,
+  mergePolicies,
+  parsePolicyJson,
+  type AgentPulsePolicy,
+} from '@agentpulse/policy';
+import { FsPolicyEvaluator } from '../src/adapters/policy/fs-policy-loader.js';
+import { handleAgyPreToolUse } from '../src/app/agy-hook.js';
+import {
+  evaluateDeliveryReceipt,
+  reconcileWaveWithPolicy,
+  type FactEvent,
+  type WorkWave,
+  type WorkspacePolicyEvaluation,
+} from '../src/domain/index.js';
+import type { InteractionRequest, InteractionResponse } from '../src/ports/index.js';
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'agentpulse-policy-'));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir !== undefined) {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+function makeWave(overrides: Partial<WorkWave> = {}): WorkWave {
+  return {
+    id: 'wave-1',
+    mode: 'single_turn',
+    title: '实现策略检查',
+    summary: '改动 1 个文件',
+    userPrompt: '修改 src/domain/foo.ts',
+    agentTypes: ['pi'],
+    startedAt: 1000,
+    isRunning: false,
+    endedAt: 2000,
+    runningWorkerCount: 0,
+    totalWorkerCount: 1,
+    health: 'healthy',
+    evidenceLevel: 'verified_pass',
+    actionCount: 2,
+    mutationCount: 1,
+    verifyPassCount: 1,
+    verifyFailCount: 0,
+    touchedFiles: ['src/domain/foo.ts'],
+    inspectedFiles: [],
+    primarySessionId: 'sess-1',
+    dominantPhase: 'verifying',
+    microSteps: [],
+    workers: [],
+    codeChanges: [
+      {
+        path: 'src/domain/foo.ts',
+        addedLines: 4,
+        removedLines: 1,
+        symbols: ['run'],
+        editCount: 1,
+      },
+    ],
+    deliveryReceipt: {
+      verdict: 'verified_pass',
+      summary: '改 1 文件 · vitest 通过',
+      mutatedSourceFiles: 1,
+      passedVerifyCommands: ['npx vitest run'],
+    },
+    ...overrides,
+  };
+}
+
+describe('declarative policy enforcement', () => {
+  it('parsePolicyJson + mergePolicies 支持仓库覆写、enabled: false 禁用与非法正则跳过', () => {
+    const globalPolicy = parsePolicyJson(
+      JSON.stringify({
+        commandGuards: [
+          { id: 'deny-rm', pattern: '\\brm\\s+-rf\\b', action: 'deny', reason: '禁止强制删除' },
+          { id: 'bad-regex', pattern: '[unclosed', action: 'deny', reason: '非法正则' },
+          { id: 'confirm-deploy', pattern: '\\bdeploy\\b', action: 'confirm', reason: '上线确认' },
+        ],
+        codeRules: [
+          {
+            id: 'no-fs-in-domain',
+            files: ['src/domain/**'],
+            forbidPattern: 'node:fs',
+            severity: 'red',
+            reason: '领域层禁止依赖 node:fs',
+          },
+        ],
+      }),
+    );
+    const repoPolicy = parsePolicyJson(
+      JSON.stringify({
+        commandGuards: [
+          { id: 'deny-rm', pattern: '\\brm\\b', action: 'confirm', reason: '仓库降级为确认' },
+          { id: 'confirm-deploy', pattern: '\\bdeploy\\b', action: 'confirm', reason: '禁用', enabled: false },
+        ],
+      }),
+    );
+
+    expect(globalPolicy.commandGuards.map((r) => r.id)).toEqual(['deny-rm', 'confirm-deploy']);
+    const merged = mergePolicies(globalPolicy, repoPolicy);
+    expect(merged.commandGuards).toHaveLength(1);
+    expect(merged.commandGuards[0]?.action).toBe('confirm');
+    expect(merged.commandGuards[0]?.reason).toBe('仓库降级为确认');
+    expect(merged.codeRules).toHaveLength(1);
+  });
+
+  it('evaluateCodeRules 精确命中 file:line 并跳过注释行', () => {
+    const policy: AgentPulsePolicy = {
+      version: 1,
+      commandGuards: [],
+      deliveryContracts: [],
+      codeRules: [
+        {
+          id: 'no-node-fs',
+          files: ['src/domain/**'],
+          forbidPattern: "from ['\"]node:fs['\"]",
+          ignoreCommentLines: true,
+          severity: 'red',
+          reason: '领域内核严禁引入 node:fs',
+        },
+      ],
+    };
+
+    const hits = evaluateCodeRules(
+      [
+        {
+          path: 'src/domain/pure.ts',
+          content: [
+            "// import { readFileSync } from 'node:fs';",
+            'export const ok = 1;',
+            "import { statSync } from 'node:fs';",
+          ].join('\n'),
+        },
+      ],
+      policy,
+    );
+
+    expect(hits).toHaveLength(1);
+    expect(hits[0]).toMatchObject({
+      ruleId: 'no-node-fs',
+      kind: 'code',
+      severity: 'red',
+      filePath: 'src/domain/pure.ts',
+      line: 3,
+    });
+    expect(hits[0]?.reason).toContain('pure.ts:3');
+  });
+
+  it('handleAgyPreToolUse 对 commandGuards 执行 0ms deny 与 confirm 交互卡片路由', async () => {
+    const policy: AgentPulsePolicy = {
+      version: 1,
+      codeRules: [],
+      deliveryContracts: [],
+      commandGuards: [
+        { id: 'block-push', pattern: '\\bgit\\s+push\\b', action: 'deny', reason: '禁止自动 push' },
+        { id: 'ask-release', pattern: '\\bmcak\\s+release\\b', action: 'confirm', reason: '发版需确认' },
+      ],
+    };
+    const requestInteraction = vi.fn<
+      (req: InteractionRequest, timeoutMs: number) => Promise<InteractionResponse>
+    >(async (req) => ({ requestId: req.requestId, action: 'allow' }));
+
+    const denied = await handleAgyPreToolUse(
+      { toolCall: { name: 'run_command', args: { command: 'git push origin main' } } },
+      { policy, requestInteraction },
+    );
+    expect(denied.decision).toBe('deny');
+    if (denied.decision === 'deny') {
+      expect(denied.reason).toContain('block-push');
+      expect(denied.reason).toContain('禁止自动 push');
+    }
+    expect(requestInteraction).not.toHaveBeenCalled();
+
+    const confirmed = await handleAgyPreToolUse(
+      { toolCall: { name: 'run_command', args: { command: 'mcak release 1.4.0' } } },
+      { policy, requestInteraction },
+    );
+    expect(confirmed.decision).toBe('allow');
+    expect(requestInteraction).toHaveBeenCalledTimes(1);
+    expect(requestInteraction.mock.calls[0]?.[0].reason).toContain('发版需确认');
+  });
+
+  it('reconcileWaveWithPolicy 拦截运行中红线、已结束红线及缺失交付契约', () => {
+    const redEval: WorkspacePolicyEvaluation = {
+      waveId: 'wave-1',
+      ruleCount: 1,
+      contractGaps: [],
+      codeViolations: [
+        {
+          ruleId: 'no-node-fs',
+          kind: 'code',
+          severity: 'red',
+          filePath: 'src/domain/foo.ts',
+          line: 2,
+          reason: '领域层禁止 node:fs（foo.ts:2）',
+          fixPrompt: '移除 src/domain/foo.ts:2 的 node:fs 导入。',
+        },
+      ],
+    };
+
+    const runningReconciled = reconcileWaveWithPolicy(
+      makeWave({ isRunning: true, endedAt: undefined }),
+      redEval,
+    );
+    expect(runningReconciled.health).toBe('alert');
+    expect(runningReconciled.activeGuardrail).toMatchObject({
+      code: 'policy_violation',
+      severity: 'red',
+      proactiveBanner: true,
+    });
+    expect(runningReconciled.activeAlertBanner).toBe('领域层禁止 node:fs（foo.ts:2）');
+
+    const finishedRed = reconcileWaveWithPolicy(makeWave(), redEval);
+    expect(finishedRed.health).toBe('alert');
+    expect(finishedRed.evidenceLevel).toBe('failing_loop');
+    expect(finishedRed.deliveryReceipt?.verdict).toBe('failing_exit');
+    expect(finishedRed.deliveryReceipt?.policyViolationCount).toBe(1);
+    expect(finishedRed.handoffSummary).toContain('带伤停机');
+
+    const contractGapWave = reconcileWaveWithPolicy(makeWave(), {
+      waveId: 'wave-1',
+      ruleCount: 1,
+      codeViolations: [],
+      contractGaps: [
+        {
+          contractId: 'ts-typecheck',
+          label: 'TypeScript 类型检查',
+          missingPatterns: ['typecheck'],
+          matchedFiles: ['src/domain/foo.ts'],
+          verifyHint: 'npm run typecheck',
+        },
+      ],
+    });
+    expect(contractGapWave.health).toBe('watch');
+    expect(contractGapWave.deliveryReceipt?.verdict).toBe('unverified_mutation');
+    expect(contractGapWave.deliveryReceipt?.summary).toContain('缺少项目验收：TypeScript 类型检查');
+    expect(contractGapWave.deliveryReceipt?.followUpPrompt).toContain('npm run typecheck');
+  });
+
+  it('FsPolicyEvaluator + evaluateDeliveryReceipt 端到端检出真实临时仓库中的代码红线与契约缺口', async () => {
+    const repoDir = await makeTempDir();
+    await mkdir(path.join(repoDir, '.agentpulse'), { recursive: true });
+    await mkdir(path.join(repoDir, 'src', 'domain'), { recursive: true });
+    await writeFile(
+      path.join(repoDir, '.agentpulse', 'rules.json'),
+      JSON.stringify({
+        codeRules: [
+          {
+            id: 'domain-pure',
+            files: ['src/domain/**'],
+            forbidPattern: 'node:child_process',
+            severity: 'red',
+            reason: 'domain 严禁 child_process',
+          },
+        ],
+        deliveryContracts: [
+          {
+            id: 'require-purity',
+            whenModified: ['src/domain/**'],
+            requireVerify: ['check:purity'],
+            label: '纯度检查',
+            verifyHint: 'npm run check:purity',
+          },
+        ],
+      }),
+      'utf8',
+    );
+    await writeFile(
+      path.join(repoDir, 'src', 'domain', 'bad.ts'),
+      "import { execSync } from 'node:child_process';\nexport const x = execSync;\n",
+      'utf8',
+    );
+
+    const facts: FactEvent[] = [
+      {
+        id: 'f1',
+        parentId: null,
+        ts: 1000,
+        kind: 'action_started',
+        callId: 'c1',
+        tool: 'write_file',
+        category: 'mutate',
+        targetPath: 'src/domain/bad.ts',
+      },
+      { id: 'f2', parentId: 'f1', ts: 1100, kind: 'action_finished', callId: 'c1', tool: 'write_file', isError: false },
+      {
+        id: 'f3',
+        parentId: 'f2',
+        ts: 1200,
+        kind: 'action_started',
+        callId: 'c2',
+        tool: 'run_command',
+        category: 'verify',
+        command: 'npm run typecheck',
+      },
+      { id: 'f4', parentId: 'f3', ts: 1300, kind: 'action_finished', callId: 'c2', tool: 'run_command', isError: false },
+    ];
+    const receipt = evaluateDeliveryReceipt({ facts, cwd: repoDir });
+    expect(receipt.verdict).toBe('verified_pass');
+    expect(receipt.passedVerifyCommands).toEqual(['npm run typecheck']);
+
+    const evaluator = new FsPolicyEvaluator({
+      globalPolicyPath: path.join(repoDir, 'nonexistent-global.json'),
+    });
+    const wave = makeWave({
+      touchedFiles: ['src/domain/bad.ts'],
+      codeChanges: [{ path: 'src/domain/bad.ts', addedLines: 2, removedLines: 0, symbols: [], editCount: 1 }],
+      deliveryReceipt: receipt,
+    });
+    const evaluation = await evaluator.evaluateWave(repoDir, wave);
+    expect(evaluation).toBeDefined();
+    expect(evaluation?.codeViolations).toHaveLength(1);
+    expect(evaluation?.codeViolations[0]?.ruleId).toBe('domain-pure');
+    expect(evaluation?.contractGaps).toHaveLength(1);
+    expect(evaluation?.contractGaps[0]?.contractId).toBe('require-purity');
+
+    const reconciled = reconcileWaveWithPolicy(wave, evaluation!);
+    expect(reconciled.deliveryReceipt?.verdict).toBe('failing_exit');
+    expect(reconciled.deliveryReceipt?.policyViolationCount).toBe(2);
+  });
+});

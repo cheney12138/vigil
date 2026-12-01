@@ -1,0 +1,27 @@
+{
+  "name": "@smartflow/core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./domain/*": {
+      "types": "./dist/domain/*.d.ts",
+      "default": "./dist/domain/*.js"
+    },
+    "./application/*": {
+      "types": "./dist/application/*.d.ts",
+      "default": "./dist/application/*.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc -p tsconfig.typecheck.json --noEmit",
+    "test": "NODE_OPTIONS='--no-warnings' tsx --test test/*.test.ts"
+  }
+}

@@ -1,0 +1,939 @@
+import { normalizeErrorFingerprint } from './action-classifier.js';
+import type {
+  Episode,
+  FactEvent,
+  HealthLevel,
+  L2DiagnosisRequest,
+  L2TriggerReason,
+  RuleAlert,
+  RuleAlertCode,
+  SemanticAnnotation,
+  TurnProjection,
+} from './types.js';
+
+// ---------------------------------------------------------------------------
+// Thresholds
+// ---------------------------------------------------------------------------
+
+export interface AnomalyThresholds {
+  /** Yellow light: consecutive mutations with zero probe/verify in between. */
+  unverifiedMutationWatch: number;
+  /** Red light: same, but worse. */
+  unverifiedMutationAlert: number;
+  /** Consecutive identical error fingerprints. */
+  errorLoopAlert: number;
+  /** Yellow light: same file rewritten N times without a green verify. */
+  fileChurnWatch: number;
+  /** Red light: same file rewritten N times without a green verify. */
+  fileChurnAlert: number;
+  /** Yellow light: new write directories beyond the exploration focus set. */
+  scopeDriftWatchDirs: number;
+  /** Yellow light: same file/range read N times. */
+  duplicateReadWatch: number;
+}
+
+export const DEFAULT_ANOMALY_THRESHOLDS: AnomalyThresholds = Object.freeze({
+  unverifiedMutationWatch: 6,
+  unverifiedMutationAlert: 12,
+  errorLoopAlert: 3,
+  fileChurnWatch: 6,
+  fileChurnAlert: 10,
+  scopeDriftWatchDirs: 3,
+  duplicateReadWatch: 3,
+});
+
+const SEVERITY_RANK: Readonly<Record<RuleAlert['severity'], number>> = {
+  watch: 1,
+  alert: 2,
+};
+
+const RECENT_FACT_WINDOW = 24;
+const MAX_PENDING_TRIGGERS = 32;
+
+// ---------------------------------------------------------------------------
+// Layer 3 guardrail: verify an LLM annotation against Layer 1 + Layer 2 facts
+// ---------------------------------------------------------------------------
+
+function sameAnnotation(annotation: SemanticAnnotation, patch: Partial<SemanticAnnotation>): SemanticAnnotation {
+  return { ...annotation, ...patch };
+}
+
+/**
+ * Deterministic anti-hallucination guard for probabilistic annotations.
+ *
+ * Never mutates Layer 1/2 — it only labels the annotation itself:
+ *  - `degraded_offline` is passed through untouched (no LLM, no judgment);
+ *  - empty / unknown `citedFactIds` => `rejected_hallucination`;
+ *  - a `grounded_progress` claim on an episode (or, when the annotation targets a
+ *    turn, on the whole turn) with zero verification evidence (no passing verify,
+ *    no runtime probe) => `rejected_hallucination`;
+ *  - otherwise => `accepted`.
+ *
+ * The optional `turns` argument is fully backwards compatible: when omitted (or
+ * when the targeted turn is not present) the episode-level check is used as before.
+ * Turn-level checking is what stops a "mutation in one episode, verification in
+ * the next" turn from being wrongly rejected as hallucinated progress.
+ */
+export function verifyAnnotation(
+  annotation: SemanticAnnotation,
+  factsById: ReadonlyMap<string, FactEvent>,
+  episodes: readonly Episode[],
+  turns?: readonly TurnProjection[],
+): SemanticAnnotation {
+  if (annotation.verificationStatus === 'degraded_offline') {
+    return annotation;
+  }
+
+  const cited = annotation.citedFactIds;
+  if (cited.length === 0) {
+    return sameAnnotation(annotation, {
+      verificationStatus: 'rejected_hallucination',
+      rejectionReason: '批注未引用任何 FactEvent ID，无法回溯证据。',
+    });
+  }
+
+  const unknown = cited.filter((factId) => !factsById.has(factId));
+  if (unknown.length > 0) {
+    return sameAnnotation(annotation, {
+      verificationStatus: 'rejected_hallucination',
+      rejectionReason: `批注引用了不存在的 FactEvent：${unknown.slice(0, 3).join(', ')}。`,
+    });
+  }
+
+  if (annotation.verdict === 'grounded_progress') {
+    const turn =
+      annotation.targetTurnId === undefined || turns === undefined
+        ? undefined
+        : turns.find((candidate) => candidate.id === annotation.targetTurnId);
+    if (turn !== undefined) {
+      // Turn-level verdict: the loop may have been closed by a *later* episode of
+      // the same turn, so judge the whole turn, not just the representative episode.
+      const turnMutatedWithoutEvidence =
+        turn.mutationCount > 0 && turn.verifyPassCount === 0 && turn.probeCount === 0;
+      if (turnMutatedWithoutEvidence) {
+        return sameAnnotation(annotation, {
+          verificationStatus: 'rejected_hallucination',
+          rejectionReason: `轮次 ${turn.id} 有 ${turn.mutationCount} 次修改但零验证通过、零运行时探测，无法支撑 grounded_progress。`,
+        });
+      }
+    } else {
+      const episode = episodes.find((candidate) => candidate.id === annotation.targetEpisodeId);
+      if (episode !== undefined) {
+        const mutatedWithoutEvidence =
+          episode.mutationCount > 0 && episode.verifyPassCount === 0 && episode.probeCount === 0;
+        if (mutatedWithoutEvidence) {
+          return sameAnnotation(annotation, {
+            verificationStatus: 'rejected_hallucination',
+            rejectionReason: `Episode ${episode.id} 有 ${episode.mutationCount} 次修改但零验证通过、零运行时探测，无法支撑 grounded_progress。`,
+          });
+        }
+      }
+    }
+  }
+
+  return sameAnnotation(annotation, {
+    verificationStatus: 'accepted',
+    rejectionReason: undefined,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// L1 rule evaluation
+// ---------------------------------------------------------------------------
+
+interface AlertDraft {
+  readonly code: RuleAlertCode;
+  readonly severity: RuleAlert['severity'];
+  readonly episodeId: string;
+  readonly title: string;
+  readonly detail: string;
+  readonly factIds: readonly string[];
+  readonly metricValue: number;
+  readonly threshold: number;
+  readonly detectedAt: number;
+  readonly resolved?: boolean;
+}
+
+export interface AnomalyEvaluationInput {
+  readonly sessionId: string;
+  readonly userPrompt: string;
+  readonly facts: readonly FactEvent[];
+  readonly episodes: readonly Episode[];
+  readonly now?: number;
+}
+
+export interface AnomalyEvaluationResult {
+  readonly alerts: readonly RuleAlert[];
+  readonly health: HealthLevel;
+  readonly triggers: readonly L2DiagnosisRequest[];
+}
+
+export interface AnomalyEngineOptions {
+  readonly thresholds?: Partial<AnomalyThresholds>;
+}
+
+/**
+ * An L2 request is stored as a *spec* and materialized on read, so the payload
+ * always reflects the final ledger state regardless of ingestion order
+ * (batch replay vs incremental streaming).
+ */
+interface PendingTriggerSpec {
+  readonly key: string;
+  readonly reason: L2TriggerReason;
+  readonly episodeId: string;
+}
+
+function dirnameOf(filePath: string): string {
+  const normalized = filePath.replace(/\\/g, '/');
+  const index = normalized.lastIndexOf('/');
+  if (index <= 0) {
+    return index === 0 ? '/' : '.';
+  }
+  return normalized.slice(0, index);
+}
+
+function alertKey(code: RuleAlertCode, episodeId: string): string {
+  return `${code}:${episodeId}`;
+}
+
+function healthOf(alerts: readonly RuleAlert[]): HealthLevel {
+  let health: HealthLevel = 'healthy';
+  for (const alert of alerts) {
+    if (alert.resolved) {
+      continue;
+    }
+    if (alert.severity === 'alert') {
+      return 'alert';
+    }
+    health = 'watch';
+  }
+  return health;
+}
+
+function isBenignSearchExit(tool: string, category: string | undefined, summary: string | undefined): boolean {
+  if (category !== 'inspect' && tool !== 'grep') {
+    return false;
+  }
+  const text = (summary ?? '').trim();
+  if (text.length === 0) {
+    return true;
+  }
+  if (/^\(no output\)\s*command exited with code 1$/i.test(text)) {
+    return true;
+  }
+  if (/\*\*\s*build succeeded\s*\*\*/i.test(text) && !/\berror:/i.test(text)) {
+    return true;
+  }
+  return false;
+}
+
+function extractCommandDirs(command: string | undefined): string[] {
+  if (!command) {
+    return [];
+  }
+  const dirs: string[] = [];
+  const tokenRegex = /(?:^|[\s"'=])((?:\/|\.{1,2}\/)?[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+)/g;
+  let match: RegExpExecArray | null;
+  while ((match = tokenRegex.exec(command)) !== null) {
+    const token = match[1];
+    if (!token || token.startsWith('http://') || token.startsWith('https://')) {
+      continue;
+    }
+    const clean = token.replace(/['"`),;:]+$/g, '');
+    if (clean.length === 0) {
+      continue;
+    }
+    dirs.push(clean);
+    dirs.push(dirnameOf(clean));
+  }
+  return dirs;
+}
+
+function isExemptDriftDir(dir: string): boolean {
+  const normalized = dir.replace(/\\/g, '/').toLowerCase();
+  return /(^|\/)(tests?|__tests__|spec|specs|scripts|docs)(\/|$)/.test(normalized);
+}
+
+function isDirExplored(targetDir: string, explored: ReadonlySet<string>): boolean {
+  if (explored.has(targetDir)) {
+    return true;
+  }
+  const normTarget = targetDir.replace(/\\/g, '/');
+  for (const candidate of explored) {
+    const normCand = candidate.replace(/\\/g, '/').replace(/\/+$/, '');
+    if (normCand.length <= 1) {
+      continue;
+    }
+    if (normTarget.endsWith(`/${normCand}`) || normTarget === normCand) {
+      return true;
+    }
+    if (normTarget.startsWith(`${normCand}/`) || normTarget.includes(`/${normCand}/`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Deterministic Layer 1 anomaly engine.
+ *
+ * Rules are recomputed from the append-only fact ledger on every evaluation
+ * (pure function of the ledger), while the alert registry and the L2 trigger
+ * dedupe keys are stateful so repeated evaluation never duplicates output.
+ */
+export class AnomalyEngine {
+  private readonly thresholds: AnomalyThresholds;
+  private readonly registry = new Map<string, RuleAlert>();
+  private readonly emittedTriggerKeys = new Set<string>();
+  private pendingSpecs: PendingTriggerSpec[] = [];
+  private lastInput: AnomalyEvaluationInput | undefined;
+  private lastHealth: HealthLevel = 'healthy';
+
+  constructor(options?: AnomalyEngineOptions) {
+    this.thresholds = { ...DEFAULT_ANOMALY_THRESHOLDS, ...(options?.thresholds ?? {}) };
+  }
+
+  getThresholds(): AnomalyThresholds {
+    return { ...this.thresholds };
+  }
+
+  getHealth(): HealthLevel {
+    return this.lastHealth;
+  }
+
+  getAlerts(): readonly RuleAlert[] {
+    return [...this.registry.values()].sort(compareAlerts);
+  }
+
+  /** Materialized from the latest ledger state; deterministic across repeated reads. */
+  getPendingTriggers(): readonly L2DiagnosisRequest[] {
+    const input = this.lastInput;
+    if (input === undefined) {
+      return [];
+    }
+    const alerts = this.getAlerts();
+    const requests: L2DiagnosisRequest[] = [];
+    for (const spec of this.pendingSpecs) {
+      const request = this.buildRequest(spec, alerts, input);
+      if (request !== undefined) {
+        requests.push(request);
+      }
+    }
+    return requests.sort(compareTriggers);
+  }
+
+  consumePendingTriggers(): readonly L2DiagnosisRequest[] {
+    const pending = this.getPendingTriggers();
+    this.pendingSpecs = [];
+    return pending;
+  }
+
+  /** Gate: L2 may only run on yellow/red review, episode close, or explicit request. */
+  shouldTriggerL2(reason: L2TriggerReason = 'manual_request'): boolean {
+    switch (reason) {
+      case 'manual_request':
+      case 'episode_closed':
+        return true;
+      case 'alert_review':
+        return this.lastHealth !== 'healthy';
+      default:
+        return false;
+    }
+  }
+
+  reset(): void {
+    this.registry.clear();
+    this.emittedTriggerKeys.clear();
+    this.pendingSpecs = [];
+    this.lastInput = undefined;
+    this.lastHealth = 'healthy';
+  }
+
+  evaluate(input: AnomalyEvaluationInput): AnomalyEvaluationResult {
+    this.lastInput = input;
+    const facts = input.facts;
+    const episodes = input.episodes;
+    const factEpisode = new Map<string, string>();
+    for (const episode of episodes) {
+      for (const factId of episode.factIds) {
+        factEpisode.set(factId, episode.id);
+      }
+    }
+
+    const drafts: AlertDraft[] = [
+      ...this.ruleUnverifiedMutationStreak(facts, factEpisode),
+      ...this.ruleErrorLoop(facts, factEpisode),
+      ...this.ruleFileChurn(facts, factEpisode),
+      ...this.ruleScopeDrift(facts, factEpisode),
+      ...this.ruleDuplicateRead(facts, factEpisode),
+    ];
+
+    const lastGreenVerifyTs = findLastGreenVerifyTs(facts);
+    const resolvedCodes = new Set<RuleAlertCode>([
+      'unverified_mutation_streak',
+      'file_churn',
+      'error_loop',
+    ]);
+
+    const escalated: RuleAlert[] = [];
+    for (const draft of drafts) {
+      const resolved =
+        draft.resolved ??
+        (resolvedCodes.has(draft.code) &&
+          lastGreenVerifyTs !== undefined &&
+          lastGreenVerifyTs > draft.detectedAt);
+      const effectiveDraft: AlertDraft = resolved ? { ...draft, resolved: true } : draft;
+      const key = alertKey(effectiveDraft.code, effectiveDraft.episodeId);
+      const existing = this.registry.get(key);
+      if (existing === undefined) {
+        const alert = toRuleAlert(key, effectiveDraft);
+        this.registry.set(key, alert);
+        if (!alert.resolved) {
+          escalated.push(alert);
+        }
+        continue;
+      }
+      const isEscalation =
+        !effectiveDraft.resolved &&
+        SEVERITY_RANK[effectiveDraft.severity] > SEVERITY_RANK[existing.severity];
+      const refreshed: RuleAlert =
+        SEVERITY_RANK[effectiveDraft.severity] >= SEVERITY_RANK[existing.severity]
+          ? toRuleAlert(key, effectiveDraft)
+          : { ...existing, ...(effectiveDraft.resolved ? { resolved: true } : {}) };
+      this.registry.set(key, refreshed);
+      if (isEscalation) {
+        escalated.push(refreshed);
+      }
+    }
+
+    // Also update any previously registered alerts that have now been resolved by a newer green verify.
+    if (lastGreenVerifyTs !== undefined) {
+      for (const [key, alert] of this.registry) {
+        if (!alert.resolved && resolvedCodes.has(alert.code) && lastGreenVerifyTs > alert.detectedAt) {
+          this.registry.set(key, { ...alert, resolved: true });
+        }
+      }
+    }
+
+    const alerts = this.getAlerts();
+    this.lastHealth = healthOf(alerts);
+
+    const episodeById = new Set<string>();
+    for (const episode of episodes) {
+      episodeById.add(episode.id);
+    }
+
+    // One review request per episode (not per rule, not per severity): the payload
+    // is materialized from the latest state, so escalations refresh it instead of
+    // flooding the L2 queue with near-identical requests.
+    const specs: PendingTriggerSpec[] = [];
+    for (const alert of escalated) {
+      if (!episodeById.has(alert.episodeId)) {
+        continue;
+      }
+      const key = `alert_review:${alert.episodeId}`;
+      if (specs.some((spec) => spec.key === key)) {
+        continue;
+      }
+      specs.push({ key, reason: 'alert_review', episodeId: alert.episodeId });
+    }
+    for (const episode of episodes) {
+      if (episode.endedAt === undefined) {
+        continue;
+      }
+      specs.push({
+        key: `episode_closed:${episode.id}`,
+        reason: 'episode_closed',
+        episodeId: episode.id,
+      });
+    }
+
+    const fresh: PendingTriggerSpec[] = [];
+    for (const spec of specs) {
+      if (this.emittedTriggerKeys.has(spec.key)) {
+        continue;
+      }
+      this.emittedTriggerKeys.add(spec.key);
+      this.pendingSpecs.push(spec);
+      fresh.push(spec);
+    }
+    if (this.pendingSpecs.length > MAX_PENDING_TRIGGERS) {
+      this.pendingSpecs = this.pendingSpecs.slice(-MAX_PENDING_TRIGGERS);
+    }
+
+    const triggers: L2DiagnosisRequest[] = [];
+    for (const spec of fresh) {
+      const request = this.buildRequest(spec, alerts, input);
+      if (request !== undefined) {
+        triggers.push(request);
+      }
+    }
+    return { alerts, health: this.lastHealth, triggers };
+  }
+
+  private buildRequest(
+    spec: PendingTriggerSpec,
+    alerts: readonly RuleAlert[],
+    input: AnomalyEvaluationInput,
+  ): L2DiagnosisRequest | undefined {
+    const episode = input.episodes.find((candidate) => candidate.id === spec.episodeId);
+    if (episode === undefined) {
+      return undefined;
+    }
+    return {
+      sessionId: input.sessionId,
+      userPrompt: input.userPrompt,
+      episode,
+      recentFacts: input.facts.slice(-RECENT_FACT_WINDOW),
+      alerts: alerts.filter((alert) => alert.episodeId === spec.episodeId),
+      reason: spec.reason,
+    };
+  }
+
+  // --- rule 1: unverified_mutation_streak ---------------------------------
+
+  private ruleUnverifiedMutationStreak(
+    facts: readonly FactEvent[],
+    factEpisode: ReadonlyMap<string, string>,
+  ): AlertDraft[] {
+    const watch = this.thresholds.unverifiedMutationWatch;
+    const alertAt = this.thresholds.unverifiedMutationAlert;
+    const peaks = new Map<string, { severity: RuleAlert['severity']; metric: number; factIds: string[]; detectedAt: number }>();
+
+    let streak = 0;
+    let window: string[] = [];
+
+    for (const fact of facts) {
+      if (fact.kind !== 'action_started') {
+        continue;
+      }
+      if (fact.category === 'mutate') {
+        streak += 1;
+        window.push(fact.id);
+        if (streak < watch) {
+          continue;
+        }
+        const episodeId = factEpisode.get(fact.id);
+        if (episodeId === undefined) {
+          continue;
+        }
+        const severity: RuleAlert['severity'] = streak >= alertAt ? 'alert' : 'watch';
+        const previous = peaks.get(episodeId);
+        if (previous === undefined || streak >= previous.metric) {
+          peaks.set(episodeId, { severity, metric: streak, factIds: [...window], detectedAt: fact.ts });
+        }
+        continue;
+      }
+      if (fact.category === 'probe' || fact.category === 'verify') {
+        streak = 0;
+        window = [];
+      }
+    }
+
+    const drafts: AlertDraft[] = [];
+    for (const [episodeId, peak] of peaks) {
+      drafts.push({
+        code: 'unverified_mutation_streak',
+        severity: peak.severity,
+        episodeId,
+        title: '连续修改无实证',
+        detail: `连续 ${peak.metric} 次修改动作之间没有任何 probe / verify 证据。`,
+        factIds: peak.factIds,
+        metricValue: peak.metric,
+        threshold: peak.severity === 'alert' ? alertAt : watch,
+        detectedAt: peak.detectedAt,
+      });
+    }
+    return drafts;
+  }
+
+  // --- rule 2: error_loop --------------------------------------------------
+
+  private ruleErrorLoop(
+    facts: readonly FactEvent[],
+    factEpisode: ReadonlyMap<string, string>,
+  ): AlertDraft[] {
+    const limit = this.thresholds.errorLoopAlert;
+    const peaks = new Map<string, { metric: number; factIds: string[]; detectedAt: number }>();
+    const callInfo = new Map<string, { category: string; tool: string }>();
+    for (const fact of facts) {
+      if (fact.kind === 'action_started') {
+        callInfo.set(fact.callId, { category: fact.category, tool: fact.tool });
+      }
+    }
+
+    let lastFingerprint: string | undefined;
+    let lastErrorTool: string | undefined;
+    let count = 0;
+    let group: string[] = [];
+
+    for (const fact of facts) {
+      if (fact.kind !== 'action_finished') {
+        continue;
+      }
+      const info = callInfo.get(fact.callId);
+      if (!fact.isError) {
+        // Only reset the loop when a verification/probe or the same failing shell tool succeeds;
+        // intermediate read/edit steps are part of a retry cycle and must not mask an error loop.
+        const resetsLoop =
+          info?.category === 'verify' ||
+          info?.category === 'probe' ||
+          (lastErrorTool !== undefined && fact.tool === lastErrorTool && fact.tool === 'bash');
+        if (resetsLoop) {
+          lastFingerprint = undefined;
+          lastErrorTool = undefined;
+          count = 0;
+          group = [];
+        }
+        continue;
+      }
+      if (isBenignSearchExit(fact.tool, info?.category, fact.errorSummary)) {
+        continue;
+      }
+      const rawFingerprint =
+        fact.errorFingerprint !== undefined && fact.errorFingerprint.length > 0
+          ? fact.errorFingerprint
+          : normalizeErrorFingerprint(fact.errorSummary ?? '');
+      const fingerprint = rawFingerprint.length > 0 ? rawFingerprint : 'unknown';
+      if (fingerprint !== lastFingerprint) {
+        lastFingerprint = fingerprint;
+        lastErrorTool = fact.tool;
+        count = 1;
+        group = [fact.id];
+      } else {
+        count += 1;
+        group.push(fact.id);
+      }
+      if (count < limit) {
+        continue;
+      }
+      const episodeId = factEpisode.get(fact.id);
+      if (episodeId === undefined) {
+        continue;
+      }
+      const previous = peaks.get(episodeId);
+      if (previous === undefined || count >= previous.metric) {
+        peaks.set(episodeId, { metric: count, factIds: [...group], detectedAt: fact.ts });
+      }
+    }
+
+    const drafts: AlertDraft[] = [];
+    for (const [episodeId, peak] of peaks) {
+      drafts.push({
+        code: 'error_loop',
+        severity: 'alert',
+        episodeId,
+        title: '同一错误反复出现',
+        detail: `同一错误指纹连续出现 ${peak.metric} 次，疑似试错原地打转。`,
+        factIds: peak.factIds,
+        metricValue: peak.metric,
+        threshold: limit,
+        detectedAt: peak.detectedAt,
+      });
+    }
+    return drafts;
+  }
+
+  // --- rule 3: file_churn --------------------------------------------------
+
+  private ruleFileChurn(
+    facts: readonly FactEvent[],
+    factEpisode: ReadonlyMap<string, string>,
+  ): AlertDraft[] {
+    const watch = this.thresholds.fileChurnWatch;
+    const alertAt = this.thresholds.fileChurnAlert;
+
+    const callCategory = new Map<string, string>();
+    for (const fact of facts) {
+      if (fact.kind === 'action_started') {
+        callCategory.set(fact.callId, fact.category);
+      }
+    }
+
+    interface ChurnEntry {
+      count: number;
+      factIds: string[];
+      episodeId: string | undefined;
+      path: string;
+      detectedAt: number;
+    }
+
+    const counts = new Map<string, ChurnEntry>();
+    // Per (episode, path) peaks survive the "green verify" reset, so the rule is
+    // monotone in the ledger: an incident that already happened stays reported
+    // and batch vs incremental ingestion converge on the same alert set.
+    const peaks = new Map<string, ChurnEntry>();
+    for (const fact of facts) {
+      if (fact.kind === 'action_finished') {
+        const category = callCategory.get(fact.callId);
+        if (category === 'verify' && !fact.isError) {
+          counts.clear();
+        }
+        continue;
+      }
+      if (fact.kind !== 'action_started' || fact.category !== 'mutate') {
+        continue;
+      }
+      const path = fact.targetPath;
+      if (path === undefined || path.length === 0) {
+        continue;
+      }
+      const episodeId = factEpisode.get(fact.id);
+      const key = `${episodeId ?? 'unknown'}::${path}`;
+      const entry: ChurnEntry =
+        counts.get(key) ?? { count: 0, factIds: [], episodeId, path, detectedAt: fact.ts };
+      entry.count += 1;
+      entry.factIds.push(fact.id);
+      entry.detectedAt = fact.ts;
+      counts.set(key, entry);
+
+      const peak = peaks.get(key);
+      if (peak === undefined || entry.count > peak.count) {
+        peaks.set(key, {
+          count: entry.count,
+          factIds: [...entry.factIds],
+          episodeId: entry.episodeId,
+          path: entry.path,
+          detectedAt: entry.detectedAt,
+        });
+      }
+    }
+
+    const worstPerEpisode = new Map<string, ChurnEntry>();
+    for (const peak of peaks.values()) {
+      if (peak.count < watch || peak.episodeId === undefined) {
+        continue;
+      }
+      const existing = worstPerEpisode.get(peak.episodeId);
+      if (existing === undefined || peak.count > existing.count) {
+        worstPerEpisode.set(peak.episodeId, peak);
+      }
+    }
+
+    const drafts: AlertDraft[] = [];
+    for (const [episodeId, entry] of worstPerEpisode) {
+      const severity: RuleAlert['severity'] = entry.count >= alertAt ? 'alert' : 'watch';
+      drafts.push({
+        code: 'file_churn',
+        severity,
+        episodeId,
+        title: '单文件反复改写',
+        detail: `${entry.path} 在成功验证前被连续改写 ${entry.count} 次（其间无通过验证）。`,
+        factIds: entry.factIds,
+        metricValue: entry.count,
+        threshold: severity === 'alert' ? alertAt : watch,
+        detectedAt: entry.detectedAt,
+      });
+    }
+    return drafts;
+  }
+
+  // --- rule 4: scope_drift -------------------------------------------------
+
+  private ruleScopeDrift(
+    facts: readonly FactEvent[],
+    factEpisode: ReadonlyMap<string, string>,
+  ): AlertDraft[] {
+    const watch = this.thresholds.scopeDriftWatchDirs;
+    const explored = new Set<string>();
+    const drift = new Map<string, { count: number; factIds: string[]; episodeId?: string; detectedAt: number }>();
+
+    for (const fact of facts) {
+      if (fact.kind !== 'action_started') {
+        continue;
+      }
+      if (fact.category === 'inspect' || fact.category === 'probe') {
+        if (fact.targetPath !== undefined && fact.targetPath.length > 0) {
+          explored.add(dirnameOf(fact.targetPath));
+        }
+        for (const cmdDir of extractCommandDirs(fact.command)) {
+          explored.add(cmdDir);
+        }
+        continue;
+      }
+      if (fact.category !== 'mutate') {
+        continue;
+      }
+      const path = fact.targetPath;
+      if (path === undefined || path.length === 0) {
+        continue;
+      }
+      const dir = dirnameOf(path);
+      if (isExemptDriftDir(dir) || isDirExplored(dir, explored)) {
+        continue;
+      }
+      const entry = drift.get(dir) ?? { count: 0, factIds: [], detectedAt: fact.ts };
+      entry.count += 1;
+      entry.factIds.push(fact.id);
+      entry.detectedAt = fact.ts;
+      const episodeId = factEpisode.get(fact.id);
+      if (episodeId !== undefined) {
+        entry.episodeId = episodeId;
+      }
+      drift.set(dir, entry);
+    }
+
+    if (drift.size < watch) {
+      return [];
+    }
+
+    let totalWrites = 0;
+    const factIds: string[] = [];
+    let detectedAt = 0;
+    let firstDriftAt = Number.POSITIVE_INFINITY;
+    let episodeId: string | undefined;
+    for (const entry of drift.values()) {
+      totalWrites += entry.count;
+      factIds.push(...entry.factIds);
+      if (entry.detectedAt > detectedAt) {
+        detectedAt = entry.detectedAt;
+      }
+      // Attribute to the episode where the drift *started*: that stays stable as
+      // the ledger grows, which keeps the alert key monotone.
+      if (entry.detectedAt < firstDriftAt) {
+        firstDriftAt = entry.detectedAt;
+        episodeId = entry.episodeId ?? episodeId;
+      }
+    }
+    if (episodeId === undefined) {
+      return [];
+    }
+
+    const severity: RuleAlert['severity'] = drift.size >= watch * 2 ? 'alert' : 'watch';
+    return [
+      {
+        code: 'scope_drift',
+        severity,
+        episodeId,
+        title: '改动溢出探索范围',
+        detail: `首次写入发生在 ${drift.size} 个从未探索过的目录（共 ${totalWrites} 次写入）。`,
+        factIds,
+        metricValue: drift.size,
+        threshold: watch,
+        detectedAt,
+      },
+    ];
+  }
+
+  // --- rule 5: duplicate_read ---------------------------------------------
+
+  private ruleDuplicateRead(
+    facts: readonly FactEvent[],
+    factEpisode: ReadonlyMap<string, string>,
+  ): AlertDraft[] {
+    const watch = this.thresholds.duplicateReadWatch;
+    const counts = new Map<
+      string,
+      { count: number; factIds: string[]; episodeId?: string; detectedAt: number; label: string }
+    >();
+
+    for (const fact of facts) {
+      if (fact.kind !== 'action_started' || fact.category !== 'inspect') {
+        continue;
+      }
+      const path = fact.targetPath;
+      if (path === undefined || path.length === 0) {
+        continue;
+      }
+      const range = fact.readRange ?? '';
+      const key = `${path}::${range}`;
+      const label = range.length > 0 ? `${path} [${range}]` : path;
+      const entry = counts.get(key) ?? { count: 0, factIds: [], detectedAt: fact.ts, label };
+      entry.count += 1;
+      entry.factIds.push(fact.id);
+      entry.detectedAt = fact.ts;
+      const episodeId = factEpisode.get(fact.id);
+      if (entry.episodeId === undefined && episodeId !== undefined) {
+        entry.episodeId = episodeId;
+      }
+      counts.set(key, entry);
+    }
+
+    const drafts: AlertDraft[] = [];
+    for (const entry of counts.values()) {
+      if (entry.count < watch || entry.episodeId === undefined) {
+        continue;
+      }
+      const severity: RuleAlert['severity'] = entry.count >= watch * 2 ? 'alert' : 'watch';
+      drafts.push({
+        code: 'duplicate_read',
+        severity,
+        episodeId: entry.episodeId,
+        title: '同区间重复读取',
+        detail: `${entry.label} 被重复读取 ${entry.count} 次，疑似上下文失忆或重复检索。`,
+        factIds: entry.factIds,
+        metricValue: entry.count,
+        threshold: watch,
+        detectedAt: entry.detectedAt,
+      });
+    }
+    return drafts;
+  }
+}
+
+function findLastGreenVerifyTs(facts: readonly FactEvent[]): number | undefined {
+  const verifyCallIds = new Set<string>();
+  let lastTs: number | undefined;
+  for (const fact of facts) {
+    if (fact.kind === 'action_started' && fact.category === 'verify') {
+      verifyCallIds.add(fact.callId);
+    } else if (fact.kind === 'action_finished' && !fact.isError && verifyCallIds.has(fact.callId)) {
+      if (lastTs === undefined || fact.ts > lastTs) {
+        lastTs = fact.ts;
+      }
+    }
+  }
+  return lastTs;
+}
+
+function toRuleAlert(key: string, draft: AlertDraft): RuleAlert {
+  return {
+    id: `alert:${key}`,
+    code: draft.code,
+    severity: draft.severity,
+    episodeId: draft.episodeId,
+    title: draft.title,
+    detail: draft.detail,
+    factIds: [...draft.factIds],
+    metricValue: draft.metricValue,
+    threshold: draft.threshold,
+    detectedAt: draft.detectedAt,
+    ...(draft.resolved ? { resolved: true } : {}),
+  };
+}
+
+function compareAlerts(left: RuleAlert, right: RuleAlert): number {
+  if (left.detectedAt !== right.detectedAt) {
+    return left.detectedAt - right.detectedAt;
+  }
+  if (left.code !== right.code) {
+    return left.code < right.code ? -1 : 1;
+  }
+  return left.episodeId < right.episodeId ? -1 : left.episodeId > right.episodeId ? 1 : 0;
+}
+
+const TRIGGER_REASON_RANK: Readonly<Record<L2TriggerReason, number>> = {
+  alert_review: 0,
+  episode_closed: 1,
+  manual_request: 2,
+};
+
+/** Deterministic queue order, independent of ingestion order. */
+function compareTriggers(left: L2DiagnosisRequest, right: L2DiagnosisRequest): number {
+  const rank = TRIGGER_REASON_RANK[left.reason] - TRIGGER_REASON_RANK[right.reason];
+  if (rank !== 0) {
+    return rank;
+  }
+  if (left.episode.id !== right.episode.id) {
+    return left.episode.id < right.episode.id ? -1 : 1;
+  }
+  const leftSignature = left.alerts
+    .map((alert) => alert.code)
+    .sort()
+    .join('+');
+  const rightSignature = right.alerts
+    .map((alert) => alert.code)
+    .sort()
+    .join('+');
+  return leftSignature < rightSignature ? -1 : leftSignature > rightSignature ? 1 : 0;
+}

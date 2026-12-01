@@ -1,0 +1,893 @@
+// ============================================================================
+// Antigravity (AGY) PreToolUse Hook 入口（v0.9 灵动岛阻塞式确认与问答）
+//
+// 设计红线（为什么每个分支都在"退让"）：
+// 1. 零阻塞优先：只有 ask_question 与「高危 run_command」才会去连 Unix Socket，
+//    其余工具调用 0ms 直接 allow，绝不因为 AgentPulse 未启动而拖慢 AGY。
+// 2. 零死锁：socket 不存在 / 连接失败 / 超时 / 无 UI 订阅者 / 任何异常，
+//    一律优雅退回 AGY 原生流程（ask_question → allow，高危命令 → ask）。
+// 3. 不越权写盘：安装 hook 只读写 ~/.gemini/config/hooks.json 里的 "agent-pulse"
+//    独立键，其他工具的 hooks（如 "codeisland"）原样保留、原子写回。
+// ============================================================================
+
+import { lstatSync } from 'node:fs';
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { connect } from 'node:net';
+import type { Socket } from 'node:net';
+import { homedir } from 'node:os';
+import { basename, dirname, extname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import {
+  evaluateCommandGuards,
+  type AgentPulsePolicy,
+} from '@agentpulse/policy';
+
+import { defaultSocketPath } from '../adapters/ipc/index.js';
+import { loadMergedPolicySync } from '../adapters/policy/fs-policy-loader.js';
+import { FileTraceRecorder } from '../adapters/trace-recorder/index.js';
+import type {
+  InteractionAnswer,
+  InteractionQuestionItem,
+  InteractionRequest,
+  InteractionResponse,
+  TraceRecorderPort,
+} from '../ports/index.js';
+
+// ============================================================================
+// 常量
+// ============================================================================
+
+export const AGY_AGENT_TYPE = 'antigravity';
+/** ask_question 阻塞等待用户在灵动岛作答的上限。 */
+export const QUESTION_TIMEOUT_MS = 120_000;
+/** 高危命令确认的阻塞上限（略短：权限确认应该更快）。 */
+export const PERMISSION_TIMEOUT_MS = 90_000;
+
+const ASK_QUESTION_TOOL = 'ask_question';
+const RUN_COMMAND_TOOL = 'run_command';
+const HOOK_JSON_KEY = 'agent-pulse';
+const HOOK_MATCHER = 'ask_question|run_command';
+/** hook 自身超时（秒），略大于最长交互超时，留出进程启动余量。 */
+const HOOK_TIMEOUT_SECONDS = 130;
+const WINDOWS_PIPE_PREFIX = '\\\\.\\pipe\\';
+
+/** 走「问答通道」的工具名（兼容不同大小写/风格）。 */
+const QUESTION_TOOL_NAMES = new Set([ASK_QUESTION_TOOL, 'askQuestion', 'ask-question']);
+/** 走「命令确认通道」的工具名。 */
+const COMMAND_TOOL_NAMES = new Set([RUN_COMMAND_TOOL, 'runCommand', 'run-command', 'run_terminal_cmd']);
+
+/**
+ * 高危命令模式（与 Pi 心跳扩展保持同一套语义）。
+ * 刻意避开 `npm test` / `git status` / `hc run` 这类日常命令。
+ */
+const DANGEROUS_PATTERNS: readonly RegExp[] = [
+  // rm -rf / rm -fr / rm -R / rm --recursive
+  /\brm\s+(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\b/,
+  // sudo <任意命令>
+  /\bsudo\s+/,
+  // chmod 777 / chmod -R 777
+  /\bchmod\s+(?:-[A-Za-z-]+\s+)*(?:0?777)\b/,
+  // chown -R ...
+  /\bchown\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*R\b/,
+  // git push --force / git push -f / --force-with-lease
+  /\bgit\s+push\b[^\n]*?(?:--force(?:-with-lease|-if-includes)?\b|(?:^|\s)-[a-zA-Z]*f[a-zA-Z]*\b)/,
+  // git reset --hard
+  /\bgit\s+reset\b[^\n]*--hard\b/,
+  // 格式化文件系统
+  /\bmkfs(?:\.[A-Za-z0-9]+)?\b/,
+  // dd if=/dev/zero ...
+  /\bdd\s+[^\n]*\bif=/,
+  // kill -9
+  /\bkill\s+(?:-\S+\s+)*-9\b/,
+];
+
+// ============================================================================
+// 危险命令判定
+// ============================================================================
+
+/**
+ * 判断一条终端命令是否属于"需要用户在灵动岛里点头"的高危操作。
+ * 纯函数、无 I/O：既供 AGY hook 使用，也供测试逐条核对误伤面。
+ */
+export function isDangerousCommand(command: string): boolean {
+  if (typeof command !== 'string') return false;
+  const trimmed = command.trim();
+  if (trimmed.length === 0) return false;
+  return DANGEROUS_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
+
+// ============================================================================
+// 问答结果 → 中文反馈（回灌给 AGY 的 deny reason）
+// ============================================================================
+
+function renderAnswer(answer: InteractionAnswer | undefined): string {
+  if (answer === undefined) {
+    return '（用户未作答，请按你的最佳判断继续）';
+  }
+  const selected = (answer.selectedOptions ?? [])
+    .map((option) => (typeof option === 'string' ? option.trim() : ''))
+    .filter((option) => option.length > 0);
+  const customText = typeof answer.customText === 'string' ? answer.customText.trim() : '';
+
+  if (answer.skipped === true) {
+    const custom = customText.length > 0 ? `（补充：${customText}）` : '';
+    return `（用户在灵动岛选择了跳过，请按你的最佳判断继续）${custom}`;
+  }
+  if (selected.length === 0 && customText.length === 0) {
+    return '（用户未作答，请按你的最佳判断继续）';
+  }
+
+  const parts: string[] = [];
+  if (selected.length > 0) parts.push(selected.join('、'));
+  if (customText.length > 0) parts.push(`（补充：${customText}）`);
+  return parts.join('');
+}
+
+/**
+ * 把灵动岛里的作答整理成 AGY 能直接读懂的中文指令。
+ * 输出会被塞进 `{ decision: 'deny', reason }`，AGY 会把 reason 当作工具结果回灌给模型。
+ */
+export function formatAnswersReason(
+  questions: readonly InteractionQuestionItem[],
+  answers: readonly InteractionAnswer[] | undefined,
+): string {
+  const byIndex = new Map<number, InteractionAnswer>();
+  for (const answer of answers ?? []) {
+    if (typeof answer?.questionIndex !== 'number') continue;
+    if (!byIndex.has(answer.questionIndex)) {
+      byIndex.set(answer.questionIndex, answer);
+    }
+  }
+
+  const lines: string[] = [
+    '用户已在 AgentPulse 灵动岛直接回答了以下问题，请直接基于这些回答继续执行，无需再次调用 ask_question：',
+  ];
+  questions.forEach((question, index) => {
+    const suffix = question.isMultiSelect ? '（多选）' : '';
+    lines.push(`${index + 1}. 问题：${question.question}${suffix}`);
+    lines.push(`   回答：${renderAnswer(byIndex.get(index))}`);
+  });
+  return lines.join('\n');
+}
+
+// ============================================================================
+// Socket 安全校验 + 单次双向请求
+// ============================================================================
+
+function currentUid(): number {
+  try {
+    return typeof process.getuid === 'function' ? process.getuid() : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * socket 文件必须是「当前 uid 拥有的真 socket」，符号链接/普通文件一律拒绝。
+ * 与 Pi 心跳扩展 socketIsOwnedByUser() 同一套判据（防他人放置同名 socket 劫持）。
+ */
+function socketFileIsTrusted(socketPath: string): boolean {
+  if (typeof socketPath !== 'string' || socketPath.length === 0) return false;
+  if (socketPath.startsWith(WINDOWS_PIPE_PREFIX)) return true;
+  try {
+    const stats = lstatSync(socketPath);
+    if (stats.isSymbolicLink()) return false;
+    if (!stats.isSocket()) return false;
+    return Number(stats.uid) === Number(currentUid());
+  } catch {
+    return false;
+  }
+}
+
+function fallbackResponse(requestId: string): InteractionResponse {
+  return { requestId, action: 'fallback_native' };
+}
+
+function isInteractionResponse(value: unknown): value is InteractionResponse {
+  if (typeof value !== 'object' || value === null) return false;
+  const candidate = value as { requestId?: unknown; action?: unknown };
+  if (typeof candidate.requestId !== 'string') return false;
+  return (
+    candidate.action === 'allow' ||
+    candidate.action === 'deny' ||
+    candidate.action === 'answer' ||
+    candidate.action === 'fallback_native'
+  );
+}
+
+/**
+ * 向 Daemon 发一次阻塞式 interaction_request，并等待匹配 requestId 的
+ * interaction_result。任何异常路径（socket 不存在 / 非本人 socket / 连接失败 /
+ * 超时 / EOF / 坏 JSON）都 resolve 成 `fallback_native`，绝不让调用方挂住。
+ */
+export function sendInteractionRequest(
+  socketPath: string,
+  request: InteractionRequest,
+  timeoutMs: number,
+): Promise<InteractionResponse> {
+  const fallback = fallbackResponse(request.requestId);
+  return new Promise<InteractionResponse>((resolve) => {
+    if (!socketFileIsTrusted(socketPath)) {
+      resolve(fallback);
+      return;
+    }
+
+    let socket: Socket;
+    try {
+      socket = connect(socketPath);
+    } catch {
+      resolve(fallback);
+      return;
+    }
+
+    let settled = false;
+    let buffer = '';
+    const timer = setTimeout(() => finish(fallback), Math.max(1, timeoutMs));
+    if (typeof timer.unref === 'function') timer.unref();
+
+    function finish(response: InteractionResponse): void {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.removeAllListeners();
+      try {
+        socket.destroy();
+      } catch {
+        /* 忽略 */
+      }
+      resolve(response);
+    }
+
+    socket.setEncoding('utf8');
+    socket.on('error', () => finish(fallback));
+    socket.on('close', () => finish(fallback));
+    socket.on('end', () => finish(fallback));
+    socket.on('data', (chunk: string) => {
+      buffer += chunk;
+      let newline = buffer.indexOf('\n');
+      while (newline !== -1) {
+        const line = buffer.slice(0, newline).trim();
+        buffer = buffer.slice(newline + 1);
+        newline = buffer.indexOf('\n');
+        if (line.length === 0) continue;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (typeof parsed !== 'object' || parsed === null) continue;
+        const message = parsed as { type?: unknown; response?: unknown };
+        if (message.type !== 'interaction_result') continue;
+        const response = message.response;
+        if (!isInteractionResponse(response)) continue;
+        if (response.requestId !== request.requestId) continue;
+        finish(response);
+        return;
+      }
+    });
+    socket.once('connect', () => {
+      try {
+        socket.write(`${JSON.stringify({ type: 'interaction_request', request })}\n`);
+      } catch {
+        finish(fallback);
+      }
+    });
+  });
+}
+
+// ============================================================================
+// PreToolUse 核心决策
+// ============================================================================
+
+export type AgyHookDecision =
+  | { readonly decision: 'allow' }
+  | { readonly decision: 'deny'; readonly reason: string }
+  | { readonly decision: 'ask' };
+
+export interface AgyHookDeps {
+  /** 覆盖 Daemon socket 路径（默认跟随 IPC 适配器解析）。 */
+  readonly socketPath?: string;
+  /** 注入点：单测用它替换真实 socket 往返。 */
+  readonly requestInteraction?: (
+    request: InteractionRequest,
+    timeoutMs: number,
+  ) => Promise<InteractionResponse>;
+  readonly now?: () => number;
+  /** 请求里携带的会话标识（AGY 未提供时用于 UI 归组）。 */
+  readonly sessionId?: string;
+  readonly cwd?: string;
+  readonly projectName?: string;
+  /** 可选：显式注入策略集（单测或上层预加载用；缺省时同步读取全局+项目 .agentpulse/rules.json）。 */
+  readonly policy?: AgentPulsePolicy;
+  readonly globalPolicyPath?: string;
+  readonly traceRecorder?: TraceRecorderPort;
+}
+
+interface ParsedToolCall {
+  readonly name: string;
+  readonly args: Record<string, unknown>;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  return value as Record<string, unknown>;
+}
+
+function pickString(source: Record<string, unknown>, keys: readonly string[]): string | undefined {
+  for (const key of keys) {
+    const value = source[key];
+    if (typeof value === 'string' && value.trim().length > 0) return value.trim();
+  }
+  return undefined;
+}
+
+/** AGY 的 args 可能是 JSON 字符串（stringified），这里统一解成对象。 */
+function normalizeArgs(raw: unknown): Record<string, unknown> {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) return {};
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      return asRecord(parsed) ?? {};
+    } catch {
+      // 极少数情况是裸命令字符串（如 run_command 直接给了 shell 命令）
+      return { command: trimmed };
+    }
+  }
+  return asRecord(raw) ?? {};
+}
+
+function parseToolCall(payload: unknown): ParsedToolCall {
+  const root = asRecord(payload) ?? {};
+  const rawCall = root.toolCall ?? root.tool_call ?? root.tool ?? root;
+  const call = asRecord(rawCall) ?? {};
+  const name =
+    pickString(call, ['name', 'toolName', 'tool_name', 'tool']) ??
+    pickString(root, ['name', 'toolName', 'tool_name', 'tool']) ??
+    '';
+  const rawArgs =
+    call.args ??
+    call.arguments ??
+    call.input ??
+    call.tool_input ??
+    call.toolInput ??
+    call.parameters ??
+    root.tool_input ??
+    root.toolInput ??
+    root.args;
+  return { name, args: normalizeArgs(rawArgs) };
+}
+
+function normalizeOption(raw: unknown): string | undefined {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  }
+  const record = asRecord(raw);
+  if (record === undefined) return undefined;
+  return pickString(record, ['label', 'text', 'title', 'value', 'name', 'id']);
+}
+
+/** 把 AGY 的 questions 入参规范化成端口契约里的 InteractionQuestionItem[]。 */
+export function extractQuestions(
+  args: Record<string, unknown>,
+): readonly InteractionQuestionItem[] {
+  const raw = args.questions ?? args.question ?? args.items ?? args.prompts;
+  const list: unknown[] =
+    Array.isArray(raw) ? raw : typeof raw === 'string' || asRecord(raw) !== undefined ? [raw] : [];
+
+  const questions: InteractionQuestionItem[] = [];
+  for (const item of list) {
+    if (typeof item === 'string') {
+      const text = item.trim();
+      if (text.length === 0) continue;
+      questions.push({ question: text, options: [], isMultiSelect: false });
+      continue;
+    }
+    const record = asRecord(item);
+    if (record === undefined) continue;
+    const text = pickString(record, ['question', 'text', 'title', 'prompt', 'header']);
+    if (text === undefined) continue;
+    const rawOptions = record.options ?? record.choices ?? record.items ?? record.answers;
+    const options: string[] = [];
+    if (Array.isArray(rawOptions)) {
+      for (const option of rawOptions) {
+        const normalized = normalizeOption(option);
+        if (normalized !== undefined) options.push(normalized);
+      }
+    }
+    const multi =
+      record.is_multi_select === true ||
+      record.isMultiSelect === true ||
+      record.multiSelect === true ||
+      record.multi === true ||
+      record.multiple === true;
+    questions.push({ question: text, options, isMultiSelect: multi });
+  }
+  return questions;
+}
+
+function resolveRequestor(
+  deps: AgyHookDeps,
+): (request: InteractionRequest, timeoutMs: number) => Promise<InteractionResponse> {
+  if (deps.requestInteraction !== undefined) return deps.requestInteraction;
+  const socketPath = deps.socketPath ?? defaultSocketPath();
+  return (request, timeoutMs) => sendInteractionRequest(socketPath, request, timeoutMs);
+}
+
+function normalizeWorkspacePath(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  let candidate = raw.trim();
+  if (candidate.length === 0) return undefined;
+  if (/^file:\/\//iu.test(candidate)) {
+    const stripped = candidate.replace(/^file:\/\/(?:localhost)?/iu, '');
+    try {
+      candidate = decodeURIComponent(stripped);
+    } catch {
+      candidate = stripped;
+    }
+    if (/^\/[A-Za-z]:[/\\]/u.test(candidate)) {
+      candidate = candidate.slice(1);
+    }
+  }
+  const normalized = candidate.length > 1 ? candidate.replace(/[/\\]+$/u, '') : candidate;
+  if (!normalized.startsWith('/') && !/^[A-Za-z]:[/\\]/u.test(normalized)) {
+    return undefined;
+  }
+  return normalized;
+}
+
+function isGeminiInternalPath(filePath: string): boolean {
+  const forward = filePath.replace(/\\/gu, '/');
+  return forward.includes('/.gemini/') || forward.endsWith('/.gemini');
+}
+
+function usableWorkspacePath(raw: unknown): string | undefined {
+  const normalized = normalizeWorkspacePath(raw);
+  if (normalized === undefined || isGeminiInternalPath(normalized)) {
+    return undefined;
+  }
+  return normalized;
+}
+
+function extractWorkspaceCandidates(raw: unknown): unknown[] {
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('[')) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) return parsed;
+      } catch {
+        /* 退化为单字符串 */
+      }
+    }
+    return [trimmed];
+  }
+  return [];
+}
+
+function pickWorkspaceFromRecord(record: Record<string, unknown> | undefined): string | undefined {
+  if (record === undefined) return undefined;
+  for (const key of ['workspacePaths', 'workspace_paths', 'workspaceUris', 'workspace_uris']) {
+    for (const candidate of extractWorkspaceCandidates(record[key])) {
+      const usable = usableWorkspacePath(candidate);
+      if (usable !== undefined) return usable;
+    }
+  }
+  for (const key of ['cwd', 'workingDirectory', 'working_directory']) {
+    const usable = usableWorkspacePath(record[key]);
+    if (usable !== undefined) return usable;
+  }
+  return undefined;
+}
+
+function resolveCwdFromArgs(args: Record<string, unknown>): string | undefined {
+  for (const key of ['cwd', 'Cwd', 'workingDirectory', 'working_directory']) {
+    const usable = usableWorkspacePath(args[key]);
+    if (usable !== undefined) return usable;
+  }
+  const command = pickString(args, ['CommandLine', 'command', 'cmd', 'script', 'commandLine']);
+  if (command !== undefined) {
+    const cdMatch = /(?:^|[;&|]\s*)cd\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))/u.exec(command);
+    const cdTarget = cdMatch?.[1] ?? cdMatch?.[2] ?? cdMatch?.[3];
+    const usable = usableWorkspacePath(cdTarget);
+    if (usable !== undefined) return usable;
+  }
+  for (const key of ['Path', 'path', 'filePath', 'file_path', 'TargetFile', 'target_file']) {
+    const usable = usableWorkspacePath(args[key]);
+    if (usable !== undefined) {
+      return extname(usable).length > 0 ? dirname(usable) : usable;
+    }
+  }
+  return undefined;
+}
+
+function resolveSessionId(payload: unknown, deps: AgyHookDeps): string {
+  const root = asRecord(payload);
+  const metadata = asRecord(root?.metadata);
+  const context = asRecord(root?.context);
+  const keys = ['conversationId', 'conversation_id', 'sessionId', 'session_id'] as const;
+  for (const source of [root, metadata, context]) {
+    if (source === undefined) continue;
+    const found = pickString(source, keys);
+    if (found !== undefined) return found;
+  }
+  if (typeof deps.sessionId === 'string' && deps.sessionId.trim().length > 0) {
+    return deps.sessionId.trim();
+  }
+  return 'unknown';
+}
+
+function resolveCwd(payload: unknown, parsed: ParsedToolCall, deps: AgyHookDeps): string {
+  if (typeof deps.cwd === 'string' && deps.cwd.trim().length > 0) {
+    return normalizeWorkspacePath(deps.cwd) ?? deps.cwd.trim();
+  }
+  const root = asRecord(payload);
+  const fromPayload =
+    pickWorkspaceFromRecord(root) ??
+    pickWorkspaceFromRecord(asRecord(root?.metadata)) ??
+    pickWorkspaceFromRecord(asRecord(root?.context));
+  if (fromPayload !== undefined) return fromPayload;
+
+  let currentCwd = '';
+  try {
+    currentCwd = process.cwd();
+  } catch {
+    currentCwd = '';
+  }
+  const fromProcess = usableWorkspacePath(currentCwd);
+  if (fromProcess !== undefined) return fromProcess;
+
+  const fromArgs = resolveCwdFromArgs(parsed.args);
+  if (fromArgs !== undefined) return fromArgs;
+
+  return '';
+}
+
+function buildRequest(
+  payload: unknown,
+  deps: AgyHookDeps,
+  parsed: ParsedToolCall,
+  kind: InteractionRequest['kind'],
+  timeoutMs: number,
+  extra: { readonly reason?: string; readonly command?: string; readonly questions?: readonly InteractionQuestionItem[] },
+): InteractionRequest {
+  const now = (deps.now ?? (() => Date.now()))();
+  const cwd = resolveCwd(payload, parsed, deps);
+  const sessionId = resolveSessionId(payload, deps);
+  const derivedName = cwd.length > 0 ? basename(cwd) : '';
+  const projectName =
+    deps.projectName ?? (derivedName.length > 0 ? derivedName : 'Antigravity');
+  return {
+    requestId: randomUUID(),
+    kind,
+    agentType: AGY_AGENT_TYPE,
+    sessionId,
+    cwd,
+    projectName,
+    toolName: parsed.name,
+    createdAt: now,
+    expiresAt: now + timeoutMs,
+    ...(extra.command === undefined ? {} : { command: extra.command }),
+    ...(extra.reason === undefined ? {} : { reason: extra.reason }),
+    ...(extra.questions === undefined ? {} : { questions: extra.questions }),
+  };
+}
+
+async function handleAskQuestion(
+  payload: unknown,
+  parsed: ParsedToolCall,
+  deps: AgyHookDeps,
+): Promise<AgyHookDecision> {
+  const questions = extractQuestions(parsed.args);
+  if (questions.length === 0) {
+    // 解析不出结构化问题：交给 AGY 原生弹窗，别浪费一次阻塞往返。
+    return { decision: 'allow' };
+  }
+
+  const request = resolveRequestor(deps);
+  const built = buildRequest(payload, deps, parsed, 'question', QUESTION_TIMEOUT_MS, { questions });
+
+  const response = await request(built, QUESTION_TIMEOUT_MS);
+  if (response.action === 'answer') {
+    const answers = response.answers ?? [];
+    const hasAnswer = answers.some(
+      (answer) =>
+        (answer.selectedOptions ?? []).length > 0 ||
+        (typeof answer.customText === 'string' && answer.customText.trim().length > 0) ||
+        answer.skipped === true,
+    );
+    if (hasAnswer) {
+      return { decision: 'deny', reason: formatAnswersReason(questions, answers) };
+    }
+  }
+  // fallback_native / 空答案 / 超时 / 离线：无缝退回 AGY 原生问答弹窗。
+  return { decision: 'allow' };
+}
+
+async function handleDangerousCommand(
+  payload: unknown,
+  parsed: ParsedToolCall,
+  command: string,
+  deps: AgyHookDeps,
+  reason = '高危终端命令确认',
+): Promise<AgyHookDecision> {
+  const request = resolveRequestor(deps);
+  const built = buildRequest(payload, deps, parsed, 'permission', PERMISSION_TIMEOUT_MS, {
+    command,
+    reason,
+  });
+
+  const response = await request(built, PERMISSION_TIMEOUT_MS);
+  if (response.action === 'allow') {
+    return { decision: 'allow' };
+  }
+  if (response.action === 'deny') {
+    return {
+      decision: 'deny',
+      reason:
+        response.reason !== undefined && response.reason.trim().length > 0
+          ? response.reason
+          : '用户在 AgentPulse 灵动岛拒绝了该命令执行',
+    };
+  }
+  // fallback_native / 超时 / 离线：交回 AGY 原生确认框。
+  return { decision: 'ask' };
+}
+
+function recordHookDecision(
+  deps: AgyHookDeps,
+  data: {
+    readonly action: 'deny' | 'confirm';
+    readonly ruleId: string;
+    readonly reason: string;
+    readonly command: string;
+    readonly cwd: string;
+  },
+): void {
+  try {
+    const recorder = deps.traceRecorder ?? new FileTraceRecorder({ source: 'hook' });
+    recorder.record('hook_decision', {
+      action: data.action,
+      ruleId: data.ruleId,
+      reason: data.reason,
+      command: data.command.slice(0, 160),
+      cwd: data.cwd,
+    });
+  } catch {
+    /* fail-safe */
+  }
+}
+
+/**
+ * AGY PreToolUse hook 主入口。
+ *
+ * 快速放行通道（0ms、绝不连 socket）：
+ *   - 非 ask_question / 非 run_command 的任何工具；
+ *   - run_command 但命令不命中高危模式。
+ */
+export async function handleAgyPreToolUse(
+  payload: unknown,
+  deps: AgyHookDeps = {},
+): Promise<AgyHookDecision> {
+  let parsed: ParsedToolCall;
+  try {
+    parsed = parseToolCall(payload);
+  } catch {
+    return { decision: 'allow' };
+  }
+
+  const name = parsed.name;
+  if (name.length === 0) return { decision: 'allow' };
+
+  const isQuestion = QUESTION_TOOL_NAMES.has(name);
+  const isCommand = COMMAND_TOOL_NAMES.has(name);
+  if (!isQuestion && !isCommand) return { decision: 'allow' };
+
+  const command = isCommand
+    ? pickString(parsed.args, [
+        'CommandLine',
+        'command',
+        'commandLine',
+        'command_line',
+        'cmd',
+        'script',
+        'shell_command',
+      ])
+    : undefined;
+
+  let commandCwd = '';
+  if (isCommand) {
+    if (command === undefined) {
+      return { decision: 'allow' };
+    }
+    commandCwd = resolveCwd(payload, parsed, deps);
+    const policy =
+      deps.policy ?? loadMergedPolicySync(commandCwd, deps.globalPolicyPath);
+    const guardHit = evaluateCommandGuards(command, policy);
+    if (guardHit !== undefined) {
+      if (guardHit.rule.action === 'deny') {
+        recordHookDecision(deps, {
+          action: 'deny',
+          ruleId: guardHit.rule.id,
+          reason: guardHit.rule.reason,
+          command,
+          cwd: commandCwd,
+        });
+        return {
+          decision: 'deny',
+          reason: `【仓库红线拦截 · ${guardHit.rule.id}】${guardHit.rule.reason}`,
+        };
+      }
+      recordHookDecision(deps, {
+        action: 'confirm',
+        ruleId: guardHit.rule.id,
+        reason: guardHit.rule.reason,
+        command,
+        cwd: commandCwd,
+      });
+      try {
+        return await handleDangerousCommand(
+          payload,
+          parsed,
+          command,
+          deps,
+          `【仓库门禁 · ${guardHit.rule.id}】${guardHit.rule.reason}`,
+        );
+      } catch {
+        return { decision: 'ask' };
+      }
+    }
+
+    if (!isDangerousCommand(command)) {
+      // 普通命令：AGY 自己的确认策略说了算，AgentPulse 零介入。
+      return { decision: 'allow' };
+    }
+  }
+
+  try {
+    if (isQuestion) {
+      return await handleAskQuestion(payload, parsed, deps);
+    }
+    if (command === undefined) {
+      return { decision: 'allow' };
+    }
+    const result = await handleDangerousCommand(payload, parsed, command, deps);
+    if (result.decision === 'deny') {
+      recordHookDecision(deps, {
+        action: 'deny',
+        ruleId: 'dangerous_command',
+        reason: result.reason,
+        command,
+        cwd: commandCwd,
+      });
+    } else if (result.decision === 'ask') {
+      recordHookDecision(deps, {
+        action: 'confirm',
+        ruleId: 'dangerous_command',
+        reason: '高危终端命令确认',
+        command,
+        cwd: commandCwd,
+      });
+    }
+    return result;
+  } catch {
+    // 任何意外都退让：问答退回原生弹窗，命令退回原生确认框。
+    return isQuestion ? { decision: 'allow' } : { decision: 'ask' };
+  }
+}
+
+// ============================================================================
+// Hook 安装 / 卸载（~/.gemini/config/hooks.json）
+// ============================================================================
+
+export interface InstallAgyHookOptions {
+  readonly hooksJsonPath?: string;
+  readonly cliDistPath?: string;
+  readonly uninstall?: boolean;
+}
+
+export interface InstallAgyHookResult {
+  readonly hooksJsonPath: string;
+  readonly cliDistPath: string;
+  readonly hookCommand: string;
+  readonly installed: boolean;
+  readonly changed: boolean;
+}
+
+function defaultHooksJsonPath(): string {
+  return join(homedir(), '.gemini', 'config', 'hooks.json');
+}
+
+/** 编译产物 dist/app/cli.js 的绝对路径（src/app 与 dist/app 同深度，均可上溯两级）。 */
+export function defaultCliDistPath(): string {
+  return fileURLToPath(new URL('../../dist/app/cli.js', import.meta.url));
+}
+
+function buildHookCommand(cliDistPath: string): string {
+  const executable = /\s/.test(cliDistPath) ? `"${cliDistPath}"` : cliDistPath;
+  return `node ${executable} hook pre-tool`;
+}
+
+function buildAgentPulseHookEntry(cliDistPath: string): Record<string, unknown> {
+  return {
+    PreToolUse: [
+      {
+        matcher: HOOK_MATCHER,
+        hooks: [
+          {
+            type: 'command',
+            timeout: HOOK_TIMEOUT_SECONDS,
+            command: buildHookCommand(cliDistPath),
+          },
+        ],
+      },
+    ],
+  };
+}
+
+async function writeJsonAtomically(filePath: string, value: unknown): Promise<void> {
+  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
+  await mkdir(dirname(filePath), { recursive: true });
+  await writeFile(tmpPath, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
+  try {
+    await rename(tmpPath, filePath);
+  } catch (error) {
+    await unlink(tmpPath).catch(() => undefined);
+    throw error;
+  }
+}
+
+/**
+ * 安装 / 卸载 Antigravity PreToolUse hook。
+ * 只增删顶层 `"agent-pulse"` 键；`"codeisland"` 等其它工具的配置原样保留。
+ */
+export async function installAgyHook(
+  options: InstallAgyHookOptions = {},
+): Promise<InstallAgyHookResult> {
+  const hooksJsonPath = options.hooksJsonPath ?? defaultHooksJsonPath();
+  const cliDistPath = options.cliDistPath ?? defaultCliDistPath();
+  const hookCommand = buildHookCommand(cliDistPath);
+
+  const raw = await readFile(hooksJsonPath, 'utf8').catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return undefined;
+    throw error;
+  });
+
+  let config: Record<string, unknown> = {};
+  if (raw !== undefined && raw.trim().length > 0) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new Error(`无法解析 ${hooksJsonPath}（不是合法 JSON），已中止以免破坏其它工具的 hooks`);
+    }
+    const record = asRecord(parsed);
+    if (record === undefined) {
+      throw new Error(`${hooksJsonPath} 顶层不是 JSON 对象，已中止以免破坏其它工具的 hooks`);
+    }
+    config = record;
+  }
+
+  if (options.uninstall === true) {
+    if (!(HOOK_JSON_KEY in config)) {
+      return { hooksJsonPath, cliDistPath, hookCommand, installed: false, changed: false };
+    }
+    const next = { ...config };
+    delete next[HOOK_JSON_KEY];
+    await writeJsonAtomically(hooksJsonPath, next);
+    return { hooksJsonPath, cliDistPath, hookCommand, installed: false, changed: true };
+  }
+
+  const next = { ...config, [HOOK_JSON_KEY]: buildAgentPulseHookEntry(cliDistPath) };
+  const changed = JSON.stringify(config[HOOK_JSON_KEY]) !== JSON.stringify(next[HOOK_JSON_KEY]);
+  if (!changed && raw !== undefined) {
+    return { hooksJsonPath, cliDistPath, hookCommand, installed: true, changed: false };
+  }
+  await writeJsonAtomically(hooksJsonPath, next);
+  return { hooksJsonPath, cliDistPath, hookCommand, installed: true, changed: true };
+}
