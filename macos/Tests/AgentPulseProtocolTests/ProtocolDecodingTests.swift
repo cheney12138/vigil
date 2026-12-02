@@ -1692,6 +1692,120 @@ final class ProtocolDecodingTests: XCTestCase {
         XCTAssertNil(withoutGit.gitSummary)
     }
 
+    func testDecodesStopAttributionOnWaveAndTurnAndToleratesLegacyOmission() throws {
+        let silentWaveJson = """
+        {
+          "id": "wave-silent-stop",
+          "mode": "single_turn",
+          "userPrompt": "继续排查接口超时问题",
+          "summary": "",
+          "isRunning": false,
+          "startedAt": 1759260700000,
+          "endedAt": 1759260712000,
+          "deliveryReceipt": {
+            "verdict": "read_only",
+            "summary": "",
+            "mutatedSourceFiles": 0
+          },
+          "stopAttribution": {
+            "kind": "llm_empty_stop",
+            "blame": "llm",
+            "severity": "amber",
+            "label": "LLM 空回早停",
+            "reason": "LLM 仅吐 1 tok 空响应便提前停机（deepseek-v4.1-flash · 280K 上下文），非 Agent 故障",
+            "resumePrompt": "刚才模型在工具返回后返回空响应提前停机，请基于上一步工具结果继续执行。",
+            "model": "catpaw-cli/deepseek-v4.1-flash",
+            "provider": "catboss",
+            "stopReason": "stop",
+            "outputTokens": 1,
+            "totalTokens": 280269
+          }
+        }
+        """
+        let silentWave = try JSONDecoder().decode(WorkWave.self, from: Data(silentWaveJson.utf8))
+        let silentAttr = try XCTUnwrap(silentWave.stopAttribution)
+        XCTAssertEqual(silentAttr.kind, "llm_empty_stop")
+        XCTAssertEqual(silentAttr.blame, "llm")
+        XCTAssertEqual(silentAttr.severity, "amber")
+        XCTAssertEqual(silentAttr.label, "LLM 空回早停")
+        XCTAssertTrue(silentAttr.isLlmFault)
+        XCTAssertFalse(silentAttr.isRed)
+        XCTAssertEqual(silentAttr.model, "catpaw-cli/deepseek-v4.1-flash")
+        XCTAssertEqual(silentAttr.provider, "catboss")
+        XCTAssertEqual(silentAttr.stopReason, "stop")
+        XCTAssertEqual(silentAttr.outputTokens, 1)
+        XCTAssertEqual(silentAttr.totalTokens, 280_269)
+        XCTAssertNil(silentAttr.errorMessage)
+        XCTAssertEqual(
+            silentAttr.resumePrompt,
+            "刚才模型在工具返回后返回空响应提前停机，请基于上一步工具结果继续执行。"
+        )
+
+        let errorTurnJson = """
+        {
+          "id": "turn-api-error",
+          "turnIndex": 4,
+          "userPrompt": "运行全量测试",
+          "startedAt": 1759260800000,
+          "endedAt": 1759260805000,
+          "isRunning": false,
+          "dominantPhase": "exploring",
+          "evidenceLevel": "static_only",
+          "microSteps": [],
+          "episodeIds": [],
+          "representativeEpisodeId": "ep-4",
+          "actionCount": 1,
+          "mutationCount": 0,
+          "verifyPassCount": 0,
+          "verifyFailCount": 0,
+          "probeCount": 0,
+          "toolsUsed": {},
+          "touchedFiles": [],
+          "inspectedFiles": [],
+          "activeAlertCount": 0,
+          "contentHash": "hash-err",
+          "stopAttribution": {
+            "kind": "llm_api_error",
+            "blame": "llm",
+            "severity": "red",
+            "label": "LLM 接口报错",
+            "reason": "上游模型返回 503 Service Unavailable",
+            "errorMessage": "503 Service Unavailable"
+          }
+        }
+        """
+        let errorTurn = try JSONDecoder().decode(TurnProjection.self, from: Data(errorTurnJson.utf8))
+        let errorAttr = try XCTUnwrap(errorTurn.stopAttribution)
+        XCTAssertEqual(errorAttr.kind, "llm_api_error")
+        XCTAssertTrue(errorAttr.isLlmFault)
+        XCTAssertTrue(errorAttr.isRed)
+        XCTAssertEqual(errorAttr.errorMessage, "503 Service Unavailable")
+        XCTAssertNil(errorAttr.resumePrompt)
+
+        let userAbortedWave = try JSONDecoder().decode(
+            WorkWave.self,
+            from: Data("""
+            {
+              "id": "wave-user-aborted",
+              "stopAttribution": {
+                "kind": "user_aborted",
+                "blame": "user",
+                "severity": "amber",
+                "label": "已中断",
+                "reason": "用户主动取消了本轮执行"
+              }
+            }
+            """.utf8)
+        )
+        let abortedAttr = try XCTUnwrap(userAbortedWave.stopAttribution)
+        XCTAssertEqual(abortedAttr.kind, "user_aborted")
+        XCTAssertFalse(abortedAttr.isLlmFault)
+        XCTAssertFalse(abortedAttr.isRed)
+
+        let legacyWave = try JSONDecoder().decode(WorkWave.self, from: Data(#"{"id":"wave-legacy"}"#.utf8))
+        XCTAssertNil(legacyWave.stopAttribution)
+    }
+
     // MARK: - Helpers
 
     private func decode(_ json: String) throws -> IpcServerMessage {

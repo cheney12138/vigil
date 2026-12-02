@@ -11,16 +11,17 @@ swift build --package-path "$ROOT" -c "$CONFIG"
 
 BIN_DIR="$(swift build --package-path "$ROOT" -c "$CONFIG" --show-bin-path)"
 BIN_PATH="$BIN_DIR/AgentPulseNotch"
+STAGING_BUNDLE="$ROOT/.build/.staging/${APP_NAME}.app"
 
-rm -rf "$APP_BUNDLE"
-mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
-cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
-chmod +x "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
+rm -rf "$STAGING_BUNDLE"
+mkdir -p "$STAGING_BUNDLE/Contents/MacOS" "$STAGING_BUNDLE/Contents/Resources"
+cp "$BIN_PATH" "$STAGING_BUNDLE/Contents/MacOS/$APP_NAME"
+chmod +x "$STAGING_BUNDLE/Contents/MacOS/$APP_NAME"
 if [ -d "$ROOT/Resources" ]; then
-  cp -R "$ROOT/Resources/." "$APP_BUNDLE/Contents/Resources/"
+  cp -R "$ROOT/Resources/." "$STAGING_BUNDLE/Contents/Resources/"
 fi
 
-cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
+cat > "$STAGING_BUNDLE/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -51,4 +52,27 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-echo "Built app bundle: $APP_BUNDLE"
+mkdir -p "$APP_BUNDLE"
+rsync -a --delete "$STAGING_BUNDLE/" "$APP_BUNDLE/"
+rm -rf "$STAGING_BUNDLE"
+
+SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
+if [ -z "$SIGN_IDENTITY" ]; then
+  SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
+    | grep -v 'REVOKED' \
+    | awk '/Apple Development:|Local Dev/ { print $2; exit }')"
+fi
+
+if [ -z "$SIGN_IDENTITY" ]; then
+  echo "Error: no valid anchored codesigning certificate found (ad-hoc signing is forbidden)." >&2
+  exit 1
+fi
+
+codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+REQ_OUT="$(codesign -d -r- "$APP_BUNDLE" 2>&1 || true)"
+if echo "$REQ_OUT" | grep -q 'cdhash'; then
+  echo "Error: codesign requirement still contains cdhash: $REQ_OUT" >&2
+  exit 1
+fi
+
+echo "Built & signed app bundle (in-place): $APP_BUNDLE ($SIGN_IDENTITY)"

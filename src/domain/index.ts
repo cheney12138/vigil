@@ -53,4 +53,8 @@ export {
   buildWaveHandoffSummary,
 } from './conflict-and-handoff.js';
 export type { ConflictParticipant } from './conflict-and-handoff.js';
+export {
+  evaluateStopAttribution,
+} from './stop-attribution.js';
+export type { StopAttributionInput } from './stop-attribution.js';
 export { SessionEngine } from './session-engine.js';

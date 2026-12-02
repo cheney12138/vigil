@@ -1,4 +1,7 @@
 import type {
+  AssetCandidate,
+  AssetDecisionRequest,
+  AssetDecisionResult,
   FactEvent,
   LifecycleState,
   NotchPillState,
@@ -172,6 +175,10 @@ export type IpcClientMessage =
   | {
       readonly type: 'interaction_response';
       readonly response: InteractionResponse;
+    }
+  | {
+      readonly type: 'asset_decision';
+      readonly decision: AssetDecisionRequest;
     };
 
 export type IpcServerMessage =
@@ -182,6 +189,7 @@ export type IpcServerMessage =
       readonly notch?: NotchPillState;
       readonly llmUsage?: LlmUsageSummary;
       readonly pendingInteractions?: readonly InteractionRequest[];
+      readonly assetCandidates?: readonly AssetCandidate[];
       readonly ts: number;
     }
   | {
@@ -213,6 +221,12 @@ export type IpcServerMessage =
   | {
       readonly type: 'interaction_result';
       readonly response: InteractionResponse;
+      readonly ts: number;
+    }
+  | {
+      readonly type: 'asset_candidates_update';
+      readonly assetCandidates: readonly AssetCandidate[];
+      readonly lastDecision?: AssetDecisionResult;
       readonly ts: number;
     }
   | {
@@ -258,8 +272,10 @@ export interface IpcServerHandlers {
   readonly getNotch?: () => NotchPillState;
   readonly getUsageSummary?: () => LlmUsageSummary | undefined;
   readonly getPendingInteractions?: () => readonly InteractionRequest[];
+  readonly getAssetCandidates?: () => readonly AssetCandidate[];
   readonly onBeacon: (event: BeaconEvent) => void;
   readonly onRequestDiagnose?: (sessionId: string, episodeId?: string, turnId?: string) => Promise<void>;
+  readonly onAssetDecision?: (decision: AssetDecisionRequest) => Promise<AssetDecisionResult> | AssetDecisionResult;
   /**
    * Called when a hook/extension opens a blocking interaction_request.
    * Resolves with the user's InteractionResponse (or `fallback_native` on timeout/no-UI).

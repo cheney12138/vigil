@@ -15,6 +15,11 @@ import Observation
 // `@ObservedObject` plumbing.
 // ============================================================================
 
+public enum DrawerMode: String, Sendable, Equatable {
+    case runtime
+    case assets
+}
+
 @MainActor
 @Observable
 public final class PulseStore {
@@ -90,6 +95,12 @@ public final class PulseStore {
     /// 用户点收起态交互冒泡直达时，交互卡默认翻到这一条（用户可以再手动切）。
     public var focusedInteractionRequestId: String?
 
+    /// SmartFlow 经验沉淀工坊状态。
+    public var drawerMode: DrawerMode = .runtime
+    public var assetCandidates: [AssetCandidate] = []
+    public var selectedAssetScope: String = "all"
+    public var inFlightAssetIds: Set<String> = []
+
     // MARK: - Private wiring
 
     @ObservationIgnored private let client: PulseSocketClient
@@ -136,6 +147,7 @@ public final class PulseStore {
                     self?.isConnected = connected
                     if !connected {
                         self?.notchState = nil
+                        self?.inFlightAssetIds.removeAll()
                     }
                 }
             }
@@ -149,6 +161,7 @@ public final class PulseStore {
         client.stop()
         isConnected = false
         notchState = nil
+        inFlightAssetIds.removeAll()
     }
 
     /// Re-requests a full snapshot from the daemon (cheap reconciliation path).
@@ -251,6 +264,143 @@ public final class PulseStore {
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
         showToast(toast)
+    }
+
+    // MARK: - SmartFlow 经验沉淀工坊
+
+    public struct AssetScopeTab: Identifiable, Equatable {
+        public let id: String
+        public let label: String
+        public let count: Int
+    }
+
+    public var pendingAssetCount: Int { assetCandidates.count }
+
+    public var filteredAssetCandidates: [AssetCandidate] {
+        switch selectedAssetScope {
+        case "all":
+            guard let activeProject = selectedWorkspace?.projectName, !activeProject.isEmpty else {
+                return assetCandidates
+            }
+            let prioritized = assetCandidates.filter { $0.scope != "global" && $0.projectName == activeProject }
+            guard !prioritized.isEmpty else { return assetCandidates }
+            let rest = assetCandidates.filter { !($0.scope != "global" && $0.projectName == activeProject) }
+            return prioritized + rest
+        case "global":
+            return assetCandidates.filter { $0.scope == "global" }
+        default:
+            return assetCandidates.filter { $0.projectName == selectedAssetScope && $0.scope != "global" }
+        }
+    }
+
+    public var assetScopeTabs: [AssetScopeTab] {
+        var tabs: [AssetScopeTab] = [
+            AssetScopeTab(id: "all", label: "全部", count: assetCandidates.count)
+        ]
+
+        var globalCount = 0
+        var projectCounts: [String: Int] = [:]
+        for candidate in assetCandidates {
+            if candidate.scope == "global" {
+                globalCount += 1
+            } else if !candidate.projectName.isEmpty {
+                projectCounts[candidate.projectName, default: 0] += 1
+            }
+        }
+
+        let activeProject = selectedWorkspace?.projectName
+        if let activeProject, let count = projectCounts[activeProject], count > 0 {
+            tabs.append(AssetScopeTab(id: activeProject, label: activeProject, count: count))
+        }
+
+        if globalCount > 0 {
+            tabs.append(AssetScopeTab(id: "global", label: "全局通用", count: globalCount))
+        }
+
+        let remainingProjects = projectCounts
+            .filter { $0.key != activeProject && $0.value > 0 }
+            .sorted { lhs, rhs in
+                if lhs.value == rhs.value { return lhs.key < rhs.key }
+                return lhs.value > rhs.value
+            }
+
+        for (project, count) in remainingProjects {
+            tabs.append(AssetScopeTab(id: project, label: project, count: count))
+        }
+
+        return tabs
+    }
+
+    public func setDrawerMode(_ mode: DrawerMode) {
+        guard drawerMode != mode else { return }
+        drawerMode = mode
+        if mode == .assets {
+            if selectedAssetScope == "all",
+               let activeProject = selectedWorkspace?.projectName,
+               !activeProject.isEmpty,
+               assetCandidates.contains(where: { $0.scope != "global" && $0.projectName == activeProject }) {
+                selectedAssetScope = activeProject
+            } else if !assetScopeTabs.contains(where: { $0.id == selectedAssetScope }) {
+                selectedAssetScope = "all"
+            }
+        }
+    }
+
+    public func toggleDrawerMode() {
+        setDrawerMode(drawerMode == .runtime ? .assets : .runtime)
+    }
+
+    public func selectAssetScope(_ scopeId: String) {
+        if scopeId == "all" || assetScopeTabs.contains(where: { $0.id == scopeId }) {
+            selectedAssetScope = scopeId
+        } else {
+            selectedAssetScope = "all"
+        }
+    }
+
+    public func submitAssetDecision(
+        candidateId: String,
+        action: AssetDecisionAction,
+        targetOptionId: String? = nil
+    ) {
+        guard !inFlightAssetIds.contains(candidateId) else { return }
+        var traceData: [String: String] = [
+            "action": "submit_asset_decision",
+            "candidateId": candidateId,
+            "decision": action.rawValue,
+        ]
+        if let targetOptionId {
+            traceData["targetOptionId"] = targetOptionId
+        }
+        AppTraceRecorder.shared.record("user_action", data: traceData)
+        inFlightAssetIds.insert(candidateId)
+        client.send(
+            .assetDecision(
+                AssetDecisionRequest(
+                    candidateId: candidateId,
+                    action: action,
+                    targetOptionId: targetOptionId
+                )
+            )
+        )
+    }
+
+    public func applyAssetCandidatesUpdate(
+        _ candidates: [AssetCandidate],
+        lastDecision: AssetDecisionResult? = nil
+    ) {
+        assetCandidates = candidates
+        let validIds = Set(candidates.map(\.id))
+        inFlightAssetIds = inFlightAssetIds.intersection(validIds)
+        if let decidedId = lastDecision?.candidateId {
+            inFlightAssetIds.remove(decidedId)
+        }
+        if selectedAssetScope != "all", filteredAssetCandidates.isEmpty {
+            selectedAssetScope = "all"
+        }
+        if let decision = lastDecision, !decision.message.isEmpty {
+            showToast(decision.message)
+        }
     }
 
     // MARK: - v0.9 交互请求（权限确认 / 单选多选问答）
@@ -553,6 +703,9 @@ public final class PulseStore {
 
         case let .interactionResolved(requestId, _, _):
             removeInteraction(requestId)
+
+        case let .assetCandidatesUpdate(candidates, lastDecision, _):
+            applyAssetCandidatesUpdate(candidates, lastDecision: lastDecision)
 
         case .ack, .pong:
             break

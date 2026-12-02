@@ -575,10 +575,18 @@ export class AnomalyEngine {
       if (!fact.isError) {
         // Only reset the loop when a verification/probe or the same failing shell tool succeeds;
         // intermediate read/edit steps are part of a retry cycle and must not mask an error loop.
+        const lowerTool = fact.tool.trim().toLowerCase();
+        const isShellExecTool =
+          lowerTool === 'bash' ||
+          lowerTool === 'run_command' ||
+          lowerTool === 'run_shell_command' ||
+          lowerTool === 'shell' ||
+          lowerTool === 'exec_command' ||
+          lowerTool === 'mcp_agy_fast_fast_run_checks';
         const resetsLoop =
           info?.category === 'verify' ||
           info?.category === 'probe' ||
-          (lastErrorTool !== undefined && fact.tool === lastErrorTool && fact.tool === 'bash');
+          (lastErrorTool !== undefined && fact.tool === lastErrorTool && isShellExecTool);
         if (resetsLoop) {
           lastFingerprint = undefined;
           lastErrorTool = undefined;

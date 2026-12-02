@@ -732,6 +732,8 @@ export function parsePiSessionJsonl(
           const parts = asArray(messageContent);
           const textChunks: string[] = [];
           let actionSeq = 0;
+          let thinkingLength = 0;
+          let hasThinkingInParts = false;
 
           if (parts) {
             for (const part of parts) {
@@ -741,6 +743,14 @@ export function parsePiSessionJsonl(
               if (partType === 'text') {
                 const text = asString(obj['text']);
                 if (text !== undefined && text.length > 0) textChunks.push(text);
+                continue;
+              }
+              if (partType === 'thinking') {
+                hasThinkingInParts = true;
+                const thinkingText = asString(obj['thinking']);
+                if (thinkingText !== undefined) {
+                  thinkingLength += thinkingText.trim().length;
+                }
                 continue;
               }
               if (partType !== 'toolCall') continue;
@@ -793,8 +803,21 @@ export function parsePiSessionJsonl(
             textChunks.push(messageContent);
           }
 
+          if (!hasThinkingInParts) {
+            thinkingLength = asString(message['thinking'])?.trim().length ?? 0;
+          }
+
           const stopReason = asString(message['stopReason']);
           const model = asString(message['model']);
+          const provider = asString(message['provider']);
+          const rawErrorMessage = asString(message['errorMessage'])?.trim();
+          const errorMessage =
+            rawErrorMessage !== undefined && rawErrorMessage.length > 0
+              ? summarize(rawErrorMessage, ERROR_SUMMARY_LIMIT)
+              : undefined;
+          const usage = asObject(message['usage']);
+          const outputTokens = asNumber(usage?.['output']);
+          const totalTokens = asNumber(usage?.['totalTokens']);
           const note: AssistantNoteFact = {
             kind: 'assistant_note',
             id: `${entry.id}:note`,
@@ -804,6 +827,12 @@ export function parsePiSessionJsonl(
             hasThinking: hasThinkingPart(parts) || typeof message['thinking'] === 'string',
             ...(stopReason !== undefined ? { stopReason } : {}),
             ...(model !== undefined ? { model } : {}),
+            ...(provider !== undefined && provider.length > 0 ? { provider } : {}),
+            ...(errorMessage !== undefined ? { errorMessage } : {}),
+            thinkingLength,
+            toolCallCount: actionSeq,
+            ...(outputTokens !== undefined ? { outputTokens } : {}),
+            ...(totalTokens !== undefined ? { totalTokens } : {}),
           };
           pushFact(note);
           continue;

@@ -1,5 +1,6 @@
 import SwiftUI
 import Foundation
+import AppKit
 
 // ============================================================================
 // WaveCard — 统一任务卡（single_turn 与 parallel_wave 共用同一套人话结构）
@@ -36,13 +37,16 @@ private enum WaveStatusKind {
     case verifiedPass
     case unverifiedMutation
     case failingExit
+    case llmStopError
+    case llmSilentStop
     case done
 
     var isActiveRunning: Bool {
         switch self {
         case .executingTool, .thinking, .compacting, .running: return true
         case .stalled, .waitingUser, .aborted, .failingLoop,
-             .verifiedPass, .unverifiedMutation, .failingExit, .done:
+             .verifiedPass, .unverifiedMutation, .failingExit,
+             .llmStopError, .llmSilentStop, .done:
             return false
         }
     }
@@ -87,7 +91,7 @@ struct WaveCard: View {
 
     /// 头部状态标签：明确区分「执行工具」vs「LLM 思考中」vs「压缩上下文」vs 结束态四级交付结论。
     private var statusKind: WaveStatusKind {
-        let states = wave.workers.map(\.liveState)
+        let states = wave.isRunning ? wave.activeWorkerStates : wave.workers.map(\.liveState)
         if wave.isRunning {
             if states.contains(.stalled) { return .stalled }
             if states.contains(.aborted) { return .aborted }
@@ -97,12 +101,14 @@ struct WaveCard: View {
             if states.contains(.thinking) { return .thinking }
             return .running
         }
-        if let receipt = wave.deliveryReceipt {
-            if receipt.isVerifiedPass { return .verifiedPass }
-            if receipt.isUnverifiedMutation { return .unverifiedMutation }
-            if receipt.isFailingExit { return .failingExit }
-            return .done
+        if wave.deliveryReceipt?.isFailingExit == true { return .failingExit }
+        if let attr = wave.stopAttribution, attr.isLlmFault {
+            return attr.isRed ? .llmStopError : .llmSilentStop
         }
+        if wave.deliveryReceipt?.isUnverifiedMutation == true { return .unverifiedMutation }
+        if wave.deliveryReceipt?.isVerifiedPass == true { return .verifiedPass }
+        if wave.stopAttribution?.kind == "user_aborted" { return .aborted }
+        if wave.deliveryReceipt != nil { return .done }
         if states.contains(.stalled) { return .stalled }
         if states.contains(.aborted) { return .aborted }
         if wave.evidenceLevel == .failingLoop || wave.verifyFailCount > 0 { return .failingLoop }
@@ -122,6 +128,12 @@ struct WaveCard: View {
         case .verifiedPass: return "已实测通过"
         case .unverifiedMutation: return "未验证交付"
         case .failingExit: return "带伤停机"
+        case .llmStopError:
+            let label = wave.stopAttribution?.label.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return label.isEmpty ? "LLM 接口报错" : label
+        case .llmSilentStop:
+            let label = wave.stopAttribution?.label.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return label.isEmpty ? "LLM 空回早停" : label
         case .done: return "已完成"
         }
     }
@@ -139,6 +151,8 @@ struct WaveCard: View {
         case .verifiedPass: return "checkmark.seal.fill"
         case .unverifiedMutation: return "exclamationmark.triangle.fill"
         case .failingExit: return "xmark.octagon.fill"
+        case .llmStopError: return "bolt.slash.fill"
+        case .llmSilentStop: return "exclamationmark.bubble.fill"
         case .done: return "checkmark.circle.fill"
         }
     }
@@ -148,8 +162,8 @@ struct WaveCard: View {
         case .executingTool, .verifiedPass: return PulsePalette.emerald
         case .thinking: return PulsePalette.violet
         case .compacting, .running: return PulsePalette.sky
-        case .stalled, .waitingUser, .unverifiedMutation: return PulsePalette.amber
-        case .aborted, .failingLoop, .failingExit: return PulsePalette.coral
+        case .stalled, .waitingUser, .unverifiedMutation, .llmSilentStop: return PulsePalette.amber
+        case .aborted, .failingLoop, .failingExit, .llmStopError: return PulsePalette.coral
         case .done: return PulsePalette.secondaryText
         }
     }
@@ -183,9 +197,9 @@ struct WaveCard: View {
 
     private var alertBannerIsCritical: Bool {
         switch statusKind {
-        case .stalled, .aborted, .failingLoop, .failingExit: return true
+        case .stalled, .aborted, .failingLoop, .failingExit, .llmStopError: return true
         case .executingTool, .thinking, .compacting, .running, .waitingUser,
-             .verifiedPass, .unverifiedMutation, .done:
+             .verifiedPass, .unverifiedMutation, .llmSilentStop, .done:
             return false
         }
     }
@@ -212,7 +226,8 @@ struct WaveCard: View {
         case .failingLoop: return repeatedFailureText
         case .aborted: return "任务已中断"
         case .executingTool, .thinking, .compacting, .running,
-             .verifiedPass, .unverifiedMutation, .failingExit, .done:
+             .verifiedPass, .unverifiedMutation, .failingExit,
+             .llmStopError, .llmSilentStop, .done:
             return nil
         }
     }
@@ -306,12 +321,8 @@ struct WaveCard: View {
         }
     }
 
-    private var isGitReconciled: Bool {
-        wave.deliveryReceipt?.gitReconciled == true || sourceChanges.contains(where: { $0.fromGit == true })
-    }
-
-    /// 代码改动是否展开：焦点卡默认展开，历史卡默认收起（省空间）。
-    private var isCodeChangesExpanded: Bool { codeChangesOverride ?? isFocusCard }
+    /// 代码改动是否展开：运行中默认收起，结束后焦点卡默认展开，历史卡默认收起。
+    private var isCodeChangesExpanded: Bool { codeChangesOverride ?? (isFocusCard && !wave.isRunning) }
 
     private var isSubtasksExpanded: Bool {
         if let override = subtasksExpandedOverride { return override }
@@ -323,6 +334,9 @@ struct WaveCard: View {
     var body: some View {
         let changes = sourceChanges
         let steps = allTimelineSteps
+        let showNarrateButton = !wave.isRunning
+            && !wave.hasRealAiNarrative
+            && (!changes.isEmpty || steps.count >= 2)
 
         let hasEvidenceSection = !steps.isEmpty
             || !changes.isEmpty
@@ -332,7 +346,7 @@ struct WaveCard: View {
         VStack(alignment: .leading, spacing: 10) {
             // Zone 1: 顶部状态行 + 任务焦点标题（清晰主次，无浮夸胶囊框）
             VStack(alignment: .leading, spacing: 6) {
-                headerRow
+                headerRow(showNarrateButton: showNarrateButton)
 
                 if let promptText {
                     Text(promptText)
@@ -348,7 +362,9 @@ struct WaveCard: View {
 
             // Zone 2: 唯一重点结论 / 异常行动带（主操作焦点）
             deliveryReceiptStrip
+            stopAttributionStrip
             unifiedRunningAlertPanel
+            nativeWaitingUserStrip
             historicalTrapStrip
             finishedPolicyViolationsStrip
             progressNoteBlock
@@ -373,7 +389,7 @@ struct WaveCard: View {
                     WaveCodeChangesSection(
                         sourceChanges: changes,
                         isFocusCard: isFocusCard,
-                        isGitReconciled: isGitReconciled,
+                        isWaveRunning: wave.isRunning,
                         overrideExpanded: $codeChangesOverride,
                         showAll: $codeChangesShowAll
                     )
@@ -473,9 +489,11 @@ struct WaveCard: View {
     @ViewBuilder
     private var deliveryReceiptStrip: some View {
         if activeDeliveryReceipt != nil || trimmedHandoffSummary != nil {
+            let isCleanPass = activeDeliveryReceipt?.isVerifiedPass == true
+                && activeDeliveryReceipt?.hasUncoveredStacks != true
             DeliveryReceiptStrip(
                 receipt: activeDeliveryReceipt,
-                handoffSummary: trimmedHandoffSummary,
+                handoffSummary: isCleanPass ? nil : trimmedHandoffSummary,
                 onCopyFollowUp: { prompt in
                     store.copyToClipboard(prompt, toast: "追问指令已复制 ✓")
                 },
@@ -483,6 +501,27 @@ struct WaveCard: View {
                     store.copyToClipboard(handoff, toast: "交付摘要已复制 ✓")
                 }
             )
+        }
+    }
+
+    @ViewBuilder
+    private var stopAttributionStrip: some View {
+        if !wave.isRunning,
+           let attr = wave.stopAttribution,
+           attr.isLlmFault {
+            let reason = attr.reason.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !reason.isEmpty {
+                let trimmedPrompt = attr.resumePrompt?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let prompt = (trimmedPrompt?.isEmpty == false) ? trimmedPrompt : nil
+                CompactAlertStrip(
+                    reason: reason,
+                    isCritical: attr.isRed,
+                    steeringPrompt: prompt,
+                    onCopy: { prompt in
+                        store.copyToClipboard(prompt, toast: "续跑指令已复制 ✓")
+                    }
+                )
+            }
         }
     }
 
@@ -496,6 +535,21 @@ struct WaveCard: View {
                     let toast = items.count > 1 ? "已复制全部 \(items.count) 条纠偏指令 ✓" : "纠偏指令已复制 ✓"
                     store.copyToClipboard(prompt, toast: toast)
                 }
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var nativeWaitingUserStrip: some View {
+        if wave.isRunning,
+           statusKind == .waitingUser,
+           store.pendingInteractions.isEmpty,
+           unifiedRunningAlertEntries.isEmpty {
+            CompactAlertStrip(
+                reason: "等待你在宿主窗口确认工具或命令授权，确认后将自动继续",
+                isCritical: false,
+                steeringPrompt: nil,
+                onCopy: { _ in }
             )
         }
     }
@@ -611,7 +665,7 @@ struct WaveCard: View {
 
     // MARK: - ① 头部：Logo + 状态标签 + 唯一一个解读按钮
 
-    private var headerRow: some View {
+    private func headerRow(showNarrateButton: Bool) -> some View {
         HStack(spacing: 7) {
             // 卡片头部保持静止，用利落的排版层级（无臃肿状态胶囊）呈现状态与耗时。
             AgentLogoView(agentType: headerAgentType, isProcessing: false, size: 13)
@@ -620,7 +674,9 @@ struct WaveCard: View {
 
             Spacer(minLength: 6)
 
-            narrateButton
+            if showNarrateButton {
+                narrateButton
+            }
         }
     }
 
@@ -662,11 +718,13 @@ struct WaveCard: View {
         .fixedSize()
     }
 
-    /// 全卡唯一一个 AI 入口：降为低调克制的次级按钮，绝不与真正的主操作（复制纠偏/追问）抢视觉重心。
+    /// 全卡唯一一个 AI 入口：明确做成可交互的次级操作按钮（图标 + 悬停高光 + 手型光标 + 按压与解读中反馈），
+    /// 一眼可识别为可点击触发器，而非静态徽章，同时不与主告警操作抢重心。
     private var narrateButton: some View {
-        let interpreted = wave.hasRealAiNarrative
-
-        return Button {
+        NarrateActionButton(
+            isInterpreted: wave.hasRealAiNarrative,
+            narrativeFingerprint: "\(wave.hasRealAiNarrative)|\(wave.summary.count)|\(wave.decisionNote?.count ?? 0)"
+        ) {
             if wave.workers.isEmpty {
                 store.requestDiagnose(sessionId: wave.primarySessionId, turnId: wave.primaryTurnId)
             } else {
@@ -674,27 +732,7 @@ struct WaveCard: View {
                     store.requestDiagnose(sessionId: worker.sessionId, turnId: worker.turnId)
                 }
             }
-        } label: {
-            Text(interpreted ? "重新解读" : "AI 解读")
-                .font(.system(size: 9, weight: .medium))
-                .foregroundStyle(PulsePalette.secondaryText)
-                .lineLimit(1)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2.5)
-                .background(
-                    RoundedRectangle(cornerRadius: 5.5, style: .continuous)
-                        .fill(Color.white.opacity(0.055))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 5.5, style: .continuous)
-                        .stroke(PulsePalette.hairline, lineWidth: 1)
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 5.5, style: .continuous))
         }
-        .buttonStyle(.plain)
-        .help(interpreted
-              ? "重新用 DeepSeek 生成这一轮的大白话解读"
-              : "按需调用 DeepSeek 把这一轮翻译成人话（卡片本身 0 Token）")
     }
 
     // MARK: - ②.5 运行中进度广播（v1.0）
@@ -753,7 +791,10 @@ struct WaveCard: View {
 
     @ViewBuilder
     private var fallbackFinishedAlertStrip: some View {
-        if !wave.isRunning, wave.deliveryReceipt == nil, let reason = alertReason {
+        if !wave.isRunning,
+           wave.deliveryReceipt == nil,
+           !(wave.stopAttribution?.isLlmFault == true),
+           let reason = alertReason {
             CompactAlertStrip(
                 reason: reason,
                 isCritical: alertIsCritical,
@@ -763,5 +804,123 @@ struct WaveCard: View {
                 }
             )
         }
+    }
+}
+
+private struct TactileActionButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.96 : 1.0)
+            .opacity(configuration.isPressed ? 0.82 : 1.0)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
+/// 卡片右上角「AI 解读 / 重新解读」触发按钮：带图标、顶边微光按键质感、悬停态、手型光标与点击即时反馈。
+private struct NarrateActionButton: View {
+    let isInterpreted: Bool
+    let narrativeFingerprint: String
+    let action: () -> Void
+
+    @State private var isHovered = false
+    @State private var isRequesting = false
+    @State private var resetTask: Task<Void, Never>?
+
+    private var accentColor: Color {
+        isInterpreted ? Color.white.opacity(0.75) : PulsePalette.violet
+    }
+
+    var body: some View {
+        Button {
+            guard !isRequesting else { return }
+            isRequesting = true
+            action()
+            resetTask?.cancel()
+            resetTask = Task {
+                try? await Task.sleep(for: .seconds(6))
+                if !Task.isCancelled {
+                    isRequesting = false
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                if isRequesting {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.55)
+                        .frame(width: 9, height: 9)
+                } else {
+                    Image(systemName: isInterpreted ? "arrow.clockwise" : "sparkles")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(isHovered ? Color.white : accentColor)
+                }
+
+                Text(isRequesting ? "解读中…" : (isInterpreted ? "重新解读" : "AI 解读"))
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(
+                        isRequesting
+                            ? PulsePalette.secondaryText
+                            : (isHovered ? Color.white : Color.white.opacity(0.86))
+                    )
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 8.5)
+            .padding(.vertical, 3.5)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(
+                        isHovered
+                            ? (isInterpreted ? Color.white.opacity(0.15) : PulsePalette.violet.opacity(0.22))
+                            : (isInterpreted ? Color.white.opacity(0.085) : PulsePalette.violet.opacity(0.12))
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .stroke(
+                        LinearGradient(
+                            colors: [
+                                isHovered
+                                    ? (isInterpreted ? Color.white.opacity(0.36) : PulsePalette.violet.opacity(0.65))
+                                    : (isInterpreted ? Color.white.opacity(0.22) : PulsePalette.violet.opacity(0.38)),
+                                isHovered
+                                    ? Color.white.opacity(0.16)
+                                    : Color.white.opacity(0.08),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 1
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(TactileActionButtonStyle())
+        .disabled(isRequesting)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.14)) {
+                isHovered = hovering
+            }
+            if hovering {
+                NSCursor.pointingHand.set()
+            } else {
+                NSCursor.arrow.set()
+            }
+        }
+        .onDisappear {
+            resetTask?.cancel()
+            if isHovered {
+                isHovered = false
+                NSCursor.arrow.set()
+            }
+        }
+        .onChange(of: narrativeFingerprint) { _, _ in
+            if isRequesting {
+                resetTask?.cancel()
+                isRequesting = false
+            }
+        }
+        .help(isInterpreted
+              ? "点击重新用 DeepSeek 生成这一轮的大白话解读"
+              : "点击按需调用 DeepSeek 把这一轮翻译成人话（卡片本身 0 Token）")
     }
 }

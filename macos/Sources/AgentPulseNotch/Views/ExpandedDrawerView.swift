@@ -5,11 +5,10 @@ import Foundation
 // ExpandedDrawerView — 展开态：项目工作台（宽 610 × 高度随内容自适应 240–540）
 //
 // 信息层级（从上到下，全部面向用户语言，不出现任何内部工程术语）：
-//   1. 顶栏（DrawerHeaderView）：品牌 Logo + 连接状态 + 项目 Tab + Pin / 刷新 / 收起
-//   2. 焦点任务卡（WaveCard）：优先展示在跑的波次，全部空闲时取最新一条。
+//   1. 顶栏（DrawerHeaderView）：品牌 Logo + 项目 Tab + 视图切换 / 收起
+//   2. 焦点任务卡（WaveCard）：有在跑任务时并列展示所有活跃波次，全部空闲时取最新一条。
 //   3. 交互置顶（v0.9）：有待处理的权限确认 / 问答请求时，交互卡钉在滚动内容最顶部。
-//   4. 近期记录：还有更早的历史波次时，焦点卡下方一行「▸ 近期记录（N）」。
-//   5. 兜底：未连接 / 空会话引导（含一键复制启动命令）+ 底部 toast 浮层。
+//   4. 兜底：未连接 / 空会话引导（含一键复制启动命令）+ 底部 toast 浮层。
 //
 // 向后兼容：连接旧版 daemon（没有 workspaces）时，自动回落原来的 sessions 渲染。
 //
@@ -49,15 +48,11 @@ struct ExpandedDrawerView: View {
     private static let drawerCommand = "npm run replay -- daemon --llm auto"
     /// 灵动岛高度有限：旧版会话视图只展示最近 4 轮，更早的收敛成一行提示。
     private static let maxVisibleTurns = 4
-    /// 焦点卡之下最多再展开 3 条历史波次（默认全部收起）。
-    private static let maxHistoryWaves = 3
     /// 顶栏下方那条 0.75pt 分隔线。
     private static let headerHairlineHeight: CGFloat = 0.75
 
     @State private var measuredContentHeight: CGFloat = 0
     @State private var measuredHeaderHeight: CGFloat = drawerHeaderHeightFallback
-    /// 历史波次折叠条：默认收起（切项目时自动重置为 false，见 body 的 onChange）。
-    @State private var showHistoryWaves = false
 
     /// 展开态内容需要避开屏幕顶部的物理刘海。
     private var topInset: CGFloat {
@@ -81,7 +76,9 @@ struct ExpandedDrawerView: View {
                         InteractionPromptCard(store: store, requests: store.pendingInteractions)
                     }
 
-                    if let workspace = store.selectedWorkspace {
+                    if store.drawerMode == .assets {
+                        AssetWorkshopView(store: store)
+                    } else if let workspace = store.selectedWorkspace {
                         // 干预告警不再独立成卡：它内嵌在焦点任务卡里（见 WaveCard.alertStrip）。
                         wavesSection(for: workspace)
                     } else if let session = store.selectedSession {
@@ -116,9 +113,8 @@ struct ExpandedDrawerView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .overlay(alignment: .bottom) { toastLayer }
         .animation(.spring(response: 0.28, dampingFraction: 0.9), value: store.toastMessage)
-        .onChange(of: store.selectedWorkspaceId) { _, _ in
-            // 切项目时历史折叠区自动收起：每个项目默认都是「一张焦点卡」的紧致形态。
-            showHistoryWaves = false
+        .onChange(of: store.drawerMode) { _, _ in
+            reportDesiredHeight()
         }
         .onPreferenceChange(DrawerHeaderHeightKey.self) { height in
             guard height > 0, abs(height - measuredHeaderHeight) >= 0.5 else { return }
@@ -144,7 +140,9 @@ struct ExpandedDrawerView: View {
     /// 把「顶栏 + 内容 + 上下间距」的真实总高回调给 store。
     /// 无内容（空态引导）时直接落到最小高度 240，不再把窗口撑成大黑框。
     private func reportDesiredHeight() {
-        let hasContent = store.selectedWorkspace != nil || store.selectedSession != nil
+        let hasContent = store.drawerMode == .assets
+            || store.selectedWorkspace != nil
+            || store.selectedSession != nil
         // 注意：DrawerScrollContentHeightKey 挂在 .padding(.top/.bottom) 之后，
         // measuredContentHeight 已含上下内边距，绝不能再重复叠加。
         let total: CGFloat = hasContent
@@ -163,24 +161,16 @@ struct ExpandedDrawerView: View {
         }
     }
 
-    // MARK: - 活跃任务卡全展 + 折叠的近期记录（项目级主体）
+    // MARK: - 当下焦点任务卡（灵动岛只聚焦实时或最新一轮）
 
-    /// 任务区主结构（v0.9 核心修复）：
-    /// - **同时跑 2 个独立对话时，2 张活跃卡并列直出** —— 绝不把第 2 个在跑的任务
-    ///   藏进「近期记录」，用户根本不该为了看见活干到哪了去展开折叠区；
-    /// - 只有全部空闲时才回到「一张焦点卡」的紧致形态；
-    /// - 已结束的波次全部进「近期记录」，默认收起。
+    /// 任务区主结构：
+    /// - 有在跑任务时并列展示所有 `runningWaves`；
+    /// - 全部空闲时只展示最新刚刚结束的那 1 张焦点卡（历史回放留给未来桌面 GUI）。
     private func wavesSection(for workspace: WorkspaceSummary) -> some View {
         let runningWaves = workspace.waves.filter(\.isRunning)
-        let primaryWaves: [WorkWave]
-        let historyWaves: [WorkWave]
-        if !runningWaves.isEmpty {
-            primaryWaves = runningWaves
-            historyWaves = workspace.waves.filter { !$0.isRunning }
-        } else {
-            primaryWaves = Array(workspace.waves.prefix(1))
-            historyWaves = Array(workspace.waves.dropFirst())
-        }
+        let primaryWaves: [WorkWave] = runningWaves.isEmpty
+            ? Array(workspace.waves.prefix(1))
+            : runningWaves
         // 告警 / 干预建议只保留一份：第一张活跃卡自己没有的就拿工作区级 / 其它波次的补上。
         let guidanceFallback = workspace.steeringGuidance ?? latestGuidance(in: workspace)
         let alertFallback = alertFallbackText(in: workspace)
@@ -217,19 +207,6 @@ struct ExpandedDrawerView: View {
                         suppressFileConflictGuardrail: showWorkspaceConflictBanner
                     )
                 }
-
-                if !historyWaves.isEmpty {
-                    historyToggle(count: historyWaves.count)
-
-                    if showHistoryWaves {
-                        ForEach(Array(historyWaves.prefix(Self.maxHistoryWaves).enumerated()), id: \.element.id) { item in
-                            WaveCard(store: store, wave: item.element)
-                        }
-                        if historyWaves.count > Self.maxHistoryWaves {
-                            foldedHint("已折叠更早的 \(historyWaves.count - Self.maxHistoryWaves) 个任务")
-                        }
-                    }
-                }
             }
         }
     }
@@ -243,35 +220,13 @@ struct ExpandedDrawerView: View {
     }
 
     /// 默认只渲染一张焦点卡，所以「全项目唯一一条告警」得由它承担展示责任：
-    /// 优先工作区级告警，其次从任意波次里拿第一条 —— 避免告警被埋在折叠掉的历史卡里。
+    /// 优先工作区级告警，其次从任意波次里拿第一条 —— 避免告警被埋在更早波次里。
     private func alertFallbackText(in workspace: WorkspaceSummary) -> String? {
         if let banner = readableWaveText(workspace.activeAlertBanner ?? "") { return banner }
         for wave in workspace.waves {
             if let banner = readableWaveText(wave.activeAlertBanner ?? "") { return banner }
         }
         return nil
-    }
-
-    /// 一行极轻盈的历史折叠切换条：默认收起，让整个灵动岛只占一张卡的高度。
-    private func historyToggle(count: Int) -> some View {
-        Button {
-            withAnimation(.spring(response: 0.3, dampingFraction: 0.88)) {
-                showHistoryWaves.toggle()
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: showHistoryWaves ? "chevron.down" : "chevron.right")
-                    .font(.system(size: 6.5, weight: .bold))
-                Text("近期记录（\(count)）")
-                    .font(.system(size: 9, weight: .medium))
-                Spacer(minLength: 0)
-            }
-            .foregroundStyle(PulsePalette.tertiaryText)
-            .padding(.vertical, 2)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help(showHistoryWaves ? "收起更早的任务" : "展开更早的 \(count) 个任务")
     }
 
     private var emptyWavesHint: some View {

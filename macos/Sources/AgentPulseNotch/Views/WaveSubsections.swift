@@ -322,7 +322,7 @@ struct WaveTimelineSection: View {
 struct WaveCodeChangesSection: View {
     let sourceChanges: [FileChangeSummary]
     let isFocusCard: Bool
-    var isGitReconciled: Bool = false
+    var isWaveRunning: Bool = false
     @Binding var overrideExpanded: Bool?
     @Binding var showAll: Bool
 
@@ -333,8 +333,8 @@ struct WaveCodeChangesSection: View {
     private var totalAddedLines: Int { sourceChanges.reduce(0) { $0 + max(0, $1.addedLines) } }
     private var totalRemovedLines: Int { sourceChanges.reduce(0) { $0 + max(0, $1.removedLines) } }
 
-    /// 代码改动是否展开：焦点卡默认展开，历史卡默认收起（省空间）。
-    private var isExpanded: Bool { overrideExpanded ?? isFocusCard }
+    /// 代码改动是否展开：运行中默认收起为 1 行摘要，结束后焦点卡默认展开，历史卡默认收起。
+    private var isExpanded: Bool { overrideExpanded ?? (isFocusCard && !isWaveRunning) }
 
     /// 焦点卡默认只亮前 3 个文件；点过「展开其余」后最多 8 个；历史卡一次最多 8 行。
     private var visibleCodeChanges: [FileChangeSummary] {
@@ -374,15 +374,6 @@ struct WaveCodeChangesSection: View {
                             Text(removed)
                                 .font(.system(size: 8.5, weight: .bold, design: .monospaced))
                                 .foregroundStyle(PulsePalette.coral)
-                        }
-                        if isGitReconciled {
-                            Text("Git 核验")
-                                .font(.system(size: 7.5, weight: .semibold))
-                                .foregroundStyle(PulsePalette.emerald)
-                                .padding(.horizontal, 4.5)
-                                .padding(.vertical, 1)
-                                .background(Capsule(style: .continuous).fill(PulsePalette.emerald.opacity(0.14)))
-                                .fixedSize()
                         }
                         Spacer(minLength: 0)
                     }
@@ -457,14 +448,6 @@ struct WaveCodeChangesSection: View {
                     .foregroundStyle(PulsePalette.metaText)
                     .lineLimit(1)
                     .truncationMode(.tail)
-            } else if change.fromGit == true {
-                Text("Git")
-                    .font(.system(size: 7.5, weight: .medium))
-                    .foregroundStyle(PulsePalette.tertiaryText)
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 0.5)
-                    .background(Capsule(style: .continuous).fill(Color.white.opacity(0.07)))
-                    .fixedSize()
             }
             Spacer(minLength: 0)
         }
@@ -704,29 +687,25 @@ struct WaveConclusionSection: View {
                     : candidate
             }
             if change != nil || tradeoff != nil {
-                HStack(alignment: .top, spacing: 6) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        if let change {
-                            LabeledLine(
-                                icon: "wrench.and.screwdriver.fill",
-                                label: "实质改动",
-                                text: change,
-                                tint: PulsePalette.sky,
-                                lineLimit: 2
-                            )
-                        }
-                        if let tradeoff {
-                            LabeledLine(
-                                icon: "arrow.triangle.branch",
-                                label: "关键取舍",
-                                text: tradeoff,
-                                tint: PulsePalette.violet,
-                                lineLimit: 2
-                            )
-                        }
+                VStack(alignment: .leading, spacing: 3) {
+                    if let change {
+                        LabeledLine(
+                            icon: "wrench.and.screwdriver.fill",
+                            label: "实质改动",
+                            text: change,
+                            tint: PulsePalette.sky,
+                            lineLimit: 2
+                        )
                     }
-                    Spacer(minLength: 0)
-                    aiNarrativeMarker
+                    if let tradeoff {
+                        LabeledLine(
+                            icon: "arrow.triangle.branch",
+                            label: "关键取舍",
+                            text: tradeoff,
+                            tint: PulsePalette.violet,
+                            lineLimit: 2
+                        )
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -734,25 +713,14 @@ struct WaveConclusionSection: View {
                   activeDeliveryReceipt == nil,
                   let summary,
                   !isDuplicateText(summary, of: prompt) {
-            // 0-Token 模式的交付结论：一行干净的绿色 ✓，绝不复读用户提问。
-            deliveryLine(summary)
+            let hasSubtasks = wave.mode == .parallelWave || !(wave.subagents ?? []).isEmpty
+            let isRedundantSubtaskSummary = hasSubtasks
+                && (summary.contains("子任务并行") || summary.contains("子任务已完成"))
+            // 0-Token 模式的交付结论：一行干净的绿色 ✓，绝不复读用户提问或上方已列出的子任务计数。
+            if !isRedundantSubtaskSummary {
+                deliveryLine(summary)
+            }
         }
-    }
-
-    /// 卡片角落的一枚极简标记：只有真的跑过 AI 解读才出现，
-    /// 不再用底部常驻的「模型 · 远程 N 次 · … tok」开发调试条占位。
-    private var aiNarrativeMarker: some View {
-        let cached = wave.cacheHit == true
-        return Text(cached ? "DeepSeek · 缓存命中" : "DeepSeek")
-            .font(.system(size: 7.5, weight: .semibold))
-            .foregroundStyle(PulsePalette.tertiaryText)
-            .padding(.horizontal, 3.5)
-            .padding(.vertical, 0.5)
-            .background(Capsule(style: .continuous).fill(Color.white.opacity(0.07)))
-            .fixedSize()
-            .help(cached
-                  ? "这条解读直接命中本地缓存，没有产生模型调用"
-                  : "这条解读由 DeepSeek 生成（0-Token 之外的按需解读）")
     }
 
     private func deliveryLine(_ text: String) -> some View {

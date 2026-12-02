@@ -1,4 +1,7 @@
 import type {
+  AssetCandidate,
+  AssetDecisionRequest,
+  AssetDecisionResult,
   CommandBaselineStats,
   FactEvent,
   NotchPillState,
@@ -12,6 +15,7 @@ import { buildNotchPillState, buildWorkspaceSummaries } from '../domain/work-wav
 import type { FsPolicyEvaluator } from '../adapters/policy/fs-policy-loader.js';
 import type { TrapMemoryPort } from '../adapters/smartflow/trap-memory.js';
 import type {
+  AssetWorkbenchPort,
   BeaconEvent,
   GroundTruthPort,
   InteractionRequest,
@@ -73,6 +77,12 @@ const COMMAND_TOOL_NAMES: ReadonlySet<string> = new Set([
 ]);
 
 const PROBE_RECHECK_INTERVAL_MS = 20_000;
+const AGY_NATIVE_CONFIRM_HINT_MS = 20_000;
+
+function isMcpToolCallName(toolName: string): boolean {
+  const lower = toolName.trim().toLowerCase();
+  return lower.startsWith('mcp_') || lower === 'call_mcp_tool';
+}
 
 /**
  * Application orchestrator for the real-time, dual-track live monitor.
@@ -104,6 +114,8 @@ export interface LiveDaemonOptions {
   readonly policyEvaluator?: FsPolicyEvaluator;
   /** Optional read-only historical trap memory adapter (SmartFlow trace.db). */
   readonly trapMemory?: TrapMemoryPort;
+  /** Optional SmartFlow asset workbench adapter for surfacing & promoting cold-start assets. */
+  readonly assetWorkbench?: AssetWorkbenchPort;
   /**
    * Optional zero-cost local cache lookup so previously requested narratives survive
    * daemon restarts without issuing any remote LLM calls.
@@ -151,14 +163,18 @@ export class LiveDaemon {
   private readonly gitTracker: GitWorkspaceTracker | undefined;
   private readonly policyTracker: PolicyWorkspaceTracker | undefined;
   private readonly trapTracker: TrapLookupTracker | undefined;
+  private commandBaselines: ReadonlyMap<string, CommandBaselineStats> | undefined;
+  private assetCandidatesCache: readonly AssetCandidate[] = [];
   private stallTimer: ReturnType<typeof setInterval> | undefined;
   private started = false;
   private readonly recordedVerdicts = new Set<string>();
+  private readonly recordedStopAttributions = new Set<string>();
   private readonly activeConflictFingerprints = new Map<string, string>();
   private static readonly MAX_RECORDED_VERDICTS = 256;
 
   constructor(options: LiveDaemonOptions) {
     this.options = options;
+    this.commandBaselines = options.commandBaselines;
     const stall = options.stallTimeoutMs;
     this.stallTimeoutMs =
       stall === undefined || !Number.isFinite(stall) ? DEFAULT_STALL_TIMEOUT_MS : Math.max(1, stall);
@@ -230,15 +246,18 @@ export class LiveDaemon {
       return;
     }
     this.started = true;
+    this.assetCandidatesCache = this.loadAssetCandidatesSafe();
     await this.options.ipc.start({
-      getSnapshot: () => this.getSnapshots(),
+      getSnapshot: () => this.getSnapshots().map((snapshot) => this.compactSnapshotForWire(snapshot)),
       getWorkspaces: () => this.getWorkspaces(),
       getNotch: () => this.getNotchPillState(),
       getUsageSummary: () => this.getUsageSummary(),
       getPendingInteractions: () => this.getPendingInteractions(),
+      getAssetCandidates: () => this.assetCandidatesCache,
       onBeacon: (event) => this.handleBeacon(event),
       onRequestDiagnose: (sessionId, episodeId, turnId) =>
         this.requestDiagnose(sessionId, episodeId, turnId),
+      onAssetDecision: (decision) => this.handleAssetDecision(decision),
       onInteractionRequest: (request, context) =>
         this.handleInteractionRequest(request, context),
       onInteractionResponse: (response) => this.handleInteractionResponse(response),
@@ -269,6 +288,62 @@ export class LiveDaemon {
     } finally {
       await this.options.ipc.stop();
     }
+  }
+
+  updateCommandBaselines(baselines: ReadonlyMap<string, CommandBaselineStats>): void {
+    this.commandBaselines = baselines;
+  }
+
+  refreshAssetCandidates(): void {
+    this.assetCandidatesCache = this.loadAssetCandidatesSafe();
+    this.options.ipc.broadcast({
+      type: 'asset_candidates_update',
+      assetCandidates: this.assetCandidatesCache,
+      ts: this.now(),
+    });
+  }
+
+  private loadAssetCandidatesSafe(): readonly AssetCandidate[] {
+    if (this.options.assetWorkbench === undefined) {
+      return [];
+    }
+    try {
+      return this.options.assetWorkbench.listCandidates();
+    } catch (error) {
+      this.log(`assetWorkbench.listCandidates failed: ${errorMessage(error)}`);
+      return [];
+    }
+  }
+
+  private handleAssetDecision(decision: AssetDecisionRequest): AssetDecisionResult {
+    if (this.options.assetWorkbench === undefined) {
+      return {
+        candidateId: decision.candidateId,
+        action: decision.action,
+        ok: false,
+        message: '资产工作台未配置',
+      };
+    }
+    let result: AssetDecisionResult;
+    try {
+      result = this.options.assetWorkbench.applyDecision(decision);
+    } catch (error) {
+      result = {
+        candidateId: decision.candidateId,
+        action: decision.action,
+        ok: false,
+        message: errorMessage(error),
+      };
+    }
+    this.assetCandidatesCache = this.loadAssetCandidatesSafe();
+    this.trace('asset_decision', {
+      candidateId: decision.candidateId,
+      action: decision.action,
+      ok: result.ok,
+      ...(result.targetPath === undefined ? {} : { targetPath: result.targetPath }),
+      message: result.message,
+    });
+    return result;
   }
 
   // --- read side -----------------------------------------------------------
@@ -437,6 +512,9 @@ export class LiveDaemon {
         record.waitingPrompt = undefined;
       } else {
         record.isActive = true;
+        if (lifecycle.state !== 'waiting_user') {
+          record.waitingPrompt = undefined;
+        }
       }
     }
     // 跟踪未收尾的 action_started：活跃工具保留**真实的 startedAt**，
@@ -699,6 +777,28 @@ export class LiveDaemon {
         continue;
       }
 
+      if (
+        record.agentType === 'antigravity' &&
+        record.liveState === 'executing_tool' &&
+        record.activeTool !== undefined &&
+        isMcpToolCallName(record.activeTool.toolName)
+      ) {
+        const confirmThresholdMs = Math.min(this.stallTimeoutMs, AGY_NATIVE_CONFIRM_HINT_MS);
+        const silenceMs = now - record.lastActivityAt;
+        const toolElapsedMs = Math.max(0, now - record.activeTool.startedAt);
+        if (
+          silenceMs > confirmThresholdMs &&
+          toolElapsedMs > confirmThresholdMs &&
+          !this.isExemptOrSettledForStall(record, now)
+        ) {
+          record.stalledDiagnosis = undefined;
+          record.liveState = 'waiting_user';
+          record.waitingPrompt = '等待你在 Antigravity 确认 MCP 工具授权';
+          this.broadcastUpdate(record);
+        }
+        continue;
+      }
+
       if (now - record.lastActivityAt <= this.stallTimeoutMs) {
         continue;
       }
@@ -749,7 +849,7 @@ export class LiveDaemon {
     if (activeTool === undefined) {
       return;
     }
-    const slo = evaluateCommandSlo(command, record.cwd, this.options.commandBaselines);
+    const slo = evaluateCommandSlo(command, record.cwd, this.commandBaselines);
     if (slo.exempt) {
       return;
     }
@@ -807,6 +907,17 @@ export class LiveDaemon {
         slo.tier === 'T3_build_test' &&
         elapsedMs < slo.effectiveTimeoutMs * 2
       ) {
+        return;
+      }
+      if (
+        record.agentType === 'antigravity' &&
+        probe?.verdict === 'not_found' &&
+        slo.antiPatterns.length === 0
+      ) {
+        record.stalledDiagnosis = undefined;
+        record.liveState = 'waiting_user';
+        record.waitingPrompt = '等待你在 Antigravity 确认命令执行授权';
+        this.broadcastUpdate(record);
         return;
       }
     }
@@ -1173,12 +1284,40 @@ export class LiveDaemon {
     const llmUsage = this.getUsageSummary();
     this.options.ipc.broadcast({
       type: 'session_update',
-      session: this.toSnapshot(record),
+      session: this.compactSnapshotForWire(this.toSnapshot(record)),
       workspaces,
       notch,
       ...(llmUsage === undefined ? {} : { llmUsage }),
       ts: this.now(),
     });
+  }
+
+  /**
+   * IPC 线协议瘦身：长会话累积到 80+ 轮时全量 projection 可达 4MB+（直接撑爆客户端单行上限）。
+   * 客户端主视图只渲染 workspaces（~90KB），附带的 sessions 仅需保留最近少量轮次/节点兜底。
+   */
+  private compactSnapshotForWire(snapshot: LiveSessionSnapshot): LiveSessionSnapshot {
+    const proj = snapshot.projection;
+    const needsTrim =
+      proj.turns.length > 6 ||
+      proj.episodes.length > 12 ||
+      proj.alerts.length > 12 ||
+      proj.annotations.length > 8 ||
+      proj.pendingL2Triggers.length > 0;
+    if (!needsTrim) {
+      return snapshot;
+    }
+    return {
+      ...snapshot,
+      projection: {
+        ...proj,
+        turns: proj.turns.slice(-6),
+        episodes: proj.episodes.slice(-12),
+        alerts: proj.alerts.slice(-12),
+        annotations: proj.annotations.slice(-8),
+        pendingL2Triggers: [],
+      },
+    };
   }
 
   private toSnapshot(record: SessionRecord): LiveSessionSnapshot {
@@ -1224,6 +1363,20 @@ export class LiveDaemon {
     }
   }
 
+  private markRecorded(set: Set<string>, key: string): boolean {
+    if (set.has(key)) {
+      return false;
+    }
+    if (set.size >= LiveDaemon.MAX_RECORDED_VERDICTS) {
+      const oldest = set.values().next().value;
+      if (oldest !== undefined) {
+        set.delete(oldest);
+      }
+    }
+    set.add(key);
+    return true;
+  }
+
   private recordWorkspaceTraces(workspaces: readonly WorkspaceSummary[]): void {
     if (this.options.traceRecorder === undefined) {
       return;
@@ -1235,14 +1388,7 @@ export class LiveDaemon {
         if (!wave.isRunning && wave.deliveryReceipt !== undefined) {
           const receipt = wave.deliveryReceipt;
           const dedupeKey = `${wave.id}:${receipt.verdict}:${receipt.summary}`;
-          if (!this.recordedVerdicts.has(dedupeKey)) {
-            if (this.recordedVerdicts.size >= LiveDaemon.MAX_RECORDED_VERDICTS) {
-              const oldest = this.recordedVerdicts.values().next().value;
-              if (oldest !== undefined) {
-                this.recordedVerdicts.delete(oldest);
-              }
-            }
-            this.recordedVerdicts.add(dedupeKey);
+          if (this.markRecorded(this.recordedVerdicts, dedupeKey)) {
             this.trace('delivery_verdict', {
               project: workspace.projectName,
               waveId: wave.id,
@@ -1250,6 +1396,23 @@ export class LiveDaemon {
               summary: receipt.summary,
               gitReconciled: receipt.gitReconciled ?? false,
               policyViolationCount: receipt.policyViolationCount ?? 0,
+            });
+          }
+        }
+        if (!wave.isRunning && wave.stopAttribution?.blame === 'llm') {
+          const attr = wave.stopAttribution;
+          const stopDedupeKey = `${wave.id}:${attr.kind}`;
+          if (this.markRecorded(this.recordedStopAttributions, stopDedupeKey)) {
+            this.trace('stop_attribution', {
+              project: workspace.projectName,
+              waveId: wave.id,
+              kind: attr.kind,
+              blame: attr.blame,
+              label: attr.label,
+              ...(attr.model === undefined ? {} : { model: attr.model }),
+              ...(attr.outputTokens === undefined ? {} : { outputTokens: attr.outputTokens }),
+              ...(attr.totalTokens === undefined ? {} : { totalTokens: attr.totalTokens }),
+              ...(attr.errorMessage === undefined ? {} : { errorMessage: attr.errorMessage }),
             });
           }
         }

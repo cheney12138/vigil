@@ -21,7 +21,7 @@ public final class PulseSocketClient: @unchecked Sendable {
 
     private static let environmentSocketPathKey = "AGENT_PULSE_SOCKET_PATH"
     private static let reconnectDelay: TimeInterval = 1.5
-    private static let maxLineBytes = 4 * 1024 * 1024
+    private static let maxLineBytes = 16 * 1024 * 1024
     private static let readChunkSize = 64 * 1024
 
     // MARK: - Public state

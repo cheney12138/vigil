@@ -31,14 +31,6 @@ struct CollapsedPillView: View {
 
     private var pulseColor: Color {
         guard store.isConnected else { return PulsePalette.tertiaryText }
-        if let notch = store.notchState {
-            switch notch.dotTone {
-            case .alert: return PulsePalette.coral
-            case .watch: return PulsePalette.amber
-            case .active: return PulsePalette.emerald
-            case .idle, .unknown: return PulsePalette.tertiaryText
-            }
-        }
         if isAlerting { return PulsePalette.coral }
         // 运行中琥珀护栏或已结束未验证交付：保持克制的琥珀色状态灯，不跳动也不弹横幅。
         if isWatching { return PulsePalette.amber }
@@ -47,18 +39,15 @@ struct CollapsedPillView: View {
 
     private var isAlerting: Bool {
         guard store.isConnected else { return false }
+        if !store.workspaces.isEmpty {
+            let busyWorkspaces = store.workspaces.filter { $0.isBusy && $0.waves.contains(where: \.isRunning) }
+            if !busyWorkspaces.isEmpty {
+                return busyWorkspaces.contains(where: \.hasVisibleRedAlert)
+            }
+            return activeWorkspace?.hasVisibleRedAlert == true
+        }
         if let notch = store.notchState {
             return notch.dotTone == .alert
-        }
-        if !store.workspaces.isEmpty, let workspace = activeWorkspace {
-            if workspace.health == .alert { return true }
-            if workspace.waves.contains(where: { $0.isRunning && $0.activeGuardrail?.isRed == true }) {
-                return true
-            }
-            if !workspace.isBusy, workspace.waves.first?.deliveryReceipt?.isFailingExit == true {
-                return true
-            }
-            return false
         }
         if let focus { return focus.projection.health == .alert }
         return store.overallHealth == .alert
@@ -66,18 +55,16 @@ struct CollapsedPillView: View {
 
     private var isWatching: Bool {
         guard store.isConnected else { return false }
+        guard !isAlerting else { return false }
+        if !store.workspaces.isEmpty {
+            let busyWorkspaces = store.workspaces.filter { $0.isBusy && $0.waves.contains(where: \.isRunning) }
+            if !busyWorkspaces.isEmpty {
+                return busyWorkspaces.contains(where: \.hasVisibleAmberAlert)
+            }
+            return activeWorkspace?.hasVisibleAmberAlert == true
+        }
         if let notch = store.notchState {
             return notch.dotTone == .watch
-        }
-        if !store.workspaces.isEmpty, let workspace = activeWorkspace {
-            if workspace.health == .watch { return true }
-            if workspace.waves.contains(where: { $0.isRunning && $0.activeGuardrail?.isAmber == true }) {
-                return true
-            }
-            if !workspace.isBusy, workspace.waves.first?.deliveryReceipt?.isUnverifiedMutation == true {
-                return true
-            }
-            return false
         }
         if let focus { return focus.projection.health == .watch }
         return store.overallHealth == .watch
@@ -223,6 +210,10 @@ struct CollapsedPillView: View {
             Image(systemName: "eye.fill")
                 .font(.system(size: 9.5, weight: .semibold))
                 .foregroundStyle(PulsePalette.amber.opacity(0.9))
+        } else if !logoIsProcessing && !isAlerting && !isWatching && store.pendingAssetCount > 0 {
+            Image(systemName: "sparkles")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(PulsePalette.sky.opacity(0.88))
         }
     }
 }

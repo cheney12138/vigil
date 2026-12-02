@@ -2,7 +2,7 @@ import SwiftUI
 import Foundation
 
 // ============================================================================
-// DrawerHeaderView — 展开抽屉顶栏：静态品牌标 + SSOT 状态行 + 项目 Tab + 控制按钮
+// DrawerHeaderView — 展开抽屉顶栏：静态品牌标 + 项目 Tab + 控制按钮
 //
 // macOS 26 避坑：不使用 `.compositingGroup()` 与 `.blur(...)`；
 // 内部 Logo 一律保持静止（isProcessing: false）。
@@ -11,32 +11,6 @@ import Foundation
 struct DrawerHeaderView: View {
     let store: PulseStore
     let onCollapse: () -> Void
-
-    private var statusLine: String {
-        guard store.isConnected else { return "未连接 Daemon" }
-
-        // v0.5 / SSOT：有 notchState 或工作区视角时按「项目」说话，比「会话」更贴近人类心智。
-        if store.notchState != nil || !store.workspaces.isEmpty {
-            let projectCount = !store.workspaces.isEmpty
-                ? store.workspaces.count
-                : (store.notchState?.workspaceCount ?? 0)
-            let running = store.activeWorkerCount
-            if running > 0 {
-                return "\(running) 个任务进行中 · 共 \(projectCount) 个项目"
-            }
-            // 空闲且项目不多时克制一点：不堆一句“已连接 Daemon”的官腔寒暄。
-            if projectCount <= 4 {
-                return "空闲 · \(projectCount) 个项目"
-            }
-            return "已连接 · \(projectCount) 个项目"
-        }
-
-        let busyCount = store.sessions.filter { $0.liveState.isBusy }.count
-        if busyCount > 0 {
-            return "进行中 \(busyCount) · 共 \(store.sessions.count) 个会话"
-        }
-        return "已连接 Daemon · 最近 \(store.sessions.count) 个会话"
-    }
 
     /// 顶栏品牌区归属（仅用于旧版无 workspaces/notchState 的 daemon 兜底）。
     private var brandSession: LiveSessionSnapshot? {
@@ -80,15 +54,12 @@ struct DrawerHeaderView: View {
     var body: some View {
         HStack(spacing: 8) {
             // 展开抽屉保持克制静止（仅折叠态刘海跳动吸睛），避免满屏多个 Logo 同时乱跳造成视觉干扰。
-            AgentLogoView(agentType: brandAgentType, isProcessing: false, size: 15)
+            HStack(spacing: 6) {
+                AgentLogoView(agentType: brandAgentType, isProcessing: false, size: 15)
 
-            VStack(alignment: .leading, spacing: 1) {
                 Text("AgentPulse")
                     .font(.system(size: 12.5, weight: .semibold, design: .rounded))
                     .foregroundStyle(PulsePalette.primaryText)
-                Text(statusLine)
-                    .font(.system(size: 8.5, weight: .medium))
-                    .foregroundStyle(PulsePalette.tertiaryText)
                     .lineLimit(1)
             }
             .fixedSize()
@@ -96,10 +67,7 @@ struct DrawerHeaderView: View {
             topSwitcher
                 .padding(.leading, 4)
 
-            pinButton
-            iconButton(systemName: "arrow.clockwise", help: "立即刷新快照") {
-                store.refreshSnapshot()
-            }
+            modeSegmentedSwitcher
             iconButton(systemName: "chevron.up", help: "收起") {
                 onCollapse()
             }
@@ -108,37 +76,165 @@ struct DrawerHeaderView: View {
         .padding(.bottom, 9)
     }
 
-    private var pinButton: some View {
-        let pinned = store.isPinned
-        return Button {
-            store.togglePinned()
-        } label: {
-            Image(systemName: pinned ? "pin.fill" : "pin")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(pinned ? PulsePalette.emerald : PulsePalette.secondaryText)
-                .frame(width: 22, height: 22)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(pinned ? PulsePalette.emerald.opacity(0.16) : Color.clear)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .stroke(pinned ? PulsePalette.emerald.opacity(0.4) : Color.clear, lineWidth: 1)
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .help(pinned ? "已钉住常驻（点击取消，恢复移开自动收起）" : "钉住窗口（移开鼠标不收起）")
-    }
-
-    /// 顶部切换栏的数据源：有工作区就用「项目 Tab」，旧版 daemon 回落「会话胶囊」。
+    /// 顶部切换栏的数据源：资产工坊展示作用域 Tab；运行态优先项目 Tab，旧版 daemon 回落会话胶囊。
     @ViewBuilder
     private var topSwitcher: some View {
-        if store.workspaces.isEmpty {
+        if store.drawerMode == .assets {
+            assetScopeSwitcher
+        } else if store.workspaces.isEmpty {
             sessionSwitcher
         } else {
             workspaceSwitcher
         }
+    }
+
+    /// 顶栏双视图分段切换器（实时任务监控 ↔ 经验资产沉淀）：
+    /// 两个模式始终并列可见，当前所在视图高亮，彻底消除「单按钮点完变身」与「纯数字 80 不知所指」的歧义。
+    private var modeSegmentedSwitcher: some View {
+        let isRuntime = store.drawerMode == .runtime
+        let isAssets = store.drawerMode == .assets
+        let running = store.activeWorkerCount
+        let hasRedAlert = store.workspaces.contains(where: \.hasVisibleRedAlert)
+        let pendingCount = store.pendingAssetCount
+
+        return HStack(spacing: 2) {
+            // 段 1：实时监控视图
+            Button {
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                    store.setDrawerMode(.runtime)
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    if running > 0 || hasRedAlert {
+                        StatusDot(
+                            color: hasRedAlert ? PulsePalette.coral : PulsePalette.emerald,
+                            size: 5,
+                            glowing: !isRuntime
+                        )
+                    }
+                    Text("监控")
+                        .font(.system(size: 9.5, weight: isRuntime ? .semibold : .medium))
+                        .foregroundStyle(isRuntime ? PulsePalette.primaryText : PulsePalette.secondaryText)
+                }
+                .padding(.horizontal, 7.5)
+                .padding(.vertical, 3.5)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(isRuntime ? PulsePalette.cardFillStrong : Color.clear)
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .stroke(isRuntime ? Color.white.opacity(0.16) : Color.clear, lineWidth: 1)
+                )
+                .contentShape(Capsule(style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .help("实时任务监控视图")
+
+            // 段 2：经验资产沉淀视图
+            Button {
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                    store.setDrawerMode(.assets)
+                }
+            } label: {
+                HStack(spacing: 3.5) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(
+                            isAssets || pendingCount > 0
+                                ? PulsePalette.sky
+                                : PulsePalette.tertiaryText
+                        )
+                    Text("沉淀")
+                        .font(.system(size: 9.5, weight: isAssets ? .semibold : .medium))
+                        .foregroundStyle(isAssets ? PulsePalette.primaryText : PulsePalette.secondaryText)
+                    if pendingCount > 0 {
+                        Text("\(pendingCount)")
+                            .font(.system(size: 8.5, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(PulsePalette.sky)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 0.5)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(PulsePalette.sky.opacity(isAssets ? 0.22 : 0.14))
+                            )
+                    }
+                }
+                .padding(.horizontal, 7.5)
+                .padding(.vertical, 3.5)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(isAssets ? PulsePalette.sky.opacity(0.14) : Color.clear)
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .stroke(isAssets ? PulsePalette.sky.opacity(0.36) : Color.clear, lineWidth: 1)
+                )
+                .contentShape(Capsule(style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .help(
+                pendingCount > 0
+                    ? "经验沉淀工坊（共 \(pendingCount) 条待审阅规范/手册）"
+                    : "经验沉淀工坊（暂无待审阅项）"
+            )
+        }
+        .padding(2)
+        .background(
+            Capsule(style: .continuous)
+                .fill(Color.white.opacity(0.04))
+        )
+        .overlay(
+            Capsule(style: .continuous)
+                .stroke(PulsePalette.hairline, lineWidth: 1)
+        )
+        .fixedSize()
+    }
+
+    // MARK: - 经验工坊作用域 Tab
+
+    private var assetScopeSwitcher: some View {
+        let tabs = store.assetScopeTabs
+        return headerTabScrollContainer {
+            HStack(spacing: 5) {
+                ForEach(tabs) { tab in
+                    assetScopeTab(tab)
+                }
+            }
+        }
+    }
+
+    private func assetScopeTab(_ tab: PulseStore.AssetScopeTab) -> some View {
+        let isSelected = tab.id == store.selectedAssetScope
+        return Button {
+            store.selectAssetScope(tab.id)
+        } label: {
+            HStack(spacing: 4) {
+                Text(tab.label)
+                    .font(.system(size: 10, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? PulsePalette.primaryText : PulsePalette.secondaryText)
+                    .lineLimit(1)
+                Text("\(tab.count)")
+                    .font(.system(size: 8.5, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(isSelected ? PulsePalette.sky : PulsePalette.tertiaryText)
+                    .fixedSize()
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(isSelected ? PulsePalette.cardFillStrong : Color.clear)
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .stroke(isSelected ? Color.white.opacity(0.16) : Color.clear, lineWidth: 1)
+            )
+            .contentShape(Capsule(style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     // MARK: - 项目工作区 Tab（同名项目永不重复）
@@ -206,14 +302,8 @@ struct DrawerHeaderView: View {
         let isSelected = workspace.id == store.selectedWorkspaceId
         let isWorkspaceRunning = workspace.isBusy && workspace.waves.contains(where: \.isRunning)
         let running = isWorkspaceRunning ? workspace.liveWorkerCount : 0
-        let isRed = workspace.health == .alert
-            || workspace.waves.contains(where: { $0.isRunning && $0.activeGuardrail?.isRed == true })
-            || (!isWorkspaceRunning && workspace.waves.first?.deliveryReceipt?.isFailingExit == true)
-        let isAmber = !isRed && (
-            workspace.health == .watch
-                || workspace.waves.contains(where: { $0.isRunning && $0.activeGuardrail?.isAmber == true })
-                || (!isWorkspaceRunning && workspace.waves.first?.deliveryReceipt?.isUnverifiedMutation == true)
-        )
+        let isRed = workspace.hasVisibleRedAlert
+        let isAmber = workspace.hasVisibleAmberAlert
         let dotColor: Color = if isRed {
             PulsePalette.coral
         } else if isAmber {

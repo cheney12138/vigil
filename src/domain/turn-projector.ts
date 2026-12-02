@@ -11,6 +11,7 @@ import type {
   LifecycleState,
   PlanStepItem,
   RuleAlert,
+  StopAttributionKind,
   SubagentActivity,
   TimelineStepKind,
   TimelineStepStatus,
@@ -21,6 +22,7 @@ import type {
 import { cleanPromptText, summarizeAssistantNote } from './prompt-cleaner.js';
 import { isNoiseFilePath } from './code-change-analyzer.js';
 import { evaluateDeliveryReceipt, evaluateRuntimeGuardrails } from './quality-guard.js';
+import { evaluateStopAttribution } from './stop-attribution.js';
 
 /**
  * Turn-level roll-up (Layer 2, pure deterministic projection).
@@ -70,6 +72,7 @@ export interface TurnContentHashInput {
   readonly activeAlertCount: number;
   readonly touchedFiles: readonly string[];
   readonly episodeIds: readonly string[];
+  readonly stopAttributionKind?: StopAttributionKind;
 }
 
 function fnv1a32Hex(input: string): string {
@@ -99,6 +102,9 @@ export function computeTurnContentHash(input: TurnContentHashInput): string {
     `activeAlertCount=${input.activeAlertCount}`,
     `touchedFiles=${input.touchedFiles.join(',')}`,
     `episodeIds=${input.episodeIds.join(',')}`,
+    ...(input.stopAttributionKind === undefined
+      ? []
+      : [`stopAttribution=${input.stopAttributionKind}`]),
   ].join('|');
   return fnv1a32Hex(canonical);
 }
@@ -1023,6 +1029,9 @@ function buildTurn(
         ...(cwd === undefined ? {} : { cwd }),
       })
     : undefined;
+  const stopAttribution = hasTurnFacts
+    ? evaluateStopAttribution({ facts: turnFacts, isRunning })
+    : undefined;
   const evidenceLevel = computeTurnEvidenceLevel(episodes, totals, activeAlerts, deliveryReceipt);
 
   let activeGuardrail: GuardrailAlert | undefined;
@@ -1086,6 +1095,7 @@ function buildTurn(
       activeAlertCount: activeAlerts.length,
       touchedFiles,
       episodeIds,
+      ...(stopAttribution === undefined ? {} : { stopAttributionKind: stopAttribution.kind }),
     }),
     ...(assistantSummary.length === 0 ? {} : { assistantSummary }),
     ...(liveProgressNote.length === 0 ? {} : { liveProgressNote }),
@@ -1101,6 +1111,164 @@ function buildTurn(
       : { currentStepLabel: timelineResult.currentStepLabel }),
     ...(deliveryReceipt === undefined ? {} : { deliveryReceipt }),
     ...(activeGuardrail === undefined ? {} : { activeGuardrail }),
+    ...(stopAttribution === undefined ? {} : { stopAttribution }),
+  };
+}
+
+interface PromptTurnSlice {
+  readonly startedAt: number;
+  readonly endedAt: number;
+  readonly facts: FactEvent[];
+}
+
+function sliceFactsByPromptTurn(
+  facts: readonly FactEvent[] | undefined,
+): ReadonlyMap<number, PromptTurnSlice> {
+  const byTurn = new Map<number, PromptTurnSlice>();
+  if (facts === undefined || facts.length === 0) {
+    return byTurn;
+  }
+  let currentTurn = -1;
+  for (const fact of facts) {
+    if (fact.kind === 'user_prompt') {
+      currentTurn += 1;
+      byTurn.set(currentTurn, {
+        startedAt: fact.ts,
+        endedAt: fact.ts,
+        facts: [fact],
+      });
+      continue;
+    }
+    if (currentTurn < 0) {
+      continue;
+    }
+    const existing = byTurn.get(currentTurn);
+    if (existing !== undefined) {
+      existing.facts.push(fact);
+      if (fact.ts > existing.endedAt) {
+        byTurn.set(currentTurn, {
+          startedAt: existing.startedAt,
+          endedAt: fact.ts,
+          facts: existing.facts,
+        });
+      }
+    }
+  }
+  return byTurn;
+}
+
+function buildZeroActionTurn(
+  turnIndex: number,
+  rawPrompt: string,
+  isRunning: boolean,
+  slice: PromptTurnSlice | undefined,
+  turnAssistantNotes: ReadonlyMap<number, string> | undefined,
+  turnProgressNotes: ReadonlyMap<number, string> | undefined,
+  turnPlanSteps: ReadonlyMap<number, readonly PlanStepItem[]> | undefined,
+  lifecycleState: LifecycleState | undefined,
+  hasFactsLedger: boolean,
+  cwd: string | undefined,
+): TurnProjection | undefined {
+  const planSteps = turnPlanSteps?.get(turnIndex);
+  const hasPlanSteps = planSteps !== undefined && planSteps.length > 0;
+  const turnFacts = slice?.facts ?? [];
+  const stopAttribution =
+    hasFactsLedger && turnFacts.length > 0
+      ? evaluateStopAttribution({ facts: turnFacts, isRunning })
+      : undefined;
+  const hasLlmStopFault = stopAttribution?.blame === 'llm';
+
+  // 已收口且无计划步骤、无 LLM 故障的纯聊天回合不落卡片，保持编码时间线干净；
+  // 但正在思考/规划的最新回合必须立即成卡，绝不能让 UI 停在上一轮旧卡片上。
+  if (!isRunning && !hasPlanSteps && !hasLlmStopFault) {
+    return undefined;
+  }
+
+  const startedAt = slice?.startedAt ?? 0;
+  const lastEventTs = slice?.endedAt ?? startedAt;
+  const resolvedEndedAt = isRunning ? undefined : lastEventTs;
+  const note = turnAssistantNotes?.get(turnIndex);
+  const assistantSummary = note === undefined ? '' : summarizeAssistantNote(note);
+  const rawProgressNote = turnProgressNotes?.get(turnIndex);
+  const liveProgressNote = rawProgressNote === undefined ? '' : summarizeAssistantNote(rawProgressNote);
+  const timelineResult = buildTimeline(
+    [],
+    isRunning,
+    lastEventTs > 0 ? lastEventTs : undefined,
+    lifecycleState,
+  );
+  const deliveryReceipt =
+    hasFactsLedger && !isRunning
+      ? evaluateDeliveryReceipt({
+          facts: turnFacts,
+          hasErrorLoop: false,
+          ...(cwd === undefined ? {} : { cwd }),
+        })
+      : undefined;
+
+  let activeGuardrail: GuardrailAlert | undefined;
+  if (isRunning && hasFactsLedger && lifecycleState === 'stalled') {
+    activeGuardrail = evaluateRuntimeGuardrails({
+      facts: turnFacts,
+      userPrompt: rawPrompt,
+      ...(cwd === undefined ? {} : { cwd }),
+      stalledInfo: {
+        ...(timelineResult.currentStepLabel === undefined
+          ? {}
+          : { stepLabel: timelineResult.currentStepLabel }),
+      },
+    });
+  }
+
+  const evidenceLevel: EvidenceLevel = 'static_only';
+  return {
+    id: `turn-${String(turnIndex + 1)}`,
+    turnIndex,
+    userPrompt: truncatePrompt(rawPrompt),
+    startedAt,
+    ...(resolvedEndedAt === undefined ? {} : { endedAt: resolvedEndedAt }),
+    isRunning,
+    dominantPhase: 'exploring',
+    evidenceLevel,
+    microSteps: [],
+    episodeIds: [],
+    representativeEpisodeId: '',
+    actionCount: 0,
+    mutationCount: 0,
+    verifyPassCount: 0,
+    verifyFailCount: 0,
+    probeCount: 0,
+    toolsUsed: {},
+    touchedFiles: [],
+    inspectedFiles: [],
+    activeAlertCount: 0,
+    contentHash: computeTurnContentHash({
+      turnIndex,
+      isRunning,
+      actionCount: 0,
+      mutationCount: 0,
+      verifyPassCount: 0,
+      verifyFailCount: 0,
+      probeCount: 0,
+      evidenceLevel,
+      activeAlertCount: 0,
+      touchedFiles: [],
+      episodeIds: [],
+      ...(stopAttribution === undefined ? {} : { stopAttributionKind: stopAttribution.kind }),
+    }),
+    ...(assistantSummary.length === 0 ? {} : { assistantSummary }),
+    ...(liveProgressNote.length === 0 ? {} : { liveProgressNote }),
+    ...(hasPlanSteps ? { planSteps } : {}),
+    ...(timelineResult.steps.length === 0 ? {} : { timeline: timelineResult.steps }),
+    ...(timelineResult.currentStepStartedAt === undefined
+      ? {}
+      : { currentStepStartedAt: timelineResult.currentStepStartedAt }),
+    ...(timelineResult.currentStepLabel === undefined
+      ? {}
+      : { currentStepLabel: timelineResult.currentStepLabel }),
+    ...(deliveryReceipt === undefined ? {} : { deliveryReceipt }),
+    ...(activeGuardrail === undefined ? {} : { activeGuardrail }),
+    ...(stopAttribution === undefined ? {} : { stopAttribution }),
   };
 }
 
@@ -1117,6 +1285,7 @@ export function buildTurnProjections(
   options?: TurnProjectionOptions,
 ): TurnProjection[] {
   const sessionSettled = lifecycleState === 'idle' || lifecycleState === 'aborted';
+  const sessionActive = lifecycleState !== undefined && !sessionSettled;
   const factById = new Map<string, FactEvent>();
   const finishedByCallId = new Map<string, ActionFinishedFact>();
   const hasFactsLedger = options?.facts !== undefined;
@@ -1127,6 +1296,7 @@ export function buildTurnProjections(
     }
   }
   const turns: TurnProjection[] = [];
+  const emittedTurnIndices = new Set<number>();
   for (const group of groupByTurn(episodes)) {
     const turn = buildTurn(
       group,
@@ -1144,7 +1314,41 @@ export function buildTurnProjections(
     );
     if (turn !== undefined) {
       turns.push(turn);
+      emittedTurnIndices.add(turn.turnIndex);
     }
   }
+
+  if (turnPrompts.size > 0) {
+    let latestPromptTurnIndex = -1;
+    for (const turnIndex of turnPrompts.keys()) {
+      if (turnIndex > latestPromptTurnIndex) {
+        latestPromptTurnIndex = turnIndex;
+      }
+    }
+    const promptSlices = sliceFactsByPromptTurn(options?.facts);
+    for (const [turnIndex, rawPrompt] of [...turnPrompts.entries()].sort((a, b) => a[0] - b[0])) {
+      if (emittedTurnIndices.has(turnIndex)) {
+        continue;
+      }
+      const isRunning = sessionActive && turnIndex === latestPromptTurnIndex;
+      const zeroActionTurn = buildZeroActionTurn(
+        turnIndex,
+        rawPrompt,
+        isRunning,
+        promptSlices.get(turnIndex),
+        options?.turnAssistantNotes,
+        options?.turnProgressNotes,
+        options?.turnPlanSteps,
+        lifecycleState,
+        hasFactsLedger,
+        options?.cwd,
+      );
+      if (zeroActionTurn !== undefined) {
+        turns.push(zeroActionTurn);
+      }
+    }
+    turns.sort((left, right) => left.turnIndex - right.turnIndex);
+  }
+
   return turns;
 }

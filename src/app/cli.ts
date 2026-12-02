@@ -27,6 +27,7 @@ import { GitGroundTruthAdapter } from '../adapters/git-ground-truth/index.js';
 import { FsPolicyEvaluator } from '../adapters/policy/fs-policy-loader.js';
 import { SqliteTrapMemoryAdapter } from '../adapters/smartflow/trap-memory.js';
 import { SqliteCommandBaselinesAdapter } from '../adapters/smartflow/command-baselines.js';
+import { SqliteAssetWorkbenchAdapter } from '../adapters/smartflow/asset-workbench.js';
 import { MacOsProcessProbeAdapter } from '../adapters/process-probe/index.js';
 import {
   FileTraceRecorder,
@@ -45,6 +46,7 @@ import type {
 import { handleAgyPreToolUse, installAgyHook } from './agy-hook.js';
 import { runGoldenEval, formatGoldenEvalReport } from './golden-eval.js';
 import { DEFAULT_LAUNCH_AGENT_LOG_PATH, installLaunchAgent } from './launch-agent.js';
+import { SmartFlowBackgroundSyncer } from './daemon/smartflow-syncer.js';
 import { LiveDaemon } from './live-daemon.js';
 import { renderLiveWatchFrame } from './live-watch-renderer.js';
 import { ReplayService } from './replay-service.js';
@@ -614,7 +616,9 @@ async function runDaemon(options: CliOptions): Promise<number> {
   const groundTruth = new GitGroundTruthAdapter({ timeoutMs: 1500 });
   const policyEvaluator = new FsPolicyEvaluator();
   const trapMemory = new SqliteTrapMemoryAdapter();
-  const commandBaselines = new SqliteCommandBaselinesAdapter().loadBaselines();
+  const assetWorkbench = new SqliteAssetWorkbenchAdapter();
+  const commandBaselinesAdapter = new SqliteCommandBaselinesAdapter();
+  const commandBaselines = commandBaselinesAdapter.loadBaselines();
   const processProbe = new MacOsProcessProbeAdapter();
   const traceRecorder = new FileTraceRecorder({ source: 'daemon' });
   const daemon = new LiveDaemon({
@@ -624,6 +628,7 @@ async function runDaemon(options: CliOptions): Promise<number> {
     groundTruth,
     policyEvaluator,
     trapMemory,
+    assetWorkbench,
     commandBaselines,
     processProbe,
     enableCommandSlo: true,
@@ -642,6 +647,18 @@ async function runDaemon(options: CliOptions): Promise<number> {
   });
 
   await daemon.start();
+  const smartflowSyncer = new SmartFlowBackgroundSyncer({
+    onSynced: (summary) => {
+      const refreshed = commandBaselinesAdapter.loadBaselines();
+      daemon.updateCommandBaselines(refreshed);
+      daemon.refreshAssetCandidates();
+      traceRecorder.record('smartflow_sync', { ...summary, baselineCount: refreshed.size });
+    },
+    onError: (detail) => {
+      traceRecorder.record('smartflow_sync_error', { detail: detail.slice(0, 400) });
+    },
+  });
+  smartflowSyncer.start();
   traceRecorder.record('daemon_boot', {
     socket: socketPath,
     baselineCount: commandBaselines.size,
@@ -661,6 +678,7 @@ async function runDaemon(options: CliOptions): Promise<number> {
       `  缓存与留痕  ${stateDir}`,
       `  黑匣子日志  ${defaultTraceLogDir()}`,
       `  命令 SLO    已加载 ${commandBaselines.size} 类历史 P95 基线 + 4 层卡死归因与活体探针`,
+      `  知识回流    SmartFlow 自动增量同步（Pi / Antigravity / Claude / Codex · 每 15 分钟）`,
       `  终端看板    npm run replay -- watch${options.socketPath === undefined ? '' : ` --socket ${socketPath}`}`,
       '  （Ctrl+C 优雅退出并清理 socket）',
       '',
@@ -716,7 +734,10 @@ async function runDaemon(options: CliOptions): Promise<number> {
       process.stderr.write('发生未捕获异常，正在清理并退出以便 launchd 拉起…\n');
     }
     await Promise.race([
-      daemon.stop().then(() => removeSocketFile(socketPath)),
+      Promise.resolve().then(() => {
+        smartflowSyncer.stop();
+        return daemon.stop().then(() => removeSocketFile(socketPath));
+      }),
       new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, 1500);
         if (typeof timer.unref === 'function') timer.unref();
@@ -728,6 +749,7 @@ async function runDaemon(options: CliOptions): Promise<number> {
     process.stdout.write('AgentPulse Daemon 已停止，socket 已清理。\n');
     return 0;
   } finally {
+    smartflowSyncer.stop();
     process.off('SIGHUP', onSighup);
     process.off('unhandledRejection', onUnhandledRejection);
     process.off('uncaughtException', onUncaughtException);

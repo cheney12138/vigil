@@ -281,15 +281,18 @@ function extractBackgroundTaskId(content: string): string | undefined {
 }
 
 function extractFinishedBackgroundTaskId(content: string): string | undefined {
-  const match = /Task id\s+"([^"]+)"\s+finished/u.exec(content);
+  const match =
+    /Task id\s+"([^"]+)"\s+(?:finished|was\s+cancell?ed|failed|timed\s+out)/iu.exec(content);
   const id = match?.[1]?.trim();
   return id !== undefined && id.length > 0 ? id : undefined;
 }
 
 function extractTerminatedBackgroundTaskId(content: string): string | undefined {
   const match =
-    /(?:cannot kill task|killed task|terminated task)\s+"([^"]+)"/iu.exec(content);
-  const id = match?.[1]?.trim();
+    /(?:cannot kill task|killed task|terminated task)\s+"([^"]+)"|Task\s+"([^"]+)"\s+(?:cancell?ed|killed|terminated|finished)/iu.exec(
+      content,
+    );
+  const id = (match?.[1] ?? match?.[2])?.trim();
   return id !== undefined && id.length > 0 ? id : undefined;
 }
 
@@ -328,6 +331,23 @@ interface PlannedCall {
 // 解析器
 // ============================================================================
 
+function isTruthyFlag(value: unknown): boolean {
+  if (value === true) return true;
+  if (typeof value === 'string') {
+    const normalized = value.trim().replace(/^"+|"+$/gu, '').toLowerCase();
+    return normalized === 'true' || normalized === '1';
+  }
+  return false;
+}
+
+function isKeepaliveSystemMessage(content: string): boolean {
+  return /\bReply with OK only\.?\b/iu.test(content);
+}
+
+function isKeepaliveAckText(content: string): boolean {
+  return /^ok[.!！。]?$/iu.test(content.trim());
+}
+
 export class AntigravityTranscriptParser {
   private readonly options: AntigravityParserOptions;
   private readonly classify: (tool: string, args?: Record<string, unknown>) => ActionCategory;
@@ -344,6 +364,9 @@ export class AntigravityTranscriptParser {
   private lastTs = 0;
   /** update_focus 提取出的 focus 摘要，由调用方（tailer）转成 lifecycle 事实。 */
   private pendingFocus: { detail: string; ts: number } | undefined;
+  /** Billion-Context 等插件触发的 KV-Cache 保活心跳（Reply with OK only. → OK），绝不唤醒已结束会话或污染进度文案。 */
+  private pendingKeepalivePing = false;
+  private lastKeepaliveAt = 0;
 
   constructor(options?: AntigravityParserOptions) {
     this.options = options ?? {};
@@ -378,6 +401,14 @@ export class AntigravityTranscriptParser {
       ...this.queue.filter((entry) => !entry.skipped).map((entry) => entry.tool),
       ...[...this.backgroundTasks.values()].map((entry) => entry.tool),
     ];
+  }
+
+  /** 是否正处于或刚完成一次 KV-Cache 保活心跳（20s 窗口内且无真实用户/工具新动作）。 */
+  isKeepaliveRecent(nowMs: number): boolean {
+    if (this.pendingKeepalivePing) return true;
+    if (this.lastKeepaliveAt <= 0) return false;
+    const elapsed = nowMs - this.lastKeepaliveAt;
+    return elapsed >= 0 && elapsed < 20_000;
   }
 
   setKnownCwd(cwd: string): void {
@@ -468,14 +499,34 @@ export class AntigravityTranscriptParser {
     const warnings: string[] = [];
     const stepBase = `${this.sessionId}:s${stepIndex ?? 'x'}`;
 
-    this.lastTs = Math.max(this.lastTs, ts);
+    const isEmptyErrorStep =
+      type === 'ERROR_MESSAGE' && (asString(entry['content']) ?? '').trim().length === 0;
+    const isKeepalivePingStep =
+      (type === 'SYSTEM_MESSAGE' || type === 'USER_INPUT') &&
+      isKeepaliveSystemMessage(asString(entry['content']) ?? '');
+    const isKeepaliveAckStep =
+      type === 'PLANNER_RESPONSE' &&
+      this.pendingKeepalivePing &&
+      (asArray(entry['tool_calls'])?.length ?? 0) === 0 &&
+      isKeepaliveAckText(asString(entry['content']) ?? '');
+
+    if (!isEmptyErrorStep && !isKeepalivePingStep && !isKeepaliveAckStep) {
+      this.lastTs = Math.max(this.lastTs, ts);
+    }
 
     switch (type) {
       case 'USER_INPUT': {
-        if (source !== 'USER_EXPLICIT') return { events, warnings };
         const content = asString(entry['content']) ?? '';
+        if (isKeepalivePingStep) {
+          this.pendingKeepalivePing = true;
+          this.lastKeepaliveAt = ts;
+          return { events, warnings };
+        }
+        if (source !== 'USER_EXPLICIT') return { events, warnings };
         const text = cleanAgyUserContent(content);
         if (isNoisePrompt(text)) return { events, warnings };
+        this.pendingKeepalivePing = false;
+        this.lastKeepaliveAt = 0;
         const fact: UserPromptFact = {
           kind: 'user_prompt',
           id: this.uniqueId(`${stepBase}:prompt`),
@@ -490,6 +541,11 @@ export class AntigravityTranscriptParser {
 
       case 'SYSTEM_MESSAGE': {
         const content = asString(entry['content']) ?? '';
+        if (isKeepalivePingStep) {
+          this.pendingKeepalivePing = true;
+          this.lastKeepaliveAt = ts;
+          return { events, warnings };
+        }
         this.absorbCwd(content);
         const finishedTaskId = extractFinishedBackgroundTaskId(content);
         if (finishedTaskId !== undefined) {
@@ -510,6 +566,13 @@ export class AntigravityTranscriptParser {
         const content = asString(entry['content']) ?? '';
         const thinking = asString(entry['thinking']);
         const model = asString(entry['model']);
+        if (isKeepaliveAckStep) {
+          this.pendingKeepalivePing = false;
+          this.lastKeepaliveAt = ts;
+          return { events, warnings };
+        }
+        this.pendingKeepalivePing = false;
+        this.lastKeepaliveAt = 0;
         if (toolCalls.length > 0) {
           if (content.trim().length > 0) {
             const progressNote: AssistantNoteFact = {
@@ -567,11 +630,23 @@ export class AntigravityTranscriptParser {
 
       case 'GENERIC': {
         const pending = this.queue.shift();
+        const content = asString(entry['content']) ?? '';
+        const errorText = asString(entry['error']) ?? '';
+
+        // 若 manage_task（本身是 skipped 工具）强杀或发现某后台任务已取消/结束，
+        // 必须在 skipped 早退之前清理 backgroundTasks，防止幽灵挂起。
+        const terminatedBgId = extractTerminatedBackgroundTaskId(content);
+        if (terminatedBgId !== undefined) {
+          const bgPending = this.backgroundTasks.get(terminatedBgId);
+          if (bgPending !== undefined) {
+            this.backgroundTasks.delete(terminatedBgId);
+            this.emitFinishedPending(bgPending, `${stepBase}:bg`, ts, content, '', false, events);
+          }
+        }
+
         if (pending === undefined || pending.skipped || pending.callIds.length === 0) {
           return { events, warnings };
         }
-        const content = asString(entry['content']) ?? '';
-        const errorText = asString(entry['error']) ?? '';
 
         // 后台任务尚未真正结束：挂到 backgroundTasks，保留 action_started 处于进行中状态，
         // 直到 SYSTEM_MESSAGE 报 `Task id "<id>" finished` 才发 action_finished。
@@ -580,16 +655,6 @@ export class AntigravityTranscriptParser {
           if (bgTaskId !== undefined) {
             this.backgroundTasks.set(bgTaskId, pending);
             return { events, warnings };
-          }
-        }
-
-        // 若 manage_task 强杀或发现某后台任务已结束，顺手清理挂起的 backgroundTasks 防止幽灵挂起。
-        const terminatedBgId = extractTerminatedBackgroundTaskId(content);
-        if (terminatedBgId !== undefined) {
-          const bgPending = this.backgroundTasks.get(terminatedBgId);
-          if (bgPending !== undefined) {
-            this.backgroundTasks.delete(terminatedBgId);
-            this.emitFinishedPending(bgPending, `${stepBase}:bg`, ts, content, '', false, events);
           }
         }
 
@@ -798,7 +863,7 @@ export class AntigravityTranscriptParser {
       }
     }
 
-    const isDaemon = args['IsDaemon'] === true || args['isDaemon'] === true;
+    const isDaemon = isTruthyFlag(args['IsDaemon']) || isTruthyFlag(args['isDaemon']);
 
     return {
       callIds: [baseCallId],

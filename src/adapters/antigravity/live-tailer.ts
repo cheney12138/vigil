@@ -238,9 +238,15 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
     const focus = cursor.parser.takePendingFocus();
     const pendingTools = cursor.parser.pendingTools;
     const askingUser = pendingTools.some((tool) => isUserQuestionTool(tool));
+    // 即使上一轮轮询因 DB 先一步切 RUNNING 而短暂发过 thinking，一旦紧随其后的 transcript 确认为
+    // KV-Cache 保活心跳（Reply with OK only.），立即回收到 idle，防止把已完工的历史轮次重新挂回思考中。
+    const suppressKeepalive =
+      cursor.parser.pendingToolCount === 0 &&
+      cursor.parser.isKeepaliveRecent(this.now());
+    const effectiveRunning = suppressKeepalive ? false : target.isRunning;
     const desired: LifecycleState | undefined =
-      targetCwd.length > 0 && target.isRunning !== undefined
-        ? target.isRunning
+      targetCwd.length > 0 && effectiveRunning !== undefined
+        ? effectiveRunning
           ? askingUser
             ? 'waiting_user'
             : cursor.parser.pendingToolCount > 0

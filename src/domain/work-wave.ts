@@ -18,6 +18,8 @@ import type {
   SessionProjection,
   StalledCommandDiagnosis,
   SteeringGuidance,
+  StopAttribution,
+  StopAttributionKind,
   SubagentActivity,
   TechStack,
   TurnMicroStep,
@@ -511,8 +513,11 @@ function buildWorker(
     latestTurn !== undefined &&
     !latestTurn.isRunning &&
     (projection.lifecycleState === 'idle' || projection.lifecycleState === 'aborted');
+  const totalPromptTurns = projection.summary.totalTurns;
+  const isCurrentPromptTurn =
+    turn !== undefined && (totalPromptTurns === 0 || turn.turnIndex >= totalPromptTurns - 1);
   const isLatestSessionTurn =
-    turn !== undefined && latestTurn !== undefined && turn.id === latestTurn.id;
+    isCurrentPromptTurn && latestTurn !== undefined && turn.id === latestTurn.id;
   // AGY 以 DB `not_fully_idle` / Daemon watchdog 为权威活跃源：子任务或主控在等待后台命令期间
   // 可能先输出无 tool_calls 的 PLANNER_RESPONSE 让 turn.isRunning 提前变 false，最新一轮绝不能把
   // 正在跑或已标红 stalled 的权威 liveState 抹回 idle。
@@ -1885,21 +1890,57 @@ function resolveWaveGuardrailAndBanner(
   };
 }
 
+const STOP_ATTRIBUTION_PRIORITY: Readonly<Record<StopAttributionKind, number>> = {
+  llm_api_error: 5,
+  llm_empty_stop: 4,
+  llm_thinking_only_stop: 3,
+  llm_max_tokens: 2,
+  user_aborted: 1,
+};
+
+function mergeStopAttribution(
+  entries: readonly WorkerEntry[],
+  isRunning: boolean,
+): StopAttribution | undefined {
+  if (isRunning) {
+    return undefined;
+  }
+  let best: StopAttribution | undefined;
+  let bestScore = -1;
+  for (const entry of entries) {
+    if (workerIsRunning(entry)) {
+      continue;
+    }
+    const attr = entry.turn?.stopAttribution;
+    if (attr === undefined) {
+      continue;
+    }
+    const score = STOP_ATTRIBUTION_PRIORITY[attr.kind];
+    if (score > bestScore) {
+      best = attr;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
 function resolveWaveHealth(
   isRunning: boolean,
-  workerHealths: readonly HealthLevel[],
+  activeWorkerStates: readonly LifecycleState[],
   activeGuardrail: GuardrailAlert | undefined,
   deliveryReceipt: DeliveryReceipt | undefined,
+  stopAttribution?: StopAttribution,
 ): HealthLevel {
   if (isRunning) {
-    const base = worstHealth(workerHealths);
+    // 硬不变量：运行中波次的红/黄灯必须与卡片内可见异常条 1:1 严格对齐，
+    // 绝不继承已完结子任务的历史 alert 或已被抑制的空壳告警。
     if (activeGuardrail?.severity === 'red') {
       return 'alert';
     }
-    if (activeGuardrail?.severity === 'amber') {
-      return worstHealth([base, 'watch']);
+    if (activeGuardrail?.severity === 'amber' || activeWorkerStates.includes('waiting_user')) {
+      return 'watch';
     }
-    return base;
+    return 'healthy';
   }
   if (activeGuardrail?.code === 'stalled') {
     return 'alert';
@@ -1907,7 +1948,13 @@ function resolveWaveHealth(
   if (deliveryReceipt?.verdict === 'failing_exit') {
     return 'alert';
   }
+  if (stopAttribution?.severity === 'red') {
+    return 'alert';
+  }
   if (deliveryReceipt?.verdict === 'unverified_mutation') {
+    return 'watch';
+  }
+  if (stopAttribution?.blame === 'llm' && stopAttribution.severity === 'amber') {
     return 'watch';
   }
   return 'healthy';
@@ -1953,6 +2000,7 @@ function buildParallelWave(
   const liveProgressNote = counts.isRunning ? pickLiveProgressNote(entries) : undefined;
   const planSteps = pickPlanSteps(primaryTurn, entries);
   const deliveryReceipt = mergeDeliveryReceipts(entries);
+  const stopAttribution = mergeStopAttribution(entries, counts.isRunning);
   // 已结束的波次不挂告警横幅：昨天的 red 告警不能冒泡到今天。
   const { activeGuardrail, activeAlertBanner } = resolveWaveGuardrailAndBanner(
     entries,
@@ -1961,9 +2009,10 @@ function buildParallelWave(
   );
   const health = resolveWaveHealth(
     counts.isRunning,
-    workers.map((worker) => worker.health),
+    entries.filter((entry) => workerIsRunning(entry)).map((entry) => entry.worker.liveState),
     activeGuardrail,
     deliveryReceipt,
+    stopAttribution,
   );
 
   return {
@@ -2008,6 +2057,7 @@ function buildParallelWave(
     ...(planSteps === undefined ? {} : { planSteps }),
     ...(deliveryReceipt === undefined ? {} : { deliveryReceipt }),
     ...(activeGuardrail === undefined ? {} : { activeGuardrail }),
+    ...(stopAttribution === undefined ? {} : { stopAttribution }),
   };
 }
 
@@ -2038,12 +2088,19 @@ function buildSingleTurnWave(
   const liveProgressNote = isRunning ? nonEmpty(turn?.liveProgressNote) : undefined;
   const planSteps = pickPlanSteps(turn);
   const deliveryReceipt = turn?.deliveryReceipt;
+  const stopAttribution = isRunning ? undefined : turn?.stopAttribution;
   const { activeGuardrail, activeAlertBanner } = resolveWaveGuardrailAndBanner(
     [entry],
     isRunning,
     timeline,
   );
-  const health = resolveWaveHealth(isRunning, [worker.health], activeGuardrail, deliveryReceipt);
+  const health = resolveWaveHealth(
+    isRunning,
+    isRunning ? [worker.liveState] : [],
+    activeGuardrail,
+    deliveryReceipt,
+    stopAttribution,
+  );
   // 封面永远有值且干净：promptSnippet -> 标题 -> 「第 N 轮」，绝不出现空串。
   const userPrompt =
     firstNonEmpty([
@@ -2093,6 +2150,7 @@ function buildSingleTurnWave(
     ...(planSteps === undefined ? {} : { planSteps }),
     ...(deliveryReceipt === undefined ? {} : { deliveryReceipt }),
     ...(activeGuardrail === undefined ? {} : { activeGuardrail }),
+    ...(stopAttribution === undefined ? {} : { stopAttribution }),
   };
 }
 
@@ -2225,13 +2283,16 @@ function planOrchestrator(
     return { windows: [], placeholderRunning: isRunningState(orchestrator.liveState) };
   }
 
+  const totalPromptTurns = orchestrator.projection.summary.totalTurns;
   const windows: OrchestratorWindow[] = [];
   for (let index = 0; index < valid.length; index += 1) {
     const turn = valid[index];
     if (turn === undefined) {
       continue;
     }
-    const isLatestTurn = index === valid.length - 1;
+    const isLatestTurn =
+      index === valid.length - 1 &&
+      (totalPromptTurns === 0 || turn.turnIndex >= totalPromptTurns - 1);
     const tStart = turn.startedAt;
     const isTurnRunning =
       turn.isRunning ||
@@ -2253,6 +2314,47 @@ function planOrchestrator(
       start: tStart,
       effectiveEnd,
       matchEnd: effectiveEnd + ORCHESTRATOR_TAIL_TOLERANCE_MS,
+    });
+  }
+
+  // 若主控已进入新一轮思考（totalPromptTurns 已推进），但最新一轮因尚无动作未被归入 valid，
+  // 必须为最新轮单独建运行窗口，严禁把旧轮次（如 1 小时前的 turn-2）重新挂回进行中。
+  if (
+    isOrchestratorAgent(orchestrator.agentType) &&
+    isRunningState(orchestrator.liveState) &&
+    totalPromptTurns > 0 &&
+    !windows.some((w) => w.turn.turnIndex >= totalPromptTurns - 1)
+  ) {
+    const synthIndex = totalPromptTurns - 1;
+    const synthTurn: TurnProjection = {
+      id: `turn-${String(synthIndex + 1)}`,
+      turnIndex: synthIndex,
+      userPrompt: orchestrator.projection.currentTurnPrompt,
+      startedAt: orchestrator.lastActivityAt,
+      isRunning: true,
+      dominantPhase: 'exploring',
+      evidenceLevel: 'static_only',
+      microSteps: [],
+      episodeIds: [],
+      representativeEpisodeId: '',
+      actionCount: 0,
+      mutationCount: 0,
+      verifyPassCount: 0,
+      verifyFailCount: 0,
+      probeCount: 0,
+      toolsUsed: {},
+      touchedFiles: [],
+      inspectedFiles: [],
+      activeAlertCount: 0,
+      contentHash: `synthetic-${String(synthIndex)}`,
+    };
+    windows.push({
+      orchestrator,
+      turn: synthTurn,
+      isLatestTurn: true,
+      start: synthTurn.startedAt,
+      effectiveEnd: synthTurn.startedAt,
+      matchEnd: synthTurn.startedAt + ORCHESTRATOR_TAIL_TOLERANCE_MS,
     });
   }
   return { windows, placeholderRunning: false };
@@ -2463,6 +2565,7 @@ function buildOrchestratedWave(
   const liveProgressNote = isRunning ? pickLiveProgressNote(entries) : undefined;
   const planSteps = pickPlanSteps(turn, entries);
   const deliveryReceipt = mergeDeliveryReceipts(entries);
+  const stopAttribution = mergeStopAttribution(entries, isRunning);
   const { activeGuardrail, activeAlertBanner } = resolveWaveGuardrailAndBanner(
     entries,
     isRunning,
@@ -2470,9 +2573,10 @@ function buildOrchestratedWave(
   );
   const health = resolveWaveHealth(
     isRunning,
-    entries.map((entry) => entry.worker.health),
+    entries.filter((entry) => workerIsRunning(entry)).map((entry) => entry.worker.liveState),
     activeGuardrail,
     deliveryReceipt,
+    stopAttribution,
   );
   // 封面永远有值且干净（主控中文原话 -> 主控 promptSnippet -> 标题 -> 兜底）。
   const userPrompt =
@@ -2527,6 +2631,7 @@ function buildOrchestratedWave(
     ...(planSteps === undefined ? {} : { planSteps }),
     ...(deliveryReceipt === undefined ? {} : { deliveryReceipt }),
     ...(activeGuardrail === undefined ? {} : { activeGuardrail }),
+    ...(stopAttribution === undefined ? {} : { stopAttribution }),
   };
 }
 
@@ -3149,7 +3254,8 @@ export function buildNotchPillState(workspaces: readonly WorkspaceSummary[]): No
     workspaces.find(
       (workspace) =>
         workspace.health === 'alert' ||
-        workspace.waves[0]?.deliveryReceipt?.verdict === 'failing_exit',
+        workspace.waves[0]?.deliveryReceipt?.verdict === 'failing_exit' ||
+        workspace.waves[0]?.stopAttribution?.severity === 'red',
     ) ??
     workspaces[0];
 
@@ -3168,7 +3274,9 @@ export function buildNotchPillState(workspaces: readonly WorkspaceSummary[]): No
         (wave) => wave.isRunning && wave.activeGuardrail?.severity === 'amber',
       ),
   );
-  const focusLatestVerdict = focusWorkspace?.waves[0]?.deliveryReceipt?.verdict;
+  const focusLatestWave = focusWorkspace?.waves[0];
+  const focusLatestVerdict = focusLatestWave?.deliveryReceipt?.verdict;
+  const focusStopAttribution = focusLatestWave?.stopAttribution;
 
   let dotTone: NotchDotTone;
   if (hasBusyAlert) {
@@ -3176,12 +3284,17 @@ export function buildNotchPillState(workspaces: readonly WorkspaceSummary[]): No
   } else if (
     !isBouncing &&
     (focusLatestVerdict === 'failing_exit' ||
-      focusWorkspace?.waves[0]?.activeGuardrail?.code === 'stalled')
+      focusLatestWave?.activeGuardrail?.code === 'stalled' ||
+      focusStopAttribution?.severity === 'red')
   ) {
     dotTone = 'alert';
   } else if (hasBusyWatch) {
     dotTone = 'watch';
-  } else if (!isBouncing && focusLatestVerdict === 'unverified_mutation') {
+  } else if (
+    !isBouncing &&
+    (focusLatestVerdict === 'unverified_mutation' ||
+      (focusStopAttribution?.blame === 'llm' && focusStopAttribution.severity === 'amber'))
+  ) {
     dotTone = 'watch';
   } else if (isBouncing) {
     dotTone = 'active';

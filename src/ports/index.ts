@@ -1,4 +1,7 @@
 import type {
+  AssetCandidate,
+  AssetDecisionRequest,
+  AssetDecisionResult,
   CommandBaselineStats,
   DiscoveredSession,
   FactEvent,
@@ -99,6 +102,15 @@ export interface ProcessProbePort {
  */
 export interface TraceRecorderPort {
   record(event: string, data?: Readonly<Record<string, unknown>>): void;
+}
+
+/**
+ * Outbound Port: SmartFlow cold-start & incremental asset candidate workbench
+ * backed by ~/.smartflow/trace.db and safe idempotent workspace exporters.
+ */
+export interface AssetWorkbenchPort {
+  listCandidates(): readonly AssetCandidate[];
+  applyDecision(decision: AssetDecisionRequest): AssetDecisionResult;
 }
 
 export * from './live.js';

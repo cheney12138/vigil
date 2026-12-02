@@ -38,6 +38,12 @@ export interface AssistantNoteFact extends FactBase {
   readonly hasThinking: boolean;
   readonly stopReason?: string;
   readonly model?: string;
+  readonly provider?: string;
+  readonly errorMessage?: string;
+  readonly thinkingLength?: number;
+  readonly toolCallCount?: number;
+  readonly outputTokens?: number;
+  readonly totalTokens?: number;
 }
 
 export interface ActionStartedFact extends FactBase {
@@ -320,6 +326,30 @@ export interface GuardrailAlert {
   readonly steeringPrompt: string;
 }
 
+export type StopAttributionKind =
+  | 'llm_empty_stop'
+  | 'llm_thinking_only_stop'
+  | 'llm_api_error'
+  | 'llm_max_tokens'
+  | 'user_aborted';
+
+export type StopAttributionBlame = 'llm' | 'user';
+
+export interface StopAttribution {
+  readonly kind: StopAttributionKind;
+  readonly blame: StopAttributionBlame;
+  readonly severity: 'red' | 'amber';
+  readonly label: string;
+  readonly reason: string;
+  readonly resumePrompt?: string;
+  readonly model?: string;
+  readonly provider?: string;
+  readonly stopReason?: string;
+  readonly outputTokens?: number;
+  readonly totalTokens?: number;
+  readonly errorMessage?: string;
+}
+
 export interface TurnProjection {
   readonly id: string;
   readonly turnIndex: number;
@@ -366,6 +396,8 @@ export interface TurnProjection {
   readonly deliveryReceipt?: DeliveryReceipt;
   /** Highest-priority active runtime guardrail while running (red/amber tiered). */
   readonly activeGuardrail?: GuardrailAlert;
+  /** Deterministic 0-token attribution when a turn stops abnormally or silently. */
+  readonly stopAttribution?: StopAttribution;
 }
 
 export type SteeringDecision = 'observe' | 'intervene';
@@ -611,6 +643,8 @@ export interface WorkWave {
   readonly policyViolations?: readonly PolicyViolationItem[];
   /** Historical solved trap recalled from SmartFlow trace.db when this wave hits a matching error (0-Token). */
   readonly historicalTrap?: HistoricalTrapMatch;
+  /** Deterministic 0-token attribution when this wave stopped abnormally or silently. */
+  readonly stopAttribution?: StopAttribution;
 }
 
 export interface WorkspaceSummary {
@@ -735,4 +769,78 @@ export interface DiscoveredSession {
   readonly sizeBytes: number;
   readonly estimatedTools?: number;
   readonly estimatedErrors?: number;
+}
+
+// ============================================================================
+// SmartFlow Asset Promotion Workbench (Cold-Start & Incremental Candidates)
+// ============================================================================
+
+export type AssetCandidateTier = 'repo_rule' | 'feature_brief' | 'global_stage';
+
+export type AssetExportKind = 'l1_rule' | 'feature_brief' | 'l2_skill' | 'l3_hook';
+
+export type AssetCandidateSource = 'verdict_cluster' | 'mined_signal';
+
+export type AssetWriteMode = 'append' | 'create';
+
+export interface AssetEvidenceSnippet {
+  readonly id: string;
+  readonly timestamp: number;
+  readonly quote: string;
+  readonly contextNote?: string;
+}
+
+export interface AssetTargetOption {
+  readonly id: string;
+  readonly label: string;
+  readonly exportKind: AssetExportKind;
+  readonly targetPath: string;
+  readonly displayTargetPath: string;
+  readonly writeMode: AssetWriteMode;
+  readonly draftContent: string;
+  readonly previewDiff: string;
+  readonly canWrite: boolean;
+}
+
+export interface AssetCandidate {
+  readonly id: string;
+  readonly fingerprint: string;
+  readonly source: AssetCandidateSource;
+  readonly tier: AssetCandidateTier;
+  readonly exportKind: AssetExportKind;
+  readonly scope: 'project' | 'global';
+  readonly projectName: string;
+  readonly projectCwd?: string;
+  readonly featureKey?: string;
+  readonly categoryLabel: string;
+  readonly title: string;
+  readonly draftContent: string;
+  readonly targetPath: string;
+  readonly displayTargetPath: string;
+  readonly writeMode: AssetWriteMode;
+  readonly previewDiff: string;
+  readonly canWrite: boolean;
+  readonly targetOptions?: readonly AssetTargetOption[];
+  readonly hitCount: number;
+  readonly distinctSessionCount: number;
+  readonly totalFollowupTokens: number;
+  readonly confidence: number;
+  readonly latestAt: number;
+  readonly evidences: readonly AssetEvidenceSnippet[];
+}
+
+export type AssetDecisionAction = 'promote' | 'dismiss';
+
+export interface AssetDecisionRequest {
+  readonly candidateId: string;
+  readonly action: AssetDecisionAction;
+  readonly targetOptionId?: string;
+}
+
+export interface AssetDecisionResult {
+  readonly candidateId: string;
+  readonly action: AssetDecisionAction;
+  readonly ok: boolean;
+  readonly targetPath?: string;
+  readonly message: string;
 }

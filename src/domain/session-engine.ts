@@ -45,6 +45,7 @@ export class SessionEngine implements SessionEnginePort {
   private agentType = 'unknown';
   private cwd = '';
   private batchDepth = 0;
+  private cachedProjection: SessionProjection | undefined;
 
   constructor(options?: SessionEngineOptions) {
     this.anomalyEngine = new AnomalyEngine(options);
@@ -72,6 +73,7 @@ export class SessionEngine implements SessionEnginePort {
 
     this.fsm.apply(fact);
     this.projector.apply(fact);
+    this.cachedProjection = undefined;
 
     if (this.batchDepth === 0) {
       this.reevaluate();
@@ -105,6 +107,7 @@ export class SessionEngine implements SessionEnginePort {
     } else {
       this.annotations.push(verified);
     }
+    this.cachedProjection = undefined;
     return verified;
   }
 
@@ -118,6 +121,7 @@ export class SessionEngine implements SessionEnginePort {
     this.sessionId = 'unknown-session';
     this.agentType = 'unknown';
     this.cwd = '';
+    this.cachedProjection = undefined;
   }
 
   // --- read side -----------------------------------------------------------
@@ -137,10 +141,17 @@ export class SessionEngine implements SessionEnginePort {
 
   /** Consume the L2 request queue (used by app layer after it acts on them). */
   consumePendingL2Triggers(): readonly L2DiagnosisRequest[] {
-    return this.anomalyEngine.consumePendingTriggers();
+    const triggers = this.anomalyEngine.consumePendingTriggers();
+    if (triggers.length > 0) {
+      this.cachedProjection = undefined;
+    }
+    return triggers;
   }
 
   getProjection(): SessionProjection {
+    if (this.cachedProjection !== undefined) {
+      return this.cachedProjection;
+    }
     const alerts = this.anomalyEngine.getAlerts();
     const rawEpisodes = this.allEpisodes();
     const episodes = rawEpisodes.map((episode) => withRuleAlerts(episode, alerts));
@@ -150,7 +161,7 @@ export class SessionEngine implements SessionEnginePort {
       alerts,
       annotations: this.annotations,
     });
-    return {
+    const projection: SessionProjection = {
       sessionId: this.sessionId,
       agentType: this.agentType,
       cwd: this.cwd,
@@ -168,6 +179,8 @@ export class SessionEngine implements SessionEnginePort {
       summary: this.projector.getSummary(),
       pendingL2Triggers: this.anomalyEngine.getPendingTriggers(),
     };
+    this.cachedProjection = projection;
+    return projection;
   }
 
   // --- internals -----------------------------------------------------------

@@ -13,6 +13,10 @@ import { createConnection, createServer } from 'node:net';
 import type { Server, Socket } from 'node:net';
 
 import type {
+  AssetDecisionAction,
+  AssetDecisionRequest,
+} from '../../domain/types.js';
+import type {
   BeaconEvent,
   BeaconEventKind,
   InteractionAction,
@@ -34,6 +38,7 @@ const INTERACTION_ACTIONS: ReadonlySet<string> = new Set([
   'answer',
   'fallback_native',
 ]);
+const ASSET_DECISION_ACTIONS: ReadonlySet<string> = new Set(['promote', 'dismiss']);
 /** 探测“残留 socket 文件背后是否还有活着的 Daemon”的超时（毫秒）。 */
 const SOCKET_PROBE_TIMEOUT_MS = 300;
 const WINDOWS_PIPE_PREFIX = '\\\\.\\pipe\\';
@@ -177,6 +182,22 @@ function normalizeInteractionResponse(raw: unknown): InteractionResponse | null 
   const action = nonEmptyString(candidate.action);
   if (action === undefined || !INTERACTION_ACTIONS.has(action)) return null;
   return { ...candidate, requestId, action: action as InteractionAction } as InteractionResponse;
+}
+
+/** 资产沉淀决策校验：`candidateId` 非空 + `action` 为 promote/dismiss。 */
+function normalizeAssetDecisionRequest(raw: unknown): AssetDecisionRequest | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const candidate = raw as Record<string, unknown>;
+  const candidateId = nonEmptyString(candidate.candidateId);
+  if (candidateId === undefined) return null;
+  const action = nonEmptyString(candidate.action);
+  if (action === undefined || !ASSET_DECISION_ACTIONS.has(action)) return null;
+  const targetOptionId = nonEmptyString(candidate.targetOptionId);
+  return {
+    candidateId,
+    action: action as AssetDecisionAction,
+    ...(targetOptionId === undefined ? {} : { targetOptionId }),
+  };
 }
 
 export class UnixSocketServer implements IpcServerPort {
@@ -474,6 +495,9 @@ export class UnixSocketServer implements IpcServerPort {
       case 'interaction_response':
         this.handleInteractionResponse(state, message);
         return;
+      case 'asset_decision':
+        this.handleAssetDecision(state, message);
+        return;
       default:
         this.write(state, {
           type: 'error',
@@ -493,6 +517,7 @@ export class UnixSocketServer implements IpcServerPort {
     const notch = this.handlers?.getNotch?.();
     const llmUsage = this.handlers?.getUsageSummary?.();
     const pendingInteractions = this.handlers?.getPendingInteractions?.();
+    const assetCandidates = this.handlers?.getAssetCandidates?.();
     this.write(state, {
       type: 'snapshot',
       sessions,
@@ -503,8 +528,18 @@ export class UnixSocketServer implements IpcServerPort {
       ...(pendingInteractions === undefined || pendingInteractions.length === 0
         ? {}
         : { pendingInteractions }),
+      ...(assetCandidates === undefined || assetCandidates.length === 0
+        ? {}
+        : { assetCandidates }),
       ts: Date.now(),
     });
+    if (assetCandidates !== undefined) {
+      this.write(state, {
+        type: 'asset_candidates_update',
+        assetCandidates,
+        ts: Date.now(),
+      });
+    }
   }
 
   private handleBeacon(
@@ -733,6 +768,60 @@ export class UnixSocketServer implements IpcServerPort {
       ok: true,
       ts: Date.now(),
     });
+  }
+
+  private handleAssetDecision(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'asset_decision' }>,
+  ): void {
+    const decision = normalizeAssetDecisionRequest(message.decision);
+    if (decision === null) {
+      this.write(state, {
+        type: 'error',
+        message: 'asset_decision 缺少必要字段（candidateId / action）',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const handler = this.handlers?.onAssetDecision;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'asset_decision',
+        ok: false,
+        detail: '资产工作台处理器未注册',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler(decision))
+      .then((result) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'asset_decision',
+          ok: result.ok,
+          detail: result.message,
+          ts: Date.now(),
+        });
+        this.broadcast({
+          type: 'asset_candidates_update',
+          assetCandidates: this.handlers?.getAssetCandidates?.() ?? [],
+          lastDecision: result,
+          ts: Date.now(),
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'asset_decision',
+          ok: false,
+          detail: (error as Error).message,
+          ts: Date.now(),
+        });
+      });
   }
 
   // --------------------------------------------------------------------------

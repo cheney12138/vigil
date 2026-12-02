@@ -549,6 +549,74 @@ public struct GuardrailAlert: Codable, Equatable, Sendable {
     public var isFileConflict: Bool { code == "file_conflict" }
 }
 
+/// 0-Token 异常/静默停机归因（区分 LLM 空回早停 / 接口报错 / 截断 vs 用户中断）。
+public struct StopAttribution: Codable, Equatable, Sendable {
+    public let kind: String
+    public let blame: String
+    public let severity: String
+    public let label: String
+    public let reason: String
+    public let resumePrompt: String?
+    public let model: String?
+    public let provider: String?
+    public let stopReason: String?
+    public let outputTokens: Int?
+    public let totalTokens: Int?
+    public let errorMessage: String?
+
+    public init(
+        kind: String,
+        blame: String = "llm",
+        severity: String = "amber",
+        label: String,
+        reason: String,
+        resumePrompt: String? = nil,
+        model: String? = nil,
+        provider: String? = nil,
+        stopReason: String? = nil,
+        outputTokens: Int? = nil,
+        totalTokens: Int? = nil,
+        errorMessage: String? = nil
+    ) {
+        self.kind = kind
+        self.blame = blame
+        self.severity = severity
+        self.label = label
+        self.reason = reason
+        self.resumePrompt = resumePrompt
+        self.model = model
+        self.provider = provider
+        self.stopReason = stopReason
+        self.outputTokens = outputTokens
+        self.totalTokens = totalTokens
+        self.errorMessage = errorMessage
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case kind, blame, severity, label, reason, resumePrompt
+        case model, provider, stopReason, outputTokens, totalTokens, errorMessage
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        kind = container.tolerant(String.self, forKey: .kind) ?? ""
+        blame = container.tolerant(String.self, forKey: .blame) ?? ""
+        severity = container.tolerant(String.self, forKey: .severity) ?? "amber"
+        label = container.tolerant(String.self, forKey: .label) ?? ""
+        reason = container.tolerant(String.self, forKey: .reason) ?? ""
+        resumePrompt = container.tolerant(String.self, forKey: .resumePrompt)
+        model = container.tolerant(String.self, forKey: .model)
+        provider = container.tolerant(String.self, forKey: .provider)
+        stopReason = container.tolerant(String.self, forKey: .stopReason)
+        outputTokens = container.tolerant(Int.self, forKey: .outputTokens)
+        totalTokens = container.tolerant(Int.self, forKey: .totalTokens)
+        errorMessage = container.tolerant(String.self, forKey: .errorMessage)
+    }
+
+    public var isLlmFault: Bool { blame == "llm" }
+    public var isRed: Bool { severity == "red" }
+}
+
 /// v1.2 并发文件撞车明细：记录同一工作区 / 波次中被多个活跃 Agent 同时修改的文件。
 public struct FileConflictDetail: Codable, Equatable, Sendable {
     public let filePath: String
@@ -629,6 +697,8 @@ public struct TurnProjection: Codable, Sendable, Identifiable, Equatable {
     public let deliveryReceipt: DeliveryReceipt?
     /// v1.1：运行期高精度护栏告警。旧版 daemon 不发该字段 → nil。
     public let activeGuardrail: GuardrailAlert?
+    /// 0-Token 异常/静默停机归因。旧版 daemon 或正常完成不发该字段 → nil。
+    public let stopAttribution: StopAttribution?
 
     private enum CodingKeys: String, CodingKey {
         case id, turnIndex, userPrompt, startedAt, endedAt, isRunning
@@ -636,7 +706,7 @@ public struct TurnProjection: Codable, Sendable, Identifiable, Equatable {
         case actionCount, mutationCount, verifyPassCount, verifyFailCount, probeCount
         case toolsUsed, touchedFiles, inspectedFiles, activeAlertCount, contentHash
         case timeline, codeChanges, subagents, currentStepStartedAt, currentStepLabel
-        case liveProgressNote, planSteps, deliveryReceipt, activeGuardrail
+        case liveProgressNote, planSteps, deliveryReceipt, activeGuardrail, stopAttribution
     }
 
     public init(
@@ -669,7 +739,8 @@ public struct TurnProjection: Codable, Sendable, Identifiable, Equatable {
         liveProgressNote: String? = nil,
         planSteps: [PlanStepItem]? = nil,
         deliveryReceipt: DeliveryReceipt? = nil,
-        activeGuardrail: GuardrailAlert? = nil
+        activeGuardrail: GuardrailAlert? = nil,
+        stopAttribution: StopAttribution? = nil
     ) {
         self.id = id
         self.turnIndex = turnIndex
@@ -701,6 +772,7 @@ public struct TurnProjection: Codable, Sendable, Identifiable, Equatable {
         self.planSteps = planSteps
         self.deliveryReceipt = deliveryReceipt
         self.activeGuardrail = activeGuardrail
+        self.stopAttribution = stopAttribution
     }
 
     public init(from decoder: Decoder) throws {
@@ -735,6 +807,7 @@ public struct TurnProjection: Codable, Sendable, Identifiable, Equatable {
         planSteps = try container.decodeIfPresent([PlanStepItem].self, forKey: .planSteps)
         deliveryReceipt = container.tolerant(DeliveryReceipt.self, forKey: .deliveryReceipt)
         activeGuardrail = container.tolerant(GuardrailAlert.self, forKey: .activeGuardrail)
+        stopAttribution = container.tolerant(StopAttribution.self, forKey: .stopAttribution)
     }
 
     /// 用户视角的轮次编号（从 1 开始）。
@@ -1171,6 +1244,8 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
     public let policyViolations: [PolicyViolationItem]?
     /// 跨会话历史踩坑命中。旧版 daemon 不发该字段 → nil。
     public let historicalTrap: HistoricalTrapMatch?
+    /// 0-Token 异常/静默停机归因。旧版 daemon 或正常完成不发该字段 → nil。
+    public let stopAttribution: StopAttribution?
     /// 本波次是否已有「落地」的 AI 解读（DeepSeek 叙事）。
     /// - `true`：`title` / `summary` / `decisionNote` 是 AI 产出的真实解读；
     /// - `false` / `nil`：仍是 0-Token 本地模式（旧版 daemon 完全不发该字段），
@@ -1186,7 +1261,7 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         case microSteps, cacheHit, workers, steeringGuidance, hasAiNarrative
         case timeline, codeChanges, subagents, currentStepStartedAt, currentStepLabel
         case activeAlertBanner, liveProgressNote, planSteps, deliveryReceipt, activeGuardrail
-        case fileConflicts, handoffSummary, policyViolations, historicalTrap
+        case fileConflicts, handoffSummary, policyViolations, historicalTrap, stopAttribution
     }
 
     public init(from decoder: Decoder) throws {
@@ -1241,6 +1316,8 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         policyViolations = container.tolerant([PolicyViolationItem].self, forKey: .policyViolations)
         // 跨会话历史踩坑命中，旧版 daemon 不发 → nil。
         historicalTrap = container.tolerant(HistoricalTrapMatch.self, forKey: .historicalTrap)
+        // 0-Token 异常/静默停机归因，旧版 daemon 或正常完成不发 → nil。
+        stopAttribution = container.tolerant(StopAttribution.self, forKey: .stopAttribution)
     }
 
     /// 是否真的跑过并落地了 AI 解读（`nil` / `false` 都算没跑过）。
@@ -1293,6 +1370,41 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         let live = workers.first { $0.isRunning && !($0.stageTitle ?? "").isEmpty }
         if let title = live?.stageTitle { return title }
         return workers.first { !($0.stageTitle ?? "").isEmpty }?.stageTitle
+    }
+
+    /// 运行中波次的活跃 worker 状态集（排除已完结子任务的历史状态，防止污染运行中主卡）。
+    public var activeWorkerStates: [LifecycleState] {
+        let active = workers.filter {
+            $0.isRunning || $0.liveState == .stalled || $0.liveState == .waitingUser
+        }.map(\.liveState)
+        return active.isEmpty ? workers.map(\.liveState) : active
+    }
+
+    /// 卡片内是否确实渲染了红色级异常（硬不变量：顶栏/刘海亮红点 ⇔ 点进卡片必有红框解释）。
+    public func hasVisibleRedAlert(workspaceHasConflicts: Bool = false) -> Bool {
+        if isRunning {
+            if workspaceHasConflicts || !(fileConflicts ?? []).isEmpty { return true }
+            if (policyViolations ?? []).contains(where: \.isRed) { return true }
+            if activeGuardrail?.isRed == true { return true }
+            return false
+        }
+        if activeGuardrail?.code == "stalled" { return true }
+        if deliveryReceipt?.isFailingExit == true { return true }
+        if let attr = stopAttribution, attr.isLlmFault && attr.isRed { return true }
+        return false
+    }
+
+    /// 卡片内是否确实存在琥珀色级提示或待确认状态。
+    public var hasVisibleAmberAlert: Bool {
+        if isRunning {
+            if (policyViolations ?? []).contains(where: { !$0.isRed }) { return true }
+            if activeGuardrail?.isAmber == true { return true }
+            if activeWorkerStates.contains(.waitingUser) { return true }
+            return false
+        }
+        if deliveryReceipt?.isUnverifiedMutation == true { return true }
+        if let attr = stopAttribution, attr.isLlmFault && !attr.isRed { return true }
+        return false
     }
 }
 
@@ -1442,6 +1554,28 @@ public struct WorkspaceSummary: Codable, Sendable, Identifiable, Equatable {
         waves.reduce(into: 0) { count, wave in
             if wave.isRunning { count += 1 }
         }
+    }
+
+    /// 工作区焦点卡片是否存在可见红色告警（Tab / 刘海药丸共用的单一真值）。
+    public var hasVisibleRedAlert: Bool {
+        let isWorkspaceRunning = isBusy && waves.contains(where: \.isRunning)
+        if isWorkspaceRunning {
+            let hasConflicts = !(fileConflicts ?? []).isEmpty
+            return waves.filter(\.isRunning).contains {
+                $0.hasVisibleRedAlert(workspaceHasConflicts: hasConflicts)
+            }
+        }
+        return waves.first?.hasVisibleRedAlert() == true
+    }
+
+    /// 工作区焦点卡片是否存在可见琥珀色提示或待确认状态。
+    public var hasVisibleAmberAlert: Bool {
+        guard !hasVisibleRedAlert else { return false }
+        let isWorkspaceRunning = isBusy && waves.contains(where: \.isRunning)
+        if isWorkspaceRunning {
+            return waves.filter(\.isRunning).contains(where: \.hasVisibleAmberAlert)
+        }
+        return waves.first?.hasVisibleAmberAlert == true
     }
 }
 
@@ -1752,6 +1886,325 @@ public struct NotchPillState: Codable, Equatable, Sendable {
 }
 
 // ============================================================================
+// SmartFlow 经验资产沉淀工作台协议（冷启动历史回放 + 增量提炼）
+// ============================================================================
+
+public enum AssetCandidateTier: String, Codable, Sendable, Equatable {
+    case repoRule = "repo_rule"
+    case featureBrief = "feature_brief"
+    case globalStage = "global_stage"
+
+    public var label: String {
+        switch self {
+        case .repoRule: return "仓库规范"
+        case .featureBrief: return "需求手册"
+        case .globalStage: return "通用规范"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = AssetCandidateTier(rawValue: raw) ?? .repoRule
+    }
+}
+
+public enum AssetExportKind: String, Codable, Sendable, Equatable {
+    case l1Rule = "l1_rule"
+    case featureBrief = "feature_brief"
+    case l2Skill = "l2_skill"
+    case l3Hook = "l3_hook"
+
+    public var label: String {
+        switch self {
+        case .l1Rule: return "AGENTS.md 规则"
+        case .featureBrief: return "需求对齐手册"
+        case .l2Skill: return "SKILL 脚手架"
+        case .l3Hook: return "门禁拦截规则"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = AssetExportKind(rawValue: raw) ?? .l1Rule
+    }
+}
+
+public enum AssetCandidateSource: String, Codable, Sendable, Equatable {
+    case verdictCluster = "verdict_cluster"
+    case minedSignal = "mined_signal"
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = AssetCandidateSource(rawValue: raw) ?? .verdictCluster
+    }
+}
+
+public enum AssetWriteMode: String, Codable, Sendable, Equatable {
+    case append
+    case create
+
+    public var label: String {
+        switch self {
+        case .append: return "追加写入"
+        case .create: return "生成文件"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = AssetWriteMode(rawValue: raw) ?? .append
+    }
+}
+
+public struct AssetEvidenceSnippet: Codable, Sendable, Identifiable, Equatable {
+    public let id: String
+    public let timestamp: Double
+    public let quote: String
+    public let contextNote: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, timestamp, quote, contextNote
+    }
+
+    public init(id: String, timestamp: Double = 0, quote: String, contextNote: String? = nil) {
+        self.id = id
+        self.timestamp = timestamp
+        self.quote = quote
+        self.contextNote = contextNote
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = container.tolerant(String.self, forKey: .id) ?? UUID().uuidString
+        timestamp = container.tolerant(Double.self, forKey: .timestamp) ?? 0
+        quote = container.tolerant(String.self, forKey: .quote) ?? ""
+        contextNote = container.tolerant(String.self, forKey: .contextNote)
+    }
+}
+
+public struct AssetTargetOption: Codable, Sendable, Identifiable, Equatable {
+    public let id: String
+    public let label: String
+    public let exportKind: AssetExportKind
+    public let targetPath: String
+    public let displayTargetPath: String
+    public let writeMode: AssetWriteMode
+    public let draftContent: String
+    public let previewDiff: String
+    public let canWrite: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case id, label, exportKind, targetPath, displayTargetPath, writeMode, draftContent, previewDiff, canWrite
+    }
+
+    public init(
+        id: String,
+        label: String,
+        exportKind: AssetExportKind = .l1Rule,
+        targetPath: String,
+        displayTargetPath: String,
+        writeMode: AssetWriteMode = .append,
+        draftContent: String,
+        previewDiff: String = "",
+        canWrite: Bool = true
+    ) {
+        self.id = id
+        self.label = label
+        self.exportKind = exportKind
+        self.targetPath = targetPath
+        self.displayTargetPath = displayTargetPath
+        self.writeMode = writeMode
+        self.draftContent = draftContent
+        self.previewDiff = previewDiff
+        self.canWrite = canWrite
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = container.tolerant(String.self, forKey: .id) ?? UUID().uuidString
+        label = container.tolerant(String.self, forKey: .label) ?? "默认目标"
+        exportKind = container.tolerant(AssetExportKind.self, forKey: .exportKind) ?? .l1Rule
+        targetPath = container.tolerant(String.self, forKey: .targetPath) ?? ""
+        displayTargetPath = container.tolerant(String.self, forKey: .displayTargetPath) ?? targetPath
+        writeMode = container.tolerant(AssetWriteMode.self, forKey: .writeMode) ?? .append
+        draftContent = container.tolerant(String.self, forKey: .draftContent) ?? ""
+        previewDiff = container.tolerant(String.self, forKey: .previewDiff) ?? ""
+        canWrite = container.tolerant(Bool.self, forKey: .canWrite) ?? false
+    }
+}
+
+public struct AssetCandidate: Codable, Sendable, Identifiable, Equatable {
+    public let id: String
+    public let fingerprint: String
+    public let source: AssetCandidateSource
+    public let tier: AssetCandidateTier
+    public let exportKind: AssetExportKind
+    public let scope: String
+    public let projectName: String
+    public let projectCwd: String?
+    public let featureKey: String?
+    public let categoryLabel: String
+    public let title: String
+    public let draftContent: String
+    public let targetPath: String
+    public let displayTargetPath: String
+    public let writeMode: AssetWriteMode
+    public let previewDiff: String
+    public let canWrite: Bool
+    public let targetOptions: [AssetTargetOption]?
+    public let hitCount: Int
+    public let distinctSessionCount: Int
+    public let totalFollowupTokens: Int
+    public let confidence: Double
+    public let latestAt: Double
+    public let evidences: [AssetEvidenceSnippet]
+
+    private enum CodingKeys: String, CodingKey {
+        case id, fingerprint, source, tier, exportKind, scope, projectName, projectCwd
+        case featureKey, categoryLabel, title, draftContent, targetPath, displayTargetPath
+        case writeMode, previewDiff, canWrite, targetOptions, hitCount, distinctSessionCount
+        case totalFollowupTokens, confidence, latestAt, evidences
+    }
+
+    public init(
+        id: String,
+        fingerprint: String,
+        source: AssetCandidateSource = .verdictCluster,
+        tier: AssetCandidateTier = .repoRule,
+        exportKind: AssetExportKind = .l1Rule,
+        scope: String = "project",
+        projectName: String,
+        projectCwd: String? = nil,
+        featureKey: String? = nil,
+        categoryLabel: String = "协作红线",
+        title: String,
+        draftContent: String,
+        targetPath: String,
+        displayTargetPath: String,
+        writeMode: AssetWriteMode = .append,
+        previewDiff: String = "",
+        canWrite: Bool = true,
+        targetOptions: [AssetTargetOption]? = nil,
+        hitCount: Int = 1,
+        distinctSessionCount: Int = 1,
+        totalFollowupTokens: Int = 0,
+        confidence: Double = 0.85,
+        latestAt: Double = 0,
+        evidences: [AssetEvidenceSnippet] = []
+    ) {
+        self.id = id
+        self.fingerprint = fingerprint
+        self.source = source
+        self.tier = tier
+        self.exportKind = exportKind
+        self.scope = scope
+        self.projectName = projectName
+        self.projectCwd = projectCwd
+        self.featureKey = featureKey
+        self.categoryLabel = categoryLabel
+        self.title = title
+        self.draftContent = draftContent
+        self.targetPath = targetPath
+        self.displayTargetPath = displayTargetPath
+        self.writeMode = writeMode
+        self.previewDiff = previewDiff
+        self.canWrite = canWrite
+        self.targetOptions = targetOptions
+        self.hitCount = hitCount
+        self.distinctSessionCount = distinctSessionCount
+        self.totalFollowupTokens = totalFollowupTokens
+        self.confidence = confidence
+        self.latestAt = latestAt
+        self.evidences = evidences
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = container.tolerant(String.self, forKey: .id) ?? UUID().uuidString
+        fingerprint = container.tolerant(String.self, forKey: .fingerprint) ?? id
+        source = container.tolerant(AssetCandidateSource.self, forKey: .source) ?? .verdictCluster
+        tier = container.tolerant(AssetCandidateTier.self, forKey: .tier) ?? .repoRule
+        exportKind = container.tolerant(AssetExportKind.self, forKey: .exportKind) ?? .l1Rule
+        scope = container.tolerant(String.self, forKey: .scope) ?? "project"
+        projectName = container.tolerant(String.self, forKey: .projectName) ?? "未命名项目"
+        projectCwd = container.tolerant(String.self, forKey: .projectCwd)
+        featureKey = container.tolerant(String.self, forKey: .featureKey)
+        categoryLabel = container.tolerant(String.self, forKey: .categoryLabel) ?? "经验沉淀"
+        title = container.tolerant(String.self, forKey: .title) ?? ""
+        draftContent = container.tolerant(String.self, forKey: .draftContent) ?? ""
+        targetPath = container.tolerant(String.self, forKey: .targetPath) ?? ""
+        displayTargetPath = container.tolerant(String.self, forKey: .displayTargetPath) ?? targetPath
+        writeMode = container.tolerant(AssetWriteMode.self, forKey: .writeMode) ?? .append
+        previewDiff = container.tolerant(String.self, forKey: .previewDiff) ?? ""
+        canWrite = container.tolerant(Bool.self, forKey: .canWrite) ?? false
+        targetOptions = container.tolerant([AssetTargetOption].self, forKey: .targetOptions)
+        hitCount = container.tolerant(Int.self, forKey: .hitCount) ?? 1
+        distinctSessionCount = container.tolerant(Int.self, forKey: .distinctSessionCount) ?? 1
+        totalFollowupTokens = container.tolerant(Int.self, forKey: .totalFollowupTokens) ?? 0
+        confidence = container.tolerant(Double.self, forKey: .confidence) ?? 0
+        latestAt = container.tolerant(Double.self, forKey: .latestAt) ?? 0
+        evidences = container.tolerant([AssetEvidenceSnippet].self, forKey: .evidences) ?? []
+    }
+}
+
+public enum AssetDecisionAction: String, Codable, Sendable, Equatable {
+    case promote
+    case dismiss
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = AssetDecisionAction(rawValue: raw) ?? .dismiss
+    }
+}
+
+public struct AssetDecisionRequest: Codable, Sendable, Equatable {
+    public let candidateId: String
+    public let action: AssetDecisionAction
+    public let targetOptionId: String?
+
+    public init(candidateId: String, action: AssetDecisionAction, targetOptionId: String? = nil) {
+        self.candidateId = candidateId
+        self.action = action
+        self.targetOptionId = targetOptionId
+    }
+}
+
+public struct AssetDecisionResult: Codable, Sendable, Equatable {
+    public let candidateId: String
+    public let action: AssetDecisionAction
+    public let ok: Bool
+    public let targetPath: String?
+    public let message: String
+
+    private enum CodingKeys: String, CodingKey {
+        case candidateId, action, ok, targetPath, message
+    }
+
+    public init(
+        candidateId: String,
+        action: AssetDecisionAction,
+        ok: Bool,
+        targetPath: String? = nil,
+        message: String
+    ) {
+        self.candidateId = candidateId
+        self.action = action
+        self.ok = ok
+        self.targetPath = targetPath
+        self.message = message
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        candidateId = container.tolerant(String.self, forKey: .candidateId) ?? ""
+        action = container.tolerant(AssetDecisionAction.self, forKey: .action) ?? .dismiss
+        ok = container.tolerant(Bool.self, forKey: .ok) ?? false
+        targetPath = container.tolerant(String.self, forKey: .targetPath)
+        message = container.tolerant(String.self, forKey: .message) ?? ""
+    }
+}
+
+// ============================================================================
 // NDJSON IPC Wire Messages
 // ============================================================================
 
@@ -1784,12 +2237,19 @@ public enum IpcServerMessage: Sendable, Equatable {
     case interactionPrompt(request: InteractionRequest, ts: Double)
     /// v0.9：某条请求已被裁决（用户点了允许 / 拒绝 / 回答，或超时回落原生弹窗）。
     case interactionResolved(requestId: String, action: InteractionAction, ts: Double)
+    /// SmartFlow 经验沉淀候选列表更新（连接初始化、后台同步或用户确认/忽略后触发）。
+    case assetCandidatesUpdate(
+        assetCandidates: [AssetCandidate],
+        lastDecision: AssetDecisionResult?,
+        ts: Double
+    )
 }
 
 extension IpcServerMessage: Decodable {
     private enum CodingKeys: String, CodingKey {
         case type, sessions, session, sessionId, requestType, ok, detail, message, ts, llmUsage
         case workspaces, pendingInteractions, notch, request, requestId, action, response
+        case assetCandidates, lastDecision
     }
 
     public init(from decoder: Decoder) throws {
@@ -1850,6 +2310,14 @@ extension IpcServerMessage: Decodable {
                 action: response?.action ?? .fallbackNative,
                 ts: ts
             )
+        case "asset_candidates_update":
+            let candidates = container.tolerant([AssetCandidate].self, forKey: .assetCandidates) ?? []
+            let lastDecision = container.tolerant(AssetDecisionResult.self, forKey: .lastDecision)
+            self = .assetCandidatesUpdate(
+                assetCandidates: candidates,
+                lastDecision: lastDecision,
+                ts: ts
+            )
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .type,
@@ -1868,9 +2336,11 @@ public enum IpcClientMessage: Sendable, Encodable {
     case requestDiagnose(sessionId: String, episodeId: String?, turnId: String?)
     /// v0.9：把用户在灵动岛上的裁决回给 daemon（allow / deny / answer / fallback_native）。
     case interactionResponse(InteractionResponse)
+    /// 用户在经验沉淀面板中点击「确认沉淀」或「忽略」。
+    case assetDecision(AssetDecisionRequest)
 
     private enum CodingKeys: String, CodingKey {
-        case type, ts, sessionId, episodeId, turnId, response
+        case type, ts, sessionId, episodeId, turnId, response, decision
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -1891,6 +2361,9 @@ public enum IpcClientMessage: Sendable, Encodable {
         case let .interactionResponse(response):
             try container.encode("interaction_response", forKey: .type)
             try container.encode(response, forKey: .response)
+        case let .assetDecision(decision):
+            try container.encode("asset_decision", forKey: .type)
+            try container.encode(decision, forKey: .decision)
         }
     }
 }
