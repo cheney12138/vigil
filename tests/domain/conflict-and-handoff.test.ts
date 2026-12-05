@@ -349,7 +349,7 @@ describe('buildWaveHandoffSummary', () => {
       userPrompt: '这是一个非常长的任务标题用于验证超过六十个字符时是否会被干净截断到合适长度并且带省略号结尾',
       deliveryReceipt: {
         verdict: 'unverified_mutation',
-        summary: '改 12 文件 · 末次改动后未跑校验',
+        summary: '改 12 文件 · 末次改动后未跑编译/测试',
         mutatedSourceFiles: 12,
       },
       codeChanges: manyChanges,

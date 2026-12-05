@@ -1,12 +1,40 @@
 import type { LifecycleState } from '../../domain/types.js';
-import type { InteractionRequest, InteractionResponse, IpcServerMessage } from '../../ports/index.js';
+import type {
+  BeaconEventKind,
+  InteractionRequest,
+  InteractionResponse,
+  IpcServerMessage,
+} from '../../ports/index.js';
+import type { ForegroundDeferralDecision } from './foreground-deferral.js';
 import { collapse, nonEmpty, type SessionRecord } from './session-helpers.js';
 
 /** 交互请求默认存活时长（hook 没给 expiresAt 时）。 */
-const DEFAULT_INTERACTION_TTL_MS = 120_000;
+const DEFAULT_INTERACTION_TTL_MS = 600_000;
 /** 超时定时器上下限：太短会在 UI 连上之前就回退，太长会把 hook 挂死。 */
 const MIN_INTERACTION_TTL_MS = 1_000;
-const MAX_INTERACTION_TTL_MS = 300_000;
+const MAX_INTERACTION_TTL_MS = 900_000;
+
+const ORPHAN_DRAIN_EVENT_KINDS: ReadonlySet<BeaconEventKind> = new Set([
+  'tool_end',
+  'agent_settled',
+  'user_prompt_submit',
+  'session_end',
+]);
+const TURN_OR_SESSION_BOUNDARY_KINDS: ReadonlySet<BeaconEventKind> = new Set([
+  'user_prompt_submit',
+  'agent_settled',
+  'session_end',
+]);
+/** 会话级 always_allow 记忆容量上限（防长期运行进程内存无界增长）。 */
+const MAX_ALWAYS_ALLOW_SESSIONS = 128;
+const MAX_ALWAYS_ALLOW_RULES_PER_SESSION = 64;
+
+function permissionSignatureKey(request: InteractionRequest): string {
+  const toolKey = request.toolName.trim().toLowerCase();
+  const rawCommand = nonEmpty(request.command);
+  const commandKey = rawCommand === undefined ? '' : collapse(rawCommand);
+  return `${toolKey}::${commandKey}`;
+}
 
 /** 一条挂起中的交互请求（hook 在阻塞等回答，Daemon 记着怎么收口）。 */
 interface PendingInteractionEntry {
@@ -39,6 +67,9 @@ export interface InteractionBrokerOptions {
   readonly broadcast: (message: IpcServerMessage) => void;
   readonly now: () => number;
   readonly log: (message: string) => void;
+  readonly shouldDeferToForeground?: (
+    request: InteractionRequest,
+  ) => Promise<ForegroundDeferralDecision> | ForegroundDeferralDecision;
 }
 
 /**
@@ -47,6 +78,8 @@ export interface InteractionBrokerOptions {
  */
 export class InteractionBroker {
   private readonly pendingInteractions = new Map<string, PendingInteractionEntry>();
+  /** sessionId → 已点击「本次会话始终允许」的工具签名集合。 */
+  private readonly sessionAlwaysAllowed = new Map<string, Set<string>>();
   private readonly options: InteractionBrokerOptions;
 
   constructor(options: InteractionBrokerOptions) {
@@ -65,20 +98,74 @@ export class InteractionBroker {
       );
   }
 
+  /** 指定会话当前是否仍有未过期的挂起交互请求（防 watchdog 误收口合法等待态）。 */
+  hasPendingForSession(
+    record: Pick<SessionRecord, 'key' | 'sessionId' | 'aliases'>,
+  ): boolean {
+    const now = this.options.now();
+    for (const entry of this.pendingInteractions.values()) {
+      if (entry.deadlineAt <= now) continue;
+      if (
+        entry.sessionKey === record.key ||
+        entry.request.sessionId === record.sessionId ||
+        record.aliases.has(entry.request.sessionId)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** 清理指定会话的 always_allow 记忆（session_end 或会话移除时回收）。 */
+  clearSessionAlwaysAllowed(sessionId: string): void {
+    const normalized = nonEmpty(sessionId);
+    if (normalized === undefined) return;
+    this.sessionAlwaysAllowed.delete(normalized);
+  }
+
   /**
    * hook 发起阻塞式交互请求（权限确认 / 提问），等灵动岛回执。
-   * 没有任何 UI 订阅者时必须 **零延迟** 回退原生弹窗，绝不干等超时。
+   * 若已命中本次会话 `always_allow` 记忆，直接秒回放行；
+   * 没有任何 UI 订阅者或命中前台宿主退让策略时必须 **零延迟** 回退原生弹窗，绝不干等超时。
    */
-  handleRequest(
+  async handleRequest(
     request: InteractionRequest,
     context: { readonly hasSubscribers: boolean },
   ): Promise<InteractionResponse> {
+    if (this.matchesSessionAlwaysAllowed(request)) {
+      this.options.log(
+        `交互请求命中会话级 always_allow 规则，自动放行（${request.sessionId} / ${request.toolName}）`,
+      );
+      return {
+        requestId: request.requestId,
+        action: 'allow',
+        reason: '已命中本次会话始终允许规则',
+      };
+    }
     if (!context.hasSubscribers) {
-      return Promise.resolve({
+      return {
         requestId: request.requestId,
         action: 'fallback_native',
         reason: 'no_ui_subscribers',
-      });
+      };
+    }
+    if (this.options.shouldDeferToForeground !== undefined) {
+      let decision: ForegroundDeferralDecision | undefined;
+      try {
+        decision = await this.options.shouldDeferToForeground(request);
+      } catch {
+        decision = undefined;
+      }
+      if (decision?.defer === true) {
+        this.options.log(
+          `交互请求已前台退让（${request.agentType} / ${request.toolName}）：${decision.reason}`,
+        );
+        return {
+          requestId: request.requestId,
+          action: 'fallback_native',
+          reason: `foreground_host:${decision.reason}`,
+        };
+      }
     }
     return this.enqueue(request);
   }
@@ -94,6 +181,31 @@ export class InteractionBroker {
     // 同一 requestId 重复上报（hook 重试）：先把旧的收口，绝不遗留悬挂 Promise。
     if (this.pendingInteractions.has(request.requestId)) {
       this.settle(request.requestId, fallback('superseded'));
+    }
+
+    // 重放去重：同 session / kind / toolName 且 (toolUseId 匹配 或 command 相同) 的挂起项先收口。
+    const incomingToolUseId = nonEmpty(request.toolUseId);
+    const incomingCommand = nonEmpty(request.command);
+    for (const [existingId, existingEntry] of [...this.pendingInteractions.entries()]) {
+      const prev = existingEntry.request;
+      if (
+        prev.sessionId !== request.sessionId ||
+        prev.kind !== request.kind ||
+        prev.toolName !== request.toolName
+      ) {
+        continue;
+      }
+      const toolUseMatches =
+        incomingToolUseId !== undefined && nonEmpty(prev.toolUseId) === incomingToolUseId;
+      const commandMatches =
+        incomingCommand !== undefined && nonEmpty(prev.command) === incomingCommand;
+      if (toolUseMatches || commandMatches) {
+        this.settle(existingId, {
+          requestId: existingId,
+          action: 'fallback_native',
+          reason: 'superseded',
+        });
+      }
     }
 
     return new Promise<InteractionResponse>((resolve) => {
@@ -166,6 +278,84 @@ export class InteractionBroker {
     return cancelled;
   }
 
+  /** 按外部事件（如 Codex Desktop serverRequest/resolved）消解单条挂起请求；不存在则幂等无操作。 */
+  cancelExternalRequest(requestId: string, reason = 'resolved_externally'): boolean {
+    if (!this.pendingInteractions.has(requestId)) {
+      return false;
+    }
+    this.settle(requestId, {
+      requestId,
+      action: 'fallback_native',
+      reason,
+    });
+    return true;
+  }
+
+  /**
+   * 孤儿权限与提问清理：用户在终端直接放行或结束轮次后，beacon 收到 tool_end /
+   * agent_settled / user_prompt_submit / session_end，立即收口匹配的挂起卡。
+   */
+  resolveOrphanForActivity(input: {
+    readonly sessionId: string;
+    readonly agentId?: string;
+    readonly toolUseId?: string;
+    readonly toolName?: string;
+    readonly eventKind: BeaconEventKind;
+  }): number {
+    if (!ORPHAN_DRAIN_EVENT_KINDS.has(input.eventKind)) {
+      return 0;
+    }
+    const incomingAgentId = nonEmpty(input.agentId) ?? '';
+    const incomingToolUseId = nonEmpty(input.toolUseId);
+    const incomingToolName = nonEmpty(input.toolName)?.toLowerCase();
+    const isBoundaryEvent = TURN_OR_SESSION_BOUNDARY_KINDS.has(input.eventKind);
+    let settled = 0;
+
+    for (const [requestId, entry] of [...this.pendingInteractions.entries()]) {
+      if (entry.request.sessionId !== input.sessionId) continue;
+      const entryAgentId = nonEmpty(entry.request.agentId) ?? '';
+      if (entryAgentId !== incomingAgentId) continue;
+
+      const entryToolUseId = nonEmpty(entry.request.toolUseId);
+      if (entry.request.kind === 'question') {
+        if (!isBoundaryEvent || entryToolUseId !== undefined) {
+          continue;
+        }
+      } else if (entry.request.kind === 'permission') {
+        if (
+          incomingToolUseId !== undefined &&
+          entryToolUseId !== undefined &&
+          entryToolUseId !== incomingToolUseId
+        ) {
+          continue;
+        }
+        const matchedByToolUseId =
+          incomingToolUseId !== undefined &&
+          entryToolUseId !== undefined &&
+          entryToolUseId === incomingToolUseId;
+        if (!matchedByToolUseId && incomingToolName !== undefined) {
+          const entryToolName = nonEmpty(entry.request.toolName)?.toLowerCase();
+          if (entryToolName !== undefined && entryToolName !== incomingToolName) {
+            continue;
+          }
+        }
+      } else {
+        continue;
+      }
+
+      this.settle(requestId, {
+        requestId,
+        action: 'fallback_native',
+        reason: 'resolved_in_terminal',
+      });
+      settled += 1;
+    }
+    if (input.eventKind === 'session_end') {
+      this.clearSessionAlwaysAllowed(input.sessionId);
+    }
+    return settled;
+  }
+
   /** 停机：所有挂起交互统一 resolve 为 fallback_native，绝不留悬挂 Promise。 */
   clearAll(reason = 'daemon_stopped'): void {
     for (const requestId of [...this.pendingInteractions.keys()]) {
@@ -175,9 +365,10 @@ export class InteractionBroker {
         reason,
       });
     }
+    this.sessionAlwaysAllowed.clear();
   }
 
-  /** 唯一的收口出口：清定时器 → 出队 → 恢复现场 → 广播 resolved → resolve Promise。 */
+  /** 唯一的收口出口：清定时器 → 出队 → 记入会话豁免 → 恢复现场 → 广播 resolved → resolve Promise。 */
   private settle(requestId: string, response: InteractionResponse): InteractionResponse {
     const entry = this.pendingInteractions.get(requestId);
     if (entry === undefined) {
@@ -187,6 +378,9 @@ export class InteractionBroker {
     if (entry.timer !== undefined) {
       clearTimeout(entry.timer);
       entry.timer = undefined;
+    }
+    if (response.action === 'always_allow' && entry.request.kind === 'permission') {
+      this.recordSessionAlwaysAllowed(entry.request);
     }
     this.restoreSessionAfterInteraction(entry);
     this.options.broadcast({
@@ -199,10 +393,50 @@ export class InteractionBroker {
     return response;
   }
 
+  private matchesSessionAlwaysAllowed(request: InteractionRequest): boolean {
+    if (request.kind !== 'permission') return false;
+    const sessionId = nonEmpty(request.sessionId);
+    if (sessionId === undefined) return false;
+    const rules = this.sessionAlwaysAllowed.get(sessionId);
+    if (rules === undefined) return false;
+    return rules.has(permissionSignatureKey(request));
+  }
+
+  private recordSessionAlwaysAllowed(request: InteractionRequest): void {
+    const sessionId = nonEmpty(request.sessionId);
+    if (sessionId === undefined) return;
+    let rules = this.sessionAlwaysAllowed.get(sessionId);
+    if (rules === undefined) {
+      while (this.sessionAlwaysAllowed.size >= MAX_ALWAYS_ALLOW_SESSIONS) {
+        const oldest = this.sessionAlwaysAllowed.keys().next();
+        if (oldest.done === true) break;
+        this.sessionAlwaysAllowed.delete(oldest.value);
+      }
+      rules = new Set<string>();
+      this.sessionAlwaysAllowed.set(sessionId, rules);
+    } else {
+      // 刷新 LRU 顺序
+      this.sessionAlwaysAllowed.delete(sessionId);
+      this.sessionAlwaysAllowed.set(sessionId, rules);
+    }
+    const key = permissionSignatureKey(request);
+    if (!rules.has(key)) {
+      while (rules.size >= MAX_ALWAYS_ALLOW_RULES_PER_SESSION) {
+        const oldestRule = rules.values().next();
+        if (oldestRule.done === true) break;
+        rules.delete(oldestRule.value);
+      }
+      rules.add(key);
+    }
+  }
+
   /** 把对应会话临时置为 `waiting_user`（顶部卡片一眼看出是在等人）。 */
   private applyWaitingUserState(record: SessionRecord | undefined, request: InteractionRequest): void {
     if (record === undefined) {
       return;
+    }
+    if (request.terminal !== undefined) {
+      record.terminal = request.terminal;
     }
     record.isActive = true;
     record.liveState = 'waiting_user';
@@ -220,8 +454,12 @@ export class InteractionBroker {
     if (record === undefined || record.liveState !== 'waiting_user') {
       return;
     }
-    record.liveState = entry.previousLiveState ?? 'thinking';
-    record.waitingPrompt = entry.previousWaitingPrompt;
+    const hadPreExistingWait = entry.previousLiveState === 'waiting_user';
+    record.liveState =
+      entry.previousLiveState !== undefined && !hadPreExistingWait
+        ? entry.previousLiveState
+        : 'thinking';
+    record.waitingPrompt = hadPreExistingWait ? undefined : entry.previousWaitingPrompt;
     if (entry.previousIsActive !== undefined) {
       record.isActive = entry.previousIsActive;
     }

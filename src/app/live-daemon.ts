@@ -1,44 +1,122 @@
+import { homedir } from 'node:os';
+import { basename, dirname, isAbsolute, join, posix } from 'node:path';
+
+import {
+  extractSubagentKillSignal,
+  type SubagentKillSignal,
+} from '../adapters/antigravity/parser.js';
+import {
+  CODEX_APP_SESSION_PREFIX,
+  CODEX_DESKTOP_TERMINAL_HINT,
+  CodexAppServerBridge,
+  readCodexDesktopThreads,
+  type CodexDesktopThreadRecord,
+} from '../adapters/codex/index.js';
 import type {
+  ArtifactUninstallMode,
+  ArtifactUninstallResult,
+  AssetAiReview,
   AssetCandidate,
   AssetDecisionRequest,
   AssetDecisionResult,
+  AssetExportKind,
   CommandBaselineStats,
   FactEvent,
+  HarnessPlaybookId,
+  LegacyMigrationResult,
+  ManagedArtifactCategory,
+  ManagedArtifactItem,
+  ManagedArtifactsSnapshot,
   NotchPillState,
+  PlanUpdatedFact,
   ProcessProbeResult,
   SemanticAnnotation,
   SessionProjection,
   WorkspaceSummary,
 } from '../domain/types.js';
 import { buildStalledCommandDiagnosis, evaluateCommandSlo } from '../domain/command-slo.js';
+import { deriveMulticaContextFromFacts, parseMulticaWorkdirPath } from '../domain/multica.js';
 import { buildNotchPillState, buildWorkspaceSummaries } from '../domain/work-wave.js';
 import type { FsPolicyEvaluator } from '../adapters/policy/fs-policy-loader.js';
+import { FsArtifactRegistry } from '../adapters/managed-artifacts/fs-artifact-registry.js';
+import { FsHandbookStore } from '../adapters/managed-artifacts/fs-handbook-store.js';
 import type { TrapMemoryPort } from '../adapters/smartflow/trap-memory.js';
+import type { CostWorkshopService } from '../adapters/smartflow/cost-workshop.js';
+import { createArtifactEffectivenessEnricher } from '../adapters/smartflow/artifact-effectiveness-evaluator.js';
 import type {
+  AgentSourceStatus,
+  AgentSourceUsage,
+  AssetReviewContext,
+  AssetReviewerPort,
   AssetWorkbenchPort,
   BeaconEvent,
+  ClientFocusState,
+  CostAuditSnapshot,
   GroundTruthPort,
+  HandbookStorePort,
+  HarnessWorkshopSnapshot,
   InteractionRequest,
   InteractionResponse,
   IpcServerPort,
   LiveFactsBatch,
   LiveIngestionPort,
   LiveSessionSnapshot,
+  LlmConfigSaveRequest,
+  LlmConfigSaveResult,
+  LlmConfigSnapshot,
+  LlmConfigTestRequest,
+  LlmConnectivityTestResult,
   LlmUsageSummary,
+  ManagedAgentSourceId,
+  ManagedArtifactRegistryPort,
+  MulticaIssueResolverPort,
   ProcessProbePort,
+  RuntimeGuardrailHint,
   SemanticDiagnoserPort,
   SessionEnginePort,
+  SourceControlAction,
+  SourceControlResult,
+  TerminalRoutingHint,
   TraceRecorderPort,
   UsageLedgerPort,
 } from '../ports/index.js';
+import { installAgyHook, isDangerousCommand } from './agy-hook.js';
+import { setDangerousCommandGuardEnabledSync } from './guard-config.js';
+import { installClaudeHook } from './claude-hook.js';
+import { installCodexHook } from './codex-hook.js';
+import { installDshHook } from './dsh-hook.js';
+import { installCopilotHook } from './copilot-hook.js';
+import {
+  ALL_HARNESS_PLAYBOOK_IDS,
+  installHarnessPack,
+  setHarnessPlaybookEnabled,
+} from './harness-pack.js';
+import { defaultLaunchAgentPlistPath, installLaunchAgent } from './launch-agent.js';
+import { installWorkBuddyHook } from './workbuddy-hook.js';
+import {
+  createDefaultPaneFocusProber,
+  evaluateForegroundDeferral,
+  type ActiveSessionRef,
+  type PaneFocusProber,
+} from './daemon/foreground-deferral.js';
 import { GitWorkspaceTracker } from './daemon/git-tracker.js';
 import { InteractionBroker } from './daemon/interaction-broker.js';
 import { L2Coordinator, type L2AutoMode } from './daemon/l2-coordinator.js';
 import { PolicyWorkspaceTracker } from './daemon/policy-tracker.js';
+import {
+  RuntimeStateStore,
+  type PersistedRuntimeSessionEntry,
+  type RuntimeStateInput,
+} from './daemon/runtime-state-store.js';
+import {
+  installPiBeaconFile,
+  type SourceRegistry,
+} from './daemon/source-registry.js';
 import { TrapLookupTracker } from './daemon/trap-tracker.js';
 import {
   activeToolCallKey,
   clearStaleProbeState,
+  collapse,
   computeSessionHeadline,
   DEFAULT_MAX_L2_PER_SESSION,
   DEFAULT_MAX_TURNS_AUTO_DIAGNOSE,
@@ -58,6 +136,7 @@ import {
   normalizeCwdKey,
   PHASE_TITLES,
   projectNameOf,
+  resolveFullCommandDetail,
   settledLifecycleState,
   STALL_CHECK_INTERVAL_MS,
   toolDetailOf,
@@ -74,14 +153,213 @@ const COMMAND_TOOL_NAMES: ReadonlySet<string> = new Set([
   'run_shell_command',
   'shell',
   'mcp_agy-fast_fast_run_checks',
+  'mcp_agy_fast_fast_run_checks',
 ]);
 
 const PROBE_RECHECK_INTERVAL_MS = 20_000;
-const AGY_NATIVE_CONFIRM_HINT_MS = 20_000;
+const BYPASS_SANDBOX_PROBE_DELAY_MS = 2_500;
+const FILE_DEFAULT_APPROVAL_DELAY_MS = 3_600;
+const COMMAND_DEFAULT_FIRST_PROBE_DELAY_MS = 2_800;
+const COMMAND_CONFIRM_SECOND_PROBE_DELAY_MS = 1_500;
+const NATIVE_CONFIRM_REPROBE_INTERVAL_MS = 2_500;
+const MULTICA_REFRESH_TTL_MS = 90_000;
+const MULTICA_RETRY_COOLDOWN_MS = 30_000;
+/** 无挂起交互请求且确定性投影非等待态时，waiting_user 超过 3 分钟即视作僵尸态并自动恢复/收口。 */
+const WAITING_USER_ZOMBIE_TIMEOUT_MS = 3 * 60 * 1000;
 
-function isMcpToolCallName(toolName: string): boolean {
+const SYNC_FILE_READ_TOOLS: ReadonlySet<string> = new Set([
+  'read_file',
+  'view_file',
+  'list_dir',
+]);
+const SYNC_FILE_WRITE_TOOLS: ReadonlySet<string> = new Set([
+  'edit_file',
+  'write_file',
+  'create_file',
+  'delete_file',
+]);
+const SUBAGENT_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'subagent',
+  'invoke_subagent',
+  'run_workflow',
+]);
+const MUTATING_FILE_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'edit',
+  'write',
+  'multiedit',
+  'notebookedit',
+  'write_file',
+  'edit_file',
+  'apply_patch',
+]);
+const FILE_CONFLICT_WINDOW_MS = 120_000;
+const ERROR_STREAK_WINDOW_MS = 300_000;
+const TRAP_RECALL_COOLDOWN_MS = 300_000;
+const MAX_RUNTIME_HINT_CHARS = 200;
+const HOOK_VERIFY_INTERVAL_MS = 5 * 60 * 1000;
+const CLIENT_FOCUS_MAX_AGE_MS = 10 * 60 * 1000;
+
+function isMutatingFileTool(toolName: string | undefined): boolean {
+  if (toolName === undefined) return false;
+  return MUTATING_FILE_TOOL_NAMES.has(toolName.trim().toLowerCase());
+}
+
+function normalizePathKey(cwd: string, targetPath: string | undefined): string | undefined {
+  const raw = nonEmpty(targetPath);
+  if (raw === undefined) {
+    return undefined;
+  }
+  const slashNormalized = raw.replace(/\\/gu, '/');
+  const isAbsolute =
+    slashNormalized.startsWith('/') ||
+    /^[A-Za-z]:\//u.test(slashNormalized);
+  let resolved: string;
+  if (isAbsolute) {
+    resolved = posix.normalize(slashNormalized);
+  } else {
+    const normCwd = normalizeCwdKey(cwd);
+    if (normCwd.length > 0 && (normCwd.startsWith('/') || /^[A-Za-z]:\//u.test(normCwd))) {
+      resolved = posix.resolve(normCwd, slashNormalized);
+    } else if (normCwd.length > 0) {
+      resolved = posix.normalize(`${normCwd}/${slashNormalized}`);
+    } else {
+      resolved = posix.normalize(slashNormalized);
+    }
+  }
+  return resolved.length > 1 ? resolved.replace(/\/+$/u, '') : resolved;
+}
+
+function clipSingleLineHint(text: string, maxChars = MAX_RUNTIME_HINT_CHARS): string {
+  const singleLine = collapse(text);
+  if (singleLine.length <= maxChars) {
+    return singleLine;
+  }
+  return `${singleLine.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
+}
+
+function sanitizeAssetReviewError(error: unknown): string {
+  const raw = collapse(errorMessage(error));
+  if (raw.length === 0) {
+    return 'AI 复核失败（未知错误）';
+  }
+  const redacted = raw
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/giu, 'Bearer [REDACTED]')
+    .replace(/sk-[A-Za-z0-9_-]{8,}/gu, 'sk-[REDACTED]');
+  return redacted.length > 200 ? `${redacted.slice(0, 199)}…` : redacted;
+}
+
+function normalizeManagedSourceId(agentType: string): ManagedAgentSourceId | undefined {
+  const normalized = agentType.trim().toLowerCase();
+  if (normalized === 'pi') return 'pi';
+  if (normalized === 'antigravity') return 'antigravity';
+  if (normalized === 'claude-code' || normalized === 'claude') return 'claude-code';
+  if (normalized === 'codex') return 'codex';
+  if (normalized === 'workbuddy' || normalized === 'codebuddy') return 'workbuddy';
+  if (normalized === 'dsh' || normalized === 'deepseek-harness') return 'dsh';
+  if (normalized === 'copilot' || normalized === 'github-copilot') return 'copilot';
+  return undefined;
+}
+
+export function isExternalApprovalTargetPath(
+  targetPath: string | undefined,
+  workspaceCwd: string,
+): boolean {
+  if (targetPath === undefined) return false;
+  const raw = targetPath.replace(/\\/gu, '/').trim();
+  if (raw.length === 0) return false;
+  const normTarget = raw.replace(/\/+$/u, '') || '/';
+
+  if (
+    normTarget.includes('/.gemini/antigravity/brain/') ||
+    normTarget.endsWith('/.gemini/antigravity/brain')
+  ) {
+    return false;
+  }
+
+  const isAbsolute =
+    normTarget.startsWith('/') ||
+    normTarget.startsWith('~') ||
+    /^[A-Za-z]:\//u.test(normTarget);
+  if (!isAbsolute) {
+    const hasParentTraversal =
+      normTarget === '..' ||
+      normTarget.startsWith('../') ||
+      normTarget.includes('/../') ||
+      normTarget.endsWith('/..');
+    return hasParentTraversal;
+  }
+
+  const normCwd = normalizeCwdKey(workspaceCwd);
+  if (normCwd.length > 0) {
+    if (normTarget === normCwd || normTarget.startsWith(`${normCwd}/`)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function resolvePendingTargetPath(record: SessionRecord): string | undefined {
+  const activeTool = record.activeTool;
+  if (activeTool === undefined) return undefined;
+  if (activeTool.callId !== undefined) {
+    const byCallId = record.pendingToolCalls.get(activeTool.callId);
+    if (byCallId !== undefined) {
+      return nonEmpty(byCallId.targetPath);
+    }
+  }
+  const activeToolName = activeTool.toolName.trim().toLowerCase();
+  let matchedFactTs = -Infinity;
+  let matchedPath: string | undefined;
+  for (const fact of record.pendingToolCalls.values()) {
+    if (
+      fact.tool.trim().toLowerCase() === activeToolName &&
+      nonEmpty(fact.targetPath) !== undefined &&
+      fact.ts >= matchedFactTs
+    ) {
+      matchedFactTs = fact.ts;
+      matchedPath = nonEmpty(fact.targetPath);
+    }
+  }
+  if (matchedPath !== undefined) return matchedPath;
+  return record.pendingToolCalls.size === 0 ? nonEmpty(activeTool.detail) : undefined;
+}
+
+function isSyncFileApprovalTool(toolName: string): 'read' | 'write' | undefined {
   const lower = toolName.trim().toLowerCase();
-  return lower.startsWith('mcp_') || lower === 'call_mcp_tool';
+  if (SYNC_FILE_READ_TOOLS.has(lower)) return 'read';
+  if (SYNC_FILE_WRITE_TOOLS.has(lower)) return 'write';
+  return undefined;
+}
+
+function hasConcurrentCommandOrSubagent(record: SessionRecord): boolean {
+  for (const fact of record.pendingToolCalls.values()) {
+    const lower = fact.tool.trim().toLowerCase();
+    if (COMMAND_TOOL_NAMES.has(lower) || SUBAGENT_TOOL_NAMES.has(lower)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function terminalHintsEqual(
+  left: TerminalRoutingHint | undefined,
+  right: TerminalRoutingHint | undefined,
+): boolean {
+  if (left === right) return true;
+  if (left === undefined || right === undefined) return false;
+  return (
+    left.termProgram === right.termProgram &&
+    left.termBundleId === right.termBundleId &&
+    left.tty === right.tty &&
+    left.tmuxPane === right.tmuxPane &&
+    left.tmuxClientTty === right.tmuxClientTty &&
+    left.itermSessionId === right.itermSessionId &&
+    left.weztermPane === right.weztermPane &&
+    left.kittyWindowId === right.kittyWindowId &&
+    left.zellijPaneId === right.zellijPaneId &&
+    left.cmuxSurfaceId === right.cmuxSurfaceId &&
+    left.hostPid === right.hostPid
+  );
 }
 
 /**
@@ -101,6 +379,13 @@ function isMcpToolCallName(toolName: string): boolean {
  * through `SessionEnginePort.attachAnnotation` — the kernel stays the guardrail.
  */
 
+export interface CodexAppServerBridgeCallbacks {
+  readonly onBeacon: (event: BeaconEvent) => void;
+  readonly onInteractionRequest: (request: InteractionRequest) => Promise<InteractionResponse>;
+  readonly onInteractionResolvedExternally: (requestId: string, sessionId: string) => void;
+  readonly onLog: (message: string) => void;
+}
+
 export interface LiveDaemonOptions {
   readonly ingestion: LiveIngestionPort;
   readonly ipc: IpcServerPort;
@@ -116,6 +401,10 @@ export interface LiveDaemonOptions {
   readonly trapMemory?: TrapMemoryPort;
   /** Optional SmartFlow asset workbench adapter for surfacing & promoting cold-start assets. */
   readonly assetWorkbench?: AssetWorkbenchPort;
+  /** Optional on-demand Layer 3 AI reviewer & refiner for asset candidates. */
+  readonly assetReviewer?: AssetReviewerPort;
+  /** Optional read-only Multica Issue & hierarchy resolver. */
+  readonly multicaResolver?: MulticaIssueResolverPort;
   /**
    * Optional zero-cost local cache lookup so previously requested narratives survive
    * daemon restarts without issuing any remote LLM calls.
@@ -146,9 +435,333 @@ export interface LiveDaemonOptions {
   readonly maxTurnsAutoDiagnose?: number;
   /** Ask the tailer to start watching a file the beacon just told us about. */
   readonly onWatchFile?: (filePath: string) => Promise<void> | void;
+  readonly getAgentSources?: () => readonly AgentSourceStatus[];
+  readonly onSourceControl?: (
+    control: SourceControlAction,
+  ) => Promise<SourceControlResult> | SourceControlResult;
+  readonly getHarnessWorkshop?: () => HarnessWorkshopSnapshot | undefined;
+  readonly onHarnessWorkshopRefresh?: (options?: { readonly days?: number }) => Promise<void> | void;
+  readonly costWorkshop?: CostWorkshopService;
+  readonly onSessionSettled?: () => void;
+  readonly paneFocusProber?: PaneFocusProber;
+  readonly isSourceMonitoringEnabled?: (sourceId: ManagedAgentSourceId) => boolean;
+  /** Optional Codex Desktop app-server bridge (`null` disables; factory receives wired daemon callbacks). */
+  readonly codexAppServerBridge?:
+    | CodexAppServerBridge
+    | ((callbacks: CodexAppServerBridgeCallbacks) => CodexAppServerBridge)
+    | null;
+  /** Enable default Codex Desktop app-server bridge when no custom bridge is injected. */
+  readonly enableCodexAppServer?: boolean;
+  /** Optional Codex root directory override for desktop thread metadata prewarming and bridge. */
+  readonly codexRoot?: string;
+  /** Optional runtime state store (`null` disables). */
+  readonly runtimeStateStore?: RuntimeStateStore | null;
+  /** Optional file path to create a RuntimeStateStore when `runtimeStateStore` is not passed. */
+  readonly runtimeStateFilePath?: string;
+  /** Optional SourceRegistry for periodic `verifyAndRepairHooks()` checks. */
+  readonly sourceRegistry?: Pick<SourceRegistry, 'verifyAndRepairHooks'>;
+  /** Optional override for periodic hook verification interval in ms (defaults to 5 minutes). */
+  readonly verifyHooksIntervalMs?: number;
+  readonly homeDir?: string;
+  readonly vigilRoot?: string;
+  readonly claudeRoot?: string;
+  readonly workBuddyRoot?: string;
+  readonly dshRoot?: string;
+  readonly copilotRoot?: string;
+  readonly piDir?: string;
+  readonly antigravityRoot?: string;
+  readonly agyHooksJsonPath?: string;
+  readonly piBeaconTargetPath?: string;
+  readonly guardConfigPath?: string;
+  readonly handbookStore?: HandbookStorePort;
+  readonly artifactRegistry?: ManagedArtifactRegistryPort;
+  readonly onSyncHarnessWorkshopFromDisk?: () => void;
+  readonly getLlmConfig?: () => LlmConfigSnapshot | undefined;
+  readonly onLlmConfigRefresh?: () => Promise<LlmConfigSnapshot> | LlmConfigSnapshot;
+  readonly onLlmConfigSave?: (
+    req: LlmConfigSaveRequest,
+  ) => Promise<LlmConfigSaveResult> | LlmConfigSaveResult;
+  readonly onLlmConfigTest?: (req: LlmConfigTestRequest) => Promise<LlmConnectivityTestResult>;
   readonly traceRecorder?: TraceRecorderPort;
   readonly onLog?: (message: string) => void;
   readonly now?: () => number;
+}
+
+export interface ManagedArtifactServicesOptions {
+  readonly homeDir?: string;
+  readonly vigilRoot?: string;
+  readonly claudeRoot?: string;
+  readonly codexRoot?: string;
+  readonly workBuddyRoot?: string;
+  readonly dshRoot?: string;
+  readonly copilotRoot?: string;
+  readonly piDir?: string;
+  readonly agyHooksJsonPath?: string;
+  readonly piBeaconTargetPath?: string;
+  readonly knownProjectDirs?: () => readonly string[];
+  readonly onArtifactsUninstalled?: (
+    items: readonly ManagedArtifactItem[],
+    mode: ArtifactUninstallMode,
+  ) => void;
+  readonly snapshotEnricher?: (snapshot: ManagedArtifactsSnapshot) => ManagedArtifactsSnapshot;
+}
+
+export function archiveWorkbenchAssetsForUninstalledItems(
+  assetWorkbench: AssetWorkbenchPort | undefined,
+  items: readonly ManagedArtifactItem[],
+  mode: ArtifactUninstallMode,
+): number {
+  if (assetWorkbench?.archiveAssetsForUninstalledArtifacts === undefined) {
+    return 0;
+  }
+  const assetIds: string[] = [];
+  const targetPaths: string[] = [];
+
+  for (const item of items) {
+    if (item.id.startsWith('handbook-rule:')) {
+      const ruleId = item.id.slice('handbook-rule:'.length).trim();
+      if (ruleId.length > 0) {
+        assetIds.push(ruleId);
+      }
+      continue;
+    }
+    if (item.id.startsWith('legacy-rule:')) {
+      const rest = item.id.slice('legacy-rule:'.length);
+      const colonIdx = rest.indexOf(':');
+      if (colonIdx > 0 && colonIdx < rest.length - 1) {
+        assetIds.push(rest.slice(colonIdx + 1));
+      }
+      continue;
+    }
+    if (item.id.startsWith('managed-skill:')) {
+      if (item.assetId !== undefined && item.assetId.trim().length > 0) {
+        assetIds.push(item.assetId.trim());
+      }
+      if (item.targetPath.trim().length > 0) {
+        targetPaths.push(item.targetPath);
+        targetPaths.push(join(dirname(dirname(item.targetPath)), 'SKILL.md'));
+      }
+      continue;
+    }
+    if (item.id === 'policy:global' || item.id.startsWith('policy:project:')) {
+      if (item.targetPath.trim().length > 0) {
+        targetPaths.push(item.targetPath);
+      }
+    }
+  }
+
+  return assetWorkbench.archiveAssetsForUninstalledArtifacts({
+    assetIds,
+    targetPaths,
+    purgeAllActive: mode === 'purge_local_data',
+  });
+}
+
+export interface ManagedArtifactServices {
+  readonly handbookStore: FsHandbookStore;
+  readonly artifactRegistry: FsArtifactRegistry;
+}
+
+/**
+ * 组合根工厂：组装 `FsHandbookStore` 与 `FsArtifactRegistry`，
+ * 注入 Hook / LaunchAgent / 效率围栏的真实卸载与升级回调（支持沙盒 `homeDir` 隔离）。
+ */
+export function createManagedArtifactServices(
+  options: ManagedArtifactServicesOptions = {},
+): ManagedArtifactServices {
+  const explicitHomeDir = nonEmpty(options.homeDir);
+  const explicitVigilRoot = nonEmpty(options.vigilRoot);
+  const effectiveHomeDir = explicitHomeDir ?? homedir();
+  const isIsolatedHome = explicitHomeDir !== undefined;
+
+  const claudeRoot =
+    nonEmpty(options.claudeRoot) ??
+    (!isIsolatedHome ? nonEmpty(process.env['CLAUDE_CONFIG_DIR']) : undefined) ??
+    join(effectiveHomeDir, '.claude');
+  const codexRoot =
+    nonEmpty(options.codexRoot) ??
+    (!isIsolatedHome ? nonEmpty(process.env['CODEX_HOME']) : undefined) ??
+    join(effectiveHomeDir, '.codex');
+  const workBuddyRoot =
+    nonEmpty(options.workBuddyRoot) ??
+    (!isIsolatedHome ? nonEmpty(process.env['WORKBUDDY_HOME']) : undefined) ??
+    join(effectiveHomeDir, '.workbuddy');
+  const dshRoot =
+    nonEmpty(options.dshRoot) ??
+    (!isIsolatedHome ? nonEmpty(process.env['DSH_HOME']) : undefined) ??
+    join(effectiveHomeDir, '.dsh');
+  const copilotRoot =
+    nonEmpty(options.copilotRoot) ??
+    (!isIsolatedHome ? nonEmpty(process.env['COPILOT_HOME']) : undefined) ??
+    join(effectiveHomeDir, '.copilot');
+  const piDir = nonEmpty(options.piDir) ?? join(effectiveHomeDir, '.pi');
+  const agyHooksJsonPath =
+    nonEmpty(options.agyHooksJsonPath) ?? join(effectiveHomeDir, '.gemini', 'config', 'hooks.json');
+  const piBeaconTargetPath =
+    nonEmpty(options.piBeaconTargetPath) ??
+    join(piDir, 'agent', 'extensions', 'agent-pulse-beacon.ts');
+  const effectiveVigilRoot =
+    explicitVigilRoot ??
+    (!isIsolatedHome ? nonEmpty(process.env['VIGIL_HOME']) : undefined) ??
+    join(effectiveHomeDir, '.vigil');
+
+  const handbookStore = new FsHandbookStore({
+    ...(explicitHomeDir === undefined ? {} : { homeDir: explicitHomeDir }),
+    ...(explicitVigilRoot === undefined ? {} : { vigilRoot: explicitVigilRoot }),
+  });
+
+  const packPathOpts = {
+    homeDir: effectiveHomeDir,
+    ...(explicitVigilRoot !== undefined || isIsolatedHome
+      ? { vigilRoot: effectiveVigilRoot }
+      : {}),
+    claudeRoot,
+    codexRoot,
+    workBuddyRoot,
+    piDir,
+    dshRoot,
+    copilotRoot,
+  };
+
+  const artifactRegistry = new FsArtifactRegistry({
+    ...(explicitHomeDir === undefined ? {} : { homeDir: explicitHomeDir }),
+    ...(explicitVigilRoot === undefined ? {} : { vigilRoot: explicitVigilRoot }),
+    ...(options.copilotRoot === undefined ? {} : { copilotRoot }),
+    handbookStore,
+    ...(options.knownProjectDirs === undefined ? {} : { knownProjectDirs: options.knownProjectDirs }),
+    ...(options.onArtifactsUninstalled === undefined
+      ? {}
+      : { onArtifactsUninstalled: options.onArtifactsUninstalled }),
+    snapshotEnricher: options.snapshotEnricher ?? createArtifactEffectivenessEnricher(),
+    uninstallHook: async (sourceId, hookOptions) => {
+      try {
+        switch (sourceId) {
+          case 'pi':
+            await installPiBeaconFile({
+              targetPath: piBeaconTargetPath,
+              homeDir: effectiveHomeDir,
+              uninstall: true,
+            });
+            return { ok: true, message: '已卸载 Pi 心跳扩展' };
+          case 'antigravity':
+            await installAgyHook({
+              hooksJsonPath: agyHooksJsonPath,
+              uninstall: true,
+            });
+            return { ok: true, message: '已卸载 Antigravity Hook' };
+          case 'claude-code':
+            await installClaudeHook({
+              claudeRoot,
+              uninstall: true,
+            });
+            return { ok: true, message: '已卸载 Claude Code Hook' };
+          case 'codex':
+            await installCodexHook({
+              codexRoot,
+              uninstall: true,
+              ...(hookOptions?.rollbackFeaturesHooks === undefined
+                ? {}
+                : { rollbackFeaturesHooks: hookOptions.rollbackFeaturesHooks }),
+            });
+            return { ok: true, message: '已卸载 Codex Hook' };
+          case 'workbuddy':
+            await installWorkBuddyHook({
+              workBuddyRoot,
+              uninstall: true,
+            });
+            return { ok: true, message: '已卸载 WorkBuddy Hook' };
+          case 'dsh':
+            await installDshHook({
+              dshRoot,
+              uninstall: true,
+            });
+            return { ok: true, message: '已卸载 DeepSeek Harness Hook' };
+          case 'copilot':
+            await installCopilotHook({
+              copilotRoot,
+              uninstall: true,
+            });
+            return { ok: true, message: '已卸载 Copilot CLI Hook' };
+        }
+      } catch (error) {
+        return { ok: false, message: errorMessage(error) };
+      }
+    },
+    uninstallPiBeacon: async () => {
+      try {
+        await installPiBeaconFile({
+          targetPath: piBeaconTargetPath,
+          homeDir: effectiveHomeDir,
+          uninstall: true,
+        });
+        return { ok: true, message: '已卸载 Pi 心跳扩展' };
+      } catch (error) {
+        return { ok: false, message: errorMessage(error) };
+      }
+    },
+    uninstallLaunchAgent: async () => {
+      try {
+        // 仅当未覆盖 homeDir 且为真实用户主目录时才尝试 launchctl bootout，沙盒测试只清理 plist 文件
+        const shouldUnloadLaunchd = explicitHomeDir === undefined && effectiveHomeDir === homedir();
+        await installLaunchAgent({
+          uninstall: true,
+          plistPath: defaultLaunchAgentPlistPath(effectiveHomeDir),
+          load: shouldUnloadLaunchd,
+        });
+        return { ok: true, message: '已卸载 LaunchAgent 自启配置' };
+      } catch (error) {
+        return { ok: false, message: errorMessage(error) };
+      }
+    },
+    uninstallEfficiencyFence: async (sourceId) => {
+      try {
+        await installHarnessPack({
+          ...packPathOpts,
+          sourceId,
+          uninstall: true,
+        });
+        return { ok: true, message: `已卸载 ${sourceId} 效率围栏` };
+      } catch (error) {
+        return { ok: false, message: errorMessage(error) };
+      }
+    },
+    upgradeEfficiencyFence: async (sourceId, playbooks) => {
+      try {
+        const desiredSet = new Set<HarnessPlaybookId>(playbooks);
+        if (desiredSet.size === 0) {
+          await installHarnessPack({
+            ...packPathOpts,
+            sourceId,
+            uninstall: true,
+          });
+          return { ok: true, message: `已清理空的 ${sourceId} 效率围栏` };
+        }
+        for (const playbookId of playbooks) {
+          await setHarnessPlaybookEnabled({
+            ...packPathOpts,
+            sourceId,
+            playbookId,
+            enabled: true,
+          });
+        }
+        for (const playbookId of ALL_HARNESS_PLAYBOOK_IDS) {
+          if (!desiredSet.has(playbookId)) {
+            await setHarnessPlaybookEnabled({
+              ...packPathOpts,
+              sourceId,
+              playbookId,
+              enabled: false,
+            });
+          }
+        }
+        return { ok: true, message: `已将 ${sourceId} 效率围栏升级至 v2` };
+      } catch (error) {
+        return { ok: false, message: errorMessage(error) };
+      }
+    },
+  });
+
+  return { handbookStore, artifactRegistry };
 }
 
 export class LiveDaemon {
@@ -159,18 +772,50 @@ export class LiveDaemon {
   private readonly stallTimeoutMs: number;
   private readonly useCommandSlo: boolean;
   private readonly interactions: InteractionBroker;
+  private activeDiagnoser: SemanticDiagnoserPort;
+  private activeAssetReviewer: AssetReviewerPort | undefined;
   private readonly l2: L2Coordinator;
   private readonly gitTracker: GitWorkspaceTracker | undefined;
   private readonly policyTracker: PolicyWorkspaceTracker | undefined;
   private readonly trapTracker: TrapLookupTracker | undefined;
+  private readonly runtimeStateStore: RuntimeStateStore | undefined;
+  private readonly restoredRuntimeSessions = new Map<string, PersistedRuntimeSessionEntry>();
+  private readonly codexDesktopThreadsByKey = new Map<string, CodexDesktopThreadRecord>();
+  private readonly sessionTitles = new Map<string, string>();
+  readonly handbookStore: HandbookStorePort;
+  readonly artifactRegistry: ManagedArtifactRegistryPort;
+  private latestManagedArtifacts: ManagedArtifactsSnapshot | undefined;
+  private codexBridge: CodexAppServerBridge | undefined;
   private commandBaselines: ReadonlyMap<string, CommandBaselineStats> | undefined;
   private assetCandidatesCache: readonly AssetCandidate[] = [];
+  private readonly inFlightAssetReviews = new Set<string>();
+  private clientFocusState: ClientFocusState | undefined;
+  private readonly paneFocusProber: PaneFocusProber;
   private stallTimer: ReturnType<typeof setInterval> | undefined;
+  private hookVerifyTimer: ReturnType<typeof setInterval> | undefined;
+  private costWorkshopUnsubscribe: (() => void) | undefined;
+  private readonly bypassProbeTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private started = false;
   private readonly recordedVerdicts = new Set<string>();
   private readonly recordedStopAttributions = new Set<string>();
   private readonly activeConflictFingerprints = new Map<string, string>();
+  private idleWorkspaceWindowMs = 2 * 60 * 60 * 1000;
+  private maxWorkspaces = 4;
+  private readonly dismissedCompletedWorkspaces = new Map<string, number>();
+  private runtimeGuardrailHintsEnabled = false;
+  private readonly recentFileTouches = new Map<
+    string,
+    { sessionId: string; agentType: string; ts: number }[]
+  >();
+  private readonly sessionErrorStreaks = new Map<string, { count: number; lastTs: number }>();
+  private readonly hintCooldowns = new Map<string, number>();
+  private readonly recordedSubagentKills = new Map<string, number>();
+  private readonly recordedKillAllByParent = new Map<string, number>();
   private static readonly MAX_RECORDED_VERDICTS = 256;
+  private static readonly MIN_IDLE_RETENTION_MINUTES = 5;
+  private static readonly MAX_IDLE_RETENTION_MINUTES = 720;
+  private static readonly MIN_MAX_WORKSPACES = 2;
+  private static readonly MAX_MAX_WORKSPACES = 8;
 
   constructor(options: LiveDaemonOptions) {
     this.options = options;
@@ -190,17 +835,45 @@ export class LiveDaemon {
         ? DEFAULT_MAX_TURNS_AUTO_DIAGNOSE
         : Math.max(1, Math.floor(maxTurns));
 
+    this.paneFocusProber = options.paneFocusProber ?? createDefaultPaneFocusProber();
     this.interactions = new InteractionBroker({
       findSession: (request) => this.findSessionForInteraction(request),
       getSessionByKey: (key) => this.records.get(key),
       onSessionUpdated: (record) => this.broadcastUpdate(record),
       broadcast: (message) => this.options.ipc.broadcast(message),
+      shouldDeferToForeground: (request) =>
+        evaluateForegroundDeferral(
+          request,
+          this.getEffectiveClientFocusState(),
+          this.collectActiveSessionRefsForDeferral(),
+          this.paneFocusProber,
+        ),
       now: () => this.now(),
       log: (message) => this.log(message),
     });
 
+    this.activeDiagnoser = options.diagnoser;
+    this.activeAssetReviewer = options.assetReviewer;
+    const daemonSelf = this;
+    const dynamicDiagnoser: SemanticDiagnoserPort & {
+      getUsageSummary?: () => LlmUsageSummary | undefined;
+    } = {
+      get name(): string {
+        return daemonSelf.activeDiagnoser.name;
+      },
+      diagnose: (request) => daemonSelf.activeDiagnoser.diagnose(request),
+      getUsageSummary: () => {
+        const current = daemonSelf.activeDiagnoser as SemanticDiagnoserPort & {
+          getUsageSummary?: () => LlmUsageSummary | undefined;
+        };
+        return typeof current.getUsageSummary === 'function'
+          ? current.getUsageSummary()
+          : undefined;
+      },
+    };
+
     this.l2 = new L2Coordinator({
-      diagnoser: options.diagnoser,
+      diagnoser: dynamicDiagnoser,
       usageLedger: options.usageLedger,
       lookupCachedAnnotation: options.lookupCachedAnnotation,
       l2AutoMode: options.l2AutoMode ?? 'alerts_only',
@@ -237,6 +910,58 @@ export class LiveDaemon {
             memory: options.trapMemory,
             onLog: (message) => this.log(message),
           });
+
+    if (options.runtimeStateStore === null) {
+      this.runtimeStateStore = undefined;
+    } else if (options.runtimeStateStore !== undefined) {
+      this.runtimeStateStore = options.runtimeStateStore;
+    } else if (nonEmpty(options.runtimeStateFilePath) !== undefined) {
+      this.runtimeStateStore = new RuntimeStateStore({
+        filePath: options.runtimeStateFilePath,
+        now: () => this.now(),
+        onError: (error) => this.log(`runtimeStateStore error: ${errorMessage(error)}`),
+      });
+    } else {
+      this.runtimeStateStore = undefined;
+    }
+
+    if (options.codexAppServerBridge === null || options.enableCodexAppServer === false) {
+      this.codexBridge = undefined;
+    } else if (typeof options.codexAppServerBridge === 'function') {
+      this.codexBridge = options.codexAppServerBridge(this.createCodexBridgeCallbacks());
+    } else if (options.codexAppServerBridge !== undefined) {
+      this.codexBridge = options.codexAppServerBridge;
+    } else if (options.enableCodexAppServer === true) {
+      const codexRoot = nonEmpty(options.codexRoot);
+      this.codexBridge = new CodexAppServerBridge({
+        ...(codexRoot === undefined ? {} : { codexRoot }),
+        ...this.createCodexBridgeCallbacks(),
+      });
+    } else {
+      this.codexBridge = undefined;
+    }
+
+    const artifactServices = createManagedArtifactServices({
+      ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
+      ...(options.vigilRoot === undefined ? {} : { vigilRoot: options.vigilRoot }),
+      ...(options.claudeRoot === undefined ? {} : { claudeRoot: options.claudeRoot }),
+      ...(options.codexRoot === undefined ? {} : { codexRoot: options.codexRoot }),
+      ...(options.workBuddyRoot === undefined ? {} : { workBuddyRoot: options.workBuddyRoot }),
+      ...(options.dshRoot === undefined ? {} : { dshRoot: options.dshRoot }),
+      ...(options.copilotRoot === undefined ? {} : { copilotRoot: options.copilotRoot }),
+      ...(options.piDir === undefined ? {} : { piDir: options.piDir }),
+      ...(options.agyHooksJsonPath === undefined ? {} : { agyHooksJsonPath: options.agyHooksJsonPath }),
+      ...(options.piBeaconTargetPath === undefined ? {} : { piBeaconTargetPath: options.piBeaconTargetPath }),
+      knownProjectDirs: () => this.collectKnownProjectDirs(),
+      onArtifactsUninstalled: (items, mode) => {
+        archiveWorkbenchAssetsForUninstalledItems(options.assetWorkbench, items, mode);
+        if (this.started && options.assetWorkbench !== undefined) {
+          this.refreshAssetCandidates();
+        }
+      },
+    });
+    this.handbookStore = options.handbookStore ?? artifactServices.handbookStore;
+    this.artifactRegistry = options.artifactRegistry ?? artifactServices.artifactRegistry;
   }
 
   // --- lifecycle -----------------------------------------------------------
@@ -246,7 +971,18 @@ export class LiveDaemon {
       return;
     }
     this.started = true;
+    this.restoreRuntimeState();
+    this.prewarmCodexDesktopThreads();
     this.assetCandidatesCache = this.loadAssetCandidatesSafe();
+    if (
+      this.options.costWorkshop !== undefined &&
+      !this.options.costWorkshop.hasSnapshotChangeCallback &&
+      this.costWorkshopUnsubscribe === undefined
+    ) {
+      this.costWorkshopUnsubscribe = this.options.costWorkshop.addSnapshotListener((snapshot) => {
+        this.broadcastCostAuditSnapshot(snapshot);
+      });
+    }
     await this.options.ipc.start({
       getSnapshot: () => this.getSnapshots().map((snapshot) => this.compactSnapshotForWire(snapshot)),
       getWorkspaces: () => this.getWorkspaces(),
@@ -254,19 +990,261 @@ export class LiveDaemon {
       getUsageSummary: () => this.getUsageSummary(),
       getPendingInteractions: () => this.getPendingInteractions(),
       getAssetCandidates: () => this.assetCandidatesCache,
+      ...(this.options.getAgentSources === undefined
+        ? {}
+        : { getAgentSources: this.options.getAgentSources }),
+      ...(this.options.getHarnessWorkshop === undefined
+        ? {}
+        : { getHarnessWorkshop: this.options.getHarnessWorkshop }),
+      ...(this.options.costWorkshop === undefined
+        ? {}
+        : {
+            getCostAuditSnapshot: () => this.options.costWorkshop?.getSnapshot(),
+            onCostAuditRefresh: async (days, sync) => {
+              await this.options.costWorkshop?.refresh({
+                ...(days === undefined ? {} : { days }),
+                ...(sync === undefined ? {} : { sync }),
+              });
+            },
+            onClientSubscribed: () => {
+              const current = this.options.costWorkshop?.getSnapshot();
+              if (current?.status === 'idle') {
+                void this.options.costWorkshop?.refresh({ days: 7, sync: false });
+              }
+            },
+          }),
+      getManagedArtifacts: () => this.latestManagedArtifacts,
+      ...(this.options.getLlmConfig === undefined ? {} : { getLlmConfig: this.options.getLlmConfig }),
+      ...(this.options.onLlmConfigRefresh === undefined
+        ? {}
+        : { onLlmConfigRefresh: this.options.onLlmConfigRefresh }),
+      ...(this.options.onLlmConfigSave === undefined
+        ? {}
+        : { onLlmConfigSave: this.options.onLlmConfigSave }),
+      ...(this.options.onLlmConfigTest === undefined
+        ? {}
+        : { onLlmConfigTest: this.options.onLlmConfigTest }),
       onBeacon: (event) => this.handleBeacon(event),
       onRequestDiagnose: (sessionId, episodeId, turnId) =>
         this.requestDiagnose(sessionId, episodeId, turnId),
       onAssetDecision: (decision) => this.handleAssetDecision(decision),
+      onAssetAiReview: (req) => this.handleAssetAiReview(req),
+      onAssetAiRefine: (req) => this.handleAssetAiRefine(req),
+      ...(this.options.onSourceControl === undefined
+        ? {}
+        : { onSourceControl: this.options.onSourceControl }),
+      onClientFocusState: (state) => {
+        const hasUpdatedAt =
+          typeof state.updatedAt === 'number' && Number.isFinite(state.updatedAt);
+        this.clientFocusState = hasUpdatedAt
+          ? state
+          : {
+              ...state,
+              updatedAt: this.now(),
+            };
+      },
+      ...(this.options.onHarnessWorkshopRefresh === undefined
+        ? {}
+        : { onHarnessWorkshopRefresh: this.options.onHarnessWorkshopRefresh }),
+      onWorkspaceDisplayConfig: (config) => this.updateWorkspaceDisplayConfig(config),
+      onClearCompletedWorkspaces: () => {
+        this.clearCompletedWorkspaces();
+      },
+      onRuntimeGuardrailConfig: (enabled) => {
+        this.setRuntimeGuardrailHintsEnabled(enabled);
+      },
+      onDangerousCommandGuardConfig: (enabled) => {
+        this.setDangerousCommandGuardEnabled(enabled);
+      },
+      onManagedArtifactsRefresh: () => this.refreshManagedArtifacts().then(() => undefined),
+      onManagedArtifactsUninstall: (req) => this.handleManagedArtifactsUninstall(req),
+      onManagedArtifactsMigrate: () => this.handleManagedArtifactsMigrate(),
       onInteractionRequest: (request, context) =>
         this.handleInteractionRequest(request, context),
       onInteractionResponse: (response) => this.handleInteractionResponse(response),
     });
     await this.options.ingestion.start((batch) => this.handleBatch(batch));
+    if (this.codexBridge !== undefined && (this.options.isSourceMonitoringEnabled?.('codex') ?? true)) {
+      try {
+        await this.codexBridge.start();
+      } catch (error) {
+        this.log(`codexAppServerBridge start failed: ${errorMessage(error)}`);
+      }
+    }
     this.stallTimer = setInterval(() => this.checkStalled(), STALL_CHECK_INTERVAL_MS);
     if (typeof this.stallTimer.unref === 'function') {
       this.stallTimer.unref();
     }
+    if (this.hasHookVerifier()) {
+      const verifyMs =
+        this.options.verifyHooksIntervalMs !== undefined &&
+        Number.isFinite(this.options.verifyHooksIntervalMs) &&
+        this.options.verifyHooksIntervalMs > 0
+          ? Math.floor(this.options.verifyHooksIntervalMs)
+          : HOOK_VERIFY_INTERVAL_MS;
+      this.hookVerifyTimer = setInterval(() => {
+        void this.runHookVerifyAndRepair();
+      }, verifyMs);
+      if (typeof this.hookVerifyTimer.unref === 'function') {
+        this.hookVerifyTimer.unref();
+      }
+    }
+    void this.refreshManagedArtifacts().catch((error: unknown) => {
+      this.log(`initial managedArtifacts scan failed: ${errorMessage(error)}`);
+    });
+  }
+
+  getManagedArtifacts(): ManagedArtifactsSnapshot | undefined {
+    return this.latestManagedArtifacts;
+  }
+
+  async recordExternalArtifact(entry: {
+    readonly id: string;
+    readonly category: ManagedArtifactCategory;
+    readonly targetPath: string;
+    readonly origin: string;
+    readonly projectName?: string;
+    readonly projectCwd?: string;
+    readonly preExisted?: boolean;
+    readonly preExistingState?: Readonly<Record<string, unknown>>;
+  }): Promise<void> {
+    await this.artifactRegistry.recordExternalArtifact(entry);
+  }
+
+  async refreshManagedArtifacts(options?: {
+    readonly lastActionMessage?: string;
+    readonly lastActionOk?: boolean;
+    readonly syncRelated?: boolean;
+  }): Promise<ManagedArtifactsSnapshot> {
+    const snapshot = await this.artifactRegistry.inspectSnapshot();
+    this.latestManagedArtifacts = snapshot;
+    if (this.started) {
+      this.options.ipc.broadcast({
+        type: 'managed_artifacts_update',
+        snapshot,
+        ...(options?.lastActionMessage === undefined
+          ? {}
+          : { lastActionMessage: options.lastActionMessage }),
+        ...(options?.lastActionOk === undefined ? {} : { lastActionOk: options.lastActionOk }),
+        ts: this.now(),
+      });
+      if (options?.syncRelated) {
+        if (this.options.getAgentSources !== undefined) {
+          this.options.ipc.broadcast({
+            type: 'agent_sources_update',
+            agentSources: this.options.getAgentSources(),
+            ts: this.now(),
+          });
+        }
+        try {
+          this.options.onSyncHarnessWorkshopFromDisk?.();
+        } catch (error) {
+          this.log(`onSyncHarnessWorkshopFromDisk failed: ${errorMessage(error)}`);
+        }
+        const workshop = this.options.getHarnessWorkshop?.();
+        if (workshop !== undefined) {
+          this.broadcastHarnessWorkshop(workshop);
+        }
+      }
+    }
+    return snapshot;
+  }
+
+  async handleManagedArtifactsUninstall(req: {
+    readonly artifactId?: string;
+    readonly category?: ManagedArtifactCategory;
+    readonly mode?: ArtifactUninstallMode;
+  }): Promise<ArtifactUninstallResult> {
+    let result: ArtifactUninstallResult;
+    if (req.artifactId !== undefined) {
+      result = await this.artifactRegistry.uninstallById(req.artifactId);
+    } else if (req.category !== undefined) {
+      result = await this.artifactRegistry.uninstallByCategory(req.category);
+    } else {
+      result = await this.artifactRegistry.uninstallAll(req.mode ?? 'external_only');
+    }
+    await this.refreshManagedArtifacts({
+      lastActionMessage: result.message,
+      lastActionOk: result.ok,
+      syncRelated: true,
+    });
+    return result;
+  }
+
+  async handleManagedArtifactsMigrate(): Promise<LegacyMigrationResult> {
+    const result = await this.artifactRegistry.migrateLegacyArtifacts();
+    await this.refreshManagedArtifacts({
+      lastActionMessage: result.message,
+      lastActionOk: result.ok,
+      syncRelated: true,
+    });
+    return result;
+  }
+
+  private collectKnownProjectDirs(): readonly string[] {
+    const dirs = new Set<string>();
+    for (const record of this.records.values()) {
+      const cwd = nonEmpty(record.cwd);
+      if (cwd !== undefined && isAbsolute(cwd)) {
+        dirs.add(cwd);
+      }
+    }
+    for (const entry of this.restoredRuntimeSessions.values()) {
+      const cwd = nonEmpty(entry.cwd);
+      if (cwd !== undefined && isAbsolute(cwd)) {
+        dirs.add(cwd);
+      }
+    }
+    return [...dirs];
+  }
+
+  broadcastHarnessWorkshop(workshop: HarnessWorkshopSnapshot): void {
+    this.options.ipc.broadcast({
+      type: 'harness_workshop_update',
+      workshop,
+      ts: this.now(),
+    });
+  }
+
+  broadcastCostAuditSnapshot(snapshot: CostAuditSnapshot): void {
+    this.options.ipc.broadcast({
+      type: 'cost_audit_snapshot',
+      snapshot,
+    });
+  }
+
+  updateLlmAdapters(next: {
+    readonly diagnoser: SemanticDiagnoserPort;
+    readonly assetReviewer?: AssetReviewerPort;
+  }): void {
+    this.activeDiagnoser = next.diagnoser;
+    this.activeAssetReviewer = next.assetReviewer;
+    this.log(
+      `LLM 适配器已热重载：diagnoser=${next.diagnoser.name}, assetReviewer=${next.assetReviewer?.modelId ?? 'none'}`,
+    );
+  }
+
+  broadcastLlmConfigSnapshot(snapshot: LlmConfigSnapshot): void {
+    this.options.ipc.broadcast({
+      type: 'llm_config_snapshot',
+      snapshot,
+      ts: this.now(),
+    });
+  }
+
+  private collectActiveSessionRefsForDeferral(): readonly ActiveSessionRef[] {
+    const refs: ActiveSessionRef[] = [];
+    for (const record of this.records.values()) {
+      if (!record.isActive) continue;
+      refs.push({
+        sessionId: record.sessionId,
+        agentType: record.agentType,
+        ...(record.parentSessionId === undefined ? {} : { parentSessionId: record.parentSessionId }),
+        ...(record.terminal === undefined ? {} : { terminal: record.terminal }),
+        isActive: record.isActive,
+      });
+    }
+    return refs;
   }
 
   async stop(): Promise<void> {
@@ -275,17 +1253,46 @@ export class LiveDaemon {
     this.gitTracker?.stop();
     this.policyTracker?.stop();
     this.trapTracker?.close();
+    this.costWorkshopUnsubscribe?.();
+    this.costWorkshopUnsubscribe = undefined;
     if (this.stallTimer !== undefined) {
       clearInterval(this.stallTimer);
       this.stallTimer = undefined;
     }
+    if (this.hookVerifyTimer !== undefined) {
+      clearInterval(this.hookVerifyTimer);
+      this.hookVerifyTimer = undefined;
+    }
+    this.clientFocusState = undefined;
+    for (const timer of this.bypassProbeTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.bypassProbeTimers.clear();
+    if (this.runtimeStateStore !== undefined) {
+      this.runtimeStateStore.flushSave(this.buildRuntimeStateSnapshot());
+      this.runtimeStateStore.dispose();
+    }
     if (!this.started) {
+      if (this.codexBridge !== undefined) {
+        try {
+          await this.codexBridge.stop();
+        } catch (error) {
+          this.log(`codexAppServerBridge stop failed: ${errorMessage(error)}`);
+        }
+      }
       return;
     }
     this.started = false;
     try {
       await this.options.ingestion.stop();
     } finally {
+      if (this.codexBridge !== undefined) {
+        try {
+          await this.codexBridge.stop();
+        } catch (error) {
+          this.log(`codexAppServerBridge stop failed: ${errorMessage(error)}`);
+        }
+      }
       await this.options.ipc.stop();
     }
   }
@@ -343,7 +1350,177 @@ export class LiveDaemon {
       ...(result.targetPath === undefined ? {} : { targetPath: result.targetPath }),
       message: result.message,
     });
+    if (result.ok) {
+      void this.refreshManagedArtifacts().catch((error: unknown) => {
+        this.log(`refreshManagedArtifacts after assetDecision failed: ${errorMessage(error)}`);
+      });
+    }
     return result;
+  }
+
+  async handleAssetAiReview(req: {
+    readonly candidateId: string;
+    readonly force?: boolean;
+  }): Promise<{ readonly ok: boolean; readonly review?: AssetAiReview; readonly error?: string }> {
+    const resolved = this.resolveAssetReviewContext(req.candidateId);
+    if (!resolved.ok) {
+      return resolved;
+    }
+    const { context } = resolved;
+
+    const cachedReview = context.candidate.aiReview;
+    if (
+      req.force !== true &&
+      cachedReview !== undefined &&
+      cachedReview.sourceDigest === context.sourceDigest
+    ) {
+      this.options.ipc.broadcast({
+        type: 'asset_ai_review_result',
+        candidateId: req.candidateId,
+        ok: true,
+        review: cachedReview,
+        ts: this.now(),
+      });
+      return { ok: true, review: cachedReview };
+    }
+
+    return this.executeAssetReviewerCall(
+      req.candidateId,
+      'asset_ai_review',
+      (reviewer) => reviewer.reviewCandidate({ context }),
+      { force: req.force === true },
+    );
+  }
+
+  async handleAssetAiRefine(req: {
+    readonly candidateId: string;
+    readonly instruction: string;
+    readonly currentTitle?: string;
+    readonly currentDraft?: string;
+    readonly currentExportKind?: AssetExportKind;
+  }): Promise<{ readonly ok: boolean; readonly review?: AssetAiReview; readonly error?: string }> {
+    const resolved = this.resolveAssetReviewContext(req.candidateId);
+    if (!resolved.ok) {
+      return resolved;
+    }
+    const { context } = resolved;
+
+    return this.executeAssetReviewerCall(req.candidateId, 'asset_ai_refine', (reviewer) =>
+      reviewer.refineCandidate({
+        context,
+        instruction: req.instruction,
+        ...(req.currentTitle === undefined ? {} : { currentTitle: req.currentTitle }),
+        ...(req.currentDraft === undefined ? {} : { currentDraft: req.currentDraft }),
+        ...(req.currentExportKind === undefined
+          ? {}
+          : { currentExportKind: req.currentExportKind }),
+        ...(context.candidate.aiReview === undefined
+          ? {}
+          : { previousReview: context.candidate.aiReview }),
+      }),
+    );
+  }
+
+  private resolveAssetReviewContext(
+    candidateId: string,
+  ):
+    | { readonly ok: true; readonly context: AssetReviewContext }
+    | { readonly ok: false; readonly error: string } {
+    if (this.options.assetWorkbench?.buildReviewContext === undefined) {
+      const error = '当前未启用资产工作台';
+      this.options.ipc.broadcast({
+        type: 'asset_ai_review_result',
+        candidateId,
+        ok: false,
+        error,
+        ts: this.now(),
+      });
+      return { ok: false, error };
+    }
+    const context = this.options.assetWorkbench.buildReviewContext(candidateId);
+    if (context === undefined) {
+      const error = '未找到对应候选（可能已处理）';
+      this.options.ipc.broadcast({
+        type: 'asset_ai_review_result',
+        candidateId,
+        ok: false,
+        error,
+        ts: this.now(),
+      });
+      return { ok: false, error };
+    }
+    return { ok: true, context };
+  }
+
+  private async executeAssetReviewerCall(
+    candidateId: string,
+    traceEvent: 'asset_ai_review' | 'asset_ai_refine',
+    invoke: (reviewer: AssetReviewerPort) => Promise<AssetAiReview>,
+    extraTrace?: Readonly<Record<string, unknown>>,
+  ): Promise<{ readonly ok: boolean; readonly review?: AssetAiReview; readonly error?: string }> {
+    const reviewer = this.activeAssetReviewer;
+    if (reviewer === undefined) {
+      const error = '当前未配置可用 AI 模型（请用 --llm auto 或配置模型后重试）';
+      this.options.ipc.broadcast({
+        type: 'asset_ai_review_result',
+        candidateId,
+        ok: false,
+        error,
+        ts: this.now(),
+      });
+      return { ok: false, error };
+    }
+
+    if (this.inFlightAssetReviews.has(candidateId)) {
+      return { ok: false, error: '该条目正在 AI 复核中，请稍候' };
+    }
+
+    this.inFlightAssetReviews.add(candidateId);
+    try {
+      const review = await invoke(reviewer);
+      this.options.assetWorkbench?.saveAiReview?.(candidateId, review);
+      this.assetCandidatesCache = this.loadAssetCandidatesSafe();
+      const ts = this.now();
+      this.options.ipc.broadcast({
+        type: 'asset_ai_review_result',
+        candidateId,
+        ok: true,
+        review,
+        ts,
+      });
+      this.options.ipc.broadcast({
+        type: 'asset_candidates_update',
+        assetCandidates: this.assetCandidatesCache,
+        ts,
+      });
+      this.trace(traceEvent, {
+        candidateId,
+        modelId: review.modelId,
+        verdict: review.verdict,
+        ...(extraTrace ?? {}),
+        ok: true,
+      });
+      return { ok: true, review };
+    } catch (error) {
+      const sanitized = sanitizeAssetReviewError(error);
+      this.log(`${traceEvent} failed (${candidateId}): ${sanitized}`);
+      this.trace(traceEvent, {
+        candidateId,
+        ...(extraTrace ?? {}),
+        ok: false,
+        error: sanitized,
+      });
+      this.options.ipc.broadcast({
+        type: 'asset_ai_review_result',
+        candidateId,
+        ok: false,
+        error: sanitized,
+        ts: this.now(),
+      });
+      return { ok: false, error: sanitized };
+    } finally {
+      this.inFlightAssetReviews.delete(candidateId);
+    }
   }
 
   // --- read side -----------------------------------------------------------
@@ -370,18 +1547,85 @@ export class LiveDaemon {
   }
 
   /**
+   * 更新顶部工作区展示参数（空闲保留窗口与最大槽位数），变更后立即广播最新快照。
+   */
+  updateWorkspaceDisplayConfig(config: {
+    readonly idleRetentionMinutes?: number;
+    readonly maxWorkspaces?: number;
+  }): void {
+    let changed = false;
+    if (
+      config.idleRetentionMinutes !== undefined &&
+      Number.isFinite(config.idleRetentionMinutes)
+    ) {
+      const clampedMinutes = Math.min(
+        LiveDaemon.MAX_IDLE_RETENTION_MINUTES,
+        Math.max(LiveDaemon.MIN_IDLE_RETENTION_MINUTES, config.idleRetentionMinutes),
+      );
+      const nextWindowMs = Math.round(clampedMinutes * 60 * 1000);
+      if (nextWindowMs !== this.idleWorkspaceWindowMs) {
+        this.idleWorkspaceWindowMs = nextWindowMs;
+        changed = true;
+      }
+    }
+    if (config.maxWorkspaces !== undefined && Number.isFinite(config.maxWorkspaces)) {
+      const nextMax = Math.min(
+        LiveDaemon.MAX_MAX_WORKSPACES,
+        Math.max(LiveDaemon.MIN_MAX_WORKSPACES, Math.round(config.maxWorkspaces)),
+      );
+      if (nextMax !== this.maxWorkspaces) {
+        this.maxWorkspaces = nextMax;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.broadcastSnapshot();
+    }
+  }
+
+  /**
+   * 一键清理当前所有已完成工作区（保留正在运行的工作区）；新活动会自动唤醒对应标签页。
+   */
+  clearCompletedWorkspaces(): number {
+    const candidates = this.buildVisibleWorkspaces(false);
+    let cleared = 0;
+    for (const ws of candidates) {
+      if (ws.isBusy) {
+        continue;
+      }
+      this.dismissedCompletedWorkspaces.set(ws.id, ws.lastActivityAt);
+      cleared += 1;
+    }
+    if (cleared > 0) {
+      this.scheduleRuntimeStateSave();
+    }
+    this.broadcastSnapshot();
+    return cleared;
+  }
+
+  /**
    * 项目工作区聚合视图（纯确定性，无 LLM）：同一 cwd 的并发 worker 归成 1 个 parallel_wave。
    * 输入就是上面的快照列表，保证 UI 上「文件夹」与「会话 tab」看到的是同一批会话。
    *
-   * 顶部工作区严格收口：过滤空目录纯聊天会话，只保留「忙碌 + 近 2 小时活跃」的工作区，
-   * 最多 4 个（忙碌工作区不裁剪），避免灵动岛顶部被历史会话潦成一条长列表。
+   * 顶部工作区严格收口：过滤空目录纯聊天会话，只保留「忙碌 + 保留窗口内活跃」的工作区，
+   * 按配置上限裁剪空闲项（忙碌工作区不裁剪），并尊重用户一键清理的已完成工作区记录。
    */
   getWorkspaces(): readonly WorkspaceSummary[] {
-    const workspaces = buildWorkspaceSummaries(this.getSnapshots(), {
+    const workspaces = this.buildVisibleWorkspaces(true);
+    this.recordWorkspaceTraces(workspaces);
+    return workspaces;
+  }
+
+  private buildVisibleWorkspaces(limitToCap: boolean): readonly WorkspaceSummary[] {
+    const nowMs = this.now();
+    const candidateLimit = limitToCap
+      ? this.maxWorkspaces + this.dismissedCompletedWorkspaces.size
+      : MAX_SNAPSHOT_SESSIONS;
+    const rawWorkspaces = buildWorkspaceSummaries(this.getSnapshots(), {
       filterUnknownWorkspaces: true,
-      nowMs: this.now(),
-      idleWindowMs: 2 * 60 * 60 * 1000,
-      maxWorkspaces: 4,
+      nowMs,
+      idleWindowMs: this.idleWorkspaceWindowMs,
+      maxWorkspaces: candidateLimit,
       ...(this.gitTracker === undefined
         ? {}
         : { gitTruthByCwd: this.gitTracker.getGitTruthMap() }),
@@ -392,8 +1636,43 @@ export class LiveDaemon {
         ? {}
         : { historicalTrapByCwd: this.trapTracker.getHistoricalTrapMap() }),
     });
-    this.recordWorkspaceTraces(workspaces);
-    return workspaces;
+
+    if (this.dismissedCompletedWorkspaces.size === 0) {
+      return rawWorkspaces;
+    }
+
+    const busy: WorkspaceSummary[] = [];
+    const idle: WorkspaceSummary[] = [];
+    let dismissedChanged = false;
+    for (const ws of rawWorkspaces) {
+      const dismissedAt = this.dismissedCompletedWorkspaces.get(ws.id);
+      if (ws.isBusy) {
+        if (dismissedAt !== undefined) {
+          this.dismissedCompletedWorkspaces.delete(ws.id);
+          dismissedChanged = true;
+        }
+        busy.push(ws);
+        continue;
+      }
+      if (dismissedAt !== undefined) {
+        if (ws.lastActivityAt > dismissedAt) {
+          this.dismissedCompletedWorkspaces.delete(ws.id);
+          dismissedChanged = true;
+        } else {
+          continue;
+        }
+      }
+      idle.push(ws);
+    }
+    if (dismissedChanged) {
+      this.scheduleRuntimeStateSave();
+    }
+
+    if (!limitToCap) {
+      return [...busy, ...idle];
+    }
+    const budget = Math.max(0, this.maxWorkspaces - busy.length);
+    return [...busy, ...idle.slice(0, budget)];
   }
 
   getNotchPillState(): NotchPillState {
@@ -410,11 +1689,26 @@ export class LiveDaemon {
     request: InteractionRequest,
     context: { readonly hasSubscribers: boolean },
   ): Promise<InteractionResponse> {
+    const record = this.findSessionForInteraction(request);
+    if (record !== undefined) {
+      record.hasSeenRealActivity = true;
+      if (request.terminal !== undefined) {
+        const changed = !terminalHintsEqual(record.terminal, request.terminal);
+        record.terminal = request.terminal;
+        if (changed) {
+          this.scheduleRuntimeStateSave();
+        }
+      }
+    }
     return this.interactions.handleRequest(request, context);
   }
 
   handleInteractionResponse(response: InteractionResponse): void {
     this.interactions.handleResponse(response);
+  }
+
+  cancelExternalInteraction(requestId: string, reason = 'resolved_externally'): boolean {
+    return this.interactions.cancelExternalRequest(requestId, reason);
   }
 
   private findSessionForInteraction(request: InteractionRequest): SessionRecord | undefined {
@@ -440,6 +1734,12 @@ export class LiveDaemon {
   // --- track 1: deterministic facts ---------------------------------------
 
   handleBatch(batch: LiveFactsBatch): void {
+    if (this.options.isSourceMonitoringEnabled !== undefined) {
+      const sourceId = normalizeManagedSourceId(batch.agentType);
+      if (sourceId !== undefined && !this.options.isSourceMonitoringEnabled(sourceId)) {
+        return;
+      }
+    }
     if (batch.events.length === 0 && batch.reset !== true) {
       return;
     }
@@ -460,14 +1760,25 @@ export class LiveDaemon {
       record.probeCallId = undefined;
       record.lastProbeAt = undefined;
       record.probeInFlight = false;
+      record.nativeConfirmProbeCallId = undefined;
+      record.activeToolObservedAt = undefined;
+      record.pendingConfirmFirstNotFoundCallKey = undefined;
     }
     record.facts = [...record.facts, ...batch.events];
+    if (batch.events.length > 0) {
+      record.hasSeenRealActivity = true;
+    }
     record.engine.appendAll(batch.events);
     this.l2.hydrateCachedTurnAnnotations(record);
     const projection = record.engine.getProjection();
     const lastEventTs = batch.events[batch.events.length - 1]?.ts;
     const now = this.now();
-    if (batch.reset === true && typeof lastEventTs === 'number' && Number.isFinite(lastEventTs) && lastEventTs > 0) {
+    const isReplayReset =
+      batch.reset === true &&
+      typeof lastEventTs === 'number' &&
+      Number.isFinite(lastEventTs) &&
+      lastEventTs > 0;
+    if (isReplayReset) {
       // Initial replay of an existing JSONL file: preserve its real last activity time
       // so hours-old settled sessions do not pretend to be freshly active.
       record.lastActivityAt = lastEventTs;
@@ -491,6 +1802,7 @@ export class LiveDaemon {
       record.liveState = projection.lifecycleState;
       if (projection.lifecycleState === 'idle' || projection.lifecycleState === 'aborted') {
         record.activeTool = undefined;
+        record.activeToolObservedAt = undefined;
         record.activeToolFromFacts = false;
         record.pendingToolCalls.clear();
         record.waitingPrompt = undefined;
@@ -507,6 +1819,7 @@ export class LiveDaemon {
       }
       if (lifecycle.state === 'idle' || lifecycle.state === 'aborted') {
         record.activeTool = undefined;
+        record.activeToolObservedAt = undefined;
         record.activeToolFromFacts = false;
         record.pendingToolCalls.clear();
         record.waitingPrompt = undefined;
@@ -520,11 +1833,14 @@ export class LiveDaemon {
     // 跟踪未收尾的 action_started：活跃工具保留**真实的 startedAt**，
     // 绝不因为后续批次到来就把「已耗时」重置为 now()。
     trackPendingToolCalls(record.pendingToolCalls, batch.events);
-    deriveActiveToolFromFacts(record, now);
+    deriveActiveToolFromFacts(record, isReplayReset ? lastEventTs : now);
     if (batch.events.length > 0) {
       record.stalledDiagnosis = undefined;
     }
     clearStaleProbeState(record);
+    if (record.liveState !== 'waiting_user') {
+      record.nativeConfirmProbeCallId = undefined;
+    }
     if (nonEmpty(projection.cwd) !== undefined) {
       record.cwd = projection.cwd;
       record.projectName = projectNameOf(projection.cwd);
@@ -538,56 +1854,486 @@ export class LiveDaemon {
         if (parent !== undefined) {
           record.parentSessionId = parent;
         }
+        const subagentType = nonEmpty(event.subagentType);
+        if (subagentType !== undefined) {
+          record.subagentType = subagentType;
+        }
       }
     }
+    const matchingKillTs = this.findRecordedKillTsForRecord(record);
+    if (
+      matchingKillTs !== undefined &&
+      record.lastActivityAt <= matchingKillTs + 2_000 &&
+      (lastEventTs === undefined || lastEventTs <= matchingKillTs + 2_000)
+    ) {
+      this.applySyntheticSubagentKill(record, matchingKillTs);
+    }
+    this.scheduleApprovalGateCheck(record);
+    this.syncMulticaContext(record);
     this.observeTrapForRecord(record);
     this.broadcastUpdate(record);
     this.l2.schedule(record);
     this.observeGitForRecord(record, wasBusy);
     this.observePolicyForRecord(record, wasBusy);
+    this.observeMulticaForRecord(record);
+    this.notifySessionSettled(wasBusy, record);
+    for (const event of batch.events) {
+      const killSignal = extractSubagentKillSignal(event);
+      if (killSignal !== undefined) {
+        this.terminateKilledSubagents(record, killSignal);
+      }
+    }
+  }
+
+  private findRecordedKillTsForRecord(record: SessionRecord): number | undefined {
+    let latestKillTs: number | undefined;
+    for (const [killedId, killTs] of this.recordedSubagentKills) {
+      if (
+        record.sessionId === killedId ||
+        record.sessionId.includes(killedId) ||
+        record.aliases.has(killedId)
+      ) {
+        latestKillTs = latestKillTs === undefined ? killTs : Math.max(latestKillTs, killTs);
+      }
+    }
+    const parentId = nonEmpty(record.parentSessionId);
+    if (parentId !== undefined) {
+      const parentKillAllTs = this.recordedKillAllByParent.get(parentId);
+      if (parentKillAllTs !== undefined) {
+        latestKillTs =
+          latestKillTs === undefined ? parentKillAllTs : Math.max(latestKillTs, parentKillAllTs);
+      }
+    }
+    return latestKillTs;
+  }
+
+  private terminateKilledSubagents(
+    parentRecord: SessionRecord,
+    signal: SubagentKillSignal,
+  ): void {
+    const killedIds = (signal.killedSubagentIds ?? [])
+      .map((id) => id.trim())
+      .filter((id) => id.length > 0);
+    const killAll = signal.killedAllSubagents === true;
+    if (!killAll && killedIds.length === 0) {
+      return;
+    }
+
+    if (killAll) {
+      const prevParentTs = this.recordedKillAllByParent.get(parentRecord.sessionId) ?? -Infinity;
+      this.recordedKillAllByParent.set(parentRecord.sessionId, Math.max(prevParentTs, signal.ts));
+      for (const alias of parentRecord.aliases) {
+        const prevAliasTs = this.recordedKillAllByParent.get(alias) ?? -Infinity;
+        this.recordedKillAllByParent.set(alias, Math.max(prevAliasTs, signal.ts));
+      }
+    } else {
+      for (const id of killedIds) {
+        const prevTs = this.recordedSubagentKills.get(id) ?? -Infinity;
+        this.recordedSubagentKills.set(id, Math.max(prevTs, signal.ts));
+      }
+    }
+
+    for (const candidate of [...this.records.values()]) {
+      if (candidate.key === parentRecord.key) {
+        continue;
+      }
+      if (candidate.lastActivityAt > signal.ts + 2_000) {
+        continue;
+      }
+      const candidateParent = nonEmpty(candidate.parentSessionId);
+      const matchesParent =
+        candidateParent !== undefined &&
+        (candidateParent === parentRecord.sessionId || parentRecord.aliases.has(candidateParent));
+      const matchesTarget = killAll
+        ? matchesParent
+        : killedIds.some(
+            (convId) =>
+              candidate.sessionId === convId ||
+              candidate.sessionId.includes(convId) ||
+              candidate.aliases.has(convId),
+          );
+      if (!matchesTarget) {
+        continue;
+      }
+      const candidateWasBusy = isBusyState(candidate.liveState);
+      if (!this.applySyntheticSubagentKill(candidate, signal.ts)) {
+        continue;
+      }
+      this.log(
+        `${candidate.projectName} 子会话 ${candidate.sessionId} 已被主控终止，同步收口为 aborted`,
+      );
+      this.broadcastUpdate(candidate);
+      this.notifySessionSettled(candidateWasBusy, candidate);
+    }
+  }
+
+  private applySyntheticSubagentKill(candidate: SessionRecord, killTs: number): boolean {
+    const hasRunningTurn = candidate.engine.getProjection().turns.some((turn) => turn.isRunning);
+    const needsSettle =
+      isBusyState(candidate.liveState) || candidate.liveState === 'stalled' || hasRunningTurn;
+    if (!needsSettle) {
+      return false;
+    }
+
+    const lastFact = candidate.facts[candidate.facts.length - 1];
+    const settleTs = Math.max(killTs, candidate.lastActivityAt);
+    const syntheticEnd: FactEvent = {
+      kind: 'lifecycle',
+      id: `${candidate.sessionId}:killed:${killTs}:${candidate.facts.length}`,
+      parentId: lastFact?.id ?? null,
+      ts: settleTs,
+      state: 'aborted',
+      detail: '已被主控终止',
+    };
+    candidate.facts = [...candidate.facts, syntheticEnd];
+    candidate.engine.append(syntheticEnd);
+    candidate.liveState = 'aborted';
+    candidate.isActive = false;
+    candidate.lastActivityAt = settleTs;
+    candidate.activeTool = undefined;
+    candidate.activeToolObservedAt = undefined;
+    candidate.activeToolFromFacts = false;
+    candidate.pendingToolCalls.clear();
+    candidate.waitingPrompt = undefined;
+    candidate.stalledDiagnosis = undefined;
+    clearStaleProbeState(candidate);
+    this.clearApprovalTimer(candidate.key);
+    return true;
   }
 
   // --- track 2: beacon events ---------------------------------------------
 
-  handleBeacon(event: BeaconEvent): void {
+  setRuntimeGuardrailHintsEnabled(enabled: boolean): void {
+    this.runtimeGuardrailHintsEnabled = enabled;
+  }
+
+  setDangerousCommandGuardEnabled(enabled: boolean): void {
+    const configOptions =
+      this.options.guardConfigPath !== undefined
+        ? { configPath: this.options.guardConfigPath }
+        : this.options.homeDir !== undefined
+          ? { homeDir: this.options.homeDir }
+          : undefined;
+    setDangerousCommandGuardEnabledSync(enabled, configOptions);
+    this.log(`Vigil 高危终端命令拦截已${enabled ? '开启' : '关闭'}（已落盘 guard-config.json）`);
+  }
+
+  isRuntimeGuardrailHintsEnabled(): boolean {
+    return this.runtimeGuardrailHintsEnabled;
+  }
+
+  handleBeacon(event: BeaconEvent): RuntimeGuardrailHint | undefined {
+    if (this.options.isSourceMonitoringEnabled !== undefined) {
+      const sourceId = normalizeManagedSourceId(event.agentType);
+      if (sourceId !== undefined && !this.options.isSourceMonitoringEnabled(sourceId)) {
+        return undefined;
+      }
+    }
     const sessionPath = nonEmpty(event.sessionPath);
+    const isCodexDesktopThread = event.sessionId.startsWith(CODEX_APP_SESSION_PREFIX);
     // Ignore ephemeral `--no-session` background scripts that only fire session_start/session_end
     // without a backing JSONL file — otherwise cron-like Pi jobs flood the notch with ghost tabs.
     if (
       sessionPath === undefined &&
+      !(isCodexDesktopThread && event.kind === 'session_start') &&
       (event.kind === 'session_start' || event.kind === 'session_end') &&
       this.findBySessionId(event.sessionId) === undefined
     ) {
-      return;
+      if (event.kind === 'session_end') {
+        this.interactions.resolveOrphanForActivity({
+          sessionId: event.sessionId,
+          ...(event.agentId === undefined ? {} : { agentId: event.agentId }),
+          ...(event.toolCallId === undefined ? {} : { toolUseId: event.toolCallId }),
+          ...(event.toolName === undefined ? {} : { toolName: event.toolName }),
+          eventKind: event.kind,
+        });
+      }
+      return undefined;
     }
     const record = this.ensureRecordForBeacon(event);
+    const eventAgentId = nonEmpty(event.agentId);
+    const isSubagentBeaconOnParent =
+      eventAgentId !== undefined &&
+      record.sessionId !== eventAgentId &&
+      !record.aliases.has(eventAgentId);
+    if (
+      !isSubagentBeaconOnParent &&
+      event.kind === 'session_end' &&
+      record.facts.length === 0 &&
+      record.hasSeenRealActivity !== true
+    ) {
+      this.interactions.resolveOrphanForActivity({
+        sessionId: event.sessionId,
+        ...(event.agentId === undefined ? {} : { agentId: event.agentId }),
+        ...(event.toolCallId === undefined ? {} : { toolUseId: event.toolCallId }),
+        ...(event.toolName === undefined ? {} : { toolName: event.toolName }),
+        eventKind: event.kind,
+      });
+      this.removeRecord(record);
+      return undefined;
+    }
+    if (
+      event.kind === 'user_prompt_submit' ||
+      event.kind === 'tool_start' ||
+      event.kind === 'tool_end' ||
+      event.kind === 'ui_prompt_start' ||
+      event.kind === 'ui_prompt_end' ||
+      event.kind === 'plan_updated' ||
+      event.kind === 'compact_start' ||
+      event.kind === 'compact_end'
+    ) {
+      record.hasSeenRealActivity = true;
+    }
     const wasBusy = isBusyState(record.liveState);
     if (sessionPath !== undefined) {
-      record.sourcePath = sessionPath;
-      this.bySourcePath.set(sessionPath, record.key);
+      if (!isSubagentBeaconOnParent || record.sourcePath === undefined) {
+        record.sourcePath = sessionPath;
+        this.bySourcePath.set(sessionPath, record.key);
+      }
       void this.watchFile(sessionPath);
     }
-    const beaconCwd = nonEmpty(event.cwd);
-    if (beaconCwd !== undefined) {
-      record.cwd = beaconCwd;
-      record.projectName = projectNameOf(beaconCwd);
-    }
-    if (nonEmpty(event.agentType) !== undefined) {
-      record.agentType = event.agentType;
-    }
-    if (nonEmpty(event.parentSessionId) !== undefined) {
-      record.parentSessionId = event.parentSessionId;
-    }
-    if (nonEmpty(event.subagentType) !== undefined) {
-      record.subagentType = event.subagentType;
+    if (!isSubagentBeaconOnParent) {
+      const beaconCwd = nonEmpty(event.cwd);
+      if (beaconCwd !== undefined) {
+        record.cwd = beaconCwd;
+        record.projectName = projectNameOf(beaconCwd);
+      }
+      if (nonEmpty(event.agentType) !== undefined) {
+        record.agentType = event.agentType;
+      }
+      if (nonEmpty(event.parentSessionId) !== undefined) {
+        record.parentSessionId = event.parentSessionId;
+      }
+      if (nonEmpty(event.subagentType) !== undefined) {
+        record.subagentType = event.subagentType;
+      }
+      if (event.terminal !== undefined) {
+        const changed = !terminalHintsEqual(record.terminal, event.terminal);
+        record.terminal = event.terminal;
+        if (changed) {
+          this.scheduleRuntimeStateSave();
+        }
+      }
+      record.beaconDriven = true;
     }
 
-    record.beaconDriven = true;
     record.lastActivityAt = Math.max(event.ts, record.lastActivityAt);
-    this.applyBeaconState(record, event);
+    if (!isSubagentBeaconOnParent) {
+      this.applyBeaconState(record, event);
+    }
+    if (event.kind === 'plan_updated' && event.planSteps !== undefined && event.planSteps.length > 0) {
+      let factId = `beacon-plan:${record.sessionId}:${event.ts}`;
+      if (record.engine.getFactById(factId) !== undefined) {
+        let seq = 1;
+        while (record.engine.getFactById(`${factId}:${seq}`) !== undefined) {
+          seq += 1;
+        }
+        factId = `${factId}:${seq}`;
+      }
+      const planFact: PlanUpdatedFact = {
+        kind: 'plan_updated',
+        id: factId,
+        parentId: null,
+        ts: event.ts,
+        steps: event.planSteps,
+      };
+      record.engine.append(planFact);
+    }
+    if (
+      event.kind === 'tool_end' ||
+      event.kind === 'agent_settled' ||
+      event.kind === 'user_prompt_submit' ||
+      event.kind === 'session_end'
+    ) {
+      this.interactions.resolveOrphanForActivity({
+        sessionId: event.sessionId,
+        ...(event.agentId === undefined ? {} : { agentId: event.agentId }),
+        ...(event.toolCallId === undefined ? {} : { toolUseId: event.toolCallId }),
+        ...(event.toolName === undefined ? {} : { toolName: event.toolName }),
+        eventKind: event.kind,
+      });
+    }
+    this.syncMulticaContext(record);
     this.broadcastUpdate(record);
     this.observeGitForRecord(record, wasBusy);
     this.observePolicyForRecord(record, wasBusy);
+    this.observeMulticaForRecord(record);
+    this.notifySessionSettled(wasBusy, record);
+    return this.trackAndEvaluateRuntimeGuardrailHint(record, event);
+  }
+
+  private trackAndEvaluateRuntimeGuardrailHint(
+    record: SessionRecord,
+    event: BeaconEvent,
+  ): RuntimeGuardrailHint | undefined {
+    const now = Number.isFinite(event.ts) && event.ts > 0 ? event.ts : this.now();
+    let normTargetPath: string | undefined;
+
+    if (event.kind === 'tool_start' && isMutatingFileTool(event.toolName)) {
+      const effectiveCwd = nonEmpty(event.cwd) ?? record.cwd;
+      normTargetPath = normalizePathKey(effectiveCwd, event.targetPath);
+      if (normTargetPath !== undefined) {
+        this.recordFileTouch(normTargetPath, event.sessionId, event.agentType, now);
+      }
+    }
+
+    if (event.kind === 'tool_end') {
+      if (event.isError === true) {
+        const prev = this.sessionErrorStreaks.get(event.sessionId);
+        const nextCount =
+          prev !== undefined && now - prev.lastTs <= ERROR_STREAK_WINDOW_MS ? prev.count + 1 : 1;
+        this.sessionErrorStreaks.set(event.sessionId, { count: nextCount, lastTs: now });
+      } else {
+        this.sessionErrorStreaks.set(event.sessionId, { count: 0, lastTs: now });
+      }
+    }
+
+    if (!this.runtimeGuardrailHintsEnabled) {
+      return undefined;
+    }
+
+    // Gate 1: file_conflict on mutating PreToolUse (tool_start) with non-empty targetPath
+    if (event.kind === 'tool_start' && normTargetPath !== undefined) {
+      const conflicting = this.findConflictingBusySession(
+        record,
+        event.sessionId,
+        normTargetPath,
+        now,
+      );
+      if (conflicting === undefined) {
+        return undefined;
+      }
+      const cooldownKey = `file_conflict::${event.sessionId}::${normTargetPath}`;
+      const lastHintTs = this.hintCooldowns.get(cooldownKey);
+      if (lastHintTs !== undefined && now - lastHintTs < FILE_CONFLICT_WINDOW_MS) {
+        return undefined;
+      }
+      this.hintCooldowns.set(cooldownKey, now);
+      const fileBase = basename(normTargetPath) || normTargetPath;
+      return {
+        kind: 'file_conflict',
+        message: clipSingleLineHint(
+          `[Vigil 并发协同提醒] 另一个活跃会话（${conflicting.agentType}）正在修改 ${fileBase}，请先确认修改边界避免覆盖。`,
+        ),
+      };
+    }
+
+    // Gate 2: trap_recall on repeated error tool_end (isError === true)
+    if (event.kind === 'tool_end' && event.isError === true) {
+      const streak = this.sessionErrorStreaks.get(event.sessionId);
+      if (streak === undefined || streak.count < 2) {
+        return undefined;
+      }
+      const cwdKey = normalizeCwdKey(nonEmpty(event.cwd) ?? record.cwd);
+      if (cwdKey.length === 0) {
+        return undefined;
+      }
+      const trapInput = this.trapTracker?.getHistoricalTrapMap().get(cwdKey);
+      const trap = trapInput?.match;
+      if (trap === undefined) {
+        return undefined;
+      }
+      const fixText = nonEmpty(trap.fixSummary) ?? nonEmpty(trap.fixCommand);
+      if (fixText === undefined) {
+        return undefined;
+      }
+      const cooldownKey = `trap_recall::${event.sessionId}::${trap.fingerprint}`;
+      const lastHintTs = this.hintCooldowns.get(cooldownKey);
+      if (lastHintTs !== undefined && now - lastHintTs < TRAP_RECALL_COOLDOWN_MS) {
+        return undefined;
+      }
+      this.hintCooldowns.set(cooldownKey, now);
+      let message = `[Vigil 历史避坑召回] 本项目曾遇同类报错，历史验证修复思路：${collapse(fixText)}`;
+      const editedFiles = (trap.editedFiles ?? [])
+        .map((file) => file.trim())
+        .filter((file) => file.length > 0);
+      if (editedFiles.length > 0) {
+        const suffix = `（涉及 ${editedFiles.slice(0, 3).join('、')}）`;
+        if (message.length + suffix.length <= MAX_RUNTIME_HINT_CHARS) {
+          message = `${message}${suffix}`;
+        }
+      }
+      return {
+        kind: 'trap_recall',
+        message: clipSingleLineHint(message),
+      };
+    }
+
+    return undefined;
+  }
+
+  private recordFileTouch(
+    normPath: string,
+    sessionId: string,
+    agentType: string,
+    now: number,
+  ): void {
+    for (const [pathKey, list] of this.recentFileTouches) {
+      const fresh = list.filter((entry) => now - entry.ts <= FILE_CONFLICT_WINDOW_MS);
+      if (fresh.length === 0) {
+        this.recentFileTouches.delete(pathKey);
+      } else if (fresh.length !== list.length) {
+        this.recentFileTouches.set(pathKey, fresh);
+      }
+    }
+    const current = this.recentFileTouches.get(normPath) ?? [];
+    const updated = current.filter((entry) => entry.sessionId !== sessionId);
+    updated.push({ sessionId, agentType, ts: now });
+    this.recentFileTouches.set(normPath, updated);
+  }
+
+  private findConflictingBusySession(
+    currentRecord: SessionRecord,
+    currentSessionId: string,
+    normPath: string,
+    now: number,
+  ): SessionRecord | undefined {
+    const touches = this.recentFileTouches.get(normPath);
+    for (const other of this.records.values()) {
+      if (
+        other.key === currentRecord.key ||
+        other.sessionId === currentSessionId ||
+        other.aliases.has(currentSessionId)
+      ) {
+        continue;
+      }
+      if (!isBusyState(other.liveState)) {
+        continue;
+      }
+      if (
+        touches !== undefined &&
+        touches.some(
+          (entry) =>
+            now - entry.ts <= FILE_CONFLICT_WINDOW_MS &&
+            (entry.sessionId === other.sessionId || other.aliases.has(entry.sessionId)),
+        )
+      ) {
+        return other;
+      }
+      if (
+        other.activeTool !== undefined &&
+        now - other.activeTool.startedAt <= FILE_CONFLICT_WINDOW_MS
+      ) {
+        const activeTarget = resolvePendingTargetPath(other);
+        if (
+          activeTarget !== undefined &&
+          normalizePathKey(other.cwd, activeTarget) === normPath
+        ) {
+          return other;
+        }
+      }
+      if (now - other.lastActivityAt <= FILE_CONFLICT_WINDOW_MS) {
+        const touchedFiles = other.engine.getProjection().summary.uniqueTouchedFiles;
+        if (
+          touchedFiles.some(
+            (filePath) => normalizePathKey(other.cwd, filePath) === normPath,
+          )
+        ) {
+          return other;
+        }
+      }
+    }
+    return undefined;
   }
 
   private applyBeaconState(record: SessionRecord, event: BeaconEvent): void {
@@ -634,9 +2380,14 @@ export class LiveDaemon {
         record.activeToolFromFacts = false;
         break;
       }
+      case 'plan_updated': {
+        record.isActive = true;
+        break;
+      }
       case 'ui_prompt_start': {
         record.isActive = true;
         record.liveState = 'waiting_user';
+        record.nativeConfirmProbeCallId = undefined;
         record.waitingPrompt = nonEmpty(event.promptMessage) ?? '等待用户确认';
         break;
       }
@@ -670,6 +2421,9 @@ export class LiveDaemon {
       }
     }
     clearStaleProbeState(record);
+    if (record.liveState !== 'waiting_user') {
+      record.nativeConfirmProbeCallId = undefined;
+    }
   }
 
   private async watchFile(filePath: string): Promise<void> {
@@ -688,6 +2442,7 @@ export class LiveDaemon {
 
   checkStalled(): void {
     const now = this.now();
+    this.getEffectiveClientFocusState();
     for (const record of [...this.records.values()]) {
       // 1) Prune ephemeral empty shells (e.g. short-lived `--no-session` beacons with 0 facts).
       if (
@@ -700,19 +2455,24 @@ export class LiveDaemon {
         continue;
       }
 
-      // 2) Reconcile ghost busy/stalled states once the deterministic JSONL projection settled.
+      // 2) Reconcile ghost busy/stalled/waiting_user states once the deterministic JSONL projection settled.
+      const hasPendingInteraction =
+        record.liveState === 'waiting_user' && this.interactions.hasPendingForSession(record);
       if (
         (record.liveState === 'thinking' ||
           record.liveState === 'executing_tool' ||
           record.liveState === 'compacting' ||
-          record.liveState === 'stalled') &&
+          record.liveState === 'stalled' ||
+          (record.liveState === 'waiting_user' && !hasPendingInteraction)) &&
         now - record.lastActivityAt > DETERMINISTIC_SETTLE_GRACE_MS
       ) {
         const settledState = settledLifecycleState(record);
         if (settledState !== undefined) {
           const wasStalled = record.liveState === 'stalled';
+          const wasBusy = isBusyState(record.liveState);
           record.liveState = settledState;
           record.activeTool = undefined;
+          record.activeToolObservedAt = undefined;
           record.activeToolFromFacts = false;
           record.waitingPrompt = undefined;
           record.stalledDiagnosis = undefined;
@@ -731,14 +2491,64 @@ export class LiveDaemon {
             });
           }
           this.broadcastUpdate(record);
+          this.notifySessionSettled(wasBusy, record);
           continue;
         }
       }
 
-      // 3) Mark long-settled idle sessions as inactive so the header count stays truthful.
+      // 2b) Heal zombie waiting_user states that have no pending interaction in broker
+      // and stayed silent past WAITING_USER_ZOMBIE_TIMEOUT_MS without a waiting projection.
+      if (
+        record.liveState === 'waiting_user' &&
+        !hasPendingInteraction &&
+        now - record.lastActivityAt > WAITING_USER_ZOMBIE_TIMEOUT_MS
+      ) {
+        const projection = record.engine.getProjection();
+        const isProjectionWaiting = projection.lifecycleState === 'waiting_user';
+        const isStalledBeyondIdle = now - record.lastActivityAt > IDLE_INACTIVE_AFTER_MS;
+        if (!isProjectionWaiting || isStalledBeyondIdle) {
+          const wasBusy = isBusyState(record.liveState);
+          const nextState =
+            projection.lifecycleState === 'idle' || projection.lifecycleState === 'aborted'
+              ? projection.lifecycleState
+              : isStalledBeyondIdle || now - record.lastActivityAt > this.stallTimeoutMs
+                ? 'stalled'
+                : projection.lifecycleState;
+          record.liveState = nextState;
+          record.waitingPrompt = undefined;
+          record.nativeConfirmProbeCallId = undefined;
+          if (nextState === 'idle' || nextState === 'aborted') {
+            record.activeTool = undefined;
+            record.activeToolObservedAt = undefined;
+            record.activeToolFromFacts = false;
+            record.pendingToolCalls.clear();
+            record.stalledDiagnosis = undefined;
+          }
+          clearStaleProbeState(record);
+          if (record.isActive && isStalledBeyondIdle) {
+            record.isActive = false;
+          }
+          this.log(
+            `${record.projectName} waiting_user 超过 ${Math.round(WAITING_USER_ZOMBIE_TIMEOUT_MS / 1000)}s 无活动且无挂起交互，自动恢复为 ${nextState}`,
+          );
+          this.trace('waiting_user_healed', {
+            sessionId: record.sessionId,
+            project: record.projectName,
+            nextState,
+            elapsedMs: now - record.lastActivityAt,
+          });
+          this.broadcastUpdate(record);
+          this.notifySessionSettled(wasBusy, record);
+          continue;
+        }
+      }
+
+      // 3) Mark long-settled idle/aborted or long-inactive stalled sessions as inactive so the header count stays truthful.
       if (
         record.isActive &&
-        (record.liveState === 'idle' || record.liveState === 'aborted') &&
+        (record.liveState === 'idle' ||
+          record.liveState === 'aborted' ||
+          record.liveState === 'stalled') &&
         now - record.lastActivityAt > IDLE_INACTIVE_AFTER_MS
       ) {
         record.isActive = false;
@@ -759,6 +2569,7 @@ export class LiveDaemon {
       ) {
         record.liveState = 'thinking';
         record.stalledDiagnosis = undefined;
+        record.nativeConfirmProbeCallId = undefined;
         this.trace('stalled_healed', {
           sessionId: record.sessionId,
           project: record.projectName,
@@ -767,35 +2578,33 @@ export class LiveDaemon {
         this.broadcastUpdate(record);
         continue;
       }
-      if (record.liveState !== 'thinking' && record.liveState !== 'executing_tool') {
+      // 4b) AGY 原生授权确认恢复：用户点允许后 OS 进程已启动，立即从 waiting_user 切回 executing_tool。
+      if (
+        record.agentType === 'antigravity' &&
+        record.liveState === 'waiting_user' &&
+        record.nativeConfirmProbeCallId !== undefined
+      ) {
+        this.runNativeConfirmReprobe(record, now, NATIVE_CONFIRM_REPROBE_INTERVAL_MS);
         continue;
       }
-
-      const command = this.commandDetailForSlo(record);
-      if (command !== undefined) {
-        this.evaluateCommandStall(record, command, now);
+      if (record.liveState !== 'thinking' && record.liveState !== 'executing_tool') {
         continue;
       }
 
       if (
         record.agentType === 'antigravity' &&
         record.liveState === 'executing_tool' &&
-        record.activeTool !== undefined &&
-        isMcpToolCallName(record.activeTool.toolName)
+        record.activeTool !== undefined
       ) {
-        const confirmThresholdMs = Math.min(this.stallTimeoutMs, AGY_NATIVE_CONFIRM_HINT_MS);
-        const silenceMs = now - record.lastActivityAt;
-        const toolElapsedMs = Math.max(0, now - record.activeTool.startedAt);
-        if (
-          silenceMs > confirmThresholdMs &&
-          toolElapsedMs > confirmThresholdMs &&
-          !this.isExemptOrSettledForStall(record, now)
-        ) {
-          record.stalledDiagnosis = undefined;
-          record.liveState = 'waiting_user';
-          record.waitingPrompt = '等待你在 Antigravity 确认 MCP 工具授权';
-          this.broadcastUpdate(record);
+        this.evaluateApprovalGate(record, now);
+        if (record.liveState !== 'executing_tool') {
+          continue;
         }
+      }
+
+      const command = this.commandDetailForSlo(record);
+      if (command !== undefined) {
+        this.evaluateCommandStall(record, command, now);
         continue;
       }
 
@@ -806,6 +2615,7 @@ export class LiveDaemon {
         continue;
       }
       record.stalledDiagnosis = undefined;
+      record.nativeConfirmProbeCallId = undefined;
       record.liveState = 'stalled';
       this.log(`${record.projectName} 已 ${Math.round((now - record.lastActivityAt) / 1000)}s 无活动，标记为 stalled`);
       this.trace('stalled_triggered', {
@@ -828,7 +2638,7 @@ export class LiveDaemon {
     if (!COMMAND_TOOL_NAMES.has(toolName)) {
       return undefined;
     }
-    return nonEmpty(record.activeTool.detail);
+    return resolveFullCommandDetail(record);
   }
 
   private isExemptOrSettledForStall(record: SessionRecord, now: number): boolean {
@@ -855,6 +2665,9 @@ export class LiveDaemon {
     }
     const elapsedMs = Math.max(0, now - activeTool.startedAt);
     const silenceMs = Math.max(0, now - record.lastActivityAt);
+    const processProbe = this.options.processProbe;
+    const callKey = activeToolCallKey(activeTool) ?? `${activeTool.toolName}:${activeTool.startedAt}`;
+
     // 铁律：只要会话本身还在持续产生新事件（真实静默时长未超预算），说明 Agent 仍在正常推进，
     // 即使后台残留着较早的 background task（如决策面板服务），也绝不能把活跃会话误判成卡住。
     if (silenceMs <= slo.effectiveTimeoutMs || elapsedMs <= slo.effectiveTimeoutMs) {
@@ -865,37 +2678,26 @@ export class LiveDaemon {
     }
 
     let probe: ProcessProbeResult | undefined;
-    const processProbe = this.options.processProbe;
     if (processProbe !== undefined) {
-      const callKey = activeToolCallKey(activeTool) ?? `${activeTool.toolName}:${activeTool.startedAt}`;
       const existingProbe = record.probeCallId === callKey ? record.probeResult : undefined;
-      const needsReprobeActiveTree =
-        existingProbe?.verdict === 'active_build_tree' &&
+      const needsReprobe =
+        existingProbe !== undefined &&
         (record.lastProbeAt === undefined || now - record.lastProbeAt >= PROBE_RECHECK_INTERVAL_MS);
 
-      if ((existingProbe === undefined || needsReprobeActiveTree) && !record.probeInFlight) {
-        record.probeInFlight = true;
-        void processProbe
-          .probeCommand({
-            command,
-            commandKey: slo.commandKey,
-            cwd: record.cwd,
-          })
-          .then((result) => {
-            if (activeToolCallKey(record.activeTool) === callKey) {
+      if ((existingProbe === undefined || needsReprobe) && !record.probeInFlight) {
+        this.triggerCommandProbe(processProbe, record, {
+          command,
+          commandKey: slo.commandKey,
+          callKey,
+          onSettled: (result, matchesCallKey) => {
+            if (matchesCallKey) {
               record.probeResult = result;
               record.probeCallId = callKey;
               record.lastProbeAt = this.now();
             }
-            record.probeInFlight = false;
-            if (this.records.get(record.key) === record && record.isActive) {
-              this.checkStalled();
-            }
-          })
-          .catch((error: unknown) => {
-            record.probeInFlight = false;
-            this.log(`process probe failed for ${record.sessionId}: ${errorMessage(error)}`);
-          });
+            this.checkStalled();
+          },
+        });
         return;
       }
       if (record.probeInFlight) {
@@ -914,10 +2716,7 @@ export class LiveDaemon {
         probe?.verdict === 'not_found' &&
         slo.antiPatterns.length === 0
       ) {
-        record.stalledDiagnosis = undefined;
-        record.liveState = 'waiting_user';
-        record.waitingPrompt = '等待你在 Antigravity 确认命令执行授权';
-        this.broadcastUpdate(record);
+        this.enterCommandWaitingUser(record, callKey);
         return;
       }
     }
@@ -928,6 +2727,7 @@ export class LiveDaemon {
       elapsedMs,
       ...(probe === undefined ? {} : { probe }),
     });
+    record.nativeConfirmProbeCallId = undefined;
     record.liveState = 'stalled';
     this.log(`${record.projectName} ${record.stalledDiagnosis.diagnosisHeadline}，标记为 stalled`);
     this.trace('stalled_triggered', {
@@ -950,7 +2750,532 @@ export class LiveDaemon {
     this.broadcastUpdate(record);
   }
 
+  private triggerCommandProbe(
+    processProbe: ProcessProbePort,
+    record: SessionRecord,
+    params: {
+      readonly command: string;
+      readonly commandKey: string;
+      readonly callKey: string;
+      readonly onSettled: (result: ProcessProbeResult, matchesCallKey: boolean) => void;
+    },
+  ): void {
+    record.probeInFlight = true;
+    void processProbe
+      .probeCommand({
+        command: params.command,
+        commandKey: params.commandKey,
+        cwd: record.cwd,
+      })
+      .then((result) => {
+        record.probeInFlight = false;
+        if (this.records.get(record.key) !== record || !record.isActive) {
+          return;
+        }
+        const matchesCallKey = activeToolCallKey(record.activeTool) === params.callKey;
+        params.onSettled(result, matchesCallKey);
+      })
+      .catch((error: unknown) => {
+        record.probeInFlight = false;
+        this.log(`process probe failed for ${record.sessionId}: ${errorMessage(error)}`);
+      });
+  }
+
+  private clearApprovalTimer(recordKey: string): void {
+    const existing = this.bypassProbeTimers.get(recordKey);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+      this.bypassProbeTimers.delete(recordKey);
+    }
+  }
+
+  private scheduleApprovalTimer(
+    record: SessionRecord,
+    delayMs: number,
+    callback: () => void = () => this.evaluateApprovalGate(record),
+  ): void {
+    this.clearApprovalTimer(record.key);
+    if (!this.started) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      this.bypassProbeTimers.delete(record.key);
+      callback();
+    }, Math.max(50, delayMs));
+    (timer as { unref?: () => void }).unref?.();
+    this.bypassProbeTimers.set(record.key, timer);
+  }
+
+  private enterCommandWaitingUser(record: SessionRecord, callKey: string): void {
+    record.stalledDiagnosis = undefined;
+    record.liveState = 'waiting_user';
+    record.nativeConfirmProbeCallId = callKey;
+    record.pendingConfirmFirstNotFoundCallKey = undefined;
+    record.waitingPrompt = '等待你在宿主窗口确认命令授权';
+    this.broadcastUpdate(record);
+    this.scheduleNativeConfirmReprobe(record);
+  }
+
+  private scheduleNativeConfirmReprobe(record: SessionRecord): void {
+    if (
+      !this.started ||
+      record.agentType !== 'antigravity' ||
+      record.liveState !== 'waiting_user' ||
+      record.nativeConfirmProbeCallId === undefined ||
+      this.options.processProbe === undefined
+    ) {
+      return;
+    }
+    this.scheduleApprovalTimer(record, NATIVE_CONFIRM_REPROBE_INTERVAL_MS, () => {
+      this.runNativeConfirmReprobe(
+        record,
+        this.now(),
+        NATIVE_CONFIRM_REPROBE_INTERVAL_MS - 100,
+      );
+    });
+  }
+
+  private runNativeConfirmReprobe(
+    record: SessionRecord,
+    now: number,
+    minIntervalMs: number,
+  ): void {
+    if (
+      this.records.get(record.key) !== record ||
+      !record.isActive ||
+      record.agentType !== 'antigravity' ||
+      record.liveState !== 'waiting_user' ||
+      record.nativeConfirmProbeCallId === undefined
+    ) {
+      return;
+    }
+    const activeTool = record.activeTool;
+    const callKey =
+      activeTool === undefined
+        ? undefined
+        : activeToolCallKey(activeTool) ?? `${activeTool.toolName}:${activeTool.startedAt}`;
+    if (activeTool === undefined || callKey !== record.nativeConfirmProbeCallId) {
+      record.nativeConfirmProbeCallId = undefined;
+      return;
+    }
+    const command = resolveFullCommandDetail(record);
+    const processProbe = this.options.processProbe;
+    if (command === undefined || processProbe === undefined || record.probeInFlight) {
+      return;
+    }
+    const elapsedSinceProbe = now - (record.lastProbeAt ?? 0);
+    if (elapsedSinceProbe < minIntervalMs) {
+      this.scheduleApprovalTimer(
+        record,
+        NATIVE_CONFIRM_REPROBE_INTERVAL_MS - elapsedSinceProbe,
+        () => {
+          this.runNativeConfirmReprobe(
+            record,
+            this.now(),
+            NATIVE_CONFIRM_REPROBE_INTERVAL_MS - 100,
+          );
+        },
+      );
+      return;
+    }
+    const slo = evaluateCommandSlo(command, record.cwd, this.commandBaselines);
+    this.triggerCommandProbe(processProbe, record, {
+      command,
+      commandKey: slo.commandKey,
+      callKey,
+      onSettled: (result, matchesCallKey) => {
+        if (
+          !matchesCallKey ||
+          record.liveState !== 'waiting_user' ||
+          record.nativeConfirmProbeCallId !== callKey
+        ) {
+          return;
+        }
+        record.probeResult = result;
+        record.probeCallId = callKey;
+        record.lastProbeAt = this.now();
+        if (result.verdict !== 'not_found') {
+          record.nativeConfirmProbeCallId = undefined;
+          record.waitingPrompt = undefined;
+          record.liveState = 'executing_tool';
+          this.broadcastUpdate(record);
+        } else {
+          this.scheduleNativeConfirmReprobe(record);
+        }
+      },
+    });
+  }
+
+  private scheduleApprovalGateCheck(record: SessionRecord): void {
+    this.clearApprovalTimer(record.key);
+    if (
+      !this.started ||
+      record.agentType !== 'antigravity' ||
+      record.liveState !== 'executing_tool' ||
+      record.activeTool === undefined ||
+      (record.parentSessionId !== undefined && record.parentSessionId.trim().length > 0)
+    ) {
+      return;
+    }
+    const now = this.now();
+    const activeTool = record.activeTool;
+    const observedAt = record.activeToolObservedAt ?? activeTool.startedAt;
+    const observedElapsedMs = Math.max(0, now - observedAt);
+    const silenceMs = Math.max(0, now - record.lastActivityAt);
+    const toolLower = activeTool.toolName.trim().toLowerCase();
+
+    // A. 本地同步文件类工具（仅对工作区外路径触发，工作区内/brain 目录不误报）
+    const fileKind = isSyncFileApprovalTool(toolLower);
+    if (fileKind !== undefined) {
+      if (hasConcurrentCommandOrSubagent(record)) {
+        return;
+      }
+      const targetPath = resolvePendingTargetPath(record);
+      if (!isExternalApprovalTargetPath(targetPath, record.cwd)) {
+        return;
+      }
+      const threshold =
+        activeTool.requiresApprovalHint === true
+          ? BYPASS_SANDBOX_PROBE_DELAY_MS
+          : FILE_DEFAULT_APPROVAL_DELAY_MS;
+      const delay = Math.max(50, threshold - Math.min(observedElapsedMs, silenceMs));
+      this.scheduleApprovalTimer(record, delay);
+      return;
+    }
+
+    // B. 终端命令工具（仅显式提权或高危命令触发，普通沙盒命令绝不误报）
+    if (toolLower === 'run_command' || toolLower === 'run_shell_command') {
+      const command = resolveFullCommandDetail(record);
+      if (command === undefined || this.options.processProbe === undefined) {
+        return;
+      }
+      if (activeTool.requiresApprovalHint !== true && !isDangerousCommand(command)) {
+        return;
+      }
+      const callKey = activeToolCallKey(activeTool) ?? `${activeTool.toolName}:${activeTool.startedAt}`;
+      if (activeTool.requiresApprovalHint === true) {
+        const delay = Math.max(50, BYPASS_SANDBOX_PROBE_DELAY_MS - observedElapsedMs);
+        this.scheduleApprovalTimer(record, delay);
+        return;
+      }
+      if (record.pendingConfirmFirstNotFoundCallKey === callKey) {
+        const elapsedSinceProbe = Math.max(0, now - (record.lastProbeAt ?? 0));
+        const delay = Math.max(50, COMMAND_CONFIRM_SECOND_PROBE_DELAY_MS - elapsedSinceProbe);
+        this.scheduleApprovalTimer(record, delay);
+        return;
+      }
+      if (record.probeCallId === callKey && record.probeResult !== undefined) {
+        return;
+      }
+      const delay = Math.max(50, COMMAND_DEFAULT_FIRST_PROBE_DELAY_MS - observedElapsedMs);
+      this.scheduleApprovalTimer(record, delay);
+      return;
+    }
+  }
+
+  private evaluateApprovalGate(record: SessionRecord, now = this.now()): void {
+    if (
+      this.records.get(record.key) !== record ||
+      !record.isActive ||
+      record.agentType !== 'antigravity' ||
+      record.liveState !== 'executing_tool' ||
+      (record.parentSessionId !== undefined && record.parentSessionId.trim().length > 0)
+    ) {
+      return;
+    }
+    const activeTool = record.activeTool;
+    if (activeTool === undefined) {
+      return;
+    }
+    const observedAt = record.activeToolObservedAt ?? activeTool.startedAt;
+    const observedElapsedMs = Math.max(0, now - observedAt);
+    const silenceMs = Math.max(0, now - record.lastActivityAt);
+    const toolLower = activeTool.toolName.trim().toLowerCase();
+
+    // A. 本地同步文件类工具（仅对工作区外路径触发）
+    const fileKind = isSyncFileApprovalTool(toolLower);
+    if (fileKind !== undefined) {
+      if (hasConcurrentCommandOrSubagent(record)) {
+        return;
+      }
+      const targetPath = resolvePendingTargetPath(record);
+      if (!isExternalApprovalTargetPath(targetPath, record.cwd)) {
+        return;
+      }
+      const threshold =
+        activeTool.requiresApprovalHint === true
+          ? BYPASS_SANDBOX_PROBE_DELAY_MS
+          : FILE_DEFAULT_APPROVAL_DELAY_MS;
+      if (observedElapsedMs < threshold || silenceMs < threshold) {
+        this.scheduleApprovalTimer(record, threshold - Math.min(observedElapsedMs, silenceMs));
+        return;
+      }
+      if (this.isExemptOrSettledForStall(record, now)) {
+        return;
+      }
+      record.stalledDiagnosis = undefined;
+      record.nativeConfirmProbeCallId = undefined;
+      record.liveState = 'waiting_user';
+      record.waitingPrompt =
+        fileKind === 'read'
+          ? '等待你在宿主窗口确认文件读取授权'
+          : '等待你在宿主窗口确认文件写入授权';
+      this.broadcastUpdate(record);
+      return;
+    }
+
+    // B. 终端命令工具（仅显式提权或高危命令触发）
+    if (toolLower === 'run_command' || toolLower === 'run_shell_command') {
+      const command = resolveFullCommandDetail(record);
+      const processProbe = this.options.processProbe;
+      if (command === undefined || processProbe === undefined) {
+        return;
+      }
+      if (activeTool.requiresApprovalHint !== true && !isDangerousCommand(command)) {
+        return;
+      }
+      if (isDeterministicallySettled(record)) {
+        return;
+      }
+      const callKey = activeToolCallKey(activeTool) ?? `${activeTool.toolName}:${activeTool.startedAt}`;
+      if (record.probeInFlight) {
+        return;
+      }
+      if (activeTool.requiresApprovalHint === true) {
+        if (observedElapsedMs < BYPASS_SANDBOX_PROBE_DELAY_MS) {
+          this.scheduleApprovalTimer(record, BYPASS_SANDBOX_PROBE_DELAY_MS - observedElapsedMs);
+          return;
+        }
+        if (record.probeCallId === callKey && record.probeResult !== undefined) {
+          if (record.probeResult.verdict === 'not_found') {
+            this.enterCommandWaitingUser(record, callKey);
+          }
+          return;
+        }
+        const commandKey = evaluateCommandSlo(command, record.cwd, this.commandBaselines).commandKey;
+        this.triggerCommandProbe(processProbe, record, {
+          command,
+          commandKey,
+          callKey,
+          onSettled: (result, matchesCallKey) => {
+            if (!matchesCallKey || record.liveState !== 'executing_tool') {
+              return;
+            }
+            record.probeResult = result;
+            record.probeCallId = callKey;
+            record.lastProbeAt = this.now();
+            if (result.verdict === 'not_found') {
+              this.enterCommandWaitingUser(record, callKey);
+            }
+          },
+        });
+        return;
+      }
+
+      // 高危命令（无 requiresApprovalHint）：两步防假阳探针
+      if (record.pendingConfirmFirstNotFoundCallKey === callKey) {
+        const elapsedSinceFirstProbe = Math.max(0, now - (record.lastProbeAt ?? 0));
+        if (elapsedSinceFirstProbe < COMMAND_CONFIRM_SECOND_PROBE_DELAY_MS) {
+          this.scheduleApprovalTimer(
+            record,
+            COMMAND_CONFIRM_SECOND_PROBE_DELAY_MS - elapsedSinceFirstProbe,
+          );
+          return;
+        }
+        const commandKey = evaluateCommandSlo(command, record.cwd, this.commandBaselines).commandKey;
+        this.triggerCommandProbe(processProbe, record, {
+          command,
+          commandKey,
+          callKey,
+          onSettled: (result, matchesCallKey) => {
+            if (!matchesCallKey || record.liveState !== 'executing_tool') {
+              return;
+            }
+            record.probeResult = result;
+            record.probeCallId = callKey;
+            record.lastProbeAt = this.now();
+            record.pendingConfirmFirstNotFoundCallKey = undefined;
+            if (result.verdict === 'not_found') {
+              this.enterCommandWaitingUser(record, callKey);
+            }
+          },
+        });
+        return;
+      }
+
+      if (record.probeCallId === callKey && record.probeResult !== undefined) {
+        return;
+      }
+
+      if (observedElapsedMs < COMMAND_DEFAULT_FIRST_PROBE_DELAY_MS) {
+        this.scheduleApprovalTimer(record, COMMAND_DEFAULT_FIRST_PROBE_DELAY_MS - observedElapsedMs);
+        return;
+      }
+
+      const commandKey = evaluateCommandSlo(command, record.cwd, this.commandBaselines).commandKey;
+      this.triggerCommandProbe(processProbe, record, {
+        command,
+        commandKey,
+        callKey,
+        onSettled: (result, matchesCallKey) => {
+          if (!matchesCallKey || record.liveState !== 'executing_tool') {
+            return;
+          }
+          record.probeResult = result;
+          record.probeCallId = callKey;
+          record.lastProbeAt = this.now();
+          if (result.verdict !== 'not_found') {
+            record.pendingConfirmFirstNotFoundCallKey = undefined;
+            return;
+          }
+          record.pendingConfirmFirstNotFoundCallKey = callKey;
+          this.scheduleApprovalTimer(record, COMMAND_CONFIRM_SECOND_PROBE_DELAY_MS);
+        },
+      });
+      return;
+    }
+  }
+
+  getActiveCountsBySource(): ReadonlyMap<ManagedAgentSourceId, number> {
+    const counts = new Map<ManagedAgentSourceId, number>();
+    for (const record of this.records.values()) {
+      if (!record.isActive || !isBusyState(record.liveState)) continue;
+      const sourceId = normalizeManagedSourceId(record.agentType);
+      if (sourceId === undefined) continue;
+      counts.set(sourceId, (counts.get(sourceId) ?? 0) + 1);
+    }
+    return counts;
+  }
+
+  getUsageBySource(): ReadonlyMap<ManagedAgentSourceId, AgentSourceUsage> {
+    interface UsageAccumulator {
+      trackedSessions: number;
+      totalTurns: number;
+      totalActions: number;
+      totalTokens: number;
+      outputTokens: number;
+      lastActivityAt?: number;
+      latestModel?: string;
+      latestModelTs: number;
+    }
+
+    const accumulators = new Map<ManagedAgentSourceId, UsageAccumulator>();
+    for (const record of this.records.values()) {
+      const sourceId = normalizeManagedSourceId(record.agentType);
+      if (sourceId === undefined) continue;
+
+      let acc = accumulators.get(sourceId);
+      if (acc === undefined) {
+        acc = {
+          trackedSessions: 0,
+          totalTurns: 0,
+          totalActions: 0,
+          totalTokens: 0,
+          outputTokens: 0,
+          latestModelTs: -Infinity,
+        };
+        accumulators.set(sourceId, acc);
+      }
+
+      const projection = record.engine.getProjection();
+      acc.trackedSessions += 1;
+      acc.totalTurns += Math.max(0, projection.summary.totalTurns);
+      acc.totalActions += Math.max(0, projection.summary.totalActions);
+      if (
+        Number.isFinite(record.lastActivityAt) &&
+        record.lastActivityAt > 0 &&
+        (acc.lastActivityAt === undefined || record.lastActivityAt > acc.lastActivityAt)
+      ) {
+        acc.lastActivityAt = record.lastActivityAt;
+      }
+
+      const seenFactIds = new Set<string>();
+      for (const fact of record.facts) {
+        if (seenFactIds.has(fact.id)) continue;
+        seenFactIds.add(fact.id);
+        if (fact.kind !== 'assistant_note') continue;
+
+        if (
+          typeof fact.totalTokens === 'number' &&
+          Number.isFinite(fact.totalTokens) &&
+          fact.totalTokens > 0
+        ) {
+          acc.totalTokens += fact.totalTokens;
+        }
+        if (
+          typeof fact.outputTokens === 'number' &&
+          Number.isFinite(fact.outputTokens) &&
+          fact.outputTokens > 0
+        ) {
+          acc.outputTokens += fact.outputTokens;
+        }
+        const model = nonEmpty(fact.model);
+        if (model !== undefined && fact.ts >= acc.latestModelTs) {
+          acc.latestModel = model;
+          acc.latestModelTs = fact.ts;
+        }
+      }
+    }
+
+    const result = new Map<ManagedAgentSourceId, AgentSourceUsage>();
+    for (const [sourceId, acc] of accumulators) {
+      result.set(sourceId, {
+        trackedSessions: acc.trackedSessions,
+        totalTurns: acc.totalTurns,
+        totalActions: acc.totalActions,
+        totalTokens: acc.totalTokens,
+        outputTokens: acc.outputTokens,
+        ...(acc.lastActivityAt === undefined ? {} : { lastActivityAt: acc.lastActivityAt }),
+        ...(acc.latestModel === undefined ? {} : { latestModel: acc.latestModel }),
+      });
+    }
+    return result;
+  }
+
+  removeSessionsByAgentType(agentType: string): void {
+    const targetSource = normalizeManagedSourceId(agentType);
+    let removedAny = false;
+    for (const record of [...this.records.values()]) {
+      const matches =
+        record.agentType === agentType ||
+        (targetSource !== undefined && normalizeManagedSourceId(record.agentType) === targetSource);
+      if (!matches) continue;
+      this.removeRecord(record);
+      removedAny = true;
+    }
+    for (const [key, entry] of [...this.restoredRuntimeSessions.entries()]) {
+      const matches =
+        entry.source === agentType ||
+        (targetSource !== undefined && normalizeManagedSourceId(entry.source) === targetSource);
+      if (matches) {
+        this.restoredRuntimeSessions.delete(key);
+      }
+    }
+    if (
+      targetSource === 'codex' &&
+      this.options.isSourceMonitoringEnabled?.('codex') === false &&
+      this.codexBridge !== undefined
+    ) {
+      void this.codexBridge.stop().catch((error: unknown) => {
+        this.log(`codexAppServerBridge stop failed: ${errorMessage(error)}`);
+      });
+    }
+    if (removedAny) {
+      this.scheduleRuntimeStateSave();
+      this.broadcastSnapshot();
+    }
+  }
+
   private removeRecord(record: SessionRecord): void {
+    const bypassTimer = this.bypassProbeTimers.get(record.key);
+    if (bypassTimer !== undefined) {
+      clearTimeout(bypassTimer);
+      this.bypassProbeTimers.delete(record.key);
+    }
+    this.interactions.clearSessionAlwaysAllowed(record.sessionId);
+    for (const alias of record.aliases) {
+      this.interactions.clearSessionAlwaysAllowed(alias);
+    }
     this.records.delete(record.key);
     for (const alias of record.aliases) {
       if (this.bySessionId.get(alias) === record.key) {
@@ -1007,6 +3332,7 @@ export class LiveDaemon {
       record.cwd = batch.cwd;
       record.projectName = projectNameOf(batch.cwd);
     }
+    this.hydrateRecordMetadata(record, batch.sessionId);
     return record;
   }
 
@@ -1015,6 +3341,12 @@ export class LiveDaemon {
     const existing =
       (sessionPath === undefined ? undefined : this.findBySourcePath(sessionPath)) ??
       this.findBySessionId(event.sessionId);
+    const eventAgentId = nonEmpty(event.agentId);
+    const isSubagentBeaconOnParent =
+      existing !== undefined &&
+      eventAgentId !== undefined &&
+      existing.sessionId !== eventAgentId &&
+      !existing.aliases.has(eventAgentId);
     const record =
       existing ??
       this.createRecord({
@@ -1024,7 +3356,12 @@ export class LiveDaemon {
         lastActivityAt: event.ts,
         ...(sessionPath === undefined ? {} : { sourcePath: sessionPath }),
       });
-    this.link(record, event.sessionId, sessionPath);
+    this.link(
+      record,
+      event.sessionId,
+      isSubagentBeaconOnParent && record.sourcePath !== undefined ? undefined : sessionPath,
+    );
+    this.hydrateRecordMetadata(record, event.sessionId);
     return record;
   }
 
@@ -1050,6 +3387,7 @@ export class LiveDaemon {
       activeToolFromFacts: false,
       pendingToolCalls: new Map(),
       beaconDriven: false,
+      hasSeenRealActivity: false,
       engine: this.options.createEngine(),
       facts: [],
       diagnosedEpisodes: new Set(),
@@ -1064,6 +3402,7 @@ export class LiveDaemon {
     if (seed.sourcePath !== undefined) {
       this.bySourcePath.set(seed.sourcePath, key);
     }
+    this.hydrateRecordMetadata(record, seed.sessionId);
     return record;
   }
 
@@ -1276,7 +3615,111 @@ export class LiveDaemon {
     }
   }
 
+  private syncMulticaContext(record: SessionRecord): void {
+    const derived = deriveMulticaContextFromFacts(
+      record.cwd,
+      record.facts,
+      record.multicaIssue,
+    );
+    if (derived === undefined) {
+      return;
+    }
+    record.multicaIssue = derived;
+    const label = nonEmpty(derived.rootIdentifier) ?? nonEmpty(derived.identifier);
+    if (label !== undefined) {
+      record.projectName = label;
+    }
+  }
+
+  private observeMulticaForRecord(record: SessionRecord): void {
+    const resolver = this.options.multicaResolver;
+    if (resolver === undefined) {
+      return;
+    }
+    const pathInfo = parseMulticaWorkdirPath(record.cwd);
+    const currentIssueId = nonEmpty(record.multicaIssue?.issueId);
+    if (pathInfo === undefined && currentIssueId === undefined) {
+      return;
+    }
+    if (record.multicaResolveInFlight === true) {
+      return;
+    }
+    const lookupKey = `${normalizeCwdKey(record.cwd)}::${currentIssueId ?? ''}`;
+    const now = this.now();
+    const hasRichContext =
+      nonEmpty(record.multicaIssue?.identifier) !== undefined &&
+      (record.multicaIssue?.issueTree?.length ?? 0) > 0;
+    if (record.multicaResolvedKey === lookupKey && record.multicaResolvedAt !== undefined) {
+      const ttl = hasRichContext ? MULTICA_REFRESH_TTL_MS : MULTICA_RETRY_COOLDOWN_MS;
+      if (now - record.multicaResolvedAt < ttl) {
+        return;
+      }
+    }
+
+    record.multicaResolveInFlight = true;
+    const workspaceId = nonEmpty(record.multicaIssue?.workspaceId) ?? pathInfo?.workspaceId;
+    const taskShortId = nonEmpty(record.multicaIssue?.taskShortId) ?? pathInfo?.taskShortId;
+    void resolver
+      .resolveIssueContext({
+        cwd: record.cwd,
+        ...(workspaceId === undefined ? {} : { workspaceId }),
+        ...(taskShortId === undefined ? {} : { taskShortId }),
+        ...(currentIssueId === undefined ? {} : { issueId: currentIssueId }),
+      })
+      .then((resolved) => {
+        record.multicaResolveInFlight = false;
+        record.multicaResolvedAt = this.now();
+        record.multicaResolvedKey = lookupKey;
+        if (resolved === undefined || !this.records.has(record.key)) {
+          return;
+        }
+        record.multicaIssue =
+          deriveMulticaContextFromFacts(record.cwd, record.facts, resolved) ?? resolved;
+        const label =
+          nonEmpty(record.multicaIssue.rootIdentifier) ??
+          nonEmpty(record.multicaIssue.identifier);
+        if (label !== undefined) {
+          record.projectName = label;
+        }
+        this.broadcastUpdate(record);
+      })
+      .catch((error: unknown) => {
+        record.multicaResolveInFlight = false;
+        record.multicaResolvedAt = this.now();
+        record.multicaResolvedKey = lookupKey;
+        this.log(`multica resolve failed for ${record.sessionId}: ${errorMessage(error)}`);
+      });
+  }
+
   // --- snapshot ------------------------------------------------------------
+
+  private broadcastSnapshot(): void {
+    const workspaces = this.getWorkspaces();
+    const llmUsage = this.getUsageSummary();
+    const pendingInteractions = this.getPendingInteractions();
+    const harnessWorkshop = this.options.getHarnessWorkshop?.();
+    const llmConfig = this.options.getLlmConfig?.();
+    this.options.ipc.broadcast({
+      type: 'snapshot',
+      sessions: this.getSnapshots().map((snapshot) => this.compactSnapshotForWire(snapshot)),
+      workspaces,
+      notch: buildNotchPillState(workspaces),
+      ...(llmUsage === undefined ? {} : { llmUsage }),
+      pendingInteractions,
+      ...(this.assetCandidatesCache.length === 0
+        ? {}
+        : { assetCandidates: this.assetCandidatesCache }),
+      ...(this.options.getAgentSources === undefined
+        ? {}
+        : { agentSources: this.options.getAgentSources() }),
+      ...(harnessWorkshop === undefined ? {} : { harnessWorkshop }),
+      ...(this.latestManagedArtifacts === undefined
+        ? {}
+        : { managedArtifacts: this.latestManagedArtifacts }),
+      ...(llmConfig === undefined ? {} : { llmConfig }),
+      ts: this.now(),
+    });
+  }
 
   private broadcastUpdate(record: SessionRecord): void {
     const workspaces = this.getWorkspaces();
@@ -1337,6 +3780,8 @@ export class LiveDaemon {
       ...(record.activeTool === undefined ? {} : { activeTool: record.activeTool }),
       ...(record.waitingPrompt === undefined ? {} : { waitingPrompt: record.waitingPrompt }),
       ...(record.stalledDiagnosis === undefined ? {} : { stalledDiagnosis: record.stalledDiagnosis }),
+      ...(record.multicaIssue === undefined ? {} : { multicaIssue: record.multicaIssue }),
+      ...(record.terminal === undefined ? {} : { terminal: record.terminal }),
       projection,
     };
   }
@@ -1345,7 +3790,219 @@ export class LiveDaemon {
     return computeSessionHeadline(record, projection);
   }
 
+  private createCodexBridgeCallbacks(): CodexAppServerBridgeCallbacks {
+    return {
+      onBeacon: (event) => {
+        this.handleBeacon(event);
+      },
+      onInteractionRequest: (request) =>
+        this.handleInteractionRequest(request, {
+          hasSubscribers: this.hasIpcSubscribers(),
+        }),
+      onInteractionResolvedExternally: (requestId) => {
+        this.interactions.cancelExternalRequest(requestId, 'codex_desktop_resolved');
+      },
+      onLog: (message) => this.log(message),
+    };
+  }
+
+  private hasIpcSubscribers(): boolean {
+    const ipc = this.options.ipc as { getSubscriberCount?: () => number };
+    if (typeof ipc.getSubscriberCount === 'function') {
+      return ipc.getSubscriberCount() > 0;
+    }
+    return false;
+  }
+
+  private getEffectiveClientFocusState(): ClientFocusState | undefined {
+    const focus = this.clientFocusState;
+    if (focus === undefined) {
+      return undefined;
+    }
+    const ipc = this.options.ipc as { getSubscriberCount?: () => number };
+    if (typeof ipc.getSubscriberCount === 'function' && ipc.getSubscriberCount() <= 0) {
+      this.clientFocusState = undefined;
+      return undefined;
+    }
+    if (
+      focus.updatedAt !== undefined &&
+      Number.isFinite(focus.updatedAt) &&
+      this.now() - focus.updatedAt > CLIENT_FOCUS_MAX_AGE_MS
+    ) {
+      this.clientFocusState = undefined;
+      return undefined;
+    }
+    return focus;
+  }
+
+  private hasHookVerifier(): boolean {
+    const verifier =
+      this.options.sourceRegistry ??
+      (this.options.ingestion as { verifyAndRepairHooks?: () => Promise<unknown> });
+    return typeof verifier?.verifyAndRepairHooks === 'function';
+  }
+
+  private async runHookVerifyAndRepair(): Promise<void> {
+    const verifier =
+      this.options.sourceRegistry ??
+      (this.options.ingestion as { verifyAndRepairHooks?: () => Promise<unknown> });
+    if (typeof verifier?.verifyAndRepairHooks !== 'function') {
+      return;
+    }
+    try {
+      await verifier.verifyAndRepairHooks();
+    } catch (error) {
+      this.log(`verifyAndRepairHooks failed: ${errorMessage(error)}`);
+    }
+  }
+
+  private prewarmCodexDesktopThreads(): void {
+    const codexMonitoringEnabled = this.options.isSourceMonitoringEnabled?.('codex') ?? true;
+    if (!codexMonitoringEnabled) {
+      return;
+    }
+    const customRoot = nonEmpty(this.options.codexRoot);
+    if (this.options.enableCodexAppServer !== true && customRoot === undefined) {
+      return;
+    }
+    let threads: CodexDesktopThreadRecord[];
+    try {
+      threads = readCodexDesktopThreads(customRoot);
+    } catch {
+      return;
+    }
+    this.codexDesktopThreadsByKey.clear();
+    for (const thread of threads) {
+      this.codexDesktopThreadsByKey.set(thread.sessionId, thread);
+      this.codexDesktopThreadsByKey.set(thread.id, thread);
+      if (thread.rolloutPath !== undefined) {
+        this.codexDesktopThreadsByKey.set(thread.rolloutPath, thread);
+      }
+      if (nonEmpty(thread.title) !== undefined) {
+        this.sessionTitles.set(thread.sessionId, thread.title!);
+      }
+    }
+  }
+
+  private lookupCodexDesktopThreadMeta(
+    idCandidates: readonly string[],
+    sourcePath: string | undefined,
+  ): CodexDesktopThreadRecord | undefined {
+    for (const id of idCandidates) {
+      const matched = this.codexDesktopThreadsByKey.get(id);
+      if (matched !== undefined) {
+        return matched;
+      }
+    }
+    if (sourcePath !== undefined) {
+      return this.codexDesktopThreadsByKey.get(sourcePath);
+    }
+    return undefined;
+  }
+
+  private restoreRuntimeState(): void {
+    if (this.runtimeStateStore === undefined) {
+      return;
+    }
+    const persisted = this.runtimeStateStore.loadFresh();
+    for (const [wsId, dismissedAt] of Object.entries(persisted.dismissedCompletedWorkspaces)) {
+      if (!Number.isFinite(dismissedAt)) continue;
+      const existing = this.dismissedCompletedWorkspaces.get(wsId);
+      if (existing === undefined || dismissedAt > existing) {
+        this.dismissedCompletedWorkspaces.set(wsId, dismissedAt);
+      }
+    }
+    this.restoredRuntimeSessions.clear();
+    for (const [sessionKey, entry] of Object.entries(persisted.sessions)) {
+      this.restoredRuntimeSessions.set(sessionKey, entry);
+      if (nonEmpty(entry.title) !== undefined && !this.sessionTitles.has(sessionKey)) {
+        this.sessionTitles.set(sessionKey, entry.title!);
+      }
+    }
+  }
+
+  private hydrateRecordMetadata(record: SessionRecord, lookupId?: string): void {
+    const idCandidates = [
+      ...(lookupId === undefined ? [] : [lookupId]),
+      record.sessionId,
+      ...record.aliases,
+    ];
+
+    if (record.terminal === undefined) {
+      for (const id of idCandidates) {
+        const restored = this.restoredRuntimeSessions.get(id);
+        if (restored?.terminal !== undefined) {
+          record.terminal = restored.terminal;
+          break;
+        }
+      }
+    }
+
+    const meta = this.lookupCodexDesktopThreadMeta(idCandidates, record.sourcePath);
+    if (meta !== undefined) {
+      if (nonEmpty(record.cwd) === undefined && nonEmpty(meta.cwd) !== undefined) {
+        record.cwd = meta.cwd!;
+        record.projectName = projectNameOf(meta.cwd!);
+      }
+      if (nonEmpty(meta.title) !== undefined && !this.sessionTitles.has(record.sessionId)) {
+        this.sessionTitles.set(record.sessionId, meta.title!);
+      }
+    }
+
+    if (record.terminal === undefined && record.sessionId.startsWith(CODEX_APP_SESSION_PREFIX)) {
+      record.terminal = CODEX_DESKTOP_TERMINAL_HINT;
+    }
+  }
+
+  private buildRuntimeStateSnapshot(): RuntimeStateInput {
+    const sessions: Record<string, PersistedRuntimeSessionEntry> = {};
+    for (const [key, entry] of this.restoredRuntimeSessions.entries()) {
+      sessions[key] = entry;
+    }
+    for (const record of this.records.values()) {
+      const title =
+        nonEmpty(this.sessionTitles.get(record.sessionId)) ??
+        nonEmpty(this.lookupCodexDesktopThreadMeta([record.sessionId, ...record.aliases], record.sourcePath)?.title);
+      const cwd = nonEmpty(record.cwd);
+      sessions[record.sessionId] = {
+        source: record.agentType,
+        lastActivityAt: record.lastActivityAt,
+        ...(record.terminal === undefined ? {} : { terminal: record.terminal }),
+        ...(title === undefined ? {} : { title }),
+        ...(cwd === undefined ? {} : { cwd }),
+      };
+    }
+    const dismissedCompletedWorkspaces: Record<string, number> = {};
+    for (const [wsId, ts] of this.dismissedCompletedWorkspaces.entries()) {
+      dismissedCompletedWorkspaces[wsId] = ts;
+    }
+    return {
+      version: 1,
+      savedAt: this.now(),
+      sessions,
+      dismissedCompletedWorkspaces,
+    };
+  }
+
+  private scheduleRuntimeStateSave(): void {
+    if (this.runtimeStateStore === undefined) {
+      return;
+    }
+    this.runtimeStateStore.scheduleSave(this.buildRuntimeStateSnapshot());
+  }
+
   // --- utils ---------------------------------------------------------------
+
+  private notifySessionSettled(wasBusy: boolean, record: SessionRecord): void {
+    if (!wasBusy || isBusyState(record.liveState)) {
+      return;
+    }
+    try {
+      this.options.onSessionSettled?.();
+    } catch (error) {
+      this.log(`onSessionSettled failed: ${errorMessage(error)}`);
+    }
+  }
 
   private now(): number {
     return this.options.now?.() ?? Date.now();

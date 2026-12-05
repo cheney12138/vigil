@@ -1,10 +1,26 @@
 import type {
+  ArtifactUninstallMode,
+  ArtifactUninstallResult,
+  AssetAiReview,
   AssetCandidate,
   AssetDecisionRequest,
   AssetDecisionResult,
+  AssetExportKind,
   FactEvent,
+  HarnessPlaybookId,
+  LegacyMigrationResult,
   LifecycleState,
+  LlmConfigSaveRequest,
+  LlmConfigSaveResult,
+  LlmConfigSnapshot,
+  LlmConfigTestRequest,
+  LlmConnectivityTestResult,
+  ManagedAgentSourceId,
+  ManagedArtifactCategory,
+  ManagedArtifactsSnapshot,
+  MulticaIssueContext,
   NotchPillState,
+  PlanStepItem,
   SessionProjection,
   StalledCommandDiagnosis,
   WorkspaceSummary,
@@ -14,11 +30,26 @@ import type {
 // Live Beacon Events (from lightweight agent extensions, e.g. Pi beacon)
 // ============================================================================
 
+export interface TerminalRoutingHint {
+  readonly termProgram?: string;
+  readonly termBundleId?: string;
+  readonly tty?: string;
+  readonly tmuxPane?: string;
+  readonly tmuxClientTty?: string;
+  readonly itermSessionId?: string;
+  readonly weztermPane?: string;
+  readonly kittyWindowId?: string;
+  readonly zellijPaneId?: string;
+  readonly cmuxSurfaceId?: string;
+  readonly hostPid?: number;
+}
+
 export type BeaconEventKind =
   | 'session_start'
   | 'user_prompt_submit'
   | 'tool_start'
   | 'tool_end'
+  | 'plan_updated'
   | 'ui_prompt_start'
   | 'ui_prompt_end'
   | 'compact_start'
@@ -42,6 +73,9 @@ export interface BeaconEvent {
   readonly isError?: boolean;
   readonly stopReason?: string;
   readonly promptMessage?: string;
+  readonly agentId?: string;
+  readonly terminal?: TerminalRoutingHint;
+  readonly planSteps?: readonly PlanStepItem[];
 }
 
 // ============================================================================
@@ -53,6 +87,8 @@ export interface ActiveToolStatus {
   readonly toolName: string;
   readonly startedAt: number;
   readonly detail?: string;
+  readonly requiresApprovalHint?: boolean;
+  readonly toolSummary?: string;
 }
 
 export interface LiveSessionSnapshot {
@@ -72,6 +108,8 @@ export interface LiveSessionSnapshot {
   readonly waitingPrompt?: string;
   /** Structured 4-layer diagnosis when a slow/runaway/hung command crosses its dynamic SLO. */
   readonly stalledDiagnosis?: StalledCommandDiagnosis;
+  readonly multicaIssue?: MulticaIssueContext;
+  readonly terminal?: TerminalRoutingHint;
   readonly projection: SessionProjection;
 }
 
@@ -130,6 +168,9 @@ export interface InteractionRequest {
   readonly toolName: string;
   readonly createdAt: number;
   readonly expiresAt: number;
+  readonly toolUseId?: string;
+  readonly agentId?: string;
+  readonly terminal?: TerminalRoutingHint;
   /** Populated when kind === 'permission'. */
   readonly command?: string;
   readonly reason?: string;
@@ -144,13 +185,387 @@ export interface InteractionAnswer {
   readonly skipped?: boolean;
 }
 
-export type InteractionAction = 'allow' | 'deny' | 'answer' | 'fallback_native';
+export type InteractionAction =
+  | 'allow'
+  | 'always_allow'
+  | 'deny'
+  | 'answer'
+  | 'fallback_native';
 
 export interface InteractionResponse {
   readonly requestId: string;
   readonly action: InteractionAction;
   readonly reason?: string;
   readonly answers?: readonly InteractionAnswer[];
+}
+
+// ============================================================================
+// Managed Agent Source Status & Runtime Controls (v1.0: Pi / AGY / Claude / Codex)
+// ============================================================================
+
+export type {
+  ManagedAgentSourceId,
+  HarnessPlaybookId,
+  ArtifactUninstallMode,
+  ArtifactUninstallResult,
+  LegacyMigrationResult,
+  ManagedArtifactCategory,
+  ManagedArtifactsSnapshot,
+  LlmActiveRoleView,
+  LlmApiFormat,
+  LlmAuthHeaderMode,
+  LlmConfigSaveRequest,
+  LlmConfigSaveResult,
+  LlmConfigSnapshot,
+  LlmConfigTestRequest,
+  LlmConnectivityTestResult,
+  LlmModelOption,
+  LlmProfileSource,
+  LlmProfileUpsertInput,
+  LlmProviderPresetId,
+  LlmProviderPresetSpec,
+  LlmProviderProfileView,
+  LlmRoleBinding,
+} from '../domain/types.js';
+
+export interface AgentSourceUsage {
+  /** 已跟踪的近期会话总数（含活跃与已结束）。 */
+  readonly trackedSessions: number;
+  /** 近期累计对话轮次。 */
+  readonly totalTurns: number;
+  /** 近期累计工具执行次数。 */
+  readonly totalActions: number;
+  /** 近期累计 Token 消耗（含输入、缓存读取与输出）。 */
+  readonly totalTokens: number;
+  /** 近期累计输出 Token。 */
+  readonly outputTokens: number;
+  /** 最近一次活跃时间戳（毫秒 epoch）。 */
+  readonly lastActivityAt?: number;
+  /** 最近一次观测到的模型名称。 */
+  readonly latestModel?: string;
+}
+
+export interface AgentSourceStatus {
+  readonly id: ManagedAgentSourceId;
+  /** True when live JSONL / transcript monitoring is enabled in Vigil (~/.agentpulse/sources.json). */
+  readonly monitoringEnabled: boolean;
+  /** True when the agent's local config/session directory or binary is detected on this machine. */
+  readonly detectedOnDisk: boolean;
+  /** Number of currently tracked live sessions belonging to this source. */
+  readonly activeSessionCount: number;
+  /** True when Vigil supports installing an optional Hook / Beacon extension for this source. */
+  readonly hookSupported: boolean;
+  /** True when Vigil's Hook / Beacon extension is currently installed in the agent's config. */
+  readonly hookInstalled: boolean;
+  /** Display path of the hook/extension config (e.g. ~/.claude/settings.json, ~/.codex/hooks.json). */
+  readonly hookConfigPath?: string;
+  /** True when Vigil provides a reversible Harness Efficacy Pack (stage checklist + disjoint parallel dispatch) for this agent. */
+  readonly harnessPackSupported?: boolean;
+  /** True when the fenced Vigil Harness Pack block is currently installed in this agent's global instruction file. */
+  readonly harnessPackInstalled?: boolean;
+  /** Display path of the global instruction file (e.g. ~/.claude/CLAUDE.md, ~/.codex/AGENTS.md). */
+  readonly harnessPackPath?: string;
+  /** 当前 Daemon 观测窗口内该数据源的聚合用量统计（会话数、轮次、Token 等）。 */
+  readonly usage?: AgentSourceUsage;
+}
+
+export type SourceControlOp =
+  | 'set_monitoring'
+  | 'install_hook'
+  | 'uninstall_hook'
+  | 'install_harness_pack'
+  | 'uninstall_harness_pack'
+  | 'set_harness_playbook';
+
+// HarnessPlaybookId re-exported from ../domain/types.js above
+
+export type RuntimeGuardrailHintKind = 'file_conflict' | 'trap_recall';
+
+export interface RuntimeGuardrailHint {
+  readonly kind: RuntimeGuardrailHintKind;
+  readonly message: string;
+}
+
+export interface SourceControlAction {
+  readonly sourceId: ManagedAgentSourceId;
+  readonly op: SourceControlOp;
+  readonly enabled?: boolean;
+  readonly playbookId?: HarnessPlaybookId;
+}
+
+export interface SourceControlResult {
+  readonly sourceId: ManagedAgentSourceId;
+  readonly op: SourceControlOp;
+  readonly ok: boolean;
+  readonly message?: string;
+}
+
+// ============================================================================
+// Foreground Host Focus State & Deferral Policy (Phase 4A)
+// ============================================================================
+
+export type ForegroundDeferralMode = 'all' | 'gui_only' | 'off';
+
+export interface ClientFocusState {
+  readonly frontmostBundleId?: string;
+  readonly frontmostAppName?: string;
+  readonly frontmostPid?: number;
+  /** Visible/mounted Antigravity conversation IDs observed via AXWebArea. */
+  readonly mountedAntigravitySessionIds?: readonly string[];
+  readonly deferralMode?: ForegroundDeferralMode;
+  readonly updatedAt?: number;
+}
+
+// ============================================================================
+// Harness Efficacy Workshop Snapshot (Phase 4B)
+// ============================================================================
+
+export type HarnessWorkshopStatus = 'idle' | 'analyzing' | 'ready' | 'error';
+
+export interface HarnessPlaybookAgentState {
+  readonly sourceId: ManagedAgentSourceId;
+  readonly enabled: boolean;
+  readonly targetPath: string;
+  readonly rulePreview: string;
+  readonly recommended?: boolean;
+  readonly recommendReason?: string;
+  readonly abStatus?: 'untracked' | 'insufficient_samples' | 'no_baseline' | 'evaluated';
+  readonly abVerdict?: string;
+  readonly abSampleProgress?: string;
+  readonly abComplianceRate?: number;
+  readonly abNetBenefitScore?: number;
+  readonly abRecommendation?: string;
+}
+
+export interface HarnessPlaybookCaseDto {
+  readonly id: string;
+  readonly agent: string;
+  readonly projectName: string;
+  readonly occurredAt: number;
+  readonly summary: string;
+  /** 互不依赖的文件分组（仅 basename，最多 4 组，用于直观展示 DAG 拆解结果） */
+  readonly fileGroups?: readonly (readonly string[])[];
+  /** 精简亮点标签，如 '3 路互不依赖' / '返工 2 次' / '耗时 8.2m' */
+  readonly highlightTag?: string;
+  /** 仅并行收益 >= 5s 时提供的人类可读节省时长文案，如 '预计可省 18.0s' */
+  readonly estimatedSavedLabel?: string;
+}
+
+export interface HarnessPlaybookItem {
+  readonly id: HarnessPlaybookId;
+  readonly title: string;
+  readonly subtitle: string;
+  readonly mechanism: string;
+  readonly evidenceSummary: string;
+  readonly evidenceReady: boolean;
+  readonly sampleProgress?: string;
+  readonly painPointHeadline?: string;
+  readonly whyRecommended?: string;
+  readonly cases?: readonly HarnessPlaybookCaseDto[];
+  readonly agents: readonly HarnessPlaybookAgentState[];
+}
+
+export interface HarnessCohortRowDto {
+  readonly agent: string;
+  readonly scale: 'S' | 'M' | 'L';
+  readonly sampleCount: number;
+  readonly planUsageRate: number;
+  readonly subagentUsageRate: number;
+  readonly parallelizableRate: number;
+  readonly medianSpeedup?: number;
+  readonly reworkRate: number;
+  readonly correctionRate: number;
+  readonly compactionRate: number;
+  readonly medianDurationPerFileMs: number;
+  readonly medianTokensPerFile?: number;
+  readonly verifiedPassRate?: number;
+}
+
+export type HarnessWorkshopInsightActionType =
+  | 'rollback_playbook'
+  | 'enable_small_task_guard';
+
+export interface HarnessWorkshopInsightDto {
+  readonly id: string;
+  readonly kind: string;
+  readonly scale: string;
+  readonly agent?: string;
+  readonly title: string;
+  readonly summary: string;
+  readonly severity: 'info' | 'positive' | 'warning';
+  readonly playbookId?: HarnessPlaybookId;
+  readonly actionType?: HarnessWorkshopInsightActionType;
+  readonly actionLabel?: string;
+}
+
+export interface HarnessWorkshopSnapshot {
+  readonly status: HarnessWorkshopStatus;
+  readonly days: number;
+  readonly minSamples: number;
+  readonly lastAnalyzedAt?: number;
+  readonly durationMs?: number;
+  readonly scannedSessions: number;
+  readonly totalEpisodes: number;
+  readonly mutatingEpisodes: number;
+  readonly scaleCounts: { readonly S: number; readonly M: number; readonly L: number };
+  readonly playbooks: readonly HarnessPlaybookItem[];
+  readonly recommendationCount?: number;
+  readonly matrix: readonly HarnessCohortRowDto[];
+  readonly insights: readonly HarnessWorkshopInsightDto[];
+  readonly errorMessage?: string;
+}
+
+// ============================================================================
+// Task Cost Audit Workshop Snapshot (Cost-Audit IPC)
+// ============================================================================
+
+export type CostAuditStatus = 'idle' | 'analyzing' | 'ready' | 'error';
+
+export type CostWasteKindDto =
+  | 'giant_tool_snowball'
+  | 'rework_trap_tax'
+  | 'subagent_redundancy'
+  | 'small_task_overkill'
+  | 'long_context_drag'
+  | 'cache_cliff';
+
+export type CostActionKindDto = 'enable_playbook' | 'distill_asset' | 'habit_tip';
+
+export interface CostWasteFindingDto {
+  readonly kind: CostWasteKindDto;
+  readonly severity: 'high' | 'medium';
+  readonly title: string;
+  readonly summary: string;
+  readonly wastedBurnTokens: number;
+  readonly amplifiedCacheTokens: number;
+  readonly evidenceTurnSeqs: readonly number[];
+  readonly highlightTool?: string;
+  readonly highlightTarget?: string;
+  readonly actionKind: CostActionKindDto;
+  readonly recommendedPlaybookId?: string;
+  readonly habitTip?: string;
+}
+
+export interface TaskSubagentNodeDto {
+  readonly id: string;
+  readonly sourceKind: 'child_session' | 'meta_run';
+  readonly agent: string;
+  readonly model?: string;
+  readonly turns: number;
+  readonly burnInput: number;
+  readonly burnOutput: number;
+  readonly cacheRead: number;
+  readonly cacheWrite: number;
+  readonly costUsd?: number;
+  readonly exitCode?: number;
+  readonly failed: boolean;
+  readonly duplicateReadFiles: readonly string[];
+  readonly startedAt: number;
+  readonly durationMs: number;
+}
+
+export interface TaskTurnPointDto {
+  readonly seq: number;
+  readonly timestamp: number;
+  readonly model?: string;
+  readonly burnInput: number;
+  readonly burnOutput: number;
+  readonly cacheRead: number;
+  readonly cacheWrite: number;
+  readonly contextSize: number;
+  readonly contextDelta: number;
+  readonly toolNames: readonly string[];
+  readonly toolResultBytes: number;
+  readonly flags: readonly CostWasteKindDto[];
+  readonly note?: string;
+}
+
+export interface TaskCostUnitDto {
+  readonly taskId: string;
+  readonly sessionId: string;
+  readonly agent: string;
+  readonly projectKey?: string;
+  readonly intentTitle: string;
+  readonly startedAt: number;
+  readonly endedAt: number;
+  readonly durationMs: number;
+  readonly scale: 'read_only' | 'S' | 'M' | 'L';
+  readonly mutatedFiles: number;
+  readonly verifiedPass: boolean;
+  readonly turnCount: number;
+  readonly mainBurnInput: number;
+  readonly mainBurnOutput: number;
+  readonly mainCacheRead: number;
+  readonly mainCacheWrite: number;
+  readonly totalBurnInput: number;
+  readonly totalBurnOutput: number;
+  readonly totalCacheRead: number;
+  readonly totalCacheWrite: number;
+  readonly costUsd?: number;
+  readonly subagents: readonly TaskSubagentNodeDto[];
+  readonly subagentBurnTokens: number;
+  readonly failedSubagentCount: number;
+  readonly duplicateReadCount: number;
+  readonly estimatedWastedBurnTokens: number;
+  readonly wasteRatio: number;
+  readonly findings: readonly CostWasteFindingDto[];
+  readonly topTools: readonly {
+    readonly tool: string;
+    readonly calls: number;
+    readonly avgBurnPerCall: number;
+    readonly totalResultBytes: number;
+  }[];
+  readonly turnTimeline: readonly TaskTurnPointDto[];
+}
+
+export interface BehaviorInsightCardDto {
+  readonly id: string;
+  readonly kind: CostWasteKindDto;
+  readonly severity: 'high' | 'medium';
+  readonly title: string;
+  readonly evidence: string;
+  readonly suggestion: string;
+  readonly affectedTaskCount: number;
+  readonly estimatedSaveableBurnTokens: number;
+  readonly actionKind: CostActionKindDto;
+  readonly recommendedPlaybookId?: string;
+  readonly sampleTaskIds: readonly string[];
+}
+
+export interface CostAuditAgentRowDto {
+  readonly agent: string;
+  readonly taskCount: number;
+  readonly subagentCallCount: number;
+  readonly burnInput: number;
+  readonly burnOutput: number;
+  readonly cacheRead: number;
+  readonly cacheWrite: number;
+  readonly estimatedWastedBurnTokens: number;
+}
+
+export interface CostAuditTotalsDto {
+  readonly taskCount: number;
+  readonly sessionCount: number;
+  readonly subagentCallCount: number;
+  readonly burnInput: number;
+  readonly burnOutput: number;
+  readonly cacheRead: number;
+  readonly cacheWrite: number;
+  readonly subagentBurnTokens: number;
+  readonly estimatedWastedBurnTokens: number;
+  readonly wasteRatio: number;
+  readonly costUsd?: number;
+}
+
+export interface CostAuditSnapshot {
+  readonly status: CostAuditStatus;
+  readonly days: number;
+  readonly updatedAt: number;
+  readonly totals: CostAuditTotalsDto;
+  readonly byAgent: readonly CostAuditAgentRowDto[];
+  readonly behaviorInsights: readonly BehaviorInsightCardDto[];
+  readonly topTasks: readonly TaskCostUnitDto[];
+  readonly errorMessage?: string;
 }
 
 // ============================================================================
@@ -179,6 +594,68 @@ export type IpcClientMessage =
   | {
       readonly type: 'asset_decision';
       readonly decision: AssetDecisionRequest;
+    }
+  | {
+      readonly type: 'asset_ai_review';
+      readonly candidateId: string;
+      readonly force?: boolean;
+    }
+  | {
+      readonly type: 'asset_ai_refine';
+      readonly candidateId: string;
+      readonly instruction: string;
+      readonly currentTitle?: string;
+      readonly currentDraft?: string;
+      readonly currentExportKind?: AssetExportKind;
+    }
+  | {
+      readonly type: 'source_control';
+      readonly control: SourceControlAction;
+    }
+  | {
+      readonly type: 'client_focus_state';
+      readonly state: ClientFocusState;
+    }
+  | {
+      readonly type: 'harness_workshop_refresh';
+      readonly days?: number;
+    }
+  | {
+      readonly type: 'cost_audit_refresh';
+      readonly days?: number;
+      readonly sync?: boolean;
+    }
+  | {
+      readonly type: 'workspace_display_config';
+      readonly idleRetentionMinutes?: number;
+      readonly maxWorkspaces?: number;
+    }
+  | {
+      readonly type: 'clear_completed_workspaces';
+    }
+  | {
+      readonly type: 'runtime_guardrail_config';
+      readonly enabled?: boolean;
+      readonly dangerousCommandGuardEnabled?: boolean;
+    }
+  | { readonly type: 'managed_artifacts_refresh' }
+  | {
+      readonly type: 'managed_artifacts_uninstall';
+      readonly artifactId?: string;
+      readonly category?: ManagedArtifactCategory;
+      readonly mode?: ArtifactUninstallMode;
+    }
+  | { readonly type: 'managed_artifacts_migrate' }
+  | { readonly type: 'llm_config_refresh' }
+  | {
+      readonly type: 'llm_config_save';
+      readonly requestId: string;
+      readonly config: LlmConfigSaveRequest;
+    }
+  | {
+      readonly type: 'llm_config_test';
+      readonly requestId: string;
+      readonly target: LlmConfigTestRequest;
     };
 
 export type IpcServerMessage =
@@ -190,6 +667,10 @@ export type IpcServerMessage =
       readonly llmUsage?: LlmUsageSummary;
       readonly pendingInteractions?: readonly InteractionRequest[];
       readonly assetCandidates?: readonly AssetCandidate[];
+      readonly agentSources?: readonly AgentSourceStatus[];
+      readonly harnessWorkshop?: HarnessWorkshopSnapshot;
+      readonly managedArtifacts?: ManagedArtifactsSnapshot;
+      readonly llmConfig?: LlmConfigSnapshot;
       readonly ts: number;
     }
   | {
@@ -230,10 +711,59 @@ export type IpcServerMessage =
       readonly ts: number;
     }
   | {
+      readonly type: 'asset_ai_review_result';
+      readonly candidateId: string;
+      readonly ok: boolean;
+      readonly review?: AssetAiReview;
+      readonly error?: string;
+      readonly ts: number;
+    }
+  | {
+      readonly type: 'agent_sources_update';
+      readonly agentSources: readonly AgentSourceStatus[];
+      readonly lastResult?: SourceControlResult;
+      readonly ts: number;
+    }
+  | {
+      readonly type: 'harness_workshop_update';
+      readonly workshop: HarnessWorkshopSnapshot;
+      readonly ts: number;
+    }
+  | {
+      readonly type: 'cost_audit_snapshot';
+      readonly snapshot: CostAuditSnapshot;
+      readonly ts?: number;
+    }
+  | {
+      readonly type: 'managed_artifacts_update';
+      readonly snapshot: ManagedArtifactsSnapshot;
+      readonly lastActionMessage?: string;
+      readonly lastActionOk?: boolean;
+      readonly ts: number;
+    }
+  | {
+      readonly type: 'llm_config_snapshot';
+      readonly snapshot: LlmConfigSnapshot;
+      readonly ts: number;
+    }
+  | {
+      readonly type: 'llm_config_save_result';
+      readonly requestId: string;
+      readonly result: LlmConfigSaveResult;
+      readonly ts: number;
+    }
+  | {
+      readonly type: 'llm_config_test_result';
+      readonly requestId: string;
+      readonly result: LlmConnectivityTestResult;
+      readonly ts: number;
+    }
+  | {
       readonly type: 'ack';
       readonly requestType: string;
       readonly ok: boolean;
       readonly detail?: string;
+      readonly runtimeHint?: RuntimeGuardrailHint;
       readonly ts: number;
     }
   | {
@@ -266,6 +796,17 @@ export interface LiveIngestionPort {
   stop(): Promise<void>;
 }
 
+export interface MulticaIssueLookupInput {
+  readonly cwd: string;
+  readonly workspaceId?: string;
+  readonly taskShortId?: string;
+  readonly issueId?: string;
+}
+
+export interface MulticaIssueResolverPort {
+  resolveIssueContext(input: MulticaIssueLookupInput): Promise<MulticaIssueContext | undefined>;
+}
+
 export interface IpcServerHandlers {
   readonly getSnapshot: () => readonly LiveSessionSnapshot[];
   readonly getWorkspaces?: () => readonly WorkspaceSummary[];
@@ -273,9 +814,49 @@ export interface IpcServerHandlers {
   readonly getUsageSummary?: () => LlmUsageSummary | undefined;
   readonly getPendingInteractions?: () => readonly InteractionRequest[];
   readonly getAssetCandidates?: () => readonly AssetCandidate[];
-  readonly onBeacon: (event: BeaconEvent) => void;
+  readonly getAgentSources?: () => readonly AgentSourceStatus[];
+  readonly getHarnessWorkshop?: () => HarnessWorkshopSnapshot | undefined;
+  readonly getCostAuditSnapshot?: () => CostAuditSnapshot | undefined;
+  readonly getManagedArtifacts?: () => ManagedArtifactsSnapshot | undefined;
+  readonly getLlmConfig?: () => LlmConfigSnapshot | undefined;
+  readonly onBeacon: (event: BeaconEvent) => RuntimeGuardrailHint | undefined | void;
   readonly onRequestDiagnose?: (sessionId: string, episodeId?: string, turnId?: string) => Promise<void>;
   readonly onAssetDecision?: (decision: AssetDecisionRequest) => Promise<AssetDecisionResult> | AssetDecisionResult;
+  readonly onAssetAiReview?: (req: {
+    readonly candidateId: string;
+    readonly force?: boolean;
+  }) => Promise<{ readonly ok: boolean; readonly review?: AssetAiReview; readonly error?: string }>;
+  readonly onAssetAiRefine?: (req: {
+    readonly candidateId: string;
+    readonly instruction: string;
+    readonly currentTitle?: string;
+    readonly currentDraft?: string;
+    readonly currentExportKind?: AssetExportKind;
+  }) => Promise<{ readonly ok: boolean; readonly review?: AssetAiReview; readonly error?: string }>;
+  readonly onSourceControl?: (control: SourceControlAction) => Promise<SourceControlResult> | SourceControlResult;
+  readonly onClientFocusState?: (state: ClientFocusState) => void;
+  readonly onHarnessWorkshopRefresh?: (options?: { readonly days?: number }) => Promise<void> | void;
+  readonly onCostAuditRefresh?: (days?: number, sync?: boolean) => void | Promise<void>;
+  readonly onClientSubscribed?: () => void;
+  readonly onWorkspaceDisplayConfig?: (config: {
+    readonly idleRetentionMinutes?: number;
+    readonly maxWorkspaces?: number;
+  }) => void;
+  readonly onClearCompletedWorkspaces?: () => void;
+  readonly onRuntimeGuardrailConfig?: (enabled: boolean) => void;
+  readonly onDangerousCommandGuardConfig?: (enabled: boolean) => void;
+  readonly onManagedArtifactsRefresh?: () => Promise<void> | void;
+  readonly onManagedArtifactsUninstall?: (req: {
+    readonly artifactId?: string;
+    readonly category?: ManagedArtifactCategory;
+    readonly mode?: ArtifactUninstallMode;
+  }) => Promise<ArtifactUninstallResult>;
+  readonly onManagedArtifactsMigrate?: () => Promise<LegacyMigrationResult>;
+  readonly onLlmConfigRefresh?: () => Promise<LlmConfigSnapshot> | LlmConfigSnapshot;
+  readonly onLlmConfigSave?: (
+    req: LlmConfigSaveRequest,
+  ) => Promise<LlmConfigSaveResult> | LlmConfigSaveResult;
+  readonly onLlmConfigTest?: (req: LlmConfigTestRequest) => Promise<LlmConnectivityTestResult>;
   /**
    * Called when a hook/extension opens a blocking interaction_request.
    * Resolves with the user's InteractionResponse (or `fallback_native` on timeout/no-UI).

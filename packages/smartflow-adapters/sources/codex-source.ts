@@ -6,8 +6,10 @@
  * - event_msg (user_message / agent_message / token_count)
  * - response_item (function_call / custom_tool_call 与 *_output 按 call_id 配对)
  */
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import {
   emptyTokenAmount,
   type AgentKind,
@@ -35,6 +37,7 @@ import {
 
 export interface CodexSourceOptions {
   sessionsDir?: string;
+  codexRoot?: string;
 }
 
 interface CodexTokenUsage {
@@ -45,21 +48,112 @@ interface CodexTokenUsage {
   reasoning_output_tokens?: number;
 }
 
+function nonEmptyCodexStr(v: unknown): string | undefined {
+  if (typeof v !== "string") return undefined;
+  const trimmed = v.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function toFiniteNonNeg(v: unknown): number {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0;
+}
+
 function toCodexTokens(u?: CodexTokenUsage): TokenAmount {
   if (!u) return emptyTokenAmount();
+  const rawInput = toFiniteNonNeg(u.input_tokens);
+  const cachedInput = toFiniteNonNeg(u.cached_input_tokens);
   return {
     burn: {
-      input: u.input_tokens ?? 0,
-      output: u.output_tokens ?? 0,
+      input: Math.max(0, rawInput - cachedInput),
+      output: toFiniteNonNeg(u.output_tokens),
       ...(u.reasoning_output_tokens != null
-        ? { reasoning: u.reasoning_output_tokens }
+        ? { reasoning: toFiniteNonNeg(u.reasoning_output_tokens) }
         : {}),
     },
     cache: {
-      read: u.cached_input_tokens ?? 0,
-      write: u.cache_write_input_tokens ?? 0,
+      read: cachedInput,
+      write: toFiniteNonNeg(u.cache_write_input_tokens),
     },
   };
+}
+
+function extractCodexSubagentMeta(payload: Record<string, unknown>): {
+  parentThreadId?: string;
+  subagentType?: string;
+} {
+  const sourceObj =
+    payload.source && typeof payload.source === "object" && !Array.isArray(payload.source)
+      ? (payload.source as Record<string, unknown>)
+      : undefined;
+  const subagentRaw = sourceObj?.subagent;
+  const subagentObj =
+    subagentRaw && typeof subagentRaw === "object" && !Array.isArray(subagentRaw)
+      ? (subagentRaw as Record<string, unknown>)
+      : undefined;
+  const threadSpawn =
+    subagentObj?.thread_spawn &&
+    typeof subagentObj.thread_spawn === "object" &&
+    !Array.isArray(subagentObj.thread_spawn)
+      ? (subagentObj.thread_spawn as Record<string, unknown>)
+      : undefined;
+
+  const parentThreadId =
+    nonEmptyCodexStr(threadSpawn?.parent_thread_id) ??
+    nonEmptyCodexStr(subagentObj?.parent_thread_id) ??
+    nonEmptyCodexStr(sourceObj?.parent_thread_id) ??
+    nonEmptyCodexStr(payload.parent_thread_id) ??
+    nonEmptyCodexStr(payload.parentThreadId) ??
+    nonEmptyCodexStr(payload.parent_session_id);
+
+  const subagentType =
+    nonEmptyCodexStr(threadSpawn?.subagent_type) ??
+    nonEmptyCodexStr(threadSpawn?.agent_role) ??
+    nonEmptyCodexStr(threadSpawn?.nickname) ??
+    nonEmptyCodexStr(subagentObj?.subagent_type) ??
+    nonEmptyCodexStr(subagentObj?.agent_role) ??
+    nonEmptyCodexStr(subagentObj?.nickname) ??
+    nonEmptyCodexStr(payload.subagent_type) ??
+    nonEmptyCodexStr(payload.agent_role) ??
+    nonEmptyCodexStr(payload.agent_nickname) ??
+    (typeof subagentRaw === "string" ? nonEmptyCodexStr(subagentRaw) : undefined);
+
+  return {
+    parentThreadId,
+    subagentType: subagentType ?? (parentThreadId ? "subagent" : undefined),
+  };
+}
+
+function resolveLatestCodexStateDb(codexRoot: string): string | undefined {
+  if (!existsSync(codexRoot)) return undefined;
+  let entries: string[];
+  try {
+    entries = readdirSync(codexRoot);
+  } catch {
+    return undefined;
+  }
+  const candidates: Array<{ filePath: string; version: number; mtimeMs: number }> = [];
+  for (const name of entries) {
+    if (!/^state_.*\.sqlite$/u.test(name)) continue;
+    const fullPath = join(codexRoot, name);
+    try {
+      const st = statSync(fullPath);
+      if (!st.isFile()) continue;
+      const m = /^state_(\d+)\.sqlite$/u.exec(name);
+      const version = m?.[1] ? Number(m[1]) : -1;
+      candidates.push({
+        filePath: fullPath,
+        version: Number.isFinite(version) ? version : -1,
+        mtimeMs: st.mtimeMs,
+      });
+    } catch {
+      // ignore unreadable files
+    }
+  }
+  if (candidates.length === 0) return undefined;
+  candidates.sort((a, b) =>
+    a.version !== b.version ? b.version - a.version : b.mtimeMs - a.mtimeMs,
+  );
+  return candidates[0]?.filePath;
 }
 
 function parseCodexToolOutput(rawOutput: unknown): {
@@ -110,9 +204,48 @@ function parseCodexToolOutput(rawOutput: unknown): {
 export class CodexTraceSource implements TraceSource {
   readonly agent: AgentKind = "codex";
   private readonly sessionsDir: string;
+  private readonly codexRoot: string;
+  private spawnEdgesCache: Map<string, string> | null = null;
 
   constructor(options: CodexSourceOptions = {}) {
     this.sessionsDir = options.sessionsDir ?? join(homedir(), ".codex", "sessions");
+    this.codexRoot =
+      options.codexRoot ??
+      (options.sessionsDir ? dirname(options.sessionsDir) : join(homedir(), ".codex"));
+  }
+
+  private loadThreadSpawnEdges(): Map<string, string> {
+    if (this.spawnEdgesCache) return this.spawnEdgesCache;
+    const edges = new Map<string, string>();
+    const dbPath = resolveLatestCodexStateDb(this.codexRoot);
+    if (!dbPath) {
+      this.spawnEdgesCache = edges;
+      return edges;
+    }
+    let db: DatabaseSync | undefined;
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true });
+      const rows = db
+        .prepare(`SELECT child_thread_id, parent_thread_id FROM thread_spawn_edges`)
+        .all() as Array<Record<string, unknown>>;
+      for (const row of rows) {
+        const child = nonEmptyCodexStr(row.child_thread_id);
+        const parent = nonEmptyCodexStr(row.parent_thread_id);
+        if (child && parent) {
+          edges.set(child, parent);
+        }
+      }
+    } catch {
+      // fail-open: ignore missing table, locked db, or schema drift
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // ignore close failure
+      }
+    }
+    this.spawnEdgesCache = edges;
+    return edges;
   }
 
   async discoverFiles(lookbackSinceMs?: number): Promise<SourceFileEntry[]> {
@@ -144,12 +277,15 @@ export class CodexTraceSource implements TraceSource {
     let projectKey = resume?.projectKey;
     let gitBranch: string | undefined;
     let title: string | undefined;
+    let parentSessionId: string | undefined;
+    let subagentType: string | undefined;
     let startedAt: number | undefined;
     let lastActiveAt = 0;
 
     let turnSeq = resume?.nextTurnSeq ?? 0;
     let invSeq = resume?.nextInvocationSeq ?? 0;
     let currentModel = resume?.lastModel;
+    let prevTotalUsage: CodexTokenUsage | undefined;
 
     const turns: TraceTurn[] = [];
     const invocations: ToolInvocation[] = [];
@@ -213,6 +349,15 @@ export class CodexTraceSource implements TraceSource {
         const git = payload.git as Record<string, unknown> | undefined;
         if (typeof git?.branch === "string") gitBranch = git.branch;
         if (typeof payload.model === "string") currentModel = payload.model;
+        const subMeta = extractCodexSubagentMeta(payload);
+        if (subMeta.parentThreadId) {
+          parentSessionId = subMeta.parentThreadId.startsWith("codex:")
+            ? subMeta.parentThreadId
+            : `codex:${subMeta.parentThreadId}`;
+        }
+        if (subMeta.subagentType) {
+          subagentType = subMeta.subagentType;
+        }
         startedAt = parseTimestamp(payload.timestamp, ts);
         continue;
       }
@@ -275,15 +420,65 @@ export class CodexTraceSource implements TraceSource {
         if (pType === "token_count") {
           const info = payload.info as Record<string, unknown> | undefined;
           const lastUsage = info?.last_token_usage as CodexTokenUsage | undefined;
+          const totalUsage = info?.total_token_usage as CodexTokenUsage | undefined;
+          let tok: TokenAmount | undefined;
+
           if (lastUsage) {
-            const tok = toCodexTokens(lastUsage);
+            tok = toCodexTokens(lastUsage);
+            if (totalUsage) {
+              prevTotalUsage = totalUsage;
+            }
+          } else if (totalUsage) {
+            const delta: CodexTokenUsage = {
+              input_tokens: Math.max(
+                0,
+                toFiniteNonNeg(totalUsage.input_tokens) -
+                  toFiniteNonNeg(prevTotalUsage?.input_tokens),
+              ),
+              cached_input_tokens: Math.max(
+                0,
+                toFiniteNonNeg(totalUsage.cached_input_tokens) -
+                  toFiniteNonNeg(prevTotalUsage?.cached_input_tokens),
+              ),
+              cache_write_input_tokens: Math.max(
+                0,
+                toFiniteNonNeg(totalUsage.cache_write_input_tokens) -
+                  toFiniteNonNeg(prevTotalUsage?.cache_write_input_tokens),
+              ),
+              output_tokens: Math.max(
+                0,
+                toFiniteNonNeg(totalUsage.output_tokens) -
+                  toFiniteNonNeg(prevTotalUsage?.output_tokens),
+              ),
+              ...(totalUsage.reasoning_output_tokens != null
+                ? {
+                    reasoning_output_tokens: Math.max(
+                      0,
+                      toFiniteNonNeg(totalUsage.reasoning_output_tokens) -
+                        toFiniteNonNeg(prevTotalUsage?.reasoning_output_tokens),
+                    ),
+                  }
+                : {}),
+            };
+            prevTotalUsage = totalUsage;
+            tok = toCodexTokens(delta);
+          }
+
+          if (tok) {
+            const hasNonZero =
+              tok.burn.input > 0 ||
+              tok.burn.output > 0 ||
+              tok.cache.read > 0 ||
+              tok.cache.write > 0;
             if (
               lastAssistantTurn &&
               lastAssistantTurn.tokens.burn.input === 0 &&
-              lastAssistantTurn.tokens.burn.output === 0
+              lastAssistantTurn.tokens.burn.output === 0 &&
+              lastAssistantTurn.tokens.cache.read === 0 &&
+              lastAssistantTurn.tokens.cache.write === 0
             ) {
               lastAssistantTurn.tokens = tok;
-            } else {
+            } else if (hasNonZero) {
               const seq = turnSeq++;
               turns.push({
                 turnId: `${sessionId}:usage_${seq}`,
@@ -370,6 +565,7 @@ export class CodexTraceSource implements TraceSource {
           const callId = String(payload.call_id ?? "");
           if (!callId) continue;
           const parsed = parseCodexToolOutput(payload.output);
+          const resultBytes = Buffer.byteLength(parsed.text, "utf8");
           const pending = pendingByCallId.get(callId);
           if (pending) {
             closeToolInvocation(pending, {
@@ -377,6 +573,7 @@ export class CodexTraceSource implements TraceSource {
               isError: parsed.isError,
               exitCode: parsed.exitCode,
               errorText: parsed.isError ? parsed.text : undefined,
+              resultBytes,
             });
             pendingByCallId.delete(callId);
           } else {
@@ -389,10 +586,21 @@ export class CodexTraceSource implements TraceSource {
               errorSnippet: parsed.isError
                 ? capString(parsed.text.trim(), 1024)
                 : undefined,
+              resultBytes,
             });
           }
           continue;
         }
+      }
+    }
+
+    if (!parentSessionId) {
+      const edgeParent = this.loadThreadSpawnEdges().get(rawSessionId);
+      if (edgeParent) {
+        parentSessionId = edgeParent.startsWith("codex:")
+          ? edgeParent
+          : `codex:${edgeParent}`;
+        subagentType = subagentType ?? "subagent";
       }
     }
 
@@ -405,6 +613,8 @@ export class CodexTraceSource implements TraceSource {
         projectKey,
         gitBranch,
         title,
+        parentSessionId,
+        subagentType,
         startedAt: startedAt ?? (lastActiveAt || entry.mtimeMs),
         lastActiveAt: lastActiveAt || entry.mtimeMs,
       },

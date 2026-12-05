@@ -11,6 +11,8 @@ import {
   AntigravityTranscriptParser,
   cleanAgyUserContent,
   decodeAgyArgValue,
+  extractSubagentKillSignal,
+  isOutsideWorkspaceApprovalTarget,
   parseAntigravityTranscript,
 } from '../src/adapters/antigravity/parser.js';
 import {
@@ -416,6 +418,48 @@ describe('收尾 assistant_note', () => {
     expect(note?.kind === 'assistant_note' ? note.model : undefined).toBe('gemini-4-neon-high');
   });
 
+  it('PLANNER_RESPONSE 的 input_tokens + cache_read_tokens + output_tokens 汇总到 AssistantNoteFact.totalTokens / outputTokens', () => {
+    const { events } = parse([
+      userInput('统计 token 用量'),
+      planner(1, [{ name: 'read_file', args: agyArgs([['Path', '/Users/dev/proj/a.ts']]) }], {
+        content: '先读取文件。',
+        model: 'gemini-4-pro',
+        input_tokens: 1200,
+        cache_read_tokens: 3400,
+        output_tokens: 150,
+      }),
+      generic(2, 'file content'),
+      planner(3, [], {
+        content: '读取完成。',
+        model: 'gemini-4-pro',
+        input_tokens: 500,
+        cache_read_tokens: 4000,
+        output_tokens: 80,
+      }),
+      planner(4, [], {
+        status: 'ERROR',
+        content: '流式中断',
+        error: 'stream interrupted',
+        model: 'gemini-4-pro',
+        input_tokens: 100,
+        cache_read_tokens: 200,
+        output_tokens: 20,
+      }),
+    ]);
+
+    const notes = events.filter(
+      (event): event is AssistantNoteFact => event.kind === 'assistant_note',
+    );
+    expect(notes).toHaveLength(3);
+    expect(notes[0]?.totalTokens).toBe(4750);
+    expect(notes[0]?.outputTokens).toBe(150);
+    expect(notes[1]?.totalTokens).toBe(4580);
+    expect(notes[1]?.outputTokens).toBe(80);
+    expect(notes[2]?.stopReason).toBe('error');
+    expect(notes[2]?.totalTokens).toBe(320);
+    expect(notes[2]?.outputTokens).toBe(20);
+  });
+
   it('CHECKPOINT 发 compaction 事实', () => {
     const { events } = parse([
       {
@@ -777,12 +821,14 @@ describe('AntigravityLiveTailer', () => {
     await tailer.stop();
   });
 
-  it('buildSessionMeta 与 AntigravityLiveTailer 透传 parentConversationId 为 session_meta.parentSession', async () => {
+  it('buildSessionMeta 与 AntigravityLiveTailer 透传 parentConversationId 为 session_meta.parentSession 并按 title 透传 subagentType', async () => {
     const parser = new AntigravityTranscriptParser({ sessionId: 'child-conv', cwd: CWD });
-    const metaWithParent = parser.buildSessionMeta(1_700_000_000_000, CWD, 'parent-conv');
+    const metaWithParent = parser.buildSessionMeta(1_700_000_000_000, CWD, 'parent-conv', 'Codebase Researcher');
     expect(metaWithParent.parentSession).toBe('parent-conv');
-    const metaWithoutParent = parser.buildSessionMeta(1_700_000_000_000, CWD, '');
+    expect(metaWithParent.subagentType).toBe('Codebase Researcher');
+    const metaWithoutParent = parser.buildSessionMeta(1_700_000_000_000, CWD, '', '   ');
     expect(metaWithoutParent.parentSession).toBeUndefined();
+    expect(metaWithoutParent.subagentType).toBeUndefined();
 
     const childConv = 'conv-child-hydro';
     const childTemp = await makeTempAgy(childConv);
@@ -819,8 +865,9 @@ describe('AntigravityLiveTailer', () => {
     expect(batches).toHaveLength(1);
     const firstMeta = batches[0]!.events.find((e) => e.kind === 'session_meta');
     expect(firstMeta?.kind === 'session_meta' ? firstMeta.parentSession : undefined).toBeUndefined();
+    expect(firstMeta?.kind === 'session_meta' ? firstMeta.subagentType : undefined).toBeUndefined();
 
-    // 后续 DB 中补全了 parent_conversation_id → 增量补发 session_meta.parentSession
+    // 后续 DB 中补全了 parent_conversation_id → 增量补发 session_meta.parentSession 与 subagentType
     const dbUpdate = new DatabaseSync(childTemp.dbPath);
     dbUpdate
       .prepare(`UPDATE conversation_summaries SET parent_conversation_id = ? WHERE conversation_id = ?`)
@@ -833,6 +880,23 @@ describe('AntigravityLiveTailer', () => {
     const updatedMeta = batches[1]!.events.find((e) => e.kind === 'session_meta');
     expect(updatedMeta?.kind === 'session_meta' ? updatedMeta.parentSession : undefined).toBe(
       'conv-parent-main',
+    );
+    expect(updatedMeta?.kind === 'session_meta' ? updatedMeta.subagentType : undefined).toBe(
+      'Hydrogen 子任务',
+    );
+
+    // 后续 DB 中更新了更具体的 title → 再次补发 session_meta.subagentType
+    const dbRename = new DatabaseSync(childTemp.dbPath);
+    dbRename
+      .prepare(`UPDATE conversation_summaries SET title = ? WHERE conversation_id = ?`)
+      .run('macOS Harness Workshop 增量优化', childConv);
+    dbRename.close();
+
+    await tailer.pollOnce();
+    expect(batches).toHaveLength(3);
+    const renamedMeta = batches[2]!.events.find((e) => e.kind === 'session_meta');
+    expect(renamedMeta?.kind === 'session_meta' ? renamedMeta.subagentType : undefined).toBe(
+      'macOS Harness Workshop 增量优化',
     );
     await tailer.stop();
   });
@@ -1548,5 +1612,771 @@ describe('v1.0 长任务 0-Token 进度透视（Antigravity 解析 + 投影闭�
 
     const results = finished(events);
     expect(results[1]?.diffLines).toBe(180);
+  });
+
+  it('解析 ERROR_MESSAGE 连续重试 EOF 停机为网络波动中断且 retryable=true，并在后续恢复时自动清除', () => {
+    const errorRows: Json[] = [
+      userInput('修复构建脚本', 'USER_EXPLICIT', 1000),
+      ...Array.from({ length: 7 }, (_, i) => ({
+        step_index: 1001 + i,
+        source: 'SYSTEM',
+        type: 'ERROR_MESSAGE',
+        status: 'DONE',
+        created_at: `2026-01-01T10:00:0${i + 1}Z`,
+        error: `API error (attempt ${i + 1}): request failed: Post "https://api.example.com": EOF`,
+      })),
+    ];
+
+    const stopped = parse(errorRows);
+    const errNotes = stopped.events.filter(
+      (event): event is AssistantNoteFact =>
+        event.kind === 'assistant_note' && event.stopReason === 'error',
+    );
+    expect(errNotes).toHaveLength(7);
+    expect(errNotes[6]?.errorMessage).toContain('API error (attempt 7)');
+    expect(errNotes[6]?.errorMessage).toContain('EOF');
+
+    const engine = new SessionEngine();
+    engine.append({
+      kind: 'session_meta',
+      id: `${CONV}:meta-err`,
+      parentId: null,
+      ts: Date.parse(TS),
+      sessionId: CONV,
+      cwd: CWD,
+      agentType: 'antigravity',
+    });
+    engine.appendAll(stopped.events);
+
+    const stoppedProj = engine.getProjection();
+    expect(stoppedProj.lifecycleState).toBe('aborted');
+    expect(stoppedProj.turns[0]?.stopAttribution?.kind).toBe('llm_api_error');
+    expect(stoppedProj.turns[0]?.stopAttribution?.label).toBe('网络波动中断');
+    expect(stoppedProj.turns[0]?.stopAttribution?.retryable).toBe(true);
+
+    // 紧跟一条正常 PLANNER_RESPONSE 恢复 → stopAttribution 应自动清除为 undefined
+    const recovered = parse([
+      ...errorRows,
+      planner(1008, [], {
+        created_at: '2026-01-01T10:00:10Z',
+        content: '已重新连接并完成构建脚本修复。',
+      }),
+    ]);
+
+    const recoveredEngine = new SessionEngine();
+    recoveredEngine.append({
+      kind: 'session_meta',
+      id: `${CONV}:meta-rec`,
+      parentId: null,
+      ts: Date.parse(TS),
+      sessionId: CONV,
+      cwd: CWD,
+      agentType: 'antigravity',
+    });
+    recoveredEngine.appendAll(recovered.events);
+
+    const recoveredProj = recoveredEngine.getProjection();
+    expect(recoveredProj.lifecycleState).toBe('idle');
+    expect(recoveredProj.turns[0]?.stopAttribution).toBeUndefined();
+  });
+
+  it('解析 status=ERROR 的 PLANNER_RESPONSE 且不把半截 tool_calls 推入队列', () => {
+    const { events, parser } = parse([
+      userInput('检查文件', 'USER_EXPLICIT', 10),
+      {
+        step_index: 12,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'ERROR',
+        created_at: '2026-01-01T10:00:05Z',
+        model: 'gemini-4',
+        thinking: '正在分析',
+        content: '正在读取',
+        error: 'stream reading error: unexpected EOF',
+        tool_calls: [
+          { name: 'read_file', args: agyArgs([['Path', `${CWD}/src/a.ts`]]) },
+        ],
+      },
+    ]);
+
+    expect(started(events)).toHaveLength(0);
+    expect(parser.pendingToolCount).toBe(0);
+
+    const notes = events.filter(
+      (event): event is AssistantNoteFact => event.kind === 'assistant_note',
+    );
+    expect(notes).toHaveLength(1);
+    expect(notes[0]?.stopReason).toBe('error');
+    expect(notes[0]?.text).toBe('正在读取');
+    expect(notes[0]?.hasThinking).toBe(true);
+    expect(notes[0]?.model).toBe('gemini-4');
+    expect(notes[0]?.errorMessage).toBe('stream reading error: unexpected EOF');
+
+    const engine = new SessionEngine();
+    engine.append({
+      kind: 'session_meta',
+      id: `${CONV}:meta-stream`,
+      parentId: null,
+      ts: Date.parse(TS),
+      sessionId: CONV,
+      cwd: CWD,
+      agentType: 'antigravity',
+    });
+    engine.appendAll(events);
+
+    const proj = engine.getProjection();
+    expect(proj.turns[0]?.lastErrorMessage).toBe('stream reading error: unexpected EOF');
+    expect(proj.turns[0]?.stopAttribution?.kind).toBe('llm_api_error');
+    expect(proj.turns[0]?.stopAttribution?.label).toBe('网络波动中断');
+    expect(proj.turns[0]?.stopAttribution?.retryable).toBe(true);
+
+    // 后续重试恢复并开始执行工具（action_started）→ lastErrorMessage 应自动清空
+    const retryEvents = parse([
+      planner(13, [{ name: 'read_file', args: agyArgs([['Path', `${CWD}/src/a.ts`]]) }], {
+        created_at: '2026-01-01T10:00:08Z',
+      }),
+    ]).events;
+    engine.appendAll(retryEvents);
+    const recoveredProj = engine.getProjection();
+    expect(recoveredProj.turns[0]?.lastErrorMessage).toBeUndefined();
+  });
+});
+
+// ============================================================================
+// 16) 工作区外路径审批提示（requiresApprovalHint）
+// ============================================================================
+
+describe('isOutsideWorkspaceApprovalTarget 与跨工作区文件审批提示', () => {
+  it('工作区内路径与 AGY brain/builtin 免审目录返回 false，spill /tmp 等跨工作区绝对路径返回 true', () => {
+    expect(isOutsideWorkspaceApprovalTarget('/Users/dev/proj/src/a.ts', CWD)).toBe(false);
+    expect(isOutsideWorkspaceApprovalTarget('/Users/dev/proj/', CWD)).toBe(false);
+    expect(
+      isOutsideWorkspaceApprovalTarget('/Users/dev/.gemini/antigravity/brain/conv-1/plan.md', CWD),
+    ).toBe(false);
+    expect(
+      isOutsideWorkspaceApprovalTarget('/Users/dev/.gemini/antigravity/builtin/skills/foo/SKILL.md', CWD),
+    ).toBe(false);
+
+    expect(
+      isOutsideWorkspaceApprovalTarget('/Users/dev/.gemini/cache/agy-fast/spills/spill-123.txt', CWD),
+    ).toBe(true);
+    expect(isOutsideWorkspaceApprovalTarget('/tmp/output.log', CWD)).toBe(true);
+    expect(isOutsideWorkspaceApprovalTarget('/Users/dev/other-proj/src/b.ts', CWD)).toBe(true);
+    expect(isOutsideWorkspaceApprovalTarget('/tmp/output.log', '/Users/dev/.gemini/antigravity')).toBe(false);
+  });
+
+  it('read_file / edit_file / write_file / list_dir 访问工作区外路径时标记 requiresApprovalHint', () => {
+    const { events } = parse([
+      planner(1, [
+        { name: 'read_file', args: agyArgs([['Path', '/Users/dev/.gemini/cache/agy-fast/spills/spill-1.txt']]) },
+        { name: 'read_file', args: agyArgs([['Path', `${CWD}/.gitignore`]]) },
+        { name: 'read_file', args: agyArgs([['Path', '/Users/dev/.gemini/antigravity/brain/conv-1/task.md']]) },
+        { name: 'write_file', args: agyArgs([['Path', '/tmp/report.md']]) },
+        { name: 'list_dir', args: agyArgs([['Path', '/Users/dev/other-proj']]) },
+      ]),
+    ]);
+
+    const actions = started(events);
+    expect(actions).toHaveLength(5);
+    expect(actions[0]?.requiresApprovalHint).toBe(true);
+    expect(actions[1]?.requiresApprovalHint).toBeUndefined();
+    expect(actions[2]?.requiresApprovalHint).toBeUndefined();
+    expect(actions[3]?.requiresApprovalHint).toBe(true);
+    expect(actions[4]?.requiresApprovalHint).toBe(true);
+  });
+
+  it('apply_edits 与 inspect 工具在任意目标路径跨工作区时标记 requiresApprovalHint，且搜索模式串 /api/v1 不误报', () => {
+    const { events } = parse([
+      planner(1, [
+        {
+          name: 'mcp_agy-fast_fast_apply_edits',
+          args: agyArgs([
+            ['cwd', CWD],
+            [
+              'edits',
+              [
+                { path: 'src/a.ts', hunks: [{ replacement: 'a' }] },
+                { path: '/Users/dev/other-proj/src/b.ts', hunks: [{ replacement: 'b' }] },
+              ],
+            ],
+          ]),
+        },
+        {
+          name: 'mcp_agy-fast_fast_write_file',
+          args: agyArgs([['Path', '/tmp/external.ts'], ['Content', 'export const x = 1;']]),
+        },
+        {
+          name: 'mcp_agy-fast_fast_read_slices',
+          args: agyArgs([
+            ['cwd', CWD],
+            ['slices', [{ path: '/Users/dev/.gemini/cache/agy-fast/spills/spill-2.txt', ranges: [[1, 20]] }]],
+          ]),
+        },
+        {
+          name: 'mcp_agy-fast_fast_batch_search',
+          args: agyArgs([
+            ['cwd', CWD],
+            ['queries', [{ type: 'text', pattern: '/api/v1/users' }]],
+          ]),
+        },
+      ]),
+    ]);
+
+    const actions = started(events);
+    expect(actions).toHaveLength(5);
+    // 多文件 apply_edits 两条均标记 requiresApprovalHint
+    expect(actions[0]?.requiresApprovalHint).toBe(true);
+    expect(actions[1]?.requiresApprovalHint).toBe(true);
+    // 单文件 fast_write_file 跨工作区
+    expect(actions[2]?.requiresApprovalHint).toBe(true);
+    // read_slices 读取 spill 文件
+    expect(actions[3]?.requiresApprovalHint).toBe(true);
+    // batch_search 在工作区内搜 /api/v1/users 不误报
+    expect(actions[4]?.requiresApprovalHint).toBeUndefined();
+  });
+});
+
+// ============================================================================
+// 17) 多轮复用子代理：send_message 唤醒切分独立 Turn
+// ============================================================================
+
+describe('多轮复用子代理 send_message 唤醒消息解析', () => {
+  const PARENT_ID = '41dd608d-e0bb-45af-8a9d-f4fe385407b3';
+  const CHILD_ID = '92ddd211-1111-4222-8333-444455556666';
+
+  function wakeupSystemMessage(
+    step: number,
+    createdAt: string,
+    sender: string,
+    body: string,
+  ): Json {
+    return {
+      step_index: step,
+      source: 'SYSTEM',
+      type: 'SYSTEM_MESSAGE',
+      status: 'DONE',
+      created_at: createdAt,
+      content: [
+        'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.',
+        '',
+        '<SYSTEM_MESSAGE>',
+        `[Message] timestamp=${createdAt} sender=${sender} priority=MESSAGE_PRIORITY_HIGH content=${body}`,
+        '</SYSTEM_MESSAGE>',
+      ].join('\n'),
+    };
+  }
+
+  it('带 parentSessionId 的子代理收到父会话多条 [Message] 时切分为多个独立 user_prompt 与 Turn', () => {
+    const parser = new AntigravityTranscriptParser({
+      sessionId: CHILD_ID,
+      parentSessionId: PARENT_ID,
+      cwd: CWD,
+    });
+    const rows: Json[] = [
+      userInput('初始任务：梳理 parser 结构', 'USER_EXPLICIT', 0),
+      planner(1, [{ name: 'read_file', args: agyArgs([['Path', `${CWD}/src/a.ts`]]) }], {
+        created_at: '2026-01-01T10:01:00Z',
+      }),
+      generic(2, 'ok', { created_at: '2026-01-01T10:01:01Z' }),
+      planner(3, [], { created_at: '2026-01-01T10:01:05Z', content: '已完成第一轮梳理。' }),
+      wakeupSystemMessage(
+        4,
+        '2026-01-01T11:50:00Z',
+        PARENT_ID,
+        '第二轮任务：修复 work-wave.ts 多轮归属',
+      ),
+      planner(5, [{ name: 'edit_file', args: agyArgs([['Path', `${CWD}/src/b.ts`], ['Target', 'a'], ['Replacement', 'b']]) }], {
+        created_at: '2026-01-01T11:50:10Z',
+      }),
+      generic(6, 'edited', { created_at: '2026-01-01T11:50:11Z' }),
+      wakeupSystemMessage(
+        7,
+        '2026-01-01T12:10:00Z',
+        PARENT_ID,
+        '第三轮任务：补齐单测并验证\n请跑 vitest',
+      ),
+      planner(8, [{ name: 'run_command', args: agyArgs([['CommandLine', 'npx vitest run']]) }], {
+        created_at: '2026-01-01T12:10:05Z',
+      }),
+    ];
+
+    const { events } = parser.feed(toJsonl(rows));
+    const prompts = events.filter((event) => event.kind === 'user_prompt');
+    expect(prompts.map((p) => p.text)).toEqual([
+      '初始任务：梳理 parser 结构',
+      '第二轮任务：修复 work-wave.ts 多轮归属',
+      '第三轮任务：补齐单测并验证\n请跑 vitest',
+    ]);
+    expect(prompts.map((p) => p.ts)).toEqual([
+      Date.parse(TS),
+      Date.parse('2026-01-01T11:50:00Z'),
+      Date.parse('2026-01-01T12:10:00Z'),
+    ]);
+
+    const engine = new SessionEngine();
+    engine.append(parser.buildSessionMeta(Date.parse(TS), CWD, PARENT_ID, 'Codebase Worker'));
+    engine.appendAll(events);
+    const proj = engine.getProjection();
+    expect(proj.turns).toHaveLength(3);
+    expect(proj.turns[0]?.userPrompt).toBe('初始任务：梳理 parser 结构');
+    expect(proj.turns[0]?.isRunning).toBe(false);
+    expect(proj.turns[1]?.userPrompt).toBe('第二轮任务：修复 work-wave.ts 多轮归属');
+    expect(proj.turns[1]?.startedAt).toBe(Date.parse('2026-01-01T11:50:10Z'));
+    expect(proj.turns[2]?.userPrompt).toBe('第三轮任务：补齐单测并验证 请跑 vitest');
+    expect(proj.turns[2]?.startedAt).toBe(Date.parse('2026-01-01T12:10:05Z'));
+    expect(proj.turns[2]?.isRunning).toBe(true);
+  });
+
+  it('主控会话（无 parentSessionId）收到子代理回报的 [Message] 时绝不生成虚假 user_prompt', () => {
+    const { events } = parse([
+      userInput('主控初始任务', 'USER_EXPLICIT', 0),
+      wakeupSystemMessage(1, '2026-01-01T10:05:00Z', CHILD_ID, '子代理已修复完毕并回报结果'),
+      planner(2, [], { created_at: '2026-01-01T10:05:10Z', content: '收到子代理回报。' }),
+    ]);
+
+    const prompts = events.filter((event) => event.kind === 'user_prompt');
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]?.text).toBe('主控初始任务');
+  });
+
+  it('背景任务通知 Task id "..." finished 仍走原路径，不被误切为 user_prompt', () => {
+    const parser = new AntigravityTranscriptParser({
+      sessionId: CHILD_ID,
+      parentSessionId: PARENT_ID,
+      cwd: CWD,
+    });
+    const rows: Json[] = [
+      userInput('执行后台任务', 'USER_EXPLICIT', 0),
+      planner(
+        1,
+        [{ name: 'run_command', args: agyArgs([['CommandLine', 'npm test']]) }],
+        { created_at: '2026-01-01T10:00:05Z' },
+      ),
+      generic(2, 'Tool is running as a background task with task id: bg-task-1', {
+        status: 'RUNNING',
+        created_at: '2026-01-01T10:00:06Z',
+      }),
+      {
+        step_index: 3,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        created_at: '2026-01-01T10:00:20Z',
+        content: [
+          '<SYSTEM_MESSAGE>',
+          'Task id "bg-task-1" finished with exit code 0',
+          `[Message] timestamp=2026-01-01T10:00:20Z sender=${PARENT_ID} content=ignored`,
+          '</SYSTEM_MESSAGE>',
+        ].join('\n'),
+      },
+    ];
+
+    const { events } = parser.feed(toJsonl(rows));
+    const prompts = events.filter((event) => event.kind === 'user_prompt');
+    expect(prompts).toHaveLength(1);
+    const done = finished(events);
+    expect(done).toHaveLength(1);
+    expect(done[0]?.isError).toBe(false);
+  });
+
+  it('AntigravityLiveTailer 将 DB 中的 parentConversationId 传给解析器以切分唤醒轮次', async () => {
+    const childTemp = await makeTempAgy(CHILD_ID);
+    tempRoots.push(childTemp.root);
+
+    const db = createSummariesDb(childTemp.dbPath);
+    db.prepare(
+      `INSERT INTO conversation_summaries
+       (conversation_id, title, status, not_fully_idle, last_modified_time, workspace_uris, parent_conversation_id, killed)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      CHILD_ID,
+      'TS Bugfix Worker',
+      'CASCADE_RUN_STATUS_RUNNING',
+      1,
+      agyTimestamp(new Date()),
+      JSON.stringify([`file://${CWD}`]),
+      PARENT_ID,
+      0,
+    );
+    db.close();
+
+    await writeFile(
+      childTemp.transcriptPath,
+      toJsonl([
+        userInput('第一轮任务', 'USER_EXPLICIT', 0),
+        planner(1, [], { created_at: '2026-01-01T10:01:00Z', content: '第一轮完成' }),
+        wakeupSystemMessage(2, '2026-01-01T11:50:00Z', PARENT_ID, '第二轮唤醒任务'),
+      ]),
+      'utf8',
+    );
+
+    const batches: LiveFactsBatch[] = [];
+    const tailer = new AntigravityLiveTailer({
+      antigravityRoot: childTemp.root,
+      dbPath: childTemp.dbPath,
+      pollIntervalMs: 60_000,
+    });
+    await tailer.start((batch) => {
+      batches.push(batch);
+    });
+    await tailer.stop();
+
+    const allEvents = batches.flatMap((b) => b.events);
+    const prompts = allEvents.filter((event) => event.kind === 'user_prompt');
+    expect(prompts.map((p) => p.text)).toEqual(['第一轮任务', '第二轮唤醒任务']);
+  });
+
+  it('run_command 运行 bash Tools/regress.sh 时经 classifyAction 归类为 verify 并提取测试摘要', () => {
+    const parser = new AntigravityTranscriptParser({
+      sessionId: 'agy-regress',
+      cwd: CWD,
+    });
+    const { events } = parser.feed(
+      toJsonl([
+        userInput('运行回归测试', 'USER_EXPLICIT', 0),
+        planner(1, [
+          { name: 'run_command', args: agyArgs([['CommandLine', 'bash Tools/regress.sh']]) },
+        ]),
+        generic(2, 'Swift 测试 161/161 通过\nCommand exited with code 0'),
+      ]),
+    );
+
+    const started = events.find((e) => e.kind === 'action_started');
+    const done = finished(events);
+    expect(started?.kind === 'action_started' ? started.category : undefined).toBe('verify');
+    expect(done).toHaveLength(1);
+    expect(done[0]?.isError).toBe(false);
+    expect(done[0]?.outputSummary).toBe('Swift 测试 161/161 通过');
+  });
+
+  it('解析 manage_subagents({ Action: "kill", ConversationIds }) 与 kill_all，并过滤 list/失败回执', () => {
+    const parser = new AntigravityTranscriptParser({ sessionId: 'agy-orch-kill', cwd: CWD });
+    const { events } = parser.feed(
+      toJsonl([
+        userInput('派发子任务后中止部分', 'USER_EXPLICIT', 0),
+        planner(
+          1,
+          [
+            {
+              name: 'manage_subagents',
+              args: agyArgs([['Action', 'list']]),
+            },
+          ],
+          { created_at: '2026-01-01T10:00:05Z' },
+        ),
+        generic(2, 'You have 2 active subagent(s)', { created_at: '2026-01-01T10:00:06Z' }),
+        planner(
+          3,
+          [
+            {
+              name: 'manage_subagents',
+              args: agyArgs([
+                ['Action', 'kill'],
+                ['ConversationIds', ['sub-1', 'sub-2']],
+              ]),
+            },
+          ],
+          { created_at: '2026-01-01T10:01:00Z' },
+        ),
+        generic(
+          4,
+          'Successfully killed 2 subagent(s) and their descendants.\nKilled roles: Worker A, Worker B',
+          { created_at: '2026-01-01T10:01:02Z' },
+        ),
+        planner(
+          5,
+          [
+            {
+              name: 'manage_subagents',
+              args: agyArgs([['Action', 'kill_all']]),
+            },
+          ],
+          { created_at: '2026-01-01T10:02:00Z' },
+        ),
+        generic(
+          6,
+          'Successfully killed 1 subagent(s) and their descendants.',
+          { created_at: '2026-01-01T10:02:03Z' },
+        ),
+        planner(
+          7,
+          [
+            {
+              name: 'manage_subagents',
+              args: agyArgs([
+                ['Action', 'kill'],
+                ['ConversationIds', ['sub-err']],
+              ]),
+            },
+          ],
+          { created_at: '2026-01-01T10:03:00Z' },
+        ),
+        generic(8, 'failed to kill subagent', {
+          status: 'ERROR',
+          error: 'failed to kill subagent',
+          created_at: '2026-01-01T10:03:01Z',
+        }),
+      ]),
+    );
+
+    const signals = events
+      .map((event) => extractSubagentKillSignal(event))
+      .filter((signal) => signal !== undefined);
+    expect(signals).toEqual([
+      {
+        ts: Date.parse('2026-01-01T10:01:02Z'),
+        killedSubagentIds: ['sub-1', 'sub-2'],
+      },
+      {
+        ts: Date.parse('2026-01-01T10:02:03Z'),
+        killedAllSubagents: true,
+      },
+    ]);
+
+    const done = finished(events);
+    expect(done[1]?.outputSummary).toBe('已终止子任务: sub-1, sub-2');
+    expect(done[2]?.outputSummary).toBe('已终止全部子任务');
+    expect(done[3]?.isError).toBe(true);
+  });
+
+  it('LiveDaemon 收到主控 manage_subagents kill / kill_all 后同步收口对应子会话且永不超时变 stalled', () => {
+    const T0 = Date.parse('2026-01-01T10:00:00Z');
+    const clock = { value: T0 };
+    const diagnoser: SemanticDiagnoserPort = {
+      name: 'fake-diagnoser',
+      async diagnose(request): Promise<SemanticAnnotation> {
+        return {
+          id: `ann:${request.episode.id}`,
+          targetEpisodeId: request.episode.id,
+          verdict: 'uncertain',
+          confidence: 'low',
+          citedFactIds: [],
+          verificationStatus: 'degraded_offline',
+          oneLineSummary: 'fake',
+          createdAt: T0,
+        };
+      },
+    };
+    const ipc: IpcServerPort = {
+      socketPath: '/tmp/agentpulse-kill-test.sock',
+      async start() {},
+      broadcast() {},
+      async stop() {},
+    };
+    const daemon = new LiveDaemon({
+      ingestion: {
+        async start() {},
+        async stop() {},
+      },
+      ipc,
+      diagnoser,
+      createEngine: () => new SessionEngine(),
+      now: () => clock.value,
+      stallTimeoutMs: 60_000,
+    });
+
+    const parentParser = new AntigravityTranscriptParser({ sessionId: 'agy-parent-1', cwd: CWD });
+    const child1Parser = new AntigravityTranscriptParser({
+      sessionId: 'agy-child-1',
+      parentSessionId: 'agy-parent-1',
+      cwd: CWD,
+    });
+    const child2Parser = new AntigravityTranscriptParser({
+      sessionId: 'agy-child-2',
+      parentSessionId: 'agy-parent-1',
+      cwd: CWD,
+    });
+
+    // 1. 主控启动并派发两个子任务
+    const pInit = parentParser.feed(
+      toJsonl([
+        userInput('派发两个子任务', 'USER_EXPLICIT', 0),
+        planner(
+          1,
+          [
+            { name: 'invoke_subagent', args: agyArgs([['Role', 'Worker 1'], ['Prompt', 'A']]) },
+            { name: 'invoke_subagent', args: agyArgs([['Role', 'Worker 2'], ['Prompt', 'B']]) },
+          ],
+          { created_at: '2026-01-01T10:00:01Z' },
+        ),
+        generic(2, 'Subagent Worker 1 started in background.', {
+          created_at: '2026-01-01T10:00:02Z',
+        }),
+        generic(3, 'Subagent Worker 2 started in background.', {
+          created_at: '2026-01-01T10:00:03Z',
+        }),
+      ]),
+    );
+    daemon.handleBatch({
+      sessionId: 'agy-parent-1',
+      agentType: 'antigravity',
+      cwd: CWD,
+      sourcePath: '/tmp/agy-parent-1.jsonl',
+      events: [
+        parentParser.buildSessionMeta(T0, CWD),
+        ...pInit.events,
+        parentParser.createLifecycleFact('thinking', undefined, T0 + 1_000),
+      ],
+      reset: true,
+      warnings: [],
+    });
+
+    const c1Init = child1Parser.feed(
+      toJsonl([
+        userInput('子任务 1', 'USER_EXPLICIT', 0),
+        planner(1, [{ name: 'run_command', args: agyArgs([['CommandLine', 'npm test']]) }], {
+          created_at: '2026-01-01T10:00:05Z',
+        }),
+      ]),
+    );
+    daemon.handleBatch({
+      sessionId: 'agy-child-1',
+      agentType: 'antigravity',
+      cwd: CWD,
+      sourcePath: '/tmp/agy-child-1.jsonl',
+      events: [
+        child1Parser.buildSessionMeta(T0 + 5_000, CWD, 'agy-parent-1', 'Worker 1'),
+        ...c1Init.events,
+        child1Parser.createLifecycleFact('executing_tool', 'npm test', T0 + 5_000),
+      ],
+      reset: true,
+      warnings: [],
+    });
+
+    const c2Init = child2Parser.feed(
+      toJsonl([
+        userInput('子任务 2', 'USER_EXPLICIT', 0),
+        planner(1, [{ name: 'read_file', args: agyArgs([['Path', `${CWD}/src/a.ts`]]) }], {
+          created_at: '2026-01-01T10:00:06Z',
+        }),
+      ]),
+    );
+    daemon.handleBatch({
+      sessionId: 'agy-child-2',
+      agentType: 'antigravity',
+      cwd: CWD,
+      sourcePath: '/tmp/agy-child-2.jsonl',
+      events: [
+        child2Parser.buildSessionMeta(T0 + 6_000, CWD, 'agy-parent-1', 'Worker 2'),
+        ...c2Init.events,
+        child2Parser.createLifecycleFact('executing_tool', 'read_file', T0 + 6_000),
+      ],
+      reset: true,
+      warnings: [],
+    });
+
+    // 2. 用户 steering 插入新消息，主控 kill agy-child-1（保留 agy-child-2）
+    clock.value = T0 + 20_000;
+    const pKill = parentParser.feed(
+      toJsonl([
+        {
+          step_index: 2,
+          source: 'USER_EXPLICIT',
+          type: 'USER_INPUT',
+          status: 'DONE',
+          created_at: '2026-01-01T10:00:18Z',
+          content: '停掉 worker 1，保留 worker 2',
+        },
+        planner(
+          3,
+          [
+            {
+              name: 'manage_subagents',
+              args: agyArgs([
+                ['Action', 'kill'],
+                ['ConversationIds', ['agy-child-1']],
+              ]),
+            },
+          ],
+          { created_at: '2026-01-01T10:00:19Z' },
+        ),
+        generic(4, 'Successfully killed 1 subagent(s) and their descendants.', {
+          created_at: '2026-01-01T10:00:20Z',
+        }),
+      ]),
+    );
+    daemon.handleBatch({
+      sessionId: 'agy-parent-1',
+      agentType: 'antigravity',
+      cwd: CWD,
+      sourcePath: '/tmp/agy-parent-1.jsonl',
+      events: [
+        ...pKill.events,
+        parentParser.createLifecycleFact('thinking', undefined, T0 + 20_000),
+      ],
+      reset: false,
+      warnings: [],
+    });
+
+    const snap = (id: string) => daemon.getSnapshots().find((s) => s.sessionId === id);
+    expect(snap('agy-child-1')?.liveState).toBe('aborted');
+    expect(snap('agy-child-2')?.liveState).toBe('executing_tool');
+
+    // 3. 推进时钟越过 stallTimeoutMs（期间 child-2 继续活跃），child-1 保持 aborted 绝不变 stalled
+    clock.value = T0 + 120_000;
+    const c2Tick = child2Parser.feed(
+      toJsonl([
+        generic(2, 'ok', { created_at: '2026-01-01T10:01:55Z' }),
+        planner(3, [{ name: 'read_file', args: agyArgs([['Path', `${CWD}/src/b.ts`]]) }], {
+          created_at: '2026-01-01T10:01:58Z',
+        }),
+      ]),
+    );
+    daemon.handleBatch({
+      sessionId: 'agy-child-2',
+      agentType: 'antigravity',
+      cwd: CWD,
+      sourcePath: '/tmp/agy-child-2.jsonl',
+      events: [
+        ...c2Tick.events,
+        child2Parser.createLifecycleFact('executing_tool', 'read_file', T0 + 118_000),
+      ],
+      reset: false,
+      warnings: [],
+    });
+    daemon.checkStalled();
+
+    expect(snap('agy-child-1')?.liveState).toBe('aborted');
+    expect(snap('agy-child-2')?.liveState).toBe('executing_tool');
+
+    const workspaces = daemon.getWorkspaces();
+    expect(workspaces).toHaveLength(1);
+    const ws = workspaces[0]!;
+    expect(ws.waves.filter((w) => w.isRunning)).toHaveLength(1);
+    expect(ws.activeAlertBanner).toBeUndefined();
+    expect(ws.health).toBe('healthy');
+
+    // 4. 再发 kill_all，剩余子任务 child-2 也同步收口为 aborted
+    clock.value = T0 + 130_000;
+    const pKillAll = parentParser.feed(
+      toJsonl([
+        planner(
+          4,
+          [{ name: 'manage_subagents', args: agyArgs([['Action', 'kill_all']]) }],
+          { created_at: '2026-01-01T10:02:09Z' },
+        ),
+        generic(5, 'Successfully killed 1 subagent(s) and their descendants.', {
+          created_at: '2026-01-01T10:02:10Z',
+        }),
+      ]),
+    );
+    daemon.handleBatch({
+      sessionId: 'agy-parent-1',
+      agentType: 'antigravity',
+      cwd: CWD,
+      sourcePath: '/tmp/agy-parent-1.jsonl',
+      events: [
+        ...pKillAll.events,
+        parentParser.createLifecycleFact('idle', 'AGY 空闲', T0 + 130_000),
+      ],
+      reset: false,
+      warnings: [],
+    });
+
+    clock.value = T0 + 300_000;
+    daemon.checkStalled();
+    expect(snap('agy-child-2')?.liveState).toBe('aborted');
+    expect(daemon.getWorkspaces()[0]?.isBusy).toBe(false);
+    expect(daemon.getWorkspaces()[0]?.activeAlertBanner).toBeUndefined();
   });
 });

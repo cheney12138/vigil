@@ -48,6 +48,8 @@ export interface AntigravitySourceOptions {
 interface AgyConversationMeta {
   readonly cwd?: string;
   readonly title?: string;
+  readonly parentConversationId?: string;
+  readonly subagentType?: string;
 }
 
 const CONTEXT_SUMMARY_BLOCK = /<CONTEXT_SUMMARY>[\s\S]*?<\/CONTEXT_SUMMARY>/g;
@@ -498,10 +500,22 @@ export class AntigravityTraceSource implements TraceSource {
     let db: DatabaseSync | undefined;
     try {
       db = new DatabaseSync(dbPath, { readOnly: true });
+      const tableCols = db
+        .prepare(`PRAGMA table_info(conversation_summaries)`)
+        .all() as Array<{ name: string }>;
+      const colNames = new Set(tableCols.map((c) => c.name));
+      const selectCols = ["conversation_id", "title", "workspace_uris"];
+      const hasParentCol = colNames.has("parent_conversation_id");
+      const hasSubagentTypeCol = colNames.has("subagent_type");
+      const hasRoleCol = colNames.has("role");
+      const hasAgentNameCol = colNames.has("agent_name");
+      if (hasParentCol) selectCols.push("parent_conversation_id");
+      if (hasSubagentTypeCol) selectCols.push("subagent_type");
+      if (hasRoleCol) selectCols.push("role");
+      if (hasAgentNameCol) selectCols.push("agent_name");
+
       const rows = db
-        .prepare(
-          "SELECT conversation_id, title, workspace_uris FROM conversation_summaries",
-        )
+        .prepare(`SELECT ${selectCols.join(", ")} FROM conversation_summaries`)
         .all() as Array<Record<string, unknown>>;
       for (const row of rows) {
         const cid =
@@ -509,9 +523,24 @@ export class AntigravityTraceSource implements TraceSource {
         if (!cid) continue;
         const cwd = parseWorkspaceCwd(row.workspace_uris);
         const rawTitle = typeof row.title === "string" ? row.title.trim() : "";
+        const rawParent =
+          hasParentCol && typeof row.parent_conversation_id === "string"
+            ? row.parent_conversation_id.trim()
+            : "";
+        const rawSubType =
+          (hasSubagentTypeCol && typeof row.subagent_type === "string"
+            ? row.subagent_type.trim()
+            : "") ||
+          (hasRoleCol && typeof row.role === "string" ? row.role.trim() : "") ||
+          (hasAgentNameCol && typeof row.agent_name === "string"
+            ? row.agent_name.trim()
+            : "");
+        const subagentType = rawSubType || (rawParent ? "subagent" : "");
         map.set(cid, {
           ...(cwd ? { cwd } : {}),
           ...(rawTitle ? { title: rawTitle } : {}),
+          ...(rawParent ? { parentConversationId: rawParent } : {}),
+          ...(subagentType ? { subagentType } : {}),
         });
       }
     } catch {
@@ -778,6 +807,7 @@ export class AntigravityTraceSource implements TraceSource {
             : parseAgyOutputDuration(content);
 
         const rawErrorText = errorField || stripAgyOutputNoise(content);
+        const resultBytes = Buffer.byteLength(content || errorField, "utf8");
 
         const explicitCallId =
           typeof d.tool_call_id === "string" && d.tool_call_id
@@ -809,6 +839,7 @@ export class AntigravityTraceSource implements TraceSource {
               ? rawErrorText || `${matchedInv.toolName} failed`
               : undefined,
             durationMs,
+            resultBytes,
           });
         } else if (explicitCallId) {
           pendingResults.push({
@@ -819,6 +850,7 @@ export class AntigravityTraceSource implements TraceSource {
             exitCode,
             errorSnippet: isError ? capString(rawErrorText.trim(), 1024) : undefined,
             durationMs,
+            resultBytes,
           });
         }
         continue;
@@ -842,6 +874,12 @@ export class AntigravityTraceSource implements TraceSource {
       }
     }
 
+    const parentSessionId = dbMeta?.parentConversationId
+      ? dbMeta.parentConversationId.startsWith("antigravity:")
+        ? dbMeta.parentConversationId
+        : `antigravity:${dbMeta.parentConversationId}`
+      : undefined;
+
     return {
       session: {
         sessionId,
@@ -850,6 +888,8 @@ export class AntigravityTraceSource implements TraceSource {
         cwd,
         projectKey,
         title,
+        parentSessionId,
+        subagentType: dbMeta?.subagentType,
         startedAt: startedAt ?? (lastActiveAt || entry.mtimeMs),
         lastActiveAt: lastActiveAt || entry.mtimeMs,
       },

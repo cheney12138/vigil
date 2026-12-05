@@ -121,8 +121,9 @@ export class SmartFlowBackgroundSyncer {
 
   private initialTimer: ReturnType<typeof setTimeout> | undefined;
   private intervalTimer: ReturnType<typeof setInterval> | undefined;
+  private debounceTimer: ReturnType<typeof setTimeout> | undefined;
   private activeChild: ChildProcess | undefined;
-  private inFlight = false;
+  private inFlightPromise: Promise<SmartFlowSyncSummary | undefined> | undefined;
   private stopped = false;
 
   constructor(options: SmartFlowBackgroundSyncerOptions = {}) {
@@ -161,6 +162,23 @@ export class SmartFlowBackgroundSyncer {
     }
   }
 
+  scheduleDebouncedSync(delayMs = 45_000): void {
+    if (this.stopped) {
+      return;
+    }
+    if (this.debounceTimer !== undefined) {
+      return;
+    }
+    const safeDelay = Number.isFinite(delayMs) ? Math.max(0, delayMs) : 45_000;
+    this.debounceTimer = setTimeout(() => {
+      this.debounceTimer = undefined;
+      void this.runOnce();
+    }, safeDelay);
+    if (typeof this.debounceTimer.unref === 'function') {
+      this.debounceTimer.unref();
+    }
+  }
+
   stop(): void {
     this.stopped = true;
     if (this.initialTimer !== undefined) {
@@ -170,6 +188,10 @@ export class SmartFlowBackgroundSyncer {
     if (this.intervalTimer !== undefined) {
       clearInterval(this.intervalTimer);
       this.intervalTimer = undefined;
+    }
+    if (this.debounceTimer !== undefined) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = undefined;
     }
     if (this.activeChild !== undefined) {
       try {
@@ -181,15 +203,35 @@ export class SmartFlowBackgroundSyncer {
     }
   }
 
-  async runOnce(): Promise<SmartFlowSyncSummary | undefined> {
-    if (this.stopped || this.inFlight) {
-      return undefined;
+  runOnce(): Promise<SmartFlowSyncSummary | undefined> {
+    if (this.stopped || this.inFlightPromise !== undefined) {
+      return Promise.resolve(undefined);
     }
     if (this.usingDefaultRunner && !existsSync(this.cliPath)) {
-      return undefined;
+      return Promise.resolve(undefined);
+    }
+    if (this.debounceTimer !== undefined) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = undefined;
     }
 
-    this.inFlight = true;
+    const promise = this.executeRunOnce().finally(() => {
+      if (this.inFlightPromise === promise) {
+        this.inFlightPromise = undefined;
+      }
+    });
+    this.inFlightPromise = promise;
+    return promise;
+  }
+
+  runOrWait(): Promise<SmartFlowSyncSummary | undefined> {
+    if (this.inFlightPromise !== undefined) {
+      return this.inFlightPromise;
+    }
+    return this.runOnce();
+  }
+
+  private async executeRunOnce(): Promise<SmartFlowSyncSummary | undefined> {
     const startedAt = Date.now();
     try {
       const syncStdout = await this.runner(
@@ -238,8 +280,6 @@ export class SmartFlowBackgroundSyncer {
         }
       }
       return undefined;
-    } finally {
-      this.inFlight = false;
     }
   }
 

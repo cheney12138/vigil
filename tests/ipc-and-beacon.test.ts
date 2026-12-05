@@ -6,7 +6,7 @@ import type { Socket } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { UnixSocketClient, UnixSocketServer } from '../src/adapters/ipc/index.js';
 import type {
@@ -831,7 +831,7 @@ describe('UnixSocketClient', () => {
     const socketPath = await tempSocketPath();
     const client = new UnixSocketClient({ socketPath, reconnect: false });
     runningClients.push(client);
-    await expect(client.connect()).rejects.toThrow(/连接 AgentPulse Daemon 失败/);
+    await expect(client.connect()).rejects.toThrow(/连接 Vigil Daemon 失败/);
   });
 });
 
@@ -940,7 +940,7 @@ describe('agent-pulse-beacon 扩展', () => {
       },
     };
 
-    const longCommand = `grep -r ${'needle '.repeat(40)}--include='*.ts' .`;
+    const longCommand = `grep -r ${'needle '.repeat(80)}--include='*.ts' .`;
     const emit = async (
       name: string,
       event: unknown,
@@ -1009,9 +1009,9 @@ describe('agent-pulse-beacon 扩展', () => {
     if (bashStart === undefined) throw new Error('unreachable');
     expect(bashStart.toolName).toBe('bash');
     expect(bashStart.toolCallId).toBe('call-1');
-    // 摘要截断到 ≤160 字符，绝不把整条长命令落盘
+    // 摘要截断到 ≤512 字符，既保留复合命令又绝不把整条超长命令落盘
     expect(bashStart.commandSnippet).toBeDefined();
-    expect((bashStart.commandSnippet ?? '').length).toBeLessThanOrEqual(160);
+    expect((bashStart.commandSnippet ?? '').length).toBeLessThanOrEqual(512);
 
     const readStart = received.beacons[3];
     if (readStart === undefined) throw new Error('unreachable');
@@ -1087,8 +1087,20 @@ describe('agent-pulse-beacon 扩展', () => {
 // ============================================================================
 
 describe('agent-pulse-beacon 高危 bash 拦截', () => {
+  const prevGuardEnv = process.env.VIGIL_DANGEROUS_COMMAND_GUARD;
+  beforeEach(() => {
+    process.env.VIGIL_DANGEROUS_COMMAND_GUARD = '1';
+  });
+  afterEach(() => {
+    if (prevGuardEnv === undefined) {
+      delete process.env.VIGIL_DANGEROUS_COMMAND_GUARD;
+    } else {
+      process.env.VIGIL_DANGEROUS_COMMAND_GUARD = prevGuardEnv;
+    }
+  });
+
   const DANGEROUS = [
-    'rm -rf /tmp/build',
+    'rm -rf ./build',
     'rm -fr ./node_modules',
     'rm --recursive dist',
     'sudo rm /etc/hosts',
@@ -1098,6 +1110,7 @@ describe('agent-pulse-beacon 高危 bash 拦截', () => {
     'git reset --hard HEAD~3',
   ];
   const SAFE = [
+    'rm -rf /tmp/build',
     'npm test',
     'npm run typecheck',
     'git status',
@@ -1130,7 +1143,7 @@ describe('agent-pulse-beacon 高危 bash 拦截', () => {
     if (handler === undefined) throw new Error('扩展未注册 tool_call');
 
     const result = await handler(
-      { toolName: 'bash', toolCallId: 'call-danger-1', input: { command: 'rm -rf /tmp/x' } },
+      { toolName: 'bash', toolCallId: 'call-danger-1', input: { command: 'rm -rf ./dist' } },
       permissionCtx(),
     );
     expect(result).toBeUndefined();
@@ -1141,7 +1154,7 @@ describe('agent-pulse-beacon 高危 bash 拦截', () => {
     expect(request.kind).toBe('permission');
     expect(request.agentType).toBe('pi');
     expect(request.toolName).toBe('bash');
-    expect(request.command).toBe('rm -rf /tmp/x');
+    expect(request.command).toBe('rm -rf ./dist');
     expect(request.sessionId).toBe('sess-danger');
     expect(request.expiresAt).toBeGreaterThan(request.createdAt);
     expect(typeof request.requestId).toBe('string');
@@ -1195,7 +1208,7 @@ describe('agent-pulse-beacon 高危 bash 拦截', () => {
           permissionCtx(),
         ),
       ),
-    ).resolves.toEqual({ block: true, reason: '用户在 AgentPulse 灵动岛拒绝了该命令执行' });
+    ).resolves.toEqual({ block: true, reason: '用户在 Vigil 灵动岛拒绝了该命令执行' });
   });
 
   it('灵动岛 fallback_native：静默放行，不阻塞 Pi', async () => {

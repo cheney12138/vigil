@@ -136,6 +136,11 @@ export class SqliteCommandBaselinesAdapter implements CommandBaselinesPort {
     let db: DatabaseSync | undefined;
     try {
       db = new DatabaseSync(this.dbPath, { readOnly: true });
+      try {
+        db.exec('PRAGMA busy_timeout = 3000;');
+      } catch {
+        // Ignore PRAGMA errors on read-only handle.
+      }
       const cutoffMs = Date.now() - this.lookbackDays * MS_PER_DAY;
       const cutoffParam = resolveTimestampCutoff(db, cutoffMs);
 

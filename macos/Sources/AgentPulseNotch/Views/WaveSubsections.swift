@@ -27,7 +27,9 @@ struct WavePlanStepsSection: View {
 
             VStack(alignment: .leading, spacing: 5) {
                 Button {
-                    isExpanded.toggle()
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                        isExpanded.toggle()
+                    }
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
@@ -130,6 +132,7 @@ struct WaveTimelineSection: View {
     let waveStartedAtMs: Double
     let liveStepStartedAtMs: Double
     let sourceChanges: [FileChangeSummary]
+    var isDrawerVisible: Bool = true
     @Binding var isExpanded: Bool
 
     private static let runningTimelineLimit = 5
@@ -209,7 +212,8 @@ struct WaveTimelineSection: View {
                     if step.isRunning, startedAt > 0 {
                         LiveElapsedText(
                             startedAtMs: startedAt,
-                            waveStartedAtMs: waveStartedAtMs > 0 ? waveStartedAtMs : nil
+                            waveStartedAtMs: waveStartedAtMs > 0 ? waveStartedAtMs : nil,
+                            isPaused: !isDrawerVisible
                         )
                     }
 
@@ -230,7 +234,9 @@ struct WaveTimelineSection: View {
 
     private var timelineToggle: some View {
         Button {
-            isExpanded.toggle()
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                isExpanded.toggle()
+            }
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
@@ -271,14 +277,9 @@ struct WaveTimelineSection: View {
 
     private func timelineTint(_ step: TurnTimelineStep) -> Color {
         if step.isFailed { return PulsePalette.coral }
-        if isThinkingStep(step) { return PulsePalette.violet }
-        if step.isRunning { return step.kind == "command" ? PulsePalette.emerald : PulsePalette.sky }
-        switch step.kind {
-        case "edit": return PulsePalette.violet
-        case "verify": return PulsePalette.emerald
-        case "alert": return PulsePalette.amber
-        default: return PulsePalette.secondaryText
-        }
+        if step.isRunning { return PulsePalette.sky }
+        if step.kind == "alert" { return PulsePalette.warn }
+        return Color.white.opacity(0.44)
     }
 
     private func timelineLabel(_ step: TurnTimelineStep) -> String {
@@ -466,9 +467,33 @@ struct WaveSubtasksSection: View {
         let title: String
         let isRunning: Bool
         let isStalled: Bool
+        let isAborted: Bool
         let isFailed: Bool
         let isConflicting: Bool
         let detail: String?
+    }
+
+    /// 判断已结束的 worker 是否最终失败：
+    /// 严禁用历史累计 `verifyFailCount > 0` 一刀切（TDD / 调试途中跑挂一次测试随后修好通过属于正常完成）。
+    static func isWorkerFinalFailure(_ worker: WaveWorkerSummary) -> Bool {
+        guard !worker.isRunning, worker.liveState != .stalled, worker.liveState != .aborted else {
+            return false
+        }
+        if worker.evidenceLevel == .verifiedPass || worker.evidenceLevel == .runtimeProbed {
+            return false
+        }
+        if worker.evidenceLevel == .failingLoop {
+            return true
+        }
+        if let lastVerifyStep = worker.microSteps.last(where: { $0.verifyPassCount > 0 || $0.verifyFailCount > 0 }) {
+            if lastVerifyStep.verifyPassCount > 0 && lastVerifyStep.verifyFailCount == 0 {
+                return false
+            }
+            if lastVerifyStep.verifyFailCount > 0 && lastVerifyStep.verifyPassCount == 0 {
+                return true
+            }
+        }
+        return worker.verifyFailCount > 0 && worker.verifyPassCount == 0
     }
 
     /// 统一承载：并行波次的 worker（AGY 派出的 hc Pi workers）+ 会话内置 subagent。
@@ -491,7 +516,8 @@ struct WaveSubtasksSection: View {
                     title: workerTitle(worker),
                     isRunning: worker.isRunning,
                     isStalled: worker.liveState == .stalled,
-                    isFailed: !worker.isRunning && worker.liveState != .stalled && worker.verifyFailCount > 0,
+                    isAborted: !worker.isRunning && worker.liveState == .aborted,
+                    isFailed: Self.isWorkerFinalFailure(worker),
                     isConflicting: conflictingSessionIds.contains(worker.sessionId),
                     detail: workerProgress(worker)
                 )
@@ -502,12 +528,13 @@ struct WaveSubtasksSection: View {
             rows.append(
                 SubtaskRow(
                     id: "subagent-\(activity.id)",
-                    agentType: piBrandType,
+                    agentType: subagentBrandType,
                     title: readableWaveText(activity.name)
                         ?? readableWaveText(activity.taskSnippet)
                         ?? "子任务",
                     isRunning: activity.isRunning,
                     isStalled: false,
+                    isAborted: false,
                     isFailed: activity.isFailed,
                     isConflicting: false,
                     detail: readableWaveText(activity.detail ?? "")
@@ -518,9 +545,19 @@ struct WaveSubtasksSection: View {
         return rows
     }
 
-    /// 内置 subagent 的品牌：波次里有 Pi 就用 Pi，否则兜底 pi。
-    private var piBrandType: String {
-        wave.agentTypes.first { AgentBrand(agentType: $0) == .pi } ?? "pi"
+    /// 内置 subagent 的品牌：优先跟随波次编排器或主会话自身品牌，再兜底 pi。
+    private var subagentBrandType: String {
+        if let orchestrator = wave.orchestratorAgentType?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !orchestrator.isEmpty {
+            return orchestrator
+        }
+        if let first = wave.agentTypes.first(where: {
+            !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }) {
+            return first
+        }
+        return "pi"
     }
 
     private var runningSubtaskCount: Int {
@@ -536,13 +573,31 @@ struct WaveSubtasksSection: View {
     }
 
     private func workerTitle(_ worker: WaveWorkerSummary) -> String {
-        if let role = readableWaveText(worker.roleTitle) { return role }
-        if let snippet = readableWaveText(worker.promptSnippet) { return snippet }
+        let role = readableWaveText(worker.roleTitle)
+        let snippet = readableWaveText(worker.promptSnippet)
+
+        // 当 promptSnippet 比被短截断的 roleTitle 更完整可读时，直接展示完整描述以利用整行宽度。
+        if let snippet {
+            if let role {
+                let roleTrimmed = role.hasSuffix("…") ? String(role.dropLast()) : role
+                if snippet.count > role.count + 2 &&
+                    (role.hasSuffix("…") || snippet.hasPrefix(roleTrimmed) || role.contains("/Users/")) {
+                    return snippet
+                }
+                return role
+            }
+            return snippet
+        }
+        if let role { return role }
         let suffix = String(worker.sessionId.suffix(4))
         return suffix.isEmpty ? "并行子任务" : "子任务 #\(suffix)"
     }
 
     private func workerProgress(_ worker: WaveWorkerSummary) -> String? {
+        if worker.liveState == .stalled,
+           let stalled = readableWaveText(worker.stalledDetail ?? "") {
+            return stalled
+        }
         if let stage = readableWaveText(worker.stageTitle ?? "") { return stage }
         if let changed = readableWaveText(worker.whatChanged ?? "") { return changed }
         if !worker.touchedFiles.isEmpty { return "改动 \(worker.touchedFiles.count) 个文件" }
@@ -554,7 +609,9 @@ struct WaveSubtasksSection: View {
         if !rows.isEmpty {
             VStack(alignment: .leading, spacing: 3) {
                 Button {
-                    overrideExpanded = !isExpanded
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                        overrideExpanded = !isExpanded
+                    }
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
@@ -566,9 +623,9 @@ struct WaveSubtasksSection: View {
                                 .font(.system(size: 8.5, weight: .semibold))
                                 .foregroundStyle(PulsePalette.coral)
                         } else if runningSubtaskCount > 0 {
-                            Text("● \(runningSubtaskCount) 个在跑")
+                            Text("\(runningSubtaskCount) 个运行中")
                                 .font(.system(size: 8.5, weight: .medium))
-                                .foregroundStyle(PulsePalette.sky)
+                                .foregroundStyle(PulsePalette.secondaryText)
                         }
                         Spacer(minLength: 0)
                     }
@@ -601,63 +658,75 @@ struct WaveSubtasksSection: View {
     }
 
     private func subtaskRow(_ row: SubtaskRow) -> some View {
-        HStack(spacing: 5) {
-            AgentLogoView(agentType: row.agentType, isProcessing: false, size: 10)
+        let tooltipText: String = {
+            if let detail = row.detail, !detail.isEmpty, !isDuplicateText(detail, of: row.title) {
+                return "\(row.title)\n\(detail)"
+            }
+            return row.title
+        }()
 
+        return HStack(spacing: 8) {
             Text(row.title)
                 .font(.system(size: 9.5, weight: .semibold))
                 .foregroundStyle(PulsePalette.primaryText)
                 .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
-            HStack(spacing: 3) {
-                if row.isStalled {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 7, weight: .bold))
-                } else if row.isRunning {
-                    StatusDot(color: PulsePalette.sky, size: 4.5, glowing: true)
-                } else {
-                    Image(systemName: row.isFailed ? "xmark.circle.fill" : "checkmark.circle.fill")
-                        .font(.system(size: 7, weight: .bold))
+            HStack(spacing: 5) {
+                if row.isConflicting {
+                    Text("撞车")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(PulsePalette.coral)
+                        .padding(.horizontal, 4.5)
+                        .padding(.vertical, 1)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(PulsePalette.coral.opacity(0.18))
+                        )
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .stroke(PulsePalette.coral.opacity(0.35), lineWidth: 0.75)
+                        )
+                        .fixedSize()
                 }
-                Text(row.isStalled ? "疑似卡住" : (row.isRunning ? "运行中" : (row.isFailed ? "失败" : "完成")))
+
+                HStack(spacing: 3) {
+                    if row.isStalled {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 7, weight: .bold))
+                    } else if row.isRunning {
+                        StatusDot(color: PulsePalette.sky, size: 4.5, glowing: true)
+                    } else if row.isAborted {
+                        Image(systemName: "stop.circle")
+                            .font(.system(size: 7, weight: .semibold))
+                    } else {
+                        Image(systemName: row.isFailed ? "xmark.circle.fill" : "checkmark")
+                            .font(.system(size: 7, weight: row.isFailed ? .bold : .semibold))
+                    }
+                    Text(
+                        row.isStalled
+                            ? "疑似卡住"
+                            : (row.isRunning
+                                ? "运行中"
+                                : (row.isAborted ? "已中断" : (row.isFailed ? "失败" : "完成")))
+                    )
                     .font(.system(size: 8.5, weight: .semibold))
+                }
+                .foregroundStyle(
+                    row.isStalled
+                        ? PulsePalette.coral
+                        : (row.isRunning
+                            ? PulsePalette.sky
+                            : (row.isAborted
+                                ? Color.white.opacity(0.45)
+                                : (row.isFailed ? PulsePalette.coral : Color.white.opacity(0.45))))
+                )
+                .fixedSize()
             }
-            .foregroundStyle(
-                row.isStalled
-                    ? PulsePalette.coral
-                    : (row.isRunning
-                        ? PulsePalette.sky
-                        : (row.isFailed ? PulsePalette.coral : PulsePalette.emerald))
-            )
-            .fixedSize()
-
-            if row.isConflicting {
-                Text("撞车")
-                    .font(.system(size: 8, weight: .bold))
-                    .foregroundStyle(PulsePalette.coral)
-                    .padding(.horizontal, 4.5)
-                    .padding(.vertical, 1)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(PulsePalette.coral.opacity(0.18))
-                    )
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .stroke(PulsePalette.coral.opacity(0.35), lineWidth: 0.75)
-                    )
-                    .fixedSize()
-            }
-
-            Spacer(minLength: 4)
-
-            if let detail = row.detail, !detail.isEmpty {
-                Text(detail)
-                    .font(.system(size: 8.5))
-                    .foregroundStyle(PulsePalette.tertiaryText)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
+            .fixedSize(horizontal: true, vertical: false)
         }
+        .help(tooltipText)
         .padding(.horizontal, 6)
         .padding(.vertical, 3)
         .frame(maxWidth: .infinity, alignment: .leading)

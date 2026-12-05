@@ -267,7 +267,7 @@ describe('reconcileWaveWithGitTruth', () => {
     expect(reconciled.deliveryReceipt).toMatchObject({
       verdict: 'unverified_mutation',
       mutatedSourceFiles: 1,
-      summary: '改 1 文件 · Git 检测到源码改动但未校验',
+      summary: '改 1 文件 · Git 检测到源码改动但未跑编译/测试',
       gitReconciled: true,
     });
     expect(reconciled.deliveryReceipt?.followUpPrompt).toContain('bash-generated.ts');

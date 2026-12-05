@@ -1,12 +1,42 @@
+import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { resolve as resolvePath, join as joinPath } from 'node:path';
+import { basename, resolve as resolvePath, join as joinPath } from 'node:path';
 import { homedir } from 'node:os';
-import { copyFile, mkdir, readFile, rm } from 'node:fs/promises';
+import { copyFile, mkdir, open, readFile, rm } from 'node:fs/promises';
 
 import { SessionEngine, classifyAction, normalizeErrorFingerprint } from '../domain/index.js';
+import type {
+  ArtifactUninstallMode,
+  DiscoveredSession,
+  ManagedArtifactCategory,
+} from '../domain/types.js';
 import { defaultAntigravityRoot } from '../adapters/antigravity/index.js';
 import { AntigravityLiveTailer } from '../adapters/antigravity/live-tailer.js';
-import { CompositeLiveIngestion } from '../adapters/composite-ingestion.js';
+import {
+  ClaudeCodeAdapter,
+  ClaudeCodeLiveTailer,
+  defaultClaudeRoot,
+} from '../adapters/claude-code/index.js';
+import {
+  CodexAdapter,
+  CodexLiveTailer,
+  defaultCodexRoot,
+} from '../adapters/codex/index.js';
+import {
+  WorkBuddyAdapter,
+  WorkBuddyLiveTailer,
+  defaultWorkBuddyRoot,
+} from '../adapters/workbuddy/index.js';
+import {
+  DshAdapter,
+  DshLiveTailer,
+  defaultDshRoot,
+} from '../adapters/dsh/index.js';
+import {
+  CopilotAdapter,
+  CopilotLiveTailer,
+  defaultCopilotRoot,
+} from '../adapters/copilot/index.js';
 import { PiJsonlAdapter } from '../adapters/pi-jsonl/index.js';
 import { PiLiveTailer } from '../adapters/pi-jsonl/live-tailer.js';
 import {
@@ -17,17 +47,23 @@ import {
 import {
   FileSemanticCache,
   JsonlUsageLedger,
+  LlmConfigManager,
   NoOpDiagnoserAdapter,
+  OpenAIAssetReviewerAdapter,
   OpenAICompatibleDiagnoserAdapter,
   buildTurnCacheKey,
   defaultPulseStateDir,
   resolveLlmConfig,
+  type ResolvedLlmEndpoint,
 } from '../adapters/diagnoser/index.js';
 import { GitGroundTruthAdapter } from '../adapters/git-ground-truth/index.js';
 import { FsPolicyEvaluator } from '../adapters/policy/fs-policy-loader.js';
 import { SqliteTrapMemoryAdapter } from '../adapters/smartflow/trap-memory.js';
 import { SqliteCommandBaselinesAdapter } from '../adapters/smartflow/command-baselines.js';
 import { SqliteAssetWorkbenchAdapter } from '../adapters/smartflow/asset-workbench.js';
+import { SqliteHarnessAdoptionRecorder } from '../adapters/smartflow/harness-adoption-recorder.js';
+import { createArtifactEffectivenessEnricher } from '../adapters/smartflow/artifact-effectiveness-evaluator.js';
+import { createMulticaIssueResolver } from '../adapters/multica/issue-resolver.js';
 import { MacOsProcessProbeAdapter } from '../adapters/process-probe/index.js';
 import {
   FileTraceRecorder,
@@ -35,19 +71,39 @@ import {
   readRecentTraceEntries,
   type TraceEntry,
 } from '../adapters/trace-recorder/index.js';
+import { HarnessWorkshopService } from '../adapters/smartflow/harness-workshop.js';
+import { CostWorkshopService } from '../adapters/smartflow/cost-workshop.js';
 import type {
+  AssetReviewerPort,
+  EventIngestionPort,
   IpcServerMessage,
-  LiveIngestionPort,
   LiveSessionSnapshot,
+  ManagedAgentSourceId,
   SemanticCachePort,
   SemanticDiagnoserPort,
   UsageLedgerPort,
 } from '../ports/index.js';
 import { handleAgyPreToolUse, installAgyHook } from './agy-hook.js';
+import { handleClaudeHook, installClaudeHook } from './claude-hook.js';
+import { handleCodexHook, installCodexHook } from './codex-hook.js';
+import { handleWorkBuddyHook, installWorkBuddyHook } from './workbuddy-hook.js';
+import { handleDshHook, installDshHook } from './dsh-hook.js';
+import { installCopilotHook, runCopilotHookFromStdin } from './copilot-hook.js';
 import { runGoldenEval, formatGoldenEvalReport } from './golden-eval.js';
 import { DEFAULT_LAUNCH_AGENT_LOG_PATH, installLaunchAgent } from './launch-agent.js';
 import { SmartFlowBackgroundSyncer } from './daemon/smartflow-syncer.js';
-import { LiveDaemon } from './live-daemon.js';
+import { RuntimeStateStore } from './daemon/runtime-state-store.js';
+import {
+  SourceRegistry,
+  defaultPiBeaconTargetPath,
+  installPiBeaconFile,
+} from './daemon/source-registry.js';
+import { installHarnessPack, type HarnessPackSourceId } from './harness-pack.js';
+import {
+  LiveDaemon,
+  archiveWorkbenchAssetsForUninstalledItems,
+  createManagedArtifactServices,
+} from './live-daemon.js';
 import { renderLiveWatchFrame } from './live-watch-renderer.js';
 import { ReplayService } from './replay-service.js';
 import { formatReplayReport, formatSessionList } from './report-formatter.js';
@@ -67,22 +123,34 @@ export const kernelUtilities = {
 
 const DEFAULT_LIST_LIMIT = 20;
 
-const USAGE = `AgentPulse — 面向 Coding Agent 的离线回放诊断器
+const USAGE = `Vigil — 面向 Coding Agent 的离线回放诊断器
 
 用法:
   npm run replay -- <command> [options]
 
 命令:
-  list [--limit N]                 发现本机最近的 Pi 会话（默认 ${DEFAULT_LIST_LIMIT} 条）
-  replay <path> [options]          回放指定 Pi JSONL 会话并打印诊断报告
+  list [--limit N] [--agent <all|pi|claude|codex|workbuddy|dsh|copilot>]  发现本机最近的会话（默认 ${DEFAULT_LIST_LIMIT} 条）
+  replay <path> [options]          回放指定会话（自动识别 Pi / Claude / Codex / WorkBuddy / DSH / Copilot）并打印诊断报告
   eval [options]                   运行黄金评估集，输出 L1 准确度 + L2 抗漂移评分
-  daemon [options]                 启动常驻实时监听 Daemon（Pi JSONL + Antigravity 双源尾随 + Unix Socket 总线）
+  daemon [options]                 启动常驻实时监听 Daemon（Pi + Antigravity + Claude Code + Codex + WorkBuddy + DSH + Copilot 七源尾随 + Unix Socket 总线）
   watch [options]                  实时终端看板（订阅 Daemon，红绿灯多会话切换）
   trace [options]                  回溯合并后的 Daemon + App 黑匣子时间线（定位卡死/崩溃/拦截）
   install-pi-beacon [--uninstall]  安装/卸载 Pi 只读心跳扩展（补齐思考中/等待弹窗）
   install-agy-hook [--uninstall]      安装/卸载 Antigravity PreToolUse Hook（灵动岛确认/问答）
+  install-claude-hook [--uninstall]   安装/卸载 Claude Code Hooks（非阻塞心跳 + 灵动岛确认/问答）
+  install-codex-hook [--uninstall]    安装/卸载 OpenAI Codex Hooks（非阻塞心跳 + 灵动岛确认/问答）
+  install-workbuddy-hook [--uninstall] 安装/卸载 WorkBuddy Hooks（非阻塞心跳 + 灵动岛确认/问答）
+  install-dsh-hook [--uninstall]      安装/卸载 DeepSeek Harness Hooks（非阻塞心跳 + 灵动岛确认/问答）
+  install-copilot-hook [--uninstall]  安装/卸载 GitHub Copilot CLI Hooks（~/.copilot/hooks/vigil.json）
+  install-harness-pack [--agent <all|pi|claude|codex|workbuddy|copilot>] [--uninstall]  安装/卸载 Agent 阶段清单与并行协作效率约定包
   install-launch-agent [--uninstall]  安装/卸载 macOS LaunchAgent（开机自启 + 崩溃自动拉起）
+  artifacts <status|migrate|uninstall> [options]  盘点、迁移或无痕卸载 Vigil 托管产出物（默认保留本地历史库）
+  copilot-hook --event <name>         GitHub Copilot CLI Hook 入口：stdin 读 JSON，fail-open 输出决策
   hook pre-tool                       AGY PreToolUse Hook 入口：stdin 读 JSON，stdout 写 decision
+  hook claude                         Claude Code Hook 入口：stdin 读 JSON，按需写 hookSpecificOutput
+  hook codex                          OpenAI Codex Hook 入口：stdin 读 JSON，按需写 hookSpecificOutput
+  hook workbuddy                      WorkBuddy Hook 入口：stdin 读 JSON，按需写 hookSpecificOutput
+  hook dsh                            DeepSeek Harness Hook 入口：stdin 读 JSON，按需写 hookSpecificOutput
   help | --help | -h               显示本帮助
 
 replay 选项:
@@ -105,7 +173,17 @@ daemon 选项:
   --socket <path>          Unix Domain Socket 路径（默认跟随 IPC 适配器）
   --sessions-root <dir>    覆盖 Pi 会话根目录（默认 ~/.pi/agent/sessions）
   --antigravity-root <dir> 覆盖 Antigravity 根目录（默认 ~/.gemini/antigravity）
-  --no-antigravity         关闭 Antigravity 只读接入（只监控 Pi 会话）
+  --claude-root <dir>      覆盖 Claude Code 根目录（默认 ~/.claude）
+  --codex-root <dir>       覆盖 Codex 根目录（默认 ~/.codex）
+  --workbuddy-root <dir>   覆盖 WorkBuddy 根目录（默认 ~/.workbuddy）
+  --dsh-root <dir>         覆盖 DeepSeek Harness 根目录（默认 ~/.dsh）
+  --copilot-root <dir>     覆盖 GitHub Copilot CLI 根目录（默认 ~/.copilot）
+  --no-antigravity         关闭 Antigravity 只读接入
+  --no-claude              关闭 Claude Code 只读接入
+  --no-codex               关闭 Codex 只读接入
+  --no-workbuddy           关闭 WorkBuddy 只读接入
+  --no-dsh                 关闭 DeepSeek Harness 只读接入
+  --no-copilot             关闭 GitHub Copilot CLI 只读接入
   --llm <auto|off>         实时 L2 语义诊断（off 默认，零成本离线）
   --model <id> / --base-url <url>  同 replay
 
@@ -120,6 +198,18 @@ trace 选项:
   --event <substr>  按事件名子串过滤（如 stalled / hook / verdict / conflict）
   --json            逐行输出原始 NDJSON
   --no-color        关闭 ANSI 颜色
+
+artifacts 选项:
+  status [--json]                     列出当前生效注入、历史待迁移项与估算首轮 Token 成本
+  migrate [--json]                    迁回历史「SmartFlow 沉淀规范」到托管手册并升级旧效率围栏
+  uninstall [options]                 无痕撤回外部注入（默认 --external-only，保留本地历史库）
+    --id <id>                         仅卸载指定条目 ID（如 hook:codex / fence:pi）
+    --category <cat>                  按类别卸载（hook / efficiency_fence / handbook_skill / handbook_rule / policy_guard / launch_agent / legacy_rule）
+    --external-only                   仅撤回外部注入并保留本地历史库与托管手册（默认）
+    --purge-local-data                撤回外部注入并彻底清除本地手册、策略与 SmartFlow 历史数据
+    --home <dir>                      覆盖用户主目录
+    --vigil-root <dir>                覆盖 ~/.vigil 根目录
+    --json                            输出机器可读 JSON
 
 示例:
   npm run replay -- list --limit 10
@@ -141,14 +231,29 @@ type CliCommand =
   | 'trace'
   | 'install-pi-beacon'
   | 'install-agy-hook'
+  | 'install-claude-hook'
+  | 'install-codex-hook'
+  | 'install-workbuddy-hook'
+  | 'install-dsh-hook'
+  | 'install-copilot-hook'
+  | 'install-harness-pack'
   | 'install-launch-agent'
+  | 'artifacts'
+  | 'copilot-hook'
   | 'hook-pre-tool'
+  | 'hook-claude'
+  | 'hook-codex'
+  | 'hook-workbuddy'
+  | 'hook-dsh'
   | 'help';
+
+type ListAgentFilter = 'all' | 'pi' | 'claude' | 'codex' | 'workbuddy' | 'dsh' | 'copilot';
 
 interface CliOptions {
   readonly command: CliCommand;
   readonly path?: string;
   readonly limit: number;
+  readonly agent: ListAgentFilter;
   readonly lastMs?: number;
   readonly eventFilter?: string;
   readonly json: boolean;
@@ -164,7 +269,43 @@ interface CliOptions {
   /** 是否同时接入 Antigravity（默认 true，可用 --no-antigravity 关闭）。 */
   readonly antigravity: boolean;
   readonly antigravityRoot?: string;
+  readonly claude: boolean;
+  readonly claudeRoot?: string;
+  readonly codex: boolean;
+  readonly codexRoot?: string;
+  readonly workbuddy: boolean;
+  readonly workbuddyRoot?: string;
+  readonly dsh: boolean;
+  readonly dshRoot?: string;
+  readonly copilot: boolean;
+  readonly copilotRoot?: string;
   readonly uninstall: boolean;
+  readonly artifactsAction?: 'status' | 'migrate' | 'uninstall';
+  readonly artifactId?: string;
+  readonly artifactCategory?: ManagedArtifactCategory;
+  readonly artifactUninstallMode?: ArtifactUninstallMode;
+  readonly homeDir?: string;
+  readonly vigilRoot?: string;
+}
+
+const VALID_ARTIFACT_CATEGORIES: ReadonlySet<string> = new Set([
+  'hook',
+  'efficiency_fence',
+  'handbook_skill',
+  'handbook_rule',
+  'policy_guard',
+  'launch_agent',
+  'legacy_rule',
+]);
+
+function parseArtifactCategory(raw: string | undefined): ManagedArtifactCategory {
+  const value = parseNonEmpty('--category', raw);
+  if (!VALID_ARTIFACT_CATEGORIES.has(value)) {
+    throw new UsageError(
+      `--category 只支持 hook | efficiency_fence | handbook_skill | handbook_rule | policy_guard | launch_agent | legacy_rule，收到：${value}`,
+    );
+  }
+  return value as ManagedArtifactCategory;
 }
 
 class UsageError extends Error {}
@@ -209,6 +350,37 @@ function parseNonEmpty(flag: string, raw: string | undefined): string {
   return raw.trim();
 }
 
+function parseAgentFilter(raw: string | undefined): ListAgentFilter {
+  if (raw === undefined) {
+    throw new UsageError('--agent 需要 all | pi | claude | codex | workbuddy | dsh | copilot');
+  }
+  const value = raw.trim().toLowerCase();
+  if (
+    value === 'all' ||
+    value === 'pi' ||
+    value === 'claude' ||
+    value === 'codex' ||
+    value === 'workbuddy' ||
+    value === 'dsh' ||
+    value === 'copilot'
+  ) {
+    return value;
+  }
+  if (value === 'claude-code') {
+    return 'claude';
+  }
+  if (value === 'codebuddy') {
+    return 'workbuddy';
+  }
+  if (value === 'deepseek-harness') {
+    return 'dsh';
+  }
+  if (value === 'github-copilot') {
+    return 'copilot';
+  }
+  throw new UsageError(`--agent 只支持 all | pi | claude | codex | workbuddy | dsh | copilot，收到：${raw}`);
+}
+
 function parseDurationMs(raw: string | undefined): number {
   if (raw === undefined || raw.trim().length === 0) {
     throw new UsageError('--last 需要时长格式（例如 30m、2h、1d）');
@@ -242,6 +414,7 @@ function parseArgs(argv: readonly string[]): CliOptions {
   let verbose = false;
   let noColor = process.env.NO_COLOR !== undefined || process.stdout.isTTY !== true;
   let explicitLimit: number | undefined;
+  let agent: ListAgentFilter = 'all';
   let lastMs: number | undefined;
   let eventFilter: string | undefined;
   let llm: 'auto' | 'off' = 'off';
@@ -253,7 +426,22 @@ function parseArgs(argv: readonly string[]): CliOptions {
   let sessionsRoot: string | undefined;
   let antigravity = true;
   let antigravityRoot: string | undefined;
+  let claude = true;
+  let claudeRoot: string | undefined;
+  let codex = true;
+  let codexRoot: string | undefined;
+  let workbuddy = true;
+  let workbuddyRoot: string | undefined;
+  let dsh = true;
+  let dshRoot: string | undefined;
+  let copilot = true;
+  let copilotRoot: string | undefined;
   let uninstall = false;
+  let artifactId: string | undefined;
+  let artifactCategory: ManagedArtifactCategory | undefined;
+  let artifactUninstallMode: ArtifactUninstallMode | undefined;
+  let homeDir: string | undefined;
+  let vigilRoot: string | undefined;
 
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]!;
@@ -264,12 +452,18 @@ function parseArgs(argv: readonly string[]): CliOptions {
         return {
           command: 'help',
           limit: explicitLimit ?? DEFAULT_LIST_LIMIT,
+          agent,
           json,
           verbose,
           noColor,
           llm,
           withGit,
           antigravity,
+          claude,
+          codex,
+          workbuddy,
+          dsh,
+          copilot,
           uninstall,
         };
       case '--json':
@@ -288,9 +482,46 @@ function parseArgs(argv: readonly string[]): CliOptions {
       case '--uninstall':
         uninstall = true;
         break;
+      case '--external-only':
+        if (artifactUninstallMode === 'purge_local_data') {
+          throw new UsageError('--external-only 与 --purge-local-data 不能同时使用');
+        }
+        artifactUninstallMode = 'external_only';
+        break;
+      case '--purge-local-data':
+        if (artifactUninstallMode === 'external_only') {
+          throw new UsageError('--external-only 与 --purge-local-data 不能同时使用');
+        }
+        artifactUninstallMode = 'purge_local_data';
+        break;
+      case '--id': {
+        index += 1;
+        artifactId = parseNonEmpty('--id', argv[index]);
+        break;
+      }
+      case '--category': {
+        index += 1;
+        artifactCategory = parseArtifactCategory(argv[index]);
+        break;
+      }
+      case '--home': {
+        index += 1;
+        homeDir = parseNonEmpty('--home', argv[index]);
+        break;
+      }
+      case '--vigil-root': {
+        index += 1;
+        vigilRoot = parseNonEmpty('--vigil-root', argv[index]);
+        break;
+      }
       case '--limit': {
         index += 1;
         explicitLimit = parseLimit(argv[index]);
+        break;
+      }
+      case '--agent': {
+        index += 1;
+        agent = parseAgentFilter(argv[index]);
         break;
       }
       case '--last': {
@@ -350,9 +581,56 @@ function parseArgs(argv: readonly string[]): CliOptions {
         antigravityRoot = parseNonEmpty('--antigravity-root', argv[index]);
         break;
       }
+      case '--no-claude': {
+        claude = false;
+        break;
+      }
+      case '--claude-root': {
+        index += 1;
+        claudeRoot = parseNonEmpty('--claude-root', argv[index]);
+        break;
+      }
+      case '--no-codex': {
+        codex = false;
+        break;
+      }
+      case '--codex-root': {
+        index += 1;
+        codexRoot = parseNonEmpty('--codex-root', argv[index]);
+        break;
+      }
+      case '--no-workbuddy': {
+        workbuddy = false;
+        break;
+      }
+      case '--workbuddy-root': {
+        index += 1;
+        workbuddyRoot = parseNonEmpty('--workbuddy-root', argv[index]);
+        break;
+      }
+      case '--no-dsh': {
+        dsh = false;
+        break;
+      }
+      case '--dsh-root': {
+        index += 1;
+        dshRoot = parseNonEmpty('--dsh-root', argv[index]);
+        break;
+      }
+      case '--no-copilot': {
+        copilot = false;
+        break;
+      }
+      case '--copilot-root': {
+        index += 1;
+        copilotRoot = parseNonEmpty('--copilot-root', argv[index]);
+        break;
+      }
       default: {
         if (arg.startsWith('--limit=')) {
           explicitLimit = parseLimit(arg.slice('--limit='.length));
+        } else if (arg.startsWith('--agent=')) {
+          agent = parseAgentFilter(arg.slice('--agent='.length));
         } else if (arg.startsWith('--last=')) {
           lastMs = parseDurationMs(arg.slice('--last='.length));
         } else if (arg.startsWith('--event=')) {
@@ -374,6 +652,24 @@ function parseArgs(argv: readonly string[]): CliOptions {
             '--antigravity-root',
             arg.slice('--antigravity-root='.length),
           );
+        } else if (arg.startsWith('--claude-root=')) {
+          claudeRoot = parseNonEmpty('--claude-root', arg.slice('--claude-root='.length));
+        } else if (arg.startsWith('--codex-root=')) {
+          codexRoot = parseNonEmpty('--codex-root', arg.slice('--codex-root='.length));
+        } else if (arg.startsWith('--workbuddy-root=')) {
+          workbuddyRoot = parseNonEmpty('--workbuddy-root', arg.slice('--workbuddy-root='.length));
+        } else if (arg.startsWith('--dsh-root=')) {
+          dshRoot = parseNonEmpty('--dsh-root', arg.slice('--dsh-root='.length));
+        } else if (arg.startsWith('--copilot-root=')) {
+          copilotRoot = parseNonEmpty('--copilot-root', arg.slice('--copilot-root='.length));
+        } else if (arg.startsWith('--id=')) {
+          artifactId = parseNonEmpty('--id', arg.slice('--id='.length));
+        } else if (arg.startsWith('--category=')) {
+          artifactCategory = parseArtifactCategory(arg.slice('--category='.length));
+        } else if (arg.startsWith('--home=')) {
+          homeDir = parseNonEmpty('--home', arg.slice('--home='.length));
+        } else if (arg.startsWith('--vigil-root=')) {
+          vigilRoot = parseNonEmpty('--vigil-root', arg.slice('--vigil-root='.length));
         } else if (arg.startsWith('-')) {
           throw new UsageError(`未知选项：${arg}`);
         } else {
@@ -386,6 +682,7 @@ function parseArgs(argv: readonly string[]): CliOptions {
   const [command, ...positional] = rest;
   const base = {
     limit: explicitLimit ?? (command === 'trace' ? 60 : DEFAULT_LIST_LIMIT),
+    agent,
     lastMs,
     eventFilter,
     json,
@@ -400,7 +697,22 @@ function parseArgs(argv: readonly string[]): CliOptions {
     sessionsRoot,
     antigravity,
     antigravityRoot,
+    claude,
+    claudeRoot,
+    codex,
+    codexRoot,
+    workbuddy,
+    workbuddyRoot,
+    dsh,
+    dshRoot,
+    copilot,
+    copilotRoot,
     uninstall,
+    artifactId,
+    artifactCategory,
+    artifactUninstallMode,
+    homeDir,
+    vigilRoot,
   };
   if (command === undefined) {
     return { ...base, command: 'help' };
@@ -430,6 +742,13 @@ function parseArgs(argv: readonly string[]): CliOptions {
     command === 'trace' ||
     command === 'install-pi-beacon' ||
     command === 'install-agy-hook' ||
+    command === 'install-claude-hook' ||
+    command === 'install-codex-hook' ||
+    command === 'install-workbuddy-hook' ||
+    command === 'install-dsh-hook' ||
+    command === 'install-copilot-hook' ||
+    command === 'copilot-hook' ||
+    command === 'install-harness-pack' ||
     command === 'install-launch-agent'
   ) {
     if (positional.length > 0) {
@@ -437,18 +756,51 @@ function parseArgs(argv: readonly string[]): CliOptions {
     }
     return { ...base, command };
   }
+  if (command === 'artifacts') {
+    const sub = positional[0];
+    if (sub !== 'status' && sub !== 'migrate' && sub !== 'uninstall') {
+      throw new UsageError(
+        sub === undefined
+          ? 'artifacts 需要子命令：status | migrate | uninstall'
+          : `未知 artifacts 子命令：${sub}（支持 status | migrate | uninstall）`,
+      );
+    }
+    if (positional.length > 1) {
+      throw new UsageError(`artifacts ${sub} 不接受额外位置参数：${positional.slice(1).join(' ')}`);
+    }
+    return { ...base, command: 'artifacts', artifactsAction: sub };
+  }
   if (command === 'hook') {
     const sub = positional[0];
     if (sub === undefined) {
-      throw new UsageError('hook 需要子命令，目前只支持：hook pre-tool');
+      throw new UsageError('hook 需要子命令：pre-tool | claude | codex | workbuddy | dsh | copilot');
     }
-    if (sub !== 'pre-tool') {
-      throw new UsageError(`未知 hook 子命令：${sub}（目前只支持 pre-tool）`);
+    if (
+      sub !== 'pre-tool' &&
+      sub !== 'claude' &&
+      sub !== 'codex' &&
+      sub !== 'workbuddy' &&
+      sub !== 'dsh' &&
+      sub !== 'copilot'
+    ) {
+      throw new UsageError(`未知 hook 子命令：${sub}（支持 pre-tool | claude | codex | workbuddy | dsh | copilot）`);
     }
     if (positional.length > 1) {
-      throw new UsageError(`hook pre-tool 不接受额外参数，多余参数：${positional.slice(1).join(' ')}`);
+      throw new UsageError(`hook ${sub} 不接受额外参数，多余参数：${positional.slice(1).join(' ')}`);
     }
-    return { ...base, command: 'hook-pre-tool' };
+    const hookCmd: CliCommand =
+      sub === 'claude'
+        ? 'hook-claude'
+        : sub === 'codex'
+          ? 'hook-codex'
+          : sub === 'workbuddy'
+            ? 'hook-workbuddy'
+            : sub === 'dsh'
+              ? 'hook-dsh'
+              : sub === 'copilot'
+                ? 'copilot-hook'
+                : 'hook-pre-tool';
+    return { ...base, command: hookCmd };
   }
   throw new UsageError(`未知子命令：${command}`);
 }
@@ -459,6 +811,7 @@ function createEngine() {
 
 interface DiagnoserChoice {
   readonly diagnoser: SemanticDiagnoserPort;
+  readonly assetReviewer?: AssetReviewerPort;
   readonly cache?: SemanticCachePort;
   readonly usageLedger?: UsageLedgerPort;
   /** Human-facing note written to stderr so stdout stays parseable. */
@@ -501,25 +854,262 @@ function chooseDiagnoser(options: CliOptions, enablePersistence = false): Diagno
     ...(cache === undefined ? {} : { cache }),
     ...(usageLedger === undefined ? {} : { usageLedger }),
   });
+  const assetReviewer = new OpenAIAssetReviewerAdapter({
+    baseUrl: config.baseUrl,
+    apiKey: config.apiKey,
+    model: config.model,
+    ...(config.providerName === undefined ? {} : { providerName: config.providerName }),
+    ...(usageLedger === undefined ? {} : { usageLedger }),
+  });
   const provider = config.providerName === undefined ? '' : `${config.providerName} · `;
   return {
     diagnoser: adapter,
+    assetReviewer,
     ...(cache === undefined ? {} : { cache }),
     ...(usageLedger === undefined ? {} : { usageLedger }),
     note: `L2 语义诊断已启用：${provider}${config.model}（配置来源 ${config.source}）`,
   };
 }
 
+function buildLlmAdaptersFromManager(
+  manager: LlmConfigManager,
+  deps: {
+    readonly fallback: SemanticDiagnoserPort;
+    readonly cache: SemanticCachePort;
+    readonly usageLedger: UsageLedgerPort;
+  },
+): {
+  readonly diagnoser: SemanticDiagnoserPort;
+  readonly assetReviewer?: AssetReviewerPort;
+  readonly diagnosisEndpoint?: ResolvedLlmEndpoint;
+  readonly assetReviewEndpoint?: ResolvedLlmEndpoint;
+} {
+  const diagnosisEndpoint = manager.resolveActiveDiagnosis();
+  const assetReviewEndpoint = manager.resolveActiveAssetReview();
+
+  const diagnoser: SemanticDiagnoserPort =
+    diagnosisEndpoint === undefined
+      ? deps.fallback
+      : new OpenAICompatibleDiagnoserAdapter({
+          baseUrl: diagnosisEndpoint.baseUrl,
+          apiKey: diagnosisEndpoint.apiKey,
+          model: diagnosisEndpoint.model,
+          apiFormat: diagnosisEndpoint.apiFormat,
+          authHeaderMode: diagnosisEndpoint.authHeaderMode,
+          providerName: diagnosisEndpoint.providerName,
+          ...(diagnosisEndpoint.timeoutMs === undefined
+            ? {}
+            : { timeoutMs: diagnosisEndpoint.timeoutMs }),
+          fallback: deps.fallback,
+          cache: deps.cache,
+          usageLedger: deps.usageLedger,
+        });
+
+  const assetReviewer: AssetReviewerPort | undefined =
+    assetReviewEndpoint === undefined
+      ? undefined
+      : new OpenAIAssetReviewerAdapter({
+          baseUrl: assetReviewEndpoint.baseUrl,
+          apiKey: assetReviewEndpoint.apiKey,
+          model: assetReviewEndpoint.model,
+          apiFormat: assetReviewEndpoint.apiFormat,
+          authHeaderMode: assetReviewEndpoint.authHeaderMode,
+          providerName: assetReviewEndpoint.providerName,
+          ...(assetReviewEndpoint.timeoutMs === undefined
+            ? {}
+            : { timeoutMs: assetReviewEndpoint.timeoutMs }),
+          usageLedger: deps.usageLedger,
+        });
+
+  return {
+    diagnoser,
+    ...(assetReviewer === undefined ? {} : { assetReviewer }),
+    ...(diagnosisEndpoint === undefined ? {} : { diagnosisEndpoint }),
+    ...(assetReviewEndpoint === undefined ? {} : { assetReviewEndpoint }),
+  };
+}
+
+function sessionSortTimestamp(session: DiscoveredSession): number {
+  const withStartedAt = session as DiscoveredSession & { readonly startedAt?: number };
+  return typeof withStartedAt.startedAt === 'number' && Number.isFinite(withStartedAt.startedAt)
+    ? withStartedAt.startedAt
+    : session.modifiedAt;
+}
+
 async function runList(options: CliOptions): Promise<number> {
-  const adapter = new PiJsonlAdapter();
-  const discover = adapter.discoverSessions;
-  if (discover === undefined) {
-    process.stderr.write('当前 Pi 适配器未实现会话发现能力（discoverSessions）。\n');
-    return 1;
+  const adapters: EventIngestionPort[] = [];
+  if (options.agent === 'all' || options.agent === 'pi') {
+    adapters.push(
+      new PiJsonlAdapter({
+        ...(options.sessionsRoot === undefined ? {} : { sessionsRoot: options.sessionsRoot }),
+      }),
+    );
   }
-  const sessions = await discover.call(adapter, { limit: options.limit });
+  if (options.agent === 'all' || options.agent === 'claude') {
+    adapters.push(
+      new ClaudeCodeAdapter({
+        ...(options.claudeRoot === undefined ? {} : { claudeRoot: options.claudeRoot }),
+      }),
+    );
+  }
+  if (options.agent === 'all' || options.agent === 'codex') {
+    adapters.push(
+      new CodexAdapter({
+        ...(options.codexRoot === undefined ? {} : { codexRoot: options.codexRoot }),
+      }),
+    );
+  }
+  if (options.agent === 'all' || options.agent === 'workbuddy') {
+    adapters.push(
+      new WorkBuddyAdapter({
+        ...(options.workbuddyRoot === undefined ? {} : { workBuddyRoot: options.workbuddyRoot }),
+      }),
+    );
+  }
+  if (options.agent === 'all' || options.agent === 'dsh') {
+    adapters.push(
+      new DshAdapter({
+        ...(options.dshRoot === undefined ? {} : { dshRoot: options.dshRoot }),
+      }),
+    );
+  }
+  if (options.agent === 'all' || options.agent === 'copilot') {
+    adapters.push(
+      new CopilotAdapter({
+        ...(options.copilotRoot === undefined ? {} : { copilotRoot: options.copilotRoot }),
+      }),
+    );
+  }
+
+  const settled = await Promise.allSettled(
+    adapters.map((adapter) =>
+      adapter.discoverSessions !== undefined
+        ? adapter.discoverSessions({ limit: options.limit })
+        : Promise.resolve<readonly DiscoveredSession[]>([]),
+    ),
+  );
+  const combined: DiscoveredSession[] = [];
+  for (const result of settled) {
+    if (result.status === 'fulfilled') {
+      combined.push(...result.value);
+    }
+  }
+  combined.sort(
+    (left, right) =>
+      sessionSortTimestamp(right) - sessionSortTimestamp(left) ||
+      right.modifiedAt - left.modifiedAt,
+  );
+  const sessions = combined.slice(0, options.limit);
   process.stdout.write(`${formatSessionList(sessions)}\n`);
   return 0;
+}
+
+async function readHeadText(filePath: string, maxBytes = 16 * 1024): Promise<string> {
+  try {
+    const handle = await open(filePath, 'r');
+    try {
+      const buffer = Buffer.alloc(maxBytes);
+      const { bytesRead } = await handle.read(buffer, 0, maxBytes, 0);
+      return buffer.subarray(0, bytesRead).toString('utf8');
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return '';
+  }
+}
+
+async function detectReplayIngestionAdapter(sourcePath: string): Promise<EventIngestionPort> {
+  const parserOpts = { classifyAction, normalizeErrorFingerprint };
+  const forward = sourcePath.replace(/\\/gu, '/');
+  if (sourcePath.toLowerCase().endsWith('.jsonl.zstd') || forward.includes('/.dsh/')) {
+    return new DshAdapter(parserOpts);
+  }
+  if (forward.includes('/.copilot/')) {
+    return new CopilotAdapter(parserOpts);
+  }
+
+  const head = await readHeadText(sourcePath);
+  const firstLine = head
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+
+  if (firstLine !== undefined) {
+    try {
+      const parsed = JSON.parse(firstLine) as Record<string, unknown>;
+      const type = parsed.type;
+      if (
+        type === 'session-meta' ||
+        type === 'function_call' ||
+        type === 'function_call_result' ||
+        '__codebuddyLocal' in parsed
+      ) {
+        return new WorkBuddyAdapter(parserOpts);
+      }
+      if (
+        type === 'session_meta' ||
+        type === 'turn_context' ||
+        type === 'event_msg' ||
+        type === 'response_item'
+      ) {
+        return new CodexAdapter(parserOpts);
+      }
+      if (
+        type === 'session.start' ||
+        type === 'session_start' ||
+        type === 'user.message' ||
+        type === 'tool.execution_start' ||
+        type === 'tool.execution_complete' ||
+        type === 'session.task_complete' ||
+        type === 'session.idle'
+      ) {
+        return new CopilotAdapter(parserOpts);
+      }
+      if (
+        type === 'user/message' ||
+        type === 'turn/start' ||
+        type === 'tool/call' ||
+        type === 'tool/result' ||
+        type === 'assistant/message' ||
+        type === 'turn/end' ||
+        type === 'hook/invoked' ||
+        type === 'session_header' ||
+        type === 'session/header' ||
+        (typeof parsed.id === 'string' &&
+          ('createdAt' in parsed || 'agentPreset' in parsed || 'delegationDepth' in parsed))
+      ) {
+        return new DshAdapter(parserOpts);
+      }
+      if (
+        typeof parsed.sessionId === 'string' ||
+        typeof parsed.uuid === 'string' ||
+        type === 'user' ||
+        type === 'assistant' ||
+        type === 'queue-operation' ||
+        type === 'file-history-snapshot' ||
+        type === 'attachment'
+      ) {
+        return new ClaudeCodeAdapter(parserOpts);
+      }
+      if (type === 'session') {
+        return new PiJsonlAdapter(parserOpts);
+      }
+    } catch {
+      /* 非 JSON 首行：走路径启发式兜底 */
+    }
+  }
+
+  if (forward.includes('/.workbuddy/')) {
+    return new WorkBuddyAdapter(parserOpts);
+  }
+  if (basename(sourcePath).startsWith('rollout-') || forward.includes('/.codex/')) {
+    return new CodexAdapter(parserOpts);
+  }
+  if (forward.includes('/.claude/')) {
+    return new ClaudeCodeAdapter(parserOpts);
+  }
+  return new PiJsonlAdapter(parserOpts);
 }
 
 async function runReplay(options: CliOptions): Promise<number> {
@@ -529,11 +1119,9 @@ async function runReplay(options: CliOptions): Promise<number> {
     process.stderr.write(`${choice.note}\n`);
   }
 
+  const ingestion = await detectReplayIngestionAdapter(sourcePath);
   const service = new ReplayService({
-    ingestion: new PiJsonlAdapter({
-      classifyAction,
-      normalizeErrorFingerprint,
-    }),
+    ingestion,
     diagnoser: choice.diagnoser,
     createEngine,
     ...(options.withGit ? { groundTruth: new GitGroundTruthAdapter() } : {}),
@@ -588,6 +1176,46 @@ function createAntigravityTailer(antigravityRoot: string | undefined): Antigravi
   });
 }
 
+function createClaudeTailer(claudeRoot: string | undefined): ClaudeCodeLiveTailer {
+  return new ClaudeCodeLiveTailer({
+    ...(claudeRoot === undefined ? {} : { claudeRoot }),
+    classifyAction,
+    normalizeErrorFingerprint,
+  });
+}
+
+function createCodexTailer(codexRoot: string | undefined): CodexLiveTailer {
+  return new CodexLiveTailer({
+    ...(codexRoot === undefined ? {} : { codexRoot }),
+    classifyAction,
+    normalizeErrorFingerprint,
+  });
+}
+
+function createWorkBuddyTailer(workBuddyRoot: string | undefined): WorkBuddyLiveTailer {
+  return new WorkBuddyLiveTailer({
+    ...(workBuddyRoot === undefined ? {} : { workBuddyRoot }),
+    classifyAction,
+    normalizeErrorFingerprint,
+  });
+}
+
+function createDshTailer(dshRoot: string | undefined): DshLiveTailer {
+  return new DshLiveTailer({
+    ...(dshRoot === undefined ? {} : { dshRoot }),
+    classifyAction,
+    normalizeErrorFingerprint,
+  });
+}
+
+function createCopilotTailer(copilotRoot: string | undefined): CopilotLiveTailer {
+  return new CopilotLiveTailer({
+    ...(copilotRoot === undefined ? {} : { copilotRoot }),
+    classifyAction,
+    normalizeErrorFingerprint,
+  });
+}
+
 async function removeSocketFile(socketPath: string): Promise<void> {
   try {
     await rm(socketPath, { force: true });
@@ -598,21 +1226,101 @@ async function removeSocketFile(socketPath: string): Promise<void> {
 
 async function runDaemon(options: CliOptions): Promise<number> {
   const socketPath = options.socketPath ?? defaultSocketPath();
-  const choice = chooseDiagnoser(options, true);
-  if (choice.note !== undefined) {
-    process.stderr.write(`${choice.note}\n`);
+  const llmConfigManager = new LlmConfigManager({
+    defaultEnabled: options.llm !== 'off',
+    ...(options.baseUrl || options.model
+      ? {
+          explicitOverride: {
+            ...(options.baseUrl ? { baseUrl: options.baseUrl } : {}),
+            ...(options.model ? { model: options.model } : {}),
+          },
+        }
+      : {}),
+  });
+  const fallback = new NoOpDiagnoserAdapter();
+  const cache = new FileSemanticCache();
+  const initialDiagEndpoint = llmConfigManager.resolveActiveDiagnosis();
+  const usageLedger = new JsonlUsageLedger(
+    initialDiagEndpoint === undefined ? {} : { defaultModel: initialDiagEndpoint.model },
+  );
+  const initialAdapters = buildLlmAdaptersFromManager(llmConfigManager, {
+    fallback,
+    cache,
+    usageLedger,
+  });
+  if (initialAdapters.diagnosisEndpoint !== undefined) {
+    const ep = initialAdapters.diagnosisEndpoint;
+    process.stderr.write(
+      `L2 语义诊断已启用：${ep.providerName} · ${ep.model} (${ep.apiFormat}，配置来源 ${ep.source})\n`,
+    );
+  } else if (options.llm !== 'off') {
+    process.stderr.write(
+      '未找到可用 LLM 配置（--base-url/--model、AGENT_PULSE_LLM_* 或 ~/.pi/agent/models.json），已降级为离线确定性诊断。\n',
+    );
   }
 
   const piTailer = createTailer(options.sessionsRoot);
   const antigravityRoot = options.antigravityRoot ?? defaultAntigravityRoot();
-  const ingestion: LiveIngestionPort = options.antigravity
-    ? new CompositeLiveIngestion(
-        [piTailer, createAntigravityTailer(options.antigravityRoot)],
-        { onLog: (message) => process.stderr.write(`[agentpulse] ${message}\n`) },
-      )
-    : piTailer;
-  const server = new UnixSocketServer({ socketPath });
-  const cache = choice.cache;
+  const agyTailer = createAntigravityTailer(options.antigravityRoot);
+  const claudeRoot = options.claudeRoot ?? defaultClaudeRoot();
+  const claudeTailer = createClaudeTailer(options.claudeRoot);
+  const codexRoot = options.codexRoot ?? defaultCodexRoot();
+  const codexTailer = createCodexTailer(options.codexRoot);
+  const workBuddyRoot = options.workbuddyRoot ?? defaultWorkBuddyRoot();
+  const workBuddyTailer = createWorkBuddyTailer(options.workbuddyRoot);
+  const dshRoot = options.dshRoot ?? defaultDshRoot();
+  const dshTailer = createDshTailer(options.dshRoot);
+  const copilotRoot = options.copilotRoot ?? defaultCopilotRoot();
+  const copilotTailer = createCopilotTailer(options.copilotRoot);
+
+  const disabledByCli = new Set<ManagedAgentSourceId>();
+  if (!options.antigravity) disabledByCli.add('antigravity');
+  if (!options.claude) disabledByCli.add('claude-code');
+  if (!options.codex) disabledByCli.add('codex');
+  if (!options.workbuddy) disabledByCli.add('workbuddy');
+  if (!options.dsh) disabledByCli.add('dsh');
+  if (!options.copilot) disabledByCli.add('copilot');
+
+  let daemonRef: LiveDaemon | undefined;
+  const adoptionRecorder = new SqliteHarnessAdoptionRecorder();
+  const sourceRegistry = new SourceRegistry({
+    tailers: {
+      pi: piTailer,
+      antigravity: agyTailer,
+      'claude-code': claudeTailer,
+      codex: codexTailer,
+      workbuddy: workBuddyTailer,
+      dsh: dshTailer,
+      copilot: copilotTailer,
+    },
+    ...(options.antigravityRoot === undefined ? {} : { antigravityRoot: options.antigravityRoot }),
+    ...(options.claudeRoot === undefined ? {} : { claudeRoot: options.claudeRoot }),
+    ...(options.codexRoot === undefined ? {} : { codexRoot: options.codexRoot }),
+    ...(options.workbuddyRoot === undefined ? {} : { workBuddyRoot: options.workbuddyRoot }),
+    ...(options.dshRoot === undefined ? {} : { dshRoot: options.dshRoot }),
+    ...(options.copilotRoot === undefined ? {} : { copilotRoot: options.copilotRoot }),
+    disabledByCli,
+    adoptionRecorder,
+    onSourceDisabled: (sourceId) => {
+      daemonRef?.removeSessionsByAgentType(sourceId);
+    },
+    onRecordExternalArtifact: (entry) => daemonRef?.recordExternalArtifact(entry),
+    onExternalArtifactMutated: () => {
+      if (daemonRef === undefined) return;
+      return daemonRef.refreshManagedArtifacts().then(() => undefined);
+    },
+    onLog: (message) => process.stderr.write(`[vigil] ${message}\n`),
+  });
+
+  const server = new UnixSocketServer({
+    socketPath,
+    onRuntimeGuardrailConfig: (enabled) => {
+      daemonRef?.setRuntimeGuardrailHintsEnabled(enabled);
+    },
+    onDangerousCommandGuardConfig: (enabled) => {
+      daemonRef?.setDangerousCommandGuardEnabled(enabled);
+    },
+  });
   const groundTruth = new GitGroundTruthAdapter({ timeoutMs: 1500 });
   const policyEvaluator = new FsPolicyEvaluator();
   const trapMemory = new SqliteTrapMemoryAdapter();
@@ -620,65 +1328,192 @@ async function runDaemon(options: CliOptions): Promise<number> {
   const commandBaselinesAdapter = new SqliteCommandBaselinesAdapter();
   const commandBaselines = commandBaselinesAdapter.loadBaselines();
   const processProbe = new MacOsProcessProbeAdapter();
+  const multicaResolver = createMulticaIssueResolver();
   const traceRecorder = new FileTraceRecorder({ source: 'daemon' });
-  const daemon = new LiveDaemon({
-    ingestion,
+  const runtimeStateStore = new RuntimeStateStore({
+    onError: (error) =>
+      process.stderr.write(
+        `[vigil] runtimeStateStore error: ${error instanceof Error ? errorToString(error) : String(error)}\n`,
+      ),
+  });
+  let smartflowSyncer: SmartFlowBackgroundSyncer | undefined;
+  const harnessWorkshop = new HarnessWorkshopService({
+    resolvePlaybooksForSource: (sourceId) => sourceRegistry.getInstalledHarnessPlaybooks(sourceId),
+    syncBeforeAudit: async () => {
+      await smartflowSyncer?.runOrWait();
+    },
+    onUpdate: (snapshot) => {
+      daemonRef?.broadcastHarnessWorkshop(snapshot);
+    },
+    onLog: (message) => process.stderr.write(`[vigil] ${message}\n`),
+  });
+  const costWorkshop = new CostWorkshopService({
+    onSnapshotChange: (snapshot) => {
+      daemonRef?.broadcastCostAuditSnapshot(snapshot);
+    },
+    onLog: (message) => process.stderr.write(`[vigil] ${message}\n`),
+  });
+  const daemon: LiveDaemon = new LiveDaemon({
+    ingestion: sourceRegistry,
     ipc: server,
-    diagnoser: choice.diagnoser,
+    diagnoser: initialAdapters.diagnoser,
+    ...(initialAdapters.assetReviewer === undefined
+      ? {}
+      : { assetReviewer: initialAdapters.assetReviewer }),
     groundTruth,
     policyEvaluator,
     trapMemory,
     assetWorkbench,
     commandBaselines,
     processProbe,
+    multicaResolver,
     enableCommandSlo: true,
-    ...(choice.usageLedger === undefined ? {} : { usageLedger: choice.usageLedger }),
-    ...(cache === undefined
-      ? {}
-      : {
-          lookupCachedAnnotation: (sessionId, turnId, contentHash) =>
-            cache.get(buildTurnCacheKey(sessionId, turnId, contentHash)),
-        }),
+    usageLedger,
+    lookupCachedAnnotation: (sessionId, turnId, contentHash) =>
+      cache.get(buildTurnCacheKey(sessionId, turnId, contentHash)),
     l2AutoMode: 'alerts_only',
     createEngine,
     traceRecorder,
-    onWatchFile: (filePath) => piTailer.watchFile(filePath),
-    onLog: (message) => process.stderr.write(`[agentpulse] ${message}\n`),
+    sourceRegistry,
+    runtimeStateStore,
+    getLlmConfig: () => llmConfigManager.getSnapshot(),
+    onLlmConfigRefresh: () => {
+      const snapshot = llmConfigManager.refresh();
+      const nextAdapters = buildLlmAdaptersFromManager(llmConfigManager, {
+        fallback,
+        cache,
+        usageLedger,
+      });
+      daemon.updateLlmAdapters({
+        diagnoser: nextAdapters.diagnoser,
+        ...(nextAdapters.assetReviewer === undefined
+          ? {}
+          : { assetReviewer: nextAdapters.assetReviewer }),
+      });
+      daemon.broadcastLlmConfigSnapshot(snapshot);
+      return snapshot;
+    },
+    onLlmConfigSave: (req) => {
+      const result = llmConfigManager.save(req);
+      if (result.ok) {
+        const nextAdapters = buildLlmAdaptersFromManager(llmConfigManager, {
+          fallback,
+          cache,
+          usageLedger,
+        });
+        daemon.updateLlmAdapters({
+          diagnoser: nextAdapters.diagnoser,
+          ...(nextAdapters.assetReviewer === undefined
+            ? {}
+            : { assetReviewer: nextAdapters.assetReviewer }),
+        });
+      }
+      return result;
+    },
+    onLlmConfigTest: (req) => llmConfigManager.testConnectivity(req),
+    enableCodexAppServer: options.codex,
+    codexRoot,
+    ...(options.antigravityRoot === undefined ? {} : { antigravityRoot: options.antigravityRoot }),
+    ...(options.claudeRoot === undefined ? {} : { claudeRoot: options.claudeRoot }),
+    ...(options.workbuddyRoot === undefined ? {} : { workBuddyRoot: options.workbuddyRoot }),
+    ...(options.dshRoot === undefined ? {} : { dshRoot: options.dshRoot }),
+    ...(options.copilotRoot === undefined ? {} : { copilotRoot: options.copilotRoot }),
+    onSyncHarnessWorkshopFromDisk: () => {
+      harnessWorkshop.syncLocalPlaybookStates();
+    },
+    onWatchFile: (filePath) => sourceRegistry.watchFile(filePath),
+    getAgentSources: () =>
+      sourceRegistry.getStatuses(
+        daemon.getActiveCountsBySource(),
+        daemon.getUsageBySource(),
+      ),
+    onSourceControl: async (control) => {
+      const result = await sourceRegistry.applyControl(control);
+      if (
+        result.ok &&
+        (control.op === 'install_harness_pack' ||
+          control.op === 'uninstall_harness_pack' ||
+          control.op === 'set_harness_playbook')
+      ) {
+        harnessWorkshop.syncLocalPlaybookStates();
+        void harnessWorkshop.refresh();
+      }
+      return result;
+    },
+    getHarnessWorkshop: () => harnessWorkshop.getSnapshot(),
+    onHarnessWorkshopRefresh: async (opts) => {
+      await harnessWorkshop.refresh({ ...opts, forceSync: true });
+    },
+    costWorkshop,
+    isSourceMonitoringEnabled: (sourceId) => sourceRegistry.isMonitoringEnabled(sourceId),
+    onLog: (message) => process.stderr.write(`[vigil] ${message}\n`),
   });
+  daemonRef = daemon;
 
   await daemon.start();
-  const smartflowSyncer = new SmartFlowBackgroundSyncer({
+  const initialWorkshopTimer = setTimeout(() => {
+    void harnessWorkshop.refresh();
+  }, 3000);
+  if (typeof initialWorkshopTimer.unref === 'function') {
+    initialWorkshopTimer.unref();
+  }
+  smartflowSyncer = new SmartFlowBackgroundSyncer({
     onSynced: (summary) => {
       const refreshed = commandBaselinesAdapter.loadBaselines();
       daemon.updateCommandBaselines(refreshed);
       daemon.refreshAssetCandidates();
+      void harnessWorkshop.refresh();
+      const costSnap = costWorkshop.getSnapshot();
+      if (costSnap.status !== 'idle') {
+        void costWorkshop.refresh({ days: costSnap.days, sync: false });
+      }
       traceRecorder.record('smartflow_sync', { ...summary, baselineCount: refreshed.size });
     },
     onError: (detail) => {
       traceRecorder.record('smartflow_sync_error', { detail: detail.slice(0, 400) });
     },
   });
-  smartflowSyncer.start();
+  // 停用 15 分钟周期性后台 sync+mine，保留 smartflowSyncer.runOrWait() 供用户主动刷新耗能透视/工坊时按需执行
   traceRecorder.record('daemon_boot', {
     socket: socketPath,
     baselineCount: commandBaselines.size,
     antigravity: options.antigravity,
+    claude: options.claude,
+    codex: options.codex,
+    workbuddy: options.workbuddy,
+    dsh: options.dsh,
+    copilot: options.copilot,
   });
   const stateDir = defaultPulseStateDir();
   process.stdout.write(
     [
-      'AgentPulse Daemon 已启动',
+      'Vigil Daemon 已启动',
       `  socket      ${socketPath}`,
-      `  会话目录    ${options.sessionsRoot ?? '~/.pi/agent/sessions（递归尾随）'}`,
-      options.antigravity
+      `  会话目录    ${options.sessionsRoot ?? '~/.pi/agent/sessions + ~/.multica/pi-sessions（递归尾随）'}`,
+      sourceRegistry.isMonitoringEnabled('antigravity')
         ? `  Antigravity ${antigravityRoot}（transcript 增量尾随 + conversation_summaries.db 只读）`
-        : '  Antigravity 已关闭（--no-antigravity）',
-      `  L2 诊断     ${choice.diagnoser.name}`,
+        : '  Antigravity 已关闭',
+      sourceRegistry.isMonitoringEnabled('claude-code')
+        ? `  Claude Code ${claudeRoot}（projects JSONL 增量尾随）`
+        : '  Claude Code 已关闭',
+      sourceRegistry.isMonitoringEnabled('codex')
+        ? `  Codex       ${codexRoot}（rollout JSONL 增量尾随）`
+        : '  Codex       已关闭',
+      sourceRegistry.isMonitoringEnabled('workbuddy')
+        ? `  WorkBuddy   ${workBuddyRoot}（projects JSONL 增量尾随）`
+        : '  WorkBuddy   已关闭',
+      sourceRegistry.isMonitoringEnabled('dsh')
+        ? `  DSH         ${dshRoot}（sessions JSONL / zstd 增量尾随）`
+        : '  DSH         已关闭',
+      sourceRegistry.isMonitoringEnabled('copilot')
+        ? `  Copilot CLI ${copilotRoot}（session-state events.jsonl 增量尾随）`
+        : '  Copilot CLI 已关闭',
+      `  L2 诊断     ${initialAdapters.diagnoser.name}`,
       `  L2 模式     按需解读 + 红色异常自动诊断（常态 0 Token）`,
       `  缓存与留痕  ${stateDir}`,
       `  黑匣子日志  ${defaultTraceLogDir()}`,
       `  命令 SLO    已加载 ${commandBaselines.size} 类历史 P95 基线 + 4 层卡死归因与活体探针`,
-      `  知识回流    SmartFlow 自动增量同步（Pi / Antigravity / Claude / Codex · 每 15 分钟）`,
+      `  知识回流    SmartFlow 按需增量同步（打开耗能透视/工坊点刷新时触发）`,
       `  终端看板    npm run replay -- watch${options.socketPath === undefined ? '' : ` --socket ${socketPath}`}`,
       '  （Ctrl+C 优雅退出并清理 socket）',
       '',
@@ -687,11 +1522,11 @@ async function runDaemon(options: CliOptions): Promise<number> {
 
   let exiting = false;
   const onSighup = (): void => {
-    process.stderr.write('[agentpulse] 忽略 SIGHUP，继续常驻运行\n');
+    process.stderr.write('[vigil] 忽略 SIGHUP，继续常驻运行\n');
   };
   const onUnhandledRejection = (reason: unknown): void => {
     const detail = reason instanceof Error ? (reason.stack ?? errorToString(reason)) : String(reason);
-    process.stderr.write(`[${new Date().toISOString()}] [agentpulse] unhandledRejection: ${detail}\n`);
+    process.stderr.write(`[${new Date().toISOString()}] [vigil] unhandledRejection: ${detail}\n`);
     traceRecorder.record('unhandled_rejection', { detail: detail.slice(0, 1000) });
   };
 
@@ -699,7 +1534,7 @@ async function runDaemon(options: CliOptions): Promise<number> {
   const onUncaughtException = (error: Error): void => {
     const detail = error.stack ?? error.message;
     process.stderr.write(
-      `[${new Date().toISOString()}] [agentpulse] uncaughtException: ${detail}\n`,
+      `[${new Date().toISOString()}] [vigil] uncaughtException: ${detail}\n`,
     );
     traceRecorder.record('uncaught_exception', { detail: detail.slice(0, 1000) });
     if (!exiting) {
@@ -735,7 +1570,7 @@ async function runDaemon(options: CliOptions): Promise<number> {
     }
     await Promise.race([
       Promise.resolve().then(() => {
-        smartflowSyncer.stop();
+        smartflowSyncer?.stop();
         return daemon.stop().then(() => removeSocketFile(socketPath));
       }),
       new Promise<void>((resolve) => {
@@ -746,10 +1581,10 @@ async function runDaemon(options: CliOptions): Promise<number> {
     if (outcome.kind === 'fatal') {
       return 1;
     }
-    process.stdout.write('AgentPulse Daemon 已停止，socket 已清理。\n');
+    process.stdout.write('Vigil Daemon 已停止，socket 已清理。\n');
     return 0;
   } finally {
-    smartflowSyncer.stop();
+    smartflowSyncer?.stop();
     process.off('SIGHUP', onSighup);
     process.off('unhandledRejection', onUnhandledRejection);
     process.off('uncaughtException', onUncaughtException);
@@ -823,7 +1658,7 @@ async function runWatch(options: CliOptions): Promise<number> {
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     process.stderr.write(
-      `无法连接 AgentPulse Daemon（${socketPath}）：${message}\n请先启动后台服务：npm run replay -- daemon\n`,
+      `无法连接 Vigil Daemon（${socketPath}）：${message}\n请先启动后台服务：npm run replay -- daemon\n`,
     );
     return 1;
   }
@@ -843,9 +1678,9 @@ async function runWatch(options: CliOptions): Promise<number> {
   shuttingDown = true;
   client.close();
   if (options.json) {
-    process.stderr.write('已断开 AgentPulse Daemon 订阅。\n');
+    process.stderr.write('已断开 Vigil Daemon 订阅。\n');
   } else {
-    process.stdout.write('\n已断开 AgentPulse Daemon 连接。\n');
+    process.stdout.write('\n已断开 Vigil Daemon 连接。\n');
   }
   return 0;
 }
@@ -976,7 +1811,7 @@ async function runInstallBeacon(options: CliOptions): Promise<number> {
         '',
         '注意：',
         '  · 重启 Pi 后心跳事件才会完全停止；',
-        '  · AgentPulse Daemon / watch 不受影响，只是会退化到纯 JSONL 尾随模式',
+        '  · Vigil Daemon / watch 不受影响，只是会退化到纯 JSONL 尾随模式',
         '    （丢失「思考中 / 等待弹窗 / agent_settled」等细粒度实时状态）。',
         '',
       ].join('\n'),
@@ -1042,7 +1877,7 @@ async function readStdinText(): Promise<string> {
  */
 async function runHookPreTool(): Promise<number> {
   let payload: unknown = {};
-  let decision: { readonly decision: string; readonly reason?: string } = { decision: 'allow' };
+  let decision: { readonly decision: string; readonly reason?: string } = { decision: 'ask' };
   try {
     const raw = await readStdinText();
     if (raw.trim().length > 0) {
@@ -1050,7 +1885,7 @@ async function runHookPreTool(): Promise<number> {
     }
     decision = await handleAgyPreToolUse(payload);
   } catch {
-    decision = { decision: 'allow' };
+    decision = { decision: 'ask' };
   }
   try {
     process.stdout.write(`${JSON.stringify(decision)}\n`);
@@ -1058,6 +1893,246 @@ async function runHookPreTool(): Promise<number> {
     /* stdout 已关闭：忽略 */
   }
   return 0;
+}
+
+async function runHookClaude(): Promise<number> {
+  try {
+    const raw = await readStdinText();
+    const payload: unknown = raw.trim().length > 0 ? JSON.parse(raw) : {};
+    const result = await handleClaudeHook(payload);
+    if (result.stdoutJson !== undefined) {
+      process.stdout.write(`${JSON.stringify(result.stdoutJson)}\n`);
+    }
+  } catch {
+    /* 绝不阻断 Claude Code */
+  }
+  return 0;
+}
+
+async function runHookCodex(): Promise<number> {
+  try {
+    const raw = await readStdinText();
+    const payload: unknown = raw.trim().length > 0 ? JSON.parse(raw) : {};
+    const result = await handleCodexHook(payload);
+    if (result.stdoutJson !== undefined) {
+      process.stdout.write(`${JSON.stringify(result.stdoutJson)}\n`);
+    }
+  } catch {
+    /* 绝不阻断 Codex */
+  }
+  return 0;
+}
+
+async function runHookWorkBuddy(): Promise<number> {
+  try {
+    const raw = await readStdinText();
+    const payload: unknown = raw.trim().length > 0 ? JSON.parse(raw) : {};
+    const result = await handleWorkBuddyHook(payload);
+    if (result.stdoutJson !== undefined) {
+      process.stdout.write(`${JSON.stringify(result.stdoutJson)}\n`);
+    }
+  } catch {
+    /* 绝不阻断 WorkBuddy */
+  }
+  return 0;
+}
+
+async function runHookDsh(): Promise<number> {
+  try {
+    const raw = await readStdinText();
+    const payload: unknown = raw.trim().length > 0 ? JSON.parse(raw) : {};
+    const result = await handleDshHook(payload);
+    if (result.stdoutJson !== undefined) {
+      process.stdout.write(`${JSON.stringify(result.stdoutJson)}\n`);
+    }
+  } catch {
+    /* 绝不阻断 DeepSeek Harness */
+  }
+  return 0;
+}
+
+async function runHookCopilot(eventName?: string): Promise<number> {
+  const isPreToolUse = eventName?.trim().toLowerCase() === 'pretooluse';
+  try {
+    const raw = await readStdinText();
+    const result = await runCopilotHookFromStdin(raw, {
+      ...(eventName === undefined ? {} : { eventName }),
+    });
+    if (result.stdoutJson !== undefined) {
+      process.stdout.write(`${JSON.stringify(result.stdoutJson)}\n`);
+    } else if (isPreToolUse) {
+      process.stdout.write('{"permissionDecision":"allow"}\n');
+    }
+  } catch {
+    if (isPreToolUse) {
+      try {
+        process.stdout.write('{"permissionDecision":"allow"}\n');
+      } catch {
+        /* ignore closed stdout */
+      }
+    }
+  }
+  return 0;
+}
+
+async function runInstallClaudeHook(options: CliOptions): Promise<number> {
+  try {
+    const result = await installClaudeHook({
+      ...(options.uninstall ? { uninstall: true } : {}),
+      ...(options.claudeRoot === undefined ? {} : { claudeRoot: options.claudeRoot }),
+    });
+    if (options.uninstall) {
+      process.stdout.write(
+        result.changed
+          ? `已卸载 Claude Code Hook：${result.settingsPath}\n`
+          : `未安装 Claude Code Hook（${result.settingsPath}），无需卸载。\n`,
+      );
+      return 0;
+    }
+    process.stdout.write(
+      [
+        result.changed
+          ? `已安装 Claude Code Hooks：${result.settingsPath}`
+          : `Claude Code Hooks 已是最新，无需重复安装：${result.settingsPath}`,
+        `  命令  ${result.hookCommand}`,
+        '卸载：npm run replay -- install-claude-hook --uninstall',
+        '',
+      ].join('\n'),
+    );
+    return 0;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`安装 Claude Code Hook 失败：${message}\n`);
+    return 1;
+  }
+}
+
+async function runInstallCodexHook(options: CliOptions): Promise<number> {
+  try {
+    const result = await installCodexHook({
+      ...(options.uninstall ? { uninstall: true } : {}),
+      ...(options.codexRoot === undefined ? {} : { codexRoot: options.codexRoot }),
+    });
+    if (options.uninstall) {
+      process.stdout.write(
+        result.changed
+          ? `已卸载 Codex Hook：${result.hooksPath}\n`
+          : `未安装 Codex Hook（${result.hooksPath}），无需卸载。\n`,
+      );
+      return 0;
+    }
+    process.stdout.write(
+      [
+        result.changed
+          ? `已安装 Codex Hooks：${result.hooksPath}`
+          : `Codex Hooks 已是最新，无需重复安装：${result.hooksPath}`,
+        `  命令  ${result.hookCommand}`,
+        '卸载：npm run replay -- install-codex-hook --uninstall',
+        '',
+      ].join('\n'),
+    );
+    return 0;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`安装 Codex Hook 失败：${message}\n`);
+    return 1;
+  }
+}
+
+async function runInstallWorkBuddyHook(options: CliOptions): Promise<number> {
+  try {
+    const result = await installWorkBuddyHook({
+      ...(options.uninstall ? { uninstall: true } : {}),
+      ...(options.workbuddyRoot === undefined ? {} : { workBuddyRoot: options.workbuddyRoot }),
+    });
+    if (options.uninstall) {
+      process.stdout.write(
+        result.changed
+          ? `已卸载 WorkBuddy Hook：${result.settingsPath}\n`
+          : `未安装 WorkBuddy Hook（${result.settingsPath}），无需卸载。\n`,
+      );
+      return 0;
+    }
+    process.stdout.write(
+      [
+        result.changed
+          ? `已安装 WorkBuddy Hooks：${result.settingsPath}`
+          : `WorkBuddy Hooks 已是最新，无需重复安装：${result.settingsPath}`,
+        `  命令  ${result.hookCommand}`,
+        '卸载：npm run replay -- install-workbuddy-hook --uninstall',
+        '',
+      ].join('\n'),
+    );
+    return 0;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`安装 WorkBuddy Hook 失败：${message}\n`);
+    return 1;
+  }
+}
+
+async function runInstallDshHook(options: CliOptions): Promise<number> {
+  try {
+    const result = await installDshHook({
+      ...(options.uninstall ? { uninstall: true } : {}),
+      ...(options.dshRoot === undefined ? {} : { dshRoot: options.dshRoot }),
+    });
+    if (options.uninstall) {
+      process.stdout.write(
+        result.changed
+          ? `已卸载 DeepSeek Harness Hook：${result.hooksPath}\n`
+          : `未安装 DeepSeek Harness Hook（${result.hooksPath}），无需卸载。\n`,
+      );
+      return 0;
+    }
+    process.stdout.write(
+      [
+        result.changed
+          ? `已安装 DeepSeek Harness Hooks：${result.hooksPath}`
+          : `DeepSeek Harness Hooks 已是最新，无需重复安装：${result.hooksPath}`,
+        `  命令  ${result.hookCommand}`,
+        '卸载：npm run replay -- install-dsh-hook --uninstall',
+        '',
+      ].join('\n'),
+    );
+    return 0;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`安装 DeepSeek Harness Hook 失败：${message}\n`);
+    return 1;
+  }
+}
+
+async function runInstallCopilotHook(options: CliOptions): Promise<number> {
+  try {
+    const result = await installCopilotHook({
+      ...(options.uninstall ? { uninstall: true } : {}),
+      ...(options.copilotRoot === undefined ? {} : { copilotRoot: options.copilotRoot }),
+    });
+    if (options.uninstall) {
+      process.stdout.write(
+        result.changed
+          ? `已卸载 Copilot CLI Hook：${result.hookPath}\n`
+          : `未安装 Copilot CLI Hook（${result.hookPath}），无需卸载。\n`,
+      );
+      return 0;
+    }
+    process.stdout.write(
+      [
+        result.changed
+          ? `已安装 Copilot CLI Hooks：${result.hookPath}`
+          : `Copilot CLI Hooks 已是最新，无需重复安装：${result.hookPath}`,
+        `  命令  ${result.hookCommand}`,
+        '卸载：npm run replay -- install-copilot-hook --uninstall',
+        '',
+      ].join('\n'),
+    );
+    return 0;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`安装 Copilot CLI Hook 失败：${message}\n`);
+    return 1;
+  }
 }
 
 async function runInstallAgyHook(options: CliOptions): Promise<number> {
@@ -1111,6 +2186,67 @@ function errorToString(error: Error): string {
   return error.message.length > 0 ? error.message : String(error);
 }
 
+function resolveHarnessPackTargets(agent: ListAgentFilter): readonly HarnessPackSourceId[] {
+  switch (agent) {
+    case 'pi':
+      return ['pi'];
+    case 'claude':
+      return ['claude-code'];
+    case 'codex':
+      return ['codex'];
+    case 'workbuddy':
+      return ['workbuddy'];
+    case 'dsh':
+      return [];
+    case 'copilot':
+      return ['copilot'];
+    case 'all':
+      return ['pi', 'claude-code', 'codex', 'workbuddy'];
+  }
+}
+
+async function runInstallHarnessPack(options: CliOptions): Promise<number> {
+  const targets = resolveHarnessPackTargets(options.agent);
+  const uninstall = options.uninstall;
+  const adoptionRecorder = new SqliteHarnessAdoptionRecorder();
+
+  for (const sourceId of targets) {
+    const result = await installHarnessPack({ sourceId, uninstall });
+    if (result.changed) {
+      try {
+        adoptionRecorder.record({
+          agent: sourceId,
+          packVersion: result.packVersion,
+          action: uninstall ? 'disabled' : 'enabled',
+          targetPath: result.displayPath,
+          note: 'cli',
+        });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        process.stderr.write(`[vigil] 记录 Harness 采纳事件失败（已忽略）：${msg}\n`);
+      }
+    }
+    if (uninstall) {
+      process.stdout.write(
+        result.changed
+          ? `已卸载 ${sourceId} 效率约定包：${result.targetPath}\n`
+          : `未检测到 ${sourceId} 效率约定包，无需卸载：${result.targetPath}\n`,
+      );
+      continue;
+    }
+
+    let extra = '';
+    if (sourceId === 'pi' && !existsSync(defaultPiBeaconTargetPath())) {
+      const beaconResult = await installPiBeaconFile();
+      extra = `（已同步安装 Pi 心跳与 update_steps 扩展：${beaconResult.targetPath}）`;
+    }
+    const prefix = result.changed ? `已安装 ${sourceId} 效率约定包` : `${sourceId} 效率约定包已是最新`;
+    process.stdout.write(`${prefix}：${result.targetPath}${extra}\n`);
+  }
+
+  return 0;
+}
+
 async function runInstallLaunchAgent(options: CliOptions): Promise<number> {
   try {
     const result = await installLaunchAgent(options.uninstall ? { uninstall: true } : {});
@@ -1146,6 +2282,123 @@ async function runInstallLaunchAgent(options: CliOptions): Promise<number> {
     process.stderr.write(`安装 LaunchAgent 失败：${message}\n`);
     return 1;
   }
+}
+
+async function runArtifacts(options: CliOptions): Promise<number> {
+  const action = options.artifactsAction ?? 'status';
+  const assetWorkbench =
+    action === 'uninstall'
+      ? new SqliteAssetWorkbenchAdapter({
+          ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
+          ...(options.vigilRoot === undefined ? {} : { vigilRoot: options.vigilRoot }),
+        })
+      : undefined;
+
+  const { artifactRegistry } = createManagedArtifactServices({
+    ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
+    ...(options.vigilRoot === undefined ? {} : { vigilRoot: options.vigilRoot }),
+    ...(options.claudeRoot === undefined ? {} : { claudeRoot: options.claudeRoot }),
+    ...(options.codexRoot === undefined ? {} : { codexRoot: options.codexRoot }),
+    ...(options.workbuddyRoot === undefined ? {} : { workBuddyRoot: options.workbuddyRoot }),
+    ...(options.dshRoot === undefined ? {} : { dshRoot: options.dshRoot }),
+    ...(options.copilotRoot === undefined ? {} : { copilotRoot: options.copilotRoot }),
+    ...(assetWorkbench === undefined
+      ? {}
+      : {
+          onArtifactsUninstalled: (items, mode) => {
+            archiveWorkbenchAssetsForUninstalledItems(assetWorkbench, items, mode);
+          },
+        }),
+    snapshotEnricher: createArtifactEffectivenessEnricher(),
+  });
+
+  if (action === 'status') {
+    const snapshot = await artifactRegistry.inspectSnapshot();
+    if (options.json) {
+      process.stdout.write(`${JSON.stringify(snapshot, null, 2)}\n`);
+      return 0;
+    }
+
+    const lines: string[] = [
+      `Vigil 托管产出物盘点（${snapshot.vigilRoot}）`,
+      `  手册目录          ${snapshot.handbookDir}`,
+      `  生效托管条目      ${snapshot.summary.activeCount} 项（Hooks ${snapshot.summary.hookCount} · 效率围栏 ${snapshot.summary.fenceCount} · 手册规则 ${snapshot.summary.handbookRuleCount} · 硬门禁 ${snapshot.summary.policyGuardCount}）`,
+      `  历史待迁移项      ${snapshot.summary.legacyCount} 项`,
+      `  估算首轮 Token    ~${snapshot.summary.totalEstimatedTokens} tokens`,
+      '',
+    ];
+
+    if (snapshot.items.length === 0) {
+      lines.push('当前未发现任何 Vigil 托管或历史遗留条目。');
+    } else {
+      lines.push('条目明细:');
+      for (const item of snapshot.items) {
+        const tokenLabel =
+          item.estimatedTokens !== undefined && item.estimatedTokens > 0
+            ? ` · ~${item.estimatedTokens} tok`
+            : '';
+        lines.push(
+          `  [${item.status}] ${item.id}  (${item.category} · 来源 ${item.origin}${tokenLabel})`,
+        );
+        lines.push(`      路径: ${item.displayPath} — ${item.title}`);
+      }
+    }
+
+    if (snapshot.summary.legacyCount > 0) {
+      lines.push('');
+      lines.push(
+        `提示：检测到 ${snapshot.summary.legacyCount} 项历史待迁移项，可运行 \`npm run replay -- artifacts migrate\` 迁回托管手册。`,
+      );
+    }
+
+    process.stdout.write(`${lines.join('\n')}\n`);
+    return 0;
+  }
+
+  if (action === 'migrate') {
+    const result = await artifactRegistry.migrateLegacyArtifacts();
+    if (options.json) {
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      return result.ok ? 0 : 1;
+    }
+
+    const lines: string[] = [
+      result.message,
+      `  迁回历史规则  ${result.migratedRuleCount} 条`,
+      `  升级效率围栏  ${result.migratedFenceCount} 份`,
+      `  清理/更新文件 ${result.cleanedFiles.length > 0 ? result.cleanedFiles.join(', ') : '无'}`,
+      ...(result.backupDir === undefined ? [] : [`  备份目录      ${result.backupDir}`]),
+    ];
+    process.stdout.write(`${lines.join('\n')}\n`);
+    return result.ok ? 0 : 1;
+  }
+
+  // action === 'uninstall'
+  let result;
+  if (options.artifactId !== undefined) {
+    result = await artifactRegistry.uninstallById(options.artifactId);
+  } else if (options.artifactCategory !== undefined) {
+    result = await artifactRegistry.uninstallByCategory(options.artifactCategory);
+  } else {
+    result = await artifactRegistry.uninstallAll(
+      options.artifactUninstallMode ?? 'external_only',
+    );
+  }
+
+  if (options.json) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return result.ok ? 0 : 1;
+  }
+
+  const lines: string[] = [
+    result.message,
+    `  模式    ${result.mode ?? (options.artifactId !== undefined ? `id:${options.artifactId}` : `category:${options.artifactCategory}`)}`,
+    `  已移除  ${result.removedIds.length > 0 ? result.removedIds.join(', ') : '无'}`,
+    ...(result.skippedIds.length > 0 ? [`  已跳过  ${result.skippedIds.join(', ')}`] : []),
+    ...(result.backupDir === undefined ? [] : [`  备份    ${result.backupDir}`]),
+  ];
+  process.stdout.write(`${lines.join('\n')}\n`);
+  return result.ok ? 0 : 1;
 }
 
 export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
@@ -1185,11 +2438,47 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     if (options.command === 'install-agy-hook') {
       return await runInstallAgyHook(options);
     }
+    if (options.command === 'install-claude-hook') {
+      return await runInstallClaudeHook(options);
+    }
+    if (options.command === 'install-codex-hook') {
+      return await runInstallCodexHook(options);
+    }
+    if (options.command === 'install-workbuddy-hook') {
+      return await runInstallWorkBuddyHook(options);
+    }
+    if (options.command === 'install-dsh-hook') {
+      return await runInstallDshHook(options);
+    }
+    if (options.command === 'install-copilot-hook') {
+      return await runInstallCopilotHook(options);
+    }
+    if (options.command === 'install-harness-pack') {
+      return await runInstallHarnessPack(options);
+    }
     if (options.command === 'install-launch-agent') {
       return await runInstallLaunchAgent(options);
     }
+    if (options.command === 'artifacts') {
+      return await runArtifacts(options);
+    }
     if (options.command === 'hook-pre-tool') {
       return await runHookPreTool();
+    }
+    if (options.command === 'hook-claude') {
+      return await runHookClaude();
+    }
+    if (options.command === 'hook-codex') {
+      return await runHookCodex();
+    }
+    if (options.command === 'hook-workbuddy') {
+      return await runHookWorkBuddy();
+    }
+    if (options.command === 'hook-dsh') {
+      return await runHookDsh();
+    }
+    if (options.command === 'copilot-hook') {
+      return await runHookCopilot(options.eventFilter);
     }
     return await runReplay(options);
   } catch (error) {

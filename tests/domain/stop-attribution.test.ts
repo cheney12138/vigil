@@ -7,6 +7,10 @@ import {
   buildWorkspaceSummaries,
   evaluateStopAttribution,
 } from '../../src/domain/index.js';
+import {
+  isNetworkDisconnectError,
+  isTransientRetryableError,
+} from '../../src/domain/stop-attribution.js';
 import type { AssistantNoteFact, FactEvent } from '../../src/domain/types.js';
 
 const TS = 1_735_000_000_000;
@@ -264,6 +268,117 @@ describe('evaluateStopAttribution', () => {
       },
     ];
     expect(evaluateStopAttribution({ facts: continuedAfterNote, isRunning: false })).toBeUndefined();
+
+    const recoveredWithPlan: FactEvent[] = [
+      {
+        id: 'f1',
+        parentId: null,
+        ts: TS,
+        kind: 'assistant_note',
+        text: '',
+        hasThinking: false,
+        stopReason: 'error',
+        errorMessage: 'API error (attempt 1): EOF',
+      },
+      {
+        id: 'f2',
+        parentId: 'f1',
+        ts: TS + 100,
+        kind: 'plan_updated',
+        steps: [{ title: '继续执行', status: 'in_progress' }],
+      },
+    ];
+    expect(evaluateStopAttribution({ facts: recoveredWithPlan, isRunning: false })).toBeUndefined();
+
+    const recoveredWithUserPrompt: FactEvent[] = [
+      {
+        id: 'f1',
+        parentId: null,
+        ts: TS,
+        kind: 'assistant_note',
+        text: '',
+        hasThinking: false,
+        stopReason: 'error',
+        errorMessage: 'API error (attempt 1): EOF',
+      },
+      {
+        id: 'f2',
+        parentId: 'f1',
+        ts: TS + 100,
+        kind: 'user_prompt',
+        text: '继续',
+      },
+    ];
+    expect(
+      evaluateStopAttribution({ facts: recoveredWithUserPrompt, isRunning: false }),
+    ).toBeUndefined();
+  });
+
+  it('classifies transient network/stream errors as retryable with 网络波动中断 label and permanent auth/context errors as non-retryable', () => {
+    expect(isTransientRetryableError('API error (attempt 7): request failed: Post "https://api.example.com": EOF')).toBe(true);
+    expect(isNetworkDisconnectError('stream reading error: unexpected EOF')).toBe(true);
+    expect(isTransientRetryableError('401 Authentication expired')).toBe(false);
+    expect(isTransientRetryableError('context length exceeded')).toBe(false);
+    expect(isNetworkDisconnectError('401 Authentication expired')).toBe(false);
+
+    const authErr = evaluateStopAttribution({
+      facts: [
+        {
+          id: 'f-auth',
+          parentId: null,
+          ts: TS,
+          kind: 'assistant_note',
+          text: '',
+          hasThinking: false,
+          stopReason: 'error',
+          model: 'anthropic/claude-opus-4',
+          errorMessage: '401 Authentication expired',
+        },
+      ],
+      isRunning: false,
+    });
+    expect(authErr?.kind).toBe('llm_api_error');
+    expect(authErr?.label).toBe('LLM 接口报错');
+    expect(authErr?.retryable).toBe(false);
+
+    const ctxErr = evaluateStopAttribution({
+      facts: [
+        {
+          id: 'f-ctx',
+          parentId: null,
+          ts: TS,
+          kind: 'assistant_note',
+          text: '',
+          hasThinking: false,
+          stopReason: 'error',
+          errorMessage: 'context length exceeded',
+        },
+      ],
+      isRunning: false,
+    });
+    expect(ctxErr?.kind).toBe('llm_api_error');
+    expect(ctxErr?.label).toBe('LLM 接口报错');
+    expect(ctxErr?.retryable).toBe(false);
+
+    const netErr = evaluateStopAttribution({
+      facts: [
+        {
+          id: 'f-net',
+          parentId: null,
+          ts: TS,
+          kind: 'assistant_note',
+          text: '',
+          hasThinking: false,
+          stopReason: 'error',
+          errorMessage: 'stream reading error: unexpected EOF',
+        },
+      ],
+      isRunning: false,
+    });
+    expect(netErr?.kind).toBe('llm_api_error');
+    expect(netErr?.label).toBe('网络波动中断');
+    expect(netErr?.reason).toContain('网络或流连接中断');
+    expect(netErr?.retryable).toBe(true);
   });
 });
 

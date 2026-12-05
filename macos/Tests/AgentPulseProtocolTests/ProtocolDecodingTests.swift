@@ -20,11 +20,14 @@ final class ProtocolDecodingTests: XCTestCase {
     func testDecodesSnapshotFrame() throws {
         let message = try decode(Fixtures.snapshot)
 
-        guard case let .snapshot(sessions, workspaces, llmUsage, pendingInteractions, notch, ts) = message else {
+        guard case let .snapshot(sessions, workspaces, llmUsage, pendingInteractions, notch, agentSources, harnessWorkshop, managedArtifacts, ts) = message else {
             return XCTFail("expected .snapshot, got \(message)")
         }
         XCTAssertNil(pendingInteractions, "旧版快照没有 pendingInteractions，必须回落 nil")
         XCTAssertNil(notch, "旧版快照没有 notch，必须回落 nil")
+        XCTAssertNil(agentSources, "旧版快照没有 agentSources，必须回落 nil")
+        XCTAssertNil(managedArtifacts, "旧版快照没有 managedArtifacts，必须回落 nil")
+        XCTAssertNil(harnessWorkshop, "旧版快照没有 harnessWorkshop，必须回落 nil")
 
         XCTAssertEqual(ts, 1_759_260_125_000)
         XCTAssertEqual(sessions.count, 2)
@@ -100,7 +103,7 @@ final class ProtocolDecodingTests: XCTestCase {
     func testDecodesEmptySnapshotFrame() throws {
         let message = try decode(#"{"type":"snapshot","sessions":[],"ts":1}"#)
 
-        guard case let .snapshot(sessions, workspaces, _, _, notch, ts) = message else {
+        guard case let .snapshot(sessions, workspaces, _, _, notch, _, _, _, ts) = message else {
             return XCTFail("expected .snapshot, got \(message)")
         }
         XCTAssertTrue(sessions.isEmpty)
@@ -207,7 +210,7 @@ final class ProtocolDecodingTests: XCTestCase {
     func testDecodesSnapshotWithTurnsSteeringAndLlmUsage() throws {
         let message = try decode(Fixtures.v2Snapshot)
 
-        guard case let .snapshot(sessions, workspaces, llmUsage, pendingInteractions, notch, ts) = message else {
+        guard case let .snapshot(sessions, workspaces, llmUsage, pendingInteractions, notch, _, _, _, ts) = message else {
             return XCTFail("expected .snapshot, got \(message)")
         }
         XCTAssertNil(pendingInteractions, "旧版快照没有 pendingInteractions，必须回落 nil")
@@ -327,7 +330,7 @@ final class ProtocolDecodingTests: XCTestCase {
     func testDecodesV5SnapshotWithWorkspacesAndParallelWave() throws {
         let message = try decode(Fixtures.v5Snapshot)
 
-        guard case let .snapshot(sessions, workspaces, llmUsage, pendingInteractions, notch, ts) = message else {
+        guard case let .snapshot(sessions, workspaces, llmUsage, pendingInteractions, notch, _, _, _, ts) = message else {
             return XCTFail("expected .snapshot, got \(message)")
         }
         XCTAssertNil(pendingInteractions, "旧版快照没有 pendingInteractions，必须回落 nil")
@@ -397,7 +400,7 @@ final class ProtocolDecodingTests: XCTestCase {
     func testV5LegacyAndPartialWorkspacesStillDecode() throws {
         // 1) 旧版 snapshot 完全没有 workspaces：回落 nil，不报错。
         let legacy = try decode(#"{"type":"snapshot","sessions":[],"ts":1}"#)
-        guard case let .snapshot(_, legacyWorkspaces, _, _, _, _) = legacy else {
+        guard case let .snapshot(_, legacyWorkspaces, _, _, _, _, _, _, _) = legacy else {
             return XCTFail("expected .snapshot")
         }
         XCTAssertNil(legacyWorkspaces)
@@ -449,6 +452,18 @@ final class ProtocolDecodingTests: XCTestCase {
         XCTAssertFalse(piWorker.isOrchestrator)
     }
 
+    func testDecodesWaveWorkerStalledDetail() throws {
+        let wave = try JSONDecoder().decode(
+            WorkWave.self,
+            from: Data(#"{"id":"wave-stalled","mode":"parallel_wave","totalWorkerCount":1,"workers":[{"sessionId":"w-stalled","agentType":"antigravity","role":"worker","roleTitle":"macOS Harness Workshop 增量优化","liveState":"stalled","isRunning":false,"stalledDetail":"模型流断连 (unexpected EOF) · 已停滞 2m 37s"},{"sessionId":"w-ok","agentType":"pi","role":"worker","roleTitle":"单测验证","liveState":"idle","isRunning":false}]}"#.utf8)
+        )
+        let stalledWorker = try XCTUnwrap(wave.workers.first { $0.sessionId == "w-stalled" })
+        XCTAssertEqual(stalledWorker.stalledDetail, "模型流断连 (unexpected EOF) · 已停滞 2m 37s")
+
+        let normalWorker = try XCTUnwrap(wave.workers.first { $0.sessionId == "w-ok" })
+        XCTAssertNil(normalWorker.stalledDetail)
+    }
+
     func testOrchestrationIsInferredFromWorkerRoleWithoutAgentType() throws {
         // 旧版 / 兼容口径：daemon 只给 worker.role，没给 orchestratorAgentType，也要认出主从波次。
         let wave = try JSONDecoder().decode(
@@ -472,7 +487,7 @@ final class ProtocolDecodingTests: XCTestCase {
 
     func testLegacyWaveWithoutOrchestratorFieldsStillDecodes() throws {
         // v0.5 快照里两个新字段都没发：必须 100% 兼容，全部回落为纯 Pi 波次语义。
-        guard case let .snapshot(_, workspaces, _, _, _, _) = try decode(Fixtures.v5Snapshot) else {
+        guard case let .snapshot(_, workspaces, _, _, _, _, _, _, _) = try decode(Fixtures.v5Snapshot) else {
             return XCTFail("expected .snapshot")
         }
         let workspace = try XCTUnwrap(workspaces?.first { $0.id == "agentBuild" })
@@ -514,7 +529,7 @@ final class ProtocolDecodingTests: XCTestCase {
         XCTAssertFalse(legacy.hasRealAiNarrative, "旧版 daemon 不发该字段，不能靠 title 非空冒充已解读")
 
         // 4) v0.5 完整快照里的波次也没这个字段：全量兼容。
-        guard case let .snapshot(_, workspaces, _, _, _, _) = try decode(Fixtures.v5Snapshot) else {
+        guard case let .snapshot(_, workspaces, _, _, _, _, _, _, _) = try decode(Fixtures.v5Snapshot) else {
             return XCTFail("expected .snapshot")
         }
         let waves = workspaces?.flatMap(\.waves) ?? []
@@ -865,7 +880,7 @@ final class ProtocolDecodingTests: XCTestCase {
 
     func testV5WavesHaveNoV7Fields() throws {
         // v0.5 快照里的波次一个新字段都没发：全量向后兼容。
-        guard case let .snapshot(_, workspaces, _, _, _, _) = try decode(Fixtures.v5Snapshot) else {
+        guard case let .snapshot(_, workspaces, _, _, _, _, _, _, _) = try decode(Fixtures.v5Snapshot) else {
             return XCTFail("expected .snapshot")
         }
         let all = try XCTUnwrap(workspaces)
@@ -1061,6 +1076,10 @@ final class ProtocolDecodingTests: XCTestCase {
     func testNotchGeometryShadowMarginIsLightweight() {
         // 展开态阴影呼吸区收到 18pt：干净克制的贴身影，不再留巨大厚黑边。
         XCTAssertEqual(NotchGeometry.shadowMargin, 18)
+        XCTAssertEqual(NotchGeometry.collapsedEarWidth, 72)
+        XCTAssertEqual(NotchGeometry.minimumCollapsedWidth, 68)
+        XCTAssertEqual(NotchGeometry.completionPeekShelfHeight, 48)
+        XCTAssertEqual(NotchGeometry.completionPeekMinWidth, 388)
     }
 
     @MainActor
@@ -1249,7 +1268,7 @@ final class ProtocolDecodingTests: XCTestCase {
     func testDecodesSnapshotWithPendingInteractions() throws {
         let message = try decode(Fixtures.snapshotWithPendingInteractions)
 
-        guard case let .snapshot(sessions, workspaces, _, pending, _, ts) = message else {
+        guard case let .snapshot(sessions, workspaces, _, pending, _, _, _, _, ts) = message else {
             return XCTFail("expected .snapshot, got \(message)")
         }
 
@@ -1537,7 +1556,7 @@ final class ProtocolDecodingTests: XCTestCase {
         XCTAssertNil(legacyWave.liveProgressNote)
         XCTAssertNil(legacyWave.planSteps)
 
-        guard case let .snapshot(_, workspaces, _, _, _, _) = try decode(Fixtures.v5Snapshot) else {
+        guard case let .snapshot(_, workspaces, _, _, _, _, _, _, _) = try decode(Fixtures.v5Snapshot) else {
             return XCTFail("expected .snapshot")
         }
         let waves = workspaces?.flatMap(\.waves) ?? []
@@ -1567,7 +1586,7 @@ final class ProtocolDecodingTests: XCTestCase {
         """
 
         let message = try decode(json)
-        guard case let .snapshot(_, workspaces, _, _, notch, ts) = message else {
+        guard case let .snapshot(_, workspaces, _, _, notch, _, _, _, ts) = message else {
             return XCTFail("expected .snapshot, got \(message)")
         }
         XCTAssertEqual(ts, 1_759_260_500_000)
@@ -1599,7 +1618,7 @@ final class ProtocolDecodingTests: XCTestCase {
         """
 
         let message = try decode(json)
-        guard case let .snapshot(_, _, _, _, notch, _) = message else {
+        guard case let .snapshot(_, _, _, _, notch, _, _, _, _) = message else {
             return XCTFail("expected .snapshot, got \(message)")
         }
         let pill = try XCTUnwrap(notch)
@@ -1804,6 +1823,1480 @@ final class ProtocolDecodingTests: XCTestCase {
 
         let legacyWave = try JSONDecoder().decode(WorkWave.self, from: Data(#"{"id":"wave-legacy"}"#.utf8))
         XCTAssertNil(legacyWave.stopAttribution)
+    }
+
+    // MARK: - Managed Agent Sources & Four-Brand Recognition
+
+    func testDecodesSnapshotWithAgentSources() throws {
+        let json = """
+        {
+          "type": "snapshot",
+          "sessions": [],
+          "agentSources": [
+            {
+              "id": "claude-code",
+              "monitoringEnabled": true,
+              "detectedOnDisk": true,
+              "activeSessionCount": 2,
+              "hookSupported": true,
+              "hookInstalled": true,
+              "hookConfigPath": "~/.claude/settings.json"
+            },
+            {
+              "id": "codex",
+              "monitoringEnabled": false,
+              "detectedOnDisk": true,
+              "activeSessionCount": 0,
+              "hookSupported": true,
+              "hookInstalled": false,
+              "hookConfigPath": "~/.codex/hooks.json"
+            },
+            {
+              "id": "antigravity",
+              "monitoringEnabled": true,
+              "detectedOnDisk": true,
+              "activeSessionCount": 1,
+              "hookSupported": true,
+              "hookInstalled": false
+            },
+            {
+              "id": "pi",
+              "monitoringEnabled": true,
+              "detectedOnDisk": false,
+              "activeSessionCount": 0,
+              "hookSupported": true,
+              "hookInstalled": true,
+              "hookConfigPath": "~/.pi/agent/extensions"
+            }
+          ],
+          "ts": 1759260600000
+        }
+        """
+
+        let message = try decode(json)
+        guard case let .snapshot(_, _, _, _, _, agentSources, _, _, ts) = message else {
+            return XCTFail("expected .snapshot, got \(message)")
+        }
+        XCTAssertEqual(ts, 1_759_260_600_000)
+        let sources = try XCTUnwrap(agentSources)
+        XCTAssertEqual(sources.count, 4)
+
+        XCTAssertEqual(sources[0].id, "claude-code")
+        XCTAssertEqual(sources[0].parsedSourceId, .claudeCode)
+        XCTAssertTrue(sources[0].monitoringEnabled)
+        XCTAssertTrue(sources[0].detectedOnDisk)
+        XCTAssertEqual(sources[0].activeSessionCount, 2)
+        XCTAssertTrue(sources[0].hookSupported)
+        XCTAssertTrue(sources[0].hookInstalled)
+        XCTAssertEqual(sources[0].hookConfigPath, "~/.claude/settings.json")
+
+        XCTAssertEqual(sources[1].id, "codex")
+        XCTAssertEqual(sources[1].parsedSourceId, .codex)
+        XCTAssertFalse(sources[1].monitoringEnabled)
+        XCTAssertFalse(sources[1].hookInstalled)
+        XCTAssertEqual(sources[1].hookConfigPath, "~/.codex/hooks.json")
+
+        XCTAssertEqual(sources[2].parsedSourceId, .antigravity)
+        XCTAssertNil(sources[2].hookConfigPath)
+
+        XCTAssertEqual(sources[3].parsedSourceId, .pi)
+        XCTAssertFalse(sources[3].detectedOnDisk)
+    }
+
+    func testDecodesAgentSourcesUpdateFrame() throws {
+        let json = """
+        {
+          "type": "agent_sources_update",
+          "agentSources": [
+            {
+              "id": "codex",
+              "monitoringEnabled": true,
+              "detectedOnDisk": true,
+              "activeSessionCount": 1,
+              "hookSupported": true,
+              "hookInstalled": true,
+              "hookConfigPath": "~/.codex/hooks.json"
+            }
+          ],
+          "lastResult": {
+            "sourceId": "codex",
+            "op": "install_hook",
+            "ok": true,
+            "message": "已写入 ~/.codex/hooks.json"
+          },
+          "ts": 1759260605000
+        }
+        """
+
+        let message = try decode(json)
+        guard case let .agentSourcesUpdate(sources, lastResult, ts) = message else {
+            return XCTFail("expected .agentSourcesUpdate, got \(message)")
+        }
+        XCTAssertEqual(ts, 1_759_260_605_000)
+        XCTAssertEqual(sources.count, 1)
+        XCTAssertEqual(sources[0].id, "codex")
+        XCTAssertTrue(sources[0].hookInstalled)
+
+        let result = try XCTUnwrap(lastResult)
+        XCTAssertEqual(result.sourceId, "codex")
+        XCTAssertEqual(result.op, .installHook)
+        XCTAssertTrue(result.ok)
+        XCTAssertEqual(result.message, "已写入 ~/.codex/hooks.json")
+    }
+
+    func testEncodesSourceControlClientMessage() throws {
+        let monitoringObj = try jsonObject(
+            .sourceControl(SourceControlAction(sourceId: "claude-code", op: .setMonitoring, enabled: false))
+        )
+        XCTAssertEqual(monitoringObj["type"] as? String, "source_control")
+        let monitoringControl = try XCTUnwrap(monitoringObj["control"] as? [String: Any])
+        XCTAssertEqual(monitoringControl["sourceId"] as? String, "claude-code")
+        XCTAssertEqual(monitoringControl["op"] as? String, "set_monitoring")
+        XCTAssertEqual(monitoringControl["enabled"] as? Bool, false)
+
+        let installObj = try jsonObject(
+            .sourceControl(SourceControlAction(sourceId: "codex", op: .installHook))
+        )
+        XCTAssertEqual(installObj["type"] as? String, "source_control")
+        let installControl = try XCTUnwrap(installObj["control"] as? [String: Any])
+        XCTAssertEqual(installControl["sourceId"] as? String, "codex")
+        XCTAssertEqual(installControl["op"] as? String, "install_hook")
+        XCTAssertNil(installControl["enabled"])
+
+        let installPackObj = try jsonObject(
+            .sourceControl(SourceControlAction(sourceId: "claude-code", op: .installHarnessPack))
+        )
+        let installPackControl = try XCTUnwrap(installPackObj["control"] as? [String: Any])
+        XCTAssertEqual(installPackControl["sourceId"] as? String, "claude-code")
+        XCTAssertEqual(installPackControl["op"] as? String, "install_harness_pack")
+        XCTAssertNil(installPackControl["enabled"])
+
+        let uninstallPackObj = try jsonObject(
+            .sourceControl(SourceControlAction(sourceId: "pi", op: .uninstallHarnessPack))
+        )
+        let uninstallPackControl = try XCTUnwrap(uninstallPackObj["control"] as? [String: Any])
+        XCTAssertEqual(uninstallPackControl["sourceId"] as? String, "pi")
+        XCTAssertEqual(uninstallPackControl["op"] as? String, "uninstall_harness_pack")
+    }
+
+    func testDecodesHarnessPackFieldsOnAgentSourceStatusAndResult() throws {
+        let json = """
+        {
+          "type": "agent_sources_update",
+          "agentSources": [
+            {
+              "id": "claude-code",
+              "monitoringEnabled": true,
+              "detectedOnDisk": true,
+              "activeSessionCount": 1,
+              "hookSupported": true,
+              "hookInstalled": true,
+              "hookConfigPath": "~/.claude/settings.json",
+              "harnessPackSupported": true,
+              "harnessPackInstalled": true,
+              "harnessPackPath": "~/.claude/CLAUDE.md"
+            },
+            {
+              "id": "antigravity",
+              "monitoringEnabled": true,
+              "detectedOnDisk": false,
+              "activeSessionCount": 0,
+              "hookSupported": true,
+              "hookInstalled": false
+            }
+          ],
+          "lastResult": {
+            "sourceId": "claude-code",
+            "op": "install_harness_pack",
+            "ok": true,
+            "message": "已写入 ~/.claude/CLAUDE.md"
+          },
+          "ts": 1759260610000
+        }
+        """
+
+        let message = try decode(json)
+        guard case let .agentSourcesUpdate(sources, lastResult, ts) = message else {
+            return XCTFail("expected .agentSourcesUpdate, got \(message)")
+        }
+        XCTAssertEqual(ts, 1_759_260_610_000)
+        XCTAssertEqual(sources.count, 2)
+
+        XCTAssertTrue(sources[0].harnessPackSupported)
+        XCTAssertTrue(sources[0].harnessPackInstalled)
+        XCTAssertEqual(sources[0].harnessPackPath, "~/.claude/CLAUDE.md")
+
+        // Omitted harnessPack fields safely default to false / nil
+        XCTAssertFalse(sources[1].harnessPackSupported)
+        XCTAssertFalse(sources[1].harnessPackInstalled)
+        XCTAssertNil(sources[1].harnessPackPath)
+        XCTAssertNil(sources[1].usage)
+
+        let result = try XCTUnwrap(lastResult)
+        XCTAssertEqual(result.sourceId, "claude-code")
+        XCTAssertEqual(result.op, .installHarnessPack)
+        XCTAssertTrue(result.ok)
+        XCTAssertEqual(result.message, "已写入 ~/.claude/CLAUDE.md")
+    }
+
+    func testDecodesAgentSourceStatusWithAndWithoutUsage() throws {
+        let json = """
+        {
+          "type": "agent_sources_update",
+          "agentSources": [
+            {
+              "id": "antigravity",
+              "monitoringEnabled": true,
+              "detectedOnDisk": true,
+              "activeSessionCount": 2,
+              "hookSupported": true,
+              "hookInstalled": true,
+              "hookConfigPath": "~/.gemini/antigravity",
+              "usage": {
+                "trackedSessions": 4,
+                "totalTurns": 28,
+                "totalActions": 165,
+                "totalTokens": 2450000,
+                "outputTokens": 182000,
+                "lastActivityAt": 1759260715000,
+                "latestModel": "gemini-4-neon-high"
+              }
+            },
+            {
+              "id": "codex",
+              "monitoringEnabled": true,
+              "detectedOnDisk": true,
+              "activeSessionCount": 0,
+              "hookSupported": true,
+              "hookInstalled": false,
+              "usage": {}
+            },
+            {
+              "id": "pi",
+              "monitoringEnabled": true,
+              "detectedOnDisk": false,
+              "activeSessionCount": 0,
+              "hookSupported": true,
+              "hookInstalled": false
+            }
+          ],
+          "ts": 1759260716000
+        }
+        """
+
+        let message = try decode(json)
+        guard case let .agentSourcesUpdate(sources, _, _) = message else {
+            return XCTFail("expected .agentSourcesUpdate, got \(message)")
+        }
+        XCTAssertEqual(sources.count, 3)
+
+        let agyUsage = try XCTUnwrap(sources[0].usage)
+        XCTAssertEqual(agyUsage.trackedSessions, 4)
+        XCTAssertEqual(agyUsage.totalTurns, 28)
+        XCTAssertEqual(agyUsage.totalActions, 165)
+        XCTAssertEqual(agyUsage.totalTokens, 2_450_000)
+        XCTAssertEqual(agyUsage.outputTokens, 182_000)
+        XCTAssertEqual(agyUsage.lastActivityAt, 1_759_260_715_000)
+        XCTAssertEqual(agyUsage.latestModel, "gemini-4-neon-high")
+
+        // 缺失数值字段的 usage 容错默认 0 / nil
+        let partialUsage = try XCTUnwrap(sources[1].usage)
+        XCTAssertEqual(partialUsage, AgentSourceUsage())
+        XCTAssertEqual(partialUsage.trackedSessions, 0)
+        XCTAssertEqual(partialUsage.totalTurns, 0)
+        XCTAssertEqual(partialUsage.totalActions, 0)
+        XCTAssertEqual(partialUsage.totalTokens, 0)
+        XCTAssertEqual(partialUsage.outputTokens, 0)
+        XCTAssertNil(partialUsage.lastActivityAt)
+        XCTAssertNil(partialUsage.latestModel)
+
+        // 旧版无 usage 字段向后兼容为 nil
+        XCTAssertNil(sources[2].usage)
+    }
+
+    func testAgentBrandRecognitionAndDisplayName() {
+        XCTAssertEqual(AgentBrand(agentType: "claude-code"), .claude)
+        XCTAssertEqual(AgentBrand(agentType: "claude"), .claude)
+        XCTAssertEqual(AgentBrand(agentType: "anthropic"), .claude)
+        XCTAssertEqual(AgentBrand.displayName(for: "claude-code"), "Claude")
+
+        XCTAssertEqual(AgentBrand(agentType: "codex"), .codex)
+        XCTAssertEqual(AgentBrand(agentType: "openai"), .codex)
+        XCTAssertEqual(AgentBrand.displayName(for: "codex"), "Codex")
+
+        XCTAssertEqual(AgentBrand(agentType: "gemini"), .gemini)
+        XCTAssertEqual(AgentBrand(agentType: "antigravity"), .gemini)
+        XCTAssertEqual(AgentBrand(agentType: "agy"), .gemini)
+        XCTAssertEqual(AgentBrand.displayName(for: "antigravity"), "Gemini")
+
+        XCTAssertEqual(AgentBrand(agentType: "pi"), .pi)
+        XCTAssertEqual(AgentBrand.displayName(for: "pi"), "Pi")
+        XCTAssertEqual(AgentBrand(agentType: "custom-agent"), .pi)
+        XCTAssertEqual(AgentBrand.displayName(for: "custom-agent"), "Custom-agent")
+
+        XCTAssertEqual(AgentBrand(agentType: "workbuddy"), .workbuddy)
+        XCTAssertEqual(AgentBrand(agentType: "codebuddy"), .workbuddy)
+        XCTAssertEqual(AgentBrand(agentType: "work-buddy"), .workbuddy)
+        XCTAssertEqual(AgentBrand.displayName(for: "workbuddy"), "WorkBuddy")
+        XCTAssertEqual(AgentBrand.displayName(for: "codebuddy"), "WorkBuddy")
+    }
+
+    func testDecodesAlwaysAllowActionWorkBuddySourceAndTerminalRoutingHint() throws {
+        let alwaysAllow = try JSONDecoder().decode(InteractionAction.self, from: Data(#""always_allow""#.utf8))
+        XCTAssertEqual(alwaysAllow, .alwaysAllow)
+        XCTAssertEqual(alwaysAllow.label, "始终允许")
+
+        let encodedResponse = try JSONEncoder().encode(
+            InteractionResponse(requestId: "req-wb-1", action: .alwaysAllow)
+        )
+        let responseDict = try XCTUnwrap(JSONSerialization.jsonObject(with: encodedResponse) as? [String: Any])
+        XCTAssertEqual(responseDict["requestId"] as? String, "req-wb-1")
+        XCTAssertEqual(responseDict["action"] as? String, "always_allow")
+
+        let workbuddySource = try JSONDecoder().decode(
+            AgentSourceStatus.self,
+            from: Data("""
+            {
+              "id": "workbuddy",
+              "monitoringEnabled": true,
+              "detectedOnDisk": true,
+              "activeSessionCount": 1,
+              "hookSupported": true,
+              "hookInstalled": true,
+              "hookConfigPath": "~/.workbuddy/settings.json"
+            }
+            """.utf8)
+        )
+        XCTAssertEqual(workbuddySource.parsedSourceId, .workbuddy)
+        XCTAssertEqual(workbuddySource.hookConfigPath, "~/.workbuddy/settings.json")
+
+        let requestJson = """
+        {
+          "type": "interaction_prompt",
+          "request": {
+            "requestId": "req-wb-perm",
+            "kind": "permission",
+            "agentType": "workbuddy",
+            "sessionId": "wb-sess-1",
+            "cwd": "/Users/dev/work/agentBuild",
+            "projectName": "agentBuild",
+            "toolName": "Bash",
+            "createdAt": 1759260700000,
+            "expiresAt": 1759260760000,
+            "command": "npm test",
+            "terminal": {
+              "termProgram": "Ghostty",
+              "termBundleId": "com.mitchellh.ghostty",
+              "tty": "/dev/ttys004",
+              "tmuxPane": "%12",
+              "tmuxClientTty": "/dev/ttys003",
+              "itermSessionId": "w0t0p0:ABC",
+              "weztermPane": "42",
+              "kittyWindowId": "9",
+              "zellijPaneId": "terminal_1",
+              "cmuxSurfaceId": "surf_1",
+              "hostPid": 4321
+            }
+          },
+          "ts": 1759260700000
+        }
+        """
+        let promptMsg = try decode(requestJson)
+        guard case let .interactionPrompt(req, _) = promptMsg else {
+            return XCTFail("expected .interactionPrompt")
+        }
+        XCTAssertEqual(req.agentType, "workbuddy")
+        let reqTerminal = try XCTUnwrap(req.terminal)
+        XCTAssertEqual(reqTerminal.termProgram, "Ghostty")
+        XCTAssertEqual(reqTerminal.termBundleId, "com.mitchellh.ghostty")
+        XCTAssertEqual(reqTerminal.tty, "/dev/ttys004")
+        XCTAssertEqual(reqTerminal.tmuxPane, "%12")
+        XCTAssertEqual(reqTerminal.tmuxClientTty, "/dev/ttys003")
+        XCTAssertEqual(reqTerminal.itermSessionId, "w0t0p0:ABC")
+        XCTAssertEqual(reqTerminal.weztermPane, "42")
+        XCTAssertEqual(reqTerminal.kittyWindowId, "9")
+        XCTAssertEqual(reqTerminal.zellijPaneId, "terminal_1")
+        XCTAssertEqual(reqTerminal.cmuxSurfaceId, "surf_1")
+        XCTAssertEqual(reqTerminal.hostPid, 4321)
+
+        let sessionJson = """
+        {
+          "sessionId": "wb-sess-1",
+          "agentType": "workbuddy",
+          "cwd": "/Users/dev/work/agentBuild",
+          "projectName": "agentBuild",
+          "isActive": true,
+          "lastActivityAt": 1759260700000,
+          "liveState": "executing_tool",
+          "headline": "Running tests",
+          "terminal": {
+            "termBundleId": "com.mitchellh.ghostty",
+            "tmuxPane": "%12"
+          },
+          "projection": {
+            "sessionId": "wb-sess-1",
+            "agentType": "workbuddy",
+            "cwd": "/Users/dev/work/agentBuild",
+            "lifecycleState": "executing_tool",
+            "health": "healthy",
+            "currentTurnPrompt": "Run tests",
+            "episodes": [],
+            "alerts": [],
+            "annotations": [],
+            "summary": {
+              "totalTurns": 1,
+              "totalFacts": 1,
+              "totalActions": 1,
+              "totalMutations": 0,
+              "totalVerifies": 0,
+              "verifyPassCount": 0,
+              "verifyFailCount": 0,
+              "probeCount": 0,
+              "errorCount": 0,
+              "compactionCount": 0,
+              "uniqueTouchedFiles": [],
+              "durationMs": 100,
+              "unverifiedMutationsRemaining": 0
+            }
+          }
+        }
+        """
+        let session = try JSONDecoder().decode(LiveSessionSnapshot.self, from: Data(sessionJson.utf8))
+        XCTAssertEqual(session.terminal?.termBundleId, "com.mitchellh.ghostty")
+        XCTAssertEqual(session.terminal?.tmuxPane, "%12")
+    }
+
+    // MARK: - Phase 4: Foreground Focus & Harness Workshop
+
+    func testDecodesSnapshotWithHarnessWorkshopAndTolerantFallbacks() throws {
+        let json = """
+        {
+          "type": "snapshot",
+          "sessions": [],
+          "harnessWorkshop": {
+            "status": "ready",
+            "days": 14,
+            "minSamples": 5,
+            "lastAnalyzedAt": 1759260800000,
+            "durationMs": 420.5,
+            "scannedSessions": 18,
+            "totalEpisodes": 64,
+            "mutatingEpisodes": 29,
+            "scaleCounts": { "S": 10, "M": 12, "L": 7 },
+            "playbooks": [
+              {
+                "id": "checklist-anchoring",
+                "title": "任务清单锚定",
+                "subtitle": "在复杂任务开始前固定步骤清单",
+                "mechanism": "减少返工",
+                "evidenceSummary": "返工率下降 22%",
+                "evidenceReady": true,
+                "sampleProgress": "12/10",
+                "agents": [
+                  {
+                    "sourceId": "claude-code",
+                    "enabled": true,
+                    "targetPath": "~/.claude/CLAUDE.md",
+                    "rulePreview": "## Checklist",
+                    "abStatus": "evaluated",
+                    "abVerdict": "有效",
+                    "abSampleProgress": "8/8",
+                    "abComplianceRate": 0.85,
+                    "abNetBenefitScore": 0.31,
+                    "abRecommendation": "建议开启"
+                  }
+                ]
+              }
+            ],
+            "matrix": [
+              {
+                "agent": "claude-code",
+                "scale": "M",
+                "sampleCount": 12,
+                "planUsageRate": 0.75,
+                "subagentUsageRate": 0.25,
+                "parallelizableRate": 0.5,
+                "medianSpeedup": 1.4,
+                "reworkRate": 0.1,
+                "correctionRate": 0.08,
+                "compactionRate": 0.05,
+                "medianDurationPerFileMs": 12000
+              }
+            ],
+            "insights": [
+              {
+                "id": "insight-1",
+                "kind": "plan_benefit",
+                "scale": "M",
+                "agent": "claude-code",
+                "title": "清单显著降返工",
+                "summary": "中等规模下开启清单可降低返工",
+                "severity": "positive"
+              }
+            ]
+          },
+          "ts": 1759260800000
+        }
+        """
+
+        let message = try decode(json)
+        guard case let .snapshot(_, _, _, _, _, _, harnessWorkshop, _, ts) = message else {
+            return XCTFail("expected .snapshot, got \(message)")
+        }
+        XCTAssertEqual(ts, 1_759_260_800_000)
+
+        let workshop = try XCTUnwrap(harnessWorkshop)
+        XCTAssertEqual(workshop.status, .ready)
+        XCTAssertEqual(workshop.days, 14)
+        XCTAssertEqual(workshop.minSamples, 5)
+        XCTAssertEqual(workshop.scannedSessions, 18)
+        XCTAssertEqual(workshop.totalEpisodes, 64)
+        XCTAssertEqual(workshop.mutatingEpisodes, 29)
+        XCTAssertEqual(workshop.scaleCounts, HarnessScaleCounts(S: 10, M: 12, L: 7))
+
+        let playbook = try XCTUnwrap(workshop.playbooks.first)
+        XCTAssertEqual(playbook.id, "checklist-anchoring")
+        XCTAssertTrue(playbook.evidenceReady)
+        let agent = try XCTUnwrap(playbook.agents.first)
+        XCTAssertEqual(agent.id, "claude-code")
+        XCTAssertTrue(agent.enabled)
+        XCTAssertEqual(agent.abStatus, "evaluated")
+        XCTAssertEqual(agent.abComplianceRate, 0.85)
+        XCTAssertEqual(agent.abNetBenefitScore, 0.31)
+
+        let row = try XCTUnwrap(workshop.matrix.first)
+        XCTAssertEqual(row.id, "claude-code|M")
+        XCTAssertEqual(row.sampleCount, 12)
+        XCTAssertEqual(row.medianSpeedup, 1.4)
+
+        let insight = try XCTUnwrap(workshop.insights.first)
+        XCTAssertEqual(insight.id, "insight-1")
+        XCTAssertEqual(insight.severity, "positive")
+
+        // 缺字段 / 未知状态枚举宽容回落，不打挂解码
+        let partialWorkshop = try JSONDecoder().decode(
+            HarnessWorkshopSnapshot.self,
+            from: Data(#"{"status":"future_status"}"#.utf8)
+        )
+        XCTAssertEqual(partialWorkshop.status, .idle)
+        XCTAssertEqual(partialWorkshop.scaleCounts, HarnessScaleCounts(S: 0, M: 0, L: 0))
+        XCTAssertTrue(partialWorkshop.playbooks.isEmpty)
+        XCTAssertTrue(partialWorkshop.matrix.isEmpty)
+        XCTAssertTrue(partialWorkshop.insights.isEmpty)
+        XCTAssertNil(partialWorkshop.recommendationCount)
+        XCTAssertNil(playbook.painPointHeadline)
+        XCTAssertNil(playbook.whyRecommended)
+        XCTAssertNil(playbook.cases)
+        XCTAssertNil(agent.recommended)
+        XCTAssertNil(agent.recommendReason)
+    }
+
+    func testDecodesHarnessWorkshopCausalFlowFieldsAndLegacyDefaults() throws {
+        let json = """
+        {
+          "type": "harness_workshop_update",
+          "workshop": {
+            "status": "ready",
+            "days": 14,
+            "minSamples": 5,
+            "lastAnalyzedAt": 1759260900000,
+            "scannedSessions": 24,
+            "totalEpisodes": 58,
+            "mutatingEpisodes": 22,
+            "scaleCounts": { "S": 10, "M": 8, "L": 4 },
+            "recommendationCount": 2,
+            "playbooks": [
+              {
+                "id": "disjoint-parallel-subagents",
+                "title": "无交叉文件并行",
+                "subtitle": "把彼此不冲突的文件拆给子任务并行修改",
+                "mechanism": "先分析读写边界，再派发互斥子任务",
+                "evidenceSummary": "约 45% 的多文件任务可安全并行",
+                "evidenceReady": true,
+                "sampleProgress": "12/5",
+                "painPointHeadline": "约 45% 的多文件改动彼此无依赖，可拆成多路并行",
+                "whyRecommended": "扫描近 14 天多文件任务，发现有 45% 改的是互不相干的文件，却由主线程逐个串行改完。",
+                "cases": [
+                  {
+                    "id": "ep-case-1",
+                    "agent": "Pi",
+                    "projectName": "agentBuild",
+                    "occurredAt": 1759260500000,
+                    "summary": "一次串行改了 5 个文件，其中 2 组文件彼此无读写依赖，本可拆成多路并行",
+                    "fileGroups": [
+                      ["ProtocolModels.swift", "ProtocolDecodingTests.swift"],
+                      ["HarnessWorkshopView.swift"]
+                    ],
+                    "highlightTag": "2 组互不依赖"
+                  },
+                  {
+                    "id": "ep-case-2",
+                    "agent": "Claude Code",
+                    "projectName": "smartflow-cli",
+                    "occurredAt": 1759174100000,
+                    "summary": "单线程串行完成跨模块重构，耗时较长"
+                  }
+                ],
+                "agents": [
+                  {
+                    "sourceId": "pi",
+                    "enabled": false,
+                    "targetPath": "~/.pi/agent/AGENTS.md",
+                    "rulePreview": "## Parallel",
+                    "recommended": true,
+                    "recommendReason": "45% 大活可并行 · 当前并行率 0%",
+                    "abStatus": "untracked"
+                  },
+                  {
+                    "sourceId": "claude-code",
+                    "enabled": true,
+                    "targetPath": "~/.claude/CLAUDE.md",
+                    "rulePreview": "## Parallel",
+                    "abStatus": "evaluated",
+                    "abVerdict": "effective",
+                    "abSampleProgress": "6/5",
+                    "abComplianceRate": 0.88,
+                    "abNetBenefitScore": 0.42
+                  }
+                ]
+              }
+            ],
+            "matrix": [],
+            "insights": []
+          },
+          "ts": 1759260900000
+        }
+        """
+
+        let message = try decode(json)
+        guard case let .harnessWorkshopUpdate(workshop, _) = message else {
+            return XCTFail("expected .harnessWorkshopUpdate, got \(message)")
+        }
+        XCTAssertEqual(workshop.recommendationCount, 2)
+
+        let playbook = try XCTUnwrap(workshop.playbooks.first)
+        XCTAssertEqual(playbook.painPointHeadline, "约 45% 的多文件改动彼此无依赖，可拆成多路并行")
+        XCTAssertEqual(
+            playbook.whyRecommended,
+            "扫描近 14 天多文件任务，发现有 45% 改的是互不相干的文件，却由主线程逐个串行改完。"
+        )
+
+        let cases = try XCTUnwrap(playbook.cases)
+        XCTAssertEqual(cases.count, 2)
+
+        let firstCase = cases[0]
+        XCTAssertEqual(firstCase.id, "ep-case-1")
+        XCTAssertEqual(firstCase.agent, "Pi")
+        XCTAssertEqual(firstCase.projectName, "agentBuild")
+        XCTAssertEqual(firstCase.occurredAt, 1_759_260_500_000)
+        XCTAssertEqual(firstCase.highlightTag, "2 组互不依赖")
+        XCTAssertEqual(
+            firstCase.fileGroups,
+            [
+                ["ProtocolModels.swift", "ProtocolDecodingTests.swift"],
+                ["HarnessWorkshopView.swift"]
+            ]
+        )
+
+        let secondCase = cases[1]
+        XCTAssertEqual(secondCase.id, "ep-case-2")
+        XCTAssertNil(secondCase.fileGroups)
+        XCTAssertNil(secondCase.highlightTag)
+
+        let piAgent = try XCTUnwrap(playbook.agents.first { $0.sourceId == "pi" })
+        XCTAssertEqual(piAgent.recommended, true)
+        XCTAssertEqual(piAgent.recommendReason, "45% 大活可并行 · 当前并行率 0%")
+
+        let claudeAgent = try XCTUnwrap(playbook.agents.first { $0.sourceId == "claude-code" })
+        XCTAssertNil(claudeAgent.recommended)
+        XCTAssertNil(claudeAgent.recommendReason)
+
+        // 缺字段案例与空对象向后兼容兜底
+        let minimalCase = try JSONDecoder().decode(
+            HarnessPlaybookCase.self,
+            from: Data(#"{}"#.utf8)
+        )
+        XCTAssertFalse(minimalCase.id.isEmpty)
+        XCTAssertEqual(minimalCase.agent, "")
+        XCTAssertEqual(minimalCase.projectName, "")
+        XCTAssertEqual(minimalCase.occurredAt, 0)
+        XCTAssertEqual(minimalCase.summary, "")
+        XCTAssertNil(minimalCase.fileGroups)
+        XCTAssertNil(minimalCase.highlightTag)
+    }
+
+    func testDecodesHarnessWorkshopUpdateFrame() throws {
+        let json = """
+        {
+          "type": "harness_workshop_update",
+          "workshop": {
+            "status": "analyzing",
+            "days": 30,
+            "minSamples": 5,
+            "scannedSessions": 4,
+            "totalEpisodes": 12,
+            "mutatingEpisodes": 5,
+            "scaleCounts": { "S": 2, "M": 2, "L": 1 },
+            "playbooks": [],
+            "matrix": [],
+            "insights": [],
+            "errorMessage": "partial warning"
+          },
+          "ts": 1759260810000
+        }
+        """
+
+        let message = try decode(json)
+        guard case let .harnessWorkshopUpdate(workshop, ts) = message else {
+            return XCTFail("expected .harnessWorkshopUpdate, got \(message)")
+        }
+        XCTAssertEqual(ts, 1_759_260_810_000)
+        XCTAssertEqual(workshop.status, .analyzing)
+        XCTAssertEqual(workshop.days, 30)
+        XCTAssertEqual(workshop.scaleCounts, HarnessScaleCounts(S: 2, M: 2, L: 1))
+        XCTAssertEqual(workshop.errorMessage, "partial warning")
+    }
+
+    func testEncodesSetHarnessPlaybookClientFocusStateAndHarnessWorkshopRefresh() throws {
+        let playbookObj = try jsonObject(
+            .sourceControl(
+                SourceControlAction(
+                    sourceId: "codex",
+                    op: .setHarnessPlaybook,
+                    enabled: true,
+                    playbookId: "checklist-anchoring"
+                )
+            )
+        )
+        XCTAssertEqual(playbookObj["type"] as? String, "source_control")
+        let playbookControl = try XCTUnwrap(playbookObj["control"] as? [String: Any])
+        XCTAssertEqual(playbookControl["sourceId"] as? String, "codex")
+        XCTAssertEqual(playbookControl["op"] as? String, "set_harness_playbook")
+        XCTAssertEqual(playbookControl["enabled"] as? Bool, true)
+        XCTAssertEqual(playbookControl["playbookId"] as? String, "checklist-anchoring")
+
+        let focusObj = try jsonObject(
+            .clientFocusState(
+                ClientFocusState(
+                    frontmostBundleId: "com.google.antigravity",
+                    frontmostAppName: "Antigravity",
+                    frontmostPid: 9527,
+                    mountedAntigravitySessionIds: ["conv-1", "conv-2"],
+                    deferralMode: "gui_only",
+                    updatedAt: 1_759_260_820_000
+                )
+            )
+        )
+        XCTAssertEqual(focusObj["type"] as? String, "client_focus_state")
+        let focusState = try XCTUnwrap(focusObj["state"] as? [String: Any])
+        XCTAssertEqual(focusState["frontmostBundleId"] as? String, "com.google.antigravity")
+        XCTAssertEqual(focusState["frontmostAppName"] as? String, "Antigravity")
+        XCTAssertEqual(focusState["frontmostPid"] as? Int, 9527)
+        XCTAssertEqual(focusState["mountedAntigravitySessionIds"] as? [String], ["conv-1", "conv-2"])
+        XCTAssertEqual(focusState["deferralMode"] as? String, "gui_only")
+        XCTAssertEqual(focusState["updatedAt"] as? Double, 1_759_260_820_000)
+
+        let refreshDefaultObj = try jsonObject(.harnessWorkshopRefresh(days: nil))
+        XCTAssertEqual(refreshDefaultObj["type"] as? String, "harness_workshop_refresh")
+        XCTAssertNil(refreshDefaultObj["days"])
+
+        let refreshDaysObj = try jsonObject(.harnessWorkshopRefresh(days: 30))
+        XCTAssertEqual(refreshDaysObj["type"] as? String, "harness_workshop_refresh")
+        XCTAssertEqual(refreshDaysObj["days"] as? Int, 30)
+    }
+
+    func testDecodesHarnessWorkshopInsightActionFieldsAndLegacyDefaults() throws {
+        let json = """
+        {
+          "type": "harness_workshop_update",
+          "workshop": {
+            "status": "ready",
+            "insights": [
+              {
+                "id": "warn-rollback-1",
+                "kind": "ab_regression",
+                "scale": "M",
+                "agent": "claude-code",
+                "title": "开启后返工或耗时上升 · 建议撤回",
+                "summary": "开启「任务清单锚定」后返工率较对照上升。",
+                "severity": "warning",
+                "playbookId": "checklist-anchoring",
+                "actionType": "rollback_playbook",
+                "actionLabel": "一键撤回"
+              },
+              {
+                "id": "warn-small-guard-1",
+                "kind": "small_task_overhead",
+                "scale": "S",
+                "agent": "codex",
+                "title": "小活耗时偏高",
+                "summary": "建议配套开启小活直改防过度仪式感。",
+                "severity": "warning",
+                "playbookId": "small-task-fast-path",
+                "actionType": "enable_small_task_guard",
+                "actionLabel": "开启小活护栏"
+              },
+              {
+                "id": "legacy-insight-1",
+                "kind": "plan_benefit",
+                "scale": "M",
+                "agent": "pi",
+                "title": "旧版洞察无动作字段",
+                "summary": "兼容旧版数据结构",
+                "severity": "info"
+              }
+            ]
+          },
+          "ts": 1759260850000
+        }
+        """
+
+        let message = try decode(json)
+        guard case let .harnessWorkshopUpdate(workshop, _) = message else {
+            return XCTFail("expected .harnessWorkshopUpdate, got \(message)")
+        }
+        XCTAssertEqual(workshop.insights.count, 3)
+
+        let rollback = workshop.insights[0]
+        XCTAssertEqual(rollback.id, "warn-rollback-1")
+        XCTAssertEqual(rollback.agent, "claude-code")
+        XCTAssertEqual(rollback.playbookId, "checklist-anchoring")
+        XCTAssertEqual(rollback.actionType, "rollback_playbook")
+        XCTAssertEqual(rollback.actionLabel, "一键撤回")
+
+        let smallGuard = workshop.insights[1]
+        XCTAssertEqual(smallGuard.id, "warn-small-guard-1")
+        XCTAssertEqual(smallGuard.agent, "codex")
+        XCTAssertEqual(smallGuard.playbookId, "small-task-fast-path")
+        XCTAssertEqual(smallGuard.actionType, "enable_small_task_guard")
+        XCTAssertEqual(smallGuard.actionLabel, "开启小活护栏")
+
+        let legacy = workshop.insights[2]
+        XCTAssertEqual(legacy.id, "legacy-insight-1")
+        XCTAssertNil(legacy.playbookId)
+        XCTAssertNil(legacy.actionType)
+        XCTAssertNil(legacy.actionLabel)
+    }
+
+    func testDecodesHarnessWorkshopWave2CaseAndCohortFieldsWithLegacyDefaults() throws {
+        let json = """
+        {
+          "type": "harness_workshop_update",
+          "workshop": {
+            "status": "ready",
+            "playbooks": [
+              {
+                "id": "disjoint-parallel-subagents",
+                "title": "无交叉文件并行",
+                "cases": [
+                  {
+                    "id": "case-with-saved",
+                    "agent": "codex",
+                    "projectName": "agentBuild",
+                    "occurredAt": 1759260500000,
+                    "summary": "拆成 2 路并行后可显著缩短等待时间",
+                    "estimatedSavedLabel": "预计可省 42 秒"
+                  },
+                  {
+                    "id": "case-legacy",
+                    "agent": "pi",
+                    "projectName": "legacy-repo",
+                    "occurredAt": 1759250000000,
+                    "summary": "旧版案例无预计耗时字段"
+                  }
+                ],
+                "agents": []
+              }
+            ],
+            "matrix": [
+              {
+                "agent": "claude-code",
+                "scale": "L",
+                "sampleCount": 8,
+                "planUsageRate": 0.75,
+                "subagentUsageRate": 0.5,
+                "parallelizableRate": 0.625,
+                "medianSpeedup": 1.65,
+                "reworkRate": 0.125,
+                "correctionRate": 0.0,
+                "compactionRate": 0.0,
+                "medianDurationPerFileMs": 14500,
+                "medianTokensPerFile": 2450.5,
+                "verifiedPassRate": 0.875
+              },
+              {
+                "agent": "pi",
+                "scale": "S",
+                "sampleCount": 5,
+                "planUsageRate": 0.2,
+                "subagentUsageRate": 0.0,
+                "parallelizableRate": 0.0,
+                "reworkRate": 0.0,
+                "correctionRate": 0.0,
+                "compactionRate": 0.0,
+                "medianDurationPerFileMs": 4200
+              }
+            ],
+            "insights": []
+          },
+          "ts": 1759260950000
+        }
+        """
+
+        let message = try decode(json)
+        guard case let .harnessWorkshopUpdate(workshop, _) = message else {
+            return XCTFail("expected .harnessWorkshopUpdate, got \(message)")
+        }
+
+        let cases = try XCTUnwrap(workshop.playbooks.first?.cases)
+        XCTAssertEqual(cases.count, 2)
+        XCTAssertEqual(cases[0].estimatedSavedLabel, "预计可省 42 秒")
+        XCTAssertNil(cases[1].estimatedSavedLabel)
+
+        XCTAssertEqual(workshop.matrix.count, 2)
+        let richRow = workshop.matrix[0]
+        XCTAssertEqual(richRow.medianTokensPerFile ?? -1, 2450.5, accuracy: 0.001)
+        XCTAssertEqual(richRow.verifiedPassRate ?? -1, 0.875, accuracy: 0.001)
+
+        let legacyRow = workshop.matrix[1]
+        XCTAssertNil(legacyRow.medianTokensPerFile)
+        XCTAssertNil(legacyRow.verifiedPassRate)
+
+        let minimalRow = try JSONDecoder().decode(
+            HarnessCohortRow.self,
+            from: Data(#"{}"#.utf8)
+        )
+        XCTAssertNil(minimalRow.medianTokensPerFile)
+        XCTAssertNil(minimalRow.verifiedPassRate)
+    }
+
+    func testDecodesSnapshotManagedArtifactsAndTolerantFallbacks() throws {
+        let json = """
+        {
+          "type": "snapshot",
+          "sessions": [],
+          "managedArtifacts": {
+            "scannedAt": 1759261000000,
+            "vigilRoot": "~/.vigil",
+            "handbookDir": "~/.vigil/handbook",
+            "items": [
+              {
+                "id": "fence-claude-1",
+                "category": "efficiency_fence",
+                "scope": "global",
+                "sourceId": "claude-code",
+                "title": "Claude Code 首轮围栏",
+                "description": "L0 常驻指令围栏",
+                "origin": "能效工坊",
+                "targetPath": "/Users/test/.claude/CLAUDE.md",
+                "displayPath": "~/.claude/CLAUDE.md",
+                "status": "active",
+                "removable": true,
+                "lineCount": 14,
+                "estimatedTokens": 120,
+                "preview": "<!-- vigil:start -->\\nUse parallel reads\\n<!-- vigil:end -->",
+                "updatedAt": 1759260900000
+              },
+              {
+                "id": "policy-proj-1",
+                "category": "policy_guard",
+                "scope": "project",
+                "title": "禁止强推 main",
+                "description": "项目私密隔离规则",
+                "origin": "门禁规则",
+                "targetPath": "/Users/test/.vigil/projects/agentBuild/rules.json",
+                "displayPath": "~/.vigil/projects/agentBuild/rules.json",
+                "status": "active",
+                "removable": true,
+                "projectName": "agentBuild",
+                "projectCwd": "/Users/test/work/agentBuild"
+              },
+              {
+                "id": "future-cat-1",
+                "category": "future_unknown_category",
+                "scope": "future_scope",
+                "status": "future_status",
+                "title": "未来版本字段容错",
+                "description": "未知枚举应安全回落",
+                "origin": "legacy",
+                "targetPath": "/tmp/a",
+                "displayPath": "/tmp/a",
+                "removable": false
+              }
+            ],
+            "summary": {
+              "activeCount": 2,
+              "legacyCount": 1,
+              "hookCount": 0,
+              "fenceCount": 1,
+              "handbookRuleCount": 0,
+              "policyGuardCount": 1,
+              "totalEstimatedTokens": 120
+            }
+          },
+          "ts": 1759261000000
+        }
+        """
+
+        let message = try decode(json)
+        guard case let .snapshot(_, _, _, _, _, _, _, managedArtifacts, ts) = message else {
+            return XCTFail("expected .snapshot, got \(message)")
+        }
+        XCTAssertEqual(ts, 1_759_261_000_000)
+
+        let snapshot = try XCTUnwrap(managedArtifacts)
+        XCTAssertEqual(snapshot.vigilRoot, "~/.vigil")
+        XCTAssertEqual(snapshot.handbookDir, "~/.vigil/handbook")
+        XCTAssertEqual(snapshot.summary.activeCount, 2)
+        XCTAssertEqual(snapshot.summary.legacyCount, 1)
+        XCTAssertEqual(snapshot.summary.fenceCount, 1)
+        XCTAssertEqual(snapshot.summary.policyGuardCount, 1)
+        XCTAssertEqual(snapshot.summary.totalEstimatedTokens, 120)
+        XCTAssertEqual(snapshot.items.count, 3)
+
+        let fence = snapshot.items[0]
+        XCTAssertEqual(fence.category, .efficiencyFence)
+        XCTAssertEqual(fence.scope, .global)
+        XCTAssertEqual(fence.sourceId, "claude-code")
+        XCTAssertEqual(fence.estimatedTokens, 120)
+        XCTAssertEqual(fence.lineCount, 14)
+        XCTAssertEqual(fence.status, .active)
+
+        let guardItem = snapshot.items[1]
+        XCTAssertEqual(guardItem.category, .policyGuard)
+        XCTAssertEqual(guardItem.scope, .project)
+        XCTAssertEqual(guardItem.projectName, "agentBuild")
+        XCTAssertEqual(guardItem.projectCwd, "/Users/test/work/agentBuild")
+
+        let unknownItem = snapshot.items[2]
+        XCTAssertEqual(unknownItem.category, .legacyRule)
+        XCTAssertEqual(unknownItem.scope, .global)
+        XCTAssertEqual(unknownItem.status, .active)
+        XCTAssertFalse(unknownItem.removable)
+    }
+
+    func testDecodesManagedArtifactsUpdateAndEncodesClientMessages() throws {
+        let updateJson = """
+        {
+          "type": "managed_artifacts_update",
+          "snapshot": {
+            "scannedAt": 1759261100000,
+            "vigilRoot": "~/.vigil",
+            "handbookDir": "~/.vigil/handbook",
+            "items": [
+              {
+                "id": "handbook-skill-claude",
+                "category": "handbook_skill",
+                "scope": "global",
+                "sourceId": "claude-code",
+                "title": "vigil-handbook Skill",
+                "description": "按需加载开发手册索引",
+                "origin": "沉淀工坊",
+                "targetPath": "~/.claude/skills/vigil-handbook",
+                "displayPath": "~/.claude/skills/vigil-handbook",
+                "status": "active",
+                "removable": true
+              }
+            ],
+            "summary": {
+              "activeCount": 1,
+              "legacyCount": 0,
+              "hookCount": 0,
+              "fenceCount": 0,
+              "handbookRuleCount": 1,
+              "policyGuardCount": 0,
+              "totalEstimatedTokens": 48
+            }
+          },
+          "lastActionMessage": "已迁回 2 项历史散落规则",
+          "lastActionOk": true,
+          "ts": 1759261100000
+        }
+        """
+
+        let message = try decode(updateJson)
+        guard case let .managedArtifactsUpdate(snapshot, lastActionMessage, lastActionOk, ts) = message else {
+            return XCTFail("expected .managedArtifactsUpdate, got \(message)")
+        }
+        XCTAssertEqual(ts, 1_759_261_100_000)
+        XCTAssertEqual(lastActionMessage, "已迁回 2 项历史散落规则")
+        XCTAssertEqual(lastActionOk, true)
+        XCTAssertEqual(snapshot.items.count, 1)
+        XCTAssertEqual(snapshot.items[0].category, .handbookSkill)
+        XCTAssertEqual(snapshot.summary.totalEstimatedTokens, 48)
+
+        let refreshObj = try jsonObject(.managedArtifactsRefresh)
+        XCTAssertEqual(refreshObj["type"] as? String, "managed_artifacts_refresh")
+        XCTAssertEqual(refreshObj.keys.count, 1)
+
+        let uninstallItemObj = try jsonObject(
+            .managedArtifactsUninstall(artifactId: "hook-claude", category: nil, mode: nil)
+        )
+        XCTAssertEqual(uninstallItemObj["type"] as? String, "managed_artifacts_uninstall")
+        XCTAssertEqual(uninstallItemObj["artifactId"] as? String, "hook-claude")
+        XCTAssertNil(uninstallItemObj["category"])
+        XCTAssertNil(uninstallItemObj["mode"])
+
+        let uninstallCategoryObj = try jsonObject(
+            .managedArtifactsUninstall(artifactId: nil, category: .efficiencyFence, mode: nil)
+        )
+        XCTAssertEqual(uninstallCategoryObj["type"] as? String, "managed_artifacts_uninstall")
+        XCTAssertEqual(uninstallCategoryObj["category"] as? String, "efficiency_fence")
+        XCTAssertNil(uninstallCategoryObj["artifactId"])
+        XCTAssertNil(uninstallCategoryObj["mode"])
+
+        let uninstallAllObj = try jsonObject(
+            .managedArtifactsUninstall(artifactId: nil, category: nil, mode: .purgeLocalData)
+        )
+        XCTAssertEqual(uninstallAllObj["type"] as? String, "managed_artifacts_uninstall")
+        XCTAssertEqual(uninstallAllObj["mode"] as? String, "purge_local_data")
+        XCTAssertNil(uninstallAllObj["artifactId"])
+        XCTAssertNil(uninstallAllObj["category"])
+
+        let migrateObj = try jsonObject(.managedArtifactsMigrate)
+        XCTAssertEqual(migrateObj["type"] as? String, "managed_artifacts_migrate")
+        XCTAssertEqual(migrateObj.keys.count, 1)
+    }
+
+    // MARK: - SmartFlow 沉淀工坊 L3 门禁与 L2 Skill 解码
+
+    func testDecodesL3HookCandidateWithHumanPreviewDiff() throws {
+        let json = """
+        {
+          "id": "sf_l3_human_1",
+          "fingerprint": "fp_l3_human_1",
+          "source": "verdict_cluster",
+          "tier": "repo_rule",
+          "exportKind": "l3_hook",
+          "scope": "project",
+          "projectName": "agentBuild",
+          "projectCwd": "/Users/dev/work/agentBuild",
+          "categoryLabel": "协作红线",
+          "title": "禁止使用 .blur 与 .compositingGroup",
+          "draftContent": "{\\"kind\\":\\"codeRule\\",\\"rule\\":{\\"id\\":\\"no-blur\\",\\"files\\":[\\"macos/**/*.swift\\"],\\"forbidPattern\\":\\"\\\\.(blur|compositingGroup)\\\\(\\",\\"severity\\":\\"red\\",\\"reason\\":\\"macOS 26 禁用模糊与合成组\\"}}",
+          "targetPath": "/Users/dev/.vigil/projects/agentbuild/policy.json",
+          "displayTargetPath": "~/.vigil/projects/agentbuild/policy.json",
+          "writeMode": "append",
+          "previewDiff": "+ 生效方式：改码保存时自动静态扫描，命中即红灯拦截\\n+ 作用范围：macos/**/*.swift\\n+ 拦截规则：禁止调用 .blur() / .compositingGroup()\\n+ 会拦截：❌ .blur(radius: 8)\\n+ 会放行：✅ .background(PulsePalette.cardFill)\\n+ <!-- smartflow-asset: sf_l3_human_1 -->",
+          "canWrite": true,
+          "hitCount": 3,
+          "distinctSessionCount": 2,
+          "totalFollowupTokens": 1200,
+          "confidence": 0.92,
+          "latestAt": 1759260500000,
+          "evidences": [
+            { "id": "ev-1", "timestamp": 1759260400000, "quote": "全目录严禁 .blur 和 .compositingGroup" }
+          ]
+        }
+        """
+
+        let candidate = try JSONDecoder().decode(AssetCandidate.self, from: Data(json.utf8))
+        XCTAssertEqual(candidate.exportKind, .l3Hook)
+        XCTAssertEqual(candidate.precomputedL3HookLines, [
+            "生效方式：改码保存时自动静态扫描，命中即红灯拦截",
+            "作用范围：macos/**/*.swift",
+            "拦截规则：禁止调用 .blur() / .compositingGroup()",
+            "会拦截：❌ .blur(radius: 8)",
+            "会放行：✅ .background(PulsePalette.cardFill)",
+        ])
+        XCTAssertFalse(candidate.precomputedL3HookLines.joined().contains("{"))
+    }
+
+    func testDecodesL3HookPolicyDraftEnvelopeCodeRuleAndDeliveryContract() throws {
+        let codeRuleDraft = """
+        {"kind":"codeRule","rule":{"id":"no-blur","files":["macos/**/*.swift"],"exclude":["**/Tests/**"],"forbidPattern":"\\\\.blur\\\\(","protectPath":false,"severity":"red","reason":"禁止在视图中使用 .blur()","fixHint":"改用纯色半透明底色"},"examples":{"blocked":".blur(radius: 6)","allowed":".background(Color.black.opacity(0.45))"}}
+        """.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let codeRuleJson: [String: Any] = [
+            "id": "sf_code_rule_1",
+            "fingerprint": "fp_code_1",
+            "exportKind": "l3_hook",
+            "projectName": "agentBuild",
+            "title": "禁止视图模糊",
+            "draftContent": codeRuleDraft,
+            "targetPath": "/tmp/policy.json",
+            "displayTargetPath": "~/.vigil/projects/agentbuild/policy.json",
+            "previewDiff": "",
+            "canWrite": true,
+        ]
+        let codeRuleData = try JSONSerialization.data(withJSONObject: codeRuleJson)
+        let codeRuleCandidate = try JSONDecoder().decode(AssetCandidate.self, from: codeRuleData)
+        XCTAssertEqual(codeRuleCandidate.precomputedL3HookLines, [
+            "生效方式：改码保存时自动静态扫描，命中即红灯拦截",
+            "作用范围：macos/**/*.swift（排除 **/Tests/**）",
+            "拦截规则：禁止在视图中使用 .blur()",
+            "修复建议：改用纯色半透明底色",
+            "会拦截：❌ .blur(radius: 6)",
+            "会放行：✅ .background(Color.black.opacity(0.45))",
+        ])
+
+        let protectPathDraft = """
+        {"kind":"codeRule","rule":{"id":"protect-domain","files":["src/domain/**"],"protectPath":true,"severity":"red","reason":"领域内核禁止非授权直接修改"}}
+        """.trimmingCharacters(in: .whitespacesAndNewlines)
+        let protectLines = AssetCandidate.formatL3HookPreviewLines(previewDiff: "", draftContent: protectPathDraft)
+        XCTAssertEqual(protectLines, [
+            "生效方式：修改受保护路径时自动物理拦截（红灯阻断）",
+            "作用范围：src/domain/**",
+            "拦截规则：领域内核禁止非授权直接修改",
+        ])
+
+        let contractDraft = """
+        {"kind":"deliveryContract","rule":{"id":"swift-verify","whenModified":["macos/**/*.swift"],"requireVerify":["swift test --package-path macos"],"label":"Swift 单测必须通过","verifyHint":"swift test --package-path macos"},"examples":{"blocked":"仅改 Swift 代码未跑 swift test"}}
+        """.trimmingCharacters(in: .whitespacesAndNewlines)
+        let contractJson: [String: Any] = [
+            "id": "sf_contract_1",
+            "fingerprint": "fp_contract_1",
+            "exportKind": "l3_hook",
+            "projectName": "agentBuild",
+            "title": "改 Swift 后必跑单测",
+            "draftContent": contractDraft,
+            "targetPath": "/tmp/policy.json",
+            "displayTargetPath": "~/.vigil/projects/agentbuild/policy.json",
+            "previewDiff": contractDraft,
+            "canWrite": true,
+        ]
+        let contractData = try JSONSerialization.data(withJSONObject: contractJson)
+        let contractCandidate = try JSONDecoder().decode(AssetCandidate.self, from: contractData)
+        XCTAssertEqual(contractCandidate.precomputedL3HookLines, [
+            "生效方式：改码交付前自动校验是否完成必跑验证",
+            "作用范围：macos/**/*.swift",
+            "拦截规则：Swift 单测必须通过（需通过：swift test --package-path macos）",
+            "会拦截：❌ 仅改 Swift 代码未跑 swift test",
+            "会放行：✅ swift test --package-path macos",
+        ])
+
+        let legacyGuardDraft = #"{"id":"sf-guard-1","pattern":"\\bgit\\s+push\\b","action":"confirm","reason":"推送前需弹窗确认"}"#
+        let legacyLines = AssetCandidate.formatL3HookPreviewLines(previewDiff: "", draftContent: legacyGuardDraft)
+        XCTAssertEqual(legacyLines, [
+            "生效方式：执行前在灵动岛弹窗确认（拒绝即拦截）",
+            "作用范围：终端命令（git push）",
+            "拦截规则：推送前需弹窗确认",
+        ])
+    }
+
+    func testDecodesL2SkillCandidate() throws {
+        let json = """
+        {
+          "id": "sf_skill_1",
+          "fingerprint": "fp_skill_1",
+          "source": "mined_signal",
+          "tier": "global_stage",
+          "exportKind": "l2_skill",
+          "scope": "global",
+          "projectName": "全局通用",
+          "categoryLabel": "可执行脚本",
+          "title": "一键跑 Swift 单测并检查零禁用渲染修饰符",
+          "draftContent": "---\\nname: swift-render-check\\ndescription: Run swift test and scan .blur\\n---\\n# Script\\n#!/usr/bin/env bash\\necho dry-run",
+          "targetPath": "/Users/dev/.vigil/skills/swift-render-check/SKILL.md",
+          "displayTargetPath": "~/.vigil/skills/swift-render-check/SKILL.md",
+          "writeMode": "create",
+          "previewDiff": "+ name: swift-render-check\\n+ --dry-run 支持预览\\n+ <!-- smartflow-asset: sf_skill_1 -->",
+          "canWrite": true,
+          "targetOptions": [
+            {
+              "id": "vigil:skill:global",
+              "label": "托管可执行脚本（带 --dry-run）",
+              "exportKind": "l2_skill",
+              "targetPath": "/Users/dev/.vigil/skills/swift-render-check/SKILL.md",
+              "displayTargetPath": "~/.vigil/skills/swift-render-check/SKILL.md",
+              "writeMode": "create",
+              "draftContent": "---\\nname: swift-render-check\\n---",
+              "previewDiff": "+ name: swift-render-check",
+              "canWrite": true
+            }
+          ],
+          "hitCount": 4,
+          "distinctSessionCount": 3,
+          "totalFollowupTokens": 900,
+          "confidence": 0.89,
+          "latestAt": 1759260600000,
+          "evidences": [
+            { "id": "ev-skill-1", "timestamp": 1759260550000, "quote": "每次改完都要跑 swift test 顺便检查 blur" }
+          ]
+        }
+        """
+
+        let candidate = try JSONDecoder().decode(AssetCandidate.self, from: Data(json.utf8))
+        XCTAssertEqual(candidate.id, "sf_skill_1")
+        XCTAssertEqual(candidate.exportKind, .l2Skill)
+        XCTAssertEqual(candidate.writeMode, .create)
+        XCTAssertEqual(candidate.scope, "global")
+        XCTAssertTrue(candidate.canWrite)
+        XCTAssertTrue(candidate.precomputedL3HookLines.isEmpty)
+        XCTAssertEqual(candidate.precomputedCleanedDiffLines, [
+            "+ name: swift-render-check",
+            "+ --dry-run 支持预览",
+        ])
+        XCTAssertEqual(candidate.targetOptions?.count, 1)
+        XCTAssertEqual(candidate.targetOptions?.first?.exportKind, .l2Skill)
+        XCTAssertEqual(candidate.targetOptions?.first?.writeMode, .create)
+        XCTAssertEqual(candidate.evidences.count, 1)
+    }
+
+    // MARK: - 按需 AI 复核与四分流闭环协议
+
+    func testDecodesAssetAiReviewAndResultAndCandidateWithEmbeddedReview() throws {
+        let reviewJson = """
+        {
+          "type": "asset_ai_review_result",
+          "candidateId": "cand-ai-1",
+          "ok": true,
+          "ts": 1759260900000,
+          "review": {
+            "candidateId": "cand-ai-1",
+            "sourceDigest": "sha256:abc123",
+            "modelId": "deepseek-v4.1-flash",
+            "verdict": "narrow_scope",
+            "summary": "当前规则对全仓库生效过宽，建议仅针对 Java 源码目录并放行单测。",
+            "risks": ["可能误伤测试夹具中的示例代码"],
+            "coveredBy": {
+              "filePath": "~/.vigil/handbook/projects/demo/rules.md",
+              "excerpt": "禁止在业务代码中使用静态 Util"
+            },
+            "proposals": [
+              {
+                "id": "prop-1",
+                "label": "只拦生产代码",
+                "exportKind": "l3_hook",
+                "title": "禁止业务目录新增静态 Util 类",
+                "draftContent": "{\\"kind\\":\\"codeRule\\",\\"rule\\":{\\"id\\":\\"no-util\\",\\"files\\":[\\"src/main/**/*.java\\"],\\"forbidPattern\\":\\"static class\\",\\"severity\\":\\"red\\",\\"reason\\":\\"请使用 Spring Bean 注入\\"}}",
+                "targetOptionId": "vigil:policy:project",
+                "previewExamples": [
+                  { "input": "src/main/java/DateUtil.java: public static class DateUtil", "outcome": "block" },
+                  { "input": "src/test/java/TestUtil.java: static class Helper", "outcome": "allow" }
+                ]
+              }
+            ],
+            "reviewedAt": 1759260900000
+          }
+        }
+        """
+
+        let message = try decode(reviewJson)
+        guard case let .assetAiReviewResult(candidateId, ok, reviewOpt, error, ts) = message else {
+            return XCTFail("expected .assetAiReviewResult, got \(message)")
+        }
+        XCTAssertEqual(candidateId, "cand-ai-1")
+        XCTAssertTrue(ok)
+        XCTAssertNil(error)
+        XCTAssertEqual(ts, 1_759_260_900_000)
+
+        let review = try XCTUnwrap(reviewOpt)
+        XCTAssertEqual(review.sourceDigest, "sha256:abc123")
+        XCTAssertEqual(review.modelId, "deepseek-v4.1-flash")
+        XCTAssertEqual(review.verdict, .narrowScope)
+        XCTAssertEqual(review.risks, ["可能误伤测试夹具中的示例代码"])
+        XCTAssertEqual(review.coveredBy?.filePath, "~/.vigil/handbook/projects/demo/rules.md")
+        XCTAssertEqual(review.proposals.count, 1)
+        XCTAssertEqual(review.proposals.first?.exportKind, .l3Hook)
+        XCTAssertEqual(review.proposals.first?.previewExamples?.count, 2)
+        XCTAssertEqual(review.proposals.first?.previewExamples?.first?.outcome, "block")
+
+        // 未知 verdict 回落 .narrowScope，失败帧正确携带 error
+        let unknownVerdict = try JSONDecoder().decode(AssetReviewVerdict.self, from: Data(#""future_verdict""#.utf8))
+        XCTAssertEqual(unknownVerdict, .narrowScope)
+
+        let failedMsg = try decode(#"{"type":"asset_ai_review_result","candidateId":"cand-ai-2","ok":false,"error":"LLM 请求超时","ts":123}"#)
+        guard case let .assetAiReviewResult(errId, errOk, errReview, errText, _) = failedMsg else {
+            return XCTFail("expected failed .assetAiReviewResult")
+        }
+        XCTAssertEqual(errId, "cand-ai-2")
+        XCTAssertFalse(errOk)
+        XCTAssertNil(errReview)
+        XCTAssertEqual(errText, "LLM 请求超时")
+
+        // AssetCandidate 携带 sourceDigest 与 aiReview
+        let candidateJson = """
+        {
+          "id": "cand-ai-1",
+          "fingerprint": "fp-ai-1",
+          "projectName": "demo",
+          "title": "禁止静态 Util",
+          "draftContent": "禁止 static class",
+          "targetPath": "/tmp/rules.md",
+          "displayTargetPath": "~/.vigil/rules.md",
+          "canWrite": true,
+          "sourceDigest": "sha256:abc123",
+          "aiReview": {
+            "candidateId": "cand-ai-1",
+            "sourceDigest": "sha256:abc123",
+            "modelId": "deepseek-v4.1-flash",
+            "verdict": "promote",
+            "summary": "规则清晰可直接落地",
+            "risks": [],
+            "proposals": [],
+            "reviewedAt": 1759260905000
+          }
+        }
+        """
+        let candidate = try JSONDecoder().decode(AssetCandidate.self, from: Data(candidateJson.utf8))
+        XCTAssertEqual(candidate.sourceDigest, "sha256:abc123")
+        XCTAssertEqual(candidate.aiReview?.verdict, .promote)
+        XCTAssertEqual(candidate.aiReview?.summary, "规则清晰可直接落地")
+    }
+
+    func testEncodesAssetAiReviewRefineAndExtendedDecisionMessages() throws {
+        let reviewObj = try jsonObject(.assetAiReview(candidateId: "cand-1", force: true))
+        XCTAssertEqual(reviewObj["type"] as? String, "asset_ai_review")
+        XCTAssertEqual(reviewObj["candidateId"] as? String, "cand-1")
+        XCTAssertEqual(reviewObj["force"] as? Bool, true)
+
+        let refineObj = try jsonObject(
+            .assetAiRefine(
+                candidateId: "cand-1",
+                instruction: "只拦截 Java Util，放行单测",
+                currentTitle: "原标题",
+                currentDraft: "原正文",
+                currentExportKind: .l3Hook
+            )
+        )
+        XCTAssertEqual(refineObj["type"] as? String, "asset_ai_refine")
+        XCTAssertEqual(refineObj["candidateId"] as? String, "cand-1")
+        XCTAssertEqual(refineObj["instruction"] as? String, "只拦截 Java Util，放行单测")
+        XCTAssertEqual(refineObj["currentTitle"] as? String, "原标题")
+        XCTAssertEqual(refineObj["currentDraft"] as? String, "原正文")
+        XCTAssertEqual(refineObj["currentExportKind"] as? String, "l3_hook")
+
+        let overrideDecisionObj = try jsonObject(
+            .assetDecision(
+                AssetDecisionRequest(
+                    candidateId: "cand-1",
+                    action: .promote,
+                    targetOptionId: "vigil:policy:project",
+                    overrideDraft: AssetOverrideDraft(
+                        title: "修订后标题",
+                        draftContent: "修订后正文",
+                        exportKind: .l1Rule,
+                        origin: "ai_refined"
+                    ),
+                    dismissReason: nil
+                )
+            )
+        )
+        XCTAssertEqual(overrideDecisionObj["type"] as? String, "asset_decision")
+        let decisionDict = try XCTUnwrap(overrideDecisionObj["decision"] as? [String: Any])
+        XCTAssertEqual(decisionDict["action"] as? String, "promote")
+        XCTAssertEqual(decisionDict["targetOptionId"] as? String, "vigil:policy:project")
+        let overrideDict = try XCTUnwrap(decisionDict["overrideDraft"] as? [String: Any])
+        XCTAssertEqual(overrideDict["title"] as? String, "修订后标题")
+        XCTAssertEqual(overrideDict["draftContent"] as? String, "修订后正文")
+        XCTAssertEqual(overrideDict["exportKind"] as? String, "l1_rule")
+        XCTAssertEqual(overrideDict["origin"] as? String, "ai_refined")
+
+        let archiveDecisionObj = try jsonObject(
+            .assetDecision(
+                AssetDecisionRequest(
+                    candidateId: "cand-2",
+                    action: .archiveCovered,
+                    targetOptionId: nil,
+                    overrideDraft: nil,
+                    dismissReason: .covered
+                )
+            )
+        )
+        let archiveDict = try XCTUnwrap(archiveDecisionObj["decision"] as? [String: Any])
+        XCTAssertEqual(archiveDict["action"] as? String, "archive_covered")
+        XCTAssertEqual(archiveDict["dismissReason"] as? String, "covered")
     }
 
     // MARK: - Helpers

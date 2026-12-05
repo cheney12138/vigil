@@ -41,6 +41,7 @@ export class SessionEngine implements SessionEnginePort {
   private readonly projector = new EpisodeProjector();
   private readonly anomalyEngine: AnomalyEngine;
   private readonly annotations: SemanticAnnotation[] = [];
+  private readonly turnLastErrorMessages = new Map<number, string>();
   private sessionId = 'unknown-session';
   private agentType = 'unknown';
   private cwd = '';
@@ -73,6 +74,19 @@ export class SessionEngine implements SessionEnginePort {
 
     this.fsm.apply(fact);
     this.projector.apply(fact);
+    const turnIndex = this.projector.getCurrentTurnIndex();
+    if (fact.kind === 'user_prompt' || fact.kind === 'action_started') {
+      this.turnLastErrorMessages.delete(turnIndex);
+    } else if (fact.kind === 'assistant_note') {
+      if (fact.stopReason === 'error') {
+        const errMsg = fact.errorMessage?.trim();
+        if (errMsg !== undefined && errMsg.length > 0) {
+          this.turnLastErrorMessages.set(turnIndex, errMsg);
+        }
+      } else {
+        this.turnLastErrorMessages.delete(turnIndex);
+      }
+    }
     this.cachedProjection = undefined;
 
     if (this.batchDepth === 0) {
@@ -115,6 +129,7 @@ export class SessionEngine implements SessionEnginePort {
     this.ledger.length = 0;
     this.factsById.clear();
     this.annotations.length = 0;
+    this.turnLastErrorMessages.clear();
     this.fsm.reset();
     this.projector.reset();
     this.anomalyEngine.reset();
@@ -198,7 +213,7 @@ export class SessionEngine implements SessionEnginePort {
     alerts: readonly RuleAlert[] = this.anomalyEngine.getAlerts(),
     episodes: readonly Episode[] = this.allEpisodes(),
   ): TurnProjection[] {
-    return buildTurnProjections(
+    const turns = buildTurnProjections(
       episodes,
       this.projector.getTurnPrompts(),
       alerts,
@@ -211,6 +226,13 @@ export class SessionEngine implements SessionEnginePort {
         cwd: this.cwd,
       },
     );
+    if (this.turnLastErrorMessages.size === 0) {
+      return turns;
+    }
+    return turns.map((turn) => {
+      const lastErrorMessage = this.turnLastErrorMessages.get(turn.turnIndex);
+      return lastErrorMessage === undefined ? turn : { ...turn, lastErrorMessage };
+    });
   }
 
   private reevaluate(): void {

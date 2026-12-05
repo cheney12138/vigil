@@ -33,6 +33,7 @@ const SHELL_TOOLS: ReadonlySet<string> = new Set<string>([
   'execute_bash',
   'container_exec',
   'repl',
+  'monitor',
 ]);
 
 /** Explicit tool name aliases (already normalized: lowercase, `_` separated). */
@@ -69,6 +70,12 @@ const TOOL_CATEGORIES: Readonly<Record<string, ActionCategory>> = {
   notebook_read: 'inspect',
   notebookread: 'inspect',
   todo_read: 'inspect',
+  tool_search: 'inspect',
+  toolsearch: 'inspect',
+  view_image: 'inspect',
+  viewimage: 'inspect',
+  list_agents: 'inspect',
+  listagents: 'inspect',
   todo_write: 'other',
   webfetch: 'other',
   web_fetch: 'other',
@@ -109,9 +116,26 @@ const TOOL_CATEGORIES: Readonly<Record<string, ActionCategory>> = {
   // --- other ---------------------------------------------------------------
   task: 'other',
   agent: 'other',
+  spawn_agent: 'other',
+  send_input: 'other',
+  close_agent: 'other',
+  write_stdin: 'other',
+  subagent_handback: 'other',
+  subagenthandback: 'other',
+  task_stop: 'other',
+  taskstop: 'other',
+  skill: 'other',
   thinking: 'other',
   ask_user: 'other',
   askuser: 'other',
+  ask_user_question: 'other',
+  askuserquestion: 'other',
+  request_user_input: 'other',
+  update_plan: 'other',
+  enter_plan_mode: 'other',
+  enterplanmode: 'other',
+  exit_plan_mode: 'other',
+  exitplanmode: 'other',
   plan: 'other',
   respond: 'other',
   stop: 'other',
@@ -163,6 +187,13 @@ function extractCommandText(args?: Record<string, unknown>): string | undefined 
         }
       }
       if (parts.length > 0) {
+        if (
+          parts.length >= 3 &&
+          /(?:^|\/)(?:ba|z|da|k|fi)?sh$/i.test(parts[0]!) &&
+          /^-[a-zA-Z]*c$/i.test(parts[1]!)
+        ) {
+          return parts.slice(2).join(' ');
+        }
         return parts.join(' ');
       }
     }
@@ -233,8 +264,10 @@ const VERIFY_PATTERNS: readonly RegExp[] = [
   /^(?:pip|pip3|python|python3|uv)\s+-m\s+(?:pytest|unittest|mypy|compileall|pyright)\b/,
   /^python3?\s+-m\s+(?:pytest|unittest|mypy|compileall)\b/,
   /^(?:node|bun|deno)\b.*\s--test\b/,
-  /^(?:(?:bash|sh|zsh|dash|node|bun|deno|tsx|ts-node|python|python3|swift)\s+(?:--(?!eval\b)[A-Za-z0-9-]+(?:=\S+)?\s+|-(?!e\b|c\b)[A-Za-z0-9]+\s+)*)?\.?\/?(?:[\w.-]+\/)*(?:cap(?=[._-])|capture|screenshot|mrn-verify|[\w.-]*(?:test|tests|check|verify|lint|typecheck|type-check|spec|audit|validate|build))[\w.-]*\.(?:sh|bash|mjs|cjs|js|ts|py|swift)\b/,
-  /^(?:bash|sh|zsh|dash)\s+(?:[\w.-]+\/)*(?:test|check|verify|lint|typecheck|spec|capture|screenshot|mrn-verify|build)[\w.-]*(?:\.(?:sh|bash|mjs|cjs|js|ts|py|swift))?\b/,
+  /^(?:(?:bash|sh|zsh|dash|node|bun|deno|tsx|ts-node|python|python3|swift)\s+(?:--(?!eval\b)[A-Za-z0-9-]+(?:=\S+)?\s+|-(?!e\b|c\b)[A-Za-z0-9]+\s+)*)?\.?\/?(?:[\w.-]+\/)*(?:cap(?=[._-])|capture|screenshot|mrn-verify|[\w.-]*(?:regress|regression|test|tests|check|verify|lint|typecheck|type-check|spec|audit|validate|build)|(?:[\w.-]*[._-])?ci(?:[._-][\w.-]*)?)[\w.-]*\.(?:sh|bash|mjs|cjs|js|ts|py|swift)\b/,
+  /^(?:bash|sh|zsh|dash)\s+(?:-(?!c\b)[A-Za-z]+\s+)*\.?\/?(?:[\w.-]+\/)*(?:cap(?=[._-])|capture|screenshot|mrn-verify|[\w.-]*(?:regress|regression|test|tests|check|verify|lint|typecheck|type-check|spec|audit|validate|build)|(?:[\w.-]*[._-])?ci(?:[._-][\w.-]*)?)[\w.-]*(?:\.(?:sh|bash|mjs|cjs|js|ts|py|swift))?\b/,
+  /^(?:(?:bash|sh|zsh|dash)\s+(?:-(?!c\b)[A-Za-z]+\s+)*)?(?:\.?\/|[\w.-]+\/)(?:[\w.-]+\/)*(?:[\w.-]*(?:regress|regression|verify|check|test|tests|lint|typecheck|type-check|validate)|(?:[\w.-]*[._-])?ci(?:[._-][\w.-]*)?)\/(?:[\w.-]+\/)*[\w.-]+\.(?:sh|bash)\b/,
+  /^(?:\.\/|\/)(?:[\w.-]+\/)*(?:cap(?=[._-])|capture|screenshot|mrn-verify|[\w.-]*(?:regress|regression|test|tests|check|verify|lint|typecheck|type-check|spec|audit|validate|build)|(?:[\w.-]*[._-])?ci(?:[._-][\w.-]*)?)[\w.-]*(?:\s|$)/,
 ];
 
 const MUTATE_PATTERNS: readonly RegExp[] = [

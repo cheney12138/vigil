@@ -1,4 +1,5 @@
 import { normalizeErrorFingerprint } from './action-classifier.js';
+import { isVerificationOutputFeature } from './code-change-analyzer.js';
 import type {
   Episode,
   FactEvent,
@@ -881,11 +882,21 @@ export class AnomalyEngine {
 
 function findLastGreenVerifyTs(facts: readonly FactEvent[]): number | undefined {
   const verifyCallIds = new Set<string>();
+  const probeCallIds = new Set<string>();
   let lastTs: number | undefined;
   for (const fact of facts) {
-    if (fact.kind === 'action_started' && fact.category === 'verify') {
-      verifyCallIds.add(fact.callId);
-    } else if (fact.kind === 'action_finished' && !fact.isError && verifyCallIds.has(fact.callId)) {
+    if (fact.kind === 'action_started') {
+      if (fact.category === 'verify') {
+        verifyCallIds.add(fact.callId);
+      } else if (fact.category === 'probe') {
+        probeCallIds.add(fact.callId);
+      }
+    } else if (
+      fact.kind === 'action_finished' &&
+      !fact.isError &&
+      (verifyCallIds.has(fact.callId) ||
+        (probeCallIds.has(fact.callId) && isVerificationOutputFeature(fact.outputSummary)))
+    ) {
       if (lastTs === undefined || fact.ts > lastTs) {
         lastTs = fact.ts;
       }

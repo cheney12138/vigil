@@ -25,6 +25,7 @@ export interface SessionMetaFact extends FactBase {
   readonly cwd: string;
   readonly agentType: string;
   readonly parentSession?: string;
+  readonly subagentType?: string;
 }
 
 export interface UserPromptFact extends FactBase {
@@ -62,6 +63,10 @@ export interface ActionStartedFact extends FactBase {
   readonly subagentName?: string;
   readonly subagentTask?: string;
   readonly subagentId?: string;
+  /** True when the tool call carries an explicit elevation/sandbox-bypass flag (e.g. `BypassSandbox: true`). */
+  readonly requiresApprovalHint?: boolean;
+  /** Concise human-readable tool summary from the tool call payload (e.g. `toolSummary`). */
+  readonly toolSummary?: string;
 }
 
 export interface ActionFinishedFact extends FactBase {
@@ -229,7 +234,7 @@ export type DeliveryVerdict =
 
 export interface DeliveryReceipt {
   readonly verdict: DeliveryVerdict;
-  /** 1-line human Chinese QA summary, e.g. "改 3 文件 · Swift 测试 45/45 通过" or "改 2 文件 · 末次改动后未跑校验" */
+  /** 1-line human Chinese QA summary, e.g. "改 3 文件 · Swift 测试 45/45 通过" or "改 2 文件 · 末次改动后未跑编译/测试" */
   readonly summary: string;
   /** Count of mutated non-exempt project source files */
   readonly mutatedSourceFiles: number;
@@ -342,6 +347,8 @@ export interface StopAttribution {
   readonly label: string;
   readonly reason: string;
   readonly resumePrompt?: string;
+  /** True when the stop was caused by a transient network/stream/upstream error suitable for automatic retry. */
+  readonly retryable?: boolean;
   readonly model?: string;
   readonly provider?: string;
   readonly stopReason?: string;
@@ -398,6 +405,8 @@ export interface TurnProjection {
   readonly activeGuardrail?: GuardrailAlert;
   /** Deterministic 0-token attribution when a turn stops abnormally or silently. */
   readonly stopAttribution?: StopAttribution;
+  /** Latest error message captured from an in-flight failed LLM response (cleared on subsequent activity). */
+  readonly lastErrorMessage?: string;
 }
 
 export type SteeringDecision = 'observe' | 'intervene';
@@ -573,6 +582,8 @@ export interface WaveWorkerSummary {
   readonly touchedFiles: readonly string[];
   readonly inspectedFiles: readonly string[];
   readonly steeringGuidance?: SteeringGuidance;
+  readonly multicaIssue?: MulticaIssueContext;
+  readonly stalledDetail?: string;
 }
 
 export interface WorkWave {
@@ -645,6 +656,41 @@ export interface WorkWave {
   readonly historicalTrap?: HistoricalTrapMatch;
   /** Deterministic 0-token attribution when this wave stopped abnormally or silently. */
   readonly stopAttribution?: StopAttribution;
+  readonly multicaIssue?: MulticaIssueContext;
+}
+
+export type MulticaTriggerKind = 'ownership' | 'comment' | 'wakeup' | 'run';
+
+export interface MulticaIssueNode {
+  readonly id: string;
+  readonly identifier: string;
+  readonly title: string;
+  readonly status?: string;
+  readonly statusCategory?: string;
+  readonly parentIssueId?: string;
+  readonly assignee?: string;
+  readonly depth: number;
+}
+
+export interface MulticaIssueContext {
+  readonly workspaceId?: string;
+  readonly workspaceSlug?: string;
+  readonly taskShortId?: string;
+  readonly issueId: string;
+  readonly identifier?: string;
+  readonly title?: string;
+  readonly status?: string;
+  readonly statusCategory?: string;
+  readonly assignee?: string;
+  readonly triggerKind?: MulticaTriggerKind;
+  readonly triggerSummary?: string;
+  readonly targetRepo?: string;
+  readonly issueUrl?: string;
+  readonly rootIssueId?: string;
+  readonly rootIdentifier?: string;
+  readonly rootTitle?: string;
+  readonly rootIssueUrl?: string;
+  readonly issueTree?: readonly MulticaIssueNode[];
 }
 
 export interface WorkspaceSummary {
@@ -669,6 +715,7 @@ export interface WorkspaceSummary {
   readonly activeConflictPrompt?: string;
   /** Concise read-only Git worktree digest for Git repositories (0-Token). */
   readonly gitSummary?: WorkspaceGitSummary;
+  readonly multicaRequirement?: MulticaIssueContext;
 }
 
 export type NotchDotTone = 'idle' | 'active' | 'watch' | 'alert';
@@ -802,14 +849,30 @@ export interface AssetTargetOption {
   readonly canWrite: boolean;
 }
 
+export type AssetShadowReplayConfidence = 'high' | 'medium' | 'noisy' | 'insufficient';
+
+export interface AssetShadowReplaySummary {
+  readonly windowDays: number;
+  readonly scannedInvocations: number;
+  readonly matchedFailureCount: number;
+  readonly potentialFalsePositiveCount: number;
+  readonly falsePositiveRate: number | null;
+  readonly estimatedAvoidedTokens: number;
+  readonly confidenceLevel: AssetShadowReplayConfidence;
+  readonly headline: string;
+  readonly sampleMatches?: readonly string[];
+}
+
 export interface AssetCandidate {
   readonly id: string;
   readonly fingerprint: string;
+  readonly rawSignalFingerprint?: string;
   readonly source: AssetCandidateSource;
   readonly tier: AssetCandidateTier;
   readonly exportKind: AssetExportKind;
   readonly scope: 'project' | 'global';
   readonly projectName: string;
+  readonly projectKey?: string;
   readonly projectCwd?: string;
   readonly featureKey?: string;
   readonly categoryLabel: string;
@@ -827,14 +890,64 @@ export interface AssetCandidate {
   readonly confidence: number;
   readonly latestAt: number;
   readonly evidences: readonly AssetEvidenceSnippet[];
+  readonly sourceDigest?: string;
+  readonly aiReview?: AssetAiReview;
+  readonly violatedAssetId?: string;
+  readonly violationCount?: number;
+  readonly shadowReplay?: AssetShadowReplaySummary;
 }
 
-export type AssetDecisionAction = 'promote' | 'dismiss';
+export type AssetReviewVerdict = 'promote' | 'narrow_scope' | 'redundant' | 'low_value';
+
+export interface AssetReviewPreviewExample {
+  readonly input: string;
+  readonly outcome: 'block' | 'allow';
+}
+
+export interface AssetReviewProposal {
+  readonly id: string;
+  readonly label: string;
+  readonly exportKind: AssetExportKind;
+  readonly title: string;
+  readonly draftContent: string;
+  readonly targetOptionId?: string;
+  readonly previewExamples?: readonly AssetReviewPreviewExample[];
+}
+
+export interface AssetReviewCoveredBy {
+  readonly filePath: string;
+  readonly excerpt: string;
+}
+
+export interface AssetAiReview {
+  readonly candidateId: string;
+  readonly sourceDigest: string;
+  readonly modelId: string;
+  readonly verdict: AssetReviewVerdict;
+  readonly summary: string;
+  readonly risks: readonly string[];
+  readonly coveredBy?: AssetReviewCoveredBy;
+  readonly proposals: readonly AssetReviewProposal[];
+  readonly reviewedAt: number;
+}
+
+export type AssetDecisionAction = 'promote' | 'dismiss' | 'archive_covered';
+
+export type AssetDismissReason = 'one_off' | 'too_broad' | 'low_value' | 'covered' | 'other';
+
+export interface AssetOverrideDraft {
+  readonly title?: string;
+  readonly draftContent: string;
+  readonly exportKind?: AssetExportKind;
+  readonly origin: 'ai_proposal' | 'ai_refined' | 'user_edited';
+}
 
 export interface AssetDecisionRequest {
   readonly candidateId: string;
   readonly action: AssetDecisionAction;
   readonly targetOptionId?: string;
+  readonly overrideDraft?: AssetOverrideDraft;
+  readonly dismissReason?: AssetDismissReason;
 }
 
 export interface AssetDecisionResult {
@@ -844,3 +957,25 @@ export interface AssetDecisionResult {
   readonly targetPath?: string;
   readonly message: string;
 }
+
+// ============================================================================
+// Managed Agent Sources, Harness Playbooks & Managed Artifacts
+// ============================================================================
+
+export type ManagedAgentSourceId =
+  | 'pi'
+  | 'antigravity'
+  | 'claude-code'
+  | 'codex'
+  | 'workbuddy'
+  | 'dsh'
+  | 'copilot';
+
+export type HarnessPlaybookId =
+  | 'checklist-anchoring'
+  | 'disjoint-parallel-subagents'
+  | 'small-task-fast-path'
+  | 'targeted-verify-first';
+
+export type * from './managed-artifacts.js';
+export type * from './llm-config.js';

@@ -94,8 +94,10 @@ public struct NotchShape: Shape {
 enum PulsePalette {
     /// 健康：Apple systemGreen dark（克制高对比，不刺眼）
     static let emerald = Color(agentPulseHex: 0x30D158)
-    /// 关注：精致暖琥珀
-    static let amber = Color(agentPulseHex: 0xFFB340)
+    /// 待确认暖金（去掉刺眼荧光橙感，专用于等待用户确认授权/回答问题）
+    static let amber = Color(agentPulseHex: 0xE8B04B)
+    /// 温和提示色（低饱和暖香槟/柔沙金，专用于未跑编译/测试、轻度关注等温和提示）
+    static let warn = Color(agentPulseHex: 0xCEB682)
     /// 告警：Apple systemRed dark（利落珊瑚红）
     static let coral = Color(agentPulseHex: 0xFF6961)
     /// 次要强调：Apple systemCyan/Blue dark
@@ -141,7 +143,7 @@ extension Color {
 func healthColor(_ level: HealthLevel) -> Color {
     switch level {
     case .healthy: return PulsePalette.emerald
-    case .watch: return PulsePalette.amber
+    case .watch: return PulsePalette.warn
     case .alert: return PulsePalette.coral
     }
 }
@@ -150,7 +152,7 @@ func evidenceColor(_ level: EvidenceLevel) -> Color {
     switch level {
     case .verifiedPass: return PulsePalette.emerald
     case .runtimeProbed: return PulsePalette.sky
-    case .unverifiedMutation: return PulsePalette.amber
+    case .unverifiedMutation: return PulsePalette.warn
     case .failingLoop: return PulsePalette.coral
     case .staticOnly: return PulsePalette.secondaryText
     }
@@ -189,55 +191,167 @@ func lifecycleColor(_ state: LifecycleState) -> Color {
 
 func severityColor(_ severity: RuleAlertSeverity) -> Color {
     switch severity {
-    case .watch: return PulsePalette.amber
+    case .watch: return PulsePalette.warn
     case .alert: return PulsePalette.coral
     }
 }
 
 // MARK: - 共享原语
 
-/// 静态状态点（连接状态 / 会话红绿灯）。
+/// 静态状态点（连接状态 / 会话红绿灯），用同心半透明圆环取代离屏阴影。
 struct StatusDot: View {
     let color: Color
     var size: CGFloat = 7
     var glowing: Bool = true
 
     var body: some View {
-        Circle()
-            .fill(color)
-            .frame(width: size, height: size)
-            .shadow(color: glowing ? color.opacity(0.65) : .clear, radius: glowing ? 3.5 : 0)
+        ZStack {
+            if glowing {
+                Circle()
+                    .fill(color.opacity(0.20))
+                    .frame(width: size + 4.5, height: size + 4.5)
+            }
+            Circle()
+                .fill(color)
+                .frame(width: size, height: size)
+        }
+        .frame(width: size, height: size)
     }
 }
 
-/// 呼吸脉搏点（折叠态左耳的主角）。
+/// 呼吸脉搏点（折叠态左耳的主角，零 `.blur` / `.compositingGroup`）。
 struct BreathingDot: View {
+    enum MotionStyle: Equatable {
+        /// 静止（空闲灰点 / 展开休眠）。
+        case still
+        /// 平稳呼吸（运行中绿点）。
+        case calmBreath
+        /// 急促呼吸（警告 / 待确认黄点）。
+        case urgentBreath
+        /// 弹性跳动（异常告警红点）。
+        case bounce
+    }
+
     let color: Color
     var diameter: CGFloat = 7
-    /// 关闭呼吸动效（如「未连接」等静默态）。
+    /// 关闭呼吸动效（如「未连接」或展开遮盖时的静默休眠态）。
     var animated: Bool = true
+    /// 可选显式动效节奏；缺省时由 `animated` 映射到 `.calmBreath` / `.still`。
+    var motionStyle: MotionStyle? = nil
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var breathing = false
+
+    private var effectiveStyle: MotionStyle {
+        guard animated else { return .still }
+        return motionStyle ?? .calmBreath
+    }
 
     var body: some View {
         let halo = diameter * 2.1
-        ZStack {
-            Circle()
-                .fill(color.opacity(0.3))
-                .frame(width: halo, height: halo)
-                .scaleEffect(breathing ? 1.0 : 0.42)
-                .opacity(breathing ? 0.18 : 0.85)
-            Circle()
-                .fill(color)
-                .frame(width: diameter, height: diameter)
-                .scaleEffect(breathing ? 1.08 : 0.88)
-                .shadow(color: color.opacity(0.5), radius: 2.5)
+        Group {
+            if effectiveStyle == .bounce && !reduceMotion {
+                bouncingDot(halo: halo)
+            } else {
+                breathingDot(halo: halo)
+            }
         }
         .frame(width: halo, height: halo)
         .onAppear {
-            guard animated else { return }
-            withAnimation(.easeInOut(duration: 1.15).repeatForever(autoreverses: true)) {
+            updateBreathing(style: effectiveStyle)
+        }
+        .onChange(of: effectiveStyle) { _, newStyle in
+            updateBreathing(style: newStyle)
+        }
+    }
+
+    private func breathingDot(halo: CGFloat) -> some View {
+        let isUrgent = effectiveStyle == .urgentBreath
+        let haloOpacityMin = isUrgent ? 0.14 : 0.18
+        let haloOpacityMax = isUrgent ? 0.95 : 0.85
+        let coreScaleMax: CGFloat = isUrgent ? 1.15 : 1.08
+        let coreScaleMin: CGFloat = isUrgent ? 0.84 : 0.88
+
+        return ZStack {
+            Circle()
+                .fill(color.opacity(isUrgent ? 0.38 : 0.30))
+                .frame(width: halo, height: halo)
+                .scaleEffect(breathing ? 1.04 : 0.42)
+                .opacity(effectiveStyle == .still ? 0 : (breathing ? haloOpacityMin : haloOpacityMax))
+            Circle()
+                .fill(color)
+                .frame(width: diameter, height: diameter)
+                .scaleEffect(effectiveStyle == .still ? 1.0 : (breathing ? coreScaleMax : coreScaleMin))
+        }
+    }
+
+    private func bouncingDot(halo: CGFloat) -> some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+            let period = 0.76
+            let phase = context.date.timeIntervalSinceReferenceDate
+                .truncatingRemainder(dividingBy: period) / period
+            let p = phase < 0 ? phase + 1 : phase
+
+            // 0.00..0.48 利落上跳回落，0.48..0.64 轻微落地缓冲，0.64..1.00 短暂停顿
+            let lift: CGFloat
+            let scaleX: CGFloat
+            let scaleY: CGFloat
+            let ringScale: CGFloat
+            let ringOpacity: Double
+            if p < 0.48 {
+                let u = p / 0.48
+                let arc = CGFloat(sin(Double.pi * u))
+                lift = diameter * 0.52 * arc
+                scaleX = 1.0 - 0.08 * arc
+                scaleY = 1.0 + 0.12 * arc
+                ringScale = 0.55 + 0.55 * CGFloat(u)
+                ringOpacity = 0.85 * (1.0 - u)
+            } else if p < 0.64 {
+                let u = (p - 0.48) / 0.16
+                let squash = CGFloat(sin(Double.pi * u))
+                lift = -diameter * 0.06 * squash
+                scaleX = 1.0 + 0.14 * squash
+                scaleY = 1.0 - 0.14 * squash
+                ringScale = 0.48
+                ringOpacity = 0.25
+            } else {
+                lift = 0
+                scaleX = 1.0
+                scaleY = 1.0
+                ringScale = 0.46
+                ringOpacity = 0.18
+            }
+
+            return ZStack {
+                Circle()
+                    .fill(color.opacity(0.42))
+                    .frame(width: halo, height: halo)
+                    .scaleEffect(ringScale)
+                    .opacity(ringOpacity)
+                Circle()
+                    .fill(color)
+                    .frame(width: diameter, height: diameter)
+                    .scaleEffect(x: scaleX, y: scaleY, anchor: .bottom)
+                    .offset(y: -lift)
+            }
+        }
+    }
+
+    private func updateBreathing(style: MotionStyle) {
+        switch style {
+        case .calmBreath:
+            breathing = false
+            withAnimation(.easeInOut(duration: 1.20).repeatForever(autoreverses: true)) {
                 breathing = true
+            }
+        case .urgentBreath:
+            breathing = false
+            withAnimation(.easeInOut(duration: 0.52).repeatForever(autoreverses: true)) {
+                breathing = true
+            }
+        case .still, .bounce:
+            withAnimation(.linear(duration: 0)) {
+                breathing = false
             }
         }
     }

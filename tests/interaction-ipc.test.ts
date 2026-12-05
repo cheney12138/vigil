@@ -10,6 +10,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { AntigravityLiveTailer } from '../src/adapters/antigravity/live-tailer.js';
 import { UnixSocketClient } from '../src/adapters/ipc/unix-socket-client.js';
 import { UnixSocketServer } from '../src/adapters/ipc/unix-socket-server.js';
+import { InteractionBroker } from '../src/app/daemon/interaction-broker.js';
+import { IDLE_INACTIVE_AFTER_MS } from '../src/app/daemon/session-helpers.js';
 import { LiveDaemon } from '../src/app/live-daemon.js';
 import { SessionEngine } from '../src/domain/index.js';
 import type {
@@ -622,5 +624,361 @@ describe('AGY 提问状态精度', () => {
     expect(wave).toBeDefined();
     expect(wave?.currentStepLabel).toBe('等待你回答问题');
     expect(wave?.activeAlertBanner).toBe('等待你确认操作');
+  });
+});
+
+// ============================================================================
+// 9) snapshot 空数组、waiting_user 自愈、Subagent 隔离、always_allow 与精准孤儿消解
+// ============================================================================
+
+describe('交互总线与 Daemon 稳定性加固', () => {
+  it('snapshot 在无挂起交互时仍显式下发 pendingInteractions: []', async () => {
+    const bus = await startBus();
+    const ui = await connectUi(bus.socketPath);
+
+    const initialSnapshot = ui.messages.find((message) => message.type === 'snapshot');
+    expect(initialSnapshot?.type).toBe('snapshot');
+    if (initialSnapshot?.type === 'snapshot') {
+      expect(Array.isArray(initialSnapshot.pendingInteractions)).toBe(true);
+      expect(initialSnapshot.pendingInteractions).toEqual([]);
+    }
+  });
+
+  it('会记住会话级 always_allow 并在 session_end 时回收；不同命令或会话不越界', async () => {
+    const bus = await startBus();
+    const ui = await connectUi(bus.socketPath);
+    const hook = await RawHook.connect(bus.socketPath);
+
+    // 1) 首次请求 rm -rf dist -> UI 选择 always_allow
+    hook.send({
+      type: 'interaction_request',
+      request: permissionRequest({
+        requestId: 'req-aa-1',
+        sessionId: 'sess-aa',
+        toolName: 'Bash',
+        command: 'rm -rf   dist',
+      }),
+    });
+    await waitFor(
+      () =>
+        ui.messages.find(
+          (m) => m.type === 'interaction_prompt' && m.request.requestId === 'req-aa-1',
+        ),
+      '首次权限卡弹出',
+    );
+    ui.send({
+      type: 'interaction_response',
+      response: { requestId: 'req-aa-1', action: 'always_allow' },
+    });
+    const firstResult = await waitFor(() => hook.results()[0], '首次结果回传');
+    expect(firstResult.response.action).toBe('always_allow');
+
+    // 2) 同会话再发相同工具+规范化命令 -> 不弹窗、不置 waiting_user，秒回 allow
+    const promptCountBefore = ui.messages.filter((m) => m.type === 'interaction_prompt').length;
+    hook.send({
+      type: 'interaction_request',
+      request: permissionRequest({
+        requestId: 'req-aa-2',
+        sessionId: 'sess-aa',
+        toolName: 'Bash',
+        command: 'rm -rf dist',
+      }),
+    });
+    const secondResult = await waitFor(
+      () => hook.results().find((r) => r.response.requestId === 'req-aa-2'),
+      '命中 always_allow 自动放行',
+    );
+    expect(secondResult.response.action).toBe('allow');
+    expect(secondResult.response.reason).toContain('始终允许');
+    expect(ui.messages.filter((m) => m.type === 'interaction_prompt')).toHaveLength(
+      promptCountBefore,
+    );
+    expect(bus.daemon.getPendingInteractions()).toHaveLength(0);
+
+    // 3) 不同命令仍需弹窗确认
+    hook.send({
+      type: 'interaction_request',
+      request: permissionRequest({
+        requestId: 'req-aa-3',
+        sessionId: 'sess-aa',
+        toolName: 'Bash',
+        command: 'sudo reboot',
+      }),
+    });
+    await waitFor(
+      () =>
+        ui.messages.find(
+          (m) => m.type === 'interaction_prompt' && m.request.requestId === 'req-aa-3',
+        ),
+      '不同命令仍弹窗',
+    );
+    ui.send({
+      type: 'interaction_response',
+      response: { requestId: 'req-aa-3', action: 'deny' },
+    });
+    await waitFor(() => bus.daemon.getPendingInteractions().length === 0, 'req-aa-3 收口');
+
+    // 4) session_end 后记忆回收，同命令再次请求会重新弹窗
+    bus.daemon.handleBeacon({
+      kind: 'session_end',
+      agentType: 'claude-code',
+      sessionId: 'sess-aa',
+      cwd: '/Users/dev/proj',
+      ts: Date.now(),
+    });
+    hook.send({
+      type: 'interaction_request',
+      request: permissionRequest({
+        requestId: 'req-aa-4',
+        sessionId: 'sess-aa',
+        toolName: 'Bash',
+        command: 'rm -rf dist',
+      }),
+    });
+    await waitFor(
+      () =>
+        ui.messages.find(
+          (m) => m.type === 'interaction_prompt' && m.request.requestId === 'req-aa-4',
+        ),
+      'session_end 后重新弹窗',
+    );
+    ui.send({
+      type: 'interaction_response',
+      response: { requestId: 'req-aa-4', action: 'deny' },
+    });
+    await waitFor(() => bus.daemon.getPendingInteractions().length === 0, 'req-aa-4 收口');
+  });
+
+  it('resolveOrphanForActivity 校验 toolName 防误杀并发工具审批，并清理无 toolUseId 的过期 question', async () => {
+    const broadcasts: IpcServerMessage[] = [];
+    let now = TS;
+    const broker = new InteractionBroker({
+      findSession: () => undefined,
+      getSessionByKey: () => undefined,
+      onSessionUpdated: () => undefined,
+      broadcast: (msg) => broadcasts.push(msg),
+      now: () => now,
+      log: () => undefined,
+    });
+
+    const bashPerm = broker.enqueue(
+      permissionRequest({
+        requestId: 'req-orphan-bash',
+        sessionId: 'sess-conc',
+        toolName: 'Bash',
+        toolUseId: undefined,
+      }),
+    );
+    const questionNoToolUseId = broker.enqueue(
+      questionRequest({
+        requestId: 'req-orphan-q',
+        sessionId: 'sess-conc',
+        toolName: 'ask_question',
+        toolUseId: undefined,
+      }),
+    );
+
+    // 并发的 Read tool_end（无 toolUseId）不得误杀 Bash 审批或 question
+    expect(
+      broker.resolveOrphanForActivity({
+        sessionId: 'sess-conc',
+        toolName: 'Read',
+        eventKind: 'tool_end',
+      }),
+    ).toBe(0);
+    expect(broker.getPendingInteractions()).toHaveLength(2);
+
+    // 匹配的 Bash tool_end（无 toolUseId）仅收口 Bash 审批，保留 question
+    expect(
+      broker.resolveOrphanForActivity({
+        sessionId: 'sess-conc',
+        toolName: 'Bash',
+        eventKind: 'tool_end',
+      }),
+    ).toBe(1);
+    expect((await bashPerm).reason).toBe('resolved_in_terminal');
+    expect(broker.getPendingInteractions().map((r) => r.requestId)).toEqual(['req-orphan-q']);
+
+    // user_prompt_submit / agent_settled / session_end 清理未关联 toolUseId 的 question
+    expect(
+      broker.resolveOrphanForActivity({
+        sessionId: 'sess-conc',
+        eventKind: 'agent_settled',
+      }),
+    ).toBe(1);
+    expect((await questionNoToolUseId).reason).toBe('resolved_in_terminal');
+    expect(broker.getPendingInteractions()).toHaveLength(0);
+    now += 1000;
+  });
+
+  it('Subagent beacon 不覆写父会话 activeTool/waitingPrompt，只刷新父会话 lastActivityAt', () => {
+    let now = TS;
+    const daemon = new LiveDaemon({
+      ingestion: new NoopIngestion(),
+      ipc: new UnixSocketServer({ socketPath: path.join(os.tmpdir(), 'unused-subagent.sock') }),
+      diagnoser: new NoopDiagnoser(),
+      createEngine: () => new SessionEngine(),
+      now: () => now,
+    });
+
+    // 1) 父会话正在 waiting_user 并持有自己的 activeTool
+    daemon.handleBeacon({
+      kind: 'tool_start',
+      agentType: 'claude-code',
+      sessionId: 'parent-1',
+      sessionPath: '/tmp/parent-1.jsonl',
+      cwd: '/Users/dev/proj',
+      toolName: 'Agent',
+      toolCallId: 'call-parent',
+      ts: TS,
+    });
+    daemon.handleBeacon({
+      kind: 'ui_prompt_start',
+      agentType: 'claude-code',
+      sessionId: 'parent-1',
+      sessionPath: '/tmp/parent-1.jsonl',
+      cwd: '/Users/dev/proj',
+      promptMessage: '请确认主任务操作',
+      ts: TS + 500,
+    });
+
+    // 2) 子代理 beacon 到达（携带非空 agentId 且不同于 sessionId）
+    now = TS + 10_000;
+    daemon.handleBeacon({
+      kind: 'tool_start',
+      agentType: 'claude-code',
+      sessionId: 'parent-1',
+      sessionPath: '/tmp/parent-1-sub.jsonl',
+      agentId: 'subagent-xyz',
+      subagentType: 'Explore',
+      cwd: '/Users/dev/proj',
+      toolName: 'Read',
+      toolCallId: 'call-sub-1',
+      ts: now,
+    });
+    daemon.handleBeacon({
+      kind: 'agent_settled',
+      agentType: 'claude-code',
+      sessionId: 'parent-1',
+      agentId: 'subagent-xyz',
+      cwd: '/Users/dev/proj',
+      ts: now + 500,
+    });
+
+    const snap = daemon.getSnapshots().find((s) => s.sessionId === 'parent-1');
+    expect(snap).toBeDefined();
+    expect(snap?.liveState).toBe('waiting_user');
+    expect(snap?.waitingPrompt).toBe('请确认主任务操作');
+    expect(snap?.activeTool?.toolName).toBe('Agent');
+    expect(snap?.sourcePath).toBe('/tmp/parent-1.jsonl');
+    expect(snap?.lastActivityAt).toBe(now + 500);
+  });
+
+  it('waiting_user 僵尸态自愈（尊重挂起交互卡）与超长 stalled 退居非活跃', async () => {
+    let now = TS;
+    const socketPath = await tempSocketPath();
+    const server = new UnixSocketServer({ socketPath });
+    const daemon = new LiveDaemon({
+      ingestion: new NoopIngestion(),
+      ipc: server,
+      diagnoser: new NoopDiagnoser(),
+      createEngine: () => new SessionEngine(),
+      stallTimeoutMs: 5_000,
+      now: () => now,
+    });
+    await daemon.start();
+    CLEANUP.push(() => daemon.stop());
+
+    const ui = await connectUi(socketPath);
+
+    // 1) 有挂起交互请求的 waiting_user：即使 JSONL 已收口或超过 3 分钟，绝不误收口
+    daemon.handleBatch({
+      sessionId: 'sess-with-card',
+      agentType: 'pi',
+      cwd: '/Users/dev/proj',
+      events: [
+        { kind: 'session_meta', id: 'm1', parentId: null, ts: now, sessionId: 'sess-with-card', cwd: '/Users/dev/proj', agentType: 'pi' },
+        { kind: 'user_prompt', id: 'u1', parentId: 'm1', ts: now + 10, text: '执行命令' },
+        { kind: 'assistant_note', id: 'a1', parentId: 'u1', ts: now + 20, text: 'done', hasThinking: false, stopReason: 'stop' },
+      ],
+    });
+    const pendingReqPromise = daemon.handleInteractionRequest(
+      permissionRequest({
+        requestId: 'req-hold-1',
+        sessionId: 'sess-with-card',
+        createdAt: now,
+        expiresAt: now + 600_000,
+      }),
+      { hasSubscribers: true },
+    );
+    await waitFor(() => ui.messages.find((m) => m.type === 'interaction_prompt'), '等待交互卡下发');
+
+    now = TS + 200_000;
+    daemon.checkStalled();
+    expect(daemon.getSnapshots().find((s) => s.sessionId === 'sess-with-card')?.liveState).toBe(
+      'waiting_user',
+    );
+    daemon.handleInteractionResponse({ requestId: 'req-hold-1', action: 'deny' });
+    await pendingReqPromise;
+
+    // 2) 无挂起交互且确定性投影已收口：超过 10s 宽限即自动收口为 idle
+    daemon.handleBatch({
+      sessionId: 'sess-settled-wait',
+      agentType: 'pi',
+      cwd: '/Users/dev/proj',
+      events: [
+        { kind: 'session_meta', id: 'm2', parentId: null, ts: now, sessionId: 'sess-settled-wait', cwd: '/Users/dev/proj', agentType: 'pi' },
+        { kind: 'user_prompt', id: 'u2', parentId: 'm2', ts: now + 10, text: 'hi' },
+        { kind: 'assistant_note', id: 'a2', parentId: 'u2', ts: now + 20, text: 'ok', hasThinking: false, stopReason: 'stop' },
+      ],
+    });
+    daemon.handleBeacon({
+      kind: 'ui_prompt_start',
+      agentType: 'pi',
+      sessionId: 'sess-settled-wait',
+      cwd: '/Users/dev/proj',
+      promptMessage: '残留弹窗',
+      ts: now + 30,
+    });
+    now += 15_000;
+    daemon.checkStalled();
+    expect(daemon.getSnapshots().find((s) => s.sessionId === 'sess-settled-wait')?.liveState).toBe(
+      'idle',
+    );
+
+    // 3) 纯 beacon 僵尸 waiting_user（无事实且无挂起交互）：超过 3 分钟自动恢复为 idle
+    daemon.handleBeacon({
+      kind: 'ui_prompt_start',
+      agentType: 'claude-code',
+      sessionId: 'sess-zombie-wait',
+      cwd: '/Users/dev/proj',
+      promptMessage: '已强杀进程',
+      ts: now,
+    });
+    now += 185_000;
+    daemon.checkStalled();
+    const healedZombie = daemon.getSnapshots().find((s) => s.sessionId === 'sess-zombie-wait');
+    expect(healedZombie?.liveState).toBe('idle');
+    expect(healedZombie?.waitingPrompt).toBeUndefined();
+
+    // 4) 长时间无活动的 stalled 会话超过 IDLE_INACTIVE_AFTER_MS 自动退居 isActive = false
+    daemon.handleBeacon({
+      kind: 'user_prompt_submit',
+      agentType: 'pi',
+      sessionId: 'sess-killed-stalled',
+      cwd: '/Users/dev/proj',
+      ts: now,
+    });
+    now += 10_000;
+    daemon.checkStalled();
+    const stalledActive = daemon.getSnapshots().find((s) => s.sessionId === 'sess-killed-stalled');
+    expect(stalledActive?.liveState).toBe('stalled');
+    expect(stalledActive?.isActive).toBe(true);
+
+    now += IDLE_INACTIVE_AFTER_MS + 1_000;
+    daemon.checkStalled();
+    const stalledRetired = daemon.getSnapshots().find((s) => s.sessionId === 'sess-killed-stalled');
+    expect(stalledRetired?.liveState).toBe('stalled');
+    expect(stalledRetired?.isActive).toBe(false);
   });
 });

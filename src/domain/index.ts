@@ -14,6 +14,7 @@ export {
   extractSymbolsFromCode,
   extractVerificationSummary,
   isNoiseFilePath,
+  isVerificationOutputFeature,
 } from './code-change-analyzer.js';
 export type { CodeEditAnalysis } from './code-change-analyzer.js';
 export { LifecycleFSM } from './lifecycle-fsm.js';

@@ -1,0 +1,310 @@
+// ============================================================================
+// GitHub Copilot CLI (`copilot`) 实时增量尾随监听适配器（LiveIngestionPort 实现）
+//
+// 要点：
+// 1. 扫描 `<copilotRoot>/session-state/*/events.jsonl` 会话文件；
+// 2. 按 UTF-8 安全字节偏移增量尾随（截断时 `reset: true` 全量重放）；
+// 3. 目录不存在时安静等待不报错；
+// 4. 支持 `watchFile(filePath)` 即时唤醒；所有批均携带 `agentType: 'copilot'`。
+// ============================================================================
+
+import { open, readFile, stat } from 'node:fs/promises';
+import path from 'node:path';
+
+import type { FactEvent } from '../../domain/types.js';
+import type { LiveFactsBatch, LiveIngestionPort } from '../../ports/live.js';
+import {
+  COPILOT_AGENT_TYPE,
+  CopilotSessionParser,
+  type CopilotParserOptions,
+} from './parser.js';
+import {
+  collectCopilotSessionFiles,
+  defaultCopilotRoot,
+  defaultCopilotSessionStateDir,
+} from './session-discovery.js';
+
+const DEFAULT_POLL_INTERVAL_MS = 800;
+const DEFAULT_MAX_ACTIVE_FILES = 16;
+const DEFAULT_ACTIVE_WINDOW_MS = 12 * 60 * 60 * 1000;
+const NEWLINE = 0x0a;
+
+export interface CopilotLiveTailerOptions extends CopilotParserOptions {
+  readonly copilotRoot?: string;
+  readonly sessionStateDir?: string;
+  readonly pollIntervalMs?: number;
+  readonly maxActiveFiles?: number;
+  readonly activeWindowMs?: number;
+  readonly onLog?: (message: string) => void;
+}
+
+interface FileCursor {
+  readonly filePath: string;
+  parser: CopilotSessionParser;
+  byteOffset: number;
+  remainder: Buffer;
+  ready: boolean;
+}
+
+export class CopilotLiveTailer implements LiveIngestionPort {
+  private readonly sessionStateDir: string;
+  private readonly pollIntervalMs: number;
+  private readonly maxActiveFiles: number;
+  private readonly activeWindowMs: number;
+  private readonly parserOptions: CopilotParserOptions;
+  private readonly onLog: ((message: string) => void) | undefined;
+
+  private readonly tracked = new Map<string, FileCursor>();
+  private readonly pendingWatch = new Set<string>();
+
+  private onBatch: ((batch: LiveFactsBatch) => void) | undefined;
+  private timer: ReturnType<typeof setInterval> | undefined;
+  private ticking = false;
+  private running = false;
+
+  constructor(options?: CopilotLiveTailerOptions) {
+    const copilotRoot = options?.copilotRoot ?? defaultCopilotRoot();
+    this.sessionStateDir = options?.sessionStateDir ?? defaultCopilotSessionStateDir(copilotRoot);
+    this.pollIntervalMs =
+      options?.pollIntervalMs !== undefined && options.pollIntervalMs > 0
+        ? Math.floor(options.pollIntervalMs)
+        : DEFAULT_POLL_INTERVAL_MS;
+    this.maxActiveFiles =
+      options?.maxActiveFiles !== undefined && options.maxActiveFiles > 0
+        ? Math.floor(options.maxActiveFiles)
+        : DEFAULT_MAX_ACTIVE_FILES;
+    this.activeWindowMs =
+      options?.activeWindowMs !== undefined && options.activeWindowMs > 0
+        ? Math.floor(options.activeWindowMs)
+        : DEFAULT_ACTIVE_WINDOW_MS;
+    this.onLog = options?.onLog;
+    this.parserOptions = {
+      ...(options?.classifyAction !== undefined ? { classifyAction: options.classifyAction } : {}),
+      ...(options?.normalizeErrorFingerprint !== undefined
+        ? { normalizeErrorFingerprint: options.normalizeErrorFingerprint }
+        : {}),
+      ...(options?.parentSessionId !== undefined
+        ? { parentSessionId: options.parentSessionId }
+        : {}),
+    };
+  }
+
+  async start(onBatch: (batch: LiveFactsBatch) => void): Promise<void> {
+    if (this.running) return;
+    this.onBatch = onBatch;
+    this.running = true;
+
+    await this.loadExplicitFiles(this.pendingWatch);
+    this.pendingWatch.clear();
+    await this.discoverNewFiles();
+
+    if (!this.running) return;
+    this.timer = setInterval(() => {
+      void this.tick();
+    }, this.pollIntervalMs);
+    const timer = this.timer as { unref?: () => void };
+    timer.unref?.();
+  }
+
+  async stop(): Promise<void> {
+    this.running = false;
+    if (this.timer !== undefined) {
+      clearInterval(this.timer);
+      this.timer = undefined;
+    }
+    this.onBatch = undefined;
+    this.ticking = false;
+    this.tracked.clear();
+    this.pendingWatch.clear();
+  }
+
+  async watchFile(filePath: string): Promise<void> {
+    const resolved = path.resolve(filePath);
+    if (!this.running) {
+      this.pendingWatch.add(resolved);
+      return;
+    }
+    const existing = this.tracked.get(resolved);
+    if (existing !== undefined) {
+      await this.refresh(existing);
+      return;
+    }
+    const cursor = this.createCursor(resolved);
+    this.tracked.set(resolved, cursor);
+    await this.refresh(cursor);
+  }
+
+  private createCursor(filePath: string): FileCursor {
+    return {
+      filePath,
+      parser: this.createParser(filePath),
+      byteOffset: 0,
+      remainder: Buffer.alloc(0),
+      ready: false,
+    };
+  }
+
+  private createParser(filePath: string): CopilotSessionParser {
+    return new CopilotSessionParser({
+      ...this.parserOptions,
+      sourcePath: filePath,
+    });
+  }
+
+  private async tick(): Promise<void> {
+    if (!this.running || this.ticking) return;
+    this.ticking = true;
+    try {
+      for (const cursor of [...this.tracked.values()]) {
+        if (!this.running) return;
+        await this.refresh(cursor);
+      }
+      if (!this.running) return;
+      await this.discoverNewFiles();
+    } catch (error) {
+      this.onLog?.(`Copilot tailer tick 异常: ${(error as Error).message}`);
+    } finally {
+      this.ticking = false;
+    }
+  }
+
+  private async refresh(cursor: FileCursor): Promise<void> {
+    let info;
+    try {
+      info = await stat(cursor.filePath);
+    } catch {
+      this.tracked.delete(cursor.filePath);
+      return;
+    }
+
+    const consumedEnd = cursor.byteOffset + cursor.remainder.length;
+    if (!cursor.ready || info.size < consumedEnd) {
+      await this.replayFullJsonl(cursor);
+      return;
+    }
+    if (info.size === consumedEnd) return;
+    await this.readIncrementalJsonl(cursor, info.size);
+  }
+
+  private async discoverNewFiles(): Promise<void> {
+    const threshold = Date.now() - this.activeWindowMs;
+    const candidates = await collectCopilotSessionFiles(this.sessionStateDir, threshold);
+    candidates.sort((a, b) => b.modifiedAt - a.modifiedAt);
+
+    for (const candidate of candidates) {
+      if (!this.running) return;
+      const resolved = path.resolve(candidate.filePath);
+      if (this.tracked.has(resolved)) continue;
+      if (this.tracked.size >= this.maxActiveFiles) return;
+      const cursor = this.createCursor(resolved);
+      this.tracked.set(resolved, cursor);
+      await this.refresh(cursor);
+    }
+  }
+
+  private async loadExplicitFiles(paths: Iterable<string>): Promise<void> {
+    for (const filePath of paths) {
+      if (!this.running) return;
+      const resolved = path.resolve(filePath);
+      if (this.tracked.has(resolved)) continue;
+      const cursor = this.createCursor(resolved);
+      this.tracked.set(resolved, cursor);
+      await this.refresh(cursor);
+    }
+  }
+
+  private async replayFullJsonl(cursor: FileCursor): Promise<void> {
+    let buffer: Buffer;
+    try {
+      buffer = await readFile(cursor.filePath);
+    } catch {
+      this.tracked.delete(cursor.filePath);
+      return;
+    }
+
+    const lastNewline = buffer.lastIndexOf(NEWLINE);
+    const completeEnd = lastNewline >= 0 ? lastNewline + 1 : 0;
+    const completeText = completeEnd > 0 ? buffer.subarray(0, completeEnd).toString('utf8') : '';
+    const tail = completeEnd > 0 ? buffer.subarray(completeEnd) : buffer;
+
+    cursor.byteOffset = completeEnd;
+    cursor.remainder = Buffer.from(tail);
+    cursor.parser = this.createParser(cursor.filePath);
+
+    if (completeEnd === 0) {
+      return;
+    }
+
+    const { events, warnings } = cursor.parser.feed(completeText);
+    cursor.ready = true;
+
+    if (events.length > 0) {
+      this.emit(events, warnings, true, cursor);
+    }
+  }
+
+  private async readIncrementalJsonl(cursor: FileCursor, size: number): Promise<void> {
+    const consumedEnd = cursor.byteOffset + cursor.remainder.length;
+    if (!cursor.ready || size < consumedEnd) {
+      await this.replayFullJsonl(cursor);
+      return;
+    }
+    if (size === consumedEnd) return;
+
+    const length = size - consumedEnd;
+    const chunk = Buffer.allocUnsafe(length);
+    let bytesRead = 0;
+    try {
+      const handle = await open(cursor.filePath, 'r');
+      try {
+        bytesRead = (await handle.read(chunk, 0, length, consumedEnd)).bytesRead;
+      } finally {
+        await handle.close().catch(() => undefined);
+      }
+    } catch {
+      return;
+    }
+    if (bytesRead <= 0) return;
+
+    const merged = Buffer.concat([cursor.remainder, chunk.subarray(0, bytesRead)]);
+    const lastNewline = merged.lastIndexOf(NEWLINE);
+    if (lastNewline < 0) {
+      cursor.remainder = Buffer.from(merged);
+      return;
+    }
+
+    const completeEnd = lastNewline + 1;
+    const completeText = merged.subarray(0, completeEnd).toString('utf8');
+    cursor.remainder = Buffer.from(merged.subarray(completeEnd));
+    cursor.byteOffset += completeEnd;
+
+    const { events, warnings } = cursor.parser.feed(completeText);
+    if (events.length > 0) {
+      this.emit(events, warnings, false, cursor);
+    }
+  }
+
+  private emit(
+    events: readonly FactEvent[],
+    warnings: readonly string[],
+    reset: boolean,
+    cursor: FileCursor,
+  ): void {
+    const onBatch = this.onBatch;
+    if (!this.running || onBatch === undefined) return;
+    const batch: LiveFactsBatch = {
+      sessionId: cursor.parser.knownSessionId,
+      agentType: COPILOT_AGENT_TYPE,
+      cwd: cursor.parser.knownCwd,
+      sourcePath: cursor.filePath,
+      events,
+      reset,
+      warnings,
+    };
+    try {
+      onBatch(batch);
+    } catch (error) {
+      this.onLog?.(`Copilot tailer onBatch 异常: ${(error as Error).message}`);
+    }
+  }
+}

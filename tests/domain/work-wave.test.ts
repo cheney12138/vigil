@@ -15,7 +15,11 @@ import type {
 } from '../../src/domain/types.js';
 import { cleanPromptText, extractWorkerRoleTitle, summarizeAssistantNote } from '../../src/domain/prompt-cleaner.js';
 import { EpisodeProjector, buildNotchPillState, buildTurnProjections } from '../../src/domain/index.js';
-import { buildWorkspaceSummaries } from '../../src/domain/work-wave.js';
+import {
+  buildWorkspaceSummaries,
+  formatStallDuration,
+  humanizeStallError,
+} from '../../src/domain/work-wave.js';
 import type { WorkWaveSessionInput } from '../../src/domain/work-wave.js';
 
 /**
@@ -167,6 +171,9 @@ describe('extractWorkerRoleTitle', () => {
     expect(extractWorkerRoleTitle('你是 AgentPulse 后端的会话列表去重实现者。')).toBe(
       '后端会话列表去重',
     );
+    expect(extractWorkerRoleTitle('你是 Vigil 后端的会话列表去重实现者。')).toBe(
+      '后端会话列表去重',
+    );
     expect(extractWorkerRoleTitle('你是 AgentPulse macOS 灵动岛的原生动效与布局专家。')).toBe(
       'macOS 灵动岛动效与布局',
     );
@@ -184,6 +191,14 @@ describe('extractWorkerRoleTitle', () => {
     const role = extractWorkerRoleTitle('Implement the WaveWorkerSummary aggregation.');
     expect(role).toBe('Implement the');
     expect(role).not.toContain('WaveWor');
+  });
+
+  it('剥离「你在 `/Users/...` 执行」路径起手式，直接保留任务主体', () => {
+    const cleaned = cleanPromptText(
+      '你在 `/Users/qianyuchen/work/agentBuild` 执行 Vigil macOS 端三项精准 UI 体验修复。',
+    );
+    expect(cleaned).toBe('Vigil macOS 端三项精准 UI 体验修复。');
+    expect(extractWorkerRoleTitle(cleaned)).not.toContain('/Users/');
   });
 });
 
@@ -1836,7 +1851,12 @@ describe('buildWorkspaceSummaries · v0.8 焦点减噪（纠偏卡只绑当前�
 
 describe('buildWorkspaceSummaries · v0.8 顶部工作区收口', () => {
   it('filterUnknownWorkspaces 过滤空 cwd 与 unknown 项目，默认不过滤', () => {
-    const known = makeSession({ sessionId: 'known', cwd: CWD, projectName: 'agent-pulse' });
+    const known = makeSession({
+      sessionId: 'known',
+      cwd: CWD,
+      projectName: 'agent-pulse',
+      projection: makeProjection({ turns: [makeTurn()] }),
+    });
     const noCwd = makeSession({ sessionId: 'no-cwd', cwd: '   ', projectName: 'unknown' });
     const unknownName = makeSession({
       sessionId: 'unknown-name',
@@ -1850,6 +1870,69 @@ describe('buildWorkspaceSummaries · v0.8 顶部工作区收口', () => {
     });
     expect(filtered).toHaveLength(1);
     expect(filtered[0]!.id).toBe(CWD);
+  });
+
+  it('filterUnknownWorkspaces 过滤零轮次零事实非忙碌空壳会话，但保留忙碌、有轮次、有告警或等待确认的会话', () => {
+    const homeShells = Array.from({ length: 5 }, (_, index) =>
+      makeSession({
+        sessionId: `home-shell-${index}`,
+        agentType: 'claude-code',
+        cwd: '/Users/qianyuchen',
+        projectName: '~ 主目录',
+        liveState: 'idle',
+        headline: '空闲 · 等待指令',
+        lastActivityAt: TS + index * 1_000,
+      }),
+    );
+    const busyZeroTurn = makeSession({
+      sessionId: 'busy-zero',
+      cwd: '/w/busy-zero',
+      projectName: 'busy-zero',
+      liveState: 'thinking',
+      headline: '思考中 · 尚未产生动作',
+    });
+    const alertZeroTurn = makeSession({
+      sessionId: 'alert-zero',
+      cwd: '/w/alert-zero',
+      projectName: 'alert-zero',
+      liveState: 'idle',
+      headline: '空闲 · 等待指令',
+      projection: makeProjection({
+        alerts: [
+          {
+            id: 'a1',
+            code: 'error_loop',
+            severity: 'alert',
+            episodeId: 'ep-1',
+            title: '报错',
+            detail: 'detail',
+            factIds: ['f1'],
+            metricValue: 3,
+            threshold: 3,
+            detectedAt: TS,
+            resolved: false,
+          },
+        ],
+      }),
+    });
+    const waitingZeroTurn = makeSession({
+      sessionId: 'wait-zero',
+      cwd: '/w/wait-zero',
+      projectName: 'wait-zero',
+      liveState: 'idle',
+      waitingPrompt: '允许运行吗？',
+      headline: '空闲 · 等待指令',
+    });
+
+    const filtered = buildWorkspaceSummaries(
+      [...homeShells, busyZeroTurn, alertZeroTurn, waitingZeroTurn],
+      { filterUnknownWorkspaces: true },
+    );
+    expect(filtered.map((ws) => ws.id).sort()).toEqual([
+      '/w/alert-zero',
+      '/w/busy-zero',
+      '/w/wait-zero',
+    ]);
   });
 
   it('空闲窗口外的会话被丢弃，忙碌工作区无论多久都保留', () => {
@@ -2175,7 +2258,7 @@ describe('buildWorkspaceSummaries · v1.1 交付质检单与分级护栏', () =>
             touchedFiles: ['src/c.ts'],
             deliveryReceipt: {
               verdict: 'unverified_mutation',
-              summary: '改 1 文件 · 末次改动后未跑校验',
+              summary: '改 1 文件 · 末次改动后未跑编译/测试',
               mutatedSourceFiles: 1,
               followUpPrompt: '请补跑 src/c.ts 对应测试',
             },
@@ -2187,7 +2270,7 @@ describe('buildWorkspaceSummaries · v1.1 交付质检单与分级护栏', () =>
     expect(parallelWave.mode).toBe('parallel_wave');
     expect(parallelWave.deliveryReceipt?.verdict).toBe('unverified_mutation');
     expect(parallelWave.deliveryReceipt?.mutatedSourceFiles).toBe(3);
-    expect(parallelWave.deliveryReceipt?.summary).toBe('改 3 文件 · 末次改动后未跑校验');
+    expect(parallelWave.deliveryReceipt?.summary).toBe('改 3 文件 · 末次改动后未跑编译/测试');
     expect(parallelWave.deliveryReceipt?.followUpPrompt).toBe('请补跑 src/c.ts 对应测试');
     expect(parallelWave.health).toBe('watch');
   });
@@ -2468,7 +2551,7 @@ describe('buildWorkspaceSummaries & buildNotchPillState · SSOT 守恒不变量'
               mutatedSourceFiles: 1,
               verifyPassAfterLastMutation: false,
               verifyFailAfterLastMutation: false,
-              summary: '改 1 文件 · 末次改动后未跑校验',
+              summary: '改 1 文件 · 末次改动后未跑编译/测试',
             },
           }),
         ],
@@ -3206,7 +3289,7 @@ describe('buildWorkspaceSummaries · v1.3 Git 真值对账集成', () => {
             touchedFiles: ['macos/Sources/A.swift', 'macos/Sources/B.swift'],
             deliveryReceipt: {
               verdict: 'unverified_mutation',
-              summary: '改 2 文件 · 末次改动后未跑校验',
+              summary: '改 2 文件 · 末次改动后未跑编译/测试',
               mutatedSourceFiles: 2,
               followUpPrompt: '请跑 swift test',
             },
@@ -3320,5 +3403,1124 @@ describe('buildWorkspaceSummaries · v1.3 Git 真值对账集成', () => {
     });
     const waveC = buildWorkspaceSummaries([earlyOrch, worker])[0]!.waves[0]!;
     expect(waveC.deliveryReceipt?.verdict).toBe('unverified_mutation');
+  });
+});
+
+// ============================================================================
+// Multica 需求树隔离与波次公平裁剪
+// ============================================================================
+
+describe('buildWorkspaceSummaries · Multica 子 Issue 严格隔离与波次对齐', () => {
+  it('同一需求树下不同子 Issue 即使时间重叠也绝不揉进同一个 parallel_wave', () => {
+    const rootIssue = {
+      rootIssueId: 'root-100',
+      rootIdentifier: 'PROJ-100',
+      rootTitle: '统一平台架构改造',
+    };
+    const sessions: WorkWaveSessionInput[] = [
+      makeSession({
+        sessionId: 'sess-101',
+        cwd: '/tmp/multica/service-alpha/task-101/workdir',
+        projectName: 'workdir',
+        liveState: 'executing_tool',
+        lastActivityAt: TS + 90_000,
+        multicaIssue: {
+          ...rootIssue,
+          issueId: 'issue-101',
+          identifier: 'PROJ-101',
+          title: '研发：service-alpha 接入',
+        },
+        projection: makeProjection({
+          sessionId: 'sess-101',
+          cwd: '/tmp/multica/service-alpha/task-101/workdir',
+          lifecycleState: 'executing_tool',
+          turns: [
+            makeTurn({
+              id: 't-101',
+              userPrompt: '处理新指派 Issue 任务',
+              startedAt: TS,
+              endedAt: undefined,
+              isRunning: true,
+            }),
+          ],
+        }),
+      }),
+      makeSession({
+        sessionId: 'sess-102',
+        cwd: '/tmp/multica/service-beta/task-102/workdir',
+        projectName: 'workdir',
+        liveState: 'idle',
+        lastActivityAt: TS + 60_000,
+        multicaIssue: {
+          ...rootIssue,
+          issueId: 'issue-102',
+          identifier: 'PROJ-102',
+          title: '执行：service-beta 联调',
+        },
+        projection: makeProjection({
+          sessionId: 'sess-102',
+          cwd: '/tmp/multica/service-beta/task-102/workdir',
+          lifecycleState: 'idle',
+          turns: [
+            makeTurn({
+              id: 't-102',
+              userPrompt: '处理收件箱里的消息',
+              startedAt: TS + 10_000,
+              endedAt: TS + 60_000,
+              isRunning: false,
+            }),
+          ],
+        }),
+      }),
+    ];
+
+    const workspaces = buildWorkspaceSummaries(sessions);
+    expect(workspaces).toHaveLength(1);
+    const ws = workspaces[0]!;
+    expect(ws.id).toBe('multica:PROJ-100');
+    expect(ws.waves).toHaveLength(2);
+    expect(ws.waves.every((w) => w.mode === 'single_turn')).toBe(true);
+    expect(ws.waves[0]?.multicaIssue?.identifier).toBe('PROJ-101');
+    expect(ws.waves[0]?.title).toBe('研发：service-alpha 接入');
+    expect(ws.waves[1]?.multicaIssue?.identifier).toBe('PROJ-102');
+    expect(ws.waves[1]?.title).toBe('执行：service-beta 联调');
+  });
+
+  it('同一子 Issue 不同 taskShortId/workdir 独立成波，同 workdir 内带 parentSessionId 的子代理正常聚合 parallel_wave', () => {
+    const issue101 = {
+      rootIssueId: 'root-100',
+      rootIdentifier: 'PROJ-100',
+      issueId: 'issue-101',
+      identifier: 'PROJ-101',
+      title: '实现核心链路',
+    };
+    const sessions: WorkWaveSessionInput[] = [
+      makeSession({
+        sessionId: 'wake-1-parent',
+        cwd: '/tmp/multica/service-alpha/task-aaa/workdir',
+        liveState: 'idle',
+        lastActivityAt: TS + 30_000,
+        multicaIssue: issue101,
+        projection: makeProjection({
+          sessionId: 'wake-1-parent',
+          cwd: '/tmp/multica/service-alpha/task-aaa/workdir',
+          turns: [
+            makeTurn({
+              id: 't1',
+              userPrompt: '处理新指派 Issue 任务',
+              startedAt: TS,
+              endedAt: TS + 30_000,
+            }),
+          ],
+        }),
+      }),
+      makeSession({
+        sessionId: 'wake-1-child',
+        parentSessionId: 'wake-1-parent',
+        cwd: '/tmp/multica/service-alpha/task-aaa/workdir/sub',
+        liveState: 'idle',
+        lastActivityAt: TS + 25_000,
+        multicaIssue: issue101,
+        projection: makeProjection({
+          sessionId: 'wake-1-child',
+          cwd: '/tmp/multica/service-alpha/task-aaa/workdir/sub',
+          turns: [makeTurn({ id: 't1c', startedAt: TS + 5_000, endedAt: TS + 25_000 })],
+        }),
+      }),
+      makeSession({
+        sessionId: 'wake-2',
+        cwd: '/tmp/multica/service-alpha/task-bbb/workdir',
+        liveState: 'idle',
+        lastActivityAt: TS + 50_000,
+        multicaIssue: issue101,
+        projection: makeProjection({
+          sessionId: 'wake-2',
+          cwd: '/tmp/multica/service-alpha/task-bbb/workdir',
+          turns: [
+            makeTurn({
+              id: 't2',
+              userPrompt: '处理收件箱里的消息',
+              startedAt: TS + 20_000,
+              endedAt: TS + 50_000,
+            }),
+          ],
+        }),
+      }),
+    ];
+
+    const ws = buildWorkspaceSummaries(sessions)[0]!;
+    expect(ws.waves).toHaveLength(2);
+    const parallel = ws.waves.find((w) => w.mode === 'parallel_wave');
+    const single = ws.waves.find((w) => w.mode === 'single_turn');
+    expect(parallel).toBeDefined();
+    expect(parallel?.workers.map((w) => w.sessionId).sort()).toEqual([
+      'wake-1-child',
+      'wake-1-parent',
+    ]);
+    expect(parallel?.title).toBe('实现核心链路');
+    expect(single?.primarySessionId).toBe('wake-2');
+    expect(single?.title).toBe('实现核心链路');
+  });
+
+  it('trimMulticaWaves 公平保留每个子 Issue 至少最新 2 条波次与全部运行中波次', () => {
+    const rootIssue = { rootIssueId: 'root-100', rootIdentifier: 'PROJ-100' };
+    const sessions: WorkWaveSessionInput[] = [
+      // PROJ-101：6 个较新轮次
+      ...Array.from({ length: 6 }, (_, i) =>
+        makeSession({
+          sessionId: `s101-${i}`,
+          cwd: `/tmp/multica/service-alpha/task-101-${i}/workdir`,
+          liveState: i === 5 ? 'thinking' : 'idle',
+          lastActivityAt: TS + (100 + i) * 10_000,
+          multicaIssue: {
+            ...rootIssue,
+            issueId: 'issue-101',
+            identifier: 'PROJ-101',
+            title: '子任务 101',
+          },
+          projection: makeProjection({
+            sessionId: `s101-${i}`,
+            lifecycleState: i === 5 ? 'thinking' : 'idle',
+            turns: [
+              makeTurn({
+                id: `t101-${i}`,
+                startedAt: TS + (100 + i) * 10_000,
+                endedAt: i === 5 ? undefined : TS + (100 + i) * 10_000 + 5_000,
+                isRunning: i === 5,
+              }),
+            ],
+          }),
+        }),
+      ),
+      // PROJ-102：2 个较早轮次
+      ...Array.from({ length: 2 }, (_, i) =>
+        makeSession({
+          sessionId: `s102-${i}`,
+          cwd: `/tmp/multica/service-beta/task-102-${i}/workdir`,
+          liveState: 'idle',
+          lastActivityAt: TS + (10 + i) * 10_000,
+          multicaIssue: {
+            ...rootIssue,
+            issueId: 'issue-102',
+            identifier: 'PROJ-102',
+            title: '子任务 102',
+          },
+          projection: makeProjection({
+            sessionId: `s102-${i}`,
+            turns: [
+              makeTurn({
+                id: `t102-${i}`,
+                startedAt: TS + (10 + i) * 10_000,
+                endedAt: TS + (10 + i) * 10_000 + 5_000,
+              }),
+            ],
+          }),
+        }),
+      ),
+      // PROJ-103：2 个更早轮次
+      ...Array.from({ length: 2 }, (_, i) =>
+        makeSession({
+          sessionId: `s103-${i}`,
+          cwd: `/tmp/multica/service-gamma/task-103-${i}/workdir`,
+          liveState: 'idle',
+          lastActivityAt: TS + i * 10_000,
+          multicaIssue: {
+            ...rootIssue,
+            issueId: 'issue-103',
+            identifier: 'PROJ-103',
+            title: '子任务 103',
+          },
+          projection: makeProjection({
+            sessionId: `s103-${i}`,
+            turns: [
+              makeTurn({
+                id: `t103-${i}`,
+                startedAt: TS + i * 10_000,
+                endedAt: TS + i * 10_000 + 5_000,
+              }),
+            ],
+          }),
+        }),
+      ),
+    ];
+
+    const ws = buildWorkspaceSummaries(sessions, { maxWavesPerWorkspace: 6 })[0]!;
+    expect(ws.waves).toHaveLength(6);
+    expect(ws.waves[0]?.isRunning).toBe(true);
+    expect(ws.waves.filter((w) => w.multicaIssue?.identifier === 'PROJ-101')).toHaveLength(2);
+    expect(ws.waves.filter((w) => w.multicaIssue?.identifier === 'PROJ-102')).toHaveLength(2);
+    expect(ws.waves.filter((w) => w.multicaIssue?.identifier === 'PROJ-103')).toHaveLength(2);
+  });
+
+  it('按每个波次自身的 waveCwd 分别对齐 Git 真值，绝不把 service-alpha 的改动贴到 service-beta 上', () => {
+    const rootIssue = { rootIssueId: 'root-100', rootIdentifier: 'PROJ-100' };
+    const cwdAlpha = '/tmp/multica/service-alpha/task-1/workdir';
+    const cwdBeta = '/tmp/multica/service-beta/task-2/workdir';
+
+    const sessions: WorkWaveSessionInput[] = [
+      makeSession({
+        sessionId: 'sess-alpha',
+        cwd: cwdAlpha,
+        lastActivityAt: TS + 20_000,
+        multicaIssue: { ...rootIssue, issueId: 'issue-101', identifier: 'PROJ-101', title: 'Alpha' },
+        projection: makeProjection({
+          sessionId: 'sess-alpha',
+          cwd: cwdAlpha,
+          turns: [
+            makeTurn({
+              id: 't-alpha',
+              startedAt: TS + 15_000,
+              endedAt: TS + 20_000,
+              touchedFiles: [],
+              mutationCount: 0,
+              evidenceLevel: 'read_only',
+              codeChanges: [],
+            }),
+          ],
+        }),
+      }),
+      makeSession({
+        sessionId: 'sess-beta',
+        cwd: cwdBeta,
+        lastActivityAt: TS + 10_000,
+        multicaIssue: { ...rootIssue, issueId: 'issue-102', identifier: 'PROJ-102', title: 'Beta' },
+        projection: makeProjection({
+          sessionId: 'sess-beta',
+          cwd: cwdBeta,
+          turns: [
+            makeTurn({
+              id: 't-beta',
+              startedAt: TS + 5_000,
+              endedAt: TS + 10_000,
+              touchedFiles: [],
+              mutationCount: 0,
+              evidenceLevel: 'read_only',
+              codeChanges: [],
+            }),
+          ],
+        }),
+      }),
+    ];
+
+    const gitTruthByCwd = new Map<string, WorkspaceGitInput>([
+      [
+        cwdAlpha,
+        {
+          baselineWaveKey: 't-alpha',
+          baseline: {
+            cwd: cwdAlpha,
+            isGitRepo: true,
+            branch: 'feat/proj-101',
+            headCommit: 'aaa111',
+            modifiedFiles: [],
+            untrackedFiles: [],
+            fileDeltas: [],
+            capturedAt: TS + 14_000,
+          },
+          latest: {
+            cwd: cwdAlpha,
+            isGitRepo: true,
+            branch: 'feat/proj-101',
+            headCommit: 'aaa111',
+            modifiedFiles: ['src/alpha.ts'],
+            untrackedFiles: [],
+            fileDeltas: [
+              { path: 'src/alpha.ts', status: 'modified', addedLines: 10, removedLines: 2 },
+            ],
+            capturedAt: TS + 21_000,
+          },
+        },
+      ],
+      [
+        cwdBeta,
+        {
+          baselineWaveKey: 't-beta',
+          baseline: {
+            cwd: cwdBeta,
+            isGitRepo: true,
+            branch: 'feat/proj-102',
+            headCommit: 'bbb222',
+            modifiedFiles: [],
+            untrackedFiles: [],
+            fileDeltas: [],
+            capturedAt: TS + 4_000,
+          },
+          latest: {
+            cwd: cwdBeta,
+            isGitRepo: true,
+            branch: 'feat/proj-102',
+            headCommit: 'bbb222',
+            modifiedFiles: ['src/beta.ts'],
+            untrackedFiles: [],
+            fileDeltas: [
+              { path: 'src/beta.ts', status: 'modified', addedLines: 5, removedLines: 1 },
+            ],
+            capturedAt: TS + 11_000,
+          },
+        },
+      ],
+    ]);
+
+    const ws = buildWorkspaceSummaries(sessions, { gitTruthByCwd })[0]!;
+    const alphaWave = ws.waves.find((w) => w.primarySessionId === 'sess-alpha')!;
+    const betaWave = ws.waves.find((w) => w.primarySessionId === 'sess-beta')!;
+
+    expect(alphaWave.codeChanges?.some((c) => c.path === 'src/alpha.ts' && c.fromGit === true)).toBe(true);
+    expect(alphaWave.codeChanges?.some((c) => c.path === 'src/beta.ts')).toBe(false);
+    expect(betaWave.codeChanges?.some((c) => c.path === 'src/beta.ts' && c.fromGit === true)).toBe(true);
+    expect(betaWave.codeChanges?.some((c) => c.path === 'src/alpha.ts')).toBe(false);
+  });
+});
+
+describe('subagentType 真实角色名与 stalledDetail 真实现场透传', () => {
+  it('优先使用非泛化 subagentType 作为 worker.roleTitle，泛化词回退 prompt 提取', () => {
+    const specific = makeSession({
+      sessionId: 'child-specific',
+      agentType: 'antigravity',
+      parentSessionId: 'orch-1',
+      subagentType: 'macOS Harness Workshop 增量优化',
+      liveState: 'executing_tool',
+      projection: makeProjection({
+        sessionId: 'child-specific',
+        agentType: 'antigravity',
+        lifecycleState: 'executing_tool',
+        turns: [makeTurn({ isRunning: true, endedAt: undefined, userPrompt: 'You are a focused implementation worker' })],
+      }),
+    });
+    const generic = makeSession({
+      sessionId: 'child-generic',
+      agentType: 'antigravity',
+      parentSessionId: 'orch-1',
+      subagentType: 'self',
+      liveState: 'executing_tool',
+      projection: makeProjection({
+        sessionId: 'child-generic',
+        agentType: 'antigravity',
+        lifecycleState: 'executing_tool',
+        turns: [makeTurn({ isRunning: true, endedAt: undefined, userPrompt: '梳理灵动岛状态流转逻辑' })],
+      }),
+    });
+    const orch = makeSession({
+      sessionId: 'orch-1',
+      agentType: 'antigravity',
+      liveState: 'thinking',
+      lastActivityAt: TS,
+      projection: makeProjection({
+        sessionId: 'orch-1',
+        agentType: 'antigravity',
+        lifecycleState: 'thinking',
+        turns: [makeTurn({ isRunning: true, endedAt: undefined, startedAt: TS - 10_000 })],
+      }),
+    });
+
+    const wave = buildWorkspaceSummaries([orch, specific, generic])[0]!.waves[0]!;
+    const specificWorker = wave.workers.find((w) => w.sessionId === 'child-specific');
+    const genericWorker = wave.workers.find((w) => w.sessionId === 'child-generic');
+    expect(specificWorker?.roleTitle).toBe('macOS Harness Workshop 增量优化');
+    expect(genericWorker?.roleTitle).toBe('梳理灵动岛状态流转逻辑');
+  });
+
+  it('stalled 子任务带 lastErrorMessage 与停滞时长时生成真实 stalledDetail 与红框告警', () => {
+    const lastActivityAt = TS + 10_000;
+    const nowMs = lastActivityAt + 157_000; // 2m 37s
+
+    const orch = makeSession({
+      sessionId: 'orch-agy',
+      agentType: 'antigravity',
+      liveState: 'thinking',
+      lastActivityAt: nowMs - 5_000,
+      projection: makeProjection({
+        sessionId: 'orch-agy',
+        agentType: 'antigravity',
+        lifecycleState: 'thinking',
+        turns: [makeTurn({ isRunning: true, endedAt: undefined, startedAt: TS })],
+      }),
+    });
+
+    const stalledChild = makeSession({
+      sessionId: 'child-stalled',
+      agentType: 'antigravity',
+      parentSessionId: 'orch-agy',
+      subagentType: 'macOS Harness Workshop 增量优化',
+      liveState: 'stalled',
+      lastActivityAt,
+      projection: makeProjection({
+        sessionId: 'child-stalled',
+        agentType: 'antigravity',
+        lifecycleState: 'stalled',
+        turns: [
+          makeTurn({
+            isRunning: true,
+            endedAt: undefined,
+            startedAt: TS + 5_000,
+            lastErrorMessage: 'stream reading error: unexpected EOF',
+          }),
+        ],
+      }),
+    });
+
+    const wave = buildWorkspaceSummaries([orch, stalledChild], { nowMs })[0]!.waves[0]!;
+    const worker = wave.workers.find((w) => w.sessionId === 'child-stalled');
+    expect(worker?.roleTitle).toBe('macOS Harness Workshop 增量优化');
+    expect(worker?.stalledDetail).toBe('模型流断连 (unexpected EOF) · 已停滞 2m 37s');
+    expect(wave.activeGuardrail?.code).toBe('stalled');
+    expect(wave.activeGuardrail?.reason).toContain('macOS Harness Workshop');
+    expect(wave.activeGuardrail?.reason).toContain('模型流断连 (unexpected EOF) · 已停滞 2m 37s');
+    expect(wave.activeAlertBanner).toBe(wave.activeGuardrail?.reason);
+  });
+
+  it('humanizeStallError 与 formatStallDuration 覆盖常见网络/限流错误和时长格式', () => {
+    expect(humanizeStallError('stream reading error: unexpected EOF')).toBe('模型流断连 (unexpected EOF)');
+    expect(humanizeStallError('stream disconnected')).toBe('模型流断连');
+    expect(humanizeStallError('Request timed out after 60s')).toBe('远端响应超时');
+    expect(humanizeStallError('HTTP 429 rate limit exceeded')).toBe('触发限流 (429)');
+    expect(humanizeStallError('503 server overloaded')).toBe('远端服务繁忙');
+    expect(humanizeStallError('read ECONNRESET')).toBe('网络连接中断');
+    expect(formatStallDuration(45_000)).toBe('45s');
+    expect(formatStallDuration(120_000)).toBe('2m');
+    expect(formatStallDuration(157_000)).toBe('2m 37s');
+  });
+});
+
+// ============================================================================
+// 多轮复用子代理波次归属（防止历史旧轮次诈尸复活成 1h 50m）
+// ============================================================================
+
+describe('buildWorkspaceSummaries · 多轮复用子代理防历史波次诈尸复活', () => {
+  const MIN = 60_000;
+
+  it('主控 19:30 旧轮次已结束 + 21:18 新轮次运行中，复用子代理 Turn 1 归 19:30、Turn 2 归 21:18，绝不复活 19:30', () => {
+    const T_1930 = TS;
+    const T_1932 = TS + 2 * MIN;
+    const T_1935 = TS + 5 * MIN;
+    const T_2118 = TS + 108 * MIN;
+    const T_2120 = TS + 110 * MIN;
+
+    const orchestrator = makeAgySession({
+      sessionId: 'agy-orch-reused',
+      agentType: 'antigravity',
+      liveState: 'executing_tool',
+      lastActivityAt: T_2120,
+      projection: makeProjection({
+        sessionId: 'agy-orch-reused',
+        agentType: 'antigravity',
+        lifecycleState: 'executing_tool',
+        turns: [
+          makeTurn({
+            id: 'orch-t1',
+            turnIndex: 0,
+            userPrompt: '19:30 第一轮重构',
+            startedAt: T_1930,
+            endedAt: T_1935,
+            isRunning: false,
+            actionCount: 5,
+          }),
+          makeTurn({
+            id: 'orch-t2',
+            turnIndex: 1,
+            userPrompt: '21:18 第二轮修 bug',
+            startedAt: T_2118,
+            endedAt: undefined,
+            isRunning: true,
+            actionCount: 2,
+          }),
+        ],
+      }),
+    });
+
+    const reusedChild = makeAgySession({
+      sessionId: 'agy-child-reused',
+      agentType: 'antigravity',
+      parentSessionId: 'agy-orch-reused',
+      subagentType: 'TS Core Worker',
+      liveState: 'executing_tool',
+      lastActivityAt: T_2120,
+      projection: makeProjection({
+        sessionId: 'agy-child-reused',
+        agentType: 'antigravity',
+        lifecycleState: 'executing_tool',
+        turns: [
+          makeTurn({
+            id: 'child-t1',
+            turnIndex: 0,
+            userPrompt: '19:32 子代理第一轮任务',
+            startedAt: T_1932,
+            endedAt: T_1935,
+            isRunning: false,
+            actionCount: 4,
+          }),
+          makeTurn({
+            id: 'child-t2',
+            turnIndex: 1,
+            userPrompt: '21:18 子代理第二轮修 bug',
+            startedAt: T_2118 + 5_000,
+            endedAt: undefined,
+            isRunning: true,
+            actionCount: 3,
+          }),
+        ],
+      }),
+    });
+
+    const ws = buildWorkspaceSummaries([orchestrator, reusedChild], { nowMs: T_2120 })[0]!;
+    expect(ws.waves).toHaveLength(2);
+
+    const oldWave = ws.waves.find((w) => w.primaryTurnId === 'orch-t1')!;
+    const newWave = ws.waves.find((w) => w.primaryTurnId === 'orch-t2')!;
+    expect(oldWave).toBeDefined();
+    expect(newWave).toBeDefined();
+
+    // 19:30 旧波次必须保持已结束，且只包含子代理 Turn 1，耗时 5 分钟而非 1h 50m
+    expect(oldWave.isRunning).toBe(false);
+    expect(oldWave.endedAt).toBe(T_1935);
+    expect(oldWave.startedAt).toBe(T_1930);
+    expect(oldWave.runningWorkerCount).toBe(0);
+    const oldChildRow = oldWave.workers.find((w) => w.sessionId === 'agy-child-reused')!;
+    expect(oldChildRow.turnId).toBe('child-t1');
+    expect(oldChildRow.isRunning).toBe(false);
+    expect(oldChildRow.liveState).toBe('idle');
+
+    // 21:18 新波次必须为运行中，且挂载子代理 Turn 2
+    expect(newWave.isRunning).toBe(true);
+    expect(newWave.endedAt).toBeUndefined();
+    expect(newWave.runningWorkerCount).toBe(1);
+    const newChildRow = newWave.workers.find((w) => w.sessionId === 'agy-child-reused')!;
+    expect(newChildRow.turnId).toBe('child-t2');
+    expect(newChildRow.isRunning).toBe(true);
+  });
+
+  it('兜底场景：子代理只有跨时长单 Turn（startedAt=19:32, lastActivityAt=21:18, liveState=thinking）时归入 21:18 最新波次，不复活 19:30 旧波次', () => {
+    const T_1930 = TS;
+    const T_1932 = TS + 2 * MIN;
+    const T_1935 = TS + 5 * MIN;
+    const T_2118 = TS + 108 * MIN;
+
+    const orchestrator = makeAgySession({
+      sessionId: 'agy-orch-fallback',
+      agentType: 'antigravity',
+      liveState: 'thinking',
+      lastActivityAt: T_2118 + 10_000,
+      projection: makeProjection({
+        sessionId: 'agy-orch-fallback',
+        agentType: 'antigravity',
+        lifecycleState: 'thinking',
+        turns: [
+          makeTurn({
+            id: 'orch-1930',
+            turnIndex: 0,
+            userPrompt: '19:30 已结束旧轮次',
+            startedAt: T_1930,
+            endedAt: T_1935,
+            isRunning: false,
+            actionCount: 4,
+          }),
+          makeTurn({
+            id: 'orch-2118',
+            turnIndex: 1,
+            userPrompt: '21:18 新轮次唤醒子代理',
+            startedAt: T_2118,
+            endedAt: undefined,
+            isRunning: true,
+            actionCount: 1,
+          }),
+        ],
+      }),
+    });
+
+    const singleSpanChild = makeAgySession({
+      sessionId: 'agy-child-unsplit',
+      agentType: 'antigravity',
+      parentSessionId: 'agy-orch-fallback',
+      liveState: 'thinking',
+      lastActivityAt: T_2118 + 20_000,
+      projection: makeProjection({
+        sessionId: 'agy-child-unsplit',
+        agentType: 'antigravity',
+        lifecycleState: 'thinking',
+        turns: [
+          makeTurn({
+            id: 'child-single',
+            turnIndex: 0,
+            userPrompt: '19:32 未切分的跨时长单 Turn',
+            startedAt: T_1932,
+            endedAt: undefined,
+            isRunning: true,
+            actionCount: 6,
+          }),
+        ],
+      }),
+    });
+
+    const ws = buildWorkspaceSummaries([orchestrator, singleSpanChild], {
+      nowMs: T_2118 + 25_000,
+    })[0]!;
+    expect(ws.waves).toHaveLength(2);
+
+    const oldWave = ws.waves.find((w) => w.primaryTurnId === 'orch-1930')!;
+    const latestWave = ws.waves.find((w) => w.primaryTurnId === 'orch-2118')!;
+
+    expect(oldWave.mode).toBe('single_turn');
+    expect(oldWave.isRunning).toBe(false);
+    expect(oldWave.endedAt).toBe(T_1935);
+    expect(oldWave.workers.map((w) => w.sessionId)).toEqual(['agy-orch-fallback']);
+
+    expect(latestWave.mode).toBe('parallel_wave');
+    expect(latestWave.isRunning).toBe(true);
+    expect(latestWave.startedAt).toBe(T_2118);
+    expect(latestWave.totalWorkerCount).toBe(1);
+    expect(latestWave.workers.some((w) => w.sessionId === 'agy-child-unsplit' && w.isRunning)).toBe(true);
+  });
+
+  it('主控只有 19:30 已结束旧窗口时，21:18 正在运行的子 Turn 绝不回落嫁接到 19:30 旧波次', () => {
+    const T_1930 = TS;
+    const T_1935 = TS + 5 * MIN;
+    const T_2118 = TS + 108 * MIN;
+
+    const orchestrator = makeAgySession({
+      sessionId: 'agy-orch-old-only',
+      agentType: 'antigravity',
+      liveState: 'idle',
+      lastActivityAt: T_1935,
+      projection: makeProjection({
+        sessionId: 'agy-orch-old-only',
+        agentType: 'antigravity',
+        lifecycleState: 'idle',
+        turns: [
+          makeTurn({
+            id: 'orch-1930',
+            turnIndex: 0,
+            userPrompt: '19:30 旧轮次',
+            startedAt: T_1930,
+            endedAt: T_1935,
+            isRunning: false,
+            actionCount: 4,
+          }),
+        ],
+      }),
+    });
+
+    const futureChild = makeAgySession({
+      sessionId: 'agy-child-future',
+      agentType: 'antigravity',
+      parentSessionId: 'agy-orch-old-only',
+      liveState: 'executing_tool',
+      lastActivityAt: T_2118 + 30_000,
+      projection: makeProjection({
+        sessionId: 'agy-child-future',
+        agentType: 'antigravity',
+        lifecycleState: 'executing_tool',
+        turns: [
+          makeTurn({
+            id: 'child-2118',
+            turnIndex: 0,
+            userPrompt: '21:18 独立运行中的新轮次',
+            startedAt: T_2118,
+            endedAt: undefined,
+            isRunning: true,
+            actionCount: 3,
+          }),
+        ],
+      }),
+    });
+
+    const ws = buildWorkspaceSummaries([orchestrator, futureChild], {
+      nowMs: T_2118 + 30_000,
+    })[0]!;
+    const oldWave = ws.waves.find((w) => w.primaryTurnId === 'orch-1930')!;
+    const childWave = ws.waves.find((w) => w.primarySessionId === 'agy-child-future')!;
+
+    expect(oldWave.isRunning).toBe(false);
+    expect(oldWave.endedAt).toBe(T_1935);
+    expect(oldWave.workers.map((w) => w.sessionId)).toEqual(['agy-orch-old-only']);
+
+    expect(childWave).toBeDefined();
+    expect(childWave.isRunning).toBe(true);
+    expect(childWave.startedAt).toBe(T_2118);
+  });
+
+  it('同一个主控波次命中同一复用子代理多个子 Turn 时，只保留 1 条最新/运行中子任务行', () => {
+    const orchestrator = makeAgySession({
+      sessionId: 'agy-orch-dedup',
+      agentType: 'antigravity',
+      liveState: 'thinking',
+      lastActivityAt: TS + 50_000,
+      projection: makeProjection({
+        sessionId: 'agy-orch-dedup',
+        agentType: 'antigravity',
+        lifecycleState: 'thinking',
+        turns: [
+          makeTurn({
+            id: 'orch-t1',
+            turnIndex: 0,
+            startedAt: TS,
+            endedAt: undefined,
+            isRunning: true,
+            actionCount: 3,
+          }),
+        ],
+      }),
+    });
+
+    const child = makeAgySession({
+      sessionId: 'agy-child-dedup',
+      agentType: 'antigravity',
+      parentSessionId: 'agy-orch-dedup',
+      liveState: 'executing_tool',
+      lastActivityAt: TS + 50_000,
+      projection: makeProjection({
+        sessionId: 'agy-child-dedup',
+        agentType: 'antigravity',
+        lifecycleState: 'executing_tool',
+        turns: [
+          makeTurn({
+            id: 'c-t1',
+            turnIndex: 0,
+            startedAt: TS + 5_000,
+            endedAt: TS + 20_000,
+            isRunning: false,
+            actionCount: 2,
+          }),
+          makeTurn({
+            id: 'c-t2',
+            turnIndex: 1,
+            startedAt: TS + 25_000,
+            endedAt: undefined,
+            isRunning: true,
+            actionCount: 4,
+          }),
+        ],
+      }),
+    });
+
+    const wave = buildWorkspaceSummaries([orchestrator, child])[0]!.waves[0]!;
+    const childRows = wave.workers.filter((w) => w.sessionId === 'agy-child-dedup');
+    expect(childRows).toHaveLength(1);
+    expect(childRows[0]?.turnId).toBe('c-t2');
+    expect(childRows[0]?.isRunning).toBe(true);
+  });
+});
+
+describe('buildWorkspaceSummaries · Steering 插入新 Turn 与 kill 子任务防误报 stalled / 防双任务并存', () => {
+  it('子任务被主会话 kill（liveState=aborted）后退出 running 状态，不会超时变成 stalled 或把主卡片标红', () => {
+    const orch = makeAgySession({
+      sessionId: 'agy-orch-kill',
+      agentType: 'antigravity',
+      liveState: 'thinking',
+      lastActivityAt: TS + 40_000,
+      projection: makeProjection({
+        sessionId: 'agy-orch-kill',
+        agentType: 'antigravity',
+        lifecycleState: 'thinking',
+        turns: [
+          makeTurn({
+            id: 'orch-t1',
+            turnIndex: 0,
+            userPrompt: '派发两路子任务，随后取消其中一路',
+            startedAt: TS,
+            endedAt: undefined,
+            isRunning: true,
+            actionCount: 2,
+            touchedFiles: [],
+          }),
+        ],
+      }),
+    });
+
+    const killedChild = makeAgySession({
+      sessionId: 'agy-child-killed',
+      agentType: 'antigravity',
+      parentSessionId: 'agy-orch-kill',
+      subagentType: 'Killed Worker',
+      liveState: 'aborted',
+      lastActivityAt: TS + 20_000,
+      projection: makeProjection({
+        sessionId: 'agy-child-killed',
+        agentType: 'antigravity',
+        lifecycleState: 'aborted',
+        turns: [
+          makeTurn({
+            id: 'c-killed-t1',
+            turnIndex: 0,
+            startedAt: TS + 3_000,
+            // 即使子 Turn 尚未收到结束事件，aborted 状态也必须强制收口
+            endedAt: undefined,
+            isRunning: true,
+            actionCount: 2,
+            touchedFiles: ['src/killed.ts'],
+          }),
+        ],
+      }),
+    });
+
+    const activeSibling = makeAgySession({
+      sessionId: 'agy-child-active',
+      agentType: 'antigravity',
+      parentSessionId: 'agy-orch-kill',
+      subagentType: 'Active Sibling',
+      liveState: 'executing_tool',
+      lastActivityAt: TS + 45_000,
+      projection: makeProjection({
+        sessionId: 'agy-child-active',
+        agentType: 'antigravity',
+        lifecycleState: 'executing_tool',
+        turns: [
+          makeTurn({
+            id: 'c-active-t1',
+            turnIndex: 0,
+            startedAt: TS + 4_000,
+            endedAt: undefined,
+            isRunning: true,
+            actionCount: 3,
+            touchedFiles: ['src/active.ts'],
+          }),
+        ],
+      }),
+    });
+
+    const nowMs = TS + 300_000;
+    const workspaces = buildWorkspaceSummaries([orch, killedChild, activeSibling], { nowMs });
+    expect(workspaces).toHaveLength(1);
+    const ws = workspaces[0]!;
+    expect(ws.isBusy).toBe(true);
+    expect(ws.health).toBe('healthy');
+    expect(ws.activeAlertBanner).toBeUndefined();
+    expect(ws.activeWorkerCount).toBe(1);
+
+    const runningWaves = ws.waves.filter((w) => w.isRunning);
+    expect(runningWaves).toHaveLength(1);
+    const wave = runningWaves[0]!;
+    expect(wave.runningWorkerCount).toBe(1);
+    expect(wave.activeGuardrail).toBeUndefined();
+    expect(wave.summary).toContain('进行中：Active Sibling');
+    expect(wave.summary).toContain('已取消：Killed Worker');
+
+    const killedRow = wave.workers.find((w) => w.sessionId === 'agy-child-killed')!;
+    const activeRow = wave.workers.find((w) => w.sessionId === 'agy-child-active')!;
+    expect(killedRow.isRunning).toBe(false);
+    expect(killedRow.liveState).toBe('aborted');
+    expect(activeRow.isRunning).toBe(true);
+    expect(activeRow.liveState).toBe('executing_tool');
+  });
+
+  it('主会话在子任务未回执期间收到用户 steering 插入新 Turn 并 kill 旧子任务，不出现双运行任务卡也不标红 stalled，活跃兄弟正常续跑', () => {
+    const T_TURN1 = TS;
+    const T_STEER = TS + 25_000; // 25s 后用户 steering 插入新句话（< 60s matchEnd 容差）
+    const T_NOW = TS + 220_000;
+
+    const orch = makeAgySession({
+      sessionId: 'agy-orch-steer',
+      agentType: 'antigravity',
+      liveState: 'thinking',
+      lastActivityAt: TS + 40_000,
+      projection: makeProjection({
+        sessionId: 'agy-orch-steer',
+        agentType: 'antigravity',
+        lifecycleState: 'thinking',
+        turns: [
+          makeTurn({
+            id: 'orch-t1',
+            turnIndex: 0,
+            userPrompt: '第一轮：同时跑两个子任务',
+            startedAt: T_TURN1,
+            endedAt: T_STEER,
+            isRunning: false,
+            actionCount: 3,
+            touchedFiles: [],
+          }),
+          makeTurn({
+            id: 'orch-t2',
+            turnIndex: 1,
+            userPrompt: '第二轮 steering：停掉旧子任务 A，改做新方案',
+            startedAt: T_STEER,
+            endedAt: undefined,
+            isRunning: true,
+            actionCount: 1,
+            touchedFiles: [],
+          }),
+        ],
+      }),
+    });
+
+    // 旧子任务 A 在 steering 前已停滞（即便外层误传入了 stalled，也不应复活/标红任何卡片）
+    const staleChildA = makeAgySession({
+      sessionId: 'agy-child-a-stale',
+      agentType: 'antigravity',
+      parentSessionId: 'agy-orch-steer',
+      subagentType: 'Stale Worker A',
+      liveState: 'stalled',
+      lastActivityAt: TS + 15_000,
+      projection: makeProjection({
+        sessionId: 'agy-child-a-stale',
+        agentType: 'antigravity',
+        lifecycleState: 'stalled',
+        turns: [
+          makeTurn({
+            id: 'ca-t1',
+            turnIndex: 0,
+            startedAt: T_TURN1 + 3_000,
+            endedAt: undefined,
+            isRunning: true,
+            actionCount: 2,
+            touchedFiles: ['src/stale-a.ts'],
+          }),
+        ],
+      }),
+    });
+
+    // 被显式 kill 的旧子任务 B
+    const killedChildB = makeAgySession({
+      sessionId: 'agy-child-b-killed',
+      agentType: 'antigravity',
+      parentSessionId: 'agy-orch-steer',
+      subagentType: 'Killed Worker B',
+      liveState: 'aborted',
+      lastActivityAt: T_STEER + 2_000,
+      projection: makeProjection({
+        sessionId: 'agy-child-b-killed',
+        agentType: 'antigravity',
+        lifecycleState: 'aborted',
+        turns: [
+          makeTurn({
+            id: 'cb-t1',
+            turnIndex: 0,
+            startedAt: T_TURN1 + 4_000,
+            endedAt: T_STEER + 2_000,
+            isRunning: false,
+            actionCount: 1,
+            touchedFiles: ['src/killed-b.ts'],
+          }),
+        ],
+      }),
+    });
+
+    // 仍在跑的兄弟子任务 C（跨 steering 窗口 < 60s）
+    const activeSiblingC = makeAgySession({
+      sessionId: 'agy-child-c-live',
+      agentType: 'antigravity',
+      parentSessionId: 'agy-orch-steer',
+      subagentType: 'Live Sibling C',
+      liveState: 'executing_tool',
+      lastActivityAt: T_STEER + 15_000,
+      projection: makeProjection({
+        sessionId: 'agy-child-c-live',
+        agentType: 'antigravity',
+        lifecycleState: 'executing_tool',
+        turns: [
+          makeTurn({
+            id: 'cc-t1',
+            turnIndex: 0,
+            startedAt: T_TURN1 + 5_000,
+            endedAt: undefined,
+            isRunning: true,
+            actionCount: 4,
+            touchedFiles: ['src/live-c.ts'],
+          }),
+        ],
+      }),
+    });
+
+    const workspaces = buildWorkspaceSummaries(
+      [orch, staleChildA, killedChildB, activeSiblingC],
+      { nowMs: T_NOW },
+    );
+    expect(workspaces).toHaveLength(1);
+    const ws = workspaces[0]!;
+    expect(ws.isBusy).toBe(true);
+    expect(ws.health).toBe('healthy');
+    expect(ws.activeAlertBanner).toBeUndefined();
+    expect(ws.activeWorkerCount).toBe(1);
+
+    // 严格保证只有最新 steering 波次处于运行中，绝不出现 2 个运行中任务卡并存
+    const runningWaves = ws.waves.filter((w) => w.isRunning);
+    expect(runningWaves).toHaveLength(1);
+    const currentWave = runningWaves[0]!;
+    expect(currentWave.primaryTurnId).toBe('orch-t2');
+    expect(currentWave.activeGuardrail).toBeUndefined();
+    expect(currentWave.runningWorkerCount).toBe(1);
+    expect(currentWave.workers.some((w) => w.sessionId === 'agy-child-c-live' && w.isRunning)).toBe(true);
+    expect(currentWave.workers.some((w) => w.sessionId === 'agy-child-a-stale')).toBe(false);
+
+    // 旧 Turn 波次必须已收口为非运行态且健康，不亮红灯
+    const oldWave = ws.waves.find((w) => w.primaryTurnId === 'orch-t1')!;
+    expect(oldWave).toBeDefined();
+    expect(oldWave.isRunning).toBe(false);
+    expect(oldWave.health).toBe('healthy');
+    expect(oldWave.activeAlertBanner).toBeUndefined();
+    expect(oldWave.activeGuardrail).toBeUndefined();
+
+    const notch = buildNotchPillState(workspaces);
+    expect(notch.isBouncing).toBe(true);
+    expect(notch.dotTone).toBe('active');
+    expect(notch.activeTaskCount).toBe(1);
+  });
+
+  it('旧 Turn 为 0 动作且最新 steering Turn 已接管时，早于新 Turn 停滞的孤立旧子任务也不应弹出第二张 stalled 卡', () => {
+    const T_STEER = TS + 30_000;
+    const orch = makeAgySession({
+      sessionId: 'agy-orch-only-new',
+      agentType: 'antigravity',
+      liveState: 'thinking',
+      lastActivityAt: T_STEER + 5_000,
+      projection: makeProjection({
+        sessionId: 'agy-orch-only-new',
+        agentType: 'antigravity',
+        lifecycleState: 'thinking',
+        turns: [
+          makeTurn({
+            id: 'orch-empty-old',
+            turnIndex: 0,
+            userPrompt: '旧任务',
+            startedAt: TS,
+            endedAt: T_STEER,
+            isRunning: false,
+            actionCount: 0,
+          }),
+          makeTurn({
+            id: 'orch-new-steer',
+            turnIndex: 1,
+            userPrompt: 'steering 新任务',
+            startedAt: T_STEER,
+            endedAt: undefined,
+            isRunning: true,
+            actionCount: 1,
+          }),
+        ],
+      }),
+    });
+
+    const orphanStaleChild = makeAgySession({
+      sessionId: 'agy-orphan-stale',
+      agentType: 'antigravity',
+      parentSessionId: 'agy-orch-only-new',
+      subagentType: 'Old Stale Worker',
+      liveState: 'stalled',
+      lastActivityAt: TS + 10_000,
+      projection: makeProjection({
+        sessionId: 'agy-orphan-stale',
+        agentType: 'antigravity',
+        lifecycleState: 'stalled',
+        turns: [
+          makeTurn({
+            id: 'orphan-t1',
+            turnIndex: 0,
+            startedAt: TS + 2_000,
+            endedAt: undefined,
+            isRunning: true,
+            actionCount: 2,
+          }),
+        ],
+      }),
+    });
+
+    const workspaces = buildWorkspaceSummaries([orch, orphanStaleChild], {
+      nowMs: T_STEER + 180_000,
+    });
+    const ws = workspaces[0]!;
+    expect(ws.health).toBe('healthy');
+    expect(ws.activeAlertBanner).toBeUndefined();
+    const runningWaves = ws.waves.filter((w) => w.isRunning);
+    expect(runningWaves).toHaveLength(1);
+    expect(runningWaves[0]?.primaryTurnId).toBe('orch-new-steer');
+    expect(runningWaves[0]?.workers.some((w) => w.sessionId === 'agy-orphan-stale')).toBe(false);
   });
 });

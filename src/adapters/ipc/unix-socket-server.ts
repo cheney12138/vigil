@@ -13,12 +13,23 @@ import { createConnection, createServer } from 'node:net';
 import type { Server, Socket } from 'node:net';
 
 import type {
+  ArtifactUninstallMode,
   AssetDecisionAction,
   AssetDecisionRequest,
+  AssetDismissReason,
+  AssetExportKind,
+  AssetOverrideDraft,
+  ManagedArtifactCategory,
+  PlanStepItem,
+  PlanStepStatus,
 } from '../../domain/types.js';
 import type {
+  AgentSourceStatus,
   BeaconEvent,
   BeaconEventKind,
+  ClientFocusState,
+  ForegroundDeferralMode,
+  HarnessPlaybookId,
   InteractionAction,
   InteractionRequest,
   InteractionResponse,
@@ -26,19 +37,105 @@ import type {
   IpcServerHandlers,
   IpcServerMessage,
   IpcServerPort,
+  LlmConfigSaveRequest,
+  LlmConfigTestRequest,
+  ManagedAgentSourceId,
+  SourceControlAction,
+  SourceControlOp,
+  TerminalRoutingHint,
 } from '../../ports/index.js';
 
 const DEFAULT_MAX_LINE_BYTES = 1024 * 1024;
 /** 交互请求默认存活时长（hook 未提供 expiresAt 时的兜底）。 */
-const DEFAULT_INTERACTION_TTL_MS = 120_000;
+const DEFAULT_INTERACTION_TTL_MS = 600_000;
 const INTERACTION_KINDS: ReadonlySet<string> = new Set(['permission', 'question']);
 const INTERACTION_ACTIONS: ReadonlySet<string> = new Set([
   'allow',
+  'always_allow',
   'deny',
   'answer',
   'fallback_native',
 ]);
-const ASSET_DECISION_ACTIONS: ReadonlySet<string> = new Set(['promote', 'dismiss']);
+const ASSET_DECISION_ACTIONS: ReadonlySet<string> = new Set([
+  'promote',
+  'dismiss',
+  'archive_covered',
+]);
+const ASSET_DISMISS_REASONS: ReadonlySet<string> = new Set([
+  'one_off',
+  'too_broad',
+  'low_value',
+  'covered',
+  'other',
+]);
+const ASSET_EXPORT_KINDS: ReadonlySet<string> = new Set([
+  'l1_rule',
+  'feature_brief',
+  'l2_skill',
+  'l3_hook',
+]);
+const ASSET_OVERRIDE_ORIGINS: ReadonlySet<string> = new Set([
+  'ai_proposal',
+  'ai_refined',
+  'user_edited',
+]);
+const MANAGED_SOURCE_IDS: ReadonlySet<string> = new Set([
+  'pi',
+  'antigravity',
+  'claude-code',
+  'codex',
+  'workbuddy',
+  'dsh',
+  'copilot',
+]);
+const BEACON_EVENT_KINDS: ReadonlySet<string> = new Set([
+  'session_start',
+  'user_prompt_submit',
+  'tool_start',
+  'tool_end',
+  'plan_updated',
+  'ui_prompt_start',
+  'ui_prompt_end',
+  'compact_start',
+  'compact_end',
+  'agent_settled',
+  'session_end',
+]);
+const PLAN_STEP_STATUSES: ReadonlySet<string> = new Set([
+  'pending',
+  'in_progress',
+  'done',
+  'skipped',
+  'failed',
+]);
+const SOURCE_CONTROL_OPS: ReadonlySet<string> = new Set([
+  'set_monitoring',
+  'install_hook',
+  'uninstall_hook',
+  'install_harness_pack',
+  'uninstall_harness_pack',
+  'set_harness_playbook',
+]);
+const HARNESS_PLAYBOOK_IDS: ReadonlySet<string> = new Set([
+  'checklist-anchoring',
+  'disjoint-parallel-subagents',
+  'small-task-fast-path',
+  'targeted-verify-first',
+]);
+const MANAGED_ARTIFACT_CATEGORIES: ReadonlySet<string> = new Set([
+  'hook',
+  'efficiency_fence',
+  'handbook_skill',
+  'handbook_rule',
+  'policy_guard',
+  'launch_agent',
+  'legacy_rule',
+]);
+const ARTIFACT_UNINSTALL_MODES: ReadonlySet<string> = new Set([
+  'external_only',
+  'purge_local_data',
+]);
+const FOREGROUND_DEFERRAL_MODES: ReadonlySet<string> = new Set(['all', 'gui_only', 'off']);
 /** 探测“残留 socket 文件背后是否还有活着的 Daemon”的超时（毫秒）。 */
 const SOCKET_PROBE_TIMEOUT_MS = 300;
 const WINDOWS_PIPE_PREFIX = '\\\\.\\pipe\\';
@@ -63,6 +160,13 @@ export interface UnixSocketServerOptions {
   readonly socketPath?: string;
   /** 单行 NDJSON 上限，默认 1MB；超限直接断开该连接，保护服务端内存。 */
   readonly maxLineBytes?: number;
+  readonly onWorkspaceDisplayConfig?: (config: {
+    readonly idleRetentionMinutes?: number;
+    readonly maxWorkspaces?: number;
+  }) => void;
+  readonly onClearCompletedWorkspaces?: () => void;
+  readonly onRuntimeGuardrailConfig?: (enabled: boolean) => void;
+  readonly onDangerousCommandGuardConfig?: (enabled: boolean) => void;
 }
 
 interface ClientState {
@@ -70,6 +174,16 @@ interface ClientState {
   buffer: Buffer;
   subscribed: boolean;
   closed: boolean;
+}
+
+interface SocketFileIdentity {
+  readonly dev: number | bigint;
+  readonly ino: number | bigint;
+}
+
+interface PendingInteractionRequester {
+  readonly token: symbol;
+  readonly state: ClientState;
 }
 
 function isWindowsPipePath(socketPath: string): boolean {
@@ -99,6 +213,80 @@ function probeSocketAlive(socketPath: string): Promise<boolean> {
   });
 }
 
+function normalizeTerminalHint(raw: unknown): TerminalRoutingHint | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
+  const src = raw as Record<string, unknown>;
+  const termProgram = nonEmptyString(src.termProgram);
+  const termBundleId = nonEmptyString(src.termBundleId);
+  const tty = nonEmptyString(src.tty);
+  const tmuxPane = nonEmptyString(src.tmuxPane);
+  const tmuxClientTty = nonEmptyString(src.tmuxClientTty);
+  const itermSessionId = nonEmptyString(src.itermSessionId);
+  const weztermPane = nonEmptyString(src.weztermPane);
+  const kittyWindowId = nonEmptyString(src.kittyWindowId);
+  const zellijPaneId = nonEmptyString(src.zellijPaneId);
+  const cmuxSurfaceId = nonEmptyString(src.cmuxSurfaceId);
+  const hostPid = finiteNumber(src.hostPid);
+
+  const hasAny =
+    termProgram !== undefined ||
+    termBundleId !== undefined ||
+    tty !== undefined ||
+    tmuxPane !== undefined ||
+    tmuxClientTty !== undefined ||
+    itermSessionId !== undefined ||
+    weztermPane !== undefined ||
+    kittyWindowId !== undefined ||
+    zellijPaneId !== undefined ||
+    cmuxSurfaceId !== undefined ||
+    hostPid !== undefined;
+  if (!hasAny) return undefined;
+  return {
+    ...(termProgram === undefined ? {} : { termProgram }),
+    ...(termBundleId === undefined ? {} : { termBundleId }),
+    ...(tty === undefined ? {} : { tty }),
+    ...(tmuxPane === undefined ? {} : { tmuxPane }),
+    ...(tmuxClientTty === undefined ? {} : { tmuxClientTty }),
+    ...(itermSessionId === undefined ? {} : { itermSessionId }),
+    ...(weztermPane === undefined ? {} : { weztermPane }),
+    ...(kittyWindowId === undefined ? {} : { kittyWindowId }),
+    ...(zellijPaneId === undefined ? {} : { zellijPaneId }),
+    ...(cmuxSurfaceId === undefined ? {} : { cmuxSurfaceId }),
+    ...(hostPid === undefined ? {} : { hostPid }),
+  };
+}
+
+function normalizePlanStepStatus(raw: unknown): PlanStepStatus {
+  if (typeof raw !== 'string') return 'pending';
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'completed' || normalized === 'done') return 'done';
+  if (normalized === 'in_progress' || normalized === 'running') return 'in_progress';
+  if (normalized === 'skipped') return 'skipped';
+  if (normalized === 'failed' || normalized === 'error') return 'failed';
+  return PLAN_STEP_STATUSES.has(normalized) ? (normalized as PlanStepStatus) : 'pending';
+}
+
+function normalizePlanSteps(raw: unknown): readonly PlanStepItem[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const steps: PlanStepItem[] = [];
+  for (const item of raw) {
+    if (steps.length >= 12) break;
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const rawTitle =
+      nonEmptyString(obj.title) ?? nonEmptyString(obj.content) ?? nonEmptyString(obj.step);
+    if (rawTitle === undefined) continue;
+    const collapsed = rawTitle.replace(/\s+/gu, ' ').trim();
+    if (collapsed.length === 0) continue;
+    const title = collapsed.length > 120 ? `${collapsed.slice(0, 119)}…` : collapsed;
+    steps.push({
+      title,
+      status: normalizePlanStepStatus(obj.status),
+    });
+  }
+  return steps.length > 0 ? steps : undefined;
+}
+
 /**
  * 服务端收到的 beacon 事件来自不可信客户端：做最小必要字段校验后补默认值，
  * 保证进入领域层（handlers.onBeacon）的对象形状稳定。
@@ -108,19 +296,27 @@ function normalizeBeaconEvent(raw: unknown): BeaconEvent | null {
   const candidate = raw as Record<string, unknown>;
   const kind = candidate.kind;
   const sessionId = candidate.sessionId;
-  if (typeof kind !== 'string' || kind.length === 0) return null;
+  if (typeof kind !== 'string' || !BEACON_EVENT_KINDS.has(kind)) return null;
   if (typeof sessionId !== 'string' || sessionId.length === 0) return null;
   const rawTs = candidate.ts;
   const ts = typeof rawTs === 'number' && Number.isFinite(rawTs) ? rawTs : Date.now();
   const rawAgent = candidate.agentType;
   const agentType =
     typeof rawAgent === 'string' && rawAgent.length > 0 ? rawAgent : 'pi';
+  const agentId = nonEmptyString(candidate.agentId);
+  const terminal = normalizeTerminalHint(candidate.terminal);
+  const planSteps = normalizePlanSteps(candidate.planSteps);
+  const sanitized: Record<string, unknown> = { ...candidate };
+  delete sanitized.planSteps;
   return {
-    ...candidate,
+    ...sanitized,
     kind: kind as BeaconEventKind,
     agentType,
     sessionId,
     ts,
+    ...(agentId === undefined ? {} : { agentId }),
+    ...(terminal === undefined ? {} : { terminal }),
+    ...(planSteps === undefined ? {} : { planSteps }),
   } as BeaconEvent;
 }
 
@@ -130,6 +326,10 @@ function nonEmptyString(value: unknown): string | undefined {
 
 function finiteNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 /** Readable project label from cwd（与服务端其它层保持同一口径的兜底）。 */
@@ -159,6 +359,9 @@ function normalizeInteractionRequest(raw: unknown): InteractionRequest | null {
   const cwd = nonEmptyString(candidate.cwd) ?? '';
   const createdAt = finiteNumber(candidate.createdAt) ?? Date.now();
   const expiresAt = finiteNumber(candidate.expiresAt) ?? createdAt + DEFAULT_INTERACTION_TTL_MS;
+  const toolUseId = nonEmptyString(candidate.toolUseId);
+  const agentId = nonEmptyString(candidate.agentId);
+  const terminal = normalizeTerminalHint(candidate.terminal);
   return {
     ...candidate,
     requestId,
@@ -170,6 +373,9 @@ function normalizeInteractionRequest(raw: unknown): InteractionRequest | null {
     toolName,
     createdAt,
     expiresAt,
+    ...(toolUseId === undefined ? {} : { toolUseId }),
+    ...(agentId === undefined ? {} : { agentId }),
+    ...(terminal === undefined ? {} : { terminal }),
   } as InteractionRequest;
 }
 
@@ -184,19 +390,132 @@ function normalizeInteractionResponse(raw: unknown): InteractionResponse | null 
   return { ...candidate, requestId, action: action as InteractionAction } as InteractionResponse;
 }
 
-/** 资产沉淀决策校验：`candidateId` 非空 + `action` 为 promote/dismiss。 */
+function normalizeAssetOverrideDraft(raw: unknown): AssetOverrideDraft | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
+  const src = raw as Record<string, unknown>;
+  if (typeof src.draftContent !== 'string' || src.draftContent.trim().length === 0) {
+    return null;
+  }
+  let title: string | undefined;
+  if (src.title !== undefined) {
+    title = nonEmptyString(src.title);
+    if (title === undefined) return null;
+  }
+  let exportKind: AssetExportKind | undefined;
+  if (src.exportKind !== undefined) {
+    const kind = nonEmptyString(src.exportKind);
+    if (kind === undefined || !ASSET_EXPORT_KINDS.has(kind)) return null;
+    exportKind = kind as AssetExportKind;
+  }
+  const origin = nonEmptyString(src.origin);
+  if (origin === undefined || !ASSET_OVERRIDE_ORIGINS.has(origin)) {
+    return null;
+  }
+  return {
+    ...(title === undefined ? {} : { title }),
+    draftContent: src.draftContent,
+    ...(exportKind === undefined ? {} : { exportKind }),
+    origin: origin as AssetOverrideDraft['origin'],
+  };
+}
+
+/** 资产沉淀决策校验：`candidateId` 非空 + `action` / `dismissReason` / `overrideDraft` 合法。 */
 function normalizeAssetDecisionRequest(raw: unknown): AssetDecisionRequest | null {
-  if (typeof raw !== 'object' || raw === null) return null;
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
   const candidate = raw as Record<string, unknown>;
   const candidateId = nonEmptyString(candidate.candidateId);
   if (candidateId === undefined) return null;
   const action = nonEmptyString(candidate.action);
   if (action === undefined || !ASSET_DECISION_ACTIONS.has(action)) return null;
   const targetOptionId = nonEmptyString(candidate.targetOptionId);
+
+  let dismissReason: AssetDismissReason | undefined;
+  if (candidate.dismissReason !== undefined) {
+    const reason = nonEmptyString(candidate.dismissReason);
+    if (reason === undefined || !ASSET_DISMISS_REASONS.has(reason)) return null;
+    dismissReason = reason as AssetDismissReason;
+  }
+
+  let overrideDraft: AssetOverrideDraft | undefined;
+  if (candidate.overrideDraft !== undefined) {
+    const normalized = normalizeAssetOverrideDraft(candidate.overrideDraft);
+    if (normalized === null) return null;
+    overrideDraft = normalized;
+  }
+
   return {
     candidateId,
     action: action as AssetDecisionAction,
     ...(targetOptionId === undefined ? {} : { targetOptionId }),
+    ...(overrideDraft === undefined ? {} : { overrideDraft }),
+    ...(dismissReason === undefined ? {} : { dismissReason }),
+  };
+}
+
+/** 数据源运行时控制校验：`sourceId` 与 `op` 均须在白名单内，且 `enabled` / `playbookId` 合法。 */
+function normalizeSourceControlAction(raw: unknown): SourceControlAction | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const candidate = raw as Record<string, unknown>;
+  const sourceId = nonEmptyString(candidate.sourceId);
+  if (sourceId === undefined || !MANAGED_SOURCE_IDS.has(sourceId)) return null;
+  const op = nonEmptyString(candidate.op);
+  if (op === undefined || !SOURCE_CONTROL_OPS.has(op)) return null;
+  if (candidate.enabled !== undefined && typeof candidate.enabled !== 'boolean') {
+    return null;
+  }
+  const playbookId = nonEmptyString(candidate.playbookId);
+  if (candidate.playbookId !== undefined && (playbookId === undefined || !HARNESS_PLAYBOOK_IDS.has(playbookId))) {
+    return null;
+  }
+  if (op === 'set_harness_playbook' && (playbookId === undefined || typeof candidate.enabled !== 'boolean')) {
+    return null;
+  }
+  return {
+    sourceId: sourceId as ManagedAgentSourceId,
+    op: op as SourceControlOp,
+    ...(typeof candidate.enabled === 'boolean' ? { enabled: candidate.enabled } : {}),
+    ...(playbookId === undefined ? {} : { playbookId: playbookId as HarnessPlaybookId }),
+  };
+}
+
+function normalizeClientFocusState(raw: unknown): ClientFocusState | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
+  const src = raw as Record<string, unknown>;
+  const frontmostBundleId = nonEmptyString(src.frontmostBundleId);
+  const frontmostAppName = nonEmptyString(src.frontmostAppName);
+  const frontmostPid = finiteNumber(src.frontmostPid);
+  const rawMode = nonEmptyString(src.deferralMode);
+  const deferralMode =
+    rawMode !== undefined && FOREGROUND_DEFERRAL_MODES.has(rawMode)
+      ? (rawMode as ForegroundDeferralMode)
+      : undefined;
+  const mounted = Array.isArray(src.mountedAntigravitySessionIds)
+    ? src.mountedAntigravitySessionIds
+        .map((item) => nonEmptyString(item))
+        .filter((item): item is string => item !== undefined)
+    : undefined;
+  const updatedAt = finiteNumber(src.updatedAt) ?? Date.now();
+  return {
+    ...(frontmostBundleId === undefined ? {} : { frontmostBundleId }),
+    ...(frontmostAppName === undefined ? {} : { frontmostAppName }),
+    ...(frontmostPid === undefined ? {} : { frontmostPid }),
+    ...(mounted === undefined ? {} : { mountedAntigravitySessionIds: mounted }),
+    ...(deferralMode === undefined ? {} : { deferralMode }),
+    updatedAt,
+  };
+}
+
+function normalizeWorkspaceDisplayConfig(raw: unknown): {
+  readonly idleRetentionMinutes?: number;
+  readonly maxWorkspaces?: number;
+} {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return {};
+  const src = raw as Record<string, unknown>;
+  const idleRetentionMinutes = finiteNumber(src.idleRetentionMinutes);
+  const maxWorkspaces = finiteNumber(src.maxWorkspaces);
+  return {
+    ...(idleRetentionMinutes === undefined ? {} : { idleRetentionMinutes }),
+    ...(maxWorkspaces === undefined ? {} : { maxWorkspaces }),
   };
 }
 
@@ -204,60 +523,87 @@ export class UnixSocketServer implements IpcServerPort {
   readonly socketPath: string;
 
   private readonly maxLineBytes: number;
+  private readonly onWorkspaceDisplayConfigOption:
+    | ((config: { readonly idleRetentionMinutes?: number; readonly maxWorkspaces?: number }) => void)
+    | undefined;
+  private readonly onClearCompletedWorkspacesOption: (() => void) | undefined;
+  private readonly onRuntimeGuardrailConfigOption: ((enabled: boolean) => void) | undefined;
+  private readonly onDangerousCommandGuardConfigOption: ((enabled: boolean) => void) | undefined;
   private readonly clients = new Set<ClientState>();
-  /** requestId → 发起该交互请求的连接（等待期间断开要能反查并清理幽灵卡）。 */
-  private readonly interactionRequesters = new Map<string, ClientState>();
+  /** requestId → 发起该交互请求的连接与唯一令牌（等待期间断开或被覆盖时精确清理）。 */
+  private readonly interactionRequesters = new Map<string, PendingInteractionRequester>();
   private server: Server | null = null;
   private handlers: IpcServerHandlers | null = null;
   private started = false;
+  private starting = false;
+  private stopping = false;
+  private listeningSocketIdentity: SocketFileIdentity | undefined;
 
   constructor(options?: UnixSocketServerOptions) {
     this.socketPath = options?.socketPath ?? defaultSocketPath();
     const maxLineBytes = options?.maxLineBytes ?? DEFAULT_MAX_LINE_BYTES;
     this.maxLineBytes = maxLineBytes > 0 ? maxLineBytes : DEFAULT_MAX_LINE_BYTES;
+    this.onWorkspaceDisplayConfigOption = options?.onWorkspaceDisplayConfig;
+    this.onClearCompletedWorkspacesOption = options?.onClearCompletedWorkspaces;
+    this.onRuntimeGuardrailConfigOption = options?.onRuntimeGuardrailConfig;
+    this.onDangerousCommandGuardConfigOption = options?.onDangerousCommandGuardConfig;
   }
 
   async start(handlers: IpcServerHandlers): Promise<void> {
-    if (this.started) {
+    if (this.started || this.starting) {
       throw new Error(`Unix Socket 服务端已启动（${this.socketPath}），禁止重复 start`);
     }
+    this.starting = true;
+    this.stopping = false;
     this.handlers = handlers;
 
-    if (!isWindowsPipePath(this.socketPath)) {
-      await this.prepareSocketPath();
-    }
-
-    const server = createServer((socket) => this.handleConnection(socket));
-    this.server = server;
-    // listen 之后仍需一个常驻 error 监听，避免运行时错误变成未捕获异常。
-    server.on('error', () => {
-      /* 已通过 start() 的 Promise 上报首错；后续错误不打断既有连接 */
-    });
-
-    await new Promise<void>((resolve, reject) => {
-      const onError = (error: Error): void => {
-        server.removeListener('listening', onListening);
-        reject(error);
-      };
-      const onListening = (): void => {
-        server.removeListener('error', onError);
-        resolve();
-      };
-      server.once('error', onError);
-      server.once('listening', onListening);
-      server.listen(this.socketPath);
-    });
-
-    if (!isWindowsPipePath(this.socketPath)) {
-      // 仅当前用户可读写；失败不致命（某些容器/文件系统不支持 chmod）。
-      try {
-        chmodSync(this.socketPath, 0o600);
-      } catch {
-        /* 忽略：权限加固属于尽力而为 */
+    try {
+      if (!isWindowsPipePath(this.socketPath)) {
+        await this.prepareSocketPath();
       }
-    }
 
-    this.started = true;
+      const server = createServer((socket) => this.handleConnection(socket));
+      this.server = server;
+      // listen 之后仍需一个常驻 error 监听，避免运行时错误变成未捕获异常。
+      server.on('error', () => {
+        /* 已通过 start() 的 Promise 上报首错；后续错误不打断既有连接 */
+      });
+
+      await new Promise<void>((resolve, reject) => {
+        const onError = (error: Error): void => {
+          server.removeListener('listening', onListening);
+          reject(error);
+        };
+        const onListening = (): void => {
+          server.removeListener('error', onError);
+          resolve();
+        };
+        server.once('error', onError);
+        server.once('listening', onListening);
+        server.listen(this.socketPath);
+      });
+
+      if (!isWindowsPipePath(this.socketPath)) {
+        // 仅当前用户可读写；失败不致命（某些容器/文件系统不支持 chmod）。
+        try {
+          chmodSync(this.socketPath, 0o600);
+        } catch {
+          /* 忽略：权限加固属于尽力而为 */
+        }
+        this.listeningSocketIdentity = this.readSocketIdentity();
+      } else {
+        this.listeningSocketIdentity = undefined;
+      }
+
+      this.started = true;
+    } catch (error) {
+      this.server = null;
+      this.handlers = null;
+      this.listeningSocketIdentity = undefined;
+      throw error;
+    } finally {
+      this.starting = false;
+    }
   }
 
   broadcast(message: IpcServerMessage): void {
@@ -276,6 +622,7 @@ export class UnixSocketServer implements IpcServerPort {
   }
 
   async stop(): Promise<void> {
+    this.stopping = true;
     // 交互请求的 Promise 链要多跳微任务才落定（daemon resolve -> handler promise -> settle 写回），
     // 所以先让已决的请求把 `interaction_result` 写回 socket，再处理真正还挂着的。
     await this.settleMicrotasks();
@@ -287,6 +634,8 @@ export class UnixSocketServer implements IpcServerPort {
     }
     this.clients.clear();
 
+    const expectedIdentity = this.listeningSocketIdentity;
+    this.listeningSocketIdentity = undefined;
     const server = this.server;
     this.server = null;
     this.started = false;
@@ -303,13 +652,9 @@ export class UnixSocketServer implements IpcServerPort {
     }
 
     if (!isWindowsPipePath(this.socketPath)) {
-      try {
-        const stats = lstatSync(this.socketPath);
-        if (stats.isSocket()) unlinkSync(this.socketPath);
-      } catch {
-        /* 文件已不存在或无权删除：忽略 */
-      }
+      this.unlinkSocketIfMatches(expectedIdentity);
     }
+    this.stopping = false;
   }
 
   getSubscriberCount(): number {
@@ -323,6 +668,32 @@ export class UnixSocketServer implements IpcServerPort {
   // --------------------------------------------------------------------------
   // 启动前清理陈旧 socket 文件
   // --------------------------------------------------------------------------
+
+  private readSocketIdentity(): SocketFileIdentity | undefined {
+    try {
+      const stats = lstatSync(this.socketPath);
+      if (!stats.isSocket()) return undefined;
+      return { dev: stats.dev, ino: stats.ino };
+    } catch {
+      return undefined;
+    }
+  }
+
+  private unlinkSocketIfMatches(expected: SocketFileIdentity | undefined): void {
+    try {
+      const current = lstatSync(this.socketPath);
+      if (!current.isSocket()) return;
+      if (
+        expected !== undefined &&
+        (current.dev !== expected.dev || current.ino !== expected.ino)
+      ) {
+        return;
+      }
+      unlinkSync(this.socketPath);
+    } catch {
+      /* 文件已不存在或无权删除：忽略 */
+    }
+  }
 
   private async prepareSocketPath(): Promise<void> {
     let stats;
@@ -346,19 +717,16 @@ export class UnixSocketServer implements IpcServerPort {
       return;
     }
 
+    const staleIdentity: SocketFileIdentity = { dev: stats.dev, ino: stats.ino };
     const alive = await probeSocketAlive(this.socketPath);
     if (alive) {
       throw new Error(
-        `Unix Socket 已被占用（${this.socketPath}）：已有 AgentPulse Daemon 在运行`,
+        `Unix Socket 已被占用（${this.socketPath}）：已有 Vigil Daemon 在运行`,
       );
     }
 
-    // 陈旧死 socket 文件：安全 unlink 后重新 listen。
-    try {
-      unlinkSync(this.socketPath);
-    } catch {
-      /* 清理失败则由 listen 报出真实错误 */
-    }
+    // probeSocketAlive 期间若有新实例重建了同路径 socket，(dev, ino) 会变化；仅清理确认未变的死文件。
+    this.unlinkSocketIfMatches(staleIdentity);
   }
 
   // --------------------------------------------------------------------------
@@ -366,6 +734,14 @@ export class UnixSocketServer implements IpcServerPort {
   // --------------------------------------------------------------------------
 
   private handleConnection(socket: Socket): void {
+    if (this.stopping) {
+      try {
+        socket.destroy();
+      } catch {
+        /* 忽略 */
+      }
+      return;
+    }
     const state: ClientState = {
       socket,
       buffer: Buffer.alloc(0),
@@ -384,11 +760,12 @@ export class UnixSocketServer implements IpcServerPort {
     if (state.closed) return;
     state.closed = true;
     state.subscribed = false;
+    state.buffer = Buffer.alloc(0);
     this.clients.delete(state);
     // 请求方在等待期间断开：通知 Daemon 把该请求 resolve 成 fallback_native，
     // 否则灵动岛会永远挂着一张没人能回答的确认卡。
     for (const [requestId, requester] of [...this.interactionRequesters]) {
-      if (requester !== state) continue;
+      if (requester.state !== state) continue;
       this.interactionRequesters.delete(requestId);
       this.notifyInteractionCleanup(requestId, 'requester_disconnected');
     }
@@ -406,7 +783,16 @@ export class UnixSocketServer implements IpcServerPort {
   // --------------------------------------------------------------------------
 
   private consume(state: ClientState, chunk: Buffer): void {
-    if (state.closed) return;
+    if (state.closed || this.stopping) return;
+
+    const firstNewline = chunk.indexOf(0x0a);
+    if (
+      (firstNewline === -1 && state.buffer.length + chunk.length > this.maxLineBytes) ||
+      (firstNewline !== -1 && state.buffer.length + firstNewline > this.maxLineBytes)
+    ) {
+      this.failConnection(state, `单行 NDJSON 超过上限 ${this.maxLineBytes} 字节`);
+      return;
+    }
 
     state.buffer =
       state.buffer.length === 0 ? chunk : Buffer.concat([state.buffer, chunk]);
@@ -452,7 +838,7 @@ export class UnixSocketServer implements IpcServerPort {
       return;
     }
 
-    if (typeof parsed !== 'object' || parsed === null) {
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
       this.write(state, {
         type: 'error',
         message: 'NDJSON 行必须是 JSON 对象',
@@ -476,6 +862,7 @@ export class UnixSocketServer implements IpcServerPort {
       case 'subscribe':
         state.subscribed = true;
         this.replySnapshot(state);
+        this.handlers?.onClientSubscribed?.();
         return;
       case 'get_snapshot':
         this.replySnapshot(state);
@@ -498,6 +885,51 @@ export class UnixSocketServer implements IpcServerPort {
       case 'asset_decision':
         this.handleAssetDecision(state, message);
         return;
+      case 'asset_ai_review':
+        this.handleAssetAiReview(state, message);
+        return;
+      case 'asset_ai_refine':
+        this.handleAssetAiRefine(state, message);
+        return;
+      case 'source_control':
+        this.handleSourceControl(state, message);
+        return;
+      case 'client_focus_state':
+        this.handleClientFocusState(state, message);
+        return;
+      case 'harness_workshop_refresh':
+        this.handleHarnessWorkshopRefresh(state, message);
+        return;
+      case 'cost_audit_refresh':
+        this.handleCostAuditRefresh(state, message);
+        return;
+      case 'workspace_display_config':
+        this.handleWorkspaceDisplayConfig(state, message);
+        return;
+      case 'clear_completed_workspaces':
+        this.handleClearCompletedWorkspaces(state);
+        return;
+      case 'runtime_guardrail_config':
+        this.handleRuntimeGuardrailConfig(state, message);
+        return;
+      case 'managed_artifacts_refresh':
+        this.handleManagedArtifactsRefresh(state);
+        return;
+      case 'managed_artifacts_uninstall':
+        this.handleManagedArtifactsUninstall(state, message);
+        return;
+      case 'managed_artifacts_migrate':
+        this.handleManagedArtifactsMigrate(state);
+        return;
+      case 'llm_config_refresh':
+        this.handleLlmConfigRefresh(state);
+        return;
+      case 'llm_config_save':
+        this.handleLlmConfigSave(state, message);
+        return;
+      case 'llm_config_test':
+        this.handleLlmConfigTest(state, message);
+        return;
       default:
         this.write(state, {
           type: 'error',
@@ -516,21 +948,28 @@ export class UnixSocketServer implements IpcServerPort {
     const workspaces = this.handlers?.getWorkspaces?.();
     const notch = this.handlers?.getNotch?.();
     const llmUsage = this.handlers?.getUsageSummary?.();
-    const pendingInteractions = this.handlers?.getPendingInteractions?.();
+    const pendingInteractions = this.handlers?.getPendingInteractions?.() ?? [];
     const assetCandidates = this.handlers?.getAssetCandidates?.();
+    const agentSources = this.handlers?.getAgentSources?.();
+    const harnessWorkshop = this.handlers?.getHarnessWorkshop?.();
+    const costAuditSnapshot = this.handlers?.getCostAuditSnapshot?.();
+    const managedArtifacts = this.handlers?.getManagedArtifacts?.();
+    const llmConfig = this.handlers?.getLlmConfig?.();
     this.write(state, {
       type: 'snapshot',
       sessions,
       ...(workspaces === undefined ? {} : { workspaces }),
       ...(notch === undefined ? {} : { notch }),
       ...(llmUsage === undefined ? {} : { llmUsage }),
-      // 新连上来的 UI 必须能重建未处理的确认卡（空数组与缺字段等价，省略保持协议精简）。
-      ...(pendingInteractions === undefined || pendingInteractions.length === 0
-        ? {}
-        : { pendingInteractions }),
+      // 始终显式下发 pendingInteractions（含空数组 []），保证客户端重连后能权威同步清空幽灵确认卡。
+      pendingInteractions,
       ...(assetCandidates === undefined || assetCandidates.length === 0
         ? {}
         : { assetCandidates }),
+      ...(agentSources === undefined ? {} : { agentSources }),
+      ...(harnessWorkshop === undefined ? {} : { harnessWorkshop }),
+      ...(managedArtifacts === undefined ? {} : { managedArtifacts }),
+      ...(llmConfig === undefined ? {} : { llmConfig }),
       ts: Date.now(),
     });
     if (assetCandidates !== undefined) {
@@ -538,6 +977,12 @@ export class UnixSocketServer implements IpcServerPort {
         type: 'asset_candidates_update',
         assetCandidates,
         ts: Date.now(),
+      });
+    }
+    if (costAuditSnapshot !== undefined) {
+      this.write(state, {
+        type: 'cost_audit_snapshot',
+        snapshot: costAuditSnapshot,
       });
     }
   }
@@ -569,11 +1014,12 @@ export class UnixSocketServer implements IpcServerPort {
     }
 
     try {
-      handlers.onBeacon(event);
+      const runtimeHint = handlers.onBeacon(event);
       this.write(state, {
         type: 'ack',
         requestType: 'beacon',
         ok: true,
+        ...(runtimeHint === undefined ? {} : { runtimeHint }),
         ts: Date.now(),
       });
     } catch (error) {
@@ -696,9 +1142,31 @@ export class UnixSocketServer implements IpcServerPort {
       return;
     }
 
-    // 单播回执：请求 socket 已关就丢掉，绝不写回幽灵连接。
+    if (state.closed || this.stopping) {
+      return;
+    }
+
+    const token = Symbol(request.requestId);
+    const previousRequester = this.interactionRequesters.get(request.requestId);
+    if (previousRequester !== undefined) {
+      this.interactionRequesters.delete(request.requestId);
+      if (!previousRequester.state.closed) {
+        this.write(previousRequester.state, {
+          type: 'interaction_result',
+          response: {
+            requestId: request.requestId,
+            action: 'fallback_native',
+            reason: 'superseded',
+          },
+          ts: Date.now(),
+        });
+      }
+    }
+
+    // 单播回执：请求 socket 已关或已被新请求覆盖就丢掉，绝不写回幽灵连接。
     const settle = (response: InteractionResponse): void => {
-      if (this.interactionRequesters.get(request.requestId) !== state) return;
+      const current = this.interactionRequesters.get(request.requestId);
+      if (current === undefined || current.token !== token) return;
       this.interactionRequesters.delete(request.requestId);
       if (state.closed) return;
       this.write(state, { type: 'interaction_result', response, ts: Date.now() });
@@ -722,7 +1190,7 @@ export class UnixSocketServer implements IpcServerPort {
     }
 
     const hasSubscribers = this.hasSubscriberOtherThan(state);
-    this.interactionRequesters.set(request.requestId, state);
+    this.interactionRequesters.set(request.requestId, { token, state });
     void Promise.resolve()
       .then(() => handler(request, { hasSubscribers }))
       .then(
@@ -778,7 +1246,7 @@ export class UnixSocketServer implements IpcServerPort {
     if (decision === null) {
       this.write(state, {
         type: 'error',
-        message: 'asset_decision 缺少必要字段（candidateId / action）',
+        message: 'asset_decision 缺少必要字段或参数非法（candidateId / action / dismissReason / overrideDraft）',
         ts: Date.now(),
       });
       return;
@@ -819,6 +1287,796 @@ export class UnixSocketServer implements IpcServerPort {
           requestType: 'asset_decision',
           ok: false,
           detail: (error as Error).message,
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleAssetAiReview(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'asset_ai_review' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const candidateId = nonEmptyString(raw.candidateId);
+    if (candidateId === undefined) {
+      this.write(state, {
+        type: 'error',
+        message: 'asset_ai_review 缺少必要字段（candidateId）',
+        ts: Date.now(),
+      });
+      return;
+    }
+    if (raw.force !== undefined && typeof raw.force !== 'boolean') {
+      this.write(state, {
+        type: 'error',
+        message: 'asset_ai_review 参数 force 非法（必须为布尔值）',
+        ts: Date.now(),
+      });
+      return;
+    }
+    const force = raw.force;
+
+    const handler = this.handlers?.onAssetAiReview;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'asset_ai_review',
+        ok: false,
+        detail: 'AI 资产复核处理器未注册',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler({ candidateId, ...(force === undefined ? {} : { force }) }))
+      .then((result) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'asset_ai_review',
+          ok: result.ok,
+          ...(result.error === undefined ? {} : { detail: result.error }),
+          ts: Date.now(),
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'asset_ai_review',
+          ok: false,
+          detail: (error as Error).message,
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleAssetAiRefine(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'asset_ai_refine' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const candidateId = nonEmptyString(raw.candidateId);
+    if (candidateId === undefined) {
+      this.write(state, {
+        type: 'error',
+        message: 'asset_ai_refine 缺少必要字段（candidateId）',
+        ts: Date.now(),
+      });
+      return;
+    }
+    const instruction = nonEmptyString(raw.instruction);
+    if (instruction === undefined) {
+      this.write(state, {
+        type: 'error',
+        message: 'asset_ai_refine 缺少必要字段（instruction）',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    let currentTitle: string | undefined;
+    if (raw.currentTitle !== undefined) {
+      if (typeof raw.currentTitle !== 'string') {
+        this.write(state, {
+          type: 'error',
+          message: 'asset_ai_refine 参数 currentTitle 非法',
+          ts: Date.now(),
+        });
+        return;
+      }
+      currentTitle = nonEmptyString(raw.currentTitle);
+    }
+
+    let currentDraft: string | undefined;
+    if (raw.currentDraft !== undefined) {
+      if (typeof raw.currentDraft !== 'string') {
+        this.write(state, {
+          type: 'error',
+          message: 'asset_ai_refine 参数 currentDraft 非法',
+          ts: Date.now(),
+        });
+        return;
+      }
+      if (raw.currentDraft.trim().length > 0) {
+        currentDraft = raw.currentDraft;
+      }
+    }
+
+    let currentExportKind: AssetExportKind | undefined;
+    if (raw.currentExportKind !== undefined) {
+      const kind = nonEmptyString(raw.currentExportKind);
+      if (kind === undefined || !ASSET_EXPORT_KINDS.has(kind)) {
+        this.write(state, {
+          type: 'error',
+          message: 'asset_ai_refine 参数 currentExportKind 非法',
+          ts: Date.now(),
+        });
+        return;
+      }
+      currentExportKind = kind as AssetExportKind;
+    }
+
+    const handler = this.handlers?.onAssetAiRefine;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'asset_ai_refine',
+        ok: false,
+        detail: 'AI 资产精修处理器未注册',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() =>
+        handler({
+          candidateId,
+          instruction,
+          ...(currentTitle === undefined ? {} : { currentTitle }),
+          ...(currentDraft === undefined ? {} : { currentDraft }),
+          ...(currentExportKind === undefined ? {} : { currentExportKind }),
+        }),
+      )
+      .then((result) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'asset_ai_refine',
+          ok: result.ok,
+          ...(result.error === undefined ? {} : { detail: result.error }),
+          ts: Date.now(),
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'asset_ai_refine',
+          ok: false,
+          detail: (error as Error).message,
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleSourceControl(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'source_control' }>,
+  ): void {
+    const control = normalizeSourceControlAction(message.control);
+    if (control === null) {
+      this.write(state, {
+        type: 'error',
+        message: 'source_control 缺少必要字段或参数非法（sourceId / op）',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const handler = this.handlers?.onSourceControl;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'source_control',
+        ok: false,
+        detail: '数据源控制处理器未注册',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler(control))
+      .then((result) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'source_control',
+          ok: result.ok,
+          ...(result.message === undefined ? {} : { detail: result.message }),
+          ts: Date.now(),
+        });
+        const agentSources: readonly AgentSourceStatus[] =
+          this.handlers?.getAgentSources?.() ?? [];
+        this.broadcast({
+          type: 'agent_sources_update',
+          agentSources,
+          lastResult: result,
+          ts: Date.now(),
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'source_control',
+          ok: false,
+          detail: (error as Error).message,
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleClientFocusState(
+    _state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'client_focus_state' }>,
+  ): void {
+    const normalized = normalizeClientFocusState(message.state);
+    if (normalized === null) return;
+    try {
+      this.handlers?.onClientFocusState?.(normalized);
+    } catch {
+      /* 聚焦上报为尽力而为，不打断连接 */
+    }
+  }
+
+  private handleHarnessWorkshopRefresh(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'harness_workshop_refresh' }>,
+  ): void {
+    const handler = this.handlers?.onHarnessWorkshopRefresh;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'harness_workshop_refresh',
+        ok: false,
+        detail: '能效工坊体检服务未启用',
+        ts: Date.now(),
+      });
+      return;
+    }
+    const rawDays = (message as { days?: unknown }).days;
+    const days = typeof rawDays === 'number' && Number.isFinite(rawDays) && rawDays > 0 ? Math.floor(rawDays) : undefined;
+    void Promise.resolve()
+      .then(() => handler(days === undefined ? {} : { days }))
+      .then(() => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'harness_workshop_refresh',
+          ok: true,
+          ts: Date.now(),
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'harness_workshop_refresh',
+          ok: false,
+          detail: (error as Error).message,
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleCostAuditRefresh(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'cost_audit_refresh' }>,
+  ): void {
+    const handler = this.handlers?.onCostAuditRefresh;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'cost_audit_refresh',
+        ok: false,
+        detail: '耗能解剖体检服务未启用',
+        ts: Date.now(),
+      });
+      return;
+    }
+    const raw = message as unknown as Record<string, unknown>;
+    const days =
+      typeof raw.days === 'number' && Number.isFinite(raw.days) && raw.days > 0
+        ? Math.floor(raw.days)
+        : undefined;
+    const sync = typeof raw.sync === 'boolean' ? raw.sync : undefined;
+    void Promise.resolve()
+      .then(() => handler(days, sync))
+      .then(() => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'cost_audit_refresh',
+          ok: true,
+          ts: Date.now(),
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'cost_audit_refresh',
+          ok: false,
+          detail: (error as Error).message,
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleWorkspaceDisplayConfig(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'workspace_display_config' }>,
+  ): void {
+    const handler =
+      this.handlers?.onWorkspaceDisplayConfig ?? this.onWorkspaceDisplayConfigOption;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'workspace_display_config',
+        ok: false,
+        detail: '工作区展示配置处理器未启用',
+        ts: Date.now(),
+      });
+      return;
+    }
+    const config = normalizeWorkspaceDisplayConfig(message);
+    try {
+      handler(config);
+      this.write(state, {
+        type: 'ack',
+        requestType: 'workspace_display_config',
+        ok: true,
+        ts: Date.now(),
+      });
+    } catch (error: unknown) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'workspace_display_config',
+        ok: false,
+        detail: (error as Error).message,
+        ts: Date.now(),
+      });
+    }
+  }
+
+  private handleClearCompletedWorkspaces(state: ClientState): void {
+    const handler =
+      this.handlers?.onClearCompletedWorkspaces ?? this.onClearCompletedWorkspacesOption;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'clear_completed_workspaces',
+        ok: false,
+        detail: '清理已完成工作区处理器未启用',
+        ts: Date.now(),
+      });
+      return;
+    }
+    try {
+      handler();
+      this.write(state, {
+        type: 'ack',
+        requestType: 'clear_completed_workspaces',
+        ok: true,
+        ts: Date.now(),
+      });
+    } catch (error: unknown) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'clear_completed_workspaces',
+        ok: false,
+        detail: (error as Error).message,
+        ts: Date.now(),
+      });
+    }
+  }
+
+  private handleRuntimeGuardrailConfig(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'runtime_guardrail_config' }>,
+  ): void {
+    const rawEnabled = (message as { enabled?: unknown }).enabled;
+    const rawDangerous = (message as { dangerousCommandGuardEnabled?: unknown })
+      .dangerousCommandGuardEnabled;
+
+    if (rawEnabled !== undefined && typeof rawEnabled !== 'boolean') {
+      this.write(state, {
+        type: 'error',
+        message: 'runtime_guardrail_config 缺少布尔型 enabled 字段',
+        ts: Date.now(),
+      });
+      return;
+    }
+    if (rawDangerous !== undefined && typeof rawDangerous !== 'boolean') {
+      this.write(state, {
+        type: 'error',
+        message: 'runtime_guardrail_config 的 dangerousCommandGuardEnabled 必须为布尔值',
+        ts: Date.now(),
+      });
+      return;
+    }
+    if (rawEnabled === undefined && rawDangerous === undefined) {
+      this.write(state, {
+        type: 'error',
+        message: 'runtime_guardrail_config 缺少布尔型 enabled 字段',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const runtimeHandler =
+      this.handlers?.onRuntimeGuardrailConfig ?? this.onRuntimeGuardrailConfigOption;
+    const dangerousHandler =
+      this.handlers?.onDangerousCommandGuardConfig ?? this.onDangerousCommandGuardConfigOption;
+
+    if (rawEnabled !== undefined && runtimeHandler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'runtime_guardrail_config',
+        ok: false,
+        detail: '运行时护栏提示配置处理器未启用',
+        ts: Date.now(),
+      });
+      return;
+    }
+    if (rawDangerous !== undefined && dangerousHandler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'runtime_guardrail_config',
+        ok: false,
+        detail: '高危终端命令拦截配置处理器未启用',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    try {
+      if (rawEnabled !== undefined) {
+        runtimeHandler?.(rawEnabled);
+      }
+      if (rawDangerous !== undefined) {
+        dangerousHandler?.(rawDangerous);
+      }
+      this.write(state, {
+        type: 'ack',
+        requestType: 'runtime_guardrail_config',
+        ok: true,
+        ts: Date.now(),
+      });
+    } catch (error: unknown) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'runtime_guardrail_config',
+        ok: false,
+        detail: (error as Error).message,
+        ts: Date.now(),
+      });
+    }
+  }
+
+  private handleManagedArtifactsRefresh(state: ClientState): void {
+    const handler = this.handlers?.onManagedArtifactsRefresh;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'managed_artifacts_refresh',
+        ok: false,
+        detail: '托管产出物盘点服务未启用',
+        ts: Date.now(),
+      });
+      return;
+    }
+    void Promise.resolve()
+      .then(() => handler())
+      .then(() => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'managed_artifacts_refresh',
+          ok: true,
+          ts: Date.now(),
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'managed_artifacts_refresh',
+          ok: false,
+          detail: (error as Error).message,
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleManagedArtifactsUninstall(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'managed_artifacts_uninstall' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    let artifactId: string | undefined;
+    if (raw.artifactId !== undefined) {
+      artifactId = nonEmptyString(raw.artifactId);
+      if (artifactId === undefined) {
+        this.write(state, {
+          type: 'error',
+          message: 'managed_artifacts_uninstall 参数 artifactId 非法',
+          ts: Date.now(),
+        });
+        return;
+      }
+    }
+
+    let category: ManagedArtifactCategory | undefined;
+    if (raw.category !== undefined) {
+      const cat = nonEmptyString(raw.category);
+      if (cat === undefined || !MANAGED_ARTIFACT_CATEGORIES.has(cat)) {
+        this.write(state, {
+          type: 'error',
+          message: 'managed_artifacts_uninstall 参数 category 非法',
+          ts: Date.now(),
+        });
+        return;
+      }
+      category = cat as ManagedArtifactCategory;
+    }
+
+    let mode: ArtifactUninstallMode | undefined;
+    if (raw.mode !== undefined) {
+      const m = nonEmptyString(raw.mode);
+      if (m === undefined || !ARTIFACT_UNINSTALL_MODES.has(m)) {
+        this.write(state, {
+          type: 'error',
+          message: 'managed_artifacts_uninstall 参数 mode 非法（仅支持 external_only | purge_local_data）',
+          ts: Date.now(),
+        });
+        return;
+      }
+      mode = m as ArtifactUninstallMode;
+    }
+
+    const handler = this.handlers?.onManagedArtifactsUninstall;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'managed_artifacts_uninstall',
+        ok: false,
+        detail: '托管产出物卸载处理器未启用',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() =>
+        handler({
+          ...(artifactId === undefined ? {} : { artifactId }),
+          ...(category === undefined ? {} : { category }),
+          ...(mode === undefined ? {} : { mode }),
+        }),
+      )
+      .then((result) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'managed_artifacts_uninstall',
+          ok: result.ok,
+          detail: result.message,
+          ts: Date.now(),
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'managed_artifacts_uninstall',
+          ok: false,
+          detail: (error as Error).message,
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleManagedArtifactsMigrate(state: ClientState): void {
+    const handler = this.handlers?.onManagedArtifactsMigrate;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'managed_artifacts_migrate',
+        ok: false,
+        detail: '历史规则迁移处理器未启用',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler())
+      .then((result) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'managed_artifacts_migrate',
+          ok: result.ok,
+          detail: result.message,
+          ts: Date.now(),
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'managed_artifacts_migrate',
+          ok: false,
+          detail: (error as Error).message,
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleLlmConfigRefresh(state: ClientState): void {
+    const handler = this.handlers?.onLlmConfigRefresh;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'llm_config_refresh',
+        ok: false,
+        detail: '模型配置服务未启用',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler())
+      .then((snapshot) => {
+        const ts = Date.now();
+        this.write(state, {
+          type: 'llm_config_snapshot',
+          snapshot,
+          ts,
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'llm_config_refresh',
+          ok: false,
+          detail: error instanceof Error ? error.message : String(error),
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleLlmConfigSave(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'llm_config_save' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const requestId = nonEmptyString(raw.requestId);
+    if (requestId === undefined) {
+      this.write(state, {
+        type: 'error',
+        message: 'llm_config_save 缺少必要字段（requestId）',
+        ts: Date.now(),
+      });
+      return;
+    }
+    if (!isPlainObject(raw.config)) {
+      this.write(state, {
+        type: 'llm_config_save_result',
+        requestId,
+        result: { ok: false, message: 'llm_config_save 缺少有效的 config 对象' },
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const handler = this.handlers?.onLlmConfigSave;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'llm_config_save_result',
+        requestId,
+        result: { ok: false, message: '模型配置保存处理器未启用' },
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const config = raw.config as unknown as LlmConfigSaveRequest;
+    void Promise.resolve()
+      .then(() => handler(config))
+      .then((result) => {
+        const ts = Date.now();
+        this.write(state, {
+          type: 'llm_config_save_result',
+          requestId,
+          result,
+          ts,
+        });
+        if (result.ok && result.snapshot !== undefined) {
+          this.broadcast({
+            type: 'llm_config_snapshot',
+            snapshot: result.snapshot,
+            ts,
+          });
+        }
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'llm_config_save_result',
+          requestId,
+          result: {
+            ok: false,
+            message: error instanceof Error ? error.message : String(error),
+          },
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleLlmConfigTest(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'llm_config_test' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const requestId = nonEmptyString(raw.requestId);
+    if (requestId === undefined) {
+      this.write(state, {
+        type: 'error',
+        message: 'llm_config_test 缺少必要字段（requestId）',
+        ts: Date.now(),
+      });
+      return;
+    }
+    if (!isPlainObject(raw.target)) {
+      this.write(state, {
+        type: 'llm_config_test_result',
+        requestId,
+        result: {
+          ok: false,
+          latencyMs: 0,
+          errorMessage: 'llm_config_test 缺少有效的 target 对象',
+        },
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const handler = this.handlers?.onLlmConfigTest;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'llm_config_test_result',
+        requestId,
+        result: {
+          ok: false,
+          latencyMs: 0,
+          errorMessage: '模型连通性测试处理器未启用',
+        },
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const target = raw.target as unknown as LlmConfigTestRequest;
+    const startedAt = Date.now();
+    void Promise.resolve()
+      .then(() => handler(target))
+      .then((result) => {
+        this.write(state, {
+          type: 'llm_config_test_result',
+          requestId,
+          result,
+          ts: Date.now(),
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'llm_config_test_result',
+          requestId,
+          result: {
+            ok: false,
+            latencyMs: Math.max(0, Date.now() - startedAt),
+            errorMessage: error instanceof Error ? error.message : String(error),
+          },
           ts: Date.now(),
         });
       });

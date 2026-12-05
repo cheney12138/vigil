@@ -2,9 +2,12 @@
 /**
  * SmartFlow CLI（Phase 1：sync / search / stats / mine / inspect）
  */
-import { mkdirSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
+  AuditHarnessEfficacy,
+  auditTaskCost,
   BuildFeatureBrief,
   DistillInteractions,
   GetStats,
@@ -13,21 +16,28 @@ import {
   SearchTraces,
   SyncTraces,
   SynthesizeAssets,
+  normalizeAdoptionAgent,
   type ActiveAssetTier,
   type AgentKind,
+  type HarnessAdoptionAction,
+  type HarnessAdoptionEvent,
   type HeuristicTag,
   type MinedCandidate,
+  type TraceSource,
 } from "@smartflow/core";
 import {
   AntigravityTraceSource,
   ClaudeTraceSource,
   CodexTraceSource,
+  CopilotTraceSource,
+  DshTraceSource,
   FsExistingAssetsReader,
   OpenAiAnnotator,
   OpenAiSynthesizer,
   PREFERRED_SYNTHESIS_MODELS,
   PiTraceSource,
   SqliteTraceStore,
+  WorkBuddyTraceSource,
   loadSmartFlowConfig,
   resolveDbPath,
   resolveLlmConfig,
@@ -67,7 +77,11 @@ function parseArgv(argv: string[]): ParsedArgs {
           key !== "refresh" &&
           key !== "dry-run" &&
           key !== "save" &&
-          key !== "summary"
+          key !== "summary" &&
+          key !== "ab" &&
+          key !== "disable" &&
+          key !== "list" &&
+          key !== "sync"
         ) {
           flags[key] = next;
           i++;
@@ -119,12 +133,94 @@ function formatCandidateSummary(c: MinedCandidate): string {
   return truncate(String(p.userText ?? ""), 90);
 }
 
+function fmtDurationMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "0ms";
+  if (ms >= 60_000) return `${(ms / 60_000).toFixed(1)}m`;
+  if (ms >= 1_000) return `${(ms / 1_000).toFixed(1)}s`;
+  return `${Math.round(ms)}ms`;
+}
+
+function fmtPctCell(rate: number): string {
+  return `${Math.round(rate * 100)}%`;
+}
+
+function fmtTokens(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return "-";
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M tok`;
+  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}k tok`;
+  return `${Math.round(tokens)} tok`;
+}
+
+function fmtPpDelta(delta: number | null): string {
+  if (delta == null) return "N/A";
+  const pp = delta * 100;
+  return `${pp >= 0 ? "+" : ""}${pp.toFixed(1)}pp`;
+}
+
+function fmtRatioDelta(ratio: number | null): string {
+  if (ratio == null) return "N/A";
+  const pct = ratio * 100;
+  return `${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%`;
+}
+
+function displayWidth(s: string): number {
+  let w = 0;
+  for (const ch of s) {
+    const code = ch.codePointAt(0) ?? 0;
+    const isWide =
+      (code >= 0x4e00 && code <= 0x9fff) ||
+      (code >= 0x3400 && code <= 0x4dbf) ||
+      (code >= 0xf900 && code <= 0xfaff) ||
+      (code >= 0xff00 && code <= 0xffef);
+    w += isWide ? 2 : 1;
+  }
+  return w;
+}
+
+function padDisplay(s: string, width: number, align: "left" | "right" = "left"): string {
+  const gap = Math.max(0, width - displayWidth(s));
+  return align === "right" ? `${" ".repeat(gap)}${s}` : `${s}${" ".repeat(gap)}`;
+}
+
+const VALID_AGENTS = new Set<AgentKind>([
+  "pi",
+  "multica",
+  "claude",
+  "codex",
+  "antigravity",
+  "workbuddy",
+  "dsh",
+  "copilot",
+]);
+const VALID_ADOPTION_AGENTS = new Set([
+  "pi",
+  "claude",
+  "codex",
+  "workbuddy",
+  "antigravity",
+  "multica",
+  "dsh",
+  "copilot",
+]);
+
+export function createDefaultSources(): TraceSource[] {
+  return [
+    new PiTraceSource(),
+    new ClaudeTraceSource(),
+    new CodexTraceSource(),
+    new AntigravityTraceSource(),
+    new WorkBuddyTraceSource(),
+    new DshTraceSource(),
+    new CopilotTraceSource(),
+  ];
+}
+
 function printUsage(): void {
   console.log(`SmartFlow CLI (Phase 1)
 
 Usage:
-  sf sync [--days 30 | --all] [--agent pi|multica|claude|codex|antigravity] [--rebuild] [--db <path>]
-  sf search "<query>" [--ok] [--err] [--agent pi|multica|claude|codex|antigravity] [--project <key>] [--limit 20] [--db <path>]
+  sf sync [--days 30 | --all] [--agent pi|multica|claude|codex|antigravity|workbuddy|dsh|copilot] [--rebuild] [--db <path>]
+  sf search "<query>" [--ok] [--err] [--agent pi|multica|claude|codex|antigravity|workbuddy|dsh|copilot] [--project <key>] [--limit 20] [--db <path>]
   sf stats [--days 30 | --all] [--raw-errors] [--db <path>]
   sf mine [--project <key>] [--top 15] [--pool] [--show-corrections] [--db <path>]
   sf inspect <signal_id> [--db <path>]
@@ -132,6 +228,9 @@ Usage:
   sf distill [--project <key>] [--days 30] [--max-episodes 60] [--refresh] [--dry-run] [--db <path>]
   sf brief [--project <key>] [--feature <keyword>] [--days 14] [--max-episodes 60] [--out <file.md>] [--save] [--refresh] [--db <path>]
   sf synthesize [--days 30] [--max-episodes 240] [--out <file.md>] [--refresh] [--db <path>]
+  sf harness-audit [--days 30 | --all] [--project <key>] [--agent <kind>] [--min-samples 5] [--ab] [--json] [--db <path>]
+  sf harness-adopt [<agent>] [--disable] [--version v1] [--at <iso-or-ms>] [--note <text>] [--list] [--json] [--db <path>]
+  sf cost-audit [--days 7] [--project <key>] [--top 10] [--sync] [--json] [--db <path>]
   sf inspect-ep <episode_id> [--db <path>]
 `);
 }
@@ -143,10 +242,21 @@ async function main(): Promise<void> {
     return;
   }
 
-  const dbFlag = typeof flags.db === "string" ? flags.db : undefined;
+  const dbFlag =
+    typeof flags.db === "string" && flags.db.trim()
+      ? flags.db.trim()
+      : process.env.SMARTFLOW_DB_PATH?.trim() ||
+        process.env.AGENT_PULSE_SMARTFLOW_DB_PATH?.trim() ||
+        undefined;
   const dbPath = resolveDbPath(dbFlag);
   const config = loadSmartFlowConfig();
-  const store = new SqliteTraceStore(dbPath);
+  const isReadOnlyAudit =
+    command === "harness-audit" || (command === "cost-audit" && !flags.sync);
+  const store = isReadOnlyAudit
+    ? dbPath === ":memory:" || !existsSync(dbPath)
+      ? new SqliteTraceStore(":memory:")
+      : new SqliteTraceStore(dbPath, { readOnly: true })
+    : new SqliteTraceStore(dbPath);
 
   try {
     if (command === "sync") {
@@ -159,22 +269,18 @@ async function main(): Promise<void> {
       const agentFilter =
         typeof flags.agent === "string" ? flags.agent.trim() : undefined;
 
-      const allSources = [
-        new PiTraceSource(),
-        new ClaudeTraceSource(),
-        new CodexTraceSource(),
-        new AntigravityTraceSource(),
-      ];
+      const allSources = createDefaultSources();
       const sources = agentFilter
         ? allSources.filter(
             (s) =>
               s.agent === agentFilter ||
-              (agentFilter === "multica" && s.agent === "pi"),
+              (agentFilter === "multica" && s.agent === "pi") ||
+              (agentFilter === "claude-code" && s.agent === "claude"),
           )
         : allSources;
       if (agentFilter && sources.length === 0) {
         console.error(
-          `Unknown agent filter: ${agentFilter}. Expected one of: pi, multica, claude, codex, antigravity`,
+          `Unknown agent filter: ${agentFilter}. Expected one of: pi, multica, claude, codex, antigravity, workbuddy, dsh, copilot`,
         );
         process.exitCode = 1;
         return;
@@ -768,6 +874,360 @@ async function main(): Promise<void> {
         }
       } else {
         console.log("\n[4] LLM Verdict: (未标注 / 未命中缓存)");
+      }
+      return;
+    }
+
+    if (command === "harness-audit") {
+      const days = flags.all
+        ? null
+        : typeof flags.days === "string"
+          ? Number(flags.days)
+          : config.sync.lookbackDays;
+      const projectKey =
+        typeof flags.project === "string" ? flags.project : undefined;
+      const agentRaw =
+        typeof flags.agent === "string" ? normalizeAdoptionAgent(flags.agent) : undefined;
+      if (agentRaw && !VALID_AGENTS.has(agentRaw as AgentKind)) {
+        console.error(
+          `Unknown agent filter: ${agentRaw}. Expected one of: pi, multica, claude, claude-code, codex, antigravity, workbuddy, dsh, copilot`,
+        );
+        process.exitCode = 1;
+        return;
+      }
+      const agent = agentRaw as AgentKind | undefined;
+      const minSamples =
+        typeof flags["min-samples"] === "string"
+          ? Number(flags["min-samples"])
+          : 5;
+
+      const includeAb = Boolean(flags.ab);
+
+      const uc = new AuditHarnessEfficacy(store);
+      const res = uc.execute({
+        days,
+        projectKey,
+        agent,
+        minSamples,
+        includeAb,
+      });
+
+      if (flags.json) {
+        console.log(JSON.stringify(res, null, 2));
+        return;
+      }
+
+      const windowLabel = res.days == null ? "all time" : `last ${res.days}d`;
+      const scopeParts = [windowLabel];
+      if (res.projectKey) scopeParts.push(`project=${res.projectKey}`);
+      if (res.agent) scopeParts.push(`agent=${res.agent}`);
+      scopeParts.push(`minSamples=${res.minSamples}`);
+
+      console.log(`=== Harness Efficacy & DAG Audit (${scopeParts.join(" | ")}) ===`);
+      console.log(
+        `Scanned: ${res.scannedSessions} sessions | ${res.totalEpisodes} episodes (mutating=${res.mutatingEpisodes}, read-only=${res.readOnlyEpisodes}) | Scale S=${res.scaleCounts.S} / M=${res.scaleCounts.M} / L=${res.scaleCounts.L} | ${res.durationMs}ms`,
+      );
+
+      console.log("\n--- 1. Agent × Scale Cohort Matrix ---");
+      if (res.report.matrix.length === 0) {
+        console.log("  (no mutating episodes in window)");
+      } else {
+        const cols: Array<{ label: string; width: number; align: "left" | "right" }> = [
+          { label: "Agent", width: 12, align: "left" },
+          { label: "Scale", width: 5, align: "left" },
+          { label: "N", width: 4, align: "right" },
+          { label: "Plan%", width: 5, align: "right" },
+          { label: "Subagent%", width: 9, align: "right" },
+          { label: "DAG可并行%", width: 10, align: "right" },
+          { label: "中位加速比", width: 10, align: "right" },
+          { label: "返工率", width: 6, align: "right" },
+          { label: "纠偏率", width: 6, align: "right" },
+          { label: "压缩率", width: 6, align: "right" },
+          { label: "验真率", width: 6, align: "right" },
+          { label: "单文件耗时", width: 10, align: "right" },
+          { label: "单文件Token", width: 11, align: "right" },
+        ];
+        const header = cols.map((c) => padDisplay(c.label, c.width, c.align)).join(" | ");
+        console.log(`  ${header}`);
+        console.log(`  ${"-".repeat(displayWidth(header))}`);
+
+        for (const row of res.report.matrix) {
+          const m = row.metrics;
+          const speedupStr =
+            m.medianSpeedupOnParallelizable != null
+              ? `${m.medianSpeedupOnParallelizable.toFixed(2)}x`
+              : "-";
+          const cells = [
+            padDisplay(row.agent, 12, "left"),
+            padDisplay(row.scale, 5, "left"),
+            padDisplay(String(m.sampleCount), 4, "right"),
+            padDisplay(fmtPctCell(m.planUsageRate), 5, "right"),
+            padDisplay(fmtPctCell(m.subagentUsageRate), 9, "right"),
+            padDisplay(fmtPctCell(m.parallelizableRate), 10, "right"),
+            padDisplay(speedupStr, 10, "right"),
+            padDisplay(fmtPctCell(m.reworkRate), 6, "right"),
+            padDisplay(fmtPctCell(m.correctionRate), 6, "right"),
+            padDisplay(fmtPctCell(m.compactionRate), 6, "right"),
+            padDisplay(fmtPctCell(m.verifiedPassRate), 6, "right"),
+            padDisplay(fmtDurationMs(m.medianDurationPerFileMs), 10, "right"),
+            padDisplay(fmtTokens(m.medianTokensPerFile), 11, "right"),
+          ];
+          console.log(`  ${cells.join(" | ")}`);
+        }
+      }
+
+      console.log("\n--- 2. Top Concrete Parallelizable Episodes ---");
+      if (res.topParallelizableEpisodes.length === 0) {
+        console.log("  (no parallelizable multi-component episodes found)");
+      } else {
+        for (const ep of res.topParallelizableEpisodes) {
+          const proj = ep.projectKey ?? "unknown";
+          const filesPreview = ep.uniqueMutatedFiles
+            .slice(0, 5)
+            .map((f) => f.split("/").pop() ?? f)
+            .join(", ");
+          const moreFiles =
+            ep.uniqueMutatedFiles.length > 5
+              ? ` (+${ep.uniqueMutatedFiles.length - 5})`
+              : "";
+          const savedPart =
+            ep.estimatedSavedMs >= 5_000
+              ? ` | 预计可省 ${fmtDurationMs(ep.estimatedSavedMs)}`
+              : "";
+          console.log(
+            `  [${ep.agent}/${proj}] [${ep.scale}] ${ep.episodeId} | k=${ep.parallelComponentCount} | ${fmtDurationMs(ep.serialDurationMs)} -> ${fmtDurationMs(ep.criticalPathDurationMs)} (${ep.theoreticalSpeedup.toFixed(2)}x)${savedPart} | files=[${filesPreview}${moreFiles}]`,
+          );
+        }
+      }
+
+      console.log("\n--- 3. High-Confidence Objective Insights ---");
+      if (res.report.insights.length === 0) {
+        console.log("  样本不足 / 暂无显著瓶颈，保持静默");
+      } else {
+        for (const ins of res.report.insights) {
+          console.log(`  [${ins.kind}] [${ins.scale}] ${ins.title}`);
+          console.log(`    ${ins.summary}`);
+          console.log(
+            `    evidence: samples=${ins.evidence.sampleCount}${ins.evidence.parallelizableCount != null ? ` | parallelizable=${ins.evidence.parallelizableCount}` : ""}${ins.evidence.medianSpeedup != null ? ` | medianSpeedup=${ins.evidence.medianSpeedup.toFixed(2)}x` : ""}${ins.evidence.reworkRateDelta != null ? ` | reworkDelta=${(ins.evidence.reworkRateDelta * 100).toFixed(1)}pp` : ""} | episodes=[${ins.evidence.episodeIds.join(", ")}]`,
+          );
+        }
+      }
+
+      if (res.abReport) {
+        console.log("\n--- 4. Adoption A/B Efficacy Tracking ---");
+        if (res.abReport.evaluations.length === 0) {
+          console.log(
+            "  尚未记录任何增强包采纳事件，可通过 Vigil 设置页「连接与权限」开启效能增强包或运行 `npm run sf -- harness-adopt <agent>` 标记时间点。",
+          );
+        } else {
+          for (const ev of res.abReport.evaluations) {
+            const stateLabel = ev.isActive
+              ? "活跃 (enabled)"
+              : `已卸载 (disabled @ ${ev.disabledAt != null ? fmtDate(ev.disabledAt) : "-"})`;
+            console.log(
+              `  [${ev.agent}] ${stateLabel} | version=${ev.packVersion} | adoptedAt=${fmtDate(ev.adoptedAt)} | toggles=${ev.totalToggleCount} | status=${ev.status} | verdict=${ev.verdict}`,
+            );
+            console.log(
+              `    M/L 样本进度: Before=${ev.mlDelta.before.sampleCount}/${ev.minSamples}, After=${ev.mlDelta.after.sampleCount}/${ev.minSamples}`,
+            );
+            const parallelPart =
+              ev.compliance.parallelComplianceRate != null
+                ? ` (并行遵循 ${fmtPctCell(ev.compliance.parallelComplianceRate)})`
+                : "";
+            console.log(
+              `    遵循率 (After M/L, N=${ev.compliance.afterMLSampleCount}): Plan=${fmtPctCell(ev.compliance.planComplianceRate)} (${fmtPpDelta(ev.compliance.planDelta)}) | Subagent=${fmtPctCell(ev.compliance.subagentComplianceRate)} (${fmtPpDelta(ev.compliance.subagentDelta)}) | 综合=${fmtPctCell(ev.compliance.combinedComplianceRate)} | 可并行子集=${ev.compliance.parallelizableAfterMLCount}${parallelPart}`,
+            );
+            console.log(
+              `    M/L 净收益分: ${ev.netBenefitScore != null ? ev.netBenefitScore.toFixed(4) : "N/A"} | 返工变化=${fmtPpDelta(ev.mlDelta.reworkRateDelta)} | 纠偏变化=${fmtPpDelta(ev.mlDelta.correctionRateDelta)} | 单文件耗时变化=${fmtRatioDelta(ev.mlDelta.durationPerFileDeltaRatio)}`,
+            );
+            console.log(
+              `    S 桶变化 (Before=${ev.scaleDeltas.S.before.sampleCount}, After=${ev.scaleDeltas.S.after.sampleCount}): 中位耗时=${fmtRatioDelta(ev.scaleDeltas.S.medianDurationDeltaRatio)} | Plan=${fmtPpDelta(ev.scaleDeltas.S.planUsageDelta)} | Subagent=${fmtPpDelta(ev.scaleDeltas.S.subagentUsageDelta)}`,
+            );
+            for (const warn of ev.warnings) {
+              console.log(`    ⚠ ${warn}`);
+            }
+            console.log(`    建议: ${ev.recommendation}`);
+          }
+        }
+      }
+      return;
+    }
+
+    if (command === "harness-adopt") {
+      if (flags.list || positionals.length === 0) {
+        const filterAgent =
+          typeof flags.agent === "string" ? flags.agent : undefined;
+        const events = store.listHarnessAdoptions({ agent: filterAgent });
+        if (flags.json) {
+          console.log(JSON.stringify(events, null, 2));
+          return;
+        }
+        if (events.length === 0) {
+          console.log(
+            "No harness adoption events recorded. Use `sf harness-adopt <agent>` to record one.",
+          );
+          return;
+        }
+        console.log(`Harness Adoption Events (${events.length}):`);
+        for (const ev of events) {
+          console.log(
+            `  [${fmtDate(ev.adoptedAt)}] ${ev.agent.padEnd(11)} ${ev.action.padEnd(8)} ver=${ev.packVersion} id=${ev.adoptionId}${ev.targetPath ? ` target=${ev.targetPath}` : ""}${ev.note ? ` note=${ev.note}` : ""}`,
+          );
+        }
+        return;
+      }
+
+      const rawAgent = positionals[0]!;
+      const agent = normalizeAdoptionAgent(rawAgent);
+      if (!VALID_ADOPTION_AGENTS.has(agent)) {
+        console.error(
+          `Unknown adoption agent: ${rawAgent}. Expected one of: pi, claude, claude-code, codex, workbuddy, antigravity, multica, dsh, copilot`,
+        );
+        process.exitCode = 1;
+        return;
+      }
+
+      let adoptedAt = Date.now();
+      if (typeof flags.at === "string") {
+        const rawAt = flags.at.trim();
+        const parsed = /^\d+$/.test(rawAt) ? Number(rawAt) : Date.parse(rawAt);
+        if (!Number.isFinite(parsed) || Number.isNaN(parsed)) {
+          console.error(
+            `Invalid --at timestamp: ${flags.at}. Expected epoch ms or ISO-8601 string.`,
+          );
+          process.exitCode = 1;
+          return;
+        }
+        adoptedAt = parsed;
+      }
+
+      const action: HarnessAdoptionAction = flags.disable ? "disabled" : "enabled";
+      const packVersion =
+        typeof flags.version === "string" && flags.version.trim()
+          ? flags.version.trim()
+          : "v1";
+      const note =
+        typeof flags.note === "string" ? flags.note : "cli-manual";
+      const targetPath =
+        typeof flags.target === "string" ? flags.target : undefined;
+
+      const event: HarnessAdoptionEvent = {
+        adoptionId: `adopt:${agent}:${adoptedAt}:${action}:${randomUUID().slice(0, 8)}`,
+        agent,
+        packVersion,
+        action,
+        ...(targetPath ? { targetPath } : {}),
+        adoptedAt,
+        note,
+      };
+      store.recordHarnessAdoption(event);
+
+      if (flags.json) {
+        console.log(JSON.stringify(event, null, 2));
+        return;
+      }
+      console.log(
+        `Recorded harness adoption: id=${event.adoptionId} | agent=${event.agent} | action=${event.action} | version=${event.packVersion} | at=${fmtDate(event.adoptedAt)} (${event.adoptedAt})${event.note ? ` | note=${event.note}` : ""}`,
+      );
+      return;
+    }
+
+    if (command === "cost-audit") {
+      const rawDays = typeof flags.days === "string" ? Number(flags.days) : 7;
+      const days =
+        Number.isFinite(rawDays) && rawDays > 0 ? Math.floor(rawDays) : 7;
+      const projectKey =
+        typeof flags.project === "string" && flags.project.trim()
+          ? flags.project.trim()
+          : undefined;
+      const rawTop = typeof flags.top === "string" ? Number(flags.top) : 10;
+      const maxTopTasks =
+        Number.isFinite(rawTop) && rawTop > 0 ? Math.floor(rawTop) : 10;
+
+      if (flags.sync) {
+        const allSources = createDefaultSources();
+        const syncUc = new SyncTraces(allSources, store);
+        await syncUc.execute({ lookbackDays: days });
+      }
+
+      const report = auditTaskCost(store, {
+        days,
+        projectKey,
+        maxTopTasks,
+      });
+
+      if (flags.json) {
+        console.log(JSON.stringify(report, null, 2));
+        return;
+      }
+
+      const { totals } = report;
+      const totalBurn = totals.burnInput + totals.burnOutput;
+      console.log(
+        `=== 任务级耗能归因与病灶体检 (近 ${report.days} 天${projectKey ? ` | project=${projectKey}` : ""}) ===`,
+      );
+      console.log(
+        `任务数: ${totals.taskCount} | 会话: ${totals.sessionCount} | 子代理派发: ${totals.subagentCallCount}`,
+      );
+      console.log(
+        `真实消耗 (Burn): ${fmtNum(totalBurn)} (in=${fmtNum(totals.burnInput)}, out=${fmtNum(totals.burnOutput)}, 其中子代理=${fmtNum(totals.subagentBurnTokens)})`,
+      );
+      console.log(
+        `缓存口径 (Cache): read=${fmtNum(totals.cacheRead)} | write=${fmtNum(totals.cacheWrite)}`,
+      );
+      console.log(
+        `估算浪费: ${fmtNum(totals.estimatedWastedBurnTokens)} burn (${(totals.wasteRatio * 100).toFixed(1)}%)${totals.costUsd != null ? ` | 费用=$${totals.costUsd.toFixed(4)}` : ""}`,
+      );
+
+      if (report.byAgent.length > 0) {
+        console.log("\n--- 1. 按 Agent 汇总 ---");
+        for (const row of report.byAgent) {
+          const burn = row.burnInput + row.burnOutput;
+          console.log(
+            `  ${row.agent.padEnd(11)} tasks=${String(row.taskCount).padStart(4)} subagents=${String(row.subagentCallCount).padStart(3)} burn=${fmtNum(burn).padStart(7)} cacheRead=${fmtNum(row.cacheRead).padStart(8)} waste=${fmtNum(row.estimatedWastedBurnTokens).padStart(7)}`,
+          );
+        }
+      }
+
+      console.log("\n--- 2. 行为启发卡 (Top 4) ---");
+      const topInsights = report.behaviorInsights.slice(0, 4);
+      if (topInsights.length === 0) {
+        console.log("  (当前窗口内暂无明显高耗病灶，保持静默)");
+      } else {
+        for (const ins of topInsights) {
+          console.log(
+            `  [${ins.severity.toUpperCase()}] ${ins.title} | 影响任务=${ins.affectedTaskCount} | 预计可省=${fmtNum(ins.estimatedSaveableBurnTokens)} burn`,
+          );
+          console.log(`    证据: ${ins.evidence}`);
+          console.log(
+            `    建议: ${ins.suggestion}${ins.recommendedPlaybookId ? ` [playbook=${ins.recommendedPlaybookId}]` : ""}`,
+          );
+        }
+      }
+
+      console.log(`\n--- 3. Top ${maxTopTasks} 高耗任务 ---`);
+      if (report.topTasks.length === 0) {
+        console.log("  (当前窗口内无任务记录)");
+      } else {
+        for (const t of report.topTasks) {
+          const tBurn = t.totalBurnInput + t.totalBurnOutput;
+          const proj = t.projectKey ?? "-";
+          const subSummary =
+            t.subagents.length > 0
+              ? `${t.subagents.length}个 (${fmtNum(t.subagentBurnTokens)} burn${t.failedSubagentCount > 0 ? `, 失败=${t.failedSubagentCount}` : ""})`
+              : "0";
+          console.log(
+            `  [${t.agent}/${proj}] [${t.scale}] ${truncate(t.intentTitle, 52)} (${fmtDate(t.startedAt)})`,
+          );
+          console.log(
+            `    burn=${fmtNum(tBurn)} (in=${fmtNum(t.totalBurnInput)}, out=${fmtNum(t.totalBurnOutput)}) | cacheRead=${fmtNum(t.totalCacheRead)} | 子代理=${subSummary} | 浪费=${fmtNum(t.estimatedWastedBurnTokens)} (${(t.wasteRatio * 100).toFixed(0)}%) | 耗时=${fmtDurationMs(t.durationMs)}`,
+          );
+          if (t.findings.length > 0) {
+            console.log(
+              `    病灶: ${t.findings.map((f) => `${f.kind}(${f.severity}): ${f.title}`).join(" | ")}`,
+            );
+          }
+        }
       }
       return;
     }

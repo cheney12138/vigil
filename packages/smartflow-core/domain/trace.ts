@@ -5,7 +5,15 @@
  */
 import type { TokenAmount } from "./usage.js";
 
-export type AgentKind = "pi" | "multica" | "claude" | "codex" | "antigravity";
+export type AgentKind =
+  | "pi"
+  | "multica"
+  | "claude"
+  | "codex"
+  | "antigravity"
+  | "workbuddy"
+  | "dsh"
+  | "copilot";
 
 export type ActionKind =
   | "exec"
@@ -27,6 +35,8 @@ export interface TraceSession {
   projectKey?: string;
   gitBranch?: string;
   title?: string;
+  parentSessionId?: string;
+  subagentType?: string;
   startedAt: number;
   lastActiveAt: number;
   turnCount: number;
@@ -68,6 +78,7 @@ export interface ToolInvocation {
   errorFingerprint?: string;
   errorSnippet?: string; // up to 1KB
   durationMs?: number;
+  resultBytes?: number;
 }
 
 /** 未配对前的工具结果事件 */
@@ -78,6 +89,7 @@ export interface ToolResultEvent {
   exitCode?: number;
   errorSnippet?: string;
   durationMs?: number;
+  resultBytes?: number;
 }
 
 /** 适配器输出的统一事件流 */
@@ -117,6 +129,7 @@ export interface AssetRecord {
   projectKey?: string | null;
   title: string;
   fingerprint: string;
+  signalFingerprint?: string;
   targetPaths: string[];
   contentHash: string;
   status: AssetStatus;
@@ -125,6 +138,30 @@ export interface AssetRecord {
   lastHitAt?: number;
   createdAt: number;
   adoptedAt?: number;
+}
+
+/** 策略命中记录（供运行时策略引擎写入与统计） */
+export interface PolicyHitRecord {
+  hitId: string;
+  timestamp: number;
+  agent: string;
+  projectKey?: string;
+  ruleId: string;
+  ruleKind: "code_rule" | "command_guard" | "delivery_contract" | "other";
+  decision: "deny" | "confirm" | "allow";
+  toolName?: string;
+  target?: string;
+  assetId?: string;
+}
+
+/** 策略命中聚合统计行 */
+export interface PolicyHitStatRow {
+  ruleId: string;
+  ruleKind: string;
+  denyCount: number;
+  confirmCount: number;
+  allowCount: number;
+  lastHitAt: number;
 }
 
 /** 结构化回溯证据包（用于 inspect 与 Phase 2 审批） */

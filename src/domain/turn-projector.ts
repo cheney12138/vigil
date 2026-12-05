@@ -20,7 +20,8 @@ import type {
   TurnTimelineStep,
 } from './types.js';
 import { cleanPromptText, summarizeAssistantNote } from './prompt-cleaner.js';
-import { isNoiseFilePath } from './code-change-analyzer.js';
+import { isNoiseFilePath, isVerificationOutputFeature } from './code-change-analyzer.js';
+import { extractCommandKey } from './command-slo.js';
 import { evaluateDeliveryReceipt, evaluateRuntimeGuardrails } from './quality-guard.js';
 import { evaluateStopAttribution } from './stop-attribution.js';
 
@@ -213,16 +214,18 @@ function computeTurnEvidenceLevel(
   activeAlerts: readonly RuleAlert[],
   deliveryReceipt?: DeliveryReceipt,
 ): EvidenceLevel {
-  const hasErrorLoop = activeAlerts.some((alert) => alert.code === 'error_loop');
-  if (
-    hasErrorLoop ||
-    lastVerificationFailed(episodes) ||
-    deliveryReceipt?.verdict === 'failing_exit'
-  ) {
-    return 'failing_loop';
+  if (deliveryReceipt?.verdict === 'verified_pass') {
+    return 'verified_pass';
   }
   if (deliveryReceipt?.verdict === 'unverified_mutation') {
     return 'unverified_mutation';
+  }
+  if (deliveryReceipt?.verdict === 'failing_exit') {
+    return 'failing_loop';
+  }
+  const hasErrorLoop = activeAlerts.some((alert) => alert.code === 'error_loop');
+  if (hasErrorLoop || lastVerificationFailed(episodes)) {
+    return 'failing_loop';
   }
   if (totals.verifyPassCount > 0) {
     return 'verified_pass';
@@ -329,11 +332,32 @@ function addSymbols(target: string[], values: readonly string[] | undefined): vo
   }
 }
 
-/** 精简命令名（`cd x && npm run test -- --foo` -> `npm run test`；`swift test` / `tsc` 原样）。 */
+function fallbackCommandLabel(raw: string): string {
+  const segment =
+    raw
+      .split(/\s*(?:&&|;|\|\|)\s*/u)
+      .find((part) => !/^(?:cd|export|source|\.|pushd|popd)\b/iu.test(part.trim())) ?? raw;
+  const tokens = segment
+    .trim()
+    .split(/\s+/u)
+    .filter((tok) => tok.length > 0 && !/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok));
+  if (tokens.length === 0) {
+    return 'shell';
+  }
+  const first = basenameOfPath(tokens[0]!);
+  const sub = tokens.slice(1).find((tok) => !tok.startsWith('-'));
+  const combined = sub !== undefined && !sub.includes('/') ? `${first} ${sub}` : first;
+  return clipText(combined, 24);
+}
+
+/** 精简命令名（`cd x && npm run test -- --foo` -> `npm run test`；`cd x && mvn -q -o compile ...` -> `mvn compile`）。 */
 function commandLabel(started: ActionStartedFact): string {
   const raw = (started.command ?? '').replace(/\s+/gu, ' ').trim();
+  if (raw.length === 0) {
+    return started.tool.trim().length === 0 ? '验证' : started.tool.trim();
+  }
   const lowered = raw.toLowerCase();
-  const pkg = /\b(npm|pnpm|yarn|bun)\s+(run\s+)?([a-z0-9:_-]+)/u.exec(lowered);
+  const pkg = /\b(npm|pnpm|yarn|bun)\s+(run\s+)?([a-z0-9:_][a-z0-9:_-]*)/u.exec(lowered);
   if (pkg !== null && pkg[1] !== undefined && pkg[3] !== undefined) {
     return `${pkg[1]} ${pkg[2] === undefined ? '' : 'run '}${pkg[3]}`;
   }
@@ -357,11 +381,11 @@ function commandLabel(started: ActionStartedFact): string {
   if (scriptMatch?.[1] !== undefined) {
     return basenameOfPath(scriptMatch[1]);
   }
-  if (raw.length === 0) {
-    return started.tool.trim().length === 0 ? '验证' : started.tool.trim();
+  const key = extractCommandKey(raw);
+  if (key !== 'shell') {
+    return clipText(key, 24);
   }
-  const segment = raw.split(/\s*(?:&&|;|\|\|)\s*/u).find((part) => !/^cd\b/u.test(part)) ?? raw;
-  return clipText(segment.split(' ').slice(0, 2).join(' '), 24);
+  return fallbackCommandLabel(raw);
 }
 
 function editStepLabel(targetPath: string, added: number, removed: number): string {
@@ -781,6 +805,12 @@ function runningStepOf(started: ActionStartedFact): { label: string; kind: Timel
       return { label: `正在运行 ${commandLabel(started)}`, kind: 'verify' };
     }
     case 'inspect': {
+      if (target === undefined && nonEmptyText(started.command) !== undefined) {
+        return {
+          label: `正在执行 ${commandLabel(started)}`,
+          kind: 'command',
+        };
+      }
       return {
         label: `正在阅读 ${target === undefined ? '文件' : basenameOfPath(target)}`,
         kind: 'command',
@@ -793,6 +823,20 @@ function runningStepOf(started: ActionStartedFact): { label: string; kind: Timel
       };
     }
   }
+}
+
+function runningPairPriority(started: ActionStartedFact): number {
+  if (started.requiresApprovalHint === true) {
+    return 3;
+  }
+  if (
+    nonEmptyText(started.command) !== undefined ||
+    started.category === 'verify' ||
+    started.category === 'mutate'
+  ) {
+    return 2;
+  }
+  return 1;
 }
 
 /**
@@ -812,7 +856,13 @@ function buildTimeline(
   for (const pair of pairs) {
     const { started, finished } = pair;
     if (finished === undefined) {
-      if (turnRunning) {
+      if (
+        turnRunning &&
+        (runningPair === undefined ||
+          runningPairPriority(pair.started) > runningPairPriority(runningPair.started) ||
+          (runningPairPriority(pair.started) === runningPairPriority(runningPair.started) &&
+            pair.started.ts >= runningPair.started.ts))
+      ) {
         runningPair = pair;
       }
       continue;
@@ -825,7 +875,10 @@ function buildTimeline(
       appendEditStep(drafts, started, finished);
       continue;
     }
-    if (started.category === 'verify') {
+    if (
+      started.category === 'verify' ||
+      (started.category === 'probe' && isVerificationOutputFeature(finished.outputSummary))
+    ) {
       appendVerifyStep(drafts, started, finished);
       continue;
     }

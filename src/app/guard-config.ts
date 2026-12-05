@@ -1,0 +1,541 @@
+// ============================================================================
+// 高危终端命令拦截开关配置 & /tmp 安全清理路径判定（零外部依赖）
+//
+// 职责：
+// 1. 默认关闭 Vigil 内置高危命令拦截，由 ~/.agentpulse/guard-config.json 或
+//    环境变量 VIGIL_DANGEROUS_COMMAND_GUARD 显式控制；
+// 2. 原子写入 guard-config.json（tmp + rename），损坏或缺失时 fail-safe 返回 false；
+// 3. 精准判定只含 rm -rf / rm -r 的 /tmp/... 或 $TMPDIR/... 安全子目录清理命令，
+//    严防 /tmp 根目录、.. 路径穿越、~、$HOME、命令替换及其他高危命令绕过。
+// ============================================================================
+
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+
+export interface GuardConfig {
+  readonly dangerousCommandGuardEnabled: boolean;
+  readonly updatedAt?: number;
+}
+
+export interface GuardConfigOptions {
+  readonly homeDir?: string;
+  readonly configPath?: string;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+}
+
+export const DANGEROUS_COMMAND_GUARD_ENV = 'VIGIL_DANGEROUS_COMMAND_GUARD';
+
+const SAFE_TMPDIR_SENTINEL = '__VIGIL_SAFE_TMPDIR__';
+const UNSAFE_VAR_SENTINEL = '__VIGIL_UNSAFE_VAR__';
+
+/** 非 rm 类高危命令模式：只要命中其中任何一条，绝不作为安全临时清理豁免。 */
+const NON_RM_DANGEROUS_PATTERNS: readonly RegExp[] = [
+  /\bsudo\s+/,
+  /\bchmod\s+(?:-[A-Za-z-]+\s+)*(?:0?777)\b/,
+  /\bchown\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*R\b/,
+  /\bgit\s+push\b[^\n]*?(?:--force(?:-with-lease|-if-includes)?\b|(?:^|\s)-[a-zA-Z]*f[a-zA-Z]*\b)/,
+  /\bgit\s+reset\b[^\n]*--hard\b/,
+  /\bmkfs(?:\.[A-Za-z0-9]+)?\b/,
+  /\bdd\s+[^\n]*\bif=/,
+  /\bkill\s+(?:-\S+\s+)*-9\b/,
+];
+
+const RECURSIVE_RM_PATTERN = /\brm\s+(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\b/;
+
+export function defaultGuardConfigPath(homeDir?: string): string {
+  return join(homeDir ?? homedir(), '.agentpulse', 'guard-config.json');
+}
+
+function parseEnvToggle(raw: string | undefined): boolean | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === '1' || normalized === 'true') return true;
+  if (normalized === '0' || normalized === 'false') return false;
+  return undefined;
+}
+
+export function isDangerousCommandGuardEnabledSync(options: GuardConfigOptions = {}): boolean {
+  const env = options.env ?? process.env;
+  const fromEnv = parseEnvToggle(env[DANGEROUS_COMMAND_GUARD_ENV]);
+  if (fromEnv !== undefined) {
+    return fromEnv;
+  }
+
+  const configPath = options.configPath ?? defaultGuardConfigPath(options.homeDir);
+  try {
+    const raw = readFileSync(configPath, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      !Array.isArray(parsed) &&
+      typeof (parsed as { dangerousCommandGuardEnabled?: unknown }).dangerousCommandGuardEnabled ===
+        'boolean'
+    ) {
+      return (parsed as { dangerousCommandGuardEnabled: boolean }).dangerousCommandGuardEnabled;
+    }
+  } catch {
+    /* 文件不存在或解析失败：默认关闭 */
+  }
+  return false;
+}
+
+export function setDangerousCommandGuardEnabledSync(
+  enabled: boolean,
+  options: { readonly homeDir?: string; readonly configPath?: string } = {},
+): void {
+  const configPath = options.configPath ?? defaultGuardConfigPath(options.homeDir);
+  const dir = dirname(configPath);
+  mkdirSync(dir, { recursive: true });
+  const payload: GuardConfig = {
+    dangerousCommandGuardEnabled: Boolean(enabled),
+    updatedAt: Date.now(),
+  };
+  const serialized = `${JSON.stringify(payload, null, 2)}\n`;
+  const tmpPath = join(
+    dir,
+    `.guard-config.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`,
+  );
+  try {
+    writeFileSync(tmpPath, serialized, 'utf8');
+    renameSync(tmpPath, configPath);
+  } catch (error) {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      /* ignore cleanup error */
+    }
+    throw error;
+  }
+}
+
+interface TokenPiece {
+  readonly text: string;
+  readonly singleQuoted: boolean;
+}
+
+interface ShellToken {
+  readonly pieces: readonly TokenPiece[];
+  readonly plainText: string;
+  readonly quoted: boolean;
+  readonly hasCommandSub: boolean;
+  readonly hasUnsafeBraceExpansion: boolean;
+}
+
+interface ShellSegment {
+  readonly raw: string;
+  readonly tokens: readonly ShellToken[];
+}
+
+function splitShellSegments(command: string): ShellSegment[] | undefined {
+  const segments: ShellSegment[] = [];
+  let tokens: ShellToken[] = [];
+  let currentPieces: TokenPiece[] = [];
+  let pieceBuf = '';
+  let pieceSingleQuoted = false;
+  let tokenQuoted = false;
+  let tokenHasCommandSub = false;
+  let tokenHasUnsafeBrace = false;
+  let inToken = false;
+  let segStart = 0;
+
+  let quote: 'none' | 'single' | 'double' = 'none';
+  let escaped = false;
+
+  const flushPiece = (): void => {
+    if (pieceBuf.length > 0) {
+      currentPieces.push({ text: pieceBuf, singleQuoted: pieceSingleQuoted });
+      pieceBuf = '';
+    }
+  };
+
+  const flushToken = (): void => {
+    flushPiece();
+    if (!inToken) return;
+    const plainText = currentPieces.map((p) => p.text).join('');
+    tokens.push({
+      pieces: currentPieces,
+      plainText,
+      quoted: tokenQuoted,
+      hasCommandSub: tokenHasCommandSub,
+      hasUnsafeBraceExpansion: tokenHasUnsafeBrace,
+    });
+    currentPieces = [];
+    pieceSingleQuoted = false;
+    tokenQuoted = false;
+    tokenHasCommandSub = false;
+    tokenHasUnsafeBrace = false;
+    inToken = false;
+  };
+
+  const flushSegment = (endIdx: number): void => {
+    flushToken();
+    const raw = command.slice(segStart, endIdx).trim();
+    if (tokens.length > 0 || raw.length > 0) {
+      segments.push({ raw, tokens });
+    }
+    tokens = [];
+  };
+
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]!;
+    const next = command[i + 1];
+
+    if (quote === 'single') {
+      if (ch === "'") {
+        flushPiece();
+        quote = 'none';
+        pieceSingleQuoted = false;
+      } else {
+        pieceBuf += ch;
+      }
+      continue;
+    }
+
+    if (escaped) {
+      pieceBuf += ch;
+      escaped = false;
+      continue;
+    }
+
+    if (ch === '\\') {
+      inToken = true;
+      escaped = true;
+      continue;
+    }
+
+    if (quote === 'double') {
+      if (ch === '"') {
+        flushPiece();
+        quote = 'none';
+      } else if (ch === '`') {
+        tokenHasCommandSub = true;
+        pieceBuf += ch;
+      } else if (ch === '$' && next === '(') {
+        tokenHasCommandSub = true;
+        pieceBuf += ch;
+      } else {
+        pieceBuf += ch;
+      }
+      continue;
+    }
+
+    // quote === 'none'
+    if (ch === "'") {
+      inToken = true;
+      tokenQuoted = true;
+      flushPiece();
+      quote = 'single';
+      pieceSingleQuoted = true;
+      continue;
+    }
+    if (ch === '"') {
+      inToken = true;
+      tokenQuoted = true;
+      flushPiece();
+      quote = 'double';
+      pieceSingleQuoted = false;
+      continue;
+    }
+    if (ch === '(' || ch === ')') {
+      return undefined;
+    }
+    if (ch === '`') {
+      inToken = true;
+      tokenHasCommandSub = true;
+      pieceBuf += ch;
+      continue;
+    }
+    if (ch === '$' && next === '(') {
+      inToken = true;
+      tokenHasCommandSub = true;
+      pieceBuf += ch;
+      continue;
+    }
+
+    if (
+      (ch === '&' && next === '&') ||
+      (ch === '|' && next === '|')
+    ) {
+      flushSegment(i);
+      i += 1;
+      segStart = i + 1;
+      continue;
+    }
+    if (ch === ';' || ch === '|' || ch === '\n') {
+      flushSegment(i);
+      segStart = i + 1;
+      continue;
+    }
+    if (ch === '&' && next !== '>' && (i === 0 || command[i - 1] !== '>')) {
+      flushSegment(i);
+      segStart = i + 1;
+      continue;
+    }
+
+    if (/\s/.test(ch)) {
+      flushToken();
+      continue;
+    }
+
+    if (ch === '{') {
+      // 允许 ${VAR}，拒绝未加引号的 brace expansion（如 /tmp/{a,b}）
+      if (i === 0 || command[i - 1] !== '$') {
+        const closeBrace = command.indexOf('}', i + 1);
+        if (closeBrace > i && command.slice(i + 1, closeBrace).includes(',')) {
+          tokenHasUnsafeBrace = true;
+        }
+      }
+    }
+
+    inToken = true;
+    pieceSingleQuoted = false;
+    pieceBuf += ch;
+  }
+
+  if (quote !== 'none' || escaped) {
+    return undefined;
+  }
+  flushSegment(command.length);
+  return segments;
+}
+
+function expandPieces(
+  pieces: readonly TokenPiece[],
+  envVars: ReadonlyMap<string, string>,
+): string | undefined {
+  let out = '';
+  for (const piece of pieces) {
+    if (piece.singleQuoted) {
+      out += piece.text;
+      continue;
+    }
+    let failed = false;
+    const replaced = piece.text.replace(
+      /\$\{([A-Za-z_][A-Za-z0-9_]*)(?:%\/)?\}|\$([A-Za-z_][A-Za-z0-9_]*)/g,
+      (_match, braced: string | undefined, bare: string | undefined) => {
+        const name = braced ?? bare ?? '';
+        if (envVars.has(name)) {
+          const val = envVars.get(name)!;
+          if (val === UNSAFE_VAR_SENTINEL) {
+            failed = true;
+            return '';
+          }
+          return val;
+        }
+        if (name === 'TMPDIR') {
+          return SAFE_TMPDIR_SENTINEL;
+        }
+        failed = true;
+        return '';
+      },
+    );
+    if (failed || replaced.includes('$')) {
+      return undefined;
+    }
+    out += replaced;
+  }
+  return out;
+}
+
+function resolveTokenValue(
+  token: ShellToken,
+  envVars: ReadonlyMap<string, string>,
+): string | undefined {
+  if (token.hasCommandSub || token.hasUnsafeBraceExpansion) {
+    return undefined;
+  }
+  return expandPieces(token.pieces, envVars);
+}
+
+function isSafeExpandedTempPath(resolved: string): boolean {
+  if (
+    resolved.length === 0 ||
+    resolved.includes('\0') ||
+    resolved.includes('\n') ||
+    resolved.startsWith('~') ||
+    resolved.includes('$')
+  ) {
+    return false;
+  }
+
+  let subPath: string | undefined;
+  if (resolved.startsWith(`${SAFE_TMPDIR_SENTINEL}/`)) {
+    subPath = resolved.slice(SAFE_TMPDIR_SENTINEL.length + 1);
+  } else if (resolved.startsWith('/tmp/')) {
+    subPath = resolved.slice('/tmp/'.length);
+  } else if (resolved.startsWith('/private/tmp/')) {
+    subPath = resolved.slice('/private/tmp/'.length);
+  } else {
+    return false;
+  }
+
+  const trimmedSub = subPath.replace(/\/+$/u, '');
+  if (trimmedSub.length === 0) {
+    return false;
+  }
+
+  const segments = trimmedSub.split('/').filter((segment) => segment.length > 0);
+  if (segments.length === 0) {
+    return false;
+  }
+  if (segments.some((segment) => segment === '.' || segment === '..')) {
+    return false;
+  }
+  // 禁止 /tmp/*、/tmp/?、/tmp/[...] 等首段通配符误删整个 /tmp
+  if (/[*?\[]/.test(segments[0]!)) {
+    return false;
+  }
+  return true;
+}
+
+function parseAssignmentToken(
+  token: ShellToken,
+  envVars: ReadonlyMap<string, string>,
+): { readonly name: string; readonly value: string } | undefined {
+  if (token.pieces.length === 0) return undefined;
+  const first = token.pieces[0]!;
+  if (first.singleQuoted) return undefined;
+  const eqIdx = first.text.indexOf('=');
+  if (eqIdx <= 0) return undefined;
+  const name = first.text.slice(0, eqIdx);
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(name)) return undefined;
+
+  if (token.hasCommandSub || token.hasUnsafeBraceExpansion) {
+    return { name, value: UNSAFE_VAR_SENTINEL };
+  }
+  const valuePieces: TokenPiece[] = [
+    { text: first.text.slice(eqIdx + 1), singleQuoted: false },
+    ...token.pieces.slice(1),
+  ];
+  const expanded = expandPieces(valuePieces, envVars);
+  return { name, value: expanded ?? UNSAFE_VAR_SENTINEL };
+}
+
+function isStandaloneRedirectionOp(text: string): boolean {
+  return /^(?:\d*(?:>>?|<<?)|&>>?)$/u.test(text);
+}
+
+function isAttachedRedirection(text: string): boolean {
+  return /^(?:\d*(?:>>?|<<?)|&>>?).+$/u.test(text);
+}
+
+function stripRedirectionTokens(tokens: readonly ShellToken[]): ShellToken[] {
+  const out: ShellToken[] = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i]!;
+    if (!token.quoted) {
+      if (isStandaloneRedirectionOp(token.plainText)) {
+        i += 1;
+        continue;
+      }
+      if (isAttachedRedirection(token.plainText)) {
+        continue;
+      }
+    }
+    out.push(token);
+  }
+  return out;
+}
+
+export function isSafeTempCleanupCommand(command: string): boolean {
+  if (typeof command !== 'string') return false;
+  const trimmed = command.trim();
+  if (trimmed.length === 0) return false;
+  if (NON_RM_DANGEROUS_PATTERNS.some((pattern) => pattern.test(trimmed))) {
+    return false;
+  }
+  if (!RECURSIVE_RM_PATTERN.test(trimmed)) {
+    return false;
+  }
+
+  const segments = splitShellSegments(trimmed);
+  if (segments === undefined || segments.length === 0) {
+    return false;
+  }
+
+  const envVars = new Map<string, string>();
+  let foundRecursiveRm = false;
+
+  for (const segment of segments) {
+    const tokens = stripRedirectionTokens(segment.tokens);
+    if (tokens.length === 0) continue;
+
+    let idx = 0;
+    while (idx < tokens.length) {
+      const assignment = parseAssignmentToken(tokens[idx]!, envVars);
+      if (assignment === undefined) break;
+      envVars.set(assignment.name, assignment.value);
+      idx += 1;
+    }
+
+    if (idx >= tokens.length) {
+      continue;
+    }
+
+    const cmdToken = tokens[idx]!;
+    if (cmdToken.hasCommandSub) return false;
+    const cmdName = resolveTokenValue(cmdToken, envVars) ?? cmdToken.plainText;
+    const cmdBase = cmdName.split('/').pop() ?? cmdName;
+
+    if (cmdBase === 'export') {
+      for (let j = idx + 1; j < tokens.length; j += 1) {
+        const assignment = parseAssignmentToken(tokens[j]!, envVars);
+        if (assignment !== undefined) {
+          envVars.set(assignment.name, assignment.value);
+        } else if (/^[A-Za-z_][A-Za-z0-9_]*$/u.test(tokens[j]!.plainText)) {
+          continue;
+        } else {
+          return false;
+        }
+      }
+      continue;
+    }
+
+    if (cmdBase !== 'rm') {
+      if (RECURSIVE_RM_PATTERN.test(segment.raw)) {
+        return false;
+      }
+      continue;
+    }
+
+    let isRecursive = false;
+    let afterDoubleDash = false;
+    const targets: ShellToken[] = [];
+
+    for (let j = idx + 1; j < tokens.length; j += 1) {
+      const arg = tokens[j]!;
+      if (!afterDoubleDash && !arg.quoted && arg.plainText === '--') {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (!afterDoubleDash && !arg.quoted && arg.plainText.startsWith('-') && arg.plainText.length > 1) {
+        if (arg.plainText === '--recursive') {
+          isRecursive = true;
+        } else if (!arg.plainText.startsWith('--') && /[rR]/.test(arg.plainText.slice(1))) {
+          isRecursive = true;
+        }
+        continue;
+      }
+      targets.push(arg);
+    }
+
+    if (!isRecursive) {
+      continue;
+    }
+    if (targets.length === 0) {
+      return false;
+    }
+
+    foundRecursiveRm = true;
+    for (const target of targets) {
+      const resolved = resolveTokenValue(target, envVars);
+      if (resolved === undefined || !isSafeExpandedTempPath(resolved)) {
+        return false;
+      }
+    }
+  }
+
+  return foundRecursiveRm;
+}

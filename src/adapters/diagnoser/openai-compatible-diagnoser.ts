@@ -10,10 +10,13 @@
 // ============================================================================
 
 import type {
+  LlmApiFormat,
+  LlmAuthHeaderMode,
   L2DiagnosisRequest,
   SemanticAnnotation,
   SemanticVerdict,
 } from '../../domain/types.js';
+import { defaultAuthHeaderMode, scrubSecretFromText } from '../../domain/llm-config.js';
 import type {
   LlmCacheOutcome,
   LlmUsageRecord,
@@ -24,12 +27,15 @@ import type {
 } from '../../ports/index.js';
 import { packDiagnosisPrompt } from './context-packer.js';
 import { buildTurnCacheKey } from './file-semantic-cache.js';
+import { callLlmCompletion, type LlmTokenUsage } from './llm-http-client.js';
 import { NoOpDiagnoserAdapter } from './noop-diagnoser.js';
 
 export interface OpenAICompatibleDiagnoserOptions {
   readonly baseUrl: string;
   readonly apiKey: string;
   readonly model: string;
+  readonly apiFormat?: LlmApiFormat;
+  readonly authHeaderMode?: LlmAuthHeaderMode;
   readonly timeoutMs?: number; // default 25000
   readonly temperature?: number; // default 0.1
   readonly fetchImpl?: typeof fetch;
@@ -61,14 +67,7 @@ const SHARED_NOOP = new NoOpDiagnoserAdapter();
 /** 模型响应不满足契约时抛它，由外层统一降级。 */
 class LlmResponseError extends Error {}
 
-interface TokenUsage {
-  readonly promptTokens: number;
-  readonly completionTokens: number;
-  readonly totalTokens: number;
-  readonly promptCacheHitTokens: number;
-}
-
-const EMPTY_USAGE: TokenUsage = {
+const EMPTY_USAGE: LlmTokenUsage = {
   promptTokens: 0,
   completionTokens: 0,
   totalTokens: 0,
@@ -90,41 +89,6 @@ function readText(value: unknown): string | undefined {
   if (trimmed.length === 0) return undefined;
   if (trimmed.toLowerCase() === 'null') return undefined;
   return trimmed;
-}
-
-/**
- * 从 `choices[0].message.content` 里取出 JSON 文本：
- * 兼容纯 JSON、```json ... ``` 代码块包裹、以及带前后说明的 `{...}` 片段。
- */
-function extractMessageContent(body: unknown): string {
-  const root = asRecord(body);
-  if (root === undefined) throw new LlmResponseError('响应体不是 JSON 对象');
-
-  const choices = root['choices'];
-  if (!Array.isArray(choices) || choices.length === 0) {
-    throw new LlmResponseError('响应缺少 choices[0]');
-  }
-
-  const choice = asRecord(choices[0]);
-  const message = asRecord(choice?.['message']);
-  const content = message?.['content'];
-
-  if (typeof content === 'string') {
-    if (content.trim().length === 0) throw new LlmResponseError('模型返回内容为空');
-    return content;
-  }
-
-  // 少数网关把 content 返回成 [{ type: 'text', text: '...' }] 形态。
-  if (Array.isArray(content)) {
-    const joined = content
-      .map((part) => asRecord(part)?.['text'])
-      .filter((text): text is string => typeof text === 'string')
-      .join('\n')
-      .trim();
-    if (joined.length > 0) return joined;
-  }
-
-  throw new LlmResponseError('响应缺少 choices[0].message.content');
 }
 
 function extractJsonPayload(content: string): unknown {
@@ -151,32 +115,6 @@ function parseJson(text: string): unknown {
   } catch {
     throw new LlmResponseError('模型返回的不是合法 JSON');
   }
-}
-
-function readTokenCount(value: unknown): number | undefined {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return undefined;
-  return Math.floor(value);
-}
-
-/**
- * 从 `body.usage` 里提取 token 统计：
- * 兼容 OpenAI 标准的 prompt_tokens / completion_tokens / total_tokens /
- * `prompt_tokens_details.cached_tokens`，以及 DeepSeek 的 `prompt_cache_hit_tokens`。
- */
-function extractUsage(body: unknown): TokenUsage {
-  const usage = asRecord(asRecord(body)?.['usage']);
-  if (usage === undefined) return EMPTY_USAGE;
-
-  const promptTokens = readTokenCount(usage['prompt_tokens']) ?? 0;
-  const completionTokens = readTokenCount(usage['completion_tokens']) ?? 0;
-  const totalTokens = readTokenCount(usage['total_tokens']) ?? promptTokens + completionTokens;
-  const details = asRecord(usage['prompt_tokens_details']);
-  const promptCacheHitTokens =
-    readTokenCount(usage['prompt_cache_hit_tokens']) ??
-    readTokenCount(details?.['cached_tokens']) ??
-    0;
-
-  return { promptTokens, completionTokens, totalTokens, promptCacheHitTokens };
 }
 
 function parseCitedFactIds(value: unknown): string[] {
@@ -266,6 +204,8 @@ export class OpenAICompatibleDiagnoserAdapter implements SemanticDiagnoserPort {
   private readonly baseUrl: string;
   private readonly apiKey: string;
   private readonly model: string;
+  private readonly apiFormat: LlmApiFormat;
+  private readonly authHeaderMode: LlmAuthHeaderMode;
   private readonly timeoutMs: number;
   private readonly temperature: number;
   private readonly fetchImpl: typeof fetch;
@@ -283,6 +223,8 @@ export class OpenAICompatibleDiagnoserAdapter implements SemanticDiagnoserPort {
     this.baseUrl = baseUrl;
     this.apiKey = options.apiKey ?? '';
     this.model = model;
+    this.apiFormat = options.apiFormat ?? 'openai-completions';
+    this.authHeaderMode = options.authHeaderMode ?? defaultAuthHeaderMode(this.apiFormat);
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.temperature = options.temperature ?? DEFAULT_TEMPERATURE;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
@@ -354,69 +296,30 @@ export class OpenAICompatibleDiagnoserAdapter implements SemanticDiagnoserPort {
 
   // --- internals -----------------------------------------------------------
 
-  private get endpoint(): string {
-    return `${this.baseUrl.replace(/\/+$/, '')}/chat/completions`;
-  }
-
   private async requestAnnotation(
     request: L2DiagnosisRequest,
     targetId: string,
     contentHash: string | undefined,
-  ): Promise<{ annotation: SemanticAnnotation; usage: TokenUsage }> {
+  ): Promise<{ annotation: SemanticAnnotation; usage: LlmTokenUsage }> {
     const { systemPrompt, userPrompt } = packDiagnosisPrompt(request);
 
-    const headers: Record<string, string> = {
-      'content-type': 'application/json',
-      accept: 'application/json',
-    };
-    if (this.apiKey.length > 0) {
-      headers['authorization'] = `Bearer ${this.apiKey}`;
-    }
+    const completion = await callLlmCompletion({
+      baseUrl: this.baseUrl,
+      apiKey: this.apiKey,
+      model: this.model,
+      apiFormat: this.apiFormat,
+      authHeaderMode: this.authHeaderMode,
+      systemPrompt,
+      userPrompt,
+      temperature: this.temperature,
+      timeoutMs: this.timeoutMs,
+      fetchImpl: this.fetchImpl,
+    });
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-
-    let body: unknown;
-    try {
-      const response = await this.fetchImpl(this.endpoint, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          model: this.model,
-          temperature: this.temperature,
-          stream: false,
-          messages: [
-            { role: 'system', content: systemPrompt },
-            { role: 'user', content: userPrompt },
-          ],
-        }),
-        signal: controller.signal,
-      });
-
-      if (!response.ok) {
-        throw new LlmResponseError(`LLM 服务返回 HTTP ${response.status}`);
-      }
-
-      const raw = await response.text();
-      try {
-        body = JSON.parse(raw);
-      } catch {
-        throw new LlmResponseError('LLM 响应体不是合法 JSON');
-      }
-    } catch (error) {
-      if (isAbortError(error)) {
-        throw new LlmResponseError(`LLM 请求超过 ${this.timeoutMs}ms 超时`);
-      }
-      throw error;
-    } finally {
-      clearTimeout(timer);
-    }
-
-    const content = extractMessageContent(body);
-    const payload = extractJsonPayload(content);
+    const payload = extractJsonPayload(completion.text);
     return {
       annotation: buildAnnotation(payload, request, targetId, contentHash),
-      usage: extractUsage(body),
+      usage: completion.usage,
     };
   }
 
@@ -445,7 +348,7 @@ export class OpenAICompatibleDiagnoserAdapter implements SemanticDiagnoserPort {
     }
 
     // 只保留经过清洗的原因描述：绝不把 apiKey / 请求头写进批注。
-    const reason = sanitizeReason(error);
+    const reason = scrubSecretFromText(sanitizeReason(error), this.apiKey);
     return {
       ...base,
       verificationStatus: 'degraded_offline',
@@ -459,7 +362,7 @@ export class OpenAICompatibleDiagnoserAdapter implements SemanticDiagnoserPort {
     readonly targetId: string;
     readonly contentHash?: string;
     readonly outcome: LlmCacheOutcome;
-    readonly usage: TokenUsage;
+    readonly usage: LlmTokenUsage;
     readonly latencyMs: number;
   }): void {
     const ledger = this.usageLedger;
@@ -488,12 +391,6 @@ export class OpenAICompatibleDiagnoserAdapter implements SemanticDiagnoserPort {
       // 审计账本写盘失败不得中断诊断主链路。
     }
   }
-}
-
-function isAbortError(error: unknown): boolean {
-  if (typeof error !== 'object' || error === null) return false;
-  const name = (error as { name?: unknown }).name;
-  return name === 'AbortError' || name === 'TimeoutError';
 }
 
 /** 把任意错误压成一行短描述（不含 apiKey、不含请求头）。 */

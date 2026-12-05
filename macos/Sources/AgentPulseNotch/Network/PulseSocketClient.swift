@@ -21,6 +21,7 @@ public final class PulseSocketClient: @unchecked Sendable {
 
     private static let environmentSocketPathKey = "AGENT_PULSE_SOCKET_PATH"
     private static let reconnectDelay: TimeInterval = 1.5
+    private static let sendTimeoutSeconds: Int = 2
     private static let maxLineBytes = 16 * 1024 * 1024
     private static let readChunkSize = 64 * 1024
 
@@ -44,6 +45,8 @@ public final class PulseSocketClient: @unchecked Sendable {
     private var pendingReconnect = false
     private var reconnectGeneration: UInt64 = 0
     private var isStopped = true
+    internal var onSendForTesting: (@Sendable (IpcClientMessage) -> Void)?
+    internal var onSendRawJsonForTesting: (@Sendable (String) -> Void)?
 
     // MARK: - Lifecycle
 
@@ -96,10 +99,45 @@ public final class PulseSocketClient: @unchecked Sendable {
     /// not connected (and never throws).
     ///
     /// v0.9: `.interactionResponse`（权限 allow/deny、问答 answer、fallback_native）
-    /// 走同一条编码路径 —— `IpcClientMessage` 的编码器已把它序列化成
-    /// `{"type":"interaction_response","response":{...}}`，与 `src/ports/live.ts` 一致。
+    /// 与 Phase 4 `.clientFocusState` / `.harnessWorkshopRefresh` 走同一条编码路径 ——
+    /// `IpcClientMessage` 的编码器已把它序列化成对应 NDJSON 行，与 `src/ports/live.ts` 一致。
     public func send(_ message: IpcClientMessage) {
+        onSendForTesting?(message)
         guard let payload = Self.wireData(for: message) else { return }
+        if let line = String(data: payload.dropLast(), encoding: .utf8) {
+            onSendRawJsonForTesting?(line)
+        }
+        queue.async { [weak self] in
+            guard let self, self.fileDescriptor >= 0 else { return }
+            if !self.writeData(payload) {
+                self.handleDisconnect(reason: "write_failed")
+            }
+        }
+    }
+
+    public func sendWorkspaceDisplayConfig(idleRetentionMinutes: Int, maxWorkspaces: Int) {
+        sendRawEncodable(
+            WorkspaceDisplayConfigPayload(
+                idleRetentionMinutes: idleRetentionMinutes,
+                maxWorkspaces: maxWorkspaces
+            )
+        )
+    }
+
+    public func sendClearCompletedWorkspaces() {
+        sendRawEncodable(ClearCompletedWorkspacesPayload())
+    }
+
+    public func sendRuntimeGuardrailConfig(enabled: Bool) {
+        sendRawEncodable(RuntimeGuardrailConfigPayload(enabled: enabled))
+    }
+
+    private func sendRawEncodable<T: Encodable>(_ message: T) {
+        guard var payload = try? JSONEncoder().encode(message) else { return }
+        if let line = String(data: payload, encoding: .utf8) {
+            onSendRawJsonForTesting?(line)
+        }
+        payload.append(0x0A)
         queue.async { [weak self] in
             guard let self, self.fileDescriptor >= 0 else { return }
             if !self.writeData(payload) {
@@ -163,6 +201,11 @@ public final class PulseSocketClient: @unchecked Sendable {
             scheduleReconnect()
             return
         }
+
+        // Bound blocking socket writes (e.g., full kernel buffer / stalled daemon)
+        // so writeData never stalls the serial IPC dispatch queue indefinitely.
+        var sendTimeout = timeval(tv_sec: Self.sendTimeoutSeconds, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, socklen_t(MemoryLayout<timeval>.size))
 
         fileDescriptor = fd
         receiveBuffer.removeAll(keepingCapacity: true)
@@ -322,8 +365,18 @@ public final class PulseSocketClient: @unchecked Sendable {
                     offset += written
                     continue
                 }
-                if written < 0 && errno == EINTR {
-                    continue
+                if written < 0 {
+                    let writeErrno = errno
+                    if writeErrno == EINTR {
+                        continue
+                    }
+                    if writeErrno == EAGAIN || writeErrno == EWOULDBLOCK {
+                        AppTraceRecorder.shared.record(
+                            "socket_write_timeout",
+                            data: ["errno": "\(writeErrno)"]
+                        )
+                        return false
+                    }
                 }
                 return false
             }
@@ -335,5 +388,35 @@ public final class PulseSocketClient: @unchecked Sendable {
         guard var data = try? JSONEncoder().encode(message) else { return nil }
         data.append(0x0A)
         return data
+    }
+}
+
+private struct WorkspaceDisplayConfigPayload: Encodable {
+    let type: String
+    let idleRetentionMinutes: Int
+    let maxWorkspaces: Int
+
+    init(idleRetentionMinutes: Int, maxWorkspaces: Int) {
+        self.type = "workspace_display_config"
+        self.idleRetentionMinutes = idleRetentionMinutes
+        self.maxWorkspaces = maxWorkspaces
+    }
+}
+
+private struct ClearCompletedWorkspacesPayload: Encodable {
+    let type: String
+
+    init() {
+        self.type = "clear_completed_workspaces"
+    }
+}
+
+private struct RuntimeGuardrailConfigPayload: Encodable {
+    let type: String
+    let enabled: Bool
+
+    init(enabled: Bool) {
+        self.type = "runtime_guardrail_config"
+        self.enabled = enabled
     }
 }

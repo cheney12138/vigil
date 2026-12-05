@@ -20,6 +20,18 @@ public enum DrawerMode: String, Sendable, Equatable {
     case assets
 }
 
+public struct HarnessPlaybookBatchTarget: Sendable, Equatable {
+    public let sourceId: String
+    public let playbookId: String
+    public let enabled: Bool
+
+    public init(sourceId: String, playbookId: String, enabled: Bool = true) {
+        self.sourceId = sourceId
+        self.playbookId = playbookId
+        self.enabled = enabled
+    }
+}
+
 @MainActor
 @Observable
 public final class PulseStore {
@@ -62,6 +74,57 @@ public final class PulseStore {
     /// 当前正在冒泡的告警（nil = 不冒泡）。
     public var transientAlertBanner: AlertBannerState?
 
+    // MARK: - 并行任务完成轻量微展提示（Completion Peek）
+
+    public enum CompletionPeekTone: String, Equatable, Sendable {
+        case success
+        case warn
+        case failed
+    }
+
+    public struct CompletionPeekState: Equatable, Sendable {
+        public let id: String
+        public let workspaceId: String
+        public let multicaIssueId: String?
+        public let agentType: String
+        public let title: String
+        public let subtitle: String
+        public let completedCount: Int
+        public let remainingBusyCount: Int
+        public let tone: CompletionPeekTone
+
+        public init(
+            id: String,
+            workspaceId: String,
+            multicaIssueId: String?,
+            agentType: String,
+            title: String,
+            subtitle: String,
+            completedCount: Int,
+            remainingBusyCount: Int,
+            tone: CompletionPeekTone
+        ) {
+            self.id = id
+            self.workspaceId = workspaceId
+            self.multicaIssueId = multicaIssueId
+            self.agentType = agentType
+            self.title = title
+            self.subtitle = subtitle
+            self.completedCount = completedCount
+            self.remainingBusyCount = remainingBusyCount
+            self.tone = tone
+        }
+    }
+
+    /// 并行任务完成微展悬停提示（nil = 不微展）。
+    public var completionPeek: CompletionPeekState?
+    /// 视觉微展态：由 `NotchPanelController` 在 NSPanel 静默扩窗后的下一帧驱动。
+    public var visualPeek: Bool = false
+    /// 点击或悬停展开某个 Multica 子任务微展提示时，供 `ExpandedDrawerView` 自动切到对应子 Issue pill。
+    public var pendingMulticaIssueFocusId: String?
+    /// 完成微展提示的悬停停留时长（秒）。
+    public static let completionPeekLingerSeconds: Double = 1.85
+
     // MARK: - Observable state
 
     /// All live sessions, most recently active first.
@@ -77,8 +140,33 @@ public final class PulseStore {
     /// 用于把「NSPanel 几何」与「SwiftUI 水滴形变」解耦成两阶段编排。
     /// `isExpanded` 是逻辑意图（谁该展开），`visualExpanded` 是绘制指令（此刻长多大）。
     public var visualExpanded: Bool = false
+    /// 展开/收起弹簧动画期间的标记，供视图在动画帧期避免额外布局抖动。
+    public var isAnimatingExpansion: Bool = false
+    // MARK: - 用户设置偏好（持久化至 UserDefaults）
+
+    public var screenPlacementMode: ScreenPlacementMode
+    public var hoverToExpandEnabled: Bool
+    public var hoverExpandDelayPreset: HoverDelayPreset
     /// 开发调试常驻开关：开启后点击窗口外部不会自动收起。
-    public var isPinned: Bool = UserDefaults.standard.bool(forKey: "AgentPulse.isPinned")
+    public var isPinned: Bool
+    public var autoExpandOnApproval: Bool
+    public var completionPeekEnabled: Bool
+    public var completionPeekDurationPreset: PeekDurationPreset
+    public var alertBannerEnabled: Bool
+    public var alertBannerDurationPreset: AlertDurationPreset
+    public var restorePanelAfterBackgroundApproval: Bool
+    /// 网络中断（EOF / 超时等可重试报错）自动静默重试开关（默认开启）。
+    public var autoRetryEnabled: Bool
+    public var autoRetryLimitPreset: AutoRetryLimitPreset
+    public var foregroundDeferralMode: ForegroundDeferralMode
+    public var completedTabRetentionPreset: CompletedTabRetentionPreset
+    public var maxWorkspaceTabsPreset: MaxWorkspaceTabsPreset
+    /// 运行时轻量护栏提醒开关（撞文件 / 历史踩坑，默认关闭）。
+    public var runtimeGuardrailHintsEnabled: Bool
+    /// 高危终端命令二次确认开关（默认关闭）。
+    public var dangerousCommandGuardEnabled: Bool
+    @ObservationIgnored public var onScreenPlacementChanged: (() -> Void)?
+    @ObservationIgnored public var onWindowPreferencesChanged: (() -> Void)?
     /// 展开态内容自适应高度：由 `ExpandedDrawerView` 实测内容自然高度后回调，
     /// 面板与岛体据此伸缩底边（顶边永远贴死屏幕顶部）。
     public var desiredExpandedHeight: CGFloat = NotchGeometry.expandedSize.height
@@ -100,19 +188,145 @@ public final class PulseStore {
     public var assetCandidates: [AssetCandidate] = []
     public var selectedAssetScope: String = "all"
     public var inFlightAssetIds: Set<String> = []
+    public private(set) var inFlightAssetReviewIds: Set<String> = []
+    public private(set) var assetReviewErrorByCandidateId: [String: String] = [:]
+    public private(set) var assetReviewsByCandidateId: [String: AssetAiReview] = [:]
+    /// 首次展开 3 步微型气泡引导当前步骤（nil 表示未激活）。
+    public var activeOnboardingStep: OnboardingGuideStep? = nil
+
+    /// 六源（Claude Code / Codex / WorkBuddy / Antigravity / Pi / DeepSeek Harness）监听开关、Hook 与效能增强包状态。
+    public static let defaultAgentSources: [AgentSourceStatus] = [
+        AgentSourceStatus(
+            id: ManagedAgentSourceId.claudeCode.rawValue,
+            monitoringEnabled: true,
+            detectedOnDisk: false,
+            activeSessionCount: 0,
+            hookSupported: true,
+            hookInstalled: false,
+            hookConfigPath: "~/.claude/settings.json",
+            harnessPackSupported: true,
+            harnessPackInstalled: false,
+            harnessPackPath: "~/.claude/CLAUDE.md"
+        ),
+        AgentSourceStatus(
+            id: ManagedAgentSourceId.codex.rawValue,
+            monitoringEnabled: true,
+            detectedOnDisk: false,
+            activeSessionCount: 0,
+            hookSupported: true,
+            hookInstalled: false,
+            hookConfigPath: "~/.codex/hooks.json",
+            harnessPackSupported: true,
+            harnessPackInstalled: false,
+            harnessPackPath: "~/.codex/AGENTS.md"
+        ),
+        AgentSourceStatus(
+            id: ManagedAgentSourceId.workbuddy.rawValue,
+            monitoringEnabled: true,
+            detectedOnDisk: false,
+            activeSessionCount: 0,
+            hookSupported: true,
+            hookInstalled: false,
+            hookConfigPath: "~/.workbuddy/settings.json",
+            harnessPackSupported: true,
+            harnessPackInstalled: false,
+            harnessPackPath: "~/.workbuddy/AGENTS.md"
+        ),
+        AgentSourceStatus(
+            id: ManagedAgentSourceId.antigravity.rawValue,
+            monitoringEnabled: true,
+            detectedOnDisk: false,
+            activeSessionCount: 0,
+            hookSupported: true,
+            hookInstalled: false,
+            hookConfigPath: "~/.gemini/antigravity",
+            harnessPackSupported: false,
+            harnessPackInstalled: false,
+            harnessPackPath: nil
+        ),
+        AgentSourceStatus(
+            id: ManagedAgentSourceId.pi.rawValue,
+            monitoringEnabled: true,
+            detectedOnDisk: false,
+            activeSessionCount: 0,
+            hookSupported: true,
+            hookInstalled: false,
+            hookConfigPath: "~/.pi/agent/extensions",
+            harnessPackSupported: true,
+            harnessPackInstalled: false,
+            harnessPackPath: "~/.pi/agent/AGENTS.md"
+        ),
+        AgentSourceStatus(
+            id: ManagedAgentSourceId.dsh.rawValue,
+            monitoringEnabled: true,
+            detectedOnDisk: false,
+            activeSessionCount: 0,
+            hookSupported: true,
+            hookInstalled: false,
+            hookConfigPath: "~/.dsh/hooks.json",
+            harnessPackSupported: true,
+            harnessPackInstalled: false,
+            harnessPackPath: "~/.dsh/AGENTS.md"
+        ),
+    ]
+    public private(set) var agentSources: [AgentSourceStatus] = PulseStore.defaultAgentSources
+    public private(set) var lastSourceControlResult: SourceControlResult?
+    public private(set) var inFlightSourceIds: Set<String> = []
+    public private(set) var inFlightHarnessPackIds: Set<String> = []
+
+    /// 能效工坊（Phase 4C）状态、单按钮局部 loading 集合与反馈文案。
+    public private(set) var harnessWorkshop: HarnessWorkshopSnapshot?
+    public private(set) var inFlightPlaybookKeys: Set<String> = []
+    public private(set) var harnessWorkshopFeedbackMessage: String?
+    public private(set) var isBatchApplyingPlaybooks: Bool = false
+    public private(set) var batchPlaybookTotalCount: Int = 0
+    public private(set) var batchPlaybookCompletedCount: Int = 0
+
+    /// 托管与卸载（Phase 5）白盒资产清单、局部 loading 与操作反馈。
+    public private(set) var managedArtifacts: ManagedArtifactsSnapshot?
+    public private(set) var isManagedArtifactsRefreshing: Bool = false
+    public private(set) var inFlightManagedArtifactAction: String?
+    public private(set) var managedArtifactsFeedbackMessage: String?
+    public private(set) var managedArtifactsFeedbackIsError: Bool = false
+
+    /// Token 耗能解剖最新快照（断开重连时保留缓存，避免闪烁）。
+    public private(set) var costAudit: CostAuditSnapshot?
+
+    /// 统一外部模型接入与路由配置状态。
+    public var llmConfig: LlmConfigSnapshot?
+    public var isLlmConfigSaving: Bool = false
+    public var isLlmConfigTesting: Bool = false
+    public var lastLlmSaveFeedback: (ok: Bool, message: String)?
+    public var lastLlmTestResult: LlmConnectivityTestResult?
+    public var testingLlmTargetKey: String?
 
     // MARK: - Private wiring
 
     @ObservationIgnored private let client: PulseSocketClient
-    @ObservationIgnored private var isRunning = false
+    @ObservationIgnored private let userDefaults: UserDefaults
+    @ObservationIgnored private let soundManager: VigilSoundManager
+    @ObservationIgnored private let guardConfigURL: URL?
+    @ObservationIgnored private(set) var isRunning = false
+    @ObservationIgnored private var inFlightSourceTimeoutTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var inFlightHarnessPackTimeoutTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var inFlightPlaybookTimeoutTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var assetReviewTimeoutTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var managedArtifactsActionTimeoutTask: Task<Void, Never>?
+    @ObservationIgnored private var managedArtifactsRefreshTimeoutTask: Task<Void, Never>?
+    @ObservationIgnored private var activeLlmSaveRequestId: String?
+    @ObservationIgnored private var activeLlmTestRequestId: String?
+    @ObservationIgnored private var llmSaveTimeoutTask: Task<Void, Never>?
+    @ObservationIgnored private var llmTestTimeoutTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingPlaybookBatchQueue: [HarnessPlaybookBatchTarget] = []
+    @ObservationIgnored private var activeBatchPlaybookKey: String?
+    @ObservationIgnored private var batchHadError: Bool = false
+    @ObservationIgnored private var batchLastErrorMessage: String?
     @ObservationIgnored private var toastGeneration = 0
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     /// 已经冒过泡 / 已经展开展示过的告警指纹，避免同一条报错反复弹。
     @ObservationIgnored private var seenAlertBannerIds: Set<String> = []
     @ObservationIgnored private var alertBannerGeneration = 0
     @ObservationIgnored private var alertBannerTask: Task<Void, Never>?
-    /// 告警冒泡横幅的停留时长（6 秒后自动收回）。
-    private static let alertBannerLingerSeconds: Double = 6
     /// 待处理交互请求的过期清扫间隔（秒）：避免一张早已超时的卡一直钉在岛上。
     private static let interactionSweepIntervalSeconds: Double = 5
     @ObservationIgnored private var interactionSweepTask: Task<Void, Never>?
@@ -120,15 +334,188 @@ public final class PulseStore {
     @ObservationIgnored private var autoExpandedForInteraction = false
     /// 已经触发过自动展开逻辑的交互请求 ID，防止快照重发同一请求时强行抢回展开态。
     @ObservationIgnored private var seenInteractionIds: Set<String> = []
+    /// 是否由宿主原生「等待用户确认」自动展开（仅自动展开且未钉住时，恢复运行/结束后自动收起）。
+    @ObservationIgnored private var autoExpandedForWaitingUser = false
+    /// 已经触发过自动展开的原生等待指纹，防止用户手动收起后在同一次等待中被反复强弹。
+    @ObservationIgnored private var seenWaitingUserAutoExpandIds: Set<String> = []
+    @ObservationIgnored private var lastAutoExpandAt: Date?
+    @ObservationIgnored private var workspaceIdBeforeInteractionAutoFocus: String?
+    @ObservationIgnored private var axApprovalBridge: AntigravityAXApprovalBridge?
+    @ObservationIgnored private var rawSessions: [LiveSessionSnapshot] = []
+    @ObservationIgnored private var rawWorkspaces: [WorkspaceSummary] = []
+    @ObservationIgnored private(set) var mountedCleanAntigravitySessionIds: Set<String> = []
+    @ObservationIgnored private(set) var allMountedAntigravitySessionIds: Set<String> = []
+    @ObservationIgnored private(set) var isAntigravityTurboMode: Bool = false
+    @ObservationIgnored nonisolated(unsafe) private var frontmostAppObserver: NSObjectProtocol?
+    @ObservationIgnored private var lastSentFocusSignature: String?
+    @ObservationIgnored private var lastSentWorkspaceDisplayConfigSignature: String?
+    @ObservationIgnored private var lastSentRuntimeGuardrailConfigSignature: String?
+
+    var rawSessionsForAxBridge: [LiveSessionSnapshot] { rawSessions }
+
+    private struct ObservedRunningUnit: Equatable {
+        let unitKey: String
+        let workspaceId: String
+        let multicaIssueKey: String?
+        let multicaIssueId: String?
+        let multicaIssueTitle: String?
+    }
+
+    @ObservationIgnored private var hasSeededRunningUnits = false
+    @ObservationIgnored private var observedRunningUnits: [String: ObservedRunningUnit] = [:]
+    @ObservationIgnored private var seenCompletedSignatures: Set<String> = []
+    @ObservationIgnored private var completionPeekGeneration = 0
+    @ObservationIgnored private var completionPeekTask: Task<Void, Never>?
+    @ObservationIgnored private var hasSeededRedAlertWorkspaces = false
+    @ObservationIgnored private var previousRedAlertWorkspaceIds: Set<String> = []
+
+    private static var isRunningUnderXCTest: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            || NSClassFromString("XCTestCase") != nil
+    }
+
+    /// 应用启动基准时间戳（毫秒），避免对重启前早已失败的历史旧会话误触发自动重试。
+    @ObservationIgnored public let appStartedAtMs: Double = Date().timeIntervalSince1970 * 1000
+    public nonisolated static let nativeAxRequestPrefix = "agy-ax:"
+
+    /// 是否处于自动弹出后的保护窗口（1.6 秒内屏蔽意外的外部点击收起）。
+    public var isWithinAutoExpandGracePeriod: Bool {
+        guard let lastAutoExpandAt else { return false }
+        return Date().timeIntervalSince(lastAutoExpandAt) < 1.6
+    }
+
+    /// 是否由原生「等待确认」自动展开或正在进行交互引导（防止鼠标在岛外时被 hover 定时器秒收起）。
+    public var shouldHoldForAutoExpandedAttention: Bool {
+        autoExpandedForWaitingUser || activeOnboardingStep != nil
+    }
 
     // MARK: - Init
 
     public init(
         socketPath: String = PulseSocketClient.defaultSocketPath(),
-        client: PulseSocketClient? = nil
+        client: PulseSocketClient? = nil,
+        userDefaults: UserDefaults = .standard,
+        soundManager: VigilSoundManager? = nil,
+        guardConfigURL: URL? = nil
     ) {
         self.socketPath = socketPath
         self.client = client ?? PulseSocketClient(socketPath: socketPath)
+        self.userDefaults = userDefaults
+        self.soundManager = soundManager ?? .shared
+        self.guardConfigURL = guardConfigURL
+        self.screenPlacementMode = Self.readRawEnum(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.screenPlacement,
+            defaultValue: .followMouse
+        )
+        self.hoverToExpandEnabled = Self.readBool(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.hoverToExpandEnabled,
+            defaultValue: true
+        )
+        self.hoverExpandDelayPreset = Self.readRawEnum(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.hoverExpandDelayPreset,
+            defaultValue: .standard
+        )
+        self.isPinned = Self.readBool(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.isPinned,
+            defaultValue: false
+        )
+        self.autoExpandOnApproval = Self.readBool(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.autoExpandOnApproval,
+            defaultValue: true
+        )
+        self.completionPeekEnabled = Self.readBool(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.completionPeekEnabled,
+            defaultValue: true
+        )
+        self.completionPeekDurationPreset = Self.readRawEnum(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.completionPeekDurationPreset,
+            defaultValue: .standard
+        )
+        self.alertBannerEnabled = Self.readBool(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.alertBannerEnabled,
+            defaultValue: true
+        )
+        self.alertBannerDurationPreset = Self.readRawEnum(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.alertBannerDurationPreset,
+            defaultValue: .standard
+        )
+        self.restorePanelAfterBackgroundApproval = Self.readBool(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.restorePanelAfterBackgroundApproval,
+            defaultValue: true
+        )
+        self.autoRetryEnabled = Self.readBool(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.autoRetryEnabled,
+            defaultValue: true
+        )
+        self.autoRetryLimitPreset = Self.readIntEnum(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.autoRetryLimitPreset,
+            defaultValue: .three
+        )
+        self.foregroundDeferralMode = Self.readRawEnum(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.foregroundDeferralMode,
+            defaultValue: .all
+        )
+        self.completedTabRetentionPreset = Self.readIntEnum(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.completedTabRetentionMinutes,
+            defaultValue: .twoHours
+        )
+        self.maxWorkspaceTabsPreset = Self.readIntEnum(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.maxWorkspaceTabs,
+            defaultValue: .four
+        )
+        self.runtimeGuardrailHintsEnabled = Self.readBool(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.runtimeGuardrailHintsEnabled,
+            defaultValue: false
+        )
+        self.dangerousCommandGuardEnabled = Self.readBool(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.dangerousCommandGuardEnabled,
+            defaultValue: false
+        )
+        self.axApprovalBridge = AntigravityAXApprovalBridge(store: self)
+    }
+
+    deinit {
+        if let frontmostAppObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(frontmostAppObserver)
+        }
+    }
+
+    private static func readBool(from defaults: UserDefaults, forKey key: String, defaultValue: Bool) -> Bool {
+        defaults.object(forKey: key) == nil ? defaultValue : defaults.bool(forKey: key)
+    }
+
+    private static func readRawEnum<T: RawRepresentable>(
+        from defaults: UserDefaults,
+        forKey key: String,
+        defaultValue: T
+    ) -> T where T.RawValue == String {
+        defaults.string(forKey: key).flatMap(T.init(rawValue:)) ?? defaultValue
+    }
+
+    private static func readIntEnum<T: RawRepresentable>(
+        from defaults: UserDefaults,
+        forKey key: String,
+        defaultValue: T
+    ) -> T where T.RawValue == Int {
+        guard defaults.object(forKey: key) != nil else { return defaultValue }
+        return T(rawValue: defaults.integer(forKey: key)) ?? defaultValue
     }
 
     // MARK: - Connection lifecycle
@@ -136,6 +523,17 @@ public final class PulseStore {
     public func start() {
         guard !isRunning else { return }
         isRunning = true
+        if frontmostAppObserver == nil {
+            frontmostAppObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.pushClientFocusState()
+                }
+            }
+        }
         client.start(
             onMessage: { [weak self] message in
                 Task { @MainActor [weak self] in
@@ -144,24 +542,58 @@ public final class PulseStore {
             },
             onStatusChange: { [weak self] connected in
                 Task { @MainActor [weak self] in
-                    self?.isConnected = connected
-                    if !connected {
-                        self?.notchState = nil
-                        self?.inFlightAssetIds.removeAll()
-                    }
+                    self?.handleConnectionStatusChanged(connected)
                 }
             }
         )
-        client.send(.getSnapshot)
+        syncAxApprovalBridgePolling()
+    }
+
+    internal func handleConnectionStatusChanged(_ connected: Bool) {
+        isConnected = connected
+        if connected {
+            pushClientFocusState(force: true)
+            pushWorkspaceDisplayConfig(force: true)
+            pushRuntimeGuardrailConfig(force: true)
+            refreshLlmConfig()
+        } else {
+            notchState = nil
+            inFlightAssetIds.removeAll()
+            clearInFlightAssetReviews()
+            clearInFlightSources()
+            clearInFlightLlmRequests()
+            resetCompletionPeekTracking()
+            resetRedAlertSoundTracking()
+            lastSentFocusSignature = nil
+            lastSentWorkspaceDisplayConfigSignature = nil
+            lastSentRuntimeGuardrailConfigSignature = nil
+            clearDaemonPendingInteractionsOnDisconnect()
+        }
+        syncAxApprovalBridgePolling()
     }
 
     public func stop() {
         guard isRunning else { return }
         isRunning = false
+        if let frontmostAppObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(frontmostAppObserver)
+            self.frontmostAppObserver = nil
+        }
+        lastSentFocusSignature = nil
+        lastSentWorkspaceDisplayConfigSignature = nil
+        lastSentRuntimeGuardrailConfigSignature = nil
         client.stop()
         isConnected = false
         notchState = nil
         inFlightAssetIds.removeAll()
+        clearInFlightAssetReviews()
+        clearInFlightSources()
+        clearInFlightLlmRequests()
+        resetCompletionPeekTracking()
+        resetRedAlertSoundTracking()
+        dismissCompletionPeek()
+        clearDaemonPendingInteractionsOnDisconnect()
+        syncAxApprovalBridgePolling()
     }
 
     /// Re-requests a full snapshot from the daemon (cheap reconciliation path).
@@ -174,6 +606,7 @@ public final class PulseStore {
         AppTraceRecorder.shared.record("system_wake_reconnect")
         client.reconnectOrPing()
         pruneExpiredInteractions()
+        syncAxApprovalBridgePolling()
     }
 
     // MARK: - UI intents
@@ -183,38 +616,574 @@ public final class PulseStore {
     }
 
     public func setExpanded(_ expanded: Bool) {
+        setExpanded(expanded, autoFocusActiveWorkspace: true)
+    }
+
+    private func setExpanded(_ expanded: Bool, autoFocusActiveWorkspace: Bool) {
         guard isExpanded != expanded else { return }
         isExpanded = expanded
         // 展开后卡片里本来就能看到告警，冒泡胶囊立即收回，不和抽屉重复刷屏。
         if expanded {
             pruneExpiredInteractions()
+            if autoFocusActiveWorkspace {
+                autoFocusActiveWorkspaceOnExpandIfNeeded()
+            }
             dismissTransientAlertBanner()
+            dismissCompletionPeek()
         } else {
+            lastAutoExpandAt = nil
             autoExpandedForInteraction = false
+            autoExpandedForWaitingUser = false
             // 收起回刘海：还有没处理的交互请求，就把那枚常驻冒泡重新滴出来。
             syncInteractionBanner()
         }
+    }
+
+    // MARK: - 首次展开 3 步气泡引导状态机
+
+    public func triggerOnboardingIfEligible(hasWaveCard: Bool, defaults: UserDefaults? = nil) {
+        let targetDefaults = defaults ?? userDefaults
+        guard !targetDefaults.bool(forKey: VigilPreferenceKeys.hasCompletedOnboardingGuide),
+              isExpanded,
+              hasWaveCard,
+              activeOnboardingStep == nil else {
+            return
+        }
+        activeOnboardingStep = .mascotNarrate
+    }
+
+    public func advanceOnboardingStep(defaults: UserDefaults? = nil) {
+        let targetDefaults = defaults ?? userDefaults
+        guard let current = activeOnboardingStep else { return }
+        if let next = current.next {
+            activeOnboardingStep = next
+        } else {
+            activeOnboardingStep = nil
+            targetDefaults.set(true, forKey: VigilPreferenceKeys.hasCompletedOnboardingGuide)
+        }
+    }
+
+    public func dismissOnboardingGuide(defaults: UserDefaults? = nil) {
+        let targetDefaults = defaults ?? userDefaults
+        activeOnboardingStep = nil
+        targetDefaults.set(true, forKey: VigilPreferenceKeys.hasCompletedOnboardingGuide)
+    }
+
+    public func replayOnboardingGuide(defaults: UserDefaults? = nil) {
+        let targetDefaults = defaults ?? userDefaults
+        targetDefaults.set(false, forKey: VigilPreferenceKeys.hasCompletedOnboardingGuide)
+        if drawerMode != .runtime {
+            drawerMode = .runtime
+        }
+        activeOnboardingStep = .mascotNarrate
+        lastAutoExpandAt = Date()
+        if !isExpanded {
+            setExpanded(true)
+        }
+    }
+
+    private func workspaceHasPendingInteraction(_ workspace: WorkspaceSummary) -> Bool {
+        pendingInteractions.contains { !$0.isExpired() && Self.interaction($0, belongsTo: workspace) }
+    }
+
+    /// 收起态 → 展开态瞬间：若当前停留工作区处于闲置无事态，
+    /// 按「待确认 > 红色异常 > 正在运行」优先级自动切焦到第一个需要关注的工作区。
+    private func autoFocusActiveWorkspaceOnExpandIfNeeded() {
+        guard !workspaces.isEmpty else { return }
+        if let current = selectedWorkspace {
+            let currentRunning = current.isBusy && current.waves.contains(where: \.isRunning)
+            if currentRunning
+                || current.hasWaitingUser
+                || workspaceHasPendingInteraction(current)
+                || current.hasVisibleRedAlert {
+                return
+            }
+        }
+
+        let target = workspaces.first { workspaceHasPendingInteraction($0) || $0.hasWaitingUser }
+            ?? workspaces.first { $0.hasVisibleRedAlert }
+            ?? workspaces.first { $0.isBusy && $0.waves.contains(where: \.isRunning) }
+
+        if let target, target.id != selectedWorkspaceId {
+            applyWorkspaceSelection(target)
+        }
+    }
+
+    public func notifyWindowPreferencesChanged() {
+        onWindowPreferencesChanged?()
+    }
+
+    /// 当前界面聚焦的未过期交互请求（优先 `focusedInteractionRequestId`，其次当前工作区首条，最后队列首条）。
+    public var currentFocusedInteraction: InteractionRequest? {
+        let alive = pendingInteractions.filter { !$0.isExpired() }
+        guard !alive.isEmpty else { return nil }
+        if let focusedId = focusedInteractionRequestId,
+           let matched = alive.first(where: { $0.requestId == focusedId }) {
+            return matched
+        }
+        if let workspace = selectedWorkspace,
+           let workspaceMatch = alive.first(where: { Self.interaction($0, belongsTo: workspace) }) {
+            return workspaceMatch
+        }
+        return alive.first
+    }
+
+    /// 处理全局快捷键动作：通过 `CardShortcutDispatcher` 执行二段式防误批分发。
+    @MainActor
+    public func handleHotKeyAction(_ action: VigilHotKeyAction) {
+        pruneExpiredInteractions()
+        let focused = currentFocusedInteraction
+        let decision = CardShortcutDispatcher.decide(
+            action: action,
+            isExpanded: isExpanded,
+            hasPendingInteraction: focused != nil
+        )
+        AppTraceRecorder.shared.record(
+            "hotkey_action",
+            data: [
+                "action": action.rawValue,
+                "decision": String(describing: decision),
+                "isExpanded": isExpanded ? "true" : "false",
+            ]
+        )
+
+        switch decision {
+        case .togglePanel:
+            toggleExpanded()
+
+        case .expandAndFocus:
+            guard let target = focused else { return }
+            focusedInteractionRequestId = target.requestId
+            if let workspace = workspaces.first(where: { Self.interaction(target, belongsTo: $0) }) {
+                focusWorkspaceForInteraction(workspace.id)
+            }
+            if drawerMode != .runtime {
+                drawerMode = .runtime
+            }
+            dismissTransientAlertBanner()
+            lastAutoExpandAt = Date()
+            if !isExpanded {
+                setExpanded(true, autoFocusActiveWorkspace: false)
+            }
+
+        case .executeApprove:
+            guard let target = focused else { return }
+            focusedInteractionRequestId = target.requestId
+            guard target.kind == .permission else {
+                if let workspace = workspaces.first(where: { Self.interaction(target, belongsTo: $0) }) {
+                    focusWorkspaceForInteraction(workspace.id)
+                }
+                return
+            }
+            if target.requestId.hasPrefix(Self.nativeAxRequestPrefix) {
+                respondToNativeAxInteraction(requestId: target.requestId, choice: .allowOnce)
+            } else {
+                respondToInteraction(InteractionResponse(requestId: target.requestId, action: .allow))
+            }
+
+        case .executeDeny:
+            guard let target = focused else { return }
+            focusedInteractionRequestId = target.requestId
+            guard target.kind == .permission else {
+                if let workspace = workspaces.first(where: { Self.interaction(target, belongsTo: $0) }) {
+                    focusWorkspaceForInteraction(workspace.id)
+                }
+                return
+            }
+            if target.requestId.hasPrefix(Self.nativeAxRequestPrefix) {
+                respondToNativeAxInteraction(requestId: target.requestId, choice: .deny)
+            } else {
+                respondToInteraction(InteractionResponse(requestId: target.requestId, action: .deny))
+            }
+
+        case .jumpToHost:
+            jumpToHostFromHotKey(focusedInteraction: focused)
+
+        case .noop:
+            break
+        }
+    }
+
+    private func jumpToHostFromHotKey(focusedInteraction: InteractionRequest?) {
+        if let target = focusedInteraction {
+            let candidateIds = target.sessionId.isEmpty ? [] : [target.sessionId]
+            activateSessionPanel(
+                sessionIds: candidateIds,
+                projectName: target.displayProjectName,
+                cwd: target.cwd,
+                agentType: target.agentType,
+                terminal: target.terminal
+            )
+            return
+        }
+
+        if let workspace = selectedWorkspace {
+            let targetWave = workspace.waves.first(where: \.isRunning)
+                ?? workspace.waves.max(by: { ($0.endedAt ?? $0.startedAt) < ($1.endedAt ?? $1.startedAt) })
+            if let targetWave {
+                activateWavePanel(targetWave, workspace: workspace)
+                return
+            }
+
+            let relatedSessions = sessions.filter { session in
+                if !workspace.primarySessionId.isEmpty && session.sessionId == workspace.primarySessionId {
+                    return true
+                }
+                return !workspace.cwd.isEmpty && session.cwd == workspace.cwd
+            }
+            let bestSession = relatedSessions.first(where: { $0.liveState.isBusy })
+                ?? relatedSessions.max(by: { $0.lastActivityAt < $1.lastActivityAt })
+            let candidateIds = [bestSession?.sessionId, workspace.primarySessionId]
+                .compactMap { $0 }
+                .filter { !$0.isEmpty }
+            activateSessionPanel(
+                sessionIds: candidateIds,
+                projectName: workspace.projectName,
+                cwd: workspace.cwd,
+                agentType: bestSession?.agentType ?? workspace.agentTypes.first ?? "antigravity",
+                terminal: bestSession?.terminal
+            )
+            return
+        }
+
+        if let session = selectedSession ?? sessions.first {
+            activateSessionPanel(
+                sessionIds: [session.sessionId],
+                projectName: session.projectName,
+                cwd: session.cwd,
+                agentType: session.agentType,
+                terminal: session.terminal
+            )
+        }
+    }
+
+    private func playSoundIfAllowed(_ event: VigilSoundEvent) {
+        if Self.isRunningUnderXCTest && soundManager.playSink == nil {
+            return
+        }
+        soundManager.play(event)
+    }
+
+    public func setScreenPlacementMode(_ mode: ScreenPlacementMode) {
+        guard screenPlacementMode != mode else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "set_screen_placement", "mode": mode.rawValue]
+        )
+        screenPlacementMode = mode
+        userDefaults.set(mode.rawValue, forKey: VigilPreferenceKeys.screenPlacement)
+        onScreenPlacementChanged?()
+    }
+
+    public func setHoverToExpandEnabled(_ enabled: Bool) {
+        guard hoverToExpandEnabled != enabled else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "set_hover_to_expand", "enabled": enabled ? "true" : "false"]
+        )
+        hoverToExpandEnabled = enabled
+        userDefaults.set(enabled, forKey: VigilPreferenceKeys.hoverToExpandEnabled)
+    }
+
+    public func setHoverExpandDelayPreset(_ preset: HoverDelayPreset) {
+        guard hoverExpandDelayPreset != preset else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "set_hover_expand_delay", "preset": preset.rawValue]
+        )
+        hoverExpandDelayPreset = preset
+        userDefaults.set(preset.rawValue, forKey: VigilPreferenceKeys.hoverExpandDelayPreset)
     }
 
     public func togglePinned() {
         setPinned(!isPinned)
     }
 
-    public func setPinned(_ pinned: Bool) {
+    public func setPinned(_ pinned: Bool, showFeedbackToast: Bool = true) {
         guard isPinned != pinned else { return }
         AppTraceRecorder.shared.record(
             "user_action",
             data: ["action": "toggle_pinned", "pinned": pinned ? "true" : "false"]
         )
         isPinned = pinned
-        UserDefaults.standard.set(pinned, forKey: "AgentPulse.isPinned")
+        userDefaults.set(pinned, forKey: VigilPreferenceKeys.isPinned)
         if pinned {
             autoExpandedForInteraction = false
+            autoExpandedForWaitingUser = false
             if !isExpanded {
                 setExpanded(true)
             }
         }
-        showToast(pinned ? "已钉住常驻（移开鼠标不收起）" : "已取消钉住")
+        if showFeedbackToast {
+            showToast(pinned ? "已钉住常驻（移开鼠标不收起）" : "已取消钉住")
+        }
+    }
+
+    public func setAutoExpandOnApproval(_ enabled: Bool) {
+        guard autoExpandOnApproval != enabled else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "set_auto_expand_on_approval", "enabled": enabled ? "true" : "false"]
+        )
+        autoExpandOnApproval = enabled
+        userDefaults.set(enabled, forKey: VigilPreferenceKeys.autoExpandOnApproval)
+    }
+
+    public func setCompletionPeekEnabled(_ enabled: Bool) {
+        guard completionPeekEnabled != enabled else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "set_completion_peek_enabled", "enabled": enabled ? "true" : "false"]
+        )
+        completionPeekEnabled = enabled
+        userDefaults.set(enabled, forKey: VigilPreferenceKeys.completionPeekEnabled)
+        if !enabled {
+            dismissCompletionPeek()
+        }
+    }
+
+    public func setCompletionPeekDurationPreset(_ preset: PeekDurationPreset) {
+        guard completionPeekDurationPreset != preset else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "set_completion_peek_duration", "preset": preset.rawValue]
+        )
+        completionPeekDurationPreset = preset
+        userDefaults.set(preset.rawValue, forKey: VigilPreferenceKeys.completionPeekDurationPreset)
+    }
+
+    public func triggerCompletionPeekPreview() {
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "preview_completion_peek"]
+        )
+        if isExpanded && !isPinned {
+            setExpanded(false)
+        }
+        let workspace = selectedWorkspace
+        let agentType = workspace?.agentTypes.compactMap(nonEmptyTrimmed).first ?? "pi"
+        let previewState = CompletionPeekState(
+            id: "preview:\(UUID().uuidString)",
+            workspaceId: workspace?.id ?? "",
+            multicaIssueId: nil,
+            agentType: agentType,
+            title: workspace?.projectName ?? "Vigil 演练",
+            subtitle: "已完成 · 实测通过",
+            completedCount: 1,
+            remainingBusyCount: currentRemainingBusyCount,
+            tone: .success
+        )
+        presentCompletionPeek(previewState)
+    }
+
+    public func setAlertBannerEnabled(_ enabled: Bool) {
+        guard alertBannerEnabled != enabled else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "set_alert_banner_enabled", "enabled": enabled ? "true" : "false"]
+        )
+        alertBannerEnabled = enabled
+        userDefaults.set(enabled, forKey: VigilPreferenceKeys.alertBannerEnabled)
+        if !enabled && transientAlertBanner?.isInteraction != true {
+            dismissTransientAlertBanner()
+        }
+    }
+
+    public func setAlertBannerDurationPreset(_ preset: AlertDurationPreset) {
+        guard alertBannerDurationPreset != preset else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "set_alert_banner_duration", "preset": preset.rawValue]
+        )
+        alertBannerDurationPreset = preset
+        userDefaults.set(preset.rawValue, forKey: VigilPreferenceKeys.alertBannerDurationPreset)
+    }
+
+    public func setRestorePanelAfterBackgroundApproval(_ enabled: Bool) {
+        guard restorePanelAfterBackgroundApproval != enabled else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "set_restore_panel_after_background_approval", "enabled": enabled ? "true" : "false"]
+        )
+        restorePanelAfterBackgroundApproval = enabled
+        userDefaults.set(enabled, forKey: VigilPreferenceKeys.restorePanelAfterBackgroundApproval)
+    }
+
+    public func toggleAutoRetryEnabled() {
+        setAutoRetryEnabled(!autoRetryEnabled)
+    }
+
+    public func setAutoRetryEnabled(_ enabled: Bool, showFeedbackToast: Bool = true) {
+        guard autoRetryEnabled != enabled else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "toggle_auto_retry", "enabled": enabled ? "true" : "false"]
+        )
+        autoRetryEnabled = enabled
+        userDefaults.set(enabled, forKey: VigilPreferenceKeys.autoRetryEnabled)
+        syncAxApprovalBridgePolling()
+        if showFeedbackToast {
+            showToast(enabled ? "已开启网络中断自动重试" : "已关闭网络中断自动重试")
+        }
+    }
+
+    public func setAutoRetryLimitPreset(_ preset: AutoRetryLimitPreset) {
+        guard autoRetryLimitPreset != preset else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "set_auto_retry_limit", "limit": "\(preset.rawValue)"]
+        )
+        autoRetryLimitPreset = preset
+        userDefaults.set(preset.rawValue, forKey: VigilPreferenceKeys.autoRetryLimitPreset)
+    }
+
+    public func setForegroundDeferralMode(_ mode: ForegroundDeferralMode) {
+        guard foregroundDeferralMode != mode else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "set_foreground_deferral_mode", "mode": mode.rawValue]
+        )
+        foregroundDeferralMode = mode
+        userDefaults.set(mode.rawValue, forKey: VigilPreferenceKeys.foregroundDeferralMode)
+        pushClientFocusState()
+    }
+
+    public func setCompletedTabRetentionPreset(_ preset: CompletedTabRetentionPreset) {
+        guard completedTabRetentionPreset != preset else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "set_completed_tab_retention", "minutes": "\(preset.rawValue)"]
+        )
+        completedTabRetentionPreset = preset
+        userDefaults.set(preset.rawValue, forKey: VigilPreferenceKeys.completedTabRetentionMinutes)
+        pushWorkspaceDisplayConfig()
+    }
+
+    public func setMaxWorkspaceTabsPreset(_ preset: MaxWorkspaceTabsPreset) {
+        guard maxWorkspaceTabsPreset != preset else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "set_max_workspace_tabs", "max": "\(preset.rawValue)"]
+        )
+        maxWorkspaceTabsPreset = preset
+        userDefaults.set(preset.rawValue, forKey: VigilPreferenceKeys.maxWorkspaceTabs)
+        pushWorkspaceDisplayConfig()
+    }
+
+    public func setRuntimeGuardrailHintsEnabled(_ enabled: Bool) {
+        guard runtimeGuardrailHintsEnabled != enabled else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "toggle_runtime_guardrail_hints", "enabled": enabled ? "true" : "false"]
+        )
+        runtimeGuardrailHintsEnabled = enabled
+        userDefaults.set(enabled, forKey: VigilPreferenceKeys.runtimeGuardrailHintsEnabled)
+        pushRuntimeGuardrailConfig(force: true)
+    }
+
+    public func setDangerousCommandGuardEnabled(_ enabled: Bool) {
+        guard dangerousCommandGuardEnabled != enabled else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "toggle_dangerous_command_guard", "enabled": enabled ? "true" : "false"]
+        )
+        dangerousCommandGuardEnabled = enabled
+        userDefaults.set(enabled, forKey: VigilPreferenceKeys.dangerousCommandGuardEnabled)
+        writeGuardConfigFile(dangerousCommandGuardEnabled: enabled)
+        pushRuntimeGuardrailConfig(force: true)
+    }
+
+    public var clearableCompletedWorkspaceCount: Int {
+        workspaces.filter { !$0.isBusy }.count
+    }
+
+    public var hasClearableCompletedWorkspaces: Bool {
+        clearableCompletedWorkspaceCount > 0
+    }
+
+    public func clearCompletedWorkspaces() {
+        let clearableCount = clearableCompletedWorkspaceCount
+        guard clearableCount > 0 else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "clear_completed_workspaces", "count": "\(clearableCount)"]
+        )
+        rawWorkspaces = rawWorkspaces.filter(\.isBusy)
+        workspaces = workspaces.filter(\.isBusy)
+
+        if let savedWorkspaceId = workspaceIdBeforeInteractionAutoFocus,
+           !workspaces.contains(where: { $0.id == savedWorkspaceId }) {
+            workspaceIdBeforeInteractionAutoFocus = nil
+        }
+
+        let selectedWasRemoved = selectedWorkspaceId.map { currentId in
+            !workspaces.contains(where: { $0.id == currentId })
+        } ?? true
+        if selectedWasRemoved {
+            selectedWorkspaceId = workspaces.first?.id
+            if let nextWorkspace = workspaces.first {
+                syncSelectedSession(with: nextWorkspace)
+            }
+        }
+
+        client.sendClearCompletedWorkspaces()
+        showToast("已清理 \(clearableCount) 个已完成任务")
+    }
+
+    public func resetPreferencesToDefaults() {
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "reset_preferences"]
+        )
+        screenPlacementMode = .followMouse
+        hoverToExpandEnabled = true
+        hoverExpandDelayPreset = .standard
+        isPinned = false
+        autoExpandOnApproval = true
+        completionPeekEnabled = true
+        completionPeekDurationPreset = .standard
+        alertBannerEnabled = true
+        alertBannerDurationPreset = .standard
+        restorePanelAfterBackgroundApproval = true
+        autoRetryEnabled = true
+        autoRetryLimitPreset = .three
+        foregroundDeferralMode = .all
+        completedTabRetentionPreset = .twoHours
+        maxWorkspaceTabsPreset = .four
+        runtimeGuardrailHintsEnabled = false
+        dangerousCommandGuardEnabled = false
+
+        userDefaults.set(ScreenPlacementMode.followMouse.rawValue, forKey: VigilPreferenceKeys.screenPlacement)
+        userDefaults.set(true, forKey: VigilPreferenceKeys.hoverToExpandEnabled)
+        userDefaults.set(HoverDelayPreset.standard.rawValue, forKey: VigilPreferenceKeys.hoverExpandDelayPreset)
+        userDefaults.set(false, forKey: VigilPreferenceKeys.isPinned)
+        userDefaults.set(true, forKey: VigilPreferenceKeys.autoExpandOnApproval)
+        userDefaults.set(true, forKey: VigilPreferenceKeys.completionPeekEnabled)
+        userDefaults.set(PeekDurationPreset.standard.rawValue, forKey: VigilPreferenceKeys.completionPeekDurationPreset)
+        userDefaults.set(true, forKey: VigilPreferenceKeys.alertBannerEnabled)
+        userDefaults.set(AlertDurationPreset.standard.rawValue, forKey: VigilPreferenceKeys.alertBannerDurationPreset)
+        userDefaults.set(true, forKey: VigilPreferenceKeys.restorePanelAfterBackgroundApproval)
+        userDefaults.set(true, forKey: VigilPreferenceKeys.autoRetryEnabled)
+        userDefaults.set(AutoRetryLimitPreset.three.rawValue, forKey: VigilPreferenceKeys.autoRetryLimitPreset)
+        userDefaults.set(ForegroundDeferralMode.all.rawValue, forKey: VigilPreferenceKeys.foregroundDeferralMode)
+        userDefaults.set(
+            CompletedTabRetentionPreset.twoHours.rawValue,
+            forKey: VigilPreferenceKeys.completedTabRetentionMinutes
+        )
+        userDefaults.set(
+            MaxWorkspaceTabsPreset.four.rawValue,
+            forKey: VigilPreferenceKeys.maxWorkspaceTabs
+        )
+        userDefaults.set(false, forKey: VigilPreferenceKeys.runtimeGuardrailHintsEnabled)
+        userDefaults.set(false, forKey: VigilPreferenceKeys.dangerousCommandGuardEnabled)
+        userDefaults.set(false, forKey: VigilPreferenceKeys.labsEnabled)
+        writeGuardConfigFile(dangerousCommandGuardEnabled: false)
+
+        pushClientFocusState()
+        pushWorkspaceDisplayConfig(force: true)
+        pushRuntimeGuardrailConfig(force: true)
+        onScreenPlacementChanged?()
+        syncAxApprovalBridgePolling()
     }
 
     public func selectSession(_ sessionId: String) {
@@ -228,7 +1197,22 @@ public final class PulseStore {
 
     /// 切换项目工作区：同时把细粒度选择对齐到该项目的主会话。
     public func selectWorkspace(_ workspaceId: String) {
+        workspaceIdBeforeInteractionAutoFocus = nil
         guard let workspace = workspaces.first(where: { $0.id == workspaceId }) else { return }
+        applyWorkspaceSelection(workspace)
+    }
+
+    private func focusWorkspaceForInteraction(_ workspaceId: String) {
+        guard let workspace = workspaces.first(where: { $0.id == workspaceId }) else { return }
+        if let current = selectedWorkspaceId,
+           current != workspace.id,
+           workspaceIdBeforeInteractionAutoFocus == nil {
+            workspaceIdBeforeInteractionAutoFocus = current
+        }
+        applyWorkspaceSelection(workspace)
+    }
+
+    private func applyWorkspaceSelection(_ workspace: WorkspaceSummary) {
         selectedWorkspaceId = workspace.id
         let primary = workspace.primarySessionId
         if !primary.isEmpty, sessions.contains(where: { $0.sessionId == primary }) {
@@ -236,7 +1220,7 @@ public final class PulseStore {
         }
     }
 
-    /// 内容高度回调入口：钳制到合法区间，且只在变化 ≥ 4pt 时写入，
+    /// 内容高度回调入口：钳制到合法区间，且只在变化 ≥ 1.5pt 时写入，
     /// 防止亚像素抖动把「测量 → 改窗口高度 → 再测量」变成死循环。
     public func updateDesiredExpandedHeight(_ rawHeight: CGFloat) {
         guard rawHeight.isFinite else { return }
@@ -244,7 +1228,7 @@ public final class PulseStore {
             max(rawHeight, NotchGeometry.minExpandedHeight),
             NotchGeometry.maxExpandedHeight
         )
-        guard abs(clamped - desiredExpandedHeight) >= 4 else { return }
+        guard abs(desiredExpandedHeight - clamped) >= 1.5 else { return }
         desiredExpandedHeight = clamped
     }
 
@@ -266,6 +1250,155 @@ public final class PulseStore {
         showToast(toast)
     }
 
+    /// 精准切回宿主会话面板（Antigravity 直达目标对话 / 多窗口 IDE 前置对应项目窗口），
+    /// 并在未钉住时顺滑收起灵动岛让出视野。
+    public func activateSessionPanel(
+        sessionIds: [String],
+        projectName: String,
+        cwd: String,
+        agentType: String,
+        terminal: TerminalRoutingHint? = nil
+    ) {
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "activate_session_panel",
+                "agentType": agentType,
+                "project": projectName,
+            ]
+        )
+
+        var enrichedIds: [String] = []
+        for rawId in sessionIds {
+            let trimmed = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if !enrichedIds.contains(trimmed) { enrichedIds.append(trimmed) }
+            if let matched = rawSessions.first(where: { $0.sessionId == trimmed }),
+               let parent = matched.parentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !parent.isEmpty,
+               !enrichedIds.contains(parent) {
+                enrichedIds.append(parent)
+            }
+        }
+
+        let snapshotSessions = rawSessions
+        let resolvedTerminal = terminal
+            ?? enrichedIds.lazy.compactMap { id in
+                snapshotSessions.first(where: { $0.sessionId == id })?.terminal
+            }.first
+            ?? snapshotSessions.first(where: {
+                !cwd.isEmpty && $0.cwd == cwd && $0.terminal != nil
+            })?.terminal
+
+        let startedAt = CFAbsoluteTimeGetCurrent()
+        if !isPinned {
+            setExpanded(false)
+        }
+
+        Task { @MainActor [weak self] in
+            let outcome = await HostWindowNavigator.navigateToSession(
+                sessionIds: enrichedIds,
+                projectName: projectName,
+                cwd: cwd,
+                agentType: agentType,
+                terminal: resolvedTerminal
+            )
+            guard let self else { return }
+            AppTraceRecorder.shared.record(
+                "session_panel_navigated",
+                data: [
+                    "agentType": agentType,
+                    "project": projectName,
+                    "outcome": String(describing: outcome),
+                    "elapsedMs": String(Int((CFAbsoluteTimeGetCurrent() - startedAt) * 1000)),
+                ]
+            )
+            switch outcome {
+            case .switchedPanel, .activatedWindow:
+                break
+            case .needsAccessibilityPermission:
+                self.showToast("请在系统设置中允许 Vigil 辅助功能，以直达对应会话面板")
+            case .appNotFound:
+                self.showToast("未找到运行中的宿主应用")
+            }
+        }
+    }
+
+    /// 兼容旧签名：切回当前工作区对应的宿主应用。
+    public func activateHostApp(agentType: String) {
+        activateSessionPanel(
+            sessionIds: [],
+            projectName: selectedWorkspace?.projectName ?? "",
+            cwd: selectedWorkspace?.cwd ?? "",
+            agentType: agentType
+        )
+    }
+
+    public func openExternalURL(_ urlString: String, toastMessage: String? = nil) {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        setExpanded(false)
+        if HostWindowNavigator.openIssueURL(trimmed) {
+            if let toastMessage, !toastMessage.isEmpty {
+                showToast(toastMessage)
+            }
+        }
+    }
+
+    public func activateWavePanel(_ wave: WorkWave, workspace: WorkspaceSummary?) {
+        let resolvedWorkspace = workspace ?? selectedWorkspace
+        let multicaIssue = wave.multicaIssue ?? resolvedWorkspace?.multicaRequirement
+        let workerCwds: [String] = wave.workers.compactMap { worker in
+            sessions.first(where: { $0.sessionId == worker.sessionId })?.cwd
+        }.filter { !$0.isEmpty }
+        let candidateCwds = workerCwds.isEmpty
+            ? [resolvedWorkspace?.cwd].compactMap { $0 }.filter { !$0.isEmpty }
+            : workerCwds
+        let isMulticaWorkdir = !candidateCwds.isEmpty && candidateCwds.allSatisfy {
+            $0.contains("/multica_workspaces/") || $0.hasSuffix("/workdir")
+        }
+        if isMulticaWorkdir,
+           let url = (wave.multicaIssue?.issueUrl ?? multicaIssue?.rootIssueUrl ?? multicaIssue?.issueUrl)?
+               .trimmingCharacters(in: .whitespacesAndNewlines),
+           !url.isEmpty {
+            openExternalURL(url)
+            return
+        }
+        var ids = wave.workers.map(\.sessionId)
+        if !wave.primarySessionId.isEmpty, !ids.contains(wave.primarySessionId) {
+            ids.insert(wave.primarySessionId, at: 0)
+        }
+        if let orchestratorId = wave.orchestratorWorker?.sessionId,
+           !orchestratorId.isEmpty,
+           !ids.contains(orchestratorId) {
+            ids.insert(orchestratorId, at: 0)
+        }
+        if let wsPrimary = resolvedWorkspace?.primarySessionId,
+           !wsPrimary.isEmpty,
+           !ids.contains(wsPrimary) {
+            ids.append(wsPrimary)
+        }
+        let targetCwd = candidateCwds.first ?? resolvedWorkspace?.cwd ?? ""
+        let targetAgentType = wave.orchestratorAgentType
+            ?? wave.agentTypes.first
+            ?? wave.workers.first?.agentType
+            ?? resolvedWorkspace?.agentTypes.first
+            ?? "antigravity"
+        let snapshotSessions = rawSessions
+        let resolvedTerminal = ids.lazy.compactMap { id in
+            snapshotSessions.first(where: { $0.sessionId == id })?.terminal
+        }.first ?? snapshotSessions.first(where: {
+            !targetCwd.isEmpty && $0.cwd == targetCwd && $0.terminal != nil
+        })?.terminal
+        activateSessionPanel(
+            sessionIds: ids,
+            projectName: resolvedWorkspace?.projectName ?? "",
+            cwd: targetCwd,
+            agentType: targetAgentType,
+            terminal: resolvedTerminal
+        )
+    }
+
     // MARK: - SmartFlow 经验沉淀工坊
 
     public struct AssetScopeTab: Identifiable, Equatable {
@@ -277,30 +1410,41 @@ public final class PulseStore {
     public var pendingAssetCount: Int { assetCandidates.count }
 
     public var filteredAssetCandidates: [AssetCandidate] {
-        switch selectedAssetScope {
+        filterAssetCandidates(assetCandidates, scope: selectedAssetScope)
+    }
+
+    public func filterAssetCandidates(
+        _ candidates: [AssetCandidate],
+        scope: String
+    ) -> [AssetCandidate] {
+        switch scope {
         case "all":
             guard let activeProject = selectedWorkspace?.projectName, !activeProject.isEmpty else {
-                return assetCandidates
+                return candidates
             }
-            let prioritized = assetCandidates.filter { $0.scope != "global" && $0.projectName == activeProject }
-            guard !prioritized.isEmpty else { return assetCandidates }
-            let rest = assetCandidates.filter { !($0.scope != "global" && $0.projectName == activeProject) }
+            let prioritized = candidates.filter { $0.scope != "global" && $0.projectName == activeProject }
+            guard !prioritized.isEmpty else { return candidates }
+            let rest = candidates.filter { !($0.scope != "global" && $0.projectName == activeProject) }
             return prioritized + rest
         case "global":
-            return assetCandidates.filter { $0.scope == "global" }
+            return candidates.filter { $0.scope == "global" }
         default:
-            return assetCandidates.filter { $0.projectName == selectedAssetScope && $0.scope != "global" }
+            return candidates.filter { $0.projectName == scope && $0.scope != "global" }
         }
     }
 
     public var assetScopeTabs: [AssetScopeTab] {
+        assetScopeTabs(for: assetCandidates)
+    }
+
+    public func assetScopeTabs(for candidates: [AssetCandidate]) -> [AssetScopeTab] {
         var tabs: [AssetScopeTab] = [
-            AssetScopeTab(id: "all", label: "全部", count: assetCandidates.count)
+            AssetScopeTab(id: "all", label: "全部", count: candidates.count)
         ]
 
         var globalCount = 0
         var projectCounts: [String: Int] = [:]
-        for candidate in assetCandidates {
+        for candidate in candidates {
             if candidate.scope == "global" {
                 globalCount += 1
             } else if !candidate.projectName.isEmpty {
@@ -358,10 +1502,114 @@ public final class PulseStore {
         }
     }
 
+    public func aiReview(for candidate: AssetCandidate) -> AssetAiReview? {
+        assetReviewsByCandidateId[candidate.id] ?? candidate.aiReview
+    }
+
+    public func requestAssetAiReview(candidateId: String, force: Bool = false) {
+        guard !inFlightAssetReviewIds.contains(candidateId) else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "request_asset_ai_review",
+                "candidateId": candidateId,
+                "force": force ? "true" : "false",
+            ]
+        )
+        assetReviewErrorByCandidateId.removeValue(forKey: candidateId)
+        inFlightAssetReviewIds.insert(candidateId)
+        scheduleAssetReviewTimeout(for: candidateId, timeoutMessage: "AI 复核请求超时，请稍后重试")
+        client.send(.assetAiReview(candidateId: candidateId, force: force))
+    }
+
+    public func requestAssetAiRefine(
+        candidateId: String,
+        instruction: String,
+        currentTitle: String? = nil,
+        currentDraft: String? = nil,
+        currentExportKind: AssetExportKind? = nil
+    ) {
+        let trimmed = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        guard !inFlightAssetReviewIds.contains(candidateId) else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "request_asset_ai_refine",
+                "candidateId": candidateId,
+            ]
+        )
+        assetReviewErrorByCandidateId.removeValue(forKey: candidateId)
+        inFlightAssetReviewIds.insert(candidateId)
+        scheduleAssetReviewTimeout(for: candidateId, timeoutMessage: "AI 精修请求超时，请稍后重试")
+        client.send(
+            .assetAiRefine(
+                candidateId: candidateId,
+                instruction: trimmed,
+                currentTitle: currentTitle,
+                currentDraft: currentDraft,
+                currentExportKind: currentExportKind
+            )
+        )
+    }
+
+    public func applyAssetAiReviewResult(
+        candidateId: String,
+        ok: Bool,
+        review: AssetAiReview?,
+        error: String?
+    ) {
+        assetReviewTimeoutTasks.removeValue(forKey: candidateId)?.cancel()
+        inFlightAssetReviewIds.remove(candidateId)
+        if ok, let review {
+            assetReviewsByCandidateId[candidateId] = review
+            assetReviewErrorByCandidateId.removeValue(forKey: candidateId)
+        } else {
+            let trimmedError = error?.trimmingCharacters(in: .whitespacesAndNewlines)
+            assetReviewErrorByCandidateId[candidateId] = (trimmedError?.isEmpty == false)
+                ? trimmedError
+                : "AI 复核失败，请稍后重试"
+        }
+    }
+
+    public func restoreAssetAiReview(_ review: AssetAiReview?, for candidateId: String) {
+        assetReviewTimeoutTasks.removeValue(forKey: candidateId)?.cancel()
+        inFlightAssetReviewIds.remove(candidateId)
+        assetReviewErrorByCandidateId.removeValue(forKey: candidateId)
+        if let review {
+            assetReviewsByCandidateId[candidateId] = review
+        } else {
+            assetReviewsByCandidateId.removeValue(forKey: candidateId)
+        }
+    }
+
+    private func scheduleAssetReviewTimeout(for candidateId: String, timeoutMessage: String) {
+        assetReviewTimeoutTasks[candidateId]?.cancel()
+        assetReviewTimeoutTasks[candidateId] = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 40_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.inFlightAssetReviewIds.remove(candidateId)
+            self.assetReviewTimeoutTasks.removeValue(forKey: candidateId)
+            if self.assetReviewErrorByCandidateId[candidateId] == nil {
+                self.assetReviewErrorByCandidateId[candidateId] = timeoutMessage
+            }
+        }
+    }
+
+    private func clearInFlightAssetReviews() {
+        for task in assetReviewTimeoutTasks.values {
+            task.cancel()
+        }
+        assetReviewTimeoutTasks.removeAll()
+        inFlightAssetReviewIds.removeAll()
+    }
+
     public func submitAssetDecision(
         candidateId: String,
         action: AssetDecisionAction,
-        targetOptionId: String? = nil
+        targetOptionId: String? = nil,
+        overrideDraft: AssetOverrideDraft? = nil,
+        dismissReason: AssetDismissReason? = nil
     ) {
         guard !inFlightAssetIds.contains(candidateId) else { return }
         var traceData: [String: String] = [
@@ -372,6 +1620,12 @@ public final class PulseStore {
         if let targetOptionId {
             traceData["targetOptionId"] = targetOptionId
         }
+        if let dismissReason {
+            traceData["dismissReason"] = dismissReason.rawValue
+        }
+        if let overrideDraft {
+            traceData["overrideOrigin"] = overrideDraft.origin
+        }
         AppTraceRecorder.shared.record("user_action", data: traceData)
         inFlightAssetIds.insert(candidateId)
         client.send(
@@ -379,7 +1633,9 @@ public final class PulseStore {
                 AssetDecisionRequest(
                     candidateId: candidateId,
                     action: action,
-                    targetOptionId: targetOptionId
+                    targetOptionId: targetOptionId,
+                    overrideDraft: overrideDraft,
+                    dismissReason: dismissReason
                 )
             )
         )
@@ -389,17 +1645,688 @@ public final class PulseStore {
         _ candidates: [AssetCandidate],
         lastDecision: AssetDecisionResult? = nil
     ) {
-        assetCandidates = candidates
+        if assetCandidates != candidates {
+            assetCandidates = candidates
+        }
         let validIds = Set(candidates.map(\.id))
-        inFlightAssetIds = inFlightAssetIds.intersection(validIds)
+        for candidate in candidates {
+            guard let candidateReview = candidate.aiReview else { continue }
+            if let existing = assetReviewsByCandidateId[candidate.id] {
+                if candidateReview.reviewedAt > existing.reviewedAt {
+                    assetReviewsByCandidateId[candidate.id] = candidateReview
+                }
+            } else {
+                assetReviewsByCandidateId[candidate.id] = candidateReview
+            }
+        }
+        for existingId in Array(assetReviewsByCandidateId.keys) where !validIds.contains(existingId) {
+            assetReviewsByCandidateId.removeValue(forKey: existingId)
+        }
+        for errorId in Array(assetReviewErrorByCandidateId.keys) where !validIds.contains(errorId) {
+            assetReviewErrorByCandidateId.removeValue(forKey: errorId)
+        }
+        for reviewId in inFlightAssetReviewIds where !validIds.contains(reviewId) {
+            inFlightAssetReviewIds.remove(reviewId)
+            assetReviewTimeoutTasks.removeValue(forKey: reviewId)?.cancel()
+        }
+        var nextInFlight = inFlightAssetIds.intersection(validIds)
         if let decidedId = lastDecision?.candidateId {
-            inFlightAssetIds.remove(decidedId)
+            nextInFlight.remove(decidedId)
+        }
+        if inFlightAssetIds != nextInFlight {
+            inFlightAssetIds = nextInFlight
         }
         if selectedAssetScope != "all", filteredAssetCandidates.isEmpty {
             selectedAssetScope = "all"
         }
         if let decision = lastDecision, !decision.message.isEmpty {
             showToast(decision.message)
+        }
+    }
+
+    // MARK: - 四源监听开关与 Hook 挂载控制
+
+    public func setAgentSourceMonitoring(sourceId: String, enabled: Bool) {
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "set_agent_source_monitoring",
+                "sourceId": sourceId,
+                "enabled": enabled ? "true" : "false",
+            ]
+        )
+        if let index = agentSources.firstIndex(where: { $0.id == sourceId }) {
+            agentSources[index].monitoringEnabled = enabled
+        }
+        client.send(
+            .sourceControl(
+                SourceControlAction(
+                    sourceId: sourceId,
+                    op: .setMonitoring,
+                    enabled: enabled
+                )
+            )
+        )
+    }
+
+    private enum SourceInFlightKind {
+        case hook
+        case harnessPack
+    }
+
+    public func toggleAgentSourceHook(sourceId: String, install: Bool) {
+        sendSourceControlToggle(
+            sourceId: sourceId,
+            op: install ? .installHook : .uninstallHook,
+            kind: .hook,
+            actionName: "toggle_agent_source_hook"
+        )
+    }
+
+    public func toggleAgentSourceHarnessPack(sourceId: String, install: Bool) {
+        sendSourceControlToggle(
+            sourceId: sourceId,
+            op: install ? .installHarnessPack : .uninstallHarnessPack,
+            kind: .harnessPack,
+            actionName: "toggle_agent_source_harness_pack"
+        )
+    }
+
+    private func sendSourceControlToggle(
+        sourceId: String,
+        op: SourceControlOp,
+        kind: SourceInFlightKind,
+        actionName: String
+    ) {
+        switch kind {
+        case .hook:
+            guard !inFlightSourceIds.contains(sourceId) else { return }
+        case .harnessPack:
+            guard !inFlightHarnessPackIds.contains(sourceId) else { return }
+        }
+
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": actionName,
+                "sourceId": sourceId,
+                "op": op.rawValue,
+            ]
+        )
+
+        switch kind {
+        case .hook:
+            inFlightSourceIds.insert(sourceId)
+            inFlightSourceTimeoutTasks[sourceId]?.cancel()
+            inFlightSourceTimeoutTasks[sourceId] = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                guard !Task.isCancelled, let self else { return }
+                self.inFlightSourceIds.remove(sourceId)
+                self.inFlightSourceTimeoutTasks.removeValue(forKey: sourceId)
+            }
+        case .harnessPack:
+            inFlightHarnessPackIds.insert(sourceId)
+            inFlightHarnessPackTimeoutTasks[sourceId]?.cancel()
+            inFlightHarnessPackTimeoutTasks[sourceId] = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                guard !Task.isCancelled, let self else { return }
+                self.inFlightHarnessPackIds.remove(sourceId)
+                self.inFlightHarnessPackTimeoutTasks.removeValue(forKey: sourceId)
+            }
+        }
+
+        client.send(
+            .sourceControl(
+                SourceControlAction(
+                    sourceId: sourceId,
+                    op: op
+                )
+            )
+        )
+    }
+
+    public func applyAgentSourcesUpdate(
+        _ sources: [AgentSourceStatus],
+        lastResult: SourceControlResult? = nil
+    ) {
+        if !sources.isEmpty && agentSources != sources {
+            agentSources = sources
+        }
+        if let lastResult {
+            lastSourceControlResult = lastResult
+            switch lastResult.op {
+            case .installHarnessPack, .uninstallHarnessPack:
+                inFlightHarnessPackIds.remove(lastResult.sourceId)
+                inFlightHarnessPackTimeoutTasks.removeValue(forKey: lastResult.sourceId)?.cancel()
+            case .setMonitoring, .installHook, .uninstallHook:
+                inFlightSourceIds.remove(lastResult.sourceId)
+                inFlightSourceTimeoutTasks.removeValue(forKey: lastResult.sourceId)?.cancel()
+            case .setHarnessPlaybook:
+                clearInFlightPlaybooks(forSourceId: lastResult.sourceId)
+                if let message = lastResult.message, !message.isEmpty {
+                    harnessWorkshopFeedbackMessage = message
+                }
+                if !lastResult.ok, activeBatchPlaybookKey?.hasPrefix("\(lastResult.sourceId):") == true {
+                    batchHadError = true
+                    if let message = lastResult.message, !message.isEmpty {
+                        batchLastErrorMessage = message
+                    }
+                    activeBatchPlaybookKey = nil
+                    dispatchNextBatchPlaybook()
+                }
+            }
+            if let message = lastResult.message, !message.isEmpty {
+                showToast(message)
+            }
+        } else {
+            clearInFlightSources()
+        }
+    }
+
+    // MARK: - 能效工坊（Harness Workshop）与焦点同步
+
+    public func refreshHarnessWorkshop(days: Int? = nil) {
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "refresh_harness_workshop",
+                "days": days.map(String.init) ?? "default",
+            ]
+        )
+        harnessWorkshopFeedbackMessage = nil
+        if isConnected {
+            if let current = harnessWorkshop {
+                harnessWorkshop = HarnessWorkshopSnapshot(
+                    status: .analyzing,
+                    days: days ?? current.days,
+                    minSamples: current.minSamples,
+                    lastAnalyzedAt: current.lastAnalyzedAt,
+                    durationMs: current.durationMs,
+                    scannedSessions: current.scannedSessions,
+                    totalEpisodes: current.totalEpisodes,
+                    mutatingEpisodes: current.mutatingEpisodes,
+                    scaleCounts: current.scaleCounts,
+                    playbooks: current.playbooks,
+                    matrix: current.matrix,
+                    insights: current.insights,
+                    errorMessage: nil
+                )
+            } else {
+                harnessWorkshop = HarnessWorkshopSnapshot(
+                    status: .analyzing,
+                    days: days ?? 14,
+                    minSamples: 5
+                )
+            }
+        }
+        client.send(.harnessWorkshopRefresh(days: days))
+    }
+
+    public func applyHarnessPlaybooksBatch(_ targets: [HarnessPlaybookBatchTarget]) {
+        guard !isBatchApplyingPlaybooks else { return }
+
+        var seenKeys: Set<String> = []
+        var filtered: [HarnessPlaybookBatchTarget] = []
+        for target in targets {
+            let key = "\(target.sourceId):\(target.playbookId)"
+            guard !inFlightPlaybookKeys.contains(key), seenKeys.insert(key).inserted else {
+                continue
+            }
+            filtered.append(target)
+        }
+        guard !filtered.isEmpty else { return }
+
+        isBatchApplyingPlaybooks = true
+        batchPlaybookTotalCount = filtered.count
+        batchPlaybookCompletedCount = 0
+        pendingPlaybookBatchQueue = filtered
+        activeBatchPlaybookKey = nil
+        batchHadError = false
+        batchLastErrorMessage = nil
+        harnessWorkshopFeedbackMessage = nil
+
+        dispatchNextBatchPlaybook()
+    }
+
+    private func dispatchNextBatchPlaybook() {
+        if pendingPlaybookBatchQueue.isEmpty {
+            isBatchApplyingPlaybooks = false
+            activeBatchPlaybookKey = nil
+            if batchHadError {
+                if harnessWorkshopFeedbackMessage == nil {
+                    harnessWorkshopFeedbackMessage = batchLastErrorMessage
+                }
+            } else if batchPlaybookCompletedCount > 0 {
+                harnessWorkshopFeedbackMessage = "已一键开启 \(batchPlaybookCompletedCount) 项推荐策略"
+            }
+            return
+        }
+
+        let next = pendingPlaybookBatchQueue.removeFirst()
+        activeBatchPlaybookKey = "\(next.sourceId):\(next.playbookId)"
+        setHarnessPlaybook(
+            sourceId: next.sourceId,
+            playbookId: next.playbookId,
+            enabled: next.enabled
+        )
+    }
+
+    public func setHarnessPlaybook(sourceId: String, playbookId: String, enabled: Bool) {
+        let key = "\(sourceId):\(playbookId)"
+        guard !inFlightPlaybookKeys.contains(key) else { return }
+
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "set_harness_playbook",
+                "sourceId": sourceId,
+                "playbookId": playbookId,
+                "enabled": enabled ? "true" : "false",
+            ]
+        )
+
+        harnessWorkshopFeedbackMessage = nil
+        inFlightPlaybookKeys.insert(key)
+        inFlightPlaybookTimeoutTasks[key]?.cancel()
+        inFlightPlaybookTimeoutTasks[key] = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.inFlightPlaybookKeys.remove(key)
+            self.inFlightPlaybookTimeoutTasks.removeValue(forKey: key)
+            if self.activeBatchPlaybookKey == key {
+                self.batchHadError = true
+                if self.batchLastErrorMessage == nil {
+                    self.batchLastErrorMessage = "策略应用超时，请稍后重试"
+                }
+                self.activeBatchPlaybookKey = nil
+                self.dispatchNextBatchPlaybook()
+            }
+        }
+
+        client.send(
+            .sourceControl(
+                SourceControlAction(
+                    sourceId: sourceId,
+                    op: .setHarnessPlaybook,
+                    enabled: enabled,
+                    playbookId: playbookId
+                )
+            )
+        )
+    }
+
+    public func applyHarnessWorkshopUpdate(_ workshop: HarnessWorkshopSnapshot) {
+        let hadPendingPlaybook = !inFlightPlaybookKeys.isEmpty
+        let completedActiveBatch = activeBatchPlaybookKey != nil
+        harnessWorkshop = workshop
+        clearInFlightPlaybooks()
+        if let err = workshop.errorMessage, !err.isEmpty {
+            harnessWorkshopFeedbackMessage = err
+            if completedActiveBatch {
+                batchHadError = true
+                batchLastErrorMessage = err
+                activeBatchPlaybookKey = nil
+                dispatchNextBatchPlaybook()
+            }
+        } else if completedActiveBatch {
+            batchPlaybookCompletedCount += 1
+            activeBatchPlaybookKey = nil
+            dispatchNextBatchPlaybook()
+        } else if hadPendingPlaybook, workshop.status == .ready, harnessWorkshopFeedbackMessage == nil {
+            harnessWorkshopFeedbackMessage = "策略已更新"
+        }
+    }
+
+    public func refreshCostAudit(days: Int = 7, sync: Bool = false) {
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "refresh_cost_audit",
+                "days": String(days),
+                "sync": sync ? "true" : "false",
+            ]
+        )
+        if isConnected {
+            if let current = costAudit {
+                costAudit = CostAuditSnapshot(
+                    status: .analyzing,
+                    days: days,
+                    updatedAt: current.updatedAt,
+                    totals: current.totals,
+                    byAgent: current.byAgent,
+                    behaviorInsights: current.behaviorInsights,
+                    topTasks: current.topTasks,
+                    errorMessage: nil
+                )
+            } else {
+                costAudit = CostAuditSnapshot(status: .analyzing, days: days)
+            }
+        }
+        client.send(.costAuditRefresh(days: days, sync: sync))
+    }
+
+    // MARK: - 统一外部模型配置（AI 与模型）
+
+    public func refreshLlmConfig() {
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "refresh_llm_config"]
+        )
+        client.send(.llmConfigRefresh)
+    }
+
+    public func saveLlmConfig(_ payload: [String: Any]) {
+        let requestId = UUID().uuidString
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "save_llm_config", "requestId": requestId]
+        )
+
+        activeLlmSaveRequestId = requestId
+        isLlmConfigSaving = true
+        lastLlmSaveFeedback = nil
+        llmSaveTimeoutTask?.cancel()
+        llmSaveTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            guard !Task.isCancelled, let self, self.activeLlmSaveRequestId == requestId else { return }
+            self.activeLlmSaveRequestId = nil
+            self.llmSaveTimeoutTask = nil
+            self.isLlmConfigSaving = false
+            self.lastLlmSaveFeedback = (false, "保存超时，请确认守护进程正在运行")
+        }
+
+        let jsonConfig = payload.mapValues { IpcJsonValue.from($0) }
+        client.send(.llmConfigSave(requestId: requestId, config: jsonConfig))
+    }
+
+    public func testLlmConfig(_ target: [String: Any], targetKey: String) {
+        let requestId = UUID().uuidString
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "test_llm_config",
+                "requestId": requestId,
+                "targetKey": targetKey,
+            ]
+        )
+
+        activeLlmTestRequestId = requestId
+        isLlmConfigTesting = true
+        testingLlmTargetKey = targetKey
+        lastLlmTestResult = nil
+        llmTestTimeoutTask?.cancel()
+        llmTestTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 30_000_000_000)
+            guard !Task.isCancelled, let self, self.activeLlmTestRequestId == requestId else { return }
+            self.activeLlmTestRequestId = nil
+            self.llmTestTimeoutTask = nil
+            self.isLlmConfigTesting = false
+            self.lastLlmTestResult = LlmConnectivityTestResult(
+                ok: false,
+                latencyMs: 0,
+                errorMessage: "连通性测试超时，请检查本地网络或模型端点响应"
+            )
+        }
+
+        let jsonTarget = target.mapValues { IpcJsonValue.from($0) }
+        client.send(.llmConfigTest(requestId: requestId, target: jsonTarget))
+    }
+
+    public func clearLlmFeedback() {
+        lastLlmSaveFeedback = nil
+        lastLlmTestResult = nil
+        if !isLlmConfigTesting {
+            testingLlmTargetKey = nil
+        }
+    }
+
+    private func clearInFlightLlmRequests() {
+        llmSaveTimeoutTask?.cancel()
+        llmSaveTimeoutTask = nil
+        llmTestTimeoutTask?.cancel()
+        llmTestTimeoutTask = nil
+        activeLlmSaveRequestId = nil
+        activeLlmTestRequestId = nil
+        isLlmConfigSaving = false
+        isLlmConfigTesting = false
+    }
+
+    // MARK: - 托管与卸载（Managed Artifacts）
+
+    public func refreshManagedArtifacts() {
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "refresh_managed_artifacts"]
+        )
+        isManagedArtifactsRefreshing = true
+        managedArtifactsRefreshTimeoutTask?.cancel()
+        managedArtifactsRefreshTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.isManagedArtifactsRefreshing = false
+            self.managedArtifactsRefreshTimeoutTask = nil
+        }
+        client.send(.managedArtifactsRefresh)
+    }
+
+    public func uninstallManagedArtifact(id: String) {
+        guard inFlightManagedArtifactAction == nil else { return }
+        let actionKey = "item:\(id)"
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "uninstall_managed_artifact", "artifactId": id]
+        )
+        inFlightManagedArtifactAction = actionKey
+        managedArtifactsFeedbackMessage = nil
+        managedArtifactsFeedbackIsError = false
+        scheduleManagedArtifactsActionTimeout(for: actionKey)
+        client.send(.managedArtifactsUninstall(artifactId: id, category: nil, mode: nil))
+    }
+
+    public func uninstallManagedArtifacts(category: ManagedArtifactCategory) {
+        guard inFlightManagedArtifactAction == nil else { return }
+        let actionKey = "category:\(category.rawValue)"
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "uninstall_managed_artifacts_category", "category": category.rawValue]
+        )
+        inFlightManagedArtifactAction = actionKey
+        managedArtifactsFeedbackMessage = nil
+        managedArtifactsFeedbackIsError = false
+        scheduleManagedArtifactsActionTimeout(for: actionKey)
+        client.send(.managedArtifactsUninstall(artifactId: nil, category: category, mode: nil))
+    }
+
+    public func uninstallAllManagedArtifacts(mode: ArtifactUninstallMode = .externalOnly) {
+        guard inFlightManagedArtifactAction == nil else { return }
+        let actionKey = "all:\(mode.rawValue)"
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "uninstall_all_managed_artifacts", "mode": mode.rawValue]
+        )
+        inFlightManagedArtifactAction = actionKey
+        managedArtifactsFeedbackMessage = nil
+        managedArtifactsFeedbackIsError = false
+        scheduleManagedArtifactsActionTimeout(for: actionKey)
+        client.send(.managedArtifactsUninstall(artifactId: nil, category: nil, mode: mode))
+    }
+
+    public func migrateLegacyManagedArtifacts() {
+        guard inFlightManagedArtifactAction == nil else { return }
+        let actionKey = "migrate"
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "migrate_legacy_managed_artifacts"]
+        )
+        inFlightManagedArtifactAction = actionKey
+        managedArtifactsFeedbackMessage = nil
+        managedArtifactsFeedbackIsError = false
+        scheduleManagedArtifactsActionTimeout(for: actionKey)
+        client.send(.managedArtifactsMigrate)
+    }
+
+    public func applyManagedArtifactsUpdate(
+        _ snapshot: ManagedArtifactsSnapshot,
+        message: String? = nil,
+        ok: Bool? = nil
+    ) {
+        managedArtifacts = snapshot
+        isManagedArtifactsRefreshing = false
+        managedArtifactsRefreshTimeoutTask?.cancel()
+        managedArtifactsRefreshTimeoutTask = nil
+        inFlightManagedArtifactAction = nil
+        managedArtifactsActionTimeoutTask?.cancel()
+        managedArtifactsActionTimeoutTask = nil
+
+        if let message, !message.isEmpty {
+            managedArtifactsFeedbackMessage = message
+            managedArtifactsFeedbackIsError = (ok == false)
+        } else if let ok {
+            managedArtifactsFeedbackIsError = !ok
+        }
+    }
+
+    private func scheduleManagedArtifactsActionTimeout(for actionKey: String) {
+        managedArtifactsActionTimeoutTask?.cancel()
+        managedArtifactsActionTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard !Task.isCancelled, let self, self.inFlightManagedArtifactAction == actionKey else {
+                return
+            }
+            self.inFlightManagedArtifactAction = nil
+            self.managedArtifactsActionTimeoutTask = nil
+            self.managedArtifactsFeedbackMessage = "托管操作响应超时，请稍后重试"
+            self.managedArtifactsFeedbackIsError = true
+        }
+    }
+
+    public func pushClientFocusState(force: Bool = false) {
+        guard isConnected else { return }
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        let bundleId = frontmost?.bundleIdentifier
+        let appName = frontmost?.localizedName
+        let pid = frontmost.map { Int($0.processIdentifier) }
+        let sortedMounted = allMountedAntigravitySessionIds.sorted()
+        let modeRaw = foregroundDeferralMode.rawValue
+        let signature = "\(bundleId ?? "")|\(appName ?? "")|\(pid.map(String.init) ?? "")|\(sortedMounted.joined(separator: ","))|\(modeRaw)"
+        if !force, lastSentFocusSignature == signature {
+            return
+        }
+        lastSentFocusSignature = signature
+        let state = ClientFocusState(
+            frontmostBundleId: bundleId,
+            frontmostAppName: appName,
+            frontmostPid: pid,
+            mountedAntigravitySessionIds: sortedMounted,
+            deferralMode: modeRaw,
+            updatedAt: Date().timeIntervalSince1970 * 1000
+        )
+        client.send(.clientFocusState(state))
+    }
+
+    public func pushWorkspaceDisplayConfig(force: Bool = false) {
+        guard isConnected else { return }
+        let retention = completedTabRetentionPreset.rawValue
+        let maxTabs = maxWorkspaceTabsPreset.rawValue
+        let signature = "\(retention)|\(maxTabs)"
+        if !force, lastSentWorkspaceDisplayConfigSignature == signature {
+            return
+        }
+        lastSentWorkspaceDisplayConfigSignature = signature
+        client.sendWorkspaceDisplayConfig(idleRetentionMinutes: retention, maxWorkspaces: maxTabs)
+    }
+
+    public func pushRuntimeGuardrailConfig(force: Bool = false) {
+        guard isConnected else { return }
+        let hintsEnabled = runtimeGuardrailHintsEnabled
+        let dangerousGuardEnabled = dangerousCommandGuardEnabled
+        let signature = "\(hintsEnabled)|\(dangerousGuardEnabled)"
+        if !force, lastSentRuntimeGuardrailConfigSignature == signature {
+            return
+        }
+        lastSentRuntimeGuardrailConfigSignature = signature
+        client.send(
+            .runtimeGuardrailConfig(
+                enabled: hintsEnabled,
+                dangerousCommandGuardEnabled: dangerousGuardEnabled
+            )
+        )
+    }
+
+    private struct GuardConfigFilePayload: Encodable {
+        let dangerousCommandGuardEnabled: Bool
+        let updatedAt: Double
+    }
+
+    private func resolvedGuardConfigURL() -> URL? {
+        if let guardConfigURL {
+            return guardConfigURL
+        }
+        if Self.isRunningUnderXCTest {
+            return nil
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".agentpulse/guard-config.json", isDirectory: false)
+    }
+
+    private func writeGuardConfigFile(dangerousCommandGuardEnabled enabled: Bool) {
+        guard let fileURL = resolvedGuardConfigURL() else { return }
+        let payload = GuardConfigFilePayload(
+            dangerousCommandGuardEnabled: enabled,
+            updatedAt: Date().timeIntervalSince1970 * 1000
+        )
+        guard let data = try? JSONEncoder().encode(payload) else { return }
+        let fm = FileManager.default
+        let dirURL = fileURL.deletingLastPathComponent()
+        try? fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
+        try? data.write(to: fileURL, options: .atomic)
+    }
+
+    private func clearInFlightSources() {
+        inFlightSourceIds.removeAll()
+        for task in inFlightSourceTimeoutTasks.values {
+            task.cancel()
+        }
+        inFlightSourceTimeoutTasks.removeAll()
+
+        inFlightHarnessPackIds.removeAll()
+        for task in inFlightHarnessPackTimeoutTasks.values {
+            task.cancel()
+        }
+        inFlightHarnessPackTimeoutTasks.removeAll()
+
+        clearInFlightPlaybooks()
+
+        isBatchApplyingPlaybooks = false
+        pendingPlaybookBatchQueue.removeAll()
+        activeBatchPlaybookKey = nil
+        batchPlaybookTotalCount = 0
+        batchPlaybookCompletedCount = 0
+        batchHadError = false
+        batchLastErrorMessage = nil
+
+        isManagedArtifactsRefreshing = false
+        managedArtifactsRefreshTimeoutTask?.cancel()
+        managedArtifactsRefreshTimeoutTask = nil
+        inFlightManagedArtifactAction = nil
+        managedArtifactsActionTimeoutTask?.cancel()
+        managedArtifactsActionTimeoutTask = nil
+    }
+
+    private func clearInFlightPlaybooks(forSourceId sourceId: String? = nil) {
+        if let sourceId {
+            let prefix = "\(sourceId):"
+            let matchedKeys = inFlightPlaybookKeys.filter { $0.hasPrefix(prefix) }
+            for key in matchedKeys {
+                inFlightPlaybookKeys.remove(key)
+                inFlightPlaybookTimeoutTasks.removeValue(forKey: key)?.cancel()
+            }
+        } else {
+            inFlightPlaybookKeys.removeAll()
+            for task in inFlightPlaybookTimeoutTasks.values {
+                task.cancel()
+            }
+            inFlightPlaybookTimeoutTasks.removeAll()
         }
     }
 
@@ -417,16 +2344,243 @@ public final class PulseStore {
             ]
         )
         client.send(.interactionResponse(response))
+        if response.action == .fallbackNative {
+            workspaceIdBeforeInteractionAutoFocus = nil
+        }
         pendingInteractions.removeAll { $0.requestId == response.requestId }
         if focusedInteractionRequestId == response.requestId { focusedInteractionRequestId = nil }
         if transientAlertBanner?.requestId == response.requestId {
             dismissTransientAlertBanner()
         }
+        reconcileDisplayedSnapshots()
         autoCollapseIfInteractionsCleared()
+        if response.action != .fallbackNative {
+            restoreWorkspaceAfterInteractionsIfNeeded()
+        }
         syncInteractionBanner()
         if response.action == .fallbackNative {
             showToast("已交回原窗口处理")
         }
+    }
+
+    func rearmInteraction(_ requestId: String) {
+        seenInteractionIds.remove(requestId)
+    }
+
+    func updateAntigravityMountObservation(
+        mountedCleanSessionIds: Set<String>,
+        allMountedSessionIds: Set<String> = [],
+        isTurboMode: Bool
+    ) {
+        let mountedAllChanged = allMountedAntigravitySessionIds != allMountedSessionIds
+        let changed = mountedCleanAntigravitySessionIds != mountedCleanSessionIds
+            || isAntigravityTurboMode != isTurboMode
+        mountedCleanAntigravitySessionIds = mountedCleanSessionIds
+        allMountedAntigravitySessionIds = allMountedSessionIds
+        isAntigravityTurboMode = isTurboMode
+        if changed {
+            reconcileDisplayedSnapshots()
+            evaluateAlertBanners()
+            evaluateWaitingUserAutoExpand()
+        }
+        if mountedAllChanged {
+            pushClientFocusState()
+        }
+    }
+
+    func setMockAntigravityScanObservationForTesting(
+        mountedConversationIds: Set<String>,
+        isTurboModeDetected: Bool
+    ) {
+        axApprovalBridge?.skipLiveAXTreeScanForTesting = true
+        axApprovalBridge?.mockScanObservationForTesting = (mountedConversationIds, isTurboModeDetected)
+    }
+
+    func triggerAntigravityScanNowForTesting() {
+        axApprovalBridge?.triggerImmediateScan()
+    }
+
+    /// 同步 Antigravity 原生 AX 授权确认卡：只更新 `"agy-ax:"` 前缀项，完整保留 Daemon/Hook 请求。
+    func syncNativeAxInteractions(_ activeAxRequests: [InteractionRequest]) {
+        let currentAx = pendingInteractions.filter {
+            $0.requestId.hasPrefix(Self.nativeAxRequestPrefix)
+        }
+        guard currentAx != activeAxRequests else { return }
+
+        let nonAx = pendingInteractions.filter {
+            !$0.requestId.hasPrefix(Self.nativeAxRequestPrefix)
+        }
+        let previousAxIds = Set(currentAx.map(\.requestId))
+        let activeAxIds = Set(activeAxRequests.map(\.requestId))
+        for resolvedId in previousAxIds where !activeAxIds.contains(resolvedId) {
+            seenInteractionIds.remove(resolvedId)
+        }
+        let newlyAdded = activeAxRequests.filter { !previousAxIds.contains($0.requestId) }
+
+        pendingInteractions = nonAx + activeAxRequests
+
+        if let focused = focusedInteractionRequestId,
+           focused.hasPrefix(Self.nativeAxRequestPrefix),
+           !activeAxIds.contains(focused) {
+            focusedInteractionRequestId = nil
+        }
+        if let bannerId = transientAlertBanner?.requestId,
+           bannerId.hasPrefix(Self.nativeAxRequestPrefix),
+           !activeAxIds.contains(bannerId) {
+            dismissTransientAlertBanner()
+        }
+
+        reconcileDisplayedSnapshots()
+        if !newlyAdded.isEmpty {
+            handleNewPendingInteractions(newlyAdded)
+        }
+        autoCollapseIfInteractionsCleared()
+        restoreWorkspaceAfterInteractionsIfNeeded()
+        syncInteractionBanner()
+    }
+
+    /// 用户在灵动岛卡片上点击原生 AX 授权按钮后，乐观移除卡片并异步驱动宿主 AX 元素（或直达原面板）。
+    public func respondToNativeAxInteraction(
+        requestId: String,
+        choice: NativeAxApprovalChoice
+    ) {
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "respond_native_ax_interaction",
+                "choice": choice.rawValue,
+            ]
+        )
+
+        let existingRequest = pendingInteractions.first(where: { $0.requestId == requestId })
+
+        if choice == .openPanel {
+            workspaceIdBeforeInteractionAutoFocus = nil
+        }
+        pendingInteractions.removeAll { $0.requestId == requestId }
+        seenInteractionIds.remove(requestId)
+        if focusedInteractionRequestId == requestId { focusedInteractionRequestId = nil }
+        if transientAlertBanner?.requestId == requestId {
+            dismissTransientAlertBanner()
+        }
+        reconcileDisplayedSnapshots()
+        autoCollapseIfInteractionsCleared()
+        if choice != .openPanel {
+            restoreWorkspaceAfterInteractionsIfNeeded()
+        }
+        syncInteractionBanner()
+
+        if choice == .openPanel {
+            let candidateIds: [String]
+            if let req = existingRequest, !req.sessionId.isEmpty {
+                candidateIds = [req.sessionId]
+            } else {
+                candidateIds = []
+            }
+            activateSessionPanel(
+                sessionIds: candidateIds,
+                projectName: existingRequest?.projectName ?? selectedWorkspace?.projectName ?? "",
+                cwd: existingRequest?.cwd ?? selectedWorkspace?.cwd ?? "",
+                agentType: existingRequest?.agentType ?? "antigravity",
+                terminal: existingRequest?.terminal
+            )
+            showToast("已交回原窗口处理")
+            return
+        }
+
+        Task { @MainActor [weak self] in
+            await self?.axApprovalBridge?.performChoice(choice, for: requestId)
+        }
+    }
+
+    private func syncAxApprovalBridgePolling() {
+        axApprovalBridge?.syncPollingState(isStoreRunning: isRunning)
+        guard isRunning else { return }
+        if autoRetryEnabled, hasRecentRetryableAntigravitySession(withinMs: 90_000) {
+            axApprovalBridge?.triggerImmediateScan()
+        }
+    }
+
+    func setConnectedRunningForTesting(_ running: Bool) {
+        isRunning = running
+        isConnected = running
+        if !running {
+            lastSentFocusSignature = nil
+            lastSentWorkspaceDisplayConfigSignature = nil
+        }
+        axApprovalBridge?.skipLiveAXTreeScanForTesting = true
+        syncAxApprovalBridgePolling()
+    }
+
+    func hasWaitingUserNeedingImmediateAxScan() -> Bool {
+        rawSessions.contains { session in
+            guard session.isActive,
+                  session.agentType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "antigravity",
+                  session.liveState == .waitingUser else {
+                return false
+            }
+            if let parent = session.parentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !parent.isEmpty {
+                return false
+            }
+            let toolName = session.activeTool?.toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            let waitingPrompt = session.waitingPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if toolName.contains("ask_question") || toolName.contains("ask_user") || waitingPrompt == "等待你回答问题" {
+                return false
+            }
+            let hasUnexpiredPending = pendingInteractions.contains { request in
+                !request.isExpired() && request.sessionId == session.sessionId
+            }
+            return !hasUnexpiredPending
+        }
+    }
+
+    private func triggerImmediateAxScanIfWaitingUserNeeded() {
+        guard isRunning, hasWaitingUserNeedingImmediateAxScan() else { return }
+        axApprovalBridge?.triggerImmediateScan()
+    }
+
+    func hasRecentRetryableAntigravitySession(
+        withinMs: Double = 90_000,
+        nowMs: Double = Date().timeIntervalSince1970 * 1000
+    ) -> Bool {
+        let minTimestampMs = appStartedAtMs - 15_000
+
+        for session in sessions {
+            guard session.agentType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "antigravity",
+                  session.lastActivityAt >= minTimestampMs,
+                  (nowMs - session.lastActivityAt) < withinMs,
+                  let lastTurn = session.projection.turns.last,
+                  !lastTurn.isRunning,
+                  let attr = lastTurn.stopAttribution,
+                  attr.retryable == true,
+                  attr.kind == "llm_api_error" else {
+                continue
+            }
+            return true
+        }
+
+        for workspace in workspaces {
+            for wave in workspace.waves where !wave.isRunning {
+                guard let attr = wave.stopAttribution,
+                      attr.retryable == true,
+                      attr.kind == "llm_api_error" else {
+                    continue
+                }
+                let matchedSession = sessions.first(where: { $0.sessionId == wave.primarySessionId })
+                let isAntigravity = (wave.orchestratorAgentType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "antigravity")
+                    || wave.agentTypes.contains(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "antigravity" })
+                    || wave.workers.contains(where: { $0.agentType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "antigravity" })
+                    || (matchedSession?.agentType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "antigravity")
+                guard isAntigravity else { continue }
+                let activityMs = matchedSession?.lastActivityAt ?? (wave.endedAt ?? wave.startedAt)
+                if activityMs >= minTimestampMs && (nowMs - activityMs) < withinMs {
+                    return true
+                }
+            }
+        }
+
+        return false
     }
 
     /// 当前选中项目下的待处理交互（没有就回落整队）。卡片 pager 与冒泡共用这个口径。
@@ -442,7 +2596,9 @@ public final class PulseStore {
         let alive = pendingInteractions.filter { !$0.isExpired() }
         guard alive.count != pendingInteractions.count else { return }
         pendingInteractions = alive
+        reconcileDisplayedSnapshots()
         autoCollapseIfInteractionsCleared()
+        restoreWorkspaceAfterInteractionsIfNeeded()
         syncInteractionBanner()
     }
 
@@ -451,21 +2607,28 @@ public final class PulseStore {
         pendingInteractions.removeAll { $0.requestId == request.requestId }
         if !request.isExpired() {
             pendingInteractions.append(request)
+            reconcileDisplayedSnapshots()
             handleNewPendingInteractions([request])
+        } else {
+            reconcileDisplayedSnapshots()
         }
         autoCollapseIfInteractionsCleared()
+        restoreWorkspaceAfterInteractionsIfNeeded()
         syncInteractionBanner()
     }
 
     /// 收到 `interaction_resolved`：卡片立即消失；最后一张处理完时冒泡一并收回。
     public func removeInteraction(_ requestId: String) {
         guard !requestId.isEmpty else { return }
+        seenInteractionIds.remove(requestId)
         pendingInteractions.removeAll { $0.requestId == requestId }
         if focusedInteractionRequestId == requestId { focusedInteractionRequestId = nil }
         if transientAlertBanner?.requestId == requestId {
             dismissTransientAlertBanner()
         }
+        reconcileDisplayedSnapshots()
         autoCollapseIfInteractionsCleared()
+        restoreWorkspaceAfterInteractionsIfNeeded()
         syncInteractionBanner()
     }
 
@@ -484,12 +2647,19 @@ public final class PulseStore {
         let lead = fresh[0]
         focusedInteractionRequestId = lead.requestId
         if let workspace = workspaces.first(where: { Self.interaction(lead, belongsTo: $0) }) {
-            selectWorkspace(workspace.id)
+            focusWorkspaceForInteraction(workspace.id)
         }
+        playSoundIfAllowed(.approval)
 
-        if !isExpanded {
-            autoExpandedForInteraction = true
-            setExpanded(true)
+        if autoExpandOnApproval {
+            if drawerMode != .runtime {
+                drawerMode = .runtime
+            }
+            lastAutoExpandAt = Date()
+            if !isExpanded {
+                autoExpandedForInteraction = true
+                setExpanded(true)
+            }
         }
     }
 
@@ -499,6 +2669,18 @@ public final class PulseStore {
         guard pendingInteractions.isEmpty, autoExpandedForInteraction, !isPinned else { return }
         autoExpandedForInteraction = false
         setExpanded(false)
+    }
+
+    /// 若因交互自动聚焦切换过工作区且交互队列已清空，自动恢复到聚焦前的工作区。
+    private func restoreWorkspaceAfterInteractionsIfNeeded() {
+        guard pendingInteractions.isEmpty,
+              let saved = workspaceIdBeforeInteractionAutoFocus else {
+            return
+        }
+        workspaceIdBeforeInteractionAutoFocus = nil
+        if let workspace = workspaces.first(where: { $0.id == saved }) {
+            applyWorkspaceSelection(workspace)
+        }
     }
 
     /// 交互冒泡的唯一入口：»有请求 + 收起态« 时常驻冒泡；其余情况不冒。
@@ -569,7 +2751,7 @@ public final class PulseStore {
         return ""
     }
 
-    private static func interaction(_ request: InteractionRequest, belongsTo workspace: WorkspaceSummary) -> Bool {
+    static func interaction(_ request: InteractionRequest, belongsTo workspace: WorkspaceSummary) -> Bool {
         if !request.cwd.isEmpty, request.cwd == workspace.cwd { return true }
         let project = request.displayProjectName
         return !project.isEmpty && project == workspace.projectName
@@ -653,47 +2835,61 @@ public final class PulseStore {
 
     public func handle(_ message: IpcServerMessage) {
         switch message {
-        case let .snapshot(incoming, incomingWorkspaces, usage, incomingInteractions, incomingNotch, _):
+        case let .snapshot(incoming, incomingWorkspaces, usage, incomingInteractions, incomingNotch, incomingAgentSources, incomingHarnessWorkshop, incomingManagedArtifacts, _):
             applySnapshot(
                 sessions: incoming,
                 workspaces: incomingWorkspaces,
                 llmUsage: usage,
                 pendingInteractions: incomingInteractions,
-                notch: incomingNotch
+                notch: incomingNotch,
+                agentSources: incomingAgentSources,
+                harnessWorkshop: incomingHarnessWorkshop,
+                managedArtifacts: incomingManagedArtifacts
             )
 
         case let .sessionUpdate(session, incomingWorkspaces, usage, incomingNotch, _):
-            if let index = sessions.firstIndex(where: { $0.sessionId == session.sessionId }) {
-                sessions[index] = session
+            var nextSessions = rawSessions
+            if let index = nextSessions.firstIndex(where: { $0.sessionId == session.sessionId }) {
+                nextSessions[index] = session
             } else {
-                sessions.append(session)
+                nextSessions.append(session)
             }
-            if let incomingWorkspaces { workspaces = incomingWorkspaces }
-            if let usage { llmUsage = usage }
-            if let incomingNotch { notchState = incomingNotch }
-            sessions = Self.sortedByRecency(sessions)
+            rawSessions = Self.sortedByRecency(nextSessions)
+            if let incomingWorkspaces {
+                rawWorkspaces = incomingWorkspaces
+            }
+            reconcileDisplayedSnapshots()
+            if let usage, llmUsage != usage { llmUsage = usage }
+            if let incomingNotch, notchState != incomingNotch { notchState = incomingNotch }
             if selectedSessionId == nil {
                 selectedSessionId = session.sessionId
             }
             reconcileWorkspaceSelection()
             reconcileSelection()
             evaluateAlertBanners()
+            evaluateWaitingUserAutoExpand()
+            evaluateCompletionPeeks()
+            syncAxApprovalBridgePolling()
+            triggerImmediateAxScanIfWaitingUserNeeded()
 
         case let .sessionRemoved(sessionId, incomingWorkspaces, incomingNotch, _):
-            sessions.removeAll { $0.sessionId == sessionId }
+            rawSessions = rawSessions.filter { $0.sessionId != sessionId }
             if let incomingWorkspaces {
-                workspaces = incomingWorkspaces
+                rawWorkspaces = incomingWorkspaces
             } else {
                 // 老版 daemon 不随移除消息带工作区：把指向该会话的旧波次清掉，
                 // 避免 Tab 里残留一个永远点不开的项目。
-                workspaces = workspaces.filter { $0.primarySessionId != sessionId }
+                rawWorkspaces = rawWorkspaces.filter { $0.primarySessionId != sessionId }
             }
-            if let incomingNotch { notchState = incomingNotch }
+            reconcileDisplayedSnapshots()
+            if let incomingNotch, notchState != incomingNotch { notchState = incomingNotch }
             if selectedSessionId == sessionId {
                 selectedSessionId = nil
             }
             reconcileWorkspaceSelection()
             reconcileSelection()
+            evaluateWaitingUserAutoExpand()
+            syncAxApprovalBridgePolling()
 
         case let .error(text, _):
             showToast("Daemon 报错：\(text)")
@@ -707,6 +2903,49 @@ public final class PulseStore {
         case let .assetCandidatesUpdate(candidates, lastDecision, _):
             applyAssetCandidatesUpdate(candidates, lastDecision: lastDecision)
 
+        case let .assetAiReviewResult(candidateId, ok, review, error, _):
+            applyAssetAiReviewResult(candidateId: candidateId, ok: ok, review: review, error: error)
+
+        case let .agentSourcesUpdate(sources, lastResult, _):
+            applyAgentSourcesUpdate(sources, lastResult: lastResult)
+
+        case let .harnessWorkshopUpdate(workshop, _):
+            applyHarnessWorkshopUpdate(workshop)
+
+        case let .managedArtifactsUpdate(snapshot, lastActionMessage, lastActionOk, _):
+            applyManagedArtifactsUpdate(
+                snapshot,
+                message: lastActionMessage,
+                ok: lastActionOk
+            )
+
+        case let .costAuditSnapshot(snapshot):
+            self.costAudit = snapshot
+
+        case let .llmConfigSnapshot(snapshot, _):
+            self.llmConfig = snapshot
+
+        case let .llmConfigSaveResult(requestId, result, _):
+            if activeLlmSaveRequestId == nil || activeLlmSaveRequestId == requestId {
+                llmSaveTimeoutTask?.cancel()
+                llmSaveTimeoutTask = nil
+                activeLlmSaveRequestId = nil
+                isLlmConfigSaving = false
+                lastLlmSaveFeedback = (result.ok, result.message)
+                if let nextSnapshot = result.snapshot {
+                    llmConfig = nextSnapshot
+                }
+            }
+
+        case let .llmConfigTestResult(requestId, result, _):
+            if activeLlmTestRequestId == nil || activeLlmTestRequestId == requestId {
+                llmTestTimeoutTask?.cancel()
+                llmTestTimeoutTask = nil
+                activeLlmTestRequestId = nil
+                isLlmConfigTesting = false
+                lastLlmTestResult = result
+            }
+
         case .ack, .pong:
             break
         }
@@ -717,25 +2956,230 @@ public final class PulseStore {
         workspaces incomingWorkspaces: [WorkspaceSummary]? = nil,
         llmUsage usage: LlmUsageSummary? = nil,
         pendingInteractions incomingInteractions: [InteractionRequest]? = nil,
-        notch incomingNotch: NotchPillState? = nil
+        notch incomingNotch: NotchPillState? = nil,
+        agentSources incomingAgentSources: [AgentSourceStatus]? = nil,
+        harnessWorkshop incomingHarnessWorkshop: HarnessWorkshopSnapshot? = nil,
+        managedArtifacts incomingManagedArtifacts: ManagedArtifactsSnapshot? = nil,
+        llmConfig incomingLlmConfig: LlmConfigSnapshot? = nil
     ) {
-        sessions = Self.sortedByRecency(incoming)
-        if let incomingWorkspaces { workspaces = incomingWorkspaces }
-        if let usage { llmUsage = usage }
-        notchState = incomingNotch
+        rawSessions = Self.sortedByRecency(incoming)
+        if let incomingWorkspaces { rawWorkspaces = incomingWorkspaces }
+        if let usage, llmUsage != usage { llmUsage = usage }
+        if notchState != incomingNotch { notchState = incomingNotch }
+        if let incomingAgentSources, !incomingAgentSources.isEmpty, agentSources != incomingAgentSources {
+            agentSources = incomingAgentSources
+        }
+        if let incomingHarnessWorkshop {
+            harnessWorkshop = incomingHarnessWorkshop
+        }
+        if let incomingManagedArtifacts {
+            managedArtifacts = incomingManagedArtifacts
+            isManagedArtifactsRefreshing = false
+            managedArtifactsRefreshTimeoutTask?.cancel()
+            managedArtifactsRefreshTimeoutTask = nil
+        }
+        if let incomingLlmConfig {
+            llmConfig = incomingLlmConfig
+        }
         // v0.9：daemon 主动下发待处理队列时以它为准（重连 / 重放后的唯一真源）；
         // 旧版 daemon 不发该字段 → 保留本地队列，只做一次过期清扫。
+        // 原生 AX 授权卡（"agy-ax:"）由客户端直连宿主 AX 维护，在快照刷新时予以保留避免闪烁。
         if let incomingInteractions {
-            pendingInteractions = incomingInteractions.filter { !$0.isExpired() }
+            let existingNativeAx = pendingInteractions.filter {
+                $0.requestId.hasPrefix(Self.nativeAxRequestPrefix) && !$0.isExpired()
+            }
+            let nextPending = incomingInteractions.filter { !$0.isExpired() } + existingNativeAx
+            let nextIds = Set(nextPending.map(\.requestId))
+            if pendingInteractions != nextPending {
+                pendingInteractions = nextPending
+            }
+            seenInteractionIds = seenInteractionIds.intersection(nextIds)
+            if let focused = focusedInteractionRequestId, !nextIds.contains(focused) {
+                focusedInteractionRequestId = nil
+            }
+            if let banner = transientAlertBanner,
+               banner.isInteraction,
+               let bannerRequestId = banner.requestId,
+               !nextIds.contains(bannerRequestId) {
+                dismissTransientAlertBanner()
+            }
+        } else {
+            pruneExpiredInteractionsShallow()
         }
+        reconcileDisplayedSnapshots()
         reconcileWorkspaceSelection()
         reconcileSelection()
         evaluateAlertBanners()
         if let incomingInteractions {
             handleNewPendingInteractions(incomingInteractions)
         }
+        evaluateWaitingUserAutoExpand()
         autoCollapseIfInteractionsCleared()
+        restoreWorkspaceAfterInteractionsIfNeeded()
         syncInteractionBanner()
+        evaluateCompletionPeeks()
+        syncAxApprovalBridgePolling()
+        triggerImmediateAxScanIfWaitingUserNeeded()
+    }
+
+    /// Daemon 断连或停机时，清空所有非本地 AX 镜像（来自 Daemon IPC）的挂起交互，
+    /// 同步回收焦点、横幅与清扫定时器，防止断连期间已过期的卡片假死挂在岛上。
+    private func clearDaemonPendingInteractionsOnDisconnect() {
+        let remainingNativeAx = pendingInteractions.filter {
+            $0.requestId.hasPrefix(Self.nativeAxRequestPrefix) && !$0.isExpired()
+        }
+        let hadDaemonInteractions = remainingNativeAx.count != pendingInteractions.count
+        if hadDaemonInteractions {
+            pendingInteractions = remainingNativeAx
+        }
+        let remainingIds = Set(remainingNativeAx.map(\.requestId))
+        seenInteractionIds = seenInteractionIds.intersection(remainingIds)
+        if let focused = focusedInteractionRequestId, !remainingIds.contains(focused) {
+            focusedInteractionRequestId = nil
+        }
+        if let banner = transientAlertBanner,
+           banner.isInteraction,
+           let bannerRequestId = banner.requestId,
+           !remainingIds.contains(bannerRequestId) {
+            dismissTransientAlertBanner()
+        }
+        guard hadDaemonInteractions else {
+            if pendingInteractions.isEmpty {
+                interactionSweepTask?.cancel()
+                interactionSweepTask = nil
+            }
+            return
+        }
+        reconcileDisplayedSnapshots()
+        autoCollapseIfInteractionsCleared()
+        restoreWorkspaceAfterInteractionsIfNeeded()
+        syncInteractionBanner()
+    }
+
+    private func hasActivePendingInteraction(forSessionId sessionId: String) -> Bool {
+        guard !sessionId.isEmpty else { return false }
+        return pendingInteractions.contains { request in
+            !request.isExpired() && request.sessionId == sessionId
+        }
+    }
+
+    private func shouldSuppressHeuristicWaitingUser(_ session: LiveSessionSnapshot) -> Bool {
+        guard session.agentType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "antigravity",
+              session.liveState == .waitingUser,
+              !Self.isDeterministicWaitingUser(session),
+              !hasActivePendingInteraction(forSessionId: session.sessionId) else {
+            return false
+        }
+        if mountedCleanAntigravitySessionIds.contains(session.sessionId) {
+            return true
+        }
+        if isAntigravityTurboMode {
+            let requiresApproval = session.activeTool?.requiresApprovalHint == true
+            let isFilePrompt = session.waitingPrompt?.contains("文件") ?? false
+            if !requiresApproval && !isFilePrompt {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func reconcileDisplayedSnapshots() {
+        let rawById = Dictionary(uniqueKeysWithValues: rawSessions.map { ($0.sessionId, $0) })
+
+        let projectedSessions = rawSessions.map { session -> LiveSessionSnapshot in
+            guard shouldSuppressHeuristicWaitingUser(session) else { return session }
+            return session.with(liveState: .executingTool, waitingPrompt: nil)
+        }
+        if sessions != projectedSessions {
+            sessions = projectedSessions
+        }
+
+        let projectedWorkspaces = rawWorkspaces.map { workspace -> WorkspaceSummary in
+            var workspaceChanged = false
+            var anyWaitingSuppressedInRunningWave = false
+            var anyWaitingRemainingInRunningWave = false
+
+            let nextWaves = workspace.waves.map { wave -> WorkWave in
+                guard wave.isRunning else { return wave }
+                var waveWorkersChanged = false
+                let nextWorkers = wave.workers.map { worker -> WaveWorkerSummary in
+                    guard worker.liveState == .waitingUser else { return worker }
+                    let suppress: Bool
+                    if let rawSession = rawById[worker.sessionId] {
+                        suppress = shouldSuppressHeuristicWaitingUser(rawSession)
+                    } else if worker.agentType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "antigravity",
+                              !hasActivePendingInteraction(forSessionId: worker.sessionId) {
+                        if mountedCleanAntigravitySessionIds.contains(worker.sessionId) {
+                            suppress = true
+                        } else if let primaryRaw = rawById[wave.primarySessionId],
+                                  shouldSuppressHeuristicWaitingUser(primaryRaw) {
+                            suppress = true
+                        } else {
+                            suppress = false
+                        }
+                    } else {
+                        suppress = false
+                    }
+                    if suppress {
+                        waveWorkersChanged = true
+                        anyWaitingSuppressedInRunningWave = true
+                        return worker.with(liveState: .executingTool)
+                    } else {
+                        anyWaitingRemainingInRunningWave = true
+                        return worker
+                    }
+                }
+
+                var nextWaveBanner = wave.activeAlertBanner
+                if waveWorkersChanged,
+                   !nextWorkers.contains(where: { $0.liveState == .waitingUser }),
+                   let banner = wave.activeAlertBanner?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   banner.hasPrefix("等待你确认") {
+                    nextWaveBanner = nil
+                }
+
+                if waveWorkersChanged || nextWaveBanner != wave.activeAlertBanner {
+                    workspaceChanged = true
+                    return wave.with(workers: nextWorkers, activeAlertBanner: nextWaveBanner)
+                }
+                return wave
+            }
+
+            var nextWsBanner = workspace.activeAlertBanner
+            if anyWaitingSuppressedInRunningWave,
+               !anyWaitingRemainingInRunningWave,
+               let banner = workspace.activeAlertBanner?.trimmingCharacters(in: .whitespacesAndNewlines),
+               banner.hasPrefix("等待你确认") {
+                nextWsBanner = nil
+            }
+
+            guard workspaceChanged || nextWsBanner != workspace.activeAlertBanner else {
+                return workspace
+            }
+            return WorkspaceSummary(
+                id: workspace.id,
+                projectName: workspace.projectName,
+                cwd: workspace.cwd,
+                agentTypes: workspace.agentTypes,
+                primarySessionId: workspace.primarySessionId,
+                isBusy: workspace.isBusy,
+                activeWorkerCount: workspace.activeWorkerCount,
+                totalSessionCount: workspace.totalSessionCount,
+                health: workspace.health,
+                lastActivityAt: workspace.lastActivityAt,
+                headline: workspace.headline,
+                waves: nextWaves,
+                steeringGuidance: workspace.steeringGuidance,
+                activeAlertBanner: nextWsBanner,
+                fileConflicts: workspace.fileConflicts,
+                activeConflictPrompt: workspace.activeConflictPrompt,
+                gitSummary: workspace.gitSummary,
+                multicaRequirement: workspace.multicaRequirement
+            )
+        }
+        if workspaces != projectedWorkspaces {
+            workspaces = projectedWorkspaces
+        }
     }
 
     // MARK: - 主动告警冒泡横幅
@@ -769,34 +3213,66 @@ public final class PulseStore {
         // 告警消失后指纹跟着失效：同一个波次恢复后再次卡住 / 报错，还能重新冒一次泡。
         seenAlertBannerIds = activeFingerprints
 
-        // 2) 只冒「没见过」的那一条；同时出现多条时优先报关键的，同级取最新开始的波次。
-        var candidate: AlertBannerState?
-        var candidateStartedAt = -Double.greatestFiniteMagnitude
+        var presentedCriticalBanner = false
+        if alertBannerEnabled {
+            // 2) 只冒「没见过」的那一条；同时出现多条时优先报关键的，同级取最新开始的波次。
+            var candidate: AlertBannerState?
+            var candidateStartedAt = -Double.greatestFiniteMagnitude
 
-        for item in active {
-            guard !seenBefore.contains(item.fingerprint) else { continue }
+            for item in active {
+                guard !seenBefore.contains(item.fingerprint) else { continue }
 
-            // 展开态卡片里本来就能看到，只记账不打扰。
-            guard !isExpanded, transientAlertBanner == nil else { continue }
+                // 展开态卡片里本来就能看到，只记账不打扰。
+                guard !isExpanded, transientAlertBanner == nil else { continue }
 
-            let state = AlertBannerState(
-                id: item.fingerprint,
-                workspaceId: item.workspaceId,
-                projectName: item.projectName,
-                message: item.signal.message,
-                isCritical: item.signal.isCritical
-            )
-            let currentIsCritical = candidate?.isCritical ?? false
-            let isBetter = candidate == nil
-                || (state.isCritical && !currentIsCritical)
-                || (state.isCritical == currentIsCritical && item.wave.startedAt > candidateStartedAt)
-            if isBetter {
-                candidate = state
-                candidateStartedAt = item.wave.startedAt
+                let state = AlertBannerState(
+                    id: item.fingerprint,
+                    workspaceId: item.workspaceId,
+                    projectName: item.projectName,
+                    message: item.signal.message,
+                    isCritical: item.signal.isCritical
+                )
+                let currentIsCritical = candidate?.isCritical ?? false
+                let isBetter = candidate == nil
+                    || (state.isCritical && !currentIsCritical)
+                    || (state.isCritical == currentIsCritical && item.wave.startedAt > candidateStartedAt)
+                if isBetter {
+                    candidate = state
+                    candidateStartedAt = item.wave.startedAt
+                }
+            }
+
+            if let candidate {
+                presentAlertBanner(candidate)
+                presentedCriticalBanner = candidate.isCritical
             }
         }
 
-        if let candidate { presentAlertBanner(candidate) }
+        evaluateRedAlertSoundTransitions(presentedCriticalBanner: presentedCriticalBanner)
+    }
+
+    private func resetRedAlertSoundTracking() {
+        hasSeededRedAlertWorkspaces = false
+        previousRedAlertWorkspaceIds.removeAll()
+    }
+
+    private func evaluateRedAlertSoundTransitions(presentedCriticalBanner: Bool) {
+        let currentRedIds = Set(workspaces.filter(\.hasVisibleRedAlert).map(\.id))
+        guard hasSeededRedAlertWorkspaces else {
+            previousRedAlertWorkspaceIds = currentRedIds
+            if !workspaces.isEmpty {
+                hasSeededRedAlertWorkspaces = true
+            }
+            if presentedCriticalBanner {
+                playSoundIfAllowed(.alert)
+            }
+            return
+        }
+        let newlyRedIds = currentRedIds.subtracting(previousRedAlertWorkspaceIds)
+        previousRedAlertWorkspaceIds = currentRedIds
+        if presentedCriticalBanner || !newlyRedIds.isEmpty {
+            playSoundIfAllowed(.alert)
+        }
     }
 
     /// 一条波次是否值得冒泡，以及冒什么文案。
@@ -861,6 +3337,134 @@ public final class PulseStore {
         return nil
     }
 
+    /// 查找当前波次/工作区下处于 `waiting_user` 的关联实时会话（WaveCard 与自动展开状态机共用）。
+    func waitingUserSession(for wave: WorkWave, in workspace: WorkspaceSummary?) -> LiveSessionSnapshot? {
+        let waitingWorkerIds = Set(wave.workers.filter { $0.liveState == .waitingUser }.map(\.sessionId))
+        let allWorkerIds = Set(wave.workers.map(\.sessionId))
+
+        if let match = sessions.first(where: {
+            $0.liveState == .waitingUser && ($0.sessionId == wave.primarySessionId || waitingWorkerIds.contains($0.sessionId))
+        }) {
+            return match
+        }
+        if let match = sessions.first(where: {
+            $0.liveState == .waitingUser && allWorkerIds.contains($0.sessionId)
+        }) {
+            return match
+        }
+        if let workspace {
+            if let match = sessions.first(where: {
+                $0.liveState == .waitingUser && $0.sessionId == workspace.primarySessionId
+            }) {
+                return match
+            }
+            if !workspace.cwd.isEmpty,
+               let match = sessions.first(where: {
+                   $0.liveState == .waitingUser && $0.cwd == workspace.cwd
+               }) {
+                return match
+            }
+        }
+        return nil
+    }
+
+    private func waitingCallSignature(for wave: WorkWave, in workspace: WorkspaceSummary) -> String {
+        if let session = waitingUserSession(for: wave, in: workspace) {
+            if let callId = session.activeTool?.callId?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !callId.isEmpty {
+                return callId
+            }
+            if let toolName = session.activeTool?.toolName.trimmingCharacters(in: .whitespacesAndNewlines),
+               !toolName.isEmpty {
+                return toolName
+            }
+            if let prompt = session.waitingPrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !prompt.isEmpty {
+                return prompt
+            }
+        }
+        return "waiting"
+    }
+
+    private struct WaitingUserAutoExpandItem {
+        let id: String
+        let workspaceId: String
+        let startedAt: Double
+    }
+
+    /// 仅当宿主窗口存在 100% 确定性的用户交互提问/确认（`waiting_user` 且非启发式超时提示），
+    /// 且该工作区未被 `pendingInteractions` 覆盖时，才自动弹出灵动岛提醒用户；全部恢复或结束后自动收起。
+    private func evaluateWaitingUserAutoExpand() {
+        var activeItems: [WaitingUserAutoExpandItem] = []
+
+        for workspace in workspaces {
+            let hasPendingInteraction = pendingInteractions.contains {
+                !$0.isExpired() && Self.interaction($0, belongsTo: workspace)
+            }
+            if hasPendingInteraction { continue }
+
+            for wave in workspace.waves where wave.isRunning {
+                guard liveAlertSignal(for: wave, in: workspace) == .waitingUser else { continue }
+                guard let waitingSession = waitingUserSession(for: wave, in: workspace),
+                      Self.isDeterministicWaitingUser(waitingSession) else {
+                    continue
+                }
+                let signature = waitingCallSignature(for: wave, in: workspace)
+                activeItems.append(
+                    WaitingUserAutoExpandItem(
+                        id: "\(workspace.id)|\(wave.id)|\(signature)",
+                        workspaceId: workspace.id,
+                        startedAt: wave.startedAt
+                    )
+                )
+            }
+        }
+
+        let activeIds = Set(activeItems.map(\.id))
+        let seenBefore = seenWaitingUserAutoExpandIds
+        seenWaitingUserAutoExpandIds = activeIds
+
+        let fresh = activeItems.filter { !seenBefore.contains($0.id) }
+        if !fresh.isEmpty {
+            let lead = fresh.max { lhs, rhs in
+                if lhs.startedAt != rhs.startedAt {
+                    return lhs.startedAt < rhs.startedAt
+                }
+                return lhs.id > rhs.id
+            } ?? fresh[0]
+
+            if autoExpandOnApproval {
+                if drawerMode != .runtime {
+                    drawerMode = .runtime
+                }
+                selectWorkspace(lead.workspaceId)
+                if !isExpanded {
+                    lastAutoExpandAt = Date()
+                    autoExpandedForWaitingUser = true
+                    setExpanded(true)
+                }
+            }
+            return
+        }
+
+        if activeIds.isEmpty, autoExpandedForWaitingUser, pendingInteractions.isEmpty, !isPinned {
+            autoExpandedForWaitingUser = false
+            setExpanded(false)
+        }
+    }
+
+    private static func isDeterministicWaitingUser(_ session: LiveSessionSnapshot) -> Bool {
+        if session.agentType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "antigravity" {
+            return true
+        }
+        let tool = session.activeTool?.toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if tool.contains("ask_question") || tool.contains("ask_user") {
+            return true
+        }
+        let prompt = session.waitingPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return prompt == "等待你回答问题"
+    }
+
     private func isCriticalAlert(for wave: WorkWave) -> Bool {
         if wave.activeGuardrail?.isRed == true { return true }
         if wave.health == .alert { return true }
@@ -875,8 +3479,9 @@ public final class PulseStore {
         let generation = alertBannerGeneration
         transientAlertBanner = banner
         alertBannerTask?.cancel()
+        let lingerSeconds = alertBannerDurationPreset.seconds
         alertBannerTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(Self.alertBannerLingerSeconds * 1_000_000_000))
+            try? await Task.sleep(nanoseconds: UInt64(lingerSeconds * 1_000_000_000))
             guard let self, !Task.isCancelled, self.alertBannerGeneration == generation else { return }
             self.transientAlertBanner = nil
             self.alertBannerTask = nil
@@ -900,7 +3505,7 @@ public final class PulseStore {
         if banner.isInteraction { focusedInteractionRequestId = banner.requestId }
         dismissTransientAlertBanner()
         if !banner.workspaceId.isEmpty { selectWorkspace(banner.workspaceId) }
-        setExpanded(true)
+        setExpanded(true, autoFocusActiveWorkspace: false)
     }
 
     /// 工作区选择的合法性维护：用户显式选过就保留（除非该工作区消失），
@@ -978,9 +3583,430 @@ public final class PulseStore {
         }
     }
 
+    // MARK: - 并行任务完成轻量微展（Completion Peek）
+
+    public func dismissCompletionPeek() {
+        guard completionPeek != nil || completionPeekTask != nil else { return }
+        completionPeekGeneration += 1
+        completionPeekTask?.cancel()
+        completionPeekTask = nil
+        completionPeek = nil
+    }
+
+    public func activateCompletionPeek() {
+        guard let peek = completionPeek else { return }
+        let wsId = peek.workspaceId
+        let issueId = peek.multicaIssueId
+        dismissCompletionPeek()
+        selectWorkspace(wsId)
+        if let issueId, !issueId.isEmpty {
+            pendingMulticaIssueFocusId = issueId
+        } else {
+            pendingMulticaIssueFocusId = nil
+        }
+        drawerMode = .runtime
+        setExpanded(true, autoFocusActiveWorkspace: false)
+    }
+
+    private func resetCompletionPeekTracking() {
+        hasSeededRunningUnits = false
+        observedRunningUnits.removeAll()
+    }
+
+    private struct CompletionCandidate {
+        let signature: String
+        let workspaceId: String
+        let multicaIssueId: String?
+        let agentType: String
+        let title: String
+        let subtitle: String
+        let tone: CompletionPeekTone
+        let completedAt: Double
+    }
+
+    private var currentRemainingBusyCount: Int {
+        let busyWorkspaceFloor = workspaces.reduce(0) { count, ws in
+            (ws.isBusy || ws.waves.contains(where: \.isRunning)) ? count + 1 : count
+        }
+        return max(activeWorkerCount, busyWorkspaceFloor)
+    }
+
+    private func evaluateCompletionPeeks() {
+        let currentUnits = collectRunningUnits(from: workspaces)
+
+        guard hasSeededRunningUnits else {
+            observedRunningUnits = currentUnits
+            if !workspaces.isEmpty {
+                hasSeededRunningUnits = true
+            }
+            return
+        }
+
+        let previousUnits = observedRunningUnits
+        observedRunningUnits = currentUnits
+
+        let workspaceById = Dictionary(uniqueKeysWithValues: workspaces.map { ($0.id, $0) })
+        var newlyCompleted: [CompletionCandidate] = []
+
+        let subagentSessionIds = Set(
+            rawSessions.compactMap { session -> String? in
+                nonEmptyTrimmed(session.parentSessionId) != nil ? session.sessionId : nil
+            }
+        )
+
+        for (unitKey, prevUnit) in previousUnits where currentUnits[unitKey] == nil {
+            guard let workspace = workspaceById[prevUnit.workspaceId] else { continue }
+            let finishedWave: WorkWave?
+            if let issueKey = prevUnit.multicaIssueKey {
+                finishedWave = workspace.waves.first(where: { !$0.isRunning && waveIssueKey($0) == issueKey })
+            } else {
+                finishedWave = workspace.waves.first(where: { !$0.isRunning })
+            }
+            guard let finishedWave, Self.isMeaningfulCompletedWave(finishedWave) else { continue }
+
+            // 防抢跑 1：纯子代理波次或父会话尚未接管汇总子代理结果时，整体任务绝未完成。
+            if isSubagentOnlyWave(finishedWave, subagentSessionIds: subagentSessionIds)
+                || hasUnprocessedSubagentCompletion(in: workspace) {
+                continue
+            }
+
+            // 防抢跑 2：若波次存在显式任务清单（planSteps）且未异常中止，仍有 pending / in_progress 步骤时不提前报完工。
+            if Self.hasIncompletePlanChecklist(finishedWave) {
+                continue
+            }
+
+            let signature = "\(unitKey)|\(finishedWave.id)"
+            guard !seenCompletedSignatures.contains(signature) else { continue }
+            seenCompletedSignatures.insert(signature)
+            pruneSeenCompletedSignaturesIfNeeded()
+
+            newlyCompleted.append(
+                makeCompletionCandidate(
+                    signature: signature,
+                    unit: prevUnit,
+                    workspace: workspace,
+                    wave: finishedWave
+                )
+            )
+        }
+
+        let remainingBusy = currentRemainingBusyCount
+
+        if !newlyCompleted.isEmpty {
+            guard completionPeekEnabled, !isExpanded, pendingInteractions.isEmpty else { return }
+
+            let ordered = newlyCompleted.sorted { lhs, rhs in
+                if lhs.completedAt != rhs.completedAt {
+                    return lhs.completedAt < rhs.completedAt
+                }
+                return lhs.signature < rhs.signature
+            }
+            guard let latest = ordered.last else { return }
+
+            let previousCount = completionPeek?.completedCount ?? 0
+            let totalCompleted = previousCount + ordered.count
+            let resolvedSubtitle = totalCompleted > 1
+                ? "等 \(totalCompleted) 个任务已完成"
+                : latest.subtitle
+
+            let nextState = CompletionPeekState(
+                id: totalCompleted > 1 ? "\(latest.signature)#\(totalCompleted)" : latest.signature,
+                workspaceId: latest.workspaceId,
+                multicaIssueId: latest.multicaIssueId,
+                agentType: latest.agentType,
+                title: latest.title,
+                subtitle: resolvedSubtitle,
+                completedCount: totalCompleted,
+                remainingBusyCount: remainingBusy,
+                tone: latest.tone
+            )
+            presentCompletionPeek(nextState)
+            playSoundIfAllowed(.completion)
+            return
+        }
+
+        if let currentPeek = completionPeek {
+            guard completionPeekEnabled, !isExpanded, pendingInteractions.isEmpty else {
+                dismissCompletionPeek()
+                return
+            }
+            // 若刚刚提示完工的工作区/子 Issue 已被主控唤醒继续执行下一步，立即收回微展条，绝不悬挂旧完工提示。
+            let peekResumed: Bool = {
+                if let issueId = nonEmptyTrimmed(currentPeek.multicaIssueId) {
+                    return currentUnits.values.contains {
+                        $0.workspaceId == currentPeek.workspaceId
+                            && ($0.multicaIssueId == issueId || $0.multicaIssueKey == issueId)
+                    }
+                }
+                return currentUnits["ws:\(currentPeek.workspaceId)"] != nil
+            }()
+            if peekResumed {
+                dismissCompletionPeek()
+                return
+            }
+            if currentPeek.remainingBusyCount != remainingBusy {
+                completionPeek = CompletionPeekState(
+                    id: currentPeek.id,
+                    workspaceId: currentPeek.workspaceId,
+                    multicaIssueId: currentPeek.multicaIssueId,
+                    agentType: currentPeek.agentType,
+                    title: currentPeek.title,
+                    subtitle: currentPeek.subtitle,
+                    completedCount: currentPeek.completedCount,
+                    remainingBusyCount: remainingBusy,
+                    tone: currentPeek.tone
+                )
+            }
+        }
+    }
+
+    private func collectRunningUnits(from workspaces: [WorkspaceSummary]) -> [String: ObservedRunningUnit] {
+        var units: [String: ObservedRunningUnit] = [:]
+        for workspace in workspaces {
+            if workspace.multicaRequirement != nil {
+                for wave in workspace.waves where wave.isRunning {
+                    let issueKey = waveIssueKey(wave)
+                    let unitKey = issueKey.map { "multica:\(workspace.id):\($0)" } ?? "ws:\(workspace.id)"
+                    if units[unitKey] == nil {
+                        units[unitKey] = ObservedRunningUnit(
+                            unitKey: unitKey,
+                            workspaceId: workspace.id,
+                            multicaIssueKey: issueKey,
+                            multicaIssueId: resolvedWaveMulticaIssueId(wave, in: workspace),
+                            multicaIssueTitle: resolvedWaveMulticaIssueTitle(wave, in: workspace)
+                        )
+                    }
+                }
+            } else if workspace.isBusy
+                || workspace.waves.contains(where: \.isRunning)
+                || hasActiveSubagentHandoffWindow(in: workspace) {
+                let unitKey = "ws:\(workspace.id)"
+                units[unitKey] = ObservedRunningUnit(
+                    unitKey: unitKey,
+                    workspaceId: workspace.id,
+                    multicaIssueKey: nil,
+                    multicaIssueId: nil,
+                    multicaIssueTitle: nil
+                )
+            }
+        }
+        return units
+    }
+
+    /// 判断波次是否仅包含子代理会话（子代理单独收尾不代表主任务交付完成）。
+    private func isSubagentOnlyWave(_ wave: WorkWave, subagentSessionIds: Set<String>) -> Bool {
+        guard !wave.workers.isEmpty else { return false }
+        return wave.workers.allSatisfy { subagentSessionIds.contains($0.sessionId) }
+    }
+
+    /// 因果序判定：当工作区内任意子代理的最后活跃时间晚于其父主控会话时，说明父会话尚未唤醒汇总交付。
+    private func hasUnprocessedSubagentCompletion(in workspace: WorkspaceSummary) -> Bool {
+        let waveSessionIds = Set(workspace.waves.flatMap { $0.workers.map(\.sessionId) })
+        let normalizedWsCwd = workspace.cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        for child in rawSessions {
+            guard let parentId = nonEmptyTrimmed(child.parentSessionId) else { continue }
+            let belongsToWorkspace = waveSessionIds.contains(child.sessionId)
+                || waveSessionIds.contains(parentId)
+                || workspace.primarySessionId == parentId
+                || (!normalizedWsCwd.isEmpty && child.cwd.trimmingCharacters(in: .whitespacesAndNewlines) == normalizedWsCwd)
+            guard belongsToWorkspace else { continue }
+
+            if child.liveState.isBusy {
+                return true
+            }
+            if let parent = rawSessions.first(where: { $0.sessionId == parentId }) {
+                if parent.liveState.isBusy {
+                    return true
+                }
+                if child.lastActivityAt > parent.lastActivityAt && parent.liveState != .aborted {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// 在子代理刚结束 → 父主控等待异步消息唤醒的短窗口（90s 内）维持运行单元，防止下一轮唤醒时丢失基线。
+    private func hasActiveSubagentHandoffWindow(in workspace: WorkspaceSummary) -> Bool {
+        guard hasUnprocessedSubagentCompletion(in: workspace) else { return false }
+        let latestClockMs = max(
+            workspace.lastActivityAt,
+            rawSessions.map(\.lastActivityAt).max() ?? 0
+        )
+        let waveSessionIds = Set(workspace.waves.flatMap { $0.workers.map(\.sessionId) })
+        let normalizedWsCwd = workspace.cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        for child in rawSessions {
+            guard let parentId = nonEmptyTrimmed(child.parentSessionId) else { continue }
+            let belongsToWorkspace = waveSessionIds.contains(child.sessionId)
+                || waveSessionIds.contains(parentId)
+                || workspace.primarySessionId == parentId
+                || (!normalizedWsCwd.isEmpty && child.cwd.trimmingCharacters(in: .whitespacesAndNewlines) == normalizedWsCwd)
+            guard belongsToWorkspace else { continue }
+            if child.liveState.isBusy {
+                return true
+            }
+            if let parent = rawSessions.first(where: { $0.sessionId == parentId }),
+               child.lastActivityAt > parent.lastActivityAt,
+               (latestClockMs - child.lastActivityAt) <= 90_000 {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 当波次声明了多步清单（planSteps）且未因报错/中断终止时，若仍有 pending / in_progress 步骤则视为阶段中途。
+    private static func hasIncompletePlanChecklist(_ wave: WorkWave) -> Bool {
+        guard let steps = wave.planSteps, !steps.isEmpty else { return false }
+        let isTerminalFailureOrAbort = wave.deliveryReceipt?.isFailingExit == true
+            || (wave.stopAttribution?.isLlmFault == true && wave.stopAttribution?.isRed == true)
+            || wave.stopAttribution?.kind == "user_aborted"
+        if isTerminalFailureOrAbort {
+            return false
+        }
+        return steps.contains { step in
+            !step.isDone && !step.isSkipped && !step.isFailed
+        }
+    }
+
+    private func waveIssueKey(_ wave: WorkWave) -> String? {
+        if let ident = nonEmptyTrimmed(wave.multicaIssue?.identifier) { return ident }
+        if let issueId = nonEmptyTrimmed(wave.multicaIssue?.issueId) { return issueId }
+        return nil
+    }
+
+    private func resolvedNode(for wave: WorkWave, in workspace: WorkspaceSummary) -> MulticaIssueNode? {
+        guard let tree = workspace.multicaRequirement?.issueTree, !tree.isEmpty else { return nil }
+        if let issueId = nonEmptyTrimmed(wave.multicaIssue?.issueId),
+           let match = tree.first(where: { $0.id == issueId }) {
+            return match
+        }
+        if let ident = nonEmptyTrimmed(wave.multicaIssue?.identifier),
+           let match = tree.first(where: { $0.identifier.caseInsensitiveCompare(ident) == .orderedSame }) {
+            return match
+        }
+        return nil
+    }
+
+    private func resolvedWaveMulticaIssueId(_ wave: WorkWave, in workspace: WorkspaceSummary) -> String? {
+        if let issueId = nonEmptyTrimmed(wave.multicaIssue?.issueId) {
+            return issueId
+        }
+        if let node = resolvedNode(for: wave, in: workspace) {
+            return node.id
+        }
+        return nonEmptyTrimmed(wave.multicaIssue?.identifier)
+    }
+
+    private func resolvedWaveMulticaIssueTitle(_ wave: WorkWave, in workspace: WorkspaceSummary) -> String? {
+        if let title = nonEmptyTrimmed(wave.multicaIssue?.title) {
+            return title
+        }
+        return resolvedNode(for: wave, in: workspace).flatMap { nonEmptyTrimmed($0.title) }
+    }
+
+    private func nonEmptyTrimmed(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func isMeaningfulCompletedWave(_ wave: WorkWave) -> Bool {
+        wave.actionCount > 0
+            || !(wave.codeChanges ?? []).isEmpty
+            || wave.deliveryReceipt != nil
+            || wave.stopAttribution != nil
+    }
+
+    private func pruneSeenCompletedSignaturesIfNeeded() {
+        guard seenCompletedSignatures.count > 200 else { return }
+        let activeWaveIds = Set(workspaces.flatMap { $0.waves.map(\.id) })
+        seenCompletedSignatures = seenCompletedSignatures.filter { signature in
+            guard let waveId = signature.split(separator: "|", maxSplits: 1).last else { return false }
+            return activeWaveIds.contains(String(waveId))
+        }
+        if seenCompletedSignatures.count > 200 {
+            seenCompletedSignatures.removeAll(keepingCapacity: true)
+        }
+    }
+
+    private func makeCompletionCandidate(
+        signature: String,
+        unit: ObservedRunningUnit,
+        workspace: WorkspaceSummary,
+        wave: WorkWave
+    ) -> CompletionCandidate {
+        let title: String = {
+            if let ident = nonEmptyTrimmed(wave.multicaIssue?.identifier)
+                ?? resolvedNode(for: wave, in: workspace).flatMap({ nonEmptyTrimmed($0.identifier) }),
+               let rawIssueTitle = resolvedWaveMulticaIssueTitle(wave, in: workspace)
+                ?? nonEmptyTrimmed(unit.multicaIssueTitle) {
+                let singleLine = rawIssueTitle
+                    .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let shortTitle = singleLine.count > 12 ? String(singleLine.prefix(12)) + "…" : singleLine
+                if !shortTitle.isEmpty {
+                    return "\(ident) · \(shortTitle)"
+                }
+            }
+            return workspace.projectName
+        }()
+
+        let (tone, subtitle): (CompletionPeekTone, String) = {
+            if wave.deliveryReceipt?.isFailingExit == true
+                || (wave.stopAttribution?.isLlmFault == true && wave.stopAttribution?.isRed == true) {
+                let label = nonEmptyTrimmed(wave.stopAttribution?.label) ?? "执行异常中止"
+                return (.failed, label)
+            }
+            if wave.stopAttribution?.kind == "user_aborted" {
+                return (.warn, "已中断")
+            }
+            if wave.deliveryReceipt?.isUnverifiedMutation == true {
+                return (.warn, "已完成 · 未跑编译/测试")
+            }
+            if wave.deliveryReceipt?.isVerifiedPass == true {
+                return (.success, "已完成 · 实测通过")
+            }
+            let fileCount = wave.touchedFiles.count
+            return (.success, fileCount > 0 ? "已完成 · 改 \(fileCount) 文件" : "已完成")
+        }()
+
+        let agentType = nonEmptyTrimmed(wave.orchestratorAgentType)
+            ?? wave.agentTypes.compactMap(nonEmptyTrimmed).first
+            ?? workspace.agentTypes.compactMap(nonEmptyTrimmed).first
+            ?? "pi"
+
+        let multicaIssueId = resolvedWaveMulticaIssueId(wave, in: workspace) ?? unit.multicaIssueId
+
+        return CompletionCandidate(
+            signature: signature,
+            workspaceId: workspace.id,
+            multicaIssueId: multicaIssueId,
+            agentType: agentType,
+            title: title,
+            subtitle: subtitle,
+            tone: tone,
+            completedAt: wave.endedAt ?? wave.startedAt
+        )
+    }
+
+    private func presentCompletionPeek(_ state: CompletionPeekState) {
+        completionPeekGeneration += 1
+        let generation = completionPeekGeneration
+        completionPeek = state
+        completionPeekTask?.cancel()
+        let lingerSeconds = completionPeekDurationPreset.seconds
+        completionPeekTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(lingerSeconds * 1_000_000_000))
+            guard let self, !Task.isCancelled, self.completionPeekGeneration == generation else { return }
+            self.dismissCompletionPeek()
+        }
+    }
+
     // MARK: - Toast
 
-    private func showToast(_ text: String) {
+    func showToast(_ text: String) {
         toastGeneration += 1
         let generation = toastGeneration
         toastMessage = text

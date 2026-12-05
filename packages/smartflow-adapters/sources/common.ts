@@ -317,12 +317,14 @@ export function closeToolInvocation(
     exitCode?: number;
     errorText?: string;
     durationMs?: number;
+    resultBytes?: number;
   },
 ): void {
   inv.isError = res.isError ? 1 : 0;
   if (res.exitCode != null) inv.exitCode = res.exitCode;
   inv.durationMs =
     res.durationMs ?? Math.max(0, res.timestamp - inv.timestamp);
+  if (res.resultBytes != null) inv.resultBytes = res.resultBytes;
 
   if (res.isError && res.errorText) {
     inv.errorSnippet = capString(res.errorText.trim(), 1024);

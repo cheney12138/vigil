@@ -6,6 +6,8 @@ import type {
   AgentKind,
   AssetRecord,
   EvidenceBundle,
+  PolicyHitRecord,
+  PolicyHitStatRow,
   Signal,
   SignalStatus,
   SignalType,
@@ -14,6 +16,8 @@ import type {
   TraceTurn,
 } from "../../../domain/trace.js";
 import type { InteractionVerdict } from "../../../domain/interaction.js";
+import type { HarnessAdoptionEvent } from "../../../domain/adoption-tracker.js";
+import type { SubagentRun } from "../../../domain/subagent.js";
 import type { IngestCursor, ParsedTraceBatch, ResumeContext } from "./TraceSource.js";
 
 export interface SearchQuery {
@@ -108,6 +112,11 @@ export interface TraceStore {
     turns: TraceTurn[];
     invocations: ToolInvocation[];
   }>;
+  listSubagentRuns(options?: {
+    sinceMs?: number;
+    parentSessionId?: string;
+  }): SubagentRun[];
+  upsertSubagentRuns(runs: readonly SubagentRun[]): void;
   upsertSignals(signals: readonly Signal[]): void;
   replaceRawSignals(signals: readonly Signal[], projectKey?: string): void;
   listSignals(options?: {
@@ -133,5 +142,9 @@ export interface TraceStore {
   listProjectCwds(): Array<{ projectKey: string; cwd: string }>;
   listKnownInteractionTopics(projectKey?: string): string[];
   saveInteractionVerdicts(verdicts: readonly InteractionVerdict[]): void;
+  recordHarnessAdoption(event: HarnessAdoptionEvent): void;
+  listHarnessAdoptions(options?: { agent?: string }): HarnessAdoptionEvent[];
+  recordPolicyHit(hit: PolicyHitRecord): void;
+  listPolicyHitStats(options?: { sinceMs?: number }): PolicyHitStatRow[];
   close(): void;
 }

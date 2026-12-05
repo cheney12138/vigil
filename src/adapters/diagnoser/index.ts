@@ -17,3 +17,14 @@ export {
 export type { FileSemanticCacheOptions } from './file-semantic-cache.js';
 export { JsonlUsageLedger } from './usage-ledger.js';
 export type { JsonlUsageLedgerOptions } from './usage-ledger.js';
+export { OpenAIAssetReviewerAdapter } from './openai-asset-reviewer.js';
+export type { OpenAIAssetReviewerOptions } from './openai-asset-reviewer.js';
+export { callLlmCompletion, testLlmEndpoint, LlmHttpError } from './llm-http-client.js';
+export type {
+  LlmCompletionRequest,
+  LlmCompletionResponse,
+  LlmTokenUsage,
+  TestLlmEndpointRequest,
+} from './llm-http-client.js';
+export { LlmConfigManager } from './llm-config-manager.js';
+export type { LlmConfigManagerOptions, ResolvedLlmEndpoint } from './llm-config-manager.js';

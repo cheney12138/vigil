@@ -2,6 +2,7 @@ import type {
   ActionStartedFact,
   FactEvent,
   LifecycleState,
+  MulticaIssueContext,
   ProcessProbeResult,
   SemanticAnnotation,
   SessionProjection,
@@ -11,6 +12,7 @@ import type {
   ActiveToolStatus,
   BeaconEvent,
   SessionEnginePort,
+  TerminalRoutingHint,
 } from '../../ports/index.js';
 
 export const DEFAULT_STALL_TIMEOUT_MS = 150_000;
@@ -69,11 +71,15 @@ export interface SessionRecord {
   activeTool?: ActiveToolStatus;
   /** true = `activeTool` 来自 Layer 1 事实（日志型数据源），而不是扩展的 beacon。 */
   activeToolFromFacts: boolean;
+  /** 当前 `activeTool` 被守护进程首次观测到的毫秒时间戳（排除 LLM 思考耗时对 `fact.ts` 的污染）。 */
+  activeToolObservedAt?: number;
   /** callId → 尚未收到配对 `action_finished` 的 `action_started`（保留真实 startedAt）。 */
   pendingToolCalls: Map<string, ActionStartedFact>;
   waitingPrompt?: string;
   /** Once a beacon touched this session it owns the live state machine. */
   beaconDriven: boolean;
+  /** 是否观测到真实活动（prompt/工具/交互/事实）；纯 `session_start`/`session_end` 不置位。 */
+  hasSeenRealActivity?: boolean;
   engine: SessionEnginePort;
   /** Recent Layer 1 facts, kept to build turn/manual L2 requests. */
   facts: readonly FactEvent[];
@@ -90,6 +96,15 @@ export interface SessionRecord {
   probeInFlight?: boolean;
   probeCallId?: string;
   probeResult?: ProcessProbeResult;
+  /** 标识当前 `waiting_user` 由超过完整 SLO 后的进程探针 `not_found` 触发，等待确认或进程启动恢复。 */
+  nativeConfirmProbeCallId?: string;
+  /** 普通命令首次探针返回 `not_found` 的 callKey，需等待二次确认以排除刚结束尚未落盘的短命令。 */
+  pendingConfirmFirstNotFoundCallKey?: string;
+  multicaIssue?: MulticaIssueContext;
+  multicaResolveInFlight?: boolean;
+  multicaResolvedAt?: number;
+  multicaResolvedKey?: string;
+  terminal?: TerminalRoutingHint;
 }
 
 export function collapse(text: string): string {
@@ -133,7 +148,7 @@ export function projectNameOf(cwd: string): string {
 export function toolDetailOf(event: BeaconEvent): string | undefined {
   const snippet = nonEmpty(event.commandSnippet);
   if (snippet !== undefined) {
-    return collapse(snippet).slice(0, 60);
+    return collapse(snippet).slice(0, 512);
   }
   return nonEmpty(event.targetPath);
 }
@@ -325,7 +340,7 @@ export function computeSessionHeadline(
     const detail = nonEmpty(activeTool.detail);
     return detail === undefined
       ? `正在 ${activeTool.toolName}`
-      : `正在 ${activeTool.toolName} · ${collapse(detail)}`;
+      : `正在 ${activeTool.toolName} · ${collapse(detail).slice(0, 60)}`;
   }
 
   if (latestTurn?.isRunning === true) {
@@ -439,6 +454,18 @@ export function clearStaleProbeState(record: SessionRecord): void {
     record.probeCallId = undefined;
     record.lastProbeAt = undefined;
   }
+  if (record.nativeConfirmProbeCallId !== currentKey) {
+    record.nativeConfirmProbeCallId = undefined;
+  }
+  if (record.pendingConfirmFirstNotFoundCallKey !== currentKey) {
+    record.pendingConfirmFirstNotFoundCallKey = undefined;
+  }
+}
+
+function pendingToolPriority(fact: ActionStartedFact): number {
+  if (fact.requiresApprovalHint === true) return 2;
+  if (nonEmpty(fact.command) !== undefined || fact.tool.toLowerCase().startsWith('mcp_')) return 1;
+  return 0;
 }
 
 /**
@@ -453,6 +480,7 @@ export function deriveActiveToolFromFacts(record: SessionRecord, now: number): v
     record.pendingToolCalls.clear();
     if (record.activeTool !== undefined && record.activeToolFromFacts) {
       record.activeTool = undefined;
+      record.activeToolObservedAt = undefined;
     }
     record.activeToolFromFacts = false;
     record.stalledDiagnosis = undefined;
@@ -461,21 +489,49 @@ export function deriveActiveToolFromFacts(record: SessionRecord, now: number): v
   }
 
   let latest: ActionStartedFact | undefined;
+  let latestPriority = -1;
   for (const fact of record.pendingToolCalls.values()) {
-    if (latest === undefined || fact.ts >= latest.ts) latest = fact;
+    const priority = pendingToolPriority(fact);
+    if (
+      latest === undefined ||
+      priority > latestPriority ||
+      (priority === latestPriority && fact.ts > latest.ts)
+    ) {
+      latest = fact;
+      latestPriority = priority;
+    }
   }
   if (latest === undefined) {
     if (record.activeToolFromFacts) {
       record.activeTool = undefined;
+      record.activeToolObservedAt = undefined;
       record.activeToolFromFacts = false;
       clearStaleProbeState(record);
     }
     return;
   }
 
+  const nextRequiresApprovalHint = latest.requiresApprovalHint === true ? true : undefined;
+  const rawSummary = nonEmpty(latest.toolSummary);
+  const nextToolSummary =
+    rawSummary === undefined ? undefined : collapse(rawSummary).slice(0, 140);
+
   const existing = record.activeTool;
   if (existing !== undefined && existing.callId === latest.callId) {
-    // 同一步骤的后续批次：保留首次看到的 startedAt。
+    // 同一步骤的后续批次：保留首次看到的 startedAt，并回填可能新增的审批/摘要提示。
+    if (
+      existing.requiresApprovalHint !== nextRequiresApprovalHint ||
+      existing.toolSummary !== nextToolSummary
+    ) {
+      record.activeTool = {
+        ...(existing.callId === undefined ? {} : { callId: existing.callId }),
+        toolName: existing.toolName,
+        startedAt: existing.startedAt,
+        ...(existing.detail === undefined ? {} : { detail: existing.detail }),
+        ...(nextRequiresApprovalHint === true ? { requiresApprovalHint: true } : {}),
+        ...(nextToolSummary === undefined ? {} : { toolSummary: nextToolSummary }),
+      };
+    }
     return;
   }
 
@@ -484,10 +540,61 @@ export function deriveActiveToolFromFacts(record: SessionRecord, now: number): v
     toolName: latest.tool,
     startedAt: latest.ts > 0 ? latest.ts : now,
     callId: latest.callId,
-    ...(rawDetail === undefined ? {} : { detail: collapse(rawDetail).slice(0, 160) }),
+    ...(rawDetail === undefined ? {} : { detail: collapse(rawDetail).slice(0, 512) }),
+    ...(nextRequiresApprovalHint === true ? { requiresApprovalHint: true } : {}),
+    ...(nextToolSummary === undefined ? {} : { toolSummary: nextToolSummary }),
   };
   record.activeToolFromFacts = true;
+  record.activeToolObservedAt = now;
   clearStaleProbeState(record);
+}
+
+/**
+ * 解析当前活跃工具最完整的命令行：
+ * 即使旧版 beacon 将 `activeTool.detail` 截断在 160 字符，只要 `pendingToolCalls` 中
+ * 同一 callId（或同工具最新未结束调用）已有更完整的 `fact.command`，优先取事实流里的完整命令。
+ */
+export function resolveFullCommandDetail(record: SessionRecord): string | undefined {
+  const activeTool = record.activeTool;
+  if (activeTool === undefined) {
+    return undefined;
+  }
+  const detail = nonEmpty(activeTool.detail);
+  const activeToolName = activeTool.toolName.trim().toLowerCase();
+
+  let matchedFact: ActionStartedFact | undefined;
+  if (activeTool.callId !== undefined) {
+    const byCallId = record.pendingToolCalls.get(activeTool.callId);
+    if (byCallId !== undefined && nonEmpty(byCallId.command) !== undefined) {
+      matchedFact = byCallId;
+    }
+  }
+  if (matchedFact === undefined) {
+    for (const fact of record.pendingToolCalls.values()) {
+      if (
+        fact.tool.trim().toLowerCase() === activeToolName &&
+        nonEmpty(fact.command) !== undefined &&
+        (matchedFact === undefined || fact.ts >= matchedFact.ts)
+      ) {
+        matchedFact = fact;
+      }
+    }
+  }
+
+  const factCommand = nonEmpty(matchedFact?.command);
+  if (factCommand === undefined) {
+    return detail;
+  }
+  if (detail === undefined) {
+    return factCommand;
+  }
+  if (
+    factCommand.length > detail.length ||
+    (detail.endsWith('…') && factCommand.length >= detail.length)
+  ) {
+    return factCommand;
+  }
+  return detail;
 }
 
 function normalizeCwdForSibling(cwd: string): string {

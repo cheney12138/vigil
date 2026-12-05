@@ -1,0 +1,999 @@
+// ============================================================================
+// Claude Code Session JSONL → canonical FactEvent[] 解析内核
+//
+// 支持主会话（~/.claude/projects/<encoded-cwd>/<uuid>.jsonl）与
+// 子会话（~/.claude/projects/<encoded-cwd>/<parentUuid>/subagents/agent-<id>.jsonl）。
+// ============================================================================
+
+import path from 'node:path';
+
+import {
+  classifyAction as domainClassifyAction,
+  normalizeErrorFingerprint as domainNormalizeErrorFingerprint,
+} from '../../domain/action-classifier.js';
+import {
+  analyzeCodeEdit,
+  extractVerificationSummary,
+} from '../../domain/code-change-analyzer.js';
+import type {
+  ActionCategory,
+  ActionFinishedFact,
+  ActionStartedFact,
+  AssistantNoteFact,
+  CompactionFact,
+  FactEvent,
+  LifecycleFact,
+  PlanStepItem,
+  PlanStepStatus,
+  PlanUpdatedFact,
+  SessionMetaFact,
+  UserPromptFact,
+} from '../../domain/types.js';
+import type { IngestedSessionData } from '../../ports/index.js';
+
+export const CLAUDE_CODE_AGENT_TYPE = 'claude-code';
+
+const ERROR_SUMMARY_LIMIT = 240;
+const NOTE_TEXT_LIMIT = 600;
+const SUBAGENT_TASK_LIMIT = 120;
+const PLAN_STEP_TITLE_LIMIT = 120;
+const MAX_PLAN_STEPS = 20;
+const MAX_CHANGED_SYMBOLS = 6;
+
+const NOISE_TYPES: ReadonlySet<string> = new Set([
+  'api-request-blob',
+  'api-request-shape',
+  'api-request',
+  'queue-operation',
+  'atis-latch',
+  'cost-state',
+  'last-prompt',
+  'progress',
+  'file-history-snapshot',
+  'file-history-delta',
+  'ai-title',
+  'mode',
+  'permission-mode',
+  'tools-used',
+  'agent-name',
+  'fork-context-ref',
+]);
+
+const SUBAGENT_PATH_PATTERN = /\/([^/]+)\/subagents\/(agent-[^/.]+)\.jsonl$/u;
+
+const SYNTHETIC_USER_XML_PATTERNS: readonly RegExp[] = [
+  /<local-command-[a-z0-9_-]*>[\s\S]*?<\/local-command-[a-z0-9_-]*>/giu,
+  /<command-message>[\s\S]*?<\/command-message>/giu,
+  /<system-reminder>[\s\S]*?<\/system-reminder>/giu,
+  /<task-notification>[\s\S]*?<\/task-notification>/giu,
+];
+
+const COMMAND_NAME_PATTERN = /<command-name>([\s\S]*?)<\/command-name>/giu;
+const COMMAND_ARGS_PATTERN = /<command-args>([\s\S]*?)<\/command-args>/giu;
+const LOCAL_SILENT_COMMANDS: ReadonlySet<string> = new Set(['/clear', '/exit', '/quit']);
+
+const SYNTHETIC_USER_PREFIX_PATTERN =
+  /^<(?:local-command-[a-z0-9_-]*|command-name|command-message|command-args|system-reminder|task-notification)\b/iu;
+
+export interface ClaudeCodeParserOptions {
+  classifyAction?: (tool: string, args?: Record<string, unknown>) => ActionCategory;
+  normalizeErrorFingerprint?: (text: string) => string;
+  parentSessionId?: string;
+}
+
+export interface ClaudeCodeSessionParserConfig extends ClaudeCodeParserOptions {
+  readonly sourcePath?: string;
+}
+
+export interface ClaudeFeedResult {
+  readonly events: readonly FactEvent[];
+  readonly warnings: readonly string[];
+}
+
+type JsonObject = Record<string, unknown>;
+
+interface PendingCall {
+  readonly tool: string;
+  readonly startedAt: number;
+}
+
+function asObject(value: unknown): JsonObject | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  return value as JsonObject;
+}
+
+function asArray(value: unknown): readonly unknown[] | undefined {
+  return Array.isArray(value) ? (value as readonly unknown[]) : undefined;
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+function asNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function nonEmptyString(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  return trimmed.length === 0 ? undefined : trimmed;
+}
+
+function collapseWhitespace(text: string): string {
+  return text.replace(/\s+/gu, ' ').trim();
+}
+
+function summarize(text: string, limit: number): string {
+  const collapsed = collapseWhitespace(text);
+  return collapsed.length > limit ? `${collapsed.slice(0, limit)}…` : collapsed;
+}
+
+function firstLineOf(text: string): string {
+  const head = text.replace(/\r\n?/gu, '\n').split('\n')[0] ?? '';
+  return collapseWhitespace(head);
+}
+
+function toEpochMs(value: unknown, fallback: number): number {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value < 1e12 ? Math.round(value * 1000) : Math.round(value);
+  }
+  if (typeof value === 'string' && value.length > 0) {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return fallback;
+}
+
+function extractTextFromBlocks(content: unknown): string {
+  if (typeof content === 'string') return content;
+  const arr = asArray(content);
+  if (arr === undefined) return '';
+  const parts: string[] = [];
+  for (const item of arr) {
+    if (typeof item === 'string') {
+      parts.push(item);
+      continue;
+    }
+    const obj = asObject(item);
+    if (obj === undefined) continue;
+    const type = asString(obj['type']);
+    if (type === 'text' || type === 'input_text' || type === 'output_text') {
+      const text = asString(obj['text']);
+      if (text !== undefined && text.length > 0) parts.push(text);
+    }
+  }
+  return parts.join('\n');
+}
+
+function cleanClaudeUserPrompt(raw: string): string {
+  let cleaned = raw;
+  for (const pattern of SYNTHETIC_USER_XML_PATTERNS) {
+    cleaned = cleaned.replace(pattern, '');
+  }
+
+  let commandName = '';
+  cleaned = cleaned.replace(COMMAND_NAME_PATTERN, (_full, inner: string) => {
+    const trimmed = inner.trim();
+    if (trimmed.length > 0 && commandName.length === 0) {
+      commandName = trimmed;
+    }
+    return '';
+  });
+
+  let commandArgs = '';
+  cleaned = cleaned.replace(COMMAND_ARGS_PATTERN, (_full, inner: string) => {
+    const trimmed = inner.trim();
+    if (trimmed.length > 0 && commandArgs.length === 0) {
+      commandArgs = trimmed;
+    }
+    return '';
+  });
+
+  if (commandName.length > 0 && !LOCAL_SILENT_COMMANDS.has(commandName.toLowerCase())) {
+    const commandLine = commandArgs.length > 0 ? `${commandName} ${commandArgs}` : commandName;
+    const rest = cleaned.trim();
+    cleaned = rest.length > 0 ? `${commandLine}\n${rest}` : commandLine;
+  }
+
+  cleaned = cleaned.trim();
+  if (cleaned.length === 0 || SYNTHETIC_USER_PREFIX_PATTERN.test(cleaned)) {
+    return '';
+  }
+  return cleaned;
+}
+
+function mapTodoStatus(raw: string | undefined): PlanStepStatus {
+  const normalized = raw?.trim().toLowerCase();
+  if (normalized === 'completed' || normalized === 'done') return 'done';
+  if (normalized === 'in_progress' || normalized === 'running') return 'in_progress';
+  if (normalized === 'skipped') return 'skipped';
+  if (normalized === 'failed' || normalized === 'error') return 'failed';
+  return 'pending';
+}
+
+function parseTodoWriteSteps(input: JsonObject): PlanStepItem[] {
+  const todos = asArray(input['todos']);
+  if (todos === undefined) return [];
+  const steps: PlanStepItem[] = [];
+  for (const item of todos) {
+    if (steps.length >= MAX_PLAN_STEPS) break;
+    const obj = asObject(item);
+    if (obj === undefined) continue;
+    const title =
+      nonEmptyString(asString(obj['content'])) ??
+      nonEmptyString(asString(obj['title'])) ??
+      nonEmptyString(asString(obj['task']));
+    if (title === undefined) continue;
+    steps.push({
+      title: summarize(title, PLAN_STEP_TITLE_LIMIT),
+      status: mapTodoStatus(asString(obj['status'])),
+    });
+  }
+  return steps;
+}
+
+function analyzeClaudeEditStats(
+  toolLower: string,
+  input: JsonObject,
+): { readonly addedLines: number; readonly removedLines: number; readonly changedSymbols: readonly string[] } | undefined {
+  if (toolLower === 'edit' || toolLower === 'edit_file' || toolLower === 'str_replace') {
+    const oldText = asString(input['old_string']) ?? asString(input['oldText']);
+    const newText = asString(input['new_string']) ?? asString(input['newText']);
+    if (oldText === undefined && newText === undefined) return undefined;
+    return analyzeCodeEdit(oldText, newText);
+  }
+  if (toolLower === 'multiedit' || toolLower === 'multi_edit') {
+    const edits = asArray(input['edits']);
+    if (edits === undefined || edits.length === 0) return undefined;
+    let addedLines = 0;
+    let removedLines = 0;
+    const symbols: string[] = [];
+    let matched = false;
+    for (const rawEdit of edits) {
+      const hunk = asObject(rawEdit);
+      if (hunk === undefined) continue;
+      const oldText = asString(hunk['old_string']) ?? asString(hunk['oldText']);
+      const newText = asString(hunk['new_string']) ?? asString(hunk['newText']);
+      if (oldText === undefined && newText === undefined) continue;
+      matched = true;
+      const part = analyzeCodeEdit(oldText, newText);
+      addedLines += part.addedLines;
+      removedLines += part.removedLines;
+      for (const sym of part.changedSymbols) {
+        if (!symbols.includes(sym) && symbols.length < MAX_CHANGED_SYMBOLS) {
+          symbols.push(sym);
+        }
+      }
+    }
+    return matched ? { addedLines, removedLines, changedSymbols: symbols } : undefined;
+  }
+  if (toolLower === 'write' || toolLower === 'write_file') {
+    const content = asString(input['content']) ?? asString(input['file_text']);
+    if (content === undefined) return undefined;
+    return analyzeCodeEdit(undefined, content);
+  }
+  return undefined;
+}
+
+function pickTargetPath(input: JsonObject): string | undefined {
+  for (const key of ['file_path', 'path', 'filePath', 'notebook_path', 'target_file', 'file']) {
+    const val = nonEmptyString(asString(input[key]));
+    if (val !== undefined) return val;
+  }
+  return undefined;
+}
+
+function pickReadRange(input: JsonObject): string | undefined {
+  const offset = asNumber(input['offset'] ?? input['start_line']);
+  const limit = asNumber(input['limit'] ?? input['max_lines']);
+  if (offset !== undefined && limit !== undefined) {
+    return `L${offset}-${offset + Math.max(limit - 1, 0)}`;
+  }
+  if (offset !== undefined) return `L${offset}+`;
+  if (limit !== undefined) return `L1-${limit}`;
+  return undefined;
+}
+
+function mapClaudeStopReason(
+  rawStopReason: string | undefined,
+  isApiError: boolean,
+): string | undefined {
+  if (isApiError) return 'error';
+  if (rawStopReason === undefined) return undefined;
+  if (rawStopReason === 'end_turn' || rawStopReason === 'stop_sequence') return 'stop';
+  if (rawStopReason === 'max_tokens') return 'length';
+  return rawStopReason;
+}
+
+export function inspectClaudeSourcePath(sourcePath: string | undefined): {
+  readonly isSubagentFile: boolean;
+  readonly sessionId: string;
+  readonly parentSession?: string;
+} {
+  if (sourcePath === undefined || sourcePath.length === 0 || sourcePath === '<memory>') {
+    return { isSubagentFile: false, sessionId: 'unknown-claude-session' };
+  }
+  const normalized = sourcePath.replace(/\\/gu, '/');
+  const subagentMatch = SUBAGENT_PATH_PATTERN.exec(normalized);
+  if (subagentMatch !== null) {
+    const parentUuid = subagentMatch[1] ?? '';
+    const agentStem = subagentMatch[2] ?? '';
+    return {
+      isSubagentFile: true,
+      sessionId: `${parentUuid}:${agentStem}`,
+      parentSession: parentUuid,
+    };
+  }
+  const stem = path.basename(sourcePath, '.jsonl');
+  return {
+    isSubagentFile: false,
+    sessionId: stem.length > 0 ? stem : 'unknown-claude-session',
+  };
+}
+
+export class ClaudeCodeSessionParser {
+  private readonly classifyAction: (tool: string, args?: Record<string, unknown>) => ActionCategory;
+  private readonly normalizeFingerprint: (text: string) => string;
+  private readonly sourcePath: string;
+  private readonly isSubagentFile: boolean;
+
+  private sessionId: string;
+  private cwd = '';
+  private parentSession: string | undefined;
+  private metaEmitted = false;
+
+  private previousFactId: string | null = null;
+  private lastTs = 0;
+  private lineCounter = 0;
+  private callSeq = 0;
+  private readonly seenFactIds = new Set<string>();
+  private readonly seenToolUseIds = new Set<string>();
+  private readonly pendingCalls = new Map<string, PendingCall>();
+  private readonly silentStateToolIds = new Set<string>();
+  private taskCounter = 0;
+  private readonly tasksMap = new Map<string, { title: string; status: PlanStepStatus }>();
+  private readonly pendingTaskCreateIds = new Map<string, string>();
+
+  constructor(config?: ClaudeCodeSessionParserConfig) {
+    this.classifyAction = config?.classifyAction ?? domainClassifyAction;
+    this.normalizeFingerprint = config?.normalizeErrorFingerprint ?? domainNormalizeErrorFingerprint;
+    this.sourcePath = config?.sourcePath ?? '<memory>';
+
+    const pathInfo = inspectClaudeSourcePath(this.sourcePath);
+    this.isSubagentFile = pathInfo.isSubagentFile;
+    this.sessionId = pathInfo.sessionId;
+    this.parentSession =
+      nonEmptyString(config?.parentSessionId) ?? pathInfo.parentSession;
+  }
+
+  get knownSessionId(): string {
+    return this.sessionId;
+  }
+
+  get knownCwd(): string {
+    return this.cwd;
+  }
+
+  get knownParentSession(): string | undefined {
+    return this.parentSession;
+  }
+
+  get lastTimestamp(): number {
+    return this.lastTs;
+  }
+
+  get isMetaEmitted(): boolean {
+    return this.metaEmitted;
+  }
+
+  buildSessionMeta(tsOverride?: number): SessionMetaFact {
+    this.metaEmitted = true;
+    return {
+      kind: 'session_meta',
+      id: this.uniqueId(`${this.sessionId}:meta`),
+      parentId: null,
+      ts: tsOverride ?? this.lastTs,
+      sessionId: this.sessionId,
+      cwd: this.cwd,
+      agentType: CLAUDE_CODE_AGENT_TYPE,
+      ...(this.parentSession !== undefined ? { parentSession: this.parentSession } : {}),
+    };
+  }
+
+  feed(content: string): ClaudeFeedResult {
+    const events: FactEvent[] = [];
+    const warnings: string[] = [];
+
+    const pushFact = (fact: FactEvent): void => {
+      events.push(fact);
+      this.previousFactId = fact.id;
+      this.lastTs = Math.max(this.lastTs, fact.ts);
+    };
+
+    const ensureMetaBeforeFact = (ts: number): void => {
+      if (this.metaEmitted) return;
+      pushFact(this.buildSessionMeta(ts));
+    };
+
+    for (const rawLine of content.split('\n')) {
+      this.lineCounter += 1;
+      const lineNo = this.lineCounter;
+      const trimmed = rawLine.trim();
+      if (trimmed.length === 0) continue;
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        warnings.push(`第 ${lineNo} 行 JSON 解析失败，已跳过（${this.sourcePath}）`);
+        continue;
+      }
+
+      const d = asObject(parsed);
+      if (d === undefined) {
+        warnings.push(`第 ${lineNo} 行不是 JSON 对象，已跳过（${this.sourcePath}）`);
+        continue;
+      }
+
+      // Only skip isSidechain inside main session files; subagents/agent-*.jsonl files
+      // mark all of their own entries with isSidechain === true.
+      if (!this.isSubagentFile && d['isSidechain'] === true) {
+        continue;
+      }
+
+      if (!this.isSubagentFile) {
+        const lineSessionId = nonEmptyString(asString(d['sessionId']));
+        if (lineSessionId !== undefined && !this.metaEmitted) {
+          this.sessionId = lineSessionId;
+        }
+      }
+
+      if (this.cwd.length === 0) {
+        const lineCwd = nonEmptyString(asString(d['cwd']));
+        if (lineCwd !== undefined) {
+          this.cwd = lineCwd;
+        }
+      }
+
+      const type = asString(d['type']);
+      if (type === undefined) continue;
+
+      if (type === 'attachment') {
+        const att = asObject(d['attachment']);
+        const snap = asObject(att?.['snapshot']);
+        if (this.cwd.length === 0) {
+          const workDir = nonEmptyString(asString(snap?.['workingDirectory']));
+          if (workDir !== undefined) this.cwd = workDir;
+        }
+        continue;
+      }
+
+      if (NOISE_TYPES.has(type)) continue;
+
+      const ts = toEpochMs(d['timestamp'], this.lastTs);
+      this.lastTs = Math.max(this.lastTs, ts);
+
+      if (type === 'summary') {
+        const summaryText = nonEmptyString(asString(d['summary']));
+        if (summaryText !== undefined) {
+          ensureMetaBeforeFact(ts);
+          const compaction: CompactionFact = {
+            kind: 'compaction',
+            id: this.uniqueId(`${this.sessionId}:l${lineNo}:summary`),
+            parentId: this.previousFactId,
+            ts,
+            summarySnippet: summarize(summaryText, ERROR_SUMMARY_LIMIT),
+          };
+          pushFact(compaction);
+        }
+        continue;
+      }
+
+      if (type === 'system') {
+        const subtype = asString(d['subtype']);
+        if (subtype === 'compact_boundary') {
+          ensureMetaBeforeFact(ts);
+          const compactMeta = asObject(d['compactMetadata']);
+          const tokensBefore = asNumber(
+            compactMeta?.['preTokens'] ?? d['preTokens'] ?? d['tokensBefore'],
+          );
+          const summaryText =
+            nonEmptyString(asString(d['content'])) ??
+            nonEmptyString(asString(d['summary']));
+          const compaction: CompactionFact = {
+            kind: 'compaction',
+            id: this.uniqueId(`${this.sessionId}:l${lineNo}:compact`),
+            parentId: this.previousFactId,
+            ts,
+            ...(tokensBefore !== undefined ? { tokensBefore } : {}),
+            ...(summaryText !== undefined
+              ? { summarySnippet: summarize(summaryText, ERROR_SUMMARY_LIMIT) }
+              : {}),
+          };
+          pushFact(compaction);
+          continue;
+        }
+
+        if (subtype === 'turn_duration' || subtype === 'stop_hook_summary') {
+          ensureMetaBeforeFact(ts);
+          const idle: LifecycleFact = {
+            kind: 'lifecycle',
+            id: this.uniqueId(`${this.sessionId}:l${lineNo}:idle`),
+            parentId: this.previousFactId,
+            ts,
+            state: 'idle',
+          };
+          pushFact(idle);
+        }
+        continue;
+      }
+
+      const msg = asObject(d['message']);
+      if (msg === undefined) continue;
+
+      if (type === 'user') {
+        const content = msg['content'];
+        const toolUseResult = asObject(d['toolUseResult']);
+
+        // 1) Process tool_result blocks
+        const contentBlocks = asArray(content);
+        if (contentBlocks !== undefined) {
+          for (const rawBlock of contentBlocks) {
+            const block = asObject(rawBlock);
+            if (block === undefined || asString(block['type']) !== 'tool_result') continue;
+
+            const callId = nonEmptyString(asString(block['tool_use_id'])) ?? '';
+            if (callId.length === 0) continue;
+
+            const provisionalTaskId = this.pendingTaskCreateIds.get(callId);
+            if (provisionalTaskId !== undefined) {
+              this.pendingTaskCreateIds.delete(callId);
+              const resultTask = asObject(toolUseResult?.['task']);
+              const rawResultId = resultTask?.['id'];
+              let actualTaskId =
+                typeof rawResultId === 'number'
+                  ? String(rawResultId)
+                  : nonEmptyString(asString(rawResultId));
+              if (actualTaskId === undefined) {
+                const match = /Task\s+#(\d+)\s+created/iu.exec(
+                  extractTextFromBlocks(block['content']),
+                );
+                if (match?.[1] !== undefined) actualTaskId = match[1];
+              }
+              if (
+                actualTaskId !== undefined &&
+                actualTaskId !== provisionalTaskId &&
+                !this.tasksMap.has(actualTaskId)
+              ) {
+                const rekeyed = new Map<string, { title: string; status: PlanStepStatus }>();
+                for (const [k, v] of this.tasksMap.entries()) {
+                  rekeyed.set(k === provisionalTaskId ? actualTaskId : k, v);
+                }
+                this.tasksMap.clear();
+                for (const [k, v] of rekeyed.entries()) {
+                  this.tasksMap.set(k, v);
+                }
+                const numericId = Number(actualTaskId);
+                if (Number.isFinite(numericId)) {
+                  this.taskCounter = Math.max(this.taskCounter, numericId);
+                }
+              }
+            }
+
+            if (this.silentStateToolIds.has(callId)) {
+              this.silentStateToolIds.delete(callId);
+              continue;
+            }
+
+            ensureMetaBeforeFact(ts);
+            const pending = this.pendingCalls.get(callId);
+            if (pending !== undefined) this.pendingCalls.delete(callId);
+            const tool = pending?.tool ?? 'unknown';
+
+            const isError =
+              Boolean(block['is_error']) || toolUseResult?.['interrupted'] === true;
+
+            const blockText = extractTextFromBlocks(block['content']).trim();
+            const stderr = nonEmptyString(asString(toolUseResult?.['stderr']));
+            const stdout = nonEmptyString(asString(toolUseResult?.['stdout']));
+
+            let resultText = blockText;
+            if (resultText.length === 0) {
+              const fallbackParts = [stderr, stdout].filter(
+                (v): v is string => v !== undefined,
+              );
+              resultText = fallbackParts.join('\n');
+            } else if (isError && stderr !== undefined && !resultText.includes(stderr)) {
+              resultText = `${resultText}\n${stderr}`;
+            }
+
+            const durationMs =
+              asNumber(toolUseResult?.['durationMs']) ??
+              (pending !== undefined ? Math.max(0, ts - pending.startedAt) : undefined);
+
+            const errorSummary = isError
+              ? summarize(
+                  resultText.length > 0 ? resultText : `Tool ${tool} failed`,
+                  ERROR_SUMMARY_LIMIT,
+                )
+              : undefined;
+            const errorFingerprint =
+              isError && errorSummary !== undefined
+                ? this.normalizeFingerprint(errorSummary)
+                : undefined;
+            const outputSummary = extractVerificationSummary(resultText, isError);
+
+            const finished: ActionFinishedFact = {
+              kind: 'action_finished',
+              id: this.uniqueId(`${this.sessionId}:l${lineNo}:result`),
+              parentId: this.previousFactId,
+              ts,
+              callId,
+              tool,
+              isError,
+              ...(durationMs !== undefined ? { durationMs } : {}),
+              ...(errorSummary !== undefined ? { errorSummary } : {}),
+              ...(errorFingerprint !== undefined && errorFingerprint.length > 0
+                ? { errorFingerprint }
+                : {}),
+              ...(outputSummary !== undefined ? { outputSummary } : {}),
+            };
+            pushFact(finished);
+          }
+        }
+
+        // 2) Process genuine human prompt text
+        const rawUserText = extractTextFromBlocks(content);
+        const cleanedPrompt = cleanClaudeUserPrompt(rawUserText);
+        if (cleanedPrompt.length > 0) {
+          ensureMetaBeforeFact(ts);
+          const prompt: UserPromptFact = {
+            kind: 'user_prompt',
+            id: this.uniqueId(`${this.sessionId}:l${lineNo}:prompt`),
+            parentId: this.previousFactId,
+            ts,
+            text: cleanedPrompt,
+          };
+          pushFact(prompt);
+
+          const thinking: LifecycleFact = {
+            kind: 'lifecycle',
+            id: this.uniqueId(`${this.sessionId}:l${lineNo}:thinking`),
+            parentId: this.previousFactId,
+            ts,
+            state: 'thinking',
+          };
+          pushFact(thinking);
+        }
+        continue;
+      }
+
+      if (type === 'assistant') {
+        const model = nonEmptyString(asString(msg['model']));
+        const content = msg['content'];
+        const usage = asObject(msg['usage']);
+        const isApiError = d['isApiErrorMessage'] === true;
+
+        const outputTokens = asNumber(usage?.['output_tokens']);
+        const inputTokens = asNumber(usage?.['input_tokens']) ?? 0;
+        const cacheReadTokens = asNumber(usage?.['cache_read_input_tokens']) ?? 0;
+        const cacheWriteTokens = asNumber(usage?.['cache_creation_input_tokens']) ?? 0;
+        const hasUsage =
+          outputTokens !== undefined ||
+          inputTokens > 0 ||
+          cacheReadTokens > 0 ||
+          cacheWriteTokens > 0;
+        const totalTokens = hasUsage
+          ? inputTokens + cacheReadTokens + cacheWriteTokens + (outputTokens ?? 0)
+          : undefined;
+
+        const contentBlocks = asArray(content);
+        const textChunks: string[] = [];
+        let hasThinking = false;
+        let thinkingLength = 0;
+        let emittedToolCallsInMsg = 0;
+        let hasAnyToolUseBlock = false;
+
+        if (typeof content === 'string') {
+          if (content.length > 0) textChunks.push(content);
+        } else if (contentBlocks !== undefined) {
+          for (const rawBlock of contentBlocks) {
+            const block = asObject(rawBlock);
+            if (block === undefined) continue;
+            const bType = asString(block['type']);
+
+            if (bType === 'text') {
+              const t = asString(block['text']);
+              if (t !== undefined && t.length > 0) textChunks.push(t);
+              continue;
+            }
+
+            if (bType === 'thinking') {
+              hasThinking = true;
+              const thinkingText =
+                asString(block['thinking']) ?? asString(block['text']) ?? '';
+              thinkingLength += thinkingText.trim().length;
+              continue;
+            }
+
+            if (bType === 'tool_use') {
+              hasAnyToolUseBlock = true;
+              const rawId = nonEmptyString(asString(block['id']));
+              if (rawId !== undefined && this.seenToolUseIds.has(rawId)) {
+                continue;
+              }
+              if (rawId !== undefined) {
+                this.seenToolUseIds.add(rawId);
+              }
+              const callId = rawId ?? `call_${this.callSeq}`;
+              this.callSeq += 1;
+
+              const tool = nonEmptyString(asString(block['name'])) ?? 'unknown';
+              const toolLower = tool.trim().toLowerCase();
+              const input = asObject(block['input']) ?? {};
+
+              ensureMetaBeforeFact(ts);
+
+              if (toolLower === 'todowrite' || toolLower === 'todo_write') {
+                this.silentStateToolIds.add(callId);
+                const steps = parseTodoWriteSteps(input);
+                if (steps.length > 0) {
+                  const planFact: PlanUpdatedFact = {
+                    kind: 'plan_updated',
+                    id: this.uniqueId(`${this.sessionId}:l${lineNo}:plan`),
+                    parentId: this.previousFactId,
+                    ts,
+                    steps,
+                  };
+                  pushFact(planFact);
+                }
+                continue;
+              }
+
+              if (toolLower === 'tasklist' || toolLower === 'taskget') {
+                this.silentStateToolIds.add(callId);
+                continue;
+              }
+
+              if (toolLower === 'taskcreate') {
+                this.silentStateToolIds.add(callId);
+                this.taskCounter += 1;
+                const taskId = String(this.taskCounter);
+                const rawTitle =
+                  nonEmptyString(asString(input['subject'])) ??
+                  nonEmptyString(asString(input['title'])) ??
+                  nonEmptyString(asString(input['description']));
+                if (rawTitle !== undefined) {
+                  this.tasksMap.set(taskId, {
+                    title: summarize(rawTitle, PLAN_STEP_TITLE_LIMIT),
+                    status: mapTodoStatus(asString(input['status'])),
+                  });
+                  this.pendingTaskCreateIds.set(callId, taskId);
+                  const steps = this.snapshotTaskSteps();
+                  if (steps.length > 0) {
+                    pushFact({
+                      kind: 'plan_updated',
+                      id: this.uniqueId(`${this.sessionId}:l${lineNo}:plan`),
+                      parentId: this.previousFactId,
+                      ts,
+                      steps,
+                    });
+                  }
+                }
+                continue;
+              }
+
+              if (toolLower === 'taskupdate') {
+                this.silentStateToolIds.add(callId);
+                const rawTaskId = input['taskId'] ?? input['id'];
+                const taskId =
+                  typeof rawTaskId === 'number'
+                    ? String(rawTaskId)
+                    : nonEmptyString(asString(rawTaskId));
+                const rawStatus = nonEmptyString(asString(input['status']))?.toLowerCase();
+                if (taskId !== undefined) {
+                  if (rawStatus === 'deleted') {
+                    this.tasksMap.delete(taskId);
+                  } else {
+                    const existing = this.tasksMap.get(taskId);
+                    const newTitle =
+                      nonEmptyString(asString(input['subject'])) ??
+                      nonEmptyString(asString(input['title'])) ??
+                      (existing === undefined
+                        ? nonEmptyString(asString(input['description']))
+                        : undefined);
+                    const resolvedTitle =
+                      newTitle !== undefined
+                        ? summarize(newTitle, PLAN_STEP_TITLE_LIMIT)
+                        : existing?.title;
+                    const resolvedStatus =
+                      rawStatus !== undefined
+                        ? mapTodoStatus(rawStatus)
+                        : (existing?.status ?? 'pending');
+                    if (resolvedTitle !== undefined) {
+                      this.tasksMap.set(taskId, {
+                        title: resolvedTitle,
+                        status: resolvedStatus,
+                      });
+                    }
+                  }
+                  const steps = this.snapshotTaskSteps();
+                  if (steps.length > 0 || rawStatus === 'deleted') {
+                    pushFact({
+                      kind: 'plan_updated',
+                      id: this.uniqueId(`${this.sessionId}:l${lineNo}:plan`),
+                      parentId: this.previousFactId,
+                      ts,
+                      steps,
+                    });
+                  }
+                }
+                continue;
+              }
+
+              emittedToolCallsInMsg += 1;
+              this.pendingCalls.set(callId, { tool, startedAt: ts });
+
+              const category = this.classifyAction(tool, input);
+              const targetPath = pickTargetPath(input);
+              const readRange = pickReadRange(input);
+              const editStats = analyzeClaudeEditStats(toolLower, input);
+
+              const isShell = toolLower === 'bash' || toolLower === 'monitor';
+              const command = isShell
+                ? nonEmptyString(asString(input['command']) ?? asString(input['cmd']))
+                : undefined;
+              const toolSummary = isShell
+                ? nonEmptyString(asString(input['description']))
+                : undefined;
+              const requiresApprovalHint =
+                isShell && input['dangerouslyDisableSandbox'] === true;
+
+              const isSubagent = toolLower === 'agent' || toolLower === 'task';
+              const subagentName = isSubagent
+                ? nonEmptyString(asString(input['subagent_type'])) ??
+                  nonEmptyString(asString(input['name'])) ??
+                  nonEmptyString(asString(input['description'])) ??
+                  'claude-subagent'
+                : undefined;
+              const rawSubagentTask = isSubagent
+                ? nonEmptyString(asString(input['description'])) ??
+                  nonEmptyString(asString(input['prompt']))
+                : undefined;
+              const subagentTask =
+                rawSubagentTask !== undefined
+                  ? summarize(firstLineOf(rawSubagentTask), SUBAGENT_TASK_LIMIT)
+                  : undefined;
+
+              const started: ActionStartedFact = {
+                kind: 'action_started',
+                id: this.uniqueId(`${this.sessionId}:l${lineNo}:call`),
+                parentId: this.previousFactId,
+                ts,
+                callId,
+                tool,
+                category,
+                ...(targetPath !== undefined ? { targetPath } : {}),
+                ...(readRange !== undefined ? { readRange } : {}),
+                ...(command !== undefined ? { command } : {}),
+                ...(editStats !== undefined
+                  ? {
+                      addedLines: editStats.addedLines,
+                      removedLines: editStats.removedLines,
+                      ...(editStats.changedSymbols.length > 0
+                        ? { changedSymbols: editStats.changedSymbols }
+                        : {}),
+                    }
+                  : {}),
+                ...(subagentName !== undefined ? { subagentName } : {}),
+                ...(subagentTask !== undefined ? { subagentTask } : {}),
+                ...(requiresApprovalHint ? { requiresApprovalHint: true } : {}),
+                ...(toolSummary !== undefined ? { toolSummary } : {}),
+              };
+              pushFact(started);
+            }
+          }
+        }
+
+        const joinedText = textChunks.join('\n').trim();
+        // Skip empty <synthetic> placeholder messages
+        if (
+          model === '<synthetic>' &&
+          joinedText.length === 0 &&
+          !hasAnyToolUseBlock &&
+          !hasThinking &&
+          !hasUsage &&
+          !isApiError
+        ) {
+          continue;
+        }
+
+        const stopReason = mapClaudeStopReason(asString(msg['stop_reason']), isApiError);
+        const rawErr =
+          nonEmptyString(asString(d['error'])) ??
+          nonEmptyString(asString(msg['error'])) ??
+          (isApiError && joinedText.length > 0 ? joinedText : undefined);
+        const errorMessage =
+          rawErr !== undefined ? summarize(rawErr, ERROR_SUMMARY_LIMIT) : undefined;
+
+        ensureMetaBeforeFact(ts);
+        const note: AssistantNoteFact = {
+          kind: 'assistant_note',
+          id: this.uniqueId(`${this.sessionId}:l${lineNo}:note`),
+          parentId: this.previousFactId,
+          ts,
+          text: joinedText.length > 0 ? summarize(joinedText, NOTE_TEXT_LIMIT) : '',
+          hasThinking,
+          ...(stopReason !== undefined ? { stopReason } : {}),
+          ...(model !== undefined ? { model } : {}),
+          provider: 'anthropic',
+          ...(errorMessage !== undefined ? { errorMessage } : {}),
+          ...(thinkingLength > 0 ? { thinkingLength } : {}),
+          ...(emittedToolCallsInMsg > 0 ? { toolCallCount: emittedToolCallsInMsg } : {}),
+          ...(outputTokens !== undefined ? { outputTokens } : {}),
+          ...(totalTokens !== undefined ? { totalTokens } : {}),
+        };
+        pushFact(note);
+      }
+    }
+
+    return { events, warnings };
+  }
+
+  private snapshotTaskSteps(): PlanStepItem[] {
+    const steps: PlanStepItem[] = [];
+    for (const item of this.tasksMap.values()) {
+      if (steps.length >= MAX_PLAN_STEPS) break;
+      steps.push({ title: item.title, status: item.status });
+    }
+    return steps;
+  }
+
+  private uniqueId(base: string): string {
+    if (!this.seenFactIds.has(base)) {
+      this.seenFactIds.add(base);
+      return base;
+    }
+    let suffix = 2;
+    for (;;) {
+      const candidate = `${base}~${suffix}`;
+      if (!this.seenFactIds.has(candidate)) {
+        this.seenFactIds.add(candidate);
+        return candidate;
+      }
+      suffix += 1;
+    }
+  }
+}
+
+export function parseClaudeSessionJsonl(
+  content: string,
+  sourcePath: string,
+  options?: ClaudeCodeParserOptions,
+): IngestedSessionData {
+  const parser = new ClaudeCodeSessionParser({
+    ...options,
+    sourcePath,
+  });
+  const { events, warnings } = parser.feed(content);
+
+  let finalEvents = events;
+  if (!parser.isMetaEmitted) {
+    const meta = parser.buildSessionMeta(parser.lastTimestamp);
+    const first = events[0];
+    if (first !== undefined && first.parentId === null) {
+      finalEvents = [meta, { ...first, parentId: meta.id } as FactEvent, ...events.slice(1)];
+    } else {
+      finalEvents = [meta, ...events];
+    }
+  }
+
+  return {
+    sessionId: parser.knownSessionId,
+    cwd: parser.knownCwd,
+    agentType: CLAUDE_CODE_AGENT_TYPE,
+    events: finalEvents,
+    warnings,
+  };
+}

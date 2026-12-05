@@ -1,0 +1,283 @@
+import AppKit
+import ApplicationServices
+import Observation
+import ServiceManagement
+import SwiftUI
+
+// ============================================================================
+// SettingsWindowController — Vigil 独立设置窗口控制器与系统权限/登录项桥接
+// ============================================================================
+
+@MainActor
+@Observable
+final class AccessibilityTrustMonitor {
+    var isTrusted: Bool = AXIsProcessTrusted()
+
+    @ObservationIgnored private var pollTask: Task<Void, Never>?
+
+    func refresh() {
+        let latest = AXIsProcessTrusted()
+        if isTrusted != latest {
+            isTrusted = latest
+        }
+    }
+
+    func openAccessibilitySettings() {
+        let opts = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(opts)
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+        refresh()
+    }
+
+    func startPolling() {
+        refresh()
+        guard pollTask == nil else { return }
+        pollTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard !Task.isCancelled, let self else { break }
+                self.refresh()
+            }
+        }
+    }
+
+    func stopPolling() {
+        pollTask?.cancel()
+        pollTask = nil
+    }
+}
+
+@MainActor
+@Observable
+final class LoginItemStatusModel {
+    var isEnabled: Bool = false
+    var requiresApproval: Bool = false
+    var errorMessage: String?
+
+    init() {
+        refresh()
+    }
+
+    func refresh() {
+        let status = SMAppService.mainApp.status
+        switch status {
+        case .enabled:
+            isEnabled = true
+            requiresApproval = false
+        case .requiresApproval:
+            isEnabled = true
+            requiresApproval = true
+        case .notRegistered, .notFound:
+            isEnabled = false
+            requiresApproval = false
+        @unknown default:
+            isEnabled = false
+            requiresApproval = false
+        }
+    }
+
+    func setEnabled(_ enabled: Bool) {
+        errorMessage = nil
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            refresh()
+        } catch {
+            refresh()
+            errorMessage = "当前运行包暂无法直接修改登录项（\(error.localizedDescription)），请通过打包后的 Vigil.app 启用或在系统设置中手动添加。"
+        }
+    }
+
+    func openSystemLoginItemsSettings() {
+        SMAppService.openSystemSettingsLoginItems()
+    }
+}
+
+final class SettingsPanelWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+
+    override func selectNextKeyView(_ sender: Any?) {}
+    override func selectPreviousKeyView(_ sender: Any?) {}
+
+    override func makeFirstResponder(_ responder: NSResponder?) -> Bool {
+        if let responder, responder !== self, !(responder is NSText) {
+            return super.makeFirstResponder(nil)
+        }
+        return super.makeFirstResponder(responder)
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        if (event.type == .keyDown || event.type == .keyUp), event.keyCode == 48 {
+            return
+        }
+        super.sendEvent(event)
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        performClose(sender)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if event.keyCode == 48 {
+            return true
+        }
+        if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "w" {
+            performClose(nil)
+            return true
+        }
+        if flags.isEmpty, event.keyCode == 53 {
+            performClose(nil)
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+}
+
+@MainActor
+final class SettingsWindowController: NSObject, NSWindowDelegate {
+    private let store: PulseStore
+    private let accessibilityMonitor = AccessibilityTrustMonitor()
+    private let loginItemModel = LoginItemStatusModel()
+    private let navigation = SettingsNavigationModel()
+
+    private var window: SettingsPanelWindow?
+    private var appBecomeActiveObserver: NSObjectProtocol?
+
+    init(store: PulseStore) {
+        self.store = store
+        super.init()
+    }
+
+    deinit {
+        if let appBecomeActiveObserver {
+            NotificationCenter.default.removeObserver(appBecomeActiveObserver)
+        }
+    }
+
+    func show(tab: SettingsTab? = nil, workshopSubtab: HarnessWorkshopSubtab? = nil) {
+        showWindow(tab: tab, workshopSubtab: workshopSubtab)
+    }
+
+    func showWindow(tab: SettingsTab? = nil, workshopSubtab: HarnessWorkshopSubtab? = nil) {
+        if let tab {
+            navigation.selectedTab = tab
+        }
+        if let workshopSubtab {
+            navigation.workshopSubtab = workshopSubtab
+        }
+        let targetWindow = ensureWindow()
+        accessibilityMonitor.refresh()
+        loginItemModel.refresh()
+
+        NSApp.activate(ignoringOtherApps: true)
+        targetWindow.makeKeyAndOrderFront(nil)
+        targetWindow.orderFrontRegardless()
+        targetWindow.makeFirstResponder(nil)
+    }
+
+    static func openLogsDirectory() {
+        let logsURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/Vigil", isDirectory: true)
+        try? FileManager.default.createDirectory(at: logsURL, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(logsURL)
+    }
+
+    // MARK: - NSWindowDelegate
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        window?.makeFirstResponder(nil)
+        accessibilityMonitor.refresh()
+        loginItemModel.refresh()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        accessibilityMonitor.stopPolling()
+    }
+
+    // MARK: - Private
+
+    private func ensureWindow() -> SettingsPanelWindow {
+        if let existing = window {
+            return existing
+        }
+
+        let defaultSize = NSSize(width: 820, height: 580)
+        let newWindow = SettingsPanelWindow(
+            contentRect: NSRect(origin: .zero, size: defaultSize),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        newWindow.minSize = NSSize(width: 760, height: 520)
+        newWindow.title = "Vigil 设置"
+        newWindow.appearance = NSAppearance(named: .darkAqua)
+        newWindow.titleVisibility = .hidden
+        newWindow.titlebarAppearsTransparent = true
+        newWindow.isMovableByWindowBackground = true
+        newWindow.isReleasedWhenClosed = false
+        newWindow.autorecalculatesKeyViewLoop = false
+        newWindow.initialFirstResponder = nil
+        newWindow.backgroundColor = NSColor(
+            srgbRed: 0x10 / 255.0,
+            green: 0x14 / 255.0,
+            blue: 0x1C / 255.0,
+            alpha: 1.0
+        )
+        newWindow.delegate = self
+
+        let rootView = SettingsView(
+            store: store,
+            accessibilityMonitor: accessibilityMonitor,
+            loginItemModel: loginItemModel,
+            navigation: navigation
+        )
+        let hostingController = NSHostingController(rootView: rootView)
+        hostingController.title = "Vigil 设置"
+        hostingController.view.focusRingType = .none
+        newWindow.contentViewController = hostingController
+        newWindow.title = "Vigil 设置"
+
+        positionSlightlyAboveCenter(newWindow, size: defaultSize)
+
+        if appBecomeActiveObserver == nil {
+            appBecomeActiveObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.accessibilityMonitor.refresh()
+                    self?.loginItemModel.refresh()
+                }
+            }
+        }
+
+        self.window = newWindow
+        return newWindow
+    }
+
+    private func positionSlightlyAboveCenter(_ window: NSWindow, size: NSSize) {
+        let targetScreen = NSScreen.main
+            ?? NotchGeometry.preferredScreen(mode: store.screenPlacementMode)
+            ?? NSScreen.screens.first
+        guard let visible = targetScreen?.visibleFrame else {
+            window.center()
+            return
+        }
+
+        let x = visible.midX - size.width / 2
+        let desiredY = visible.midY - size.height / 2 + visible.height * 0.05
+        let clampedY = min(
+            max(desiredY, visible.minY + 24),
+            max(visible.minY + 24, visible.maxY - size.height - 24)
+        )
+        window.setFrame(NSRect(x: x, y: clampedY, width: size.width, height: size.height), display: false)
+    }
+}

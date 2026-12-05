@@ -2,16 +2,17 @@
 // Antigravity (AGY) PreToolUse Hook 入口（v0.9 灵动岛阻塞式确认与问答）
 //
 // 设计红线（为什么每个分支都在"退让"）：
-// 1. 零阻塞优先：只有 ask_question 与「高危 run_command」才会去连 Unix Socket，
-//    其余工具调用 0ms 直接 allow，绝不因为 AgentPulse 未启动而拖慢 AGY。
+// 1. 零阻塞优先 & 严格对齐宿主：只有 ask_question 与命中 .agentpulse/rules.json
+//    显式 commandGuards 的 run_command 才会拦截或连 Unix Socket；未命中红线
+//    的 run_command 及其他未拦截工具 0ms 返回 `ask`，交回 AGY 原生权限引擎
+//    决定是否弹窗（避免返回 `allow` 在未来上游尊从 allow 时静默绕过原生确认）。
 // 2. 零死锁：socket 不存在 / 连接失败 / 超时 / 无 UI 订阅者 / 任何异常，
-//    一律优雅退回 AGY 原生流程（ask_question → allow，高危命令 → ask）。
-// 3. 不越权写盘：安装 hook 只读写 ~/.gemini/config/hooks.json 里的 "agent-pulse"
-//    独立键，其他工具的 hooks（如 "codeisland"）原样保留、原子写回。
+//    一律优雅退回 AGY 原生流程（返回 `ask`，交回宿主弹窗）。
+// 3. 不越权写盘：安装 hook 只通过 JSONC 局部编辑读写 ~/.gemini/config/hooks.json
+//    里的 "agent-pulse" 独立键，保留注释/尾逗号/其它工具配置，并穿透软链接原子写回。
 // ============================================================================
 
-import { lstatSync } from 'node:fs';
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { lstatSync, readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { connect } from 'node:net';
 import type { Socket } from 'node:net';
@@ -26,6 +27,7 @@ import {
 
 import { defaultSocketPath } from '../adapters/ipc/index.js';
 import { loadMergedPolicySync } from '../adapters/policy/fs-policy-loader.js';
+import { recordPolicyHitBestEffort } from '../adapters/smartflow/policy-hit-recorder.js';
 import { FileTraceRecorder } from '../adapters/trace-recorder/index.js';
 import type {
   InteractionAnswer,
@@ -34,6 +36,17 @@ import type {
   InteractionResponse,
   TraceRecorderPort,
 } from '../ports/index.js';
+import {
+  buildVigilHookCommand,
+  parseJsoncObject,
+  readOptionalTextFile,
+  updateTopLevelJsoncProperty,
+  writeTextFilePreservingSymlink,
+} from './config-file-editor.js';
+import {
+  isDangerousCommandGuardEnabledSync,
+  isSafeTempCleanupCommand,
+} from './guard-config.js';
 
 // ============================================================================
 // 常量
@@ -48,7 +61,6 @@ export const PERMISSION_TIMEOUT_MS = 90_000;
 const ASK_QUESTION_TOOL = 'ask_question';
 const RUN_COMMAND_TOOL = 'run_command';
 const HOOK_JSON_KEY = 'agent-pulse';
-const HOOK_MATCHER = 'ask_question|run_command';
 /** hook 自身超时（秒），略大于最长交互超时，留出进程启动余量。 */
 const HOOK_TIMEOUT_SECONDS = 130;
 const WINDOWS_PIPE_PREFIX = '\\\\.\\pipe\\';
@@ -57,6 +69,8 @@ const WINDOWS_PIPE_PREFIX = '\\\\.\\pipe\\';
 const QUESTION_TOOL_NAMES = new Set([ASK_QUESTION_TOOL, 'askQuestion', 'ask-question']);
 /** 走「命令确认通道」的工具名。 */
 const COMMAND_TOOL_NAMES = new Set([RUN_COMMAND_TOOL, 'runCommand', 'run-command', 'run_terminal_cmd']);
+/** 从工具名集合直接派生的 PreToolUse matcher，覆盖全部别名避免漏拦截。 */
+export const HOOK_MATCHER = [...QUESTION_TOOL_NAMES, ...COMMAND_TOOL_NAMES].join('|');
 
 /**
  * 高危命令模式（与 Pi 心跳扩展保持同一套语义）。
@@ -142,7 +156,7 @@ export function formatAnswersReason(
   }
 
   const lines: string[] = [
-    '用户已在 AgentPulse 灵动岛直接回答了以下问题，请直接基于这些回答继续执行，无需再次调用 ask_question：',
+    '用户已在 Vigil 灵动岛直接回答了以下问题，请直接基于这些回答继续执行，无需再次调用 ask_question：',
   ];
   questions.forEach((question, index) => {
     const suffix = question.isMultiSelect ? '（多选）' : '';
@@ -191,6 +205,7 @@ function isInteractionResponse(value: unknown): value is InteractionResponse {
   if (typeof candidate.requestId !== 'string') return false;
   return (
     candidate.action === 'allow' ||
+    candidate.action === 'always_allow' ||
     candidate.action === 'deny' ||
     candidate.action === 'answer' ||
     candidate.action === 'fallback_native'
@@ -304,6 +319,11 @@ export interface AgyHookDeps {
   readonly policy?: AgentPulsePolicy;
   readonly globalPolicyPath?: string;
   readonly traceRecorder?: TraceRecorderPort;
+  readonly policyDbPath?: string;
+  /** 可选：显式覆盖内置高危命令拦截开关（默认读取 guard-config.json / 环境变量，默认关闭）。 */
+  readonly dangerousCommandGuardEnabled?: boolean;
+  /** 可选：覆盖 guard-config.json 路径（测试隔离用）。 */
+  readonly guardConfigPath?: string;
 }
 
 interface ParsedToolCall {
@@ -585,8 +605,8 @@ async function handleAskQuestion(
 ): Promise<AgyHookDecision> {
   const questions = extractQuestions(parsed.args);
   if (questions.length === 0) {
-    // 解析不出结构化问题：交给 AGY 原生弹窗，别浪费一次阻塞往返。
-    return { decision: 'allow' };
+    // 解析不出结构化问题：交回 AGY 原生弹窗，别浪费一次阻塞往返。
+    return { decision: 'ask' };
   }
 
   const request = resolveRequestor(deps);
@@ -605,8 +625,17 @@ async function handleAskQuestion(
       return { decision: 'deny', reason: formatAnswersReason(questions, answers) };
     }
   }
+  if (response.action === 'deny') {
+    return {
+      decision: 'deny',
+      reason:
+        response.reason !== undefined && response.reason.trim().length > 0
+          ? response.reason
+          : '用户在 Vigil 灵动岛拒绝了该提问',
+    };
+  }
   // fallback_native / 空答案 / 超时 / 离线：无缝退回 AGY 原生问答弹窗。
-  return { decision: 'allow' };
+  return { decision: 'ask' };
 }
 
 async function handleDangerousCommand(
@@ -614,7 +643,7 @@ async function handleDangerousCommand(
   parsed: ParsedToolCall,
   command: string,
   deps: AgyHookDeps,
-  reason = '高危终端命令确认',
+  reason = 'Vigil 高危拦截（非宿主原生弹窗）',
 ): Promise<AgyHookDecision> {
   const request = resolveRequestor(deps);
   const built = buildRequest(payload, deps, parsed, 'permission', PERMISSION_TIMEOUT_MS, {
@@ -623,7 +652,7 @@ async function handleDangerousCommand(
   });
 
   const response = await request(built, PERMISSION_TIMEOUT_MS);
-  if (response.action === 'allow') {
+  if (response.action === 'allow' || response.action === 'always_allow') {
     return { decision: 'allow' };
   }
   if (response.action === 'deny') {
@@ -632,7 +661,7 @@ async function handleDangerousCommand(
       reason:
         response.reason !== undefined && response.reason.trim().length > 0
           ? response.reason
-          : '用户在 AgentPulse 灵动岛拒绝了该命令执行',
+          : '用户在 Vigil 灵动岛拒绝了该命令执行',
     };
   }
   // fallback_native / 超时 / 离线：交回 AGY 原生确认框。
@@ -649,6 +678,12 @@ function recordHookDecision(
     readonly cwd: string;
   },
 ): void {
+  if (
+    deps.traceRecorder === undefined &&
+    (process.env['VITEST'] === 'true' || process.env['NODE_ENV'] === 'test')
+  ) {
+    return;
+  }
   try {
     const recorder = deps.traceRecorder ?? new FileTraceRecorder({ source: 'hook' });
     recorder.record('hook_decision', {
@@ -666,9 +701,9 @@ function recordHookDecision(
 /**
  * AGY PreToolUse hook 主入口。
  *
- * 快速放行通道（0ms、绝不连 socket）：
+ * 快速退让通道（0ms、绝不连 socket，返回 `ask` 交由 AGY 原生权限引擎决策）：
  *   - 非 ask_question / 非 run_command 的任何工具；
- *   - run_command 但命令不命中高危模式。
+ *   - run_command 但未命中 .agentpulse/rules.json 显式 commandGuards。
  */
 export async function handleAgyPreToolUse(
   payload: unknown,
@@ -678,51 +713,135 @@ export async function handleAgyPreToolUse(
   try {
     parsed = parseToolCall(payload);
   } catch {
-    return { decision: 'allow' };
+    return { decision: 'ask' };
   }
 
   const name = parsed.name;
-  if (name.length === 0) return { decision: 'allow' };
+  if (name.length === 0) return { decision: 'ask' };
 
   const isQuestion = QUESTION_TOOL_NAMES.has(name);
   const isCommand = COMMAND_TOOL_NAMES.has(name);
-  if (!isQuestion && !isCommand) return { decision: 'allow' };
+  if (!isQuestion && !isCommand) return { decision: 'ask' };
 
-  const command = isCommand
-    ? pickString(parsed.args, [
-        'CommandLine',
-        'command',
-        'commandLine',
-        'command_line',
-        'cmd',
-        'script',
-        'shell_command',
-      ])
-    : undefined;
-
-  let commandCwd = '';
-  if (isCommand) {
-    if (command === undefined) {
-      return { decision: 'allow' };
+  if (isQuestion) {
+    try {
+      return await handleAskQuestion(payload, parsed, deps);
+    } catch {
+      // 任何意外都退让：问答退回原生弹窗。
+      return { decision: 'ask' };
     }
-    commandCwd = resolveCwd(payload, parsed, deps);
-    const policy =
-      deps.policy ?? loadMergedPolicySync(commandCwd, deps.globalPolicyPath);
-    const guardHit = evaluateCommandGuards(command, policy);
-    if (guardHit !== undefined) {
-      if (guardHit.rule.action === 'deny') {
-        recordHookDecision(deps, {
-          action: 'deny',
-          ruleId: guardHit.rule.id,
-          reason: guardHit.rule.reason,
+  }
+
+  const command = pickString(parsed.args, [
+    'CommandLine',
+    'command',
+    'commandLine',
+    'command_line',
+    'cmd',
+    'script',
+    'shell_command',
+  ]);
+  if (command === undefined) {
+    return { decision: 'ask' };
+  }
+
+  const commandCwd = resolveCwd(payload, parsed, deps);
+  const policy = deps.policy ?? loadMergedPolicySync(commandCwd, deps.globalPolicyPath);
+  const guardHit = evaluateCommandGuards(command, policy);
+  if (guardHit === undefined) {
+    const dangerousGuardEnabled =
+      deps.dangerousCommandGuardEnabled ??
+      isDangerousCommandGuardEnabledSync(
+        deps.guardConfigPath === undefined ? undefined : { configPath: deps.guardConfigPath },
+      );
+    if (dangerousGuardEnabled && isDangerousCommand(command) && !isSafeTempCleanupCommand(command)) {
+      try {
+        return await handleDangerousCommand(
+          payload,
+          parsed,
           command,
-          cwd: commandCwd,
-        });
-        return {
-          decision: 'deny',
-          reason: `【仓库红线拦截 · ${guardHit.rule.id}】${guardHit.rule.reason}`,
-        };
+          deps,
+          'Vigil 高危拦截（非宿主原生弹窗）',
+        );
+      } catch {
+        return { decision: 'ask' };
       }
+    }
+    // 未命中显式仓库红线且未开启内置高危拦截：返回 ask 交回 AGY 原生权限模式，绝不静默绕过宿主确认。
+    return { decision: 'ask' };
+  }
+
+  if (guardHit.rule.action === 'deny') {
+    recordHookDecision(deps, {
+      action: 'deny',
+      ruleId: guardHit.rule.id,
+      reason: guardHit.rule.reason,
+      command,
+      cwd: commandCwd,
+    });
+    recordPolicyHitBestEffort(
+      {
+        agent: AGY_AGENT_TYPE,
+        ...(commandCwd ? { projectKey: basename(commandCwd) } : {}),
+        ruleId: guardHit.rule.id,
+        ruleKind: 'command_guard',
+        decision: 'deny',
+        toolName: parsed.name,
+        target: command,
+        ...(guardHit.rule.assetId !== undefined ? { assetId: guardHit.rule.assetId } : {}),
+      },
+      deps.policyDbPath,
+    );
+    return {
+      decision: 'deny',
+      reason: `【仓库红线拦截 · ${guardHit.rule.id}】${guardHit.rule.reason}`,
+    };
+  }
+
+  try {
+    const result = await handleDangerousCommand(
+      payload,
+      parsed,
+      command,
+      deps,
+      `【仓库门禁 · ${guardHit.rule.id}】${guardHit.rule.reason}`,
+    );
+    if (result.decision === 'allow') {
+      recordPolicyHitBestEffort(
+        {
+          agent: AGY_AGENT_TYPE,
+          ...(commandCwd ? { projectKey: basename(commandCwd) } : {}),
+          ruleId: guardHit.rule.id,
+          ruleKind: 'command_guard',
+          decision: 'allow',
+          toolName: parsed.name,
+          target: command,
+          ...(guardHit.rule.assetId !== undefined ? { assetId: guardHit.rule.assetId } : {}),
+        },
+        deps.policyDbPath,
+      );
+    } else if (result.decision === 'deny') {
+      recordHookDecision(deps, {
+        action: 'deny',
+        ruleId: guardHit.rule.id,
+        reason: result.reason,
+        command,
+        cwd: commandCwd,
+      });
+      recordPolicyHitBestEffort(
+        {
+          agent: AGY_AGENT_TYPE,
+          ...(commandCwd ? { projectKey: basename(commandCwd) } : {}),
+          ruleId: guardHit.rule.id,
+          ruleKind: 'command_guard',
+          decision: 'deny',
+          toolName: parsed.name,
+          target: command,
+          ...(guardHit.rule.assetId !== undefined ? { assetId: guardHit.rule.assetId } : {}),
+        },
+        deps.policyDbPath,
+      );
+    } else {
       recordHookDecision(deps, {
         action: 'confirm',
         ruleId: guardHit.rule.id,
@@ -730,54 +849,43 @@ export async function handleAgyPreToolUse(
         command,
         cwd: commandCwd,
       });
-      try {
-        return await handleDangerousCommand(
-          payload,
-          parsed,
-          command,
-          deps,
-          `【仓库门禁 · ${guardHit.rule.id}】${guardHit.rule.reason}`,
-        );
-      } catch {
-        return { decision: 'ask' };
-      }
-    }
-
-    if (!isDangerousCommand(command)) {
-      // 普通命令：AGY 自己的确认策略说了算，AgentPulse 零介入。
-      return { decision: 'allow' };
-    }
-  }
-
-  try {
-    if (isQuestion) {
-      return await handleAskQuestion(payload, parsed, deps);
-    }
-    if (command === undefined) {
-      return { decision: 'allow' };
-    }
-    const result = await handleDangerousCommand(payload, parsed, command, deps);
-    if (result.decision === 'deny') {
-      recordHookDecision(deps, {
-        action: 'deny',
-        ruleId: 'dangerous_command',
-        reason: result.reason,
-        command,
-        cwd: commandCwd,
-      });
-    } else if (result.decision === 'ask') {
-      recordHookDecision(deps, {
-        action: 'confirm',
-        ruleId: 'dangerous_command',
-        reason: '高危终端命令确认',
-        command,
-        cwd: commandCwd,
-      });
+      recordPolicyHitBestEffort(
+        {
+          agent: AGY_AGENT_TYPE,
+          ...(commandCwd ? { projectKey: basename(commandCwd) } : {}),
+          ruleId: guardHit.rule.id,
+          ruleKind: 'command_guard',
+          decision: 'confirm',
+          toolName: parsed.name,
+          target: command,
+          ...(guardHit.rule.assetId !== undefined ? { assetId: guardHit.rule.assetId } : {}),
+        },
+        deps.policyDbPath,
+      );
     }
     return result;
   } catch {
-    // 任何意外都退让：问答退回原生弹窗，命令退回原生确认框。
-    return isQuestion ? { decision: 'allow' } : { decision: 'ask' };
+    recordHookDecision(deps, {
+      action: 'confirm',
+      ruleId: guardHit.rule.id,
+      reason: guardHit.rule.reason,
+      command,
+      cwd: commandCwd,
+    });
+    recordPolicyHitBestEffort(
+      {
+        agent: AGY_AGENT_TYPE,
+        ...(commandCwd ? { projectKey: basename(commandCwd) } : {}),
+        ruleId: guardHit.rule.id,
+        ruleKind: 'command_guard',
+        decision: 'confirm',
+        toolName: parsed.name,
+        target: command,
+        ...(guardHit.rule.assetId !== undefined ? { assetId: guardHit.rule.assetId } : {}),
+      },
+      deps.policyDbPath,
+    );
+    return { decision: 'ask' };
   }
 }
 
@@ -788,6 +896,7 @@ export async function handleAgyPreToolUse(
 export interface InstallAgyHookOptions {
   readonly hooksJsonPath?: string;
   readonly cliDistPath?: string;
+  readonly nodeExecutable?: string;
   readonly uninstall?: boolean;
 }
 
@@ -799,6 +908,10 @@ export interface InstallAgyHookResult {
   readonly changed: boolean;
 }
 
+export interface IsAgyHookInstalledOptions {
+  readonly hooksJsonPath?: string;
+}
+
 function defaultHooksJsonPath(): string {
   return join(homedir(), '.gemini', 'config', 'hooks.json');
 }
@@ -808,12 +921,14 @@ export function defaultCliDistPath(): string {
   return fileURLToPath(new URL('../../dist/app/cli.js', import.meta.url));
 }
 
-function buildHookCommand(cliDistPath: string): string {
-  const executable = /\s/.test(cliDistPath) ? `"${cliDistPath}"` : cliDistPath;
-  return `node ${executable} hook pre-tool`;
+export function buildHookCommand(cliDistPath: string, nodeExecutable?: string): string {
+  return buildVigilHookCommand(cliDistPath, 'hook pre-tool', nodeExecutable);
 }
 
-function buildAgentPulseHookEntry(cliDistPath: string): Record<string, unknown> {
+function buildAgentPulseHookEntry(
+  cliDistPath: string,
+  nodeExecutable?: string,
+): Record<string, unknown> {
   return {
     PreToolUse: [
       {
@@ -822,7 +937,7 @@ function buildAgentPulseHookEntry(cliDistPath: string): Record<string, unknown> 
           {
             type: 'command',
             timeout: HOOK_TIMEOUT_SECONDS,
-            command: buildHookCommand(cliDistPath),
+            command: buildHookCommand(cliDistPath, nodeExecutable),
           },
         ],
       },
@@ -830,64 +945,98 @@ function buildAgentPulseHookEntry(cliDistPath: string): Record<string, unknown> 
   };
 }
 
-async function writeJsonAtomically(filePath: string, value: unknown): Promise<void> {
-  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
-  await mkdir(dirname(filePath), { recursive: true });
-  await writeFile(tmpPath, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
+function isVigilAgyCommand(command: unknown): boolean {
+  if (typeof command !== 'string') return false;
+  const trimmed = command.trim();
+  if (trimmed.length === 0) return false;
+  const match =
+    /^("([^"\\]|\\.)+"|\S+)\s+("([^"\\]|\\.)+"|\S+)\s+hook\s+pre-tool(?:\s|$)/u.exec(trimmed);
+  if (match === null) return false;
+  const rawNodeToken = match[1]!;
+  const unquotedNode =
+    rawNodeToken.startsWith('"') && rawNodeToken.endsWith('"')
+      ? rawNodeToken.slice(1, -1).replace(/\\(["$`\\])/gu, '$1')
+      : rawNodeToken;
+  const nodeName = basename(unquotedNode.replace(/\\/gu, '/'));
+  return /^node(?:\.exe|\d.*)?$/iu.test(nodeName);
+}
+
+/**
+ * 检查 Antigravity PreToolUse hook 是否已安装（兼容 JSONC、老格式 `node ...` 与新格式 `/abs/path/node ...`）。
+ */
+export function isAgyHookInstalled(options: IsAgyHookInstalledOptions = {}): boolean {
+  const hooksJsonPath = options.hooksJsonPath ?? defaultHooksJsonPath();
+  let raw: string;
   try {
-    await rename(tmpPath, filePath);
-  } catch (error) {
-    await unlink(tmpPath).catch(() => undefined);
-    throw error;
+    raw = readFileSync(hooksJsonPath, 'utf8');
+  } catch {
+    return false;
   }
+  if (raw.trim().length === 0) return false;
+
+  let config: Record<string, unknown>;
+  try {
+    config = parseJsoncObject(raw, hooksJsonPath);
+  } catch {
+    return false;
+  }
+
+  const entry = asRecord(config[HOOK_JSON_KEY]);
+  if (entry === undefined || !Array.isArray(entry.PreToolUse)) return false;
+
+  for (const group of entry.PreToolUse) {
+    const groupRec = asRecord(group);
+    if (groupRec === undefined || !Array.isArray(groupRec.hooks)) continue;
+    for (const hookItem of groupRec.hooks) {
+      const hookRec = asRecord(hookItem);
+      if (hookRec !== undefined && isVigilAgyCommand(hookRec.command)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 /**
  * 安装 / 卸载 Antigravity PreToolUse hook。
- * 只增删顶层 `"agent-pulse"` 键；`"codeisland"` 等其它工具的配置原样保留。
+ * 使用 JSONC 局部编辑仅增删顶层 `"agent-pulse"` 键；保留注释、尾逗号、`codeisland` 等其它配置与软链接。
  */
 export async function installAgyHook(
   options: InstallAgyHookOptions = {},
 ): Promise<InstallAgyHookResult> {
   const hooksJsonPath = options.hooksJsonPath ?? defaultHooksJsonPath();
   const cliDistPath = options.cliDistPath ?? defaultCliDistPath();
-  const hookCommand = buildHookCommand(cliDistPath);
+  const hookCommand = buildHookCommand(cliDistPath, options.nodeExecutable);
 
-  const raw = await readFile(hooksJsonPath, 'utf8').catch((error: NodeJS.ErrnoException) => {
-    if (error.code === 'ENOENT') return undefined;
-    throw error;
-  });
+  const raw = await readOptionalTextFile(hooksJsonPath);
 
   let config: Record<string, unknown> = {};
   if (raw !== undefined && raw.trim().length > 0) {
-    let parsed: unknown;
     try {
-      parsed = JSON.parse(raw);
-    } catch {
+      config = parseJsoncObject(raw, hooksJsonPath);
+    } catch (error) {
+      if (error instanceof Error && error.message.includes('顶层不是 JSON 对象')) {
+        throw new Error(`${hooksJsonPath} 顶层不是 JSON 对象，已中止以免破坏其它工具的 hooks`);
+      }
       throw new Error(`无法解析 ${hooksJsonPath}（不是合法 JSON），已中止以免破坏其它工具的 hooks`);
     }
-    const record = asRecord(parsed);
-    if (record === undefined) {
-      throw new Error(`${hooksJsonPath} 顶层不是 JSON 对象，已中止以免破坏其它工具的 hooks`);
-    }
-    config = record;
   }
 
   if (options.uninstall === true) {
     if (!(HOOK_JSON_KEY in config)) {
       return { hooksJsonPath, cliDistPath, hookCommand, installed: false, changed: false };
     }
-    const next = { ...config };
-    delete next[HOOK_JSON_KEY];
-    await writeJsonAtomically(hooksJsonPath, next);
+    const nextRaw = updateTopLevelJsoncProperty(raw ?? '{}', HOOK_JSON_KEY, undefined);
+    await writeTextFilePreservingSymlink(hooksJsonPath, nextRaw);
     return { hooksJsonPath, cliDistPath, hookCommand, installed: false, changed: true };
   }
 
-  const next = { ...config, [HOOK_JSON_KEY]: buildAgentPulseHookEntry(cliDistPath) };
-  const changed = JSON.stringify(config[HOOK_JSON_KEY]) !== JSON.stringify(next[HOOK_JSON_KEY]);
+  const entry = buildAgentPulseHookEntry(cliDistPath, options.nodeExecutable);
+  const changed = JSON.stringify(config[HOOK_JSON_KEY]) !== JSON.stringify(entry);
   if (!changed && raw !== undefined) {
     return { hooksJsonPath, cliDistPath, hookCommand, installed: true, changed: false };
   }
-  await writeJsonAtomically(hooksJsonPath, next);
+  const nextRaw = updateTopLevelJsoncProperty(raw ?? '', HOOK_JSON_KEY, entry);
+  await writeTextFilePreservingSymlink(hooksJsonPath, nextRaw);
   return { hooksJsonPath, cliDistPath, hookCommand, installed: true, changed: true };
 }

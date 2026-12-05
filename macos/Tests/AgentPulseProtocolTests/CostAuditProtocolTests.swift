@@ -1,0 +1,356 @@
+import XCTest
+
+@testable import AgentPulseNotch
+
+final class CostAuditProtocolTests: XCTestCase {
+
+    func testDecodesFullCostAuditSnapshotFrame() throws {
+        let json = """
+        {
+          "type": "cost_audit_snapshot",
+          "snapshot": {
+            "status": "ready",
+            "days": 14,
+            "updatedAt": 1759260900000,
+            "totals": {
+              "taskCount": 12,
+              "sessionCount": 5,
+              "subagentCallCount": 4,
+              "burnInput": 180000,
+              "burnOutput": 24500,
+              "cacheRead": 920000,
+              "cacheWrite": 65000,
+              "subagentBurnTokens": 42000,
+              "estimatedWastedBurnTokens": 38500,
+              "wasteRatio": 0.188,
+              "costUsd": 1.42
+            },
+            "byAgent": [
+              {
+                "agent": "claude-code",
+                "taskCount": 8,
+                "subagentCallCount": 3,
+                "burnInput": 130000,
+                "burnOutput": 18000,
+                "cacheRead": 700000,
+                "cacheWrite": 50000,
+                "estimatedWastedBurnTokens": 28000
+              },
+              {
+                "agent": "copilot",
+                "taskCount": 4,
+                "subagentCallCount": 1,
+                "burnInput": 50000,
+                "burnOutput": 6500,
+                "cacheRead": 220000,
+                "cacheWrite": 15000,
+                "estimatedWastedBurnTokens": 10500
+              }
+            ],
+            "behaviorInsights": [
+              {
+                "id": "insight-snowball-1",
+                "kind": "large_output_snowball",
+                "severity": "high",
+                "title": "大输出滚雪球放大",
+                "evidence": "4 个任务在单轮读取超大输出后连续多轮带着全量缓存重放。",
+                "suggestion": "开启大输出裁剪与分段读取策略，避免整日志直接进上下文。",
+                "affectedTaskCount": 4,
+                "estimatedSaveableBurnTokens": 26000,
+                "actionKind": "enable_playbook",
+                "recommendedPlaybookId": "output-budget-trim",
+                "sampleTaskIds": ["task-1"]
+              }
+            ],
+            "topTasks": [
+              {
+                "taskId": "task-1",
+                "sessionId": "sess-1",
+                "agent": "claude-code",
+                "projectKey": "/Users/dev/agentBuild",
+                "intentTitle": "排查并修复 SwiftUI 设置页编译问题",
+                "startedAt": 1759260000000,
+                "endedAt": 1759260320000,
+                "durationMs": 320000,
+                "scale": "M",
+                "mutatedFiles": ["SettingsView.swift", "CostAuditView.swift"],
+                "verifiedPass": true,
+                "turnCount": 9,
+                "mainBurnInput": 64000,
+                "mainBurnOutput": 9200,
+                "mainCacheRead": 310000,
+                "mainCacheWrite": 22000,
+                "totalBurnInput": 82000,
+                "totalBurnOutput": 12400,
+                "totalCacheRead": 405000,
+                "totalCacheWrite": 28000,
+                "costUsd": 0.68,
+                "subagents": [
+                  {
+                    "id": "sub-1",
+                    "sourceKind": "subagent",
+                    "agent": "copilot",
+                    "model": "gpt-5-mini",
+                    "turns": 3,
+                    "burnInput": 18000,
+                    "burnOutput": 3200,
+                    "cacheRead": 95000,
+                    "cacheWrite": 6000,
+                    "costUsd": 0.11,
+                    "exitCode": 1,
+                    "failed": true,
+                    "duplicateReadFiles": ["SettingsView.swift"],
+                    "startedAt": 1759260080000,
+                    "durationMs": 48000
+                  }
+                ],
+                "subagentBurnTokens": 21200,
+                "failedSubagentCount": 1,
+                "duplicateReadCount": 1,
+                "estimatedWastedBurnTokens": 19500,
+                "wasteRatio": 0.207,
+                "findings": [
+                  {
+                    "kind": "large_output_snowball",
+                    "severity": "high",
+                    "title": "单轮大输出引发后续缓存放大",
+                    "summary": "第 3 轮工具返回 84 KB，导致后续 5 轮缓存输入持续放大。",
+                    "wastedBurnTokens": 14000,
+                    "amplifiedCacheTokens": 180000,
+                    "evidenceTurnSeqs": [3, 4, 5],
+                    "highlightTool": "read_file",
+                    "highlightTarget": "macos/Sources/AgentPulseNotch/Views/Settings/SettingsView.swift",
+                    "actionKind": "enable_playbook",
+                    "recommendedPlaybookId": "output-budget-trim",
+                    "habitTip": "按行范围分段读取大文件，避免一次性全量读入。"
+                  }
+                ],
+                "topTools": [
+                  {
+                    "tool": "read_file",
+                    "calls": 7,
+                    "avgBurnPerCall": 4200,
+                    "totalResultBytes": 92160
+                  }
+                ],
+                "turnTimeline": [
+                  {
+                    "seq": 3,
+                    "timestamp": 1759260050000,
+                    "model": "claude-sonnet-4-5",
+                    "burnInput": 14000,
+                    "burnOutput": 1800,
+                    "cacheRead": 62000,
+                    "cacheWrite": 8000,
+                    "contextSize": 76000,
+                    "contextDelta": 28000,
+                    "toolNames": ["read_file"],
+                    "toolResultBytes": 86016,
+                    "flags": ["large_tool_output", "context_spike"],
+                    "note": "整文件读取触发上下文跃升"
+                  }
+                ]
+              }
+            ],
+            "errorMessage": null
+          }
+        }
+        """
+
+        let message = try JSONDecoder().decode(IpcServerMessage.self, from: Data(json.utf8))
+        guard case let .costAuditSnapshot(snapshot) = message else {
+            return XCTFail("expected .costAuditSnapshot, got \(message)")
+        }
+
+        XCTAssertEqual(snapshot.status, .ready)
+        XCTAssertEqual(snapshot.days, 14)
+        XCTAssertEqual(snapshot.updatedAt, 1_759_260_900_000)
+        XCTAssertNil(snapshot.errorMessage)
+
+        XCTAssertEqual(snapshot.totals.taskCount, 12)
+        XCTAssertEqual(snapshot.totals.sessionCount, 5)
+        XCTAssertEqual(snapshot.totals.subagentCallCount, 4)
+        XCTAssertEqual(snapshot.totals.burnInput, 180_000)
+        XCTAssertEqual(snapshot.totals.burnOutput, 24_500)
+        XCTAssertEqual(snapshot.totals.cacheRead, 920_000)
+        XCTAssertEqual(snapshot.totals.cacheWrite, 65_000)
+        XCTAssertEqual(snapshot.totals.subagentBurnTokens, 42_000)
+        XCTAssertEqual(snapshot.totals.estimatedWastedBurnTokens, 38_500)
+        XCTAssertEqual(snapshot.totals.wasteRatio, 0.188, accuracy: 0.0001)
+        XCTAssertEqual(try XCTUnwrap(snapshot.totals.costUsd), 1.42, accuracy: 0.0001)
+
+        XCTAssertEqual(snapshot.byAgent.count, 2)
+        XCTAssertEqual(snapshot.byAgent[0].id, "claude-code")
+        XCTAssertEqual(snapshot.byAgent[1].agent, "copilot")
+
+        XCTAssertEqual(snapshot.behaviorInsights.count, 1)
+        let insight = snapshot.behaviorInsights[0]
+        XCTAssertEqual(insight.id, "insight-snowball-1")
+        XCTAssertEqual(insight.actionKind, "enable_playbook")
+        XCTAssertEqual(insight.recommendedPlaybookId, "output-budget-trim")
+        XCTAssertEqual(insight.sampleTaskIds, ["task-1"])
+
+        XCTAssertEqual(snapshot.topTasks.count, 1)
+        let task = snapshot.topTasks[0]
+        XCTAssertEqual(task.id, "task-1")
+        XCTAssertEqual(task.projectKey, "/Users/dev/agentBuild")
+        XCTAssertEqual(task.mutatedFiles, ["SettingsView.swift", "CostAuditView.swift"])
+        XCTAssertTrue(task.verifiedPass)
+        XCTAssertEqual(try XCTUnwrap(task.costUsd), 0.68, accuracy: 0.0001)
+
+        XCTAssertEqual(task.subagents.count, 1)
+        let sub = task.subagents[0]
+        XCTAssertEqual(sub.id, "sub-1")
+        XCTAssertEqual(sub.model, "gpt-5-mini")
+        XCTAssertEqual(sub.exitCode, 1)
+        XCTAssertTrue(sub.failed)
+        XCTAssertEqual(sub.duplicateReadFiles, ["SettingsView.swift"])
+        XCTAssertEqual(try XCTUnwrap(sub.costUsd), 0.11, accuracy: 0.0001)
+
+        XCTAssertEqual(task.findings.count, 1)
+        let finding = task.findings[0]
+        XCTAssertEqual(finding.evidenceTurnSeqs, [3, 4, 5])
+        XCTAssertEqual(finding.highlightTool, "read_file")
+        XCTAssertEqual(finding.habitTip, "按行范围分段读取大文件，避免一次性全量读入。")
+
+        XCTAssertEqual(task.topTools.count, 1)
+        XCTAssertEqual(task.topTools[0].id, "read_file")
+        XCTAssertEqual(task.topTools[0].avgBurnPerCall, 4200)
+        XCTAssertEqual(task.topTools[0].totalResultBytes, 92160)
+
+        XCTAssertEqual(task.turnTimeline.count, 1)
+        XCTAssertEqual(task.turnTimeline[0].id, 3)
+        XCTAssertEqual(task.turnTimeline[0].flags, ["large_tool_output", "context_spike"])
+        XCTAssertEqual(task.turnTimeline[0].note, "整文件读取触发上下文跃升")
+    }
+
+    func testDecodesCostAuditSnapshotWithOptionalFieldsOmitted() throws {
+        let json = """
+        {
+          "type": "cost_audit_snapshot",
+          "snapshot": {
+            "status": "unknown_future_status",
+            "days": 7,
+            "updatedAt": 0,
+            "totals": {
+              "taskCount": 0,
+              "sessionCount": 0,
+              "subagentCallCount": 0,
+              "burnInput": 0,
+              "burnOutput": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "subagentBurnTokens": 0,
+              "estimatedWastedBurnTokens": 0,
+              "wasteRatio": 0
+            },
+            "byAgent": [],
+            "behaviorInsights": [],
+            "topTasks": []
+          }
+        }
+        """
+
+        let message = try JSONDecoder().decode(IpcServerMessage.self, from: Data(json.utf8))
+        guard case let .costAuditSnapshot(snapshot) = message else {
+            return XCTFail("expected .costAuditSnapshot, got \(message)")
+        }
+
+        XCTAssertEqual(snapshot.status, .idle)
+        XCTAssertNil(snapshot.totals.costUsd)
+        XCTAssertNil(snapshot.errorMessage)
+        XCTAssertTrue(snapshot.topTasks.isEmpty)
+    }
+
+    func testEncodesCostAuditRefreshClientMessage() throws {
+        let withParamsData = try JSONEncoder().encode(IpcClientMessage.costAuditRefresh(days: 30, sync: true))
+        let withParams = try XCTUnwrap(try JSONSerialization.jsonObject(with: withParamsData) as? [String: Any])
+        XCTAssertEqual(withParams["type"] as? String, "cost_audit_refresh")
+        XCTAssertEqual(withParams["days"] as? Int, 30)
+        XCTAssertEqual(withParams["sync"] as? Bool, true)
+
+        let defaultsData = try JSONEncoder().encode(IpcClientMessage.costAuditRefresh(days: nil, sync: nil))
+        let defaults = try XCTUnwrap(try JSONSerialization.jsonObject(with: defaultsData) as? [String: Any])
+        XCTAssertEqual(defaults["type"] as? String, "cost_audit_refresh")
+        XCTAssertNil(defaults["days"])
+        XCTAssertNil(defaults["sync"])
+    }
+
+    @MainActor
+    func testPulseStoreHandlesCostAuditSnapshotAndPreservesAcrossDisconnect() {
+        let store = PulseStore(userDefaults: UserDefaults(suiteName: "CostAuditProtocolTests-\(UUID().uuidString)") ?? .standard)
+        XCTAssertNil(store.costAudit)
+
+        let readySnapshot = CostAuditSnapshot(
+            status: .ready,
+            days: 7,
+            updatedAt: 1_759_260_900_000,
+            totals: CostAuditTotals(taskCount: 3, burnInput: 10_000, burnOutput: 2_000)
+        )
+        store.handle(.costAuditSnapshot(readySnapshot))
+        XCTAssertEqual(store.costAudit, readySnapshot)
+
+        store.handleConnectionStatusChanged(false)
+        XCTAssertEqual(store.costAudit, readySnapshot, "断开重连不应清空已有耗能解剖缓存")
+
+        store.handleConnectionStatusChanged(true)
+        store.refreshCostAudit(days: 14, sync: true)
+        XCTAssertEqual(store.costAudit?.status, .analyzing)
+        XCTAssertEqual(store.costAudit?.days, 14)
+        XCTAssertEqual(store.costAudit?.totals.burnInput, 10_000)
+    }
+
+    @MainActor
+    func testCostAuditAndWorkshopAgentNamesAndUnifiedLayerTerms() {
+        // 1) 效率策略紧凑胶囊命名：6 个 Agent 均不截断
+        XCTAssertEqual(HarnessWorkshopView.compactAgentName(for: "claude"), "Claude")
+        XCTAssertEqual(HarnessWorkshopView.compactAgentName(for: "claude-code"), "Claude")
+        XCTAssertEqual(HarnessWorkshopView.compactAgentName(for: "dsh"), "DeepSeek")
+        XCTAssertEqual(HarnessWorkshopView.compactAgentName(for: "deepseek-harness"), "DeepSeek")
+        XCTAssertEqual(HarnessWorkshopView.compactAgentName(for: "copilot"), "Copilot")
+        XCTAssertEqual(HarnessWorkshopView.compactAgentName(for: "github-copilot"), "Copilot")
+        XCTAssertEqual(HarnessWorkshopView.compactAgentName(for: "workbuddy"), "WorkBuddy")
+        XCTAssertEqual(HarnessWorkshopView.compactAgentName(for: "codex"), "Codex")
+        XCTAssertEqual(HarnessWorkshopView.compactAgentName(for: "gemini"), "Gemini")
+
+        // 2) 耗能解剖品牌展示名：dsh -> DeepSeek, copilot -> Copilot
+        XCTAssertEqual(CostAuditView.agentDisplayName(for: "dsh"), "DeepSeek")
+        XCTAssertEqual(CostAuditView.agentDisplayName(for: "deepseek"), "DeepSeek")
+        XCTAssertEqual(CostAuditView.agentDisplayName(for: "copilot"), "Copilot")
+        XCTAssertEqual(CostAuditView.agentDisplayName(for: "github-copilot"), "Copilot")
+
+        // 3) L1 / L2 / L3 术语零重叠
+        XCTAssertEqual(AssetExportKind.l1Rule.label, "规范手册")
+        XCTAssertEqual(AssetExportKind.l2Skill.label, "可执行脚本")
+        XCTAssertEqual(AssetExportKind.l3Hook.label, "物理拦截")
+
+        let handbookItem = ManagedArtifactItem(
+            id: "skill-link:claude-code",
+            category: .handbookSkill,
+            title: "vigil-handbook 软链接",
+            targetPath: "/Users/dev/.claude/skills/vigil-handbook",
+            displayPath: "~/.claude/skills/vigil-handbook"
+        )
+        let scriptItemById = ManagedArtifactItem(
+            id: "managed-skill:swift-check",
+            category: .handbookSkill,
+            title: "Swift 校验脚本",
+            targetPath: "/Users/dev/.vigil/skills/swift-check/run.sh",
+            displayPath: "~/.vigil/skills/swift-check/run.sh"
+        )
+        let scriptItemByPath = ManagedArtifactItem(
+            id: "skill-link:vigil-lint",
+            category: .handbookSkill,
+            title: "vigil-lint",
+            targetPath: "/Users/dev/.claude/skills/vigil-lint",
+            displayPath: "~/.claude/skills/vigil-lint"
+        )
+
+        XCTAssertFalse(ManagedArtifactsView.isExecutableScriptArtifact(handbookItem))
+        XCTAssertEqual(ManagedArtifactsView.handbookSkillTagMeta(for: handbookItem)?.title, "规范手册")
+        XCTAssertTrue(ManagedArtifactsView.isExecutableScriptArtifact(scriptItemById))
+        XCTAssertEqual(ManagedArtifactsView.handbookSkillTagMeta(for: scriptItemById)?.title, "脚本工具流")
+        XCTAssertTrue(ManagedArtifactsView.isExecutableScriptArtifact(scriptItemByPath))
+        XCTAssertEqual(ManagedArtifactsView.handbookSkillTagMeta(for: scriptItemByPath)?.title, "脚本工具流")
+    }
+}

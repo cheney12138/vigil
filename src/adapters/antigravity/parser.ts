@@ -101,9 +101,21 @@ const AGY_RUN_CHECKS_TOOLS: ReadonlySet<string> = new Set<string>([
   'mcp_agy_fast_fast_run_checks',
 ]);
 
+const FILE_APPROVAL_TOOLS: ReadonlySet<string> = new Set<string>([
+  'read_file',
+  'view_file',
+  'edit_file',
+  'write_file',
+  'create_file',
+  'delete_file',
+  'list_dir',
+]);
+
 export interface AntigravityParserOptions {
   /** 会话 id（AGY conversationId）。缺省时由调用方从目录名注入。 */
   readonly sessionId?: string;
+  /** 父会话 id（AGY parentConversationId），仅子代理具备；用于识别父会话 send_message 唤醒。 */
+  readonly parentSessionId?: string;
   /** 已知工作目录（通常来自 DB 的 workspace_uris），用于解析相对路径。 */
   readonly cwd?: string;
   readonly classifyAction?: (tool: string, args?: Record<string, unknown>) => ActionCategory;
@@ -234,6 +246,40 @@ function isUsableCwd(candidate: string): boolean {
   return candidate.startsWith('/') && !candidate.includes('/.gemini/');
 }
 
+/**
+ * 判断工具访问的目标路径是否位于当前工作区外且需要宿主审批：
+ * 排除当前工作区及其子路径，以及 AGY 自有免审目录（brain / builtin）；
+ * 其余工作区外绝对路径（如 spill 文件、/tmp、其它仓库）均视为需审批目标。
+ */
+export function isOutsideWorkspaceApprovalTarget(
+  resolvedTarget: string | undefined,
+  cwd: string,
+): boolean {
+  if (resolvedTarget === undefined) return false;
+  const trimmedTarget = resolvedTarget.trim();
+  const trimmedCwd = cwd.trim();
+  if (trimmedTarget.length === 0 || trimmedCwd.length === 0 || !isUsableCwd(trimmedCwd)) {
+    return false;
+  }
+  const normTarget = trimmedTarget.replace(/\/+$/u, '') || '/';
+  const normCwd = trimmedCwd.replace(/\/+$/u, '') || '/';
+  if (!normTarget.startsWith('/')) {
+    return false;
+  }
+  if (normTarget === normCwd || normTarget.startsWith(`${normCwd}/`)) {
+    return false;
+  }
+  if (
+    normTarget.includes('/.gemini/antigravity/brain/') ||
+    normTarget.endsWith('/.gemini/antigravity/brain') ||
+    normTarget.includes('/.gemini/antigravity/builtin/') ||
+    normTarget.endsWith('/.gemini/antigravity/builtin')
+  ) {
+    return false;
+  }
+  return true;
+}
+
 // ============================================================================
 // USER_INPUT 清洗
 // ============================================================================
@@ -301,9 +347,46 @@ function isNoisePrompt(text: string): boolean {
   return /^\/compact$/u.test(text.trim());
 }
 
+/**
+ * 从子代理的 `SYSTEM_MESSAGE` 中提取父会话 `send_message` 唤醒正文：
+ * 格式为 `[Message] ... sender=<id> ... content=<body...>`。
+ * 严格门禁：仅当 `sender === expectedParentId` 时返回清洗后的正文，防止主控或无关来源被误切为新轮次。
+ */
+export function extractParentWakeupMessage(
+  content: string,
+  expectedParentId: string,
+): string | undefined {
+  const parentId = expectedParentId.trim();
+  if (parentId.length === 0) return undefined;
+  if (extractFinishedBackgroundTaskId(content) !== undefined) return undefined;
+  const match = /(?:^|\r?\n)\[Message\]\s+([^\r\n]*?)\bcontent=([\s\S]*)/u.exec(content);
+  if (match === null) return undefined;
+  const header = match[1] ?? '';
+  const senderMatch = /\bsender=([^\s\r\n]+)/u.exec(header);
+  const sender = senderMatch?.[1]?.trim();
+  if (sender === undefined || sender !== parentId) return undefined;
+
+  const rawBody = match[2] ?? '';
+  const closeIdx = rawBody.search(
+    /(?:\r?\n)?<\/SYSTEM_MESSAGE>\s*(?=$|The following is a <SYSTEM_MESSAGE>|<SYSTEM_MESSAGE>)/iu,
+  );
+  const unwrapped = closeIdx >= 0 ? rawBody.slice(0, closeIdx) : rawBody;
+  const cleaned = cleanAgyUserContent(unwrapped);
+  return isNoisePrompt(cleaned) ? undefined : cleaned;
+}
+
 // ============================================================================
 // 工具调用 → 一次性事实计划
 // ============================================================================
+
+export interface SubagentKillPlan {
+  readonly killedSubagentIds?: readonly string[];
+  readonly killedAllSubagents?: true;
+}
+
+export interface SubagentKillSignal extends SubagentKillPlan {
+  readonly ts: number;
+}
 
 interface PendingToolCall {
   /** 需要收尾的 callId（apply_edits 多文件时是多个）。 */
@@ -315,6 +398,8 @@ interface PendingToolCall {
   readonly skipped: boolean;
   /** 长驻守护进程（`IsDaemon: true`）：后台启动即视为完成，不阻塞 pendingTools 也不触发卡死告警。 */
   readonly isDaemon?: boolean;
+  /** `manage_subagents(kill / kill_all)` 终止意图，等成功回执后落到工具结果事实。 */
+  readonly subagentKill?: SubagentKillPlan;
   readonly startedAt: number;
 }
 
@@ -323,6 +408,7 @@ interface PlannedCall {
   readonly tool: string;
   readonly skipped: boolean;
   readonly isDaemon?: boolean;
+  readonly subagentKill?: SubagentKillPlan;
   readonly startedFacts: readonly ActionStartedFact[];
   readonly extraFacts?: readonly FactEvent[];
 }
@@ -359,6 +445,7 @@ export class AntigravityTranscriptParser {
   private readonly backgroundTasks = new Map<string, PendingToolCall>();
 
   private sessionId: string;
+  private parentSessionId: string | undefined;
   private cwd: string;
   private previousFactId: string | null = null;
   private lastTs = 0;
@@ -374,6 +461,9 @@ export class AntigravityTranscriptParser {
     this.normalizeFingerprint =
       options?.normalizeErrorFingerprint ?? domainNormalizeErrorFingerprint;
     this.sessionId = options?.sessionId ?? 'unknown-agy-session';
+    const initialParent = options?.parentSessionId?.trim();
+    this.parentSessionId =
+      initialParent !== undefined && initialParent.length > 0 ? initialParent : undefined;
     this.cwd = options?.cwd ?? '';
   }
 
@@ -415,14 +505,26 @@ export class AntigravityTranscriptParser {
     if (this.cwd.length === 0 && cwd.length > 0) this.cwd = cwd;
   }
 
+  setParentSessionId(parentId: string | undefined): void {
+    const normalized = parentId?.trim();
+    this.parentSessionId =
+      normalized !== undefined && normalized.length > 0 ? normalized : undefined;
+  }
+
   // --------------------------------------------------------------------------
   // 合成事实（session_meta / lifecycle）
   // --------------------------------------------------------------------------
 
-  buildSessionMeta(ts?: number, cwdOverride?: string, parentSession?: string): SessionMetaFact {
+  buildSessionMeta(
+    ts?: number,
+    cwdOverride?: string,
+    parentSession?: string,
+    subagentType?: string,
+  ): SessionMetaFact {
     const factTs = ts !== undefined && ts > 0 ? ts : this.lastTs > 0 ? this.lastTs : Date.now();
     const factCwd = cwdOverride !== undefined && cwdOverride.length > 0 ? cwdOverride : this.cwd;
     const trimmedParent = parentSession?.trim();
+    const trimmedSubagentType = subagentType?.trim();
     const fact: SessionMetaFact = {
       kind: 'session_meta',
       id: this.uniqueId(`${this.sessionId}:meta`),
@@ -433,6 +535,9 @@ export class AntigravityTranscriptParser {
       agentType: ANTIGRAVITY_AGENT_TYPE,
       ...(trimmedParent !== undefined && trimmedParent.length > 0
         ? { parentSession: trimmedParent }
+        : {}),
+      ...(trimmedSubagentType !== undefined && trimmedSubagentType.length > 0
+        ? { subagentType: trimmedSubagentType }
         : {}),
     };
     this.previousFactId = fact.id;
@@ -500,7 +605,9 @@ export class AntigravityTranscriptParser {
     const stepBase = `${this.sessionId}:s${stepIndex ?? 'x'}`;
 
     const isEmptyErrorStep =
-      type === 'ERROR_MESSAGE' && (asString(entry['content']) ?? '').trim().length === 0;
+      type === 'ERROR_MESSAGE' &&
+      (asString(entry['content']) ?? '').trim().length === 0 &&
+      (asString(entry['error']) ?? '').trim().length === 0;
     const isKeepalivePingStep =
       (type === 'SYSTEM_MESSAGE' || type === 'USER_INPUT') &&
       isKeepaliveSystemMessage(asString(entry['content']) ?? '');
@@ -525,17 +632,7 @@ export class AntigravityTranscriptParser {
         if (source !== 'USER_EXPLICIT') return { events, warnings };
         const text = cleanAgyUserContent(content);
         if (isNoisePrompt(text)) return { events, warnings };
-        this.pendingKeepalivePing = false;
-        this.lastKeepaliveAt = 0;
-        const fact: UserPromptFact = {
-          kind: 'user_prompt',
-          id: this.uniqueId(`${stepBase}:prompt`),
-          parentId: this.previousFactId,
-          ts,
-          text,
-        };
-        this.register(fact);
-        events.push(fact);
+        this.emitUserPrompt(stepBase, ts, text, events);
         return { events, warnings };
       }
 
@@ -557,6 +654,13 @@ export class AntigravityTranscriptParser {
               /Encountered error in step execution/u.test(content);
             this.emitFinishedPending(pending, stepBase, ts, content, '', isError, events);
           }
+          return { events, warnings };
+        }
+        if (this.parentSessionId !== undefined) {
+          const wakeupText = extractParentWakeupMessage(content, this.parentSessionId);
+          if (wakeupText !== undefined) {
+            this.emitUserPrompt(stepBase, ts, wakeupText, events);
+          }
         }
         return { events, warnings };
       }
@@ -566,6 +670,25 @@ export class AntigravityTranscriptParser {
         const content = asString(entry['content']) ?? '';
         const thinking = asString(entry['thinking']);
         const model = asString(entry['model']);
+        const inputTokensRaw = asFiniteNumber(entry['input_tokens']);
+        const cacheReadTokensRaw = asFiniteNumber(entry['cache_read_tokens']);
+        const outputTokensRaw = asFiniteNumber(entry['output_tokens']);
+        const hasTokenUsage =
+          inputTokensRaw !== undefined ||
+          cacheReadTokensRaw !== undefined ||
+          outputTokensRaw !== undefined;
+        const totalTokens = hasTokenUsage
+          ? Math.max(
+              0,
+              Math.round((inputTokensRaw ?? 0) + (cacheReadTokensRaw ?? 0) + (outputTokensRaw ?? 0)),
+            )
+          : undefined;
+        const outputTokens =
+          outputTokensRaw !== undefined ? Math.max(0, Math.round(outputTokensRaw)) : undefined;
+        const tokenUsageFields = {
+          ...(outputTokens === undefined ? {} : { outputTokens }),
+          ...(totalTokens === undefined ? {} : { totalTokens }),
+        };
         if (isKeepaliveAckStep) {
           this.pendingKeepalivePing = false;
           this.lastKeepaliveAt = ts;
@@ -573,6 +696,33 @@ export class AntigravityTranscriptParser {
         }
         this.pendingKeepalivePing = false;
         this.lastKeepaliveAt = 0;
+        if (status === 'ERROR') {
+          const rawErrorField = asString(entry['error']);
+          const errText =
+            rawErrorField !== undefined && rawErrorField.trim().length > 0
+              ? rawErrorField
+              : content;
+          if (errText.trim().length > 0 || content.trim().length > 0) {
+            const errorNote: AssistantNoteFact = {
+              kind: 'assistant_note',
+              id: this.uniqueId(`${stepBase}:error`),
+              parentId: this.previousFactId,
+              ts,
+              text: content.trim().length > 0 ? summarize(content, NOTE_TEXT_LIMIT) : '',
+              hasThinking: thinking !== undefined && thinking.trim().length > 0,
+              stopReason: 'error',
+              errorMessage: summarize(
+                errText.trim().length > 0 ? errText : 'Stream interrupted',
+                ERROR_SUMMARY_LIMIT,
+              ),
+              ...(model === undefined ? {} : { model }),
+              ...tokenUsageFields,
+            };
+            this.register(errorNote);
+            events.push(errorNote);
+          }
+          return { events, warnings };
+        }
         if (toolCalls.length > 0) {
           if (content.trim().length > 0) {
             const progressNote: AssistantNoteFact = {
@@ -584,6 +734,7 @@ export class AntigravityTranscriptParser {
               hasThinking: thinking !== undefined && thinking.trim().length > 0,
               stopReason: 'tool_use',
               ...(model === undefined ? {} : { model }),
+              ...tokenUsageFields,
             };
             this.register(progressNote);
             events.push(progressNote);
@@ -598,6 +749,7 @@ export class AntigravityTranscriptParser {
               tool: planned.tool,
               skipped: planned.skipped,
               ...(planned.isDaemon === true ? { isDaemon: true } : {}),
+              ...(planned.subagentKill === undefined ? {} : { subagentKill: planned.subagentKill }),
               startedAt: ts,
             });
             for (const fact of planned.extraFacts ?? []) {
@@ -622,6 +774,7 @@ export class AntigravityTranscriptParser {
           hasThinking: thinking !== undefined && thinking.trim().length > 0,
           stopReason: 'stop',
           ...(model === undefined ? {} : { model }),
+          ...tokenUsageFields,
         };
         this.register(note);
         events.push(note);
@@ -662,7 +815,23 @@ export class AntigravityTranscriptParser {
           status === 'ERROR' ||
           errorText.length > 0 ||
           /Command exited with code [1-9]\d*/u.test(content);
-        this.emitFinishedPending(pending, stepBase, ts, content, errorText, isError, events);
+        const killSucceeded =
+          pending.subagentKill !== undefined &&
+          !isError &&
+          status !== 'CANCELED' &&
+          status !== 'CANCELLED' &&
+          !/^\s*Step was canceled\s*$/imu.test(stripAgyOutputNoise(content)) &&
+          !/\b(?:failed to kill|cannot kill|error killing)\b/iu.test(content);
+        this.emitFinishedPending(
+          pending,
+          stepBase,
+          ts,
+          content,
+          errorText,
+          isError,
+          events,
+          killSucceeded,
+        );
         return { events, warnings };
       }
 
@@ -681,6 +850,31 @@ export class AntigravityTranscriptParser {
         };
         this.register(compaction);
         events.push(compaction);
+        return { events, warnings };
+      }
+
+      case 'ERROR_MESSAGE': {
+        const errField = asString(entry['error']);
+        const contentField = asString(entry['content']);
+        const rawErr =
+          errField !== undefined && errField.trim().length > 0
+            ? errField
+            : (contentField ?? errField ?? '');
+        if (rawErr.trim().length === 0) {
+          return { events, warnings };
+        }
+        const errorNote: AssistantNoteFact = {
+          kind: 'assistant_note',
+          id: this.uniqueId(`${stepBase}:error`),
+          parentId: this.previousFactId,
+          ts,
+          text: '',
+          hasThinking: false,
+          stopReason: 'error',
+          errorMessage: summarize(rawErr, ERROR_SUMMARY_LIMIT),
+        };
+        this.register(errorNote);
+        events.push(errorNote);
         return { events, warnings };
       }
 
@@ -710,6 +904,16 @@ export class AntigravityTranscriptParser {
     const baseCallId = `${stepBase}#${index}`;
     this.absorbCwdFromArgs(args);
 
+    const requiresApprovalHint =
+      isTruthyFlag(args['BypassSandbox']) || isTruthyFlag(args['bypassSandbox']);
+    const rawToolSummary = asString(args['toolSummary']);
+    const toolSummary =
+      rawToolSummary === undefined ? undefined : summarize(rawToolSummary, 140) || undefined;
+    const hintFields = {
+      ...(requiresApprovalHint ? { requiresApprovalHint: true } : {}),
+      ...(toolSummary !== undefined && toolSummary.length > 0 ? { toolSummary } : {}),
+    };
+
     // 纯状态工具：不入账，但要占位丢弃它自己的 GENERIC。
     if (STATE_TOOL_NAMES.has(normalized)) {
       if (normalized === 'update_steps') {
@@ -738,12 +942,25 @@ export class AntigravityTranscriptParser {
 
     // apply_edits：一次多文件 → 多个 callId（每个文件带上自己的行数/符号统计）。
     if (AGY_APPLY_EDITS_TOOLS.has(normalized)) {
+      const verifyCommand = asString(args['verify'])?.trim();
+      const verifyField =
+        verifyCommand !== undefined && verifyCommand.length > 0
+          ? { command: verifyCommand }
+          : {};
       const paths = extractEditPaths(args);
       if (paths.length > 0) {
         const stats = this.collectApplyEditsStats(args);
         const callIds = paths.map((_, position) =>
           paths.length === 1 ? baseCallId : `${baseCallId}#${position}`,
         );
+        const hasOutsideEditTarget =
+          paths.some((targetPath) => isOutsideWorkspaceApprovalTarget(targetPath, this.cwd)) ||
+          isOutsideWorkspaceApprovalTarget(asString(args['cwd']), this.cwd);
+        const editHintFields = {
+          ...hintFields,
+          ...verifyField,
+          ...(hasOutsideEditTarget ? { requiresApprovalHint: true } : {}),
+        };
         const startedFacts = paths.map((targetPath, position) => {
           const fileStats = stats.get(targetPath);
           return this.buildStarted({
@@ -753,6 +970,7 @@ export class AntigravityTranscriptParser {
             tool,
             category: 'mutate',
             targetPath,
+            ...editHintFields,
             ...(fileStats === undefined
               ? {}
               : {
@@ -770,6 +988,7 @@ export class AntigravityTranscriptParser {
         singleTarget === undefined ? undefined : absolutize(singleTarget, this.cwd) || undefined;
       const singleStats = analyzeAgyEditArgs(normalized, args, rawArgs, toolCallsTruncated);
       if (singleResolved !== undefined) {
+        const hasOutsideSingleTarget = isOutsideWorkspaceApprovalTarget(singleResolved, this.cwd);
         return {
           callIds: [baseCallId],
           tool,
@@ -782,6 +1001,9 @@ export class AntigravityTranscriptParser {
               tool,
               category: 'mutate',
               targetPath: singleResolved,
+              ...hintFields,
+              ...verifyField,
+              ...(hasOutsideSingleTarget ? { requiresApprovalHint: true } : {}),
               ...(singleStats === undefined
                 ? {}
                 : {
@@ -795,12 +1017,22 @@ export class AntigravityTranscriptParser {
       }
       // AGY 会截断超长 edits（JSON 不可解析），此时拿不到文件路径 —— 不告警，
       // 只发一条不带 targetPath 的 mutate 事实（动作数仍然准确）。
+      const hasOutsideTruncatedCwd = isOutsideWorkspaceApprovalTarget(asString(args['cwd']), this.cwd);
       return {
         callIds: [baseCallId],
         tool,
         skipped: false,
         startedFacts: [
-          this.buildStarted({ id: `${stepBase}:call-${index}`, ts, callId: baseCallId, tool, category: 'mutate' }),
+          this.buildStarted({
+            id: `${stepBase}:call-${index}`,
+            ts,
+            callId: baseCallId,
+            tool,
+            category: 'mutate',
+            ...hintFields,
+            ...verifyField,
+            ...(hasOutsideTruncatedCwd ? { requiresApprovalHint: true } : {}),
+          }),
         ],
       };
     }
@@ -821,6 +1053,7 @@ export class AntigravityTranscriptParser {
             tool,
             category,
             ...(command.length > 0 ? { command } : {}),
+            ...hintFields,
           }),
         ],
       };
@@ -829,6 +1062,10 @@ export class AntigravityTranscriptParser {
     // AGY 专用读类工具：显式 inspect（classifier 不认识 mcp_ 前缀）。
     if (AGY_INSPECT_TOOLS.has(normalized)) {
       const targetPath = firstAbsolutePath(args);
+      const inspectTargets = collectInspectTargetPaths(args, this.cwd);
+      const hasOutsideInspectTarget =
+        isOutsideWorkspaceApprovalTarget(targetPath, this.cwd) ||
+        inspectTargets.some((candidate) => isOutsideWorkspaceApprovalTarget(candidate, this.cwd));
       return {
         callIds: [baseCallId],
         tool,
@@ -841,16 +1078,28 @@ export class AntigravityTranscriptParser {
             tool,
             category: 'inspect',
             ...(targetPath === undefined ? {} : { targetPath }),
+            ...hintFields,
+            ...(hasOutsideInspectTarget ? { requiresApprovalHint: true } : {}),
           }),
         ],
       };
     }
 
     // run_command / read_file / edit_file / write_file 及未知工具。
-    const command = pickCommand(args);
+    const subagentKill =
+      normalized === 'manage_subagents' ? extractSubagentKillPlan(args) : undefined;
+    const command =
+      subagentKill !== undefined
+        ? subagentKill.killedAllSubagents === true
+          ? 'manage_subagents kill_all'
+          : `manage_subagents kill ${(subagentKill.killedSubagentIds ?? []).join(', ')}`
+        : pickCommand(args);
     const targetPath = pickTargetPath(args);
     const resolvedTarget =
       targetPath === undefined ? undefined : absolutize(targetPath, this.cwd) || undefined;
+    const hasOutsideFileTarget =
+      FILE_APPROVAL_TOOLS.has(normalized) &&
+      isOutsideWorkspaceApprovalTarget(resolvedTarget, this.cwd);
     const editStats = analyzeAgyEditArgs(normalized, args, rawArgs, toolCallsTruncated);
 
     let category: ActionCategory;
@@ -870,6 +1119,7 @@ export class AntigravityTranscriptParser {
       tool,
       skipped: false,
       ...(isDaemon ? { isDaemon: true } : {}),
+      ...(subagentKill === undefined ? {} : { subagentKill }),
       startedFacts: [
         this.buildStarted({
           id: `${stepBase}:call-${index}`,
@@ -879,6 +1129,8 @@ export class AntigravityTranscriptParser {
           category,
           ...(resolvedTarget === undefined ? {} : { targetPath: resolvedTarget }),
           ...(command === undefined ? {} : { command }),
+          ...hintFields,
+          ...(hasOutsideFileTarget ? { requiresApprovalHint: true } : {}),
           ...(editStats === undefined
             ? {}
             : {
@@ -899,6 +1151,7 @@ export class AntigravityTranscriptParser {
     errorText: string,
     isError: boolean,
     events: FactEvent[],
+    killSucceeded = false,
   ): void {
     const parsedDuration = this.parseDuration(content);
     const durationMs =
@@ -914,7 +1167,14 @@ export class AntigravityTranscriptParser {
       errorSummary === undefined || errorSummary.length === 0
         ? undefined
         : this.normalizeFingerprint(errorSummary);
-    const outputSummary = extractVerificationSummary(content, isError);
+    const killPlan = killSucceeded ? pending.subagentKill : undefined;
+    const killOutputSummary =
+      killPlan === undefined
+        ? undefined
+        : killPlan.killedAllSubagents === true
+          ? '已终止全部子任务'
+          : `已终止子任务: ${(killPlan.killedSubagentIds ?? []).join(', ')}`;
+    const outputSummary = killOutputSummary ?? extractVerificationSummary(content, isError);
     const editLineDeltas = parseAppliedEditLineDeltas(content);
 
     pending.callIds.forEach((callId, index) => {
@@ -923,7 +1183,7 @@ export class AntigravityTranscriptParser {
         index < targets.length ? targets[index] : undefined,
         editLineDeltas,
       );
-      const finished: ActionFinishedFact = {
+      const finished: ActionFinishedFact & SubagentKillPlan = {
         kind: 'action_finished',
         id: this.uniqueId(`${stepBase}:result#${index}`),
         parentId: this.previousFactId,
@@ -938,6 +1198,10 @@ export class AntigravityTranscriptParser {
           ? { errorFingerprint }
           : {}),
         ...(outputSummary === undefined ? {} : { outputSummary }),
+        ...(killPlan?.killedAllSubagents === true ? { killedAllSubagents: true as const } : {}),
+        ...(killPlan?.killedSubagentIds !== undefined && killPlan.killedSubagentIds.length > 0
+          ? { killedSubagentIds: [...killPlan.killedSubagentIds] }
+          : {}),
       };
       this.register(finished);
       events.push(finished);
@@ -1061,6 +1325,8 @@ export class AntigravityTranscriptParser {
     addedLines?: number;
     removedLines?: number;
     changedSymbols?: readonly string[];
+    requiresApprovalHint?: boolean;
+    toolSummary?: string;
   }): ActionStartedFact {
     return {
       kind: 'action_started',
@@ -1077,6 +1343,8 @@ export class AntigravityTranscriptParser {
       ...(seed.changedSymbols === undefined || seed.changedSymbols.length === 0
         ? {}
         : { changedSymbols: seed.changedSymbols }),
+      ...(seed.requiresApprovalHint === true ? { requiresApprovalHint: true } : {}),
+      ...(seed.toolSummary === undefined ? {} : { toolSummary: seed.toolSummary }),
     };
   }
 
@@ -1093,6 +1361,25 @@ export class AntigravityTranscriptParser {
     if (!Number.isFinite(start) || !Number.isFinite(end)) return undefined;
     const delta = end - start;
     return delta > 0 ? delta : undefined;
+  }
+
+  private emitUserPrompt(
+    stepBase: string,
+    ts: number,
+    text: string,
+    events: FactEvent[],
+  ): void {
+    this.pendingKeepalivePing = false;
+    this.lastKeepaliveAt = 0;
+    const fact: UserPromptFact = {
+      kind: 'user_prompt',
+      id: this.uniqueId(`${stepBase}:prompt`),
+      parentId: this.previousFactId,
+      ts,
+      text,
+    };
+    this.register(fact);
+    events.push(fact);
   }
 
   private absorbCwd(text: string): void {
@@ -1159,6 +1446,76 @@ export function parseAntigravityTranscript(
     events: result.events,
     warnings: result.warnings,
   };
+}
+
+/** 从标准化事实中提取 `manage_subagents(kill / kill_all)` 的成功终止信号。 */
+export function extractSubagentKillSignal(event: FactEvent): SubagentKillSignal | undefined {
+  if (event.kind !== 'action_finished' || event.isError) {
+    return undefined;
+  }
+  const meta = event as ActionFinishedFact & {
+    readonly killedSubagentIds?: unknown;
+    readonly killedAllSubagents?: unknown;
+  };
+  if (meta.killedAllSubagents === true) {
+    return { ts: event.ts, killedAllSubagents: true };
+  }
+  if (Array.isArray(meta.killedSubagentIds)) {
+    const ids = meta.killedSubagentIds
+      .filter((item): item is string => typeof item === 'string')
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0);
+    if (ids.length > 0) {
+      return { ts: event.ts, killedSubagentIds: ids };
+    }
+  }
+  if (event.tool.trim().toLowerCase() === 'manage_subagents' && event.outputSummary !== undefined) {
+    const summary = event.outputSummary.trim();
+    if (summary === '已终止全部子任务') {
+      return { ts: event.ts, killedAllSubagents: true };
+    }
+    if (summary.startsWith('已终止子任务:')) {
+      const ids = summary
+        .slice('已终止子任务:'.length)
+        .split(',')
+        .map((item) => item.trim())
+        .filter((item) => item.length > 0);
+      if (ids.length > 0) {
+        return { ts: event.ts, killedSubagentIds: ids };
+      }
+    }
+  }
+  return undefined;
+}
+
+function extractSubagentKillPlan(args: JsonObject): SubagentKillPlan | undefined {
+  const action = asString(args['Action'] ?? args['action'])?.trim().toLowerCase();
+  if (action === 'kill_all') {
+    return { killedAllSubagents: true };
+  }
+  if (action !== 'kill') {
+    return undefined;
+  }
+  const rawIds = args['ConversationIds'] ?? args['conversationIds'] ?? args['conversation_ids'];
+  const decoded = typeof rawIds === 'string' ? decodeAgyArgValue(rawIds) : rawIds;
+  const ids: string[] = [];
+  if (Array.isArray(decoded)) {
+    for (const item of decoded) {
+      const id = asString(item)?.trim();
+      if (id !== undefined && id.length > 0 && !ids.includes(id)) {
+        ids.push(id);
+      }
+    }
+  } else {
+    const single = asString(decoded)?.trim();
+    if (single !== undefined && single.length > 0) {
+      ids.push(single);
+    }
+  }
+  if (ids.length === 0) {
+    return undefined;
+  }
+  return { killedSubagentIds: ids };
 }
 
 // ============================================================================
@@ -1560,6 +1917,48 @@ function firstAbsolutePath(args: JsonObject): string | undefined {
     }
   }
   return undefined;
+}
+
+/** 收集 AGY inspect 工具参数里的显式路径字段（不扫描搜索 pattern，避免 `/api/v1` 误判）。 */
+function collectInspectTargetPaths(args: JsonObject, fallbackCwd: string): string[] {
+  const argsCwd = asString(args['cwd']);
+  const baseCwd = argsCwd !== undefined && argsCwd.trim().startsWith('/') ? argsCwd : fallbackCwd;
+  const targets: string[] = [];
+  const pushResolved = (raw: string | undefined): void => {
+    if (raw === undefined) return;
+    const resolved = absolutize(raw, baseCwd);
+    if (resolved.length > 0) targets.push(resolved);
+  };
+
+  if (argsCwd !== undefined) pushResolved(argsCwd);
+  pushResolved(pickTargetPath(args));
+
+  for (const listKey of ['paths', 'outlines'] as const) {
+    const arr = asArray(args[listKey]);
+    if (arr !== undefined) {
+      for (const item of arr) pushResolved(asString(item));
+    }
+  }
+  const lineRanges = asArray(args['lineRanges']);
+  if (lineRanges !== undefined) {
+    for (const item of lineRanges) {
+      const text = asString(item);
+      if (text !== undefined) {
+        const colonIdx = text.lastIndexOf(':');
+        pushResolved(colonIdx > 0 ? text.slice(0, colonIdx) : text);
+      }
+    }
+  }
+  for (const nestedKey of ['slices', 'queries'] as const) {
+    const arr = asArray(args[nestedKey]);
+    if (arr !== undefined) {
+      for (const item of arr) {
+        const obj = asObject(item);
+        if (obj !== undefined) pushResolved(asString(obj['path']));
+      }
+    }
+  }
+  return targets;
 }
 
 function dirnameOf(filePath: string): string {

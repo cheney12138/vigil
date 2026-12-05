@@ -331,6 +331,11 @@ export class SqliteTrapMemoryAdapter implements TrapMemoryPort {
         return undefined;
       }
       this.db = new DatabaseSync(this.dbPath, { readOnly: true });
+      try {
+        this.db.exec('PRAGMA busy_timeout = 3000;');
+      } catch {
+        // Ignore PRAGMA errors on read-only handle.
+      }
       const hasSignals = this.db
         .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'signals' LIMIT 1")
         .get();

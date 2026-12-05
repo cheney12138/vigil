@@ -419,7 +419,7 @@ export function reconcileWaveWithGitTruth(
       const topDiscovered = formatTopDiscoveredNames(discoveredFiles, 3);
       nextReceipt = {
         verdict: 'unverified_mutation',
-        summary: `改 ${mutatedSourceFiles} 文件 · Git 检测到源码改动但未校验`,
+        summary: `改 ${mutatedSourceFiles} 文件 · Git 检测到源码改动但未跑编译/测试`,
         mutatedSourceFiles,
         followUpPrompt: `Git 工作区检测到 ${topDiscovered} 有未经校验的源码改动，请补跑对应编译或测试确认无回归后再交付。`,
         gitReconciled: true,

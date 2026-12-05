@@ -114,7 +114,14 @@ class FactBuilder {
   action(
     tool: string,
     category: ActionCategory,
-    extra: { targetPath?: string; command?: string; isError?: boolean } = {},
+    extra: {
+      targetPath?: string;
+      command?: string;
+      isError?: boolean;
+      errorSummary?: string;
+      errorFingerprint?: string;
+      outputSummary?: string;
+    } = {},
   ): this {
     this.callSeq += 1;
     const callId = `call-${this.callSeq}`;
@@ -137,6 +144,9 @@ class FactBuilder {
       callId,
       tool,
       isError: extra.isError ?? false,
+      ...(extra.errorSummary === undefined ? {} : { errorSummary: extra.errorSummary }),
+      ...(extra.errorFingerprint === undefined ? {} : { errorFingerprint: extra.errorFingerprint }),
+      ...(extra.outputSummary === undefined ? {} : { outputSummary: extra.outputSummary }),
     });
     return this;
   }
@@ -185,6 +195,15 @@ describe('classifyAction · 视觉与构建验证命令扩展', () => {
     'scripts/check-all.sh',
     'swift run check-arch',
     'swift run my-test',
+    'bash Tools/regress.sh',
+    'Tools/regress.sh',
+    './scripts/verify.sh',
+    './scripts/check.sh',
+    'sh ci/test.sh',
+    'sh ci/run.sh',
+    './scripts/build-app.sh',
+    './scripts/validate.sh',
+    './scripts/regress',
   ];
 
   for (const command of verifyCommands) {
@@ -201,6 +220,8 @@ describe('classifyAction · 视觉与构建验证命令扩展', () => {
     expect(classifyAction('bash', { command: 'node repro.js' })).toBe('probe');
     expect(classifyAction('bash', { command: 'swift repro.swift' })).toBe('probe');
     expect(classifyAction('bash', { command: 'swift run AgentPulse' })).toBe('probe');
+    expect(classifyAction('bash', { command: 'bash Tools/repro.sh' })).toBe('probe');
+    expect(classifyAction('bash', { command: 'cat ci/run.sh' })).toBe('inspect');
   });
 });
 
@@ -276,7 +297,7 @@ describe('evaluateDeliveryReceipt', () => {
     const receipt = evaluateDeliveryReceipt({ facts, cwd: CWD });
     expect(receipt.verdict).toBe('unverified_mutation');
     expect(receipt.mutatedSourceFiles).toBe(2);
-    expect(receipt.summary).toBe('改 2 文件 · 末次改动后未跑校验');
+    expect(receipt.summary).toBe('改 2 文件 · 末次改动后未跑编译/测试');
     expect(receipt.followUpPrompt).toContain('quality-guard.ts');
     expect(receipt.followUpPrompt).toContain('work-wave.ts');
   });
@@ -450,6 +471,8 @@ describe('技术栈识别辅助函数', () => {
     expect(detectVerifyCommandStacks('node scripts/cap.js')).toBe('all');
     expect(detectVerifyCommandStacks('npx playwright test')).toBe('all');
     expect(detectVerifyCommandStacks('./scripts/verify.sh')).toBe('all');
+    expect(detectVerifyCommandStacks('bash Tools/regress.sh')).toBe('all');
+    expect(detectVerifyCommandStacks('sh ci/test.sh')).toBe('all');
     expect(detectVerifyCommandStacks(undefined)).toBe('all');
     expect(formatTechStackName('swift')).toBe('Swift');
     expect(formatTechStackVerifyHint('ts')).toBe('npm run typecheck / vitest');
@@ -670,5 +693,110 @@ describe('SessionEngine · 交付质检单与证据一致性', () => {
     expect(turn.deliveryReceipt?.verdict).toBe('verified_pass');
     expect(turn.deliveryReceipt?.mutatedSourceFiles).toBe(1);
     expect(turn.evidenceLevel).toBe('verified_pass');
+  });
+
+  it('glance 回归现场：早期 edit_file 触发 error_loop + 第 1 次 regress.sh 失败，修复后第 2 次 bash Tools/regress.sh 通过 -> verified_pass', () => {
+    const builder = new FactBuilder()
+      .meta(CWD)
+      .prompt('修复 DockController 布局与托盘')
+      .action('edit_file', 'mutate', {
+        targetPath: `${CWD}/Sources/DockController.swift`,
+        isError: true,
+        errorSummary: 'Target not found in DockController.swift',
+        errorFingerprint: 'target not found',
+      })
+      .action('edit_file', 'mutate', {
+        targetPath: `${CWD}/Sources/DockController.swift`,
+        isError: true,
+        errorSummary: 'Target not found in DockController.swift',
+        errorFingerprint: 'target not found',
+      })
+      .action('edit_file', 'mutate', {
+        targetPath: `${CWD}/Sources/DockController.swift`,
+        isError: true,
+        errorSummary: 'Target not found in DockController.swift',
+        errorFingerprint: 'target not found',
+      })
+      .edit(`${CWD}/Sources/DockController.swift`, 'edit_file')
+      .edit(`${CWD}/Sources/Other.swift`, 'edit_file')
+      .verify('bash Tools/regress.sh', {
+        isError: true,
+        errorSummary: 'Argument order mismatch in DockController+LayoutAndTray.swift',
+      })
+      .edit(`${CWD}/Sources/DockController+LayoutAndTray.swift`, 'edit_file')
+      .verify('bash Tools/regress.sh', {
+        isError: false,
+        outputSummary: 'Swift 测试 161/161 通过',
+      })
+      .action('bash', 'probe', { command: 'bash Tools/run.sh', isError: false })
+      .finishNote('已修复并跑通 regress.sh');
+
+    const engine = new SessionEngine();
+    engine.appendAll(builder.facts);
+    const turn = engine.getProjection().turns[0]!;
+
+    expect(turn.verifyPassCount).toBe(1);
+    expect(turn.deliveryReceipt?.verdict).toBe('verified_pass');
+    expect(turn.deliveryReceipt?.summary).toBe('改 3 文件 · Swift 测试 161/161 通过');
+    expect(turn.deliveryReceipt?.summary).not.toContain('末次校验仍失败');
+    expect(turn.evidenceLevel).toBe('verified_pass');
+
+    // 即使上层仍传入 hasErrorLoop: true，末次校验已通过且无后续失败时也绝不误报 failing_exit
+    const forcedLoopReceipt = evaluateDeliveryReceipt({
+      facts: builder.facts,
+      hasErrorLoop: true,
+      cwd: CWD,
+    });
+    expect(forcedLoopReceipt.verdict).toBe('verified_pass');
+    expect(forcedLoopReceipt.summary).toBe('改 3 文件 · Swift 测试 161/161 通过');
+  });
+
+  it('带输出特征（Swift 测试 161/161 通过 / Build complete!）的未知脚本在交付质检中识别为 verify', () => {
+    const facts = new FactBuilder()
+      .edit(`${CWD}/Sources/App.swift`, 'edit_file')
+      .action('bash', 'probe', {
+        command: 'bash Tools/custom_runner.sh',
+        isError: false,
+        outputSummary: 'Swift 测试 161/161 通过',
+      })
+      .facts;
+
+    const receipt = evaluateDeliveryReceipt({ facts, cwd: CWD });
+    expect(receipt.verdict).toBe('verified_pass');
+    expect(receipt.summary).toBe('改 1 文件 · Swift 测试 161/161 通过');
+  });
+
+  it('真正未恢复的 error_loop（无后续校验通过）依然正确判为 failing_exit', () => {
+    const unrecoveredVerify = new FactBuilder()
+      .edit(`${CWD}/Sources/App.swift`, 'edit_file')
+      .verify('bash Tools/regress.sh', { isError: true, errorSummary: 'compile error A' })
+      .verify('bash Tools/regress.sh', { isError: true, errorSummary: 'compile error A' })
+      .verify('bash Tools/regress.sh', { isError: true, errorSummary: 'compile error A' })
+      .facts;
+    const verifyReceipt = evaluateDeliveryReceipt({
+      facts: unrecoveredVerify,
+      hasErrorLoop: true,
+      cwd: CWD,
+    });
+    expect(verifyReceipt.verdict).toBe('failing_exit');
+    expect(verifyReceipt.summary).toContain('末次校验仍失败');
+
+    const unrecoveredTool = new FactBuilder()
+      .edit(`${CWD}/Sources/App.swift`, 'edit_file')
+      .action('edit_file', 'mutate', {
+        targetPath: `${CWD}/Sources/App.swift`,
+        isError: true,
+        errorSummary: 'Target not found',
+        errorFingerprint: 'target not found',
+      })
+      .facts;
+    const toolReceipt = evaluateDeliveryReceipt({
+      facts: unrecoveredTool,
+      hasErrorLoop: true,
+      cwd: CWD,
+    });
+    expect(toolReceipt.verdict).toBe('failing_exit');
+    expect(toolReceipt.summary).toContain('错误循环未恢复');
+    expect(toolReceipt.summary).not.toContain('末次校验仍失败');
   });
 });

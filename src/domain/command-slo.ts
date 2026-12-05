@@ -56,6 +56,8 @@ const SETUP_OR_SINK_BINS = new Set([
   'export',
   'unset',
   'set',
+  'source',
+  '.',
   'true',
   'false',
   'echo',
@@ -79,7 +81,9 @@ const SUBCOMMAND_BINS = new Set([
   'swift',
   'cargo',
   'mvn',
+  'mvnw',
   'gradle',
+  'gradlew',
   'docker',
   'pod',
   'brew',
@@ -92,7 +96,72 @@ const SUBCOMMAND_BINS = new Set([
   'launchctl',
 ]);
 
+const VALUE_TAKING_FLAGS = new Set([
+  '-pl',
+  '-s',
+  '-f',
+  '-P',
+  '-T',
+  '-C',
+  '-w',
+  '-p',
+  '-c',
+  '--projects',
+  '--settings',
+  '--file',
+  '--prefix',
+  '--workspace',
+  '--filter',
+  '--package',
+  '--manifest-path',
+]);
+
+const JVM_BUILD_GOALS = new Set([
+  'compile',
+  'test-compile',
+  'test',
+  'package',
+  'install',
+  'verify',
+  'build',
+  'check',
+  'assemble',
+  'bootrun',
+]);
+
+const STREAM_PIPE_FILTER_BINS = new Set([
+  'grep',
+  'egrep',
+  'fgrep',
+  'rg',
+  'awk',
+  'sed',
+]);
+
 const T0_COMMANDS = new Set([
+  'cd',
+  'pushd',
+  'popd',
+  'export',
+  'unset',
+  'set',
+  'source',
+  '.',
+  'true',
+  'false',
+  'echo',
+  'printf',
+  'sort',
+  'uniq',
+  'cut',
+  'tr',
+  'tee',
+  'mkdir',
+  'touch',
+  'chmod',
+  'rm',
+  'cp',
+  'mv',
   'ls',
   'pwd',
   'cat',
@@ -220,7 +289,13 @@ const T3_COMMANDS = new Set([
   'mvn package',
   'mvn install',
   'mvn compile',
+  'mvnw',
+  'mvnw test',
+  'mvnw package',
+  'mvnw install',
+  'mvnw compile',
   'gradle',
+  'gradlew',
   'docker build',
   'docker compose',
   'brew install',
@@ -443,24 +518,16 @@ function classifySegment(
   if (bin.length === 0) return undefined;
 
   // Build normalized command key (bin + meaningful subcommand)
-  let commandKey = bin;
-  if (SUBCOMMAND_BINS.has(bin)) {
-    const sub = findFirstNonFlag(tokens, 1)?.toLowerCase();
-    if (sub !== undefined && !sub.includes('/')) {
-      if ((bin === 'npm' || bin === 'pnpm' || bin === 'yarn') && sub === 'run') {
-        const scriptName = findFirstNonFlag(tokens, tokens.indexOf(sub) + 1)?.toLowerCase();
-        commandKey = scriptName !== undefined ? `${bin} run ${scriptName}` : `${bin} run`;
-      } else {
-        commandKey = `${bin} ${sub}`;
-      }
-    }
-  } else if (bin === 'hc') {
-    const sub = findFirstNonFlag(tokens, 1)?.toLowerCase();
-    if (sub !== undefined) commandKey = `hc ${sub}`;
-  }
+  const subcommand = extractSubcommand(bin, tokens);
+  const commandKey = subcommand === undefined ? bin : `${bin} ${subcommand}`;
 
-  const tier = classifyCommandTier(bin, commandKey, tokens);
-  const isSetupOrSink = SETUP_OR_SINK_BINS.has(bin) && tier === 'T0_instant';
+  const isStreamPipeFilter =
+    fromPipe && STREAM_PIPE_FILTER_BINS.has(bin) && !hasRecursiveFlag(bin, tokens);
+  const tier = isStreamPipeFilter
+    ? 'T0_instant'
+    : classifyCommandTier(bin, commandKey, tokens);
+  const isSetupOrSink =
+    isStreamPipeFilter || (SETUP_OR_SINK_BINS.has(bin) && tier === 'T0_instant');
 
   return {
     raw: rawSegment,
@@ -474,13 +541,62 @@ function classifySegment(
   };
 }
 
-function findFirstNonFlag(tokens: readonly string[], startIndex: number): string | undefined {
+function collectPositionalArgs(tokens: readonly string[], startIndex: number): string[] {
+  const args: string[] = [];
   for (let i = Math.max(0, startIndex); i < tokens.length; i += 1) {
     const tok = tokens[i]!;
-    if (tok === '--') return tokens[i + 1];
-    if (!tok.startsWith('-')) return tok;
+    if (tok === '--') {
+      for (let j = i + 1; j < tokens.length; j += 1) {
+        args.push(tokens[j]!);
+      }
+      break;
+    }
+    if (VALUE_TAKING_FLAGS.has(tok)) {
+      if (i + 1 < tokens.length && !tokens[i + 1]!.startsWith('-')) {
+        i += 1;
+      }
+      continue;
+    }
+    if (!tok.startsWith('-')) {
+      args.push(tok);
+    }
   }
-  return undefined;
+  return args;
+}
+
+function extractSubcommand(bin: string, tokens: readonly string[]): string | undefined {
+  if (!SUBCOMMAND_BINS.has(bin) && bin !== 'hc') {
+    return undefined;
+  }
+  const args = collectPositionalArgs(tokens, 1);
+  if (args.length === 0) {
+    return undefined;
+  }
+
+  if (bin === 'mvn' || bin === 'mvnw' || bin === 'gradle' || bin === 'gradlew') {
+    const goals = args.map((a) => a.toLowerCase()).filter((a) => !a.includes('/'));
+    if ((bin === 'mvn' || bin === 'mvnw') && goals.includes('spring-boot:run')) {
+      return 'spring-boot:run';
+    }
+    if ((bin === 'gradle' || bin === 'gradlew') && goals.includes('bootrun')) {
+      return 'bootrun';
+    }
+    const lifecycle = goals.find((goal) => JVM_BUILD_GOALS.has(goal));
+    return lifecycle ?? goals[0];
+  }
+
+  const sub = args[0]!.toLowerCase();
+  if (bin === 'hc') {
+    return sub;
+  }
+  if (sub.includes('/')) {
+    return undefined;
+  }
+  if ((bin === 'npm' || bin === 'pnpm' || bin === 'yarn') && sub === 'run') {
+    const scriptName = args[1]?.toLowerCase();
+    return scriptName !== undefined && !scriptName.includes('/') ? `run ${scriptName}` : 'run';
+  }
+  return sub;
 }
 
 function classifyCommandTier(
@@ -489,8 +605,20 @@ function classifyCommandTier(
   tokens: readonly string[],
 ): CommandBudgetTier {
   // T4 explicit daemons / long waits
-  if (bin === 'watch' || bin === 'nodemon' || bin === 'vite' || commandKey === 'hc wait') {
+  if (
+    bin === 'watch' ||
+    bin === 'nodemon' ||
+    bin === 'vite' ||
+    commandKey === 'hc wait' ||
+    commandKey === 'mvn spring-boot:run' ||
+    commandKey === 'mvnw spring-boot:run' ||
+    commandKey === 'gradle bootrun' ||
+    commandKey === 'gradlew bootrun'
+  ) {
     return 'T4_daemon_wait';
+  }
+  if (bin === 'mvn' || bin === 'mvnw' || bin === 'gradle' || bin === 'gradlew') {
+    return 'T3_build_test';
   }
   if (bin === 'tail' && tokens.some((t) => t === '-f' || t === '-F' || t === '--follow')) {
     return 'T4_daemon_wait';
@@ -567,7 +695,12 @@ function pickPrimarySegment(segments: readonly ParsedSegment[]): ParsedSegment |
   let best = pool[0]!;
   for (let i = 1; i < pool.length; i += 1) {
     const candidate = pool[i]!;
-    if (TIER_SPECS[candidate.tier].rank > TIER_SPECS[best.tier].rank) {
+    const candidateRank = TIER_SPECS[candidate.tier].rank;
+    const bestRank = TIER_SPECS[best.tier].rank;
+    if (
+      candidateRank > bestRank ||
+      (candidateRank === bestRank && best.receivesPipeInput && !candidate.receivesPipeInput)
+    ) {
       best = candidate;
     }
   }
@@ -578,12 +711,16 @@ function pickPrimarySegment(segments: readonly ParsedSegment[]): ParsedSegment |
 // Anti-pattern detection
 // ============================================================================
 
-function isRecursiveGrep(seg: ParsedSegment): boolean {
-  if (seg.bin !== 'grep' && seg.bin !== 'egrep' && seg.bin !== 'fgrep') return false;
-  return seg.tokens.slice(1).some((tok) => {
+function hasRecursiveFlag(bin: string, tokens: readonly string[]): boolean {
+  if (bin !== 'grep' && bin !== 'egrep' && bin !== 'fgrep') return false;
+  return tokens.slice(1).some((tok) => {
     if (tok === '--recursive' || tok === '--dereference-recursive') return true;
     return /^-[a-zA-Z]*[rR][a-zA-Z]*$/u.test(tok);
   });
+}
+
+function isRecursiveGrep(seg: ParsedSegment): boolean {
+  return hasRecursiveFlag(seg.bin, seg.tokens);
 }
 
 function hasGrepExclude(seg: ParsedSegment): boolean {

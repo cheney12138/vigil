@@ -623,7 +623,7 @@ export function formatGoldenEvalReport(
 
   const rule = (char: string): string => char.repeat(RULE_WIDTH);
   const lines: string[] = [
-    `${bold(cyan('▌ AgentPulse 黄金评估基准 · 抗漂移评分'))}`,
+    `${bold(cyan('▌ Vigil 黄金评估基准 · 抗漂移评分'))}`,
     rule('═'),
     `${gray('诊断器  ')}${bold(summary.diagnoserName)}`,
     `${gray('用例    ')}${summary.totalCases} 个 ${dim('·')} 通过 ${bold(`${summary.passedCases}/${summary.totalCases}`)} (${percent(summary.passRate)})`,

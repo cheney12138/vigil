@@ -1,7 +1,9 @@
 import type {
+  AssetAiReview,
   AssetCandidate,
   AssetDecisionRequest,
   AssetDecisionResult,
+  AssetExportKind,
   CommandBaselineStats,
   DiscoveredSession,
   FactEvent,
@@ -104,6 +106,35 @@ export interface TraceRecorderPort {
   record(event: string, data?: Readonly<Record<string, unknown>>): void;
 }
 
+export interface AssetReviewContext {
+  readonly candidate: AssetCandidate;
+  readonly sourceDigest: string;
+  readonly existingRulesExcerpt: string;
+  readonly recentDismissedHints?: readonly string[];
+}
+
+export interface AssetAiReviewInput {
+  readonly context: AssetReviewContext;
+}
+
+export interface AssetAiRefineInput {
+  readonly context: AssetReviewContext;
+  readonly instruction: string;
+  readonly currentTitle?: string;
+  readonly currentDraft?: string;
+  readonly currentExportKind?: AssetExportKind;
+  readonly previousReview?: AssetAiReview;
+}
+
+/**
+ * Outbound Port: On-demand Layer 3 AI reviewer & refiner for asset candidates.
+ */
+export interface AssetReviewerPort {
+  readonly modelId: string;
+  reviewCandidate(input: AssetAiReviewInput): Promise<AssetAiReview>;
+  refineCandidate(input: AssetAiRefineInput): Promise<AssetAiReview>;
+}
+
 /**
  * Outbound Port: SmartFlow cold-start & incremental asset candidate workbench
  * backed by ~/.smartflow/trace.db and safe idempotent workspace exporters.
@@ -111,6 +142,14 @@ export interface TraceRecorderPort {
 export interface AssetWorkbenchPort {
   listCandidates(): readonly AssetCandidate[];
   applyDecision(decision: AssetDecisionRequest): AssetDecisionResult;
+  buildReviewContext?(candidateId: string): AssetReviewContext | undefined;
+  saveAiReview?(candidateId: string, review: AssetAiReview): void;
+  archiveAssetsForUninstalledArtifacts?(input: {
+    readonly targetPaths?: readonly string[];
+    readonly assetIds?: readonly string[];
+    readonly purgeAllActive?: boolean;
+  }): number;
 }
 
 export * from './live.js';
+export * from './managed-artifacts.js';

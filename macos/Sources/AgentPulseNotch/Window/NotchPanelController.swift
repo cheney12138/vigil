@@ -21,18 +21,19 @@ final class KeyablePanel: NSPanel {
 
 /// 首次点击即生效（不浪费用户第一下点击去做「激活窗口」），且常态不调用 `makeKey()` 抢焦点。
 final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
-    var interactiveHeightProvider: (() -> CGFloat?)?
+    var interactiveSizeProvider: (() -> CGSize?)?
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        if let visibleHeight = interactiveHeightProvider?() {
+        if let visibleSize = interactiveSizeProvider?() {
             let local = convert(point, from: superview)
-            let margin = NotchGeometry.shadowMargin
-            let inX = local.x >= margin && local.x <= bounds.width - margin
+            let minX = (bounds.width - visibleSize.width) / 2
+            let maxX = (bounds.width + visibleSize.width) / 2
+            let inX = local.x >= minX && local.x <= maxX
             let inY = isFlipped
-                ? (local.y >= 0 && local.y <= visibleHeight)
-                : (local.y >= bounds.maxY - visibleHeight && local.y <= bounds.maxY)
+                ? (local.y >= 0 && local.y <= visibleSize.height)
+                : (local.y >= bounds.maxY - visibleSize.height && local.y <= bounds.maxY)
             if !inX || !inY {
                 return nil
             }
@@ -57,24 +58,105 @@ final class NotchPanelController {
 
     /// 高于 `.statusBar`，保证压在系统菜单栏与普通浮动窗之上。
     private static let panelLevel = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 3)
-    /// 悬停展开驻留阈值（160ms）：掠过顶部菜单栏时不误触展开。
-    private static let hoverExpandDelayNs: UInt64 = 160_000_000
-    /// 移出收起防抖阈值（260ms）：鼠标擦过边缘再回到岛内时不闪退。
-    private static let hoverCollapseDelayNs: UInt64 = 260_000_000
+    /// 展开态贴边容差（6pt）：紧贴岛体轮廓，消除过宽的隐形空气墙。
+    private static let expandedHoverCushion: CGFloat = 6
+    /// 贴边擦过防抖阈值（90ms）：仅在紧贴边缘 0~24pt 缓冲带内生效，防误触又不拖沓。
+    private static let edgeHoverCollapseDelayNs: UInt64 = 90_000_000
+    /// 果断离岛判定距离（超出容差框 ≥24pt）：一旦甩手移出直接 0ms 立即收起，彻底跟手。
+    private static let decisiveExitDistancePt: CGFloat = 24
 
     private let store: PulseStore
     private let panel: KeyablePanel
     private let hostingView: FirstMouseHostingView<NotchRootView>
 
+    private enum PresentationState: Equatable {
+        case collapsed
+        case peeking
+        case expanded
+    }
+
     private var metrics: NotchMetrics
+    private var horizontalAvoidanceOffset: CGFloat = 0
     private var isWatchingExpansion = false
     private var isVisible = false
-    /// 上一次观察到的展开意图。
+    private var isApplyingProgrammaticFrame = false
+    private var isHiddenForFullscreen = false
+    /// 上一次观察到的显示形态（折叠 / 微展 / 展开）。
     /// 展开态期间 NSPanel 始终保持最大画布高度，不再因内容高度变化调 `setFrame`，
     /// 从根本上消灭 AppKit 底左坐标系变动引起的整岛顶边跳动。
-    private var observedExpanded: Bool?
-    /// 可取消的延迟缩窗任务：等收缩弹簧完全落稳（340ms）后再把面板静默缩回折叠尺寸。
+    private var observedPresentation: PresentationState?
+    /// 可取消的延迟缩窗任务：等收缩弹簧完全落稳后再把面板静默缩回折叠尺寸。
     private var collapseWindowTask: Task<Void, Never>?
+    private var animationSettledWorkItem: DispatchWorkItem?
+    private var animationGeneration: UInt64 = 0
+
+    /// 60Hz 级 Leading + Trailing 节流器：
+    /// 高频移动时合并帧率省 CPU，且绝不丢弃鼠标甩出停住时的最后一帧（最多 16ms 必达），
+    /// 彻底杜绝离开后干等 300ms 兜底定时器导致的滞后感。
+    private final class HoverMoveThrottle: @unchecked Sendable {
+        private let lock = NSLock()
+        private var lastDispatchedAt: CFAbsoluteTime = 0
+        private var hasPendingDispatch = false
+        private var hasTrailingPending = false
+        private let minInterval: CFAbsoluteTime = 0.016
+
+        enum ScheduleDecision {
+            case runNow
+            case scheduleTrailing(delay: TimeInterval)
+            case coalesced
+        }
+
+        func decideAsync() -> ScheduleDecision {
+            lock.lock()
+            defer { lock.unlock() }
+            let now = CFAbsoluteTimeGetCurrent()
+            let elapsed = now - lastDispatchedAt
+            if !hasPendingDispatch && elapsed >= minInterval {
+                hasPendingDispatch = true
+                lastDispatchedAt = now
+                return .runNow
+            }
+            if hasTrailingPending {
+                return .coalesced
+            }
+            hasTrailingPending = true
+            let delay = max(0.004, minInterval - elapsed)
+            return .scheduleTrailing(delay: delay)
+        }
+
+        func decideSynchronous() -> ScheduleDecision {
+            lock.lock()
+            defer { lock.unlock() }
+            let now = CFAbsoluteTimeGetCurrent()
+            let elapsed = now - lastDispatchedAt
+            if elapsed >= minInterval {
+                lastDispatchedAt = now
+                return .runNow
+            }
+            if hasTrailingPending {
+                return .coalesced
+            }
+            hasTrailingPending = true
+            let delay = max(0.004, minInterval - elapsed)
+            return .scheduleTrailing(delay: delay)
+        }
+
+        func markAsyncCompleted() {
+            lock.lock()
+            hasPendingDispatch = false
+            lastDispatchedAt = CFAbsoluteTimeGetCurrent()
+            lock.unlock()
+        }
+
+        func markTrailingFired() {
+            lock.lock()
+            hasTrailingPending = false
+            lastDispatchedAt = CFAbsoluteTimeGetCurrent()
+            lock.unlock()
+        }
+    }
+
+    private let hoverMoveThrottle = HoverMoveThrottle()
 
     private var globalClickMonitor: Any?
     private var localClickMonitor: Any?
@@ -87,17 +169,29 @@ final class NotchPanelController {
     private var screenParametersObserver: NSObjectProtocol?
     private var workspaceObserver: NSObjectProtocol?
     private var screensDidWakeObserver: NSObjectProtocol?
+    private var panelDidMoveObserver: NSObjectProtocol?
+    private var activeSpaceObserver: NSObjectProtocol?
+    private var activeApplicationObserver: NSObjectProtocol?
+    private var deferredRepositionTask: Task<Void, Never>?
     /// 轻量低频轮询鼠标所在屏幕（300ms + tolerance，比全局 mouseMoved 监听更省电且零抖动）。
     private var mouseScreenTimer: Timer?
+    /// 全屏应用状态低频兜底轮询（1.5s），捕获视频播放器/无 Space 切换的全屏进出。
+    private var fullscreenPoller: Timer?
 
     // MARK: Init
 
     init(store: PulseStore) {
         self.store = store
-        let metrics = NotchGeometry.metrics(for: NotchGeometry.preferredScreen())
+        let metrics = NotchGeometry.metrics(for: NotchGeometry.preferredScreen(mode: store.screenPlacementMode))
         self.metrics = metrics
+        let initialOffset = Self.recalculateHorizontalAvoidanceOffset(for: metrics)
+        self.horizontalAvoidanceOffset = initialOffset
 
-        let initialFrame = NotchGeometry.panelFrame(for: metrics, expanded: false)
+        let initialFrame = NotchGeometry.panelFrame(
+            for: metrics,
+            expanded: false,
+            horizontalOffset: initialOffset
+        )
         let panel = KeyablePanel(
             contentRect: initialFrame,
             styleMask: [.borderless, .nonactivatingPanel],
@@ -115,6 +209,7 @@ final class NotchPanelController {
         panel.isReleasedWhenClosed = false
         panel.ignoresMouseEvents = false
         panel.animationBehavior = .none
+        panel.title = "Vigil"
         panel.titleVisibility = .hidden
         panel.titlebarAppearsTransparent = true
         panel.acceptsMouseMovedEvents = true
@@ -122,17 +217,37 @@ final class NotchPanelController {
 
         let hosting = FirstMouseHostingView(rootView: Self.makeRootView(store: store, metrics: metrics))
         hosting.sizingOptions = []
-        hosting.interactiveHeightProvider = { [weak store] in
-            guard let store, store.isExpanded else { return nil }
-            return min(
-                max(store.desiredExpandedHeight, NotchGeometry.minExpandedHeight),
-                NotchGeometry.maxExpandedHeight
-            )
-        }
         hosting.autoresizingMask = [.width, .height]
         hosting.frame = CGRect(origin: .zero, size: initialFrame.size)
         panel.contentView = hosting
         self.hostingView = hosting
+
+        hosting.interactiveSizeProvider = { [weak self] in
+            guard let self else { return nil }
+            if self.store.isExpanded {
+                let clampedHeight = min(
+                    max(self.store.desiredExpandedHeight, NotchGeometry.minExpandedHeight),
+                    NotchGeometry.maxExpandedHeight
+                )
+                return CGSize(width: self.metrics.expandedSize.width, height: clampedHeight)
+            }
+            if self.store.visualPeek || self.store.completionPeek != nil {
+                return NotchGeometry.peekSize(for: self.metrics)
+            }
+            return nil
+        }
+
+        store.onScreenPlacementChanged = { [weak self] in
+            MainActor.assumeIsolated {
+                self?.reposition()
+            }
+        }
+    }
+
+    private var currentPresentation: PresentationState {
+        if store.isExpanded { return .expanded }
+        if store.completionPeek != nil { return .peeking }
+        return .collapsed
     }
 
     // MARK: Public-ish lifecycle
@@ -140,26 +255,48 @@ final class NotchPanelController {
     /// 上屏：先按当前 store 状态布局，再 orderFrontRegardless（不抢焦点）。
     func show() {
         isVisible = true
-        store.visualExpanded = store.isExpanded
-        observedExpanded = store.isExpanded
+        isHiddenForFullscreen = false
+        animationSettledWorkItem?.cancel()
+        animationSettledWorkItem = nil
+        animationGeneration &+= 1
+        store.isAnimatingExpansion = false
+        let presentation = currentPresentation
+        if presentation == .collapsed {
+            horizontalAvoidanceOffset = Self.recalculateHorizontalAvoidanceOffset(for: metrics)
+        }
+        store.visualExpanded = (presentation == .expanded)
+        store.visualPeek = (presentation == .peeking)
+        observedPresentation = presentation
         syncKeyWindowEligibility()
-        applyPanelFrame(expanded: store.isExpanded)
+        applyPanelFrame(for: presentation)
         if store.isExpanded {
             installOutsideClickMonitors()
         } else {
             removeOutsideClickMonitors()
         }
-        panel.orderFrontRegardless()
         startScreenObservation()
         startExpansionObservation()
         startHoverObservation()
+        syncFullscreenPollerState()
+        syncFullscreenVisibility()
+        if !isHiddenForFullscreen {
+            panel.orderFrontRegardless()
+        }
     }
 
     /// 下屏并释放所有监听，避免残留全局事件 monitor。
     func hide() {
         isVisible = false
+        isHiddenForFullscreen = false
+        deferredRepositionTask?.cancel()
+        deferredRepositionTask = nil
         collapseWindowTask?.cancel()
         collapseWindowTask = nil
+        animationSettledWorkItem?.cancel()
+        animationSettledWorkItem = nil
+        animationGeneration &+= 1
+        store.isAnimatingExpansion = false
+        store.visualPeek = false
         hoverExpandTask?.cancel()
         hoverExpandTask = nil
         hoverCollapseTask?.cancel()
@@ -174,60 +311,120 @@ final class NotchPanelController {
 
     /// 菜单栏「重新定位到当前屏幕」：重算刘海几何 + 重建 rootView + 立刻贴顶。
     func reposition() {
-        metrics = NotchGeometry.metrics(for: NotchGeometry.preferredScreen())
-        hostingView.rootView = Self.makeRootView(store: store, metrics: metrics)
-        store.visualExpanded = store.isExpanded
-        observedExpanded = store.isExpanded
+        deferredRepositionTask?.cancel()
+        deferredRepositionTask = nil
+        animationSettledWorkItem?.cancel()
+        animationSettledWorkItem = nil
+        animationGeneration &+= 1
+        store.isAnimatingExpansion = false
+
+        let previousScreenFrame = metrics.screenFrame
+        let nextMetrics = NotchGeometry.metrics(for: NotchGeometry.preferredScreen(mode: store.screenPlacementMode))
+        metrics = nextMetrics
+
+        let presentation = currentPresentation
+        if presentation == .collapsed
+            || nextMetrics.screenFrame != previousScreenFrame
+            || nextMetrics.hasPhysicalNotch
+            || !VigilWindowPreferenceKeys.isMenuBarIconAvoidanceEnabled() {
+            horizontalAvoidanceOffset = Self.recalculateHorizontalAvoidanceOffset(for: nextMetrics)
+        }
+
+        hostingView.rootView = Self.makeRootView(store: store, metrics: nextMetrics)
+        store.visualExpanded = (presentation == .expanded)
+        store.visualPeek = (presentation == .peeking)
+        observedPresentation = presentation
         syncKeyWindowEligibility()
-        applyPanelFrame(expanded: store.isExpanded)
+        applyPanelFrame(for: presentation)
         if store.isExpanded {
             installOutsideClickMonitors()
         }
         if isVisible {
-            panel.orderFrontRegardless()
+            syncFullscreenPollerState()
+            syncFullscreenVisibility()
+            if !isHiddenForFullscreen {
+                panel.orderFrontRegardless()
+            }
         }
+    }
+
+    /// 供设置页切换「全屏自动隐藏」或「外接屏菜单栏图标避让」后立即刷新窗口布局与可见性。
+    func refreshWindowPreferences() {
+        reposition()
     }
 
     // MARK: Layout sync
 
-    /// 窗口尺寸静默切换（`animate: false`）：所有看得见的形变都由 SwiftUI 完成，
-    /// AppKit 只负责在展开/收起切换时一次性摆好画布尺寸。
-    /// 展开态恒用 `NotchGeometry.maxExpandedHeight` 固定透明画布高度，切 Tab / 展开折叠
-    /// 绝不触发 `panel.setFrame`，岛体下方透明区域由 `FirstMouseHostingView.hitTest` 穿透。
-    /// 收起态严格贴合刘海尺寸，绝不向岛外扩展任何横幅高度。
-    private func applyPanelFrame(expanded: Bool) {
-        let targetFrame = NotchGeometry.panelFrame(
-            for: metrics,
-            expanded: expanded,
-            expandedHeight: expanded ? NotchGeometry.maxExpandedHeight : nil,
-            alertBannerVisible: false
-        )
-        guard panel.frame != targetFrame else { return }
-        panel.setFrame(targetFrame, display: true, animate: false)
+    private func targetPanelFrame(for presentation: PresentationState) -> CGRect {
+        switch presentation {
+        case .expanded:
+            return NotchGeometry.panelFrame(
+                for: metrics,
+                expanded: true,
+                expandedHeight: NotchGeometry.maxExpandedHeight,
+                alertBannerVisible: false,
+                horizontalOffset: horizontalAvoidanceOffset
+            )
+        case .peeking:
+            return NotchGeometry.peekPanelFrame(
+                for: metrics,
+                horizontalOffset: horizontalAvoidanceOffset
+            )
+        case .collapsed:
+            return NotchGeometry.panelFrame(
+                for: metrics,
+                expanded: false,
+                expandedHeight: nil,
+                alertBannerVisible: false,
+                horizontalOffset: horizontalAvoidanceOffset
+            )
+        }
     }
 
-    /// 两阶段「水滴下拉 / 回弹收起」编排。
-    ///
-    /// 展开：① 取消挂起的缩窗 → ② 立即把窗口撑到「最大展开画布 + 阴影呼吸区」（此刻 visualExpanded
-    /// 仍为 false，NotchRootView 顶对齐居中绘制 collapsedSize，屏幕上岛体一像素不跳）
-    /// → ③ 挂外部点击监听 → ④ 下一帧把 visualExpanded 置 true，触发水滴弹性下滴。
-    ///
-    /// 收起：① 撤监听 → ② 立即把 visualExpanded 置 false，岛体向上平滑弹回折叠尺寸
-    /// → ③ 延迟 340ms 等弹簧完全落稳，确认状态未翻转后，再把窗口静默缩回折叠尺寸。
-    private func handleExpansionChange(expanded: Bool) {
+    /// 窗口尺寸静默切换（`animate: false`）：所有看得见的形变都由 SwiftUI 完成，
+    /// AppKit 只负责在折叠 / 微展 / 展开切换时一次性摆好画布尺寸。
+    private func applyPanelFrame(for presentation: PresentationState) {
+        let targetFrame = targetPanelFrame(for: presentation)
+        let displayNow = (presentation == .collapsed)
+        guard panel.frame != targetFrame else { return }
+        isApplyingProgrammaticFrame = true
+        panel.setFrame(targetFrame, display: displayNow, animate: false)
+        isApplyingProgrammaticFrame = false
+    }
+
+    /// 两阶段「水滴下拉 / 完成微展 / 回弹收起」编排。
+    private func handlePresentationChange(from previous: PresentationState?, to next: PresentationState) {
         hoverExpandTask?.cancel()
         hoverExpandTask = nil
         hoverCollapseTask?.cancel()
         hoverCollapseTask = nil
         syncKeyWindowEligibility()
 
-        if expanded {
+        switch next {
+        case .expanded:
+            animationSettledWorkItem?.cancel()
+            animationSettledWorkItem = nil
+            animationGeneration &+= 1
+            let gen = animationGeneration
+            store.isAnimatingExpansion = true
+
+            let settledItem = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.animationGeneration == gen else { return }
+                    self.store.isAnimatingExpansion = false
+                    self.animationSettledWorkItem = nil
+                }
+            }
+            animationSettledWorkItem = settledItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.44, execute: settledItem)
+
             suppressHoverExpandUntilExit = false
             collapseWindowTask?.cancel()
             collapseWindowTask = nil
+            store.visualPeek = false
 
             installOutsideClickMonitors()
-            applyPanelFrame(expanded: true)
+            applyPanelFrame(for: .expanded)
 
             // 下一帧再开动画：先让窗口尺寸落地，避免 resize 与弹簧在同一帧内互相抢帧。
             DispatchQueue.main.async { [weak self] in
@@ -236,23 +433,70 @@ final class NotchPanelController {
                     self.store.visualExpanded = true
                 }
             }
-        } else {
-            if NotchGeometry.collapsedHitRect(
-                for: metrics,
-                alertBannerVisible: false
-            ).contains(NSEvent.mouseLocation) {
-                suppressHoverExpandUntilExit = true
-            }
+
+        case .peeking:
+            animationSettledWorkItem?.cancel()
+            animationSettledWorkItem = nil
+            animationGeneration &+= 1
+            store.isAnimatingExpansion = false
             removeOutsideClickMonitors()
             store.visualExpanded = false
+            collapseWindowTask?.cancel()
+            collapseWindowTask = nil
 
+            applyPanelFrame(for: .peeking)
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self,
+                          !self.store.isExpanded,
+                          self.store.completionPeek != nil else { return }
+                    self.store.visualPeek = true
+                }
+            }
+
+        case .collapsed:
+            let wasExpanded = (previous == .expanded) || store.visualExpanded
+            removeOutsideClickMonitors()
+            store.visualExpanded = false
+            store.visualPeek = false
+
+            if wasExpanded {
+                animationSettledWorkItem?.cancel()
+                animationSettledWorkItem = nil
+                animationGeneration &+= 1
+                let gen = animationGeneration
+                store.isAnimatingExpansion = true
+
+                let settledItem = DispatchWorkItem { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, self.animationGeneration == gen else { return }
+                        self.store.isAnimatingExpansion = false
+                        self.animationSettledWorkItem = nil
+                    }
+                }
+                animationSettledWorkItem = settledItem
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.32, execute: settledItem)
+
+                if NotchGeometry.collapsedHitRect(
+                    for: metrics,
+                    alertBannerVisible: false,
+                    horizontalOffset: horizontalAvoidanceOffset
+                ).contains(NSEvent.mouseLocation) {
+                    suppressHoverExpandUntilExit = true
+                }
+            }
+
+            let shrinkDelayNs: UInt64 = wasExpanded ? 320_000_000 : 280_000_000
             collapseWindowTask?.cancel()
             collapseWindowTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 340_000_000)
+                try? await Task.sleep(nanoseconds: shrinkDelayNs)
                 guard !Task.isCancelled, let self else { return }
-                // 期间用户可能又点开：状态已翻转就什么都不做，把缩窗机会留给下一次收起。
-                guard !self.store.isExpanded, !self.store.visualExpanded else { return }
-                self.applyPanelFrame(expanded: false)
+                guard !self.store.isExpanded,
+                      !self.store.visualExpanded,
+                      self.store.completionPeek == nil,
+                      !self.store.visualPeek else { return }
+                self.horizontalAvoidanceOffset = Self.recalculateHorizontalAvoidanceOffset(for: self.metrics)
+                self.applyPanelFrame(for: .collapsed)
                 self.collapseWindowTask = nil
             }
         }
@@ -298,18 +542,21 @@ final class NotchPanelController {
         guard isWatchingExpansion else { return }
         withObservationTracking {
             _ = self.store.isExpanded
+            _ = self.store.completionPeek != nil
             _ = self.store.pendingInteractions.isEmpty
         } onChange: { [weak self] in
             Task { @MainActor in
                 guard let self, self.isWatchingExpansion else { return }
-                let expanded = self.store.isExpanded
+                let nextPresentation = self.currentPresentation
 
                 self.syncKeyWindowEligibility()
-                if expanded != self.observedExpanded {
-                    self.observedExpanded = expanded
+                if nextPresentation != self.observedPresentation {
+                    let previous = self.observedPresentation
+                    self.observedPresentation = nextPresentation
                     // 尺寸切换分两阶段编排：窗口先落地，SwiftUI 水滴形变随后跟上。
-                    self.handleExpansionChange(expanded: expanded)
+                    self.handlePresentationChange(from: previous, to: nextPresentation)
                 }
+                self.syncFullscreenVisibility()
                 self.observeExpansionChanges()
             }
         }
@@ -325,7 +572,10 @@ final class NotchPanelController {
             matching: [.leftMouseDown, .rightMouseDown]
         ) { [weak self] _ in
             Task { @MainActor in
-                guard let self, self.store.isExpanded, !self.store.isPinned else { return }
+                guard let self,
+                      self.store.isExpanded,
+                      !self.store.isPinned,
+                      !self.store.isWithinAutoExpandGracePeriod else { return }
                 self.store.setExpanded(false)
             }
         }
@@ -360,12 +610,28 @@ final class NotchPanelController {
     // MARK: Hover-to-expand & leave-to-collapse
 
     private func startHoverObservation() {
+        let throttle = hoverMoveThrottle
         if globalMouseMoveMonitor == nil {
             globalMouseMoveMonitor = NSEvent.addGlobalMonitorForEvents(
                 matching: [.mouseMoved, .leftMouseDragged]
             ) { [weak self] _ in
-                Task { @MainActor in
-                    self?.evaluateHoverAt(NSEvent.mouseLocation)
+                switch throttle.decideAsync() {
+                case .runNow:
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            defer { throttle.markAsyncCompleted() }
+                            self?.evaluateHoverAt(NSEvent.mouseLocation)
+                        }
+                    }
+                case let .scheduleTrailing(delay):
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                        MainActor.assumeIsolated {
+                            defer { throttle.markTrailingFired() }
+                            self?.evaluateHoverAt(NSEvent.mouseLocation)
+                        }
+                    }
+                case .coalesced:
+                    break
                 }
             }
         }
@@ -375,8 +641,20 @@ final class NotchPanelController {
                 matching: [.mouseMoved, .leftMouseDragged]
             ) { [weak self] event in
                 guard let self else { return event }
-                MainActor.assumeIsolated {
-                    self.evaluateHoverAt(NSEvent.mouseLocation)
+                switch throttle.decideSynchronous() {
+                case .runNow:
+                    MainActor.assumeIsolated {
+                        self.evaluateHoverAt(NSEvent.mouseLocation)
+                    }
+                case let .scheduleTrailing(delay):
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                        MainActor.assumeIsolated {
+                            defer { throttle.markTrailingFired() }
+                            self?.evaluateHoverAt(NSEvent.mouseLocation)
+                        }
+                    }
+                case .coalesced:
+                    break
                 }
                 return event
             }
@@ -397,22 +675,34 @@ final class NotchPanelController {
     private func shouldHoldExpanded() -> Bool {
         if store.isPinned { return true }
         if !store.pendingInteractions.isEmpty { return true }
+        if store.shouldHoldForAutoExpandedAttention { return true }
         if NSEvent.pressedMouseButtons != 0 { return true }
         if panel.isKeyWindow && panel.firstResponder is NSTextView { return true }
         return false
     }
 
     private func evaluateHoverAt(_ mouseLocation: CGPoint) {
-        guard isVisible else { return }
+        guard isVisible, !isHiddenForFullscreen else { return }
 
         if !store.isExpanded {
             hoverCollapseTask?.cancel()
             hoverCollapseTask = nil
 
-            let inCollapsed = NotchGeometry.collapsedHitRect(
-                for: metrics,
-                alertBannerVisible: false
-            ).contains(mouseLocation)
+            guard store.hoverToExpandEnabled else {
+                hoverExpandTask?.cancel()
+                hoverExpandTask = nil
+                return
+            }
+
+            let isPeeking = store.visualPeek || store.completionPeek != nil
+            let hitRect = isPeeking
+                ? NotchGeometry.peekHitRect(for: metrics, horizontalOffset: horizontalAvoidanceOffset)
+                : NotchGeometry.collapsedHitRect(
+                    for: metrics,
+                    alertBannerVisible: false,
+                    horizontalOffset: horizontalAvoidanceOffset
+                )
+            let inCollapsed = hitRect.contains(mouseLocation)
 
             guard inCollapsed else {
                 suppressHoverExpandUntilExit = false
@@ -424,19 +714,31 @@ final class NotchPanelController {
             guard !suppressHoverExpandUntilExit, NSEvent.pressedMouseButtons == 0 else { return }
 
             if hoverExpandTask == nil {
+                let delayNs = store.hoverExpandDelayPreset.nanoseconds
                 hoverExpandTask = Task { @MainActor [weak self] in
-                    try? await Task.sleep(nanoseconds: Self.hoverExpandDelayNs)
+                    try? await Task.sleep(nanoseconds: delayNs)
                     guard !Task.isCancelled, let self else { return }
                     self.hoverExpandTask = nil
+                    let stillPeeking = self.store.visualPeek || self.store.completionPeek != nil
+                    let currentHitRect = stillPeeking
+                        ? NotchGeometry.peekHitRect(for: self.metrics, horizontalOffset: self.horizontalAvoidanceOffset)
+                        : NotchGeometry.collapsedHitRect(
+                            for: self.metrics,
+                            alertBannerVisible: false,
+                            horizontalOffset: self.horizontalAvoidanceOffset
+                        )
                     guard self.isVisible,
+                          !self.isHiddenForFullscreen,
                           !self.store.isExpanded,
+                          self.store.hoverToExpandEnabled,
                           !self.suppressHoverExpandUntilExit,
                           NSEvent.pressedMouseButtons == 0,
-                          NotchGeometry.collapsedHitRect(
-                              for: self.metrics,
-                              alertBannerVisible: false
-                          ).contains(NSEvent.mouseLocation) else { return }
-                    self.store.setExpanded(true)
+                          currentHitRect.contains(NSEvent.mouseLocation) else { return }
+                    if self.store.completionPeek != nil {
+                        self.store.activateCompletionPeek()
+                    } else {
+                        self.store.setExpanded(true)
+                    }
                 }
             }
         } else {
@@ -449,28 +751,45 @@ final class NotchPanelController {
                 return
             }
 
-            let inExpanded = NotchGeometry.expandedHoverRect(
+            let hoverRect = NotchGeometry.expandedHoverRect(
                 for: metrics,
-                expandedHeight: store.desiredExpandedHeight
-            ).contains(mouseLocation)
+                expandedHeight: store.desiredExpandedHeight,
+                cushion: Self.expandedHoverCushion,
+                horizontalOffset: horizontalAvoidanceOffset
+            )
 
-            if inExpanded {
+            if hoverRect.contains(mouseLocation) {
                 hoverCollapseTask?.cancel()
                 hoverCollapseTask = nil
                 return
             }
 
+            // 计算光标超出容差框的距离：果断离岛（≥24pt）0ms 立即收起，紧贴边缘仅 90ms 轻防抖。
+            let dx = max(hoverRect.minX - mouseLocation.x, mouseLocation.x - hoverRect.maxX, 0)
+            let dy = max(hoverRect.minY - mouseLocation.y, mouseLocation.y - hoverRect.maxY, 0)
+            let outsideDistance = max(dx, dy)
+
+            if outsideDistance >= Self.decisiveExitDistancePt {
+                hoverCollapseTask?.cancel()
+                hoverCollapseTask = nil
+                store.setExpanded(false)
+                return
+            }
+
             if hoverCollapseTask == nil {
                 hoverCollapseTask = Task { @MainActor [weak self] in
-                    try? await Task.sleep(nanoseconds: Self.hoverCollapseDelayNs)
+                    try? await Task.sleep(nanoseconds: Self.edgeHoverCollapseDelayNs)
                     guard !Task.isCancelled, let self else { return }
                     self.hoverCollapseTask = nil
                     guard self.isVisible,
+                          !self.isHiddenForFullscreen,
                           self.store.isExpanded,
                           !self.shouldHoldExpanded(),
                           !NotchGeometry.expandedHoverRect(
                               for: self.metrics,
-                              expandedHeight: self.store.desiredExpandedHeight
+                              expandedHeight: self.store.desiredExpandedHeight,
+                              cushion: Self.expandedHoverCushion,
+                              horizontalOffset: self.horizontalAvoidanceOffset
                           ).contains(NSEvent.mouseLocation) else { return }
                     self.store.setExpanded(false)
                 }
@@ -490,7 +809,17 @@ final class NotchPanelController {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                self?.reposition()
+                self?.scheduleScreenParameterReposition()
+            }
+        }
+
+        panelDidMoveObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didMoveNotification,
+            object: panel,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handlePanelDidMove()
             }
         }
 
@@ -515,10 +844,32 @@ final class NotchPanelController {
             }
         }
 
+        activeSpaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleWorkspaceOrSpaceChange()
+            }
+        }
+
+        activeApplicationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleWorkspaceOrSpaceChange()
+            }
+        }
+
         if mouseScreenTimer == nil {
             let timer = Timer(timeInterval: 0.3, repeats: true) { [weak self] _ in
                 Task { @MainActor in
-                    self?.followMouseScreenIfNeeded()
+                    if self?.store.screenPlacementMode == .followMouse {
+                        self?.followMouseScreenIfNeeded()
+                    }
                     self?.evaluateHoverAt(NSEvent.mouseLocation)
                 }
             }
@@ -526,12 +877,20 @@ final class NotchPanelController {
             RunLoop.main.add(timer, forMode: .common)
             mouseScreenTimer = timer
         }
+
+        syncFullscreenPollerState()
     }
 
     private func stopScreenObservation() {
+        deferredRepositionTask?.cancel()
+        deferredRepositionTask = nil
         if let screenParametersObserver {
             NotificationCenter.default.removeObserver(screenParametersObserver)
             self.screenParametersObserver = nil
+        }
+        if let panelDidMoveObserver {
+            NotificationCenter.default.removeObserver(panelDidMoveObserver)
+            self.panelDidMoveObserver = nil
         }
         if let workspaceObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver)
@@ -541,13 +900,147 @@ final class NotchPanelController {
             NSWorkspace.shared.notificationCenter.removeObserver(screensDidWakeObserver)
             self.screensDidWakeObserver = nil
         }
+        if let activeSpaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(activeSpaceObserver)
+            self.activeSpaceObserver = nil
+        }
+        if let activeApplicationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(activeApplicationObserver)
+            self.activeApplicationObserver = nil
+        }
         mouseScreenTimer?.invalidate()
         mouseScreenTimer = nil
+        fullscreenPoller?.invalidate()
+        fullscreenPoller = nil
+    }
+
+    /// macOS 切外接屏或改分辨率时常延迟更新 `NSScreen.frame`，除立即定位外再挂 500ms 可取消二次防漂移。
+    private func scheduleScreenParameterReposition() {
+        reposition()
+        deferredRepositionTask?.cancel()
+        deferredRepositionTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled, let self, self.isVisible else { return }
+            self.reposition()
+        }
+    }
+
+    /// 非程序主动 `setFrame` 期间若窗口顶边偏离目标 `maxY` 超过 1.5pt，立即拉回刘海顶边。
+    private func handlePanelDidMove() {
+        guard isVisible, !isHiddenForFullscreen, !isApplyingProgrammaticFrame else { return }
+        let presentation = currentPresentation
+        let expectedFrame = targetPanelFrame(for: presentation)
+        guard abs(panel.frame.maxY - expectedFrame.maxY) > 1.5 else { return }
+        isApplyingProgrammaticFrame = true
+        panel.setFrame(expectedFrame, display: presentation == .collapsed, animate: false)
+        isApplyingProgrammaticFrame = false
+    }
+
+    private func handleWorkspaceOrSpaceChange() {
+        guard isVisible else { return }
+        if currentPresentation == .collapsed && !metrics.hasPhysicalNotch {
+            let nextOffset = Self.recalculateHorizontalAvoidanceOffset(for: metrics)
+            if abs(nextOffset - horizontalAvoidanceOffset) > 0.5 {
+                horizontalAvoidanceOffset = nextOffset
+                applyPanelFrame(for: .collapsed)
+            }
+        }
+        syncFullscreenVisibility()
+    }
+
+    private func syncFullscreenPollerState() {
+        let shouldPoll = isVisible && VigilWindowPreferenceKeys.isHideInFullscreenEnabled()
+        if shouldPoll {
+            guard fullscreenPoller == nil else { return }
+            let timer = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
+                Task { @MainActor in
+                    self?.syncFullscreenVisibility()
+                }
+            }
+            timer.tolerance = 0.3
+            RunLoop.main.add(timer, forMode: .common)
+            fullscreenPoller = timer
+        } else {
+            fullscreenPoller?.invalidate()
+            fullscreenPoller = nil
+        }
+    }
+
+    private func syncFullscreenVisibility() {
+        guard isVisible else { return }
+
+        guard VigilWindowPreferenceKeys.isHideInFullscreenEnabled() else {
+            if isHiddenForFullscreen {
+                isHiddenForFullscreen = false
+                panel.orderFrontRegardless()
+            }
+            return
+        }
+
+        // 已展开或存在待处理审批/问答时，保持可见并立即唤醒。
+        if store.isExpanded || !store.pendingInteractions.isEmpty {
+            if isHiddenForFullscreen {
+                isHiddenForFullscreen = false
+                panel.orderFrontRegardless()
+            }
+            return
+        }
+
+        guard let targetScreen = Self.screen(for: metrics) else { return }
+        let ownPid = ProcessInfo.processInfo.processIdentifier
+        let fullscreenActive = FullscreenAppDetector.isFullscreenActive(
+            on: targetScreen,
+            excludingPid: ownPid
+        )
+
+        if fullscreenActive {
+            if !isHiddenForFullscreen {
+                isHiddenForFullscreen = true
+                hoverExpandTask?.cancel()
+                hoverExpandTask = nil
+                hoverCollapseTask?.cancel()
+                hoverCollapseTask = nil
+                panel.orderOut(nil)
+            }
+        } else if isHiddenForFullscreen {
+            isHiddenForFullscreen = false
+            panel.orderFrontRegardless()
+        }
+    }
+
+    private static func screen(for metrics: NotchMetrics) -> NSScreen? {
+        NSScreen.screens.first { screen in
+            abs(screen.frame.minX - metrics.screenFrame.minX) < 1
+                && abs(screen.frame.minY - metrics.screenFrame.minY) < 1
+                && abs(screen.frame.width - metrics.screenFrame.width) < 1
+                && abs(screen.frame.height - metrics.screenFrame.height) < 1
+        }
+    }
+
+    private static func recalculateHorizontalAvoidanceOffset(for metrics: NotchMetrics) -> CGFloat {
+        guard !metrics.hasPhysicalNotch,
+              VigilWindowPreferenceKeys.isMenuBarIconAvoidanceEnabled(),
+              let targetScreen = screen(for: metrics) else {
+            return 0
+        }
+        let pillWidth = metrics.collapsedSize.width
+        let centeredOriginX = metrics.screenFrame.midX - pillWidth / 2
+        let intervals = MenuBarIconAvoidance.queryMenuBarIconIntervals(
+            on: targetScreen,
+            excludingPid: ProcessInfo.processInfo.processIdentifier
+        )
+        return MenuBarIconAvoidance.computeHorizontalShift(
+            screenFrame: metrics.screenFrame,
+            centeredOriginX: centeredOriginX,
+            pillWidth: pillWidth,
+            iconIntervals: intervals
+        )
     }
 
     /// 多屏场景下让折叠态灵动岛自动跟随鼠标切到当前工作屏。
     /// 展开态保持留在当前屏幕不动，避免用户钉住看卡片或移鼠标对照代码时抽屉被突然扯走。
     private func followMouseScreenIfNeeded() {
+        guard store.screenPlacementMode == .followMouse else { return }
         guard isVisible, !store.isExpanded, !store.visualExpanded else { return }
         guard NSScreen.screens.count > 1 else { return }
         guard let targetScreen = NotchGeometry.screenContainingMouse() else { return }
@@ -555,8 +1048,12 @@ final class NotchPanelController {
         guard nextMetrics != metrics else { return }
 
         metrics = nextMetrics
+        horizontalAvoidanceOffset = Self.recalculateHorizontalAvoidanceOffset(for: nextMetrics)
         hostingView.rootView = Self.makeRootView(store: store, metrics: nextMetrics)
-        applyPanelFrame(expanded: false)
-        panel.orderFrontRegardless()
+        applyPanelFrame(for: currentPresentation)
+        syncFullscreenVisibility()
+        if !isHiddenForFullscreen {
+            panel.orderFrontRegardless()
+        }
     }
 }

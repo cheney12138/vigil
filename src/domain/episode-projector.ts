@@ -1,4 +1,5 @@
 import { classifyAction } from './action-classifier.js';
+import { isVerificationOutputFeature } from './code-change-analyzer.js';
 import type {
   ActionCategory,
   Episode,
@@ -265,7 +266,16 @@ export class EpisodeProjector {
         }
         const record = this.callIndex.get(event.callId);
         if (record !== undefined) {
-          if (record.category === 'verify') {
+          const promotedFromProbe =
+            record.category === 'probe' &&
+            !event.isError &&
+            isVerificationOutputFeature(event.outputSummary);
+          const effectiveCategory = promotedFromProbe ? 'verify' : record.category;
+          if (promotedFromProbe) {
+            this.totalVerifies += 1;
+            this.probeCount = Math.max(0, this.probeCount - 1);
+          }
+          if (effectiveCategory === 'verify') {
             if (event.isError) {
               this.verifyFailCount += 1;
               this.pendingRecover = true;
@@ -277,7 +287,10 @@ export class EpisodeProjector {
           }
           if (record.episode === this.current) {
             record.episode.factIds.push(event.id);
-            if (record.category === 'verify') {
+            if (promotedFromProbe) {
+              record.episode.probeCount = Math.max(0, record.episode.probeCount - 1);
+            }
+            if (effectiveCategory === 'verify') {
               if (event.isError) {
                 record.episode.verifyFailCount += 1;
               } else {
@@ -291,21 +304,26 @@ export class EpisodeProjector {
             if (closedIdx >= 0) {
               const prev = this.closed[closedIdx]!;
               const nextPass =
-                record.category === 'verify' && !event.isError
+                effectiveCategory === 'verify' && !event.isError
                   ? prev.verifyPassCount + 1
                   : prev.verifyPassCount;
               const nextFail =
-                record.category === 'verify' && event.isError
+                effectiveCategory === 'verify' && event.isError
                   ? prev.verifyFailCount + 1
                   : prev.verifyFailCount;
+              const nextProbe = promotedFromProbe
+                ? Math.max(0, prev.probeCount - 1)
+                : prev.probeCount;
               record.episode.factIds.push(event.id);
               record.episode.verifyPassCount = nextPass;
               record.episode.verifyFailCount = nextFail;
+              record.episode.probeCount = nextProbe;
               this.closed[closedIdx] = {
                 ...prev,
                 factIds: [...prev.factIds, event.id],
                 verifyPassCount: nextPass,
                 verifyFailCount: nextFail,
+                probeCount: nextProbe,
                 evidenceLevel: computeEvidenceLevel(record.episode),
               };
             }

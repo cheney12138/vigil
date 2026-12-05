@@ -8,6 +8,45 @@ export interface StopAttributionInput {
 const MAX_ERROR_MESSAGE_CHARS = 120;
 const MIN_MEANINGFUL_THINKING_CHARS = 5;
 
+const NON_RETRYABLE_ERROR_PATTERN =
+  /\b(?:401|403|unauthenticated|authentication\s+expired|invalid\s+api\s+key|permission[_ ]denied|invalid[_ ]argument|context[ _-]length|prompt\s+is\s+too\s+long|maximum\s+context|billing|insufficient[ _](?:quota|balance|funds)|quota\s+exceeded\s+for\s+quota)\b/iu;
+
+const TRANSIENT_RETRYABLE_ERROR_PATTERN =
+  /\b(?:eof|unexpected\s+eof|connection\s+reset|broken\s+pipe|econnreset|etimedout|econnrefused|ehostunreach|enetunreach|enotfound|socket\s+hang\s+up|network\s+error|fetch\s+failed|stream\s+(?:reading\s+)?error|rst_stream|goaway|deadline[_ ]exceeded|unavailable|internal\s+error|overloaded|temporarily\s+unavailable|remote\s+agents\s+are\s+busy|rate\s+limit|too\s+many\s+requests|429|500|502|503|504|api\s+error\s*\(attempt)\b/iu;
+
+const NETWORK_DISCONNECT_ERROR_PATTERN =
+  /\b(?:eof|unexpected\s+eof|connection\s+reset|broken\s+pipe|econnreset|etimedout|econnrefused|ehostunreach|enetunreach|enotfound|socket\s+hang\s+up|network|fetch\s+failed|stream\s+(?:reading\s+)?error|rst_stream|goaway|deadline[_ ]exceeded|unavailable|502|503|504)\b/iu;
+
+/** Returns true when an error message indicates a transient error suitable for automatic retry. */
+export function isTransientRetryableError(rawError: string | undefined): boolean {
+  if (rawError === undefined) {
+    return false;
+  }
+  const trimmed = rawError.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  if (NON_RETRYABLE_ERROR_PATTERN.test(trimmed)) {
+    return false;
+  }
+  return TRANSIENT_RETRYABLE_ERROR_PATTERN.test(trimmed);
+}
+
+/** Returns true when an error message indicates a network or stream disconnect rather than a permanent auth/request error. */
+export function isNetworkDisconnectError(rawError: string | undefined): boolean {
+  if (rawError === undefined) {
+    return false;
+  }
+  const trimmed = rawError.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  if (NON_RETRYABLE_ERROR_PATTERN.test(trimmed)) {
+    return false;
+  }
+  return NETWORK_DISCONNECT_ERROR_PATTERN.test(trimmed);
+}
+
 function shortModelName(model: string | undefined): string | undefined {
   if (model === undefined) {
     return undefined;
@@ -128,7 +167,13 @@ export function evaluateStopAttribution(
   }
 
   for (let index = lastNoteIndex + 1; index < input.facts.length; index += 1) {
-    if (input.facts[index]?.kind === 'action_started') {
+    const kind = input.facts[index]?.kind;
+    if (
+      kind === 'action_started' ||
+      kind === 'action_finished' ||
+      kind === 'plan_updated' ||
+      kind === 'user_prompt'
+    ) {
       return undefined;
     }
   }
@@ -140,23 +185,34 @@ export function evaluateStopAttribution(
 
   if (stopReason === 'error') {
     const cleanErr = unwrapErrorMessage(lastNote.errorMessage);
+    const rawErrorForClassify = cleanErr ?? lastNote.errorMessage;
+    const retryable = isTransientRetryableError(rawErrorForClassify);
+    const isNet = isNetworkDisconnectError(rawErrorForClassify);
     const modelLabel = shortModelName(lastNote.model);
     const modelParen = modelLabel !== undefined ? `（${modelLabel}）` : '';
-    const reason =
-      cleanErr !== undefined
+    const label = isNet ? '网络波动中断' : 'LLM 接口报错';
+    const reason = isNet
+      ? cleanErr !== undefined
+        ? `网络或流连接中断${modelParen}：${cleanErr}`
+        : `网络或流连接中断${modelParen}`
+      : cleanErr !== undefined
         ? `LLM 接口报错${modelParen}：${cleanErr}`
         : `LLM 接口返回错误导致中断${modelParen}`;
-    const resumePrompt =
-      cleanErr !== undefined
+    const resumePrompt = isNet
+      ? cleanErr !== undefined
+        ? `刚才网络或流连接中断（${cleanErr}），请从刚才停下的位置继续。`
+        : '刚才网络或流连接中断，请从刚才停下的位置继续。'
+      : cleanErr !== undefined
         ? `刚才 LLM 接口报错（${cleanErr}）导致中断，请从刚才停下的位置继续。`
         : '刚才 LLM 接口报错导致中断，请从刚才停下的位置继续。';
     return {
       kind: 'llm_api_error',
       blame: 'llm',
       severity: 'red',
-      label: 'LLM 接口报错',
+      label,
       reason,
       resumePrompt,
+      retryable,
       ...baseAttributionFields(lastNote, cleanErr),
     };
   }

@@ -33,19 +33,27 @@ public final class AppTraceRecorder: Sendable {
     private let logFileURL: URL
     private let rotatedLogFileURL: URL
     private let pid: Int32
+    private let suppressWrites: Bool
+
+    private static var isRunningUnderXCTest: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            || NSClassFromString("XCTestCase") != nil
+    }
 
     public init(directoryURL: URL? = nil) {
         let resolvedDir = directoryURL
             ?? FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent("Library/Logs/AgentPulse", isDirectory: true)
+                .appendingPathComponent("Library/Logs/Vigil", isDirectory: true)
         self.directoryURL = resolvedDir
         self.logFileURL = resolvedDir.appendingPathComponent("app-trace.jsonl", isDirectory: false)
         self.rotatedLogFileURL = resolvedDir.appendingPathComponent("app-trace.1.jsonl", isDirectory: false)
         self.pid = ProcessInfo.processInfo.processIdentifier
+        self.suppressWrites = (directoryURL == nil) && Self.isRunningUnderXCTest
     }
 
     /// 异步记录一条 Trace 事件（线程安全，可从任意 Actor/线程调用）。
     public func record(_ event: String, data: [String: String] = [:]) {
+        guard !suppressWrites else { return }
         let now = Date()
         let ts = Int64(now.timeIntervalSince1970 * 1000)
         let iso = now.ISO8601Format(Date.ISO8601FormatStyle(includingFractionalSeconds: true))

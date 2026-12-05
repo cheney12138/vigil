@@ -1,5 +1,5 @@
 import { symlinkSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import type { Server, Socket } from 'node:net';
 import os from 'node:os';
@@ -7,15 +7,21 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import type { AgentPulsePolicy } from '@agentpulse/policy';
+
 import {
+  HOOK_MATCHER,
+  buildHookCommand,
   defaultCliDistPath,
   extractQuestions,
   formatAnswersReason,
   handleAgyPreToolUse,
   installAgyHook,
+  isAgyHookInstalled,
   isDangerousCommand,
   sendInteractionRequest,
 } from '../src/app/agy-hook.js';
+import { buildVigilHookCommand, parseJsoncObject } from '../src/app/config-file-editor.js';
 import type {
   InteractionQuestionItem,
   InteractionRequest,
@@ -143,6 +149,26 @@ function questionPayload(questions: unknown): unknown {
   return { toolCall: { name: 'ask_question', args: { questions } } };
 }
 
+const CONFIRM_POLICY: AgentPulsePolicy = {
+  version: 1,
+  commandGuards: [
+    {
+      id: 'guard-danger',
+      pattern: '\\b(?:rm\\s+-rf|sudo|git\\s+push|mkfs|kill\\s+-9)\\b',
+      action: 'confirm',
+      reason: '高危终端命令需要门禁确认',
+    },
+    {
+      id: 'block-pkill-9',
+      pattern: '\\bpkill\\s+-9\\b',
+      action: 'deny',
+      reason: '禁止使用 pkill -9',
+    },
+  ],
+  codeRules: [],
+  deliveryContracts: [],
+};
+
 // ============================================================================
 // 1. isDangerousCommand
 // ============================================================================
@@ -211,7 +237,7 @@ describe('formatAnswersReason', () => {
       [single],
       [{ questionIndex: 0, selectedOptions: ['预发'], customText: '先跑 10 分钟观察' }],
     );
-    expect(text).toContain('用户已在 AgentPulse 灵动岛直接回答了以下问题');
+    expect(text).toContain('用户已在 Vigil 灵动岛直接回答了以下问题');
     expect(text).toContain('无需再次调用 ask_question');
     expect(text).toContain('1. 问题：选择部署环境？');
     expect(text).toContain('   回答：预发（补充：先跑 10 分钟观察）');
@@ -260,11 +286,11 @@ describe('formatAnswersReason', () => {
 });
 
 // ============================================================================
-// 3. handleAgyPreToolUse：快速放行通道
+// 3. handleAgyPreToolUse：未命中拦截时返回 ask 交回宿主原生权限引擎
 // ============================================================================
 
-describe('handleAgyPreToolUse 快速放行', () => {
-  it('非 ask_question / run_command 的工具 0ms 放行，绝不连 socket', async () => {
+describe('handleAgyPreToolUse 退回原生权限（ask）', () => {
+  it('非 ask_question / run_command 的工具 0ms 返回 ask（不连 socket，也不静默 bypass 原生确认）', async () => {
     let called = 0;
     const deps = {
       requestInteraction: async (): Promise<InteractionResponse> => {
@@ -278,14 +304,17 @@ describe('handleAgyPreToolUse 快速放行', () => {
         { toolCall: { name, args: { path: '/tmp/a.ts' } } },
         deps,
       );
-      expect(decision).toEqual({ decision: 'allow' });
+      expect(decision).toEqual({ decision: 'ask' });
     }
     expect(called).toBe(0);
   });
 
-  it('普通 run_command 不进确认通道', async () => {
+  it('普通 run_command 不进确认通道，返回 ask 交由 AGY 原生策略处理', async () => {
     let called = 0;
+    const emptyDir = await tempDir();
     const deps = {
+      cwd: emptyDir,
+      globalPolicyPath: path.join(emptyDir, 'missing-global-rules.json'),
       requestInteraction: async (): Promise<InteractionResponse> => {
         called += 1;
         return { requestId: 'x', action: 'deny' };
@@ -293,30 +322,73 @@ describe('handleAgyPreToolUse 快速放行', () => {
     };
     for (const command of ['npm test', 'git status', 'hc run 3', 'ls -la']) {
       await expect(handleAgyPreToolUse(commandPayload(command), deps)).resolves.toEqual({
-        decision: 'allow',
+        decision: 'ask',
       });
     }
     expect(called).toBe(0);
   });
 
-  it('payload 畸形（null / 字符串 / 缺字段）一律安全放行', async () => {
-    await expect(handleAgyPreToolUse(null)).resolves.toEqual({ decision: 'allow' });
-    await expect(handleAgyPreToolUse('not-json-ish')).resolves.toEqual({ decision: 'allow' });
-    await expect(handleAgyPreToolUse({})).resolves.toEqual({ decision: 'allow' });
-    await expect(handleAgyPreToolUse({ toolCall: {} })).resolves.toEqual({ decision: 'allow' });
+  it('未命中 rules.json 显式红线且默认关闭内置高危拦截时，高危命令也 0ms 返回 ask 交回 AGY 原生确认框且绝不连 socket', async () => {
+    let called = 0;
+    const emptyDir = await tempDir();
+    const deps = {
+      cwd: emptyDir,
+      globalPolicyPath: path.join(emptyDir, 'missing-global-rules.json'),
+      guardConfigPath: path.join(emptyDir, 'missing-guard-config.json'),
+      requestInteraction: async (): Promise<InteractionResponse> => {
+        called += 1;
+        return { requestId: 'x', action: 'deny' };
+      },
+    };
+    for (const command of [
+      'rm -rf /tmp/build',
+      'rm -rf "$(dirname "$TMPDB")"',
+      'sudo reboot',
+      'git push --force origin main',
+    ]) {
+      await expect(handleAgyPreToolUse(commandPayload(command), deps)).resolves.toEqual({
+        decision: 'ask',
+      });
+    }
+    expect(called).toBe(0);
+  });
+
+  it('payload 畸形（null / 字符串 / 缺字段）一律安全退回 ask', async () => {
+    await expect(handleAgyPreToolUse(null)).resolves.toEqual({ decision: 'ask' });
+    await expect(handleAgyPreToolUse('not-json-ish')).resolves.toEqual({ decision: 'ask' });
+    await expect(handleAgyPreToolUse({})).resolves.toEqual({ decision: 'ask' });
+    await expect(handleAgyPreToolUse({ toolCall: {} })).resolves.toEqual({ decision: 'ask' });
   });
 });
 
 // ============================================================================
-// 4. handleAgyPreToolUse：高危命令通道
+// 4. handleAgyPreToolUse：显式 commandGuards 门禁通道
 // ============================================================================
 
-describe('handleAgyPreToolUse 高危命令确认', () => {
+describe('handleAgyPreToolUse 显式 commandGuards 门禁确认', () => {
+  it('action=deny → 直接拦截，不发起灵动岛交互', async () => {
+    let called = 0;
+    const decision = await handleAgyPreToolUse(commandPayload('pkill -9 node'), {
+      cwd: '/work/demo',
+      policy: CONFIRM_POLICY,
+      requestInteraction: async () => {
+        called += 1;
+        return { requestId: 'x', action: 'allow' };
+      },
+    });
+    expect(decision).toEqual({
+      decision: 'deny',
+      reason: '【仓库红线拦截 · block-pkill-9】禁止使用 pkill -9',
+    });
+    expect(called).toBe(0);
+  });
+
   it('allow → 放行，并带上正确的请求字段', async () => {
     const seen: InteractionRequest[] = [];
     const decision = await handleAgyPreToolUse(commandPayload('rm -rf /tmp/build'), {
       sessionId: 'sess-agy-1',
       cwd: '/work/demo',
+      policy: CONFIRM_POLICY,
       now: () => 1_700_000_000_000,
       requestInteraction: async (request): Promise<InteractionResponse> => {
         seen.push(request);
@@ -332,7 +404,7 @@ describe('handleAgyPreToolUse 高危命令确认', () => {
     expect(request.agentType).toBe('antigravity');
     expect(request.toolName).toBe('run_command');
     expect(request.command).toBe('rm -rf /tmp/build');
-    expect(request.reason).toBe('高危终端命令确认');
+    expect(request.reason).toBe('【仓库门禁 · guard-danger】高危终端命令需要门禁确认');
     expect(request.sessionId).toBe('sess-agy-1');
     expect(request.cwd).toBe('/work/demo');
     expect(request.projectName).toBe('demo');
@@ -342,6 +414,7 @@ describe('handleAgyPreToolUse 高危命令确认', () => {
 
   it('deny → 拒绝并透传用户理由；缺理由时用默认中文文案', async () => {
     const denied = await handleAgyPreToolUse(commandPayload('sudo reboot'), {
+      policy: CONFIRM_POLICY,
       requestInteraction: async (request) => ({
         requestId: request.requestId,
         action: 'deny',
@@ -351,6 +424,7 @@ describe('handleAgyPreToolUse 高危命令确认', () => {
     expect(denied).toEqual({ decision: 'deny', reason: '生产机器不许重启' });
 
     const deniedDefault = await handleAgyPreToolUse(commandPayload('sudo reboot'), {
+      policy: CONFIRM_POLICY,
       requestInteraction: async (request) => ({
         requestId: request.requestId,
         action: 'deny',
@@ -358,12 +432,13 @@ describe('handleAgyPreToolUse 高危命令确认', () => {
     });
     expect(deniedDefault).toEqual({
       decision: 'deny',
-      reason: '用户在 AgentPulse 灵动岛拒绝了该命令执行',
+      reason: '用户在 Vigil 灵动岛拒绝了该命令执行',
     });
   });
 
   it('fallback_native → ask（交回 AGY 原生确认框）', async () => {
     const decision = await handleAgyPreToolUse(commandPayload('git push --force origin main'), {
+      policy: CONFIRM_POLICY,
       requestInteraction: async (request) => ({
         requestId: request.requestId,
         action: 'fallback_native',
@@ -374,6 +449,7 @@ describe('handleAgyPreToolUse 高危命令确认', () => {
 
   it('socket 请求抛异常 → 降级为 ask，绝不卡死 AGY', async () => {
     const decision = await handleAgyPreToolUse(commandPayload('mkfs.ext4 /dev/sda1'), {
+      policy: CONFIRM_POLICY,
       requestInteraction: async () => {
         throw new Error('socket 挂了');
       },
@@ -385,6 +461,7 @@ describe('handleAgyPreToolUse 高危命令确认', () => {
     const decision = await handleAgyPreToolUse(
       { toolCall: { name: 'run_command', args: JSON.stringify({ command: 'kill -9 999' }) } },
       {
+        policy: CONFIRM_POLICY,
         requestInteraction: async (request) => ({
           requestId: request.requestId,
           action: 'allow',
@@ -404,6 +481,7 @@ describe('handleAgyPreToolUse 高危命令确认', () => {
         toolCall: { name: 'run_command', args: { command: 'rm -rf /tmp/x' } },
       },
       {
+        policy: CONFIRM_POLICY,
         requestInteraction: async (request) => {
           seen.push(request);
           return { requestId: request.requestId, action: 'allow' };
@@ -445,6 +523,7 @@ describe('handleAgyPreToolUse 高危命令确认', () => {
         toolCall: { name: 'run_command', args: { command: 'rm -rf /tmp/x' } },
       },
       {
+        policy: CONFIRM_POLICY,
         requestInteraction: async (request) => {
           seen.push(request);
           return { requestId: request.requestId, action: 'allow' };
@@ -463,6 +542,7 @@ describe('handleAgyPreToolUse 高危命令确认', () => {
         },
       },
       {
+        policy: CONFIRM_POLICY,
         requestInteraction: async (request) => {
           seen.push(request);
           return { requestId: request.requestId, action: 'allow' };
@@ -476,9 +556,46 @@ describe('handleAgyPreToolUse 高危命令确认', () => {
   it('Daemon 离线（socket 不存在）→ ask，且立即返回', async () => {
     const socketPath = path.join(os.tmpdir(), `agentpulse-agy-missing-${process.pid}.sock`);
     const startedAt = Date.now();
-    const decision = await handleAgyPreToolUse(commandPayload('rm -rf /'), { socketPath });
+    const decision = await handleAgyPreToolUse(commandPayload('rm -rf /'), {
+      socketPath,
+      policy: CONFIRM_POLICY,
+    });
     expect(decision).toEqual({ decision: 'ask' });
     expect(Date.now() - startedAt).toBeLessThan(2000);
+  });
+
+  it('真实 Unix socket 往返命中显式门禁规则并返回决策', async () => {
+    const socketPath = await tempSocketPath();
+    const fake = await startRawInteractionServer(socketPath, (request) => ({
+      requestId: request.requestId,
+      action: 'deny',
+      reason: '真实 socket 拒绝',
+    }));
+    const decision = await handleAgyPreToolUse(commandPayload('rm -rf /tmp/build'), {
+      socketPath,
+      cwd: '/work/demo',
+      policy: CONFIRM_POLICY,
+    });
+    expect(decision).toEqual({ decision: 'deny', reason: '真实 socket 拒绝' });
+    expect(fake.requests).toHaveLength(1);
+    expect(fake.requests[0]?.reason).toBe('【仓库门禁 · guard-danger】高危终端命令需要门禁确认');
+  });
+
+  it('命中命令工具名别名（runCommand / run-command / run_terminal_cmd）同样拦截', async () => {
+    for (const alias of ['runCommand', 'run-command', 'run_terminal_cmd']) {
+      const seen: InteractionRequest[] = [];
+      const decision = await handleAgyPreToolUse(commandPayload('rm -rf /tmp/alias', alias), {
+        cwd: '/work/demo',
+        policy: CONFIRM_POLICY,
+        requestInteraction: async (request) => {
+          seen.push(request);
+          return { requestId: request.requestId, action: 'always_allow' };
+        },
+      });
+      expect(decision).toEqual({ decision: 'allow' });
+      expect(seen).toHaveLength(1);
+      expect(seen[0]?.toolName).toBe(alias);
+    }
   });
 });
 
@@ -558,7 +675,35 @@ describe('handleAgyPreToolUse ask_question', () => {
     expect(decision.reason).toContain('（用户在灵动岛选择了跳过，请按你的最佳判断继续）');
   });
 
-  it('answer 但答案为空 → 退回 allow（让 AGY 原生弹窗兜底）', async () => {
+  it('deny → 直接拒绝并透传理由；缺理由时用默认中文文案', async () => {
+    const withReason = await handleAgyPreToolUse(
+      questionPayload([{ question: '继续？', options: ['是', '否'] }]),
+      {
+        requestInteraction: async (request) => ({
+          requestId: request.requestId,
+          action: 'deny',
+          reason: '用户取消了本次操作',
+        }),
+      },
+    );
+    expect(withReason).toEqual({ decision: 'deny', reason: '用户取消了本次操作' });
+
+    const defaultReason = await handleAgyPreToolUse(
+      questionPayload([{ question: '继续？', options: ['是', '否'] }]),
+      {
+        requestInteraction: async (request) => ({
+          requestId: request.requestId,
+          action: 'deny',
+        }),
+      },
+    );
+    expect(defaultReason).toEqual({
+      decision: 'deny',
+      reason: '用户在 Vigil 灵动岛拒绝了该提问',
+    });
+  });
+
+  it('answer 但答案为空 → ask（交回 AGY 原生弹窗兜底）', async () => {
     const decision = await handleAgyPreToolUse(
       questionPayload([{ question: '选一个', options: ['A', 'B'] }]),
       {
@@ -569,10 +714,10 @@ describe('handleAgyPreToolUse ask_question', () => {
         }),
       },
     );
-    expect(decision).toEqual({ decision: 'allow' });
+    expect(decision).toEqual({ decision: 'ask' });
   });
 
-  it('fallback_native / 无人作答 → allow（零死锁退回原生问答）', async () => {
+  it('fallback_native / 无人作答 → ask（零死锁退回原生问答）', async () => {
     const decision = await handleAgyPreToolUse(
       questionPayload([{ question: '选一个', options: ['A', 'B'] }]),
       {
@@ -582,10 +727,10 @@ describe('handleAgyPreToolUse ask_question', () => {
         }),
       },
     );
-    expect(decision).toEqual({ decision: 'allow' });
+    expect(decision).toEqual({ decision: 'ask' });
   });
 
-  it('问题为空（解析不出结构）→ 直接 allow，不发起阻塞请求', async () => {
+  it('问题为空（解析不出结构）→ 直接 ask，不发起阻塞请求', async () => {
     let called = 0;
     const decision = await handleAgyPreToolUse(
       { toolCall: { name: 'ask_question', args: { questions: [] } } },
@@ -596,11 +741,11 @@ describe('handleAgyPreToolUse ask_question', () => {
         },
       },
     );
-    expect(decision).toEqual({ decision: 'allow' });
+    expect(decision).toEqual({ decision: 'ask' });
     expect(called).toBe(0);
   });
 
-  it('stringified args + Daemon 离线 → allow', async () => {
+  it('stringified args + Daemon 离线 → ask', async () => {
     const socketPath = path.join(os.tmpdir(), `agentpulse-agy-missing-q-${process.pid}.sock`);
     const decision = await handleAgyPreToolUse(
       {
@@ -611,10 +756,10 @@ describe('handleAgyPreToolUse ask_question', () => {
       },
       { socketPath },
     );
-    expect(decision).toEqual({ decision: 'allow' });
+    expect(decision).toEqual({ decision: 'ask' });
   });
 
-  it('socket 请求抛异常 → allow（绝不卡住 AGY）', async () => {
+  it('socket 请求抛异常 → ask（绝不卡住 AGY）', async () => {
     const decision = await handleAgyPreToolUse(
       questionPayload([{ question: '继续吗？', options: ['继续'] }]),
       {
@@ -623,7 +768,30 @@ describe('handleAgyPreToolUse ask_question', () => {
         },
       },
     );
-    expect(decision).toEqual({ decision: 'allow' });
+    expect(decision).toEqual({ decision: 'ask' });
+  });
+
+  it('支持问答工具名别名（askQuestion / ask-question）', async () => {
+    for (const alias of ['askQuestion', 'ask-question']) {
+      const decision = await handleAgyPreToolUse(
+        {
+          toolCall: {
+            name: alias,
+            args: { questions: [{ question: '确认继续？', options: ['是'] }] },
+          },
+        },
+        {
+          requestInteraction: async (request) => ({
+            requestId: request.requestId,
+            action: 'answer',
+            answers: [{ questionIndex: 0, selectedOptions: ['是'] }],
+          }),
+        },
+      );
+      expect(decision.decision).toBe('deny');
+      if (decision.decision !== 'deny') throw new Error('unreachable');
+      expect(decision.reason).toContain('   回答：是');
+    }
   });
 });
 
@@ -727,28 +895,62 @@ describe('installAgyHook', () => {
     expect(defaultCliDistPath()).toMatch(/dist[/\\]app[/\\]cli\.js$/);
   });
 
-  it('安装只新增 "agent-pulse"，"codeisland" 原样保留', async () => {
+  it('HOOK_MATCHER 覆盖全部问答与命令工具别名', () => {
+    expect(HOOK_MATCHER).toBe(
+      'ask_question|askQuestion|ask-question|run_command|runCommand|run-command|run_terminal_cmd',
+    );
+    const regex = new RegExp(`^(?:${HOOK_MATCHER})$`);
+    for (const tool of [
+      'ask_question',
+      'askQuestion',
+      'ask-question',
+      'run_command',
+      'runCommand',
+      'run-command',
+      'run_terminal_cmd',
+    ]) {
+      expect(regex.test(tool), tool).toBe(true);
+    }
+    expect(regex.test('read_file')).toBe(false);
+  });
+
+  it('buildHookCommand 固化绝对 node 路径，并安全转义含空格路径', () => {
+    expect(buildHookCommand('/opt/agent-pulse/dist/app/cli.js')).toBe(
+      buildVigilHookCommand('/opt/agent-pulse/dist/app/cli.js', 'hook pre-tool'),
+    );
+    expect(buildHookCommand('/opt/agent-pulse/dist/app/cli.js', '/opt/homebrew/bin/node')).toBe(
+      '/opt/homebrew/bin/node /opt/agent-pulse/dist/app/cli.js hook pre-tool',
+    );
+    expect(
+      buildHookCommand('/Users/me/My Repo/dist/app/cli.js', '/Users/me/My Node/node'),
+    ).toBe('"/Users/me/My Node/node" "/Users/me/My Repo/dist/app/cli.js" hook pre-tool');
+  });
+
+  it('安装只新增 "agent-pulse"，"codeisland" 原样保留，且固化绝对 node 路径与扩展 matcher', async () => {
     const filePath = await seed(codeislandHooks);
     const result = await installAgyHook({
       hooksJsonPath: filePath,
       cliDistPath: '/opt/agent-pulse/dist/app/cli.js',
+      nodeExecutable: '/opt/homebrew/bin/node',
     });
 
     expect(result.installed).toBe(true);
     expect(result.changed).toBe(true);
-    expect(result.hookCommand).toBe('node /opt/agent-pulse/dist/app/cli.js hook pre-tool');
+    expect(result.hookCommand).toBe(
+      '/opt/homebrew/bin/node /opt/agent-pulse/dist/app/cli.js hook pre-tool',
+    );
 
     const written = JSON.parse(await readFile(filePath, 'utf8')) as Record<string, unknown>;
     expect(written.codeisland).toEqual(codeislandHooks);
     expect(written['agent-pulse']).toEqual({
       PreToolUse: [
         {
-          matcher: 'ask_question|run_command',
+          matcher: HOOK_MATCHER,
           hooks: [
             {
               type: 'command',
               timeout: 130,
-              command: 'node /opt/agent-pulse/dist/app/cli.js hook pre-tool',
+              command: '/opt/homebrew/bin/node /opt/agent-pulse/dist/app/cli.js hook pre-tool',
             },
           ],
         },
@@ -828,14 +1030,135 @@ describe('installAgyHook', () => {
     const result = await installAgyHook({
       hooksJsonPath: filePath,
       cliDistPath: '/Users/me/My Repo/dist/app/cli.js',
+      nodeExecutable: '/Users/me/My Node/node',
     });
-    expect(result.hookCommand).toBe('node "/Users/me/My Repo/dist/app/cli.js" hook pre-tool');
+    expect(result.hookCommand).toBe(
+      '"/Users/me/My Node/node" "/Users/me/My Repo/dist/app/cli.js" hook pre-tool',
+    );
     const written = JSON.parse(await readFile(filePath, 'utf8')) as {
       'agent-pulse': { PreToolUse: { hooks: { command: string }[] }[] };
     };
     expect(written['agent-pulse'].PreToolUse[0]?.hooks[0]?.command).toBe(
-      'node "/Users/me/My Repo/dist/app/cli.js" hook pre-tool',
+      '"/Users/me/My Node/node" "/Users/me/My Repo/dist/app/cli.js" hook pre-tool',
     );
+  });
+
+  it('JSONC 注释与尾逗号在安装和卸载后完整保留', async () => {
+    const dir = await tempDir();
+    const filePath = path.join(dir, 'hooks.json');
+    const jsonc = `{
+  // 用户手写行注释
+  "codeisland": {
+    /* 块注释保留 */
+    "Stop": [
+      {
+        "type": "command",
+        "command": "/Users/me/.codeisland/bridge",
+      },
+    ],
+  },
+}
+`;
+    await writeFile(filePath, jsonc, 'utf8');
+
+    const installed = await installAgyHook({
+      hooksJsonPath: filePath,
+      cliDistPath: '/opt/agent-pulse/dist/app/cli.js',
+      nodeExecutable: '/opt/homebrew/bin/node',
+    });
+    expect(installed.changed).toBe(true);
+    expect(isAgyHookInstalled({ hooksJsonPath: filePath })).toBe(true);
+
+    const afterInstall = await readFile(filePath, 'utf8');
+    expect(afterInstall).toContain('// 用户手写行注释');
+    expect(afterInstall).toContain('/* 块注释保留 */');
+    expect(parseJsoncObject(afterInstall).codeisland).toEqual({
+      Stop: [{ type: 'command', command: '/Users/me/.codeisland/bridge' }],
+    });
+
+    const uninstalled = await installAgyHook({
+      hooksJsonPath: filePath,
+      uninstall: true,
+    });
+    expect(uninstalled.changed).toBe(true);
+    expect(isAgyHookInstalled({ hooksJsonPath: filePath })).toBe(false);
+
+    const afterUninstall = await readFile(filePath, 'utf8');
+    expect(afterUninstall).toContain('// 用户手写行注释');
+    expect(afterUninstall).toContain('/* 块注释保留 */');
+    expect(parseJsoncObject(afterUninstall)['agent-pulse']).toBeUndefined();
+  });
+
+  it('穿透 symlink 写入真实目标文件，绝不破坏 dotfiles 软链接', async () => {
+    const dir = await tempDir();
+    const realFile = path.join(dir, 'dotfiles-hooks.json');
+    const linkFile = path.join(dir, 'hooks.json');
+    await writeFile(realFile, '{\n  // dotfiles 注释\n  "codeisland": {}\n}\n', 'utf8');
+    await symlink(realFile, linkFile);
+
+    await installAgyHook({
+      hooksJsonPath: linkFile,
+      cliDistPath: '/opt/agent-pulse/dist/app/cli.js',
+      nodeExecutable: '/opt/homebrew/bin/node',
+    });
+
+    const linkStats = await lstat(linkFile);
+    expect(linkStats.isSymbolicLink()).toBe(true);
+    const realContent = await readFile(realFile, 'utf8');
+    expect(realContent).toContain('// dotfiles 注释');
+    expect(parseJsoncObject(realContent)['agent-pulse']).toBeDefined();
+    expect(isAgyHookInstalled({ hooksJsonPath: linkFile })).toBe(true);
+
+    await installAgyHook({
+      hooksJsonPath: linkFile,
+      uninstall: true,
+    });
+    expect((await lstat(linkFile)).isSymbolicLink()).toBe(true);
+    expect(isAgyHookInstalled({ hooksJsonPath: linkFile })).toBe(false);
+  });
+
+  it('isAgyHookInstalled 兼容老格式 node ... 与新格式 /abs/path/node ...', async () => {
+    const dir = await tempDir();
+
+    const missingPath = path.join(dir, 'missing.json');
+    expect(isAgyHookInstalled({ hooksJsonPath: missingPath })).toBe(false);
+
+    const legacyPath = path.join(dir, 'legacy-hooks.json');
+    await writeFile(
+      legacyPath,
+      JSON.stringify({
+        'agent-pulse': {
+          PreToolUse: [
+            {
+              matcher: 'ask_question|run_command',
+              hooks: [{ type: 'command', command: 'node /opt/cli.js hook pre-tool' }],
+            },
+          ],
+        },
+      }),
+      'utf8',
+    );
+    expect(isAgyHookInstalled({ hooksJsonPath: legacyPath })).toBe(true);
+
+    const absPath = path.join(dir, 'abs-hooks.json');
+    await writeFile(
+      absPath,
+      `{\n  // jsonc comment\n  "agent-pulse": {\n    "PreToolUse": [\n      { "hooks": [{ "type": "command", "command": "/opt/homebrew/bin/node \\"/Users/me/My Repo/cli.js\\" hook pre-tool" }] }\n    ]\n  },\n}\n`,
+      'utf8',
+    );
+    expect(isAgyHookInstalled({ hooksJsonPath: absPath })).toBe(true);
+
+    const unrelatedPath = path.join(dir, 'unrelated-hooks.json');
+    await writeFile(
+      unrelatedPath,
+      JSON.stringify({
+        'agent-pulse': {
+          PreToolUse: [{ hooks: [{ type: 'command', command: 'python3 other.py' }] }],
+        },
+      }),
+      'utf8',
+    );
+    expect(isAgyHookInstalled({ hooksJsonPath: unrelatedPath })).toBe(false);
   });
 });
 

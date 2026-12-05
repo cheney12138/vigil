@@ -284,7 +284,7 @@ function renderHeader(
   const connLabel = connected ? '🟢 已连接 daemon' : '🔴 未连接 daemon';
   const connBadge = connected ? palette.green(connLabel) : palette.red(connLabel);
   const activeCount = sessions.filter((session) => session.isActive).length;
-  const titleText = '🫀 AgentPulse Live Watch';
+  const titleText = '🫀 Vigil Live Watch';
   const title = palette.bold(palette.cyan(titleText));
   const gap = Math.max(1, FRAME_WIDTH - 2 - displayWidth(titleText) - displayWidth(connLabel));
 

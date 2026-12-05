@@ -1,4 +1,4 @@
-# AgentPulse — 项目协作与架构红线
+# Vigil — 项目协作与架构红线
 
 本项目是面向 Coding Agent 的实时可观测与执行诊断伴生工具（“Agent 心电监护仪”）。
 

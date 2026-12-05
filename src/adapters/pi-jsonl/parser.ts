@@ -25,6 +25,9 @@ import type {
   BranchSwitchedFact,
   CompactionFact,
   FactEvent,
+  PlanStepItem,
+  PlanStepStatus,
+  PlanUpdatedFact,
   SessionMetaFact,
   UserPromptFact,
 } from '../../domain/types.js';
@@ -39,6 +42,12 @@ export interface PiParserOptions {
   normalizeErrorFingerprint?: (text: string) => string;
 }
 
+export interface PiIngestedSessionData extends IngestedSessionData {
+  readonly sessionTitle?: string;
+  readonly model?: string;
+  readonly provider?: string;
+}
+
 const PI_AGENT_TYPE = 'pi';
 
 /** 错误摘要最大长度（spec: 前 240 字符）。 */
@@ -49,6 +58,16 @@ const NOTE_TEXT_LIMIT = 600;
 const OUTPUT_SUMMARY_LIMIT = 88;
 /** subagentTask 首行最大长度。 */
 const SUBAGENT_TASK_LIMIT = 100;
+/** 阶段计划单步标题最大长度与步数上限。 */
+const PLAN_STEP_TITLE_LIMIT = 120;
+const MAX_PLAN_STEPS = 12;
+
+const PLAN_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'update_steps',
+  'todowrite',
+  'todo_write',
+  'update_plan',
+]);
 
 // ============================================================================
 // 轻量确定性回退实现（仅在调用方未注入时使用）
@@ -592,6 +611,38 @@ function countDiffLines(diff: string): number | undefined {
   return touched ? count : 0;
 }
 
+function mapPlanStatus(raw: string | undefined): PlanStepStatus {
+  const normalized = raw?.trim().toLowerCase();
+  if (normalized === 'completed' || normalized === 'done') return 'done';
+  if (normalized === 'in_progress' || normalized === 'running') return 'in_progress';
+  if (normalized === 'skipped') return 'skipped';
+  if (normalized === 'failed' || normalized === 'error') return 'failed';
+  return 'pending';
+}
+
+function parsePlanSteps(args: JsonObject | undefined): PlanStepItem[] {
+  if (args === undefined) return [];
+  const rawList =
+    asArray(args['steps']) ?? asArray(args['todos']) ?? asArray(args['plan']);
+  if (rawList === undefined) return [];
+  const steps: PlanStepItem[] = [];
+  for (const item of rawList) {
+    if (steps.length >= MAX_PLAN_STEPS) break;
+    const obj = asObject(item);
+    if (obj === undefined) continue;
+    const rawTitle =
+      nonEmptyString(asString(obj['title'])) ??
+      nonEmptyString(asString(obj['content'])) ??
+      nonEmptyString(asString(obj['step']));
+    if (rawTitle === undefined) continue;
+    steps.push({
+      title: summarize(rawTitle, PLAN_STEP_TITLE_LIMIT),
+      status: mapPlanStatus(asString(obj['status'])),
+    });
+  }
+  return steps;
+}
+
 // ============================================================================
 // 主入口
 // ============================================================================
@@ -600,7 +651,7 @@ export function parsePiSessionJsonl(
   content: string,
   sourceHint?: string,
   options?: PiParserOptions,
-): IngestedSessionData {
+): PiIngestedSessionData {
   const warnings: string[] = [];
   const classifyAction = options?.classifyAction ?? fallbackClassifyAction;
   const normalizeFingerprint =
@@ -696,7 +747,11 @@ export function parsePiSessionJsonl(
 
   // callId → 工具发起信息，用于 toolResult 缺失 toolName 时补齐。
   const callIndex = new Map<string, { tool: string; args: JsonObject | undefined }>();
+  const silentStateToolCallIds = new Set<string>();
   let lastTs = headerTs;
+  let sessionTitle: string | undefined;
+  let currentModel: string | undefined;
+  let currentProvider: string | undefined;
 
   for (const entry of branch) {
     const ts = entry.ts > 0 ? entry.ts : lastTs;
@@ -732,6 +787,7 @@ export function parsePiSessionJsonl(
           const parts = asArray(messageContent);
           const textChunks: string[] = [];
           let actionSeq = 0;
+          let planSeq = 0;
           let thinkingLength = 0;
           let hasThinkingInParts = false;
 
@@ -753,12 +809,33 @@ export function parsePiSessionJsonl(
                 }
                 continue;
               }
-              if (partType !== 'toolCall') continue;
+              if (partType !== 'toolCall' && partType !== 'tool_use') continue;
 
-              const callId = asString(obj['id']) ?? `${entry.id}:call-${actionSeq}`;
               const tool = asString(obj['name']) ?? 'unknown';
-              const args = asObject(obj['arguments']);
+              const toolLower = tool.trim().toLowerCase();
+              const args = asObject(obj['arguments']) ?? asObject(obj['input']);
+              const rawCallId = asString(obj['id']);
+
+              if (PLAN_TOOL_NAMES.has(toolLower)) {
+                planSeq += 1;
+                const callId = rawCallId ?? `${entry.id}:plan-call-${planSeq}`;
+                silentStateToolCallIds.add(callId);
+                const steps = parsePlanSteps(args);
+                if (steps.length > 0) {
+                  const planFact: PlanUpdatedFact = {
+                    kind: 'plan_updated',
+                    id: `${entry.id}:plan-${planSeq}`,
+                    parentId: previousFactId,
+                    ts: factTs,
+                    steps,
+                  };
+                  pushFact(planFact);
+                }
+                continue;
+              }
+
               actionSeq += 1;
+              const callId = rawCallId ?? `${entry.id}:call-${actionSeq}`;
               callIndex.set(callId, { tool, args });
 
               const targetPath = pickTargetPath(args);
@@ -808,8 +885,12 @@ export function parsePiSessionJsonl(
           }
 
           const stopReason = asString(message['stopReason']);
-          const model = asString(message['model']);
-          const provider = asString(message['provider']);
+          const explicitModel = nonEmptyString(asString(message['model']));
+          const explicitProvider = nonEmptyString(asString(message['provider']));
+          if (explicitModel !== undefined) currentModel = explicitModel;
+          if (explicitProvider !== undefined) currentProvider = explicitProvider;
+          const model = explicitModel ?? currentModel;
+          const provider = explicitProvider ?? currentProvider;
           const rawErrorMessage = asString(message['errorMessage'])?.trim();
           const errorMessage =
             rawErrorMessage !== undefined && rawErrorMessage.length > 0
@@ -827,7 +908,7 @@ export function parsePiSessionJsonl(
             hasThinking: hasThinkingPart(parts) || typeof message['thinking'] === 'string',
             ...(stopReason !== undefined ? { stopReason } : {}),
             ...(model !== undefined ? { model } : {}),
-            ...(provider !== undefined && provider.length > 0 ? { provider } : {}),
+            ...(provider !== undefined ? { provider } : {}),
             ...(errorMessage !== undefined ? { errorMessage } : {}),
             thinkingLength,
             toolCallCount: actionSeq,
@@ -840,8 +921,15 @@ export function parsePiSessionJsonl(
 
         if (role === 'toolResult') {
           const callId = asString(message['toolCallId']) ?? '';
+          const explicitTool = asString(message['toolName']);
+          if (
+            (callId.length > 0 && silentStateToolCallIds.has(callId)) ||
+            (explicitTool !== undefined && PLAN_TOOL_NAMES.has(explicitTool.trim().toLowerCase()))
+          ) {
+            continue;
+          }
           const known = callIndex.get(callId);
-          const tool = asString(message['toolName']) ?? known?.tool ?? 'unknown';
+          const tool = explicitTool ?? known?.tool ?? 'unknown';
           const isError = asBoolean(message['isError']) ?? false;
           const durationMs = asNumber(message['durationMs']);
           const resultText = extractText(messageContent);
@@ -916,9 +1004,25 @@ export function parsePiSessionJsonl(
         continue;
       }
 
+      case 'session_info': {
+        const nextTitle = nonEmptyString(asString(raw['name']) ?? asString(raw['title']));
+        if (nextTitle !== undefined) {
+          sessionTitle = nextTitle;
+        }
+        continue;
+      }
+
+      case 'model_change': {
+        const nextModel = nonEmptyString(asString(raw['modelId']) ?? asString(raw['model']));
+        const nextProvider = nonEmptyString(asString(raw['provider']));
+        if (nextModel !== undefined) currentModel = nextModel;
+        if (nextProvider !== undefined) currentProvider = nextProvider;
+        continue;
+      }
+
       default:
-        // model_change / thinking_level_change / usage / custom / label /
-        // session_info / context_edit / custom_message 等非核心行：安全跳过。
+        // thinking_level_change / usage / custom / label /
+        // context_edit / custom_message 等非核心行：安全跳过。
         continue;
     }
   }
@@ -927,6 +1031,9 @@ export function parsePiSessionJsonl(
     sessionId,
     cwd,
     agentType: PI_AGENT_TYPE,
+    ...(sessionTitle !== undefined ? { sessionTitle } : {}),
+    ...(currentModel !== undefined ? { model: currentModel } : {}),
+    ...(currentProvider !== undefined ? { provider: currentProvider } : {}),
     events,
     warnings,
   };

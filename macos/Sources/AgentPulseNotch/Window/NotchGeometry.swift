@@ -9,6 +9,8 @@ public struct NotchMetrics: Equatable, Sendable {
     public let screenFrame: CGRect
     /// 是否为真刘海屏（内置摄像头housing）。外接屏恒为 false，退化为顶部居中胶囊。
     public let hasNotch: Bool
+    /// 是否具备物理刘海硬件（`hasNotch` 语义别名，供窗口避让逻辑判定）。
+    public var hasPhysicalNotch: Bool { hasNotch }
     /// 刘海开口宽度（无刘海屏为退化宽度）。
     public let notchWidth: CGFloat
     /// 刘海高度 = safeAreaInsets.top（无刘海屏为退化高度）。
@@ -47,19 +49,19 @@ public enum NotchGeometry {
 
     /// 展开态尺寸：610 × 540，顶部严丝合缝贴齐屏幕 `maxY`。
     public static let expandedSize = CGSize(width: 610, height: 540)
-    /// 展开态高度下限：单卡紧凑态也能紧贴内容底部，不留多余纯黑空洞。
-    public static let minExpandedHeight: CGFloat = 196
+    /// 展开态高度下限：单卡紧凑态也能紧贴内容底部，彻底消除多余纯黑空洞。
+    public static let minExpandedHeight: CGFloat = 132
     /// 展开态高度上限：多轮长会话到顶就内部滚动，不再继续侵占屏幕。
     public static let maxExpandedHeight: CGFloat = 540
     /// 无刘海屏退化宽度。
     public static let fallbackNotchWidth: CGFloat = 180
     /// 无刘海屏 / 刘海高度下限。
     public static let fallbackNotchHeight: CGFloat = 32
-    /// 折叠态在刘海两侧各延伸的极简耳翼总宽（左 54 + 右 54）：
-    /// 只放「状态灯 + 跳跃 Logo」（右侧仅多并发/异常时露迷你角标），绝不把刘海拉成宽黑长条。
-    public static let collapsedEarWidth: CGFloat = 108
-    /// 无刘海外接屏的极简药丸最小宽度（状态点 + 跳跃 Logo + 可选并发角标）。
-    public static let minimumCollapsedWidth: CGFloat = 96
+    /// 折叠态在刘海两侧各延伸的极简耳翼总宽（左 36 + 右 36）：
+    /// 左耳只放一颗纯净四态状态灯（灰静 / 绿呼吸 / 黄急促呼吸 / 红跳动），右侧仅多并发/异常时露迷你角标。
+    public static let collapsedEarWidth: CGFloat = 72
+    /// 无刘海外接屏的极简药丸最小宽度（状态点 + 可选并发角标）。
+    public static let minimumCollapsedWidth: CGFloat = 68
     /// 展开态窗口在「左 / 右 / 下」三侧额外预留的阴影呼吸区（顶部严格 0pt 贴屏幕 maxY）。
     /// 没有这块呼吸区，`.shadow` 会被紧贴岛体的 NSPanel 边界硬裁，露出一圈半透明矩形灰边。
     /// 18pt 是「影子能衰减到 0」与「不浪费屏幕热区」的平衡点。
@@ -70,6 +72,13 @@ public enum NotchGeometry {
     /// 告警胶囊出现时折叠态面板的最小宽度（避免长报错被剪成一串省略号）。
     public static let alertBannerMinWidth: CGFloat = 340
 
+    /// 完成微展底栏高度（承载 32pt 3D 手办 + 双行摘要的报喜台）。
+    public static let completionPeekShelfHeight: CGFloat = 48
+    /// 完成微展在折叠刘海两侧额外舒展的宽度。
+    public static let completionPeekEarBoost: CGFloat = 56
+    /// 完成微展最小宽度（保证展示 3D 手办、项目名、简短结论与语义胶囊）。
+    public static let completionPeekMinWidth: CGFloat = 388
+
     // MARK: Screen selection
 
     /// 返回当前鼠标指针所在的屏幕（`NSEvent.mouseLocation` 无需任何辅助功能权限）。
@@ -78,18 +87,27 @@ public enum NotchGeometry {
         return NSScreen.screens.first(where: { $0.frame.contains(mouseLocation) })
     }
 
-    /// 优先跟随鼠标当前所在的屏幕；找不到时退回焦点屏（`NSScreen.main`）或内置刘海屏。
-    public static func preferredScreen() -> NSScreen? {
-        if let mouseScreen = screenContainingMouse() {
-            return mouseScreen
+    /// 根据屏幕锚定偏好返回目标屏幕；默认按鼠标跟随，找不到时退回焦点屏或内置刘海屏。
+    public static func preferredScreen(mode: ScreenPlacementMode = .followMouse) -> NSScreen? {
+        switch mode {
+        case .followMouse:
+            if let mouseScreen = screenContainingMouse() {
+                return mouseScreen
+            }
+            if let main = NSScreen.main {
+                return main
+            }
+            if let notched = NSScreen.screens.first(where: { hasCameraHousing($0) }) {
+                return notched
+            }
+            return NSScreen.screens.first
+        case .primaryDisplay:
+            return NSScreen.main ?? NSScreen.screens.first
+        case .builtInNotch:
+            return NSScreen.screens.first(where: { hasCameraHousing($0) })
+                ?? NSScreen.main
+                ?? NSScreen.screens.first
         }
-        if let main = NSScreen.main {
-            return main
-        }
-        if let notched = NSScreen.screens.first(where: { hasCameraHousing($0) }) {
-            return notched
-        }
-        return NSScreen.screens.first
     }
 
     /// 真刘海判定：左右辅助区之间存在缺口，或顶部安全区被摄像头 housing 顶下来。
@@ -163,7 +181,24 @@ public enum NotchGeometry {
 
     // MARK: Panel frame
 
-    /// 永远水平居中、垂直贴顶：`x = midX - w/2`，`y = maxY - h`。
+    /// 水平坐标基准与偏移计算：
+    /// - 有物理刘海时恒忽略偏移，严格水平居中贴合物理刘海；
+    /// - 无物理刘海时应用 `horizontalOffset`，并安全钳位在 `[screenFrame.minX + 8, screenFrame.maxX - width - 8]`。
+    private static func resolvedOriginX(
+        for metrics: NotchMetrics,
+        width: CGFloat,
+        horizontalOffset: CGFloat
+    ) -> CGFloat {
+        let centeredX = metrics.screenFrame.midX - width / 2
+        guard !metrics.hasPhysicalNotch else { return centeredX }
+        let desiredX = centeredX + horizontalOffset
+        let minX = metrics.screenFrame.minX + 8
+        let maxX = metrics.screenFrame.maxX - width - 8
+        guard minX <= maxX else { return centeredX }
+        return min(max(desiredX, minX), maxX)
+    }
+
+    /// 永远垂直贴顶：`y = maxY - h`；水平默认居中，无刘海屏可按 `horizontalOffset` 避让菜单栏图标。
     ///
     /// - collapsed：严格等于 `collapsedSize`，**绝不留任何额外透明热区**，否则会挡住
     ///   屏幕顶部菜单栏的点击；唯一的例外是主动告警胶囊（`alertBannerVisible`），
@@ -181,7 +216,8 @@ public enum NotchGeometry {
         for metrics: NotchMetrics,
         expanded: Bool,
         expandedHeight: CGFloat? = nil,
-        alertBannerVisible: Bool = false
+        alertBannerVisible: Bool = false,
+        horizontalOffset: CGFloat = 0
     ) -> CGRect {
         let width: CGFloat
         let height: CGFloat
@@ -198,8 +234,33 @@ public enum NotchGeometry {
                 : metrics.collapsedSize.width
             height = metrics.collapsedSize.height + (alertBannerVisible ? alertBannerHeight : 0)
         }
+        let originX = resolvedOriginX(for: metrics, width: width, horizontalOffset: horizontalOffset)
         return CGRect(
-            x: metrics.screenFrame.midX - width / 2,
+            x: originX,
+            y: metrics.screenFrame.maxY - height,
+            width: width,
+            height: height
+        )
+    }
+
+    /// 完成微展态可见岛体尺寸：宽度在折叠态基础上对称舒展，高度向下多展开 `completionPeekShelfHeight`。
+    public static func peekSize(for metrics: NotchMetrics) -> CGSize {
+        let width = max(metrics.collapsedSize.width + completionPeekEarBoost, completionPeekMinWidth)
+        let height = metrics.collapsedSize.height + completionPeekShelfHeight
+        return CGSize(width: width, height: height)
+    }
+
+    /// 完成微展态 NSPanel 画布矩形：四周（左 / 右 / 下）同样留出 `shadowMargin`，顶部贴死 `screenFrame.maxY`。
+    public static func peekPanelFrame(
+        for metrics: NotchMetrics,
+        horizontalOffset: CGFloat = 0
+    ) -> CGRect {
+        let peek = peekSize(for: metrics)
+        let width = peek.width + shadowMargin * 2
+        let height = peek.height + shadowMargin
+        let originX = resolvedOriginX(for: metrics, width: width, horizontalOffset: horizontalOffset)
+        return CGRect(
+            x: originX,
             y: metrics.screenFrame.maxY - height,
             width: width,
             height: height
@@ -208,16 +269,34 @@ public enum NotchGeometry {
 
     // MARK: Hover hit rects
 
+    /// 完成微展态纯屏幕坐标热区：精确对应 `peekSize` 岛体区域（顶边向上 +4pt 容差），
+    /// 不把左右 / 下方阴影呼吸区算作鼠标命中热区。
+    public static func peekHitRect(
+        for metrics: NotchMetrics,
+        horizontalOffset: CGFloat = 0
+    ) -> CGRect {
+        let peek = peekSize(for: metrics)
+        let panel = peekPanelFrame(for: metrics, horizontalOffset: horizontalOffset)
+        return CGRect(
+            x: panel.minX + shadowMargin,
+            y: metrics.screenFrame.maxY - peek.height,
+            width: peek.width,
+            height: peek.height + 4
+        )
+    }
+
     /// 折叠态纯屏幕坐标热区：基于 `panelFrame(expanded: false)`，
     /// 顶边额外向上延伸 4pt，确保鼠标顶死屏幕顶部黑边时依然稳定命中，且不横向侵占菜单栏图标。
     public static func collapsedHitRect(
         for metrics: NotchMetrics,
-        alertBannerVisible: Bool = false
+        alertBannerVisible: Bool = false,
+        horizontalOffset: CGFloat = 0
     ) -> CGRect {
         let frame = panelFrame(
             for: metrics,
             expanded: false,
-            alertBannerVisible: alertBannerVisible
+            alertBannerVisible: alertBannerVisible,
+            horizontalOffset: horizontalOffset
         )
         return CGRect(
             x: frame.minX,
@@ -233,13 +312,20 @@ public enum NotchGeometry {
     public static func expandedHoverRect(
         for metrics: NotchMetrics,
         expandedHeight: CGFloat,
-        cushion: CGFloat = 12
+        cushion: CGFloat = 12,
+        horizontalOffset: CGFloat = 0
     ) -> CGRect {
         let clampedHeight = min(
             max(expandedHeight, minExpandedHeight),
             maxExpandedHeight
         )
-        let x = metrics.screenFrame.midX - metrics.expandedSize.width / 2
+        let panel = panelFrame(
+            for: metrics,
+            expanded: true,
+            expandedHeight: clampedHeight,
+            horizontalOffset: horizontalOffset
+        )
+        let x = panel.minX + shadowMargin
         let y = metrics.screenFrame.maxY - clampedHeight
         let width = metrics.expandedSize.width
         return CGRect(

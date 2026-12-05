@@ -32,6 +32,8 @@ const SETUP_OR_SINK_BINS = new Set([
   'export',
   'unset',
   'set',
+  'source',
+  '.',
   'true',
   'false',
   'echo',
@@ -77,6 +79,14 @@ const BUILD_OR_TEST_BINS = new Set([
   'rustc',
   'cargo',
   'mvn',
+  'mvnw',
+  'gradle',
+  'gradlew',
+  'kotlinc',
+  'scalac',
+  'sbt',
+  'bazel',
+  'go',
 ]);
 
 const WAITING_STATE_PREFIX_RE = /^[SITU]/u;
@@ -166,7 +176,101 @@ function runPsSnapshot(): Promise<string | undefined> {
 function normalizeBinName(token: string): string {
   const cleaned = token.replace(/^[({]+|[)}]+$/gu, '');
   const slash = cleaned.lastIndexOf('/');
-  return (slash >= 0 ? cleaned.slice(slash + 1) : cleaned).toLowerCase();
+  const base = (slash >= 0 ? cleaned.slice(slash + 1) : cleaned).toLowerCase();
+  if (/^python(\d)?(?:\.\d+)+$/u.test(base)) {
+    return 'python3';
+  }
+  if (base === 'nodejs') {
+    return 'node';
+  }
+  return base;
+}
+
+function isPythonBin(bin: string): boolean {
+  return bin === 'python' || bin === 'python2' || bin === 'python3';
+}
+
+function binsMatch(execBin: string, targetBin: string): boolean {
+  if (execBin === targetBin) {
+    return true;
+  }
+  if ((execBin === 'mvn' || execBin === 'mvnw') && (targetBin === 'mvn' || targetBin === 'mvnw')) {
+    return true;
+  }
+  if (
+    (execBin === 'gradle' || execBin === 'gradlew') &&
+    (targetBin === 'gradle' || targetBin === 'gradlew')
+  ) {
+    return true;
+  }
+  if (isPythonBin(execBin) && isPythonBin(targetBin)) {
+    return true;
+  }
+  return (
+    (execBin === 'node' || execBin === 'nodejs') &&
+    (targetBin === 'node' || targetBin === 'nodejs')
+  );
+}
+
+function detectJavaBuildOrTestBin(lowerCommand: string): string | undefined {
+  if (
+    lowerCommand.includes('plexus.classworlds') ||
+    lowerCommand.includes('org.apache.maven') ||
+    lowerCommand.includes('-dmaven.') ||
+    lowerCommand.includes('/maven/')
+  ) {
+    return 'mvn';
+  }
+  if (
+    lowerCommand.includes('org.gradle.') ||
+    lowerCommand.includes('gradledaemon') ||
+    lowerCommand.includes('gradle-wrapper')
+  ) {
+    return 'gradle';
+  }
+  if (
+    lowerCommand.includes('surefirebooter') ||
+    lowerCommand.includes('junit') ||
+    lowerCommand.includes('testng')
+  ) {
+    return 'junit';
+  }
+  if (
+    lowerCommand.includes('kotlin-compiler') ||
+    lowerCommand.includes('kotlincompiledaemon')
+  ) {
+    return 'kotlinc';
+  }
+  if (lowerCommand.includes('sbt-launch') || lowerCommand.includes('xsbt.boot')) {
+    return 'sbt';
+  }
+  return undefined;
+}
+
+function javaMatchesTargetBin(
+  javaDerivedBin: string | undefined,
+  lowerCommand: string,
+  targetBin: string,
+): boolean {
+  if (targetBin === 'mvn' || targetBin === 'mvnw') {
+    return (
+      javaDerivedBin === 'mvn' ||
+      javaDerivedBin === 'junit' ||
+      lowerCommand.includes('maven') ||
+      lowerCommand.includes('plexus.classworlds')
+    );
+  }
+  if (targetBin === 'gradle' || targetBin === 'gradlew') {
+    return (
+      javaDerivedBin === 'gradle' ||
+      javaDerivedBin === 'junit' ||
+      lowerCommand.includes('gradle')
+    );
+  }
+  if (targetBin === 'kotlinc' || targetBin === 'sbt') {
+    return javaDerivedBin === targetBin;
+  }
+  return false;
 }
 
 function isSelfPsProcess(entry: PsProcessEntry): boolean {
@@ -224,8 +328,11 @@ function splitShellSegments(rawCommand: string): string[] {
       i += 1;
       continue;
     }
-    if (ch === ';' || ch === '\n' || ch === '|') {
+    if (ch === ';' || ch === '\n' || ch === '\r' || ch === '|') {
       push();
+      if (ch === '\r' && next === '\n') {
+        i += 1;
+      }
       continue;
     }
     buf += ch;
@@ -273,7 +380,7 @@ function tokenizePreservingQuotes(segment: string): { text: string; quoted: bool
       wasQuoted = true;
       continue;
     }
-    if (ch === ' ' || ch === '\t' || ch === '\r') {
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
       flush();
       continue;
     }
@@ -309,9 +416,19 @@ function buildQuerySignature(
     .trim()
     .split(/\s+/u)
     .filter((t) => t.length > 0);
+  const segments = splitShellSegments(command);
+  const fallbackBins: string[] = [];
+
   const keyBin = keyTokens[0];
   if (keyBin !== undefined && keyBin.toLowerCase() !== 'shell') {
-    bins.add(normalizeBinName(keyBin));
+    const normalizedKeyBin = normalizeBinName(keyBin);
+    if (normalizedKeyBin.length > 0) {
+      if (SETUP_OR_SINK_BINS.has(normalizedKeyBin)) {
+        fallbackBins.push(normalizedKeyBin);
+      } else {
+        bins.add(normalizedKeyBin);
+      }
+    }
   }
   for (const sub of keyTokens.slice(1)) {
     if (sub.length >= 4 && !sub.startsWith('-')) {
@@ -319,10 +436,10 @@ function buildQuerySignature(
     }
   }
 
-  const segments = splitShellSegments(command);
-  const fallbackBins: string[] = [];
-
   for (const segment of segments) {
+    if (segment.startsWith('#')) {
+      continue;
+    }
     const rawTokens = tokenizePreservingQuotes(segment);
     const cleaned: { text: string; quoted: boolean }[] = [];
 
@@ -445,20 +562,56 @@ function scoreProcessEntry(
     return undefined;
   }
 
-  const entryBin = normalizeBinName(psTokens[0]!);
+  const firstToken = psTokens[0]!;
+  const entryBin = normalizeBinName(firstToken);
+  const macOsMarkerIdx = entry.command.toLowerCase().indexOf('.app/contents/macos/');
+  const isMacOsAppProcess =
+    firstToken.toLowerCase().includes('.app/contents/macos/') ||
+    (macOsMarkerIdx > 0 &&
+      entry.command.startsWith('/') &&
+      !entry.command.slice(0, macOsMarkerIdx).includes(' /') &&
+      !entry.command.slice(0, macOsMarkerIdx).includes(' -'));
+
+  if (isMacOsAppProcess && entryBin !== 'python' && entryBin !== 'python3') {
+    const afterMacOs =
+      macOsMarkerIdx >= 0
+        ? entry.command.slice(macOsMarkerIdx + '.app/contents/macos/'.length).toLowerCase()
+        : '';
+    const directlyMatchesSigBin = sig.bins.some(
+      (b) =>
+        binsMatch(entryBin, b) ||
+        (afterMacOs.length > 0 && (afterMacOs === b || afterMacOs.startsWith(`${b} `))),
+    );
+    if (!directlyMatchesSigBin) {
+      return undefined;
+    }
+  }
+
   let score = 0;
   let directBinMatch = false;
   let matchedBin = false;
   let matchedHighToken = false;
+  let matchedArgToken = false;
+  const lowerCommand = entry.command.toLowerCase();
+  const javaDerivedBin =
+    entryBin === 'java' ? detectJavaBuildOrTestBin(lowerCommand) : undefined;
 
-  if (sig.bins.includes(entryBin)) {
+  if (sig.bins.some((b) => binsMatch(entryBin, b))) {
     score += 60;
     directBinMatch = true;
     matchedBin = true;
+  } else if (
+    entryBin === 'java' &&
+    sig.bins.some((b) => javaMatchesTargetBin(javaDerivedBin, lowerCommand, b))
+  ) {
+    score += 55;
+    directBinMatch = true;
+    matchedBin = true;
   } else if (SHELL_OR_RUNNER_BINS.has(entryBin)) {
-    const hasChildBinInArgs = psTokens
-      .slice(1)
-      .some((tok) => sig.bins.includes(normalizeBinName(tok)));
+    const hasChildBinInArgs = psTokens.slice(1).some((tok) => {
+      const argBin = normalizeBinName(tok);
+      return sig.bins.some((b) => binsMatch(argBin, b));
+    });
     if (hasChildBinInArgs) {
       score += 35;
       matchedBin = true;
@@ -492,17 +645,35 @@ function scoreProcessEntry(
   for (const argTok of sig.argTokens) {
     if (entry.command.includes(argTok)) {
       score += argTok.length >= 6 ? 18 : 12;
+      matchedArgToken = true;
       if (argTok.length >= 6) {
         matchedHighToken = true;
       }
     }
   }
 
+  const hasDistinguishingArgs =
+    sig.quotedTokens.length > 0 || sig.pathTokens.length > 0 || sig.argTokens.length > 0;
+  const matchedCwd = sig.cwd !== undefined && entry.command.includes(sig.cwd);
+  if (
+    SHELL_OR_RUNNER_BINS.has(entryBin) &&
+    hasDistinguishingArgs &&
+    !matchedHighToken &&
+    !matchedArgToken &&
+    !matchedCwd
+  ) {
+    return undefined;
+  }
+
   if (!matchedBin && !matchedHighToken) {
     return undefined;
   }
 
-  if (sig.cwd !== undefined && entry.command.includes(sig.cwd)) {
+  if (sig.bins.length > 0 && !matchedBin) {
+    return undefined;
+  }
+
+  if (matchedCwd) {
     score += 10;
   } else if (sig.cwdBase !== undefined && entry.command.includes(sig.cwdBase)) {
     score += 5;
@@ -600,6 +771,9 @@ function detectBuildOrTestBin(command: string): string | undefined {
   if (BUILD_OR_TEST_BINS.has(execBin)) {
     return execBin;
   }
+  if (execBin === 'java') {
+    return detectJavaBuildOrTestBin(command.toLowerCase());
+  }
   if (execBin === 'node' || execBin === 'python' || execBin === 'python3' || execBin === 'tsx') {
     for (let i = 1; i < Math.min(tokens.length, 4); i += 1) {
       const tok = tokens[i]!;
@@ -691,6 +865,39 @@ function evaluateSubtree(
   return { verdict: 'not_found' };
 }
 
+export function probeEntriesForCommand(
+  entries: readonly PsProcessEntry[],
+  input: {
+    readonly command: string;
+    readonly commandKey: string;
+    readonly cwd?: string;
+  },
+): ProcessProbeResult {
+  const command = typeof input.command === 'string' ? input.command : '';
+  const commandKey = typeof input.commandKey === 'string' ? input.commandKey : '';
+  if (command.trim().length === 0 && commandKey.trim().length === 0) {
+    return { verdict: 'not_found' };
+  }
+  if (entries.length === 0) {
+    return { verdict: 'not_found' };
+  }
+  const signature = buildQuerySignature(command, commandKey, input.cwd);
+  if (
+    signature.bins.length === 0 &&
+    signature.quotedTokens.length === 0 &&
+    signature.pathTokens.length === 0 &&
+    signature.argTokens.length === 0
+  ) {
+    return { verdict: 'not_found' };
+  }
+  const matched = findBestMatch(entries, signature);
+  if (matched === undefined) {
+    return { verdict: 'not_found' };
+  }
+  const subtree = collectSubtree(matched, entries);
+  return evaluateSubtree(matched, subtree);
+}
+
 /**
  * On-demand macOS OS process probe adapter using `ps -axo pid=,ppid=,pcpu=,state=,command=`.
  *
@@ -715,27 +922,7 @@ export class MacOsProcessProbeAdapter implements ProcessProbePort {
       }
 
       const entries = parsePsOutput(rawPs);
-      if (entries.length === 0) {
-        return { verdict: 'not_found' };
-      }
-
-      const signature = buildQuerySignature(command, commandKey, input.cwd);
-      if (
-        signature.bins.length === 0 &&
-        signature.quotedTokens.length === 0 &&
-        signature.pathTokens.length === 0 &&
-        signature.argTokens.length === 0
-      ) {
-        return { verdict: 'not_found' };
-      }
-
-      const matched = findBestMatch(entries, signature);
-      if (matched === undefined) {
-        return { verdict: 'not_found' };
-      }
-
-      const subtree = collectSubtree(matched, entries);
-      return evaluateSubtree(matched, subtree);
+      return probeEntriesForCommand(entries, input);
     } catch {
       return { verdict: 'not_found' };
     }

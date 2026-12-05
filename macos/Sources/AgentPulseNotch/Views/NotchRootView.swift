@@ -26,6 +26,8 @@ public struct NotchRootView: View {
     private let onToggleExpanded: () -> Void
 
     @State private var isHovered = false
+    /// 缓存最近一次微展内容，确保 1.85s 到期收回的弹簧过程中底栏平滑上滑淡出而非首帧瞬时卸载。
+    @State private var displayedPeek: PulseStore.CompletionPeekState?
 
     public init(store: PulseStore, metrics: NotchMetrics, onToggleExpanded: @escaping () -> Void) {
         self.store = store
@@ -37,13 +39,19 @@ public struct NotchRootView: View {
 
     /// 展开：水滴自然弹性下滴（略欠阻尼 → 到底轻轻回弹一次）。
     private var expandSpring: Animation { .spring(response: 0.42, dampingFraction: 0.76) }
-    /// 收起：干脆上弹回刘海，不留拖尾抖动。
-    private var collapseSpring: Animation { .spring(response: 0.28, dampingFraction: 0.92) }
+    /// 收起：干脆利落贴手回弹进刘海，零拖尾滞后感。
+    private var collapseSpring: Animation { .spring(response: 0.21, dampingFraction: 0.90) }
+    /// 完成微展探出：克制舒展，柔和落位。
+    private var peekShowSpring: Animation { .spring(response: 0.34, dampingFraction: 0.85) }
+    /// 完成微展收回：干脆利落回弹进刘海。
+    private var peekHideSpring: Animation { .spring(response: 0.26, dampingFraction: 0.94) }
 
     // MARK: - Body
 
     public var body: some View {
         let expanded = store.visualExpanded
+        let peeking = !expanded && store.visualPeek && store.completionPeek != nil
+        let peekSize = NotchGeometry.peekSize(for: metrics)
         // 展开态高度随内容自适应（见 ExpandedDrawerView 的 PreferenceKey 回调）：
         // 顶边永远贴死屏幕顶部，只伸缩底边。
         let expandedHeight = min(
@@ -52,34 +60,62 @@ public struct NotchRootView: View {
         )
         let islandSize = expanded
             ? CGSize(width: metrics.expandedSize.width, height: expandedHeight)
-            : metrics.collapsedSize
+            : (peeking ? peekSize : metrics.collapsedSize)
         let shape = NotchShape(
-            topEarWidth: expanded ? NotchShape.expandedEarWidth : NotchShape.collapsedEarWidth,
-            bottomRadius: expanded ? NotchShape.expandedCornerRadius : NotchShape.collapsedCornerRadius
+            topEarWidth: expanded ? NotchShape.expandedEarWidth : (peeking ? 8 : NotchShape.collapsedEarWidth),
+            bottomRadius: expanded ? NotchShape.expandedCornerRadius : (peeking ? 16 : NotchShape.collapsedCornerRadius)
         )
 
         ZStack(alignment: .top) {
-            // 窗口画布：展开态左 / 右 / 下各有 18pt 透明呼吸区，纯承接不拦截点击。
+            // 窗口画布：展开态与微展态左 / 右 / 下各有 18pt 透明呼吸区，纯承接不拦截点击。
             Color.clear
                 .allowsHitTesting(false)
 
-            island(shape: shape, size: islandSize, expanded: expanded)
+            island(shape: shape, size: islandSize, expanded: expanded, peeking: peeking, peekSize: peekSize)
+                .animation(expanded ? expandSpring : collapseSpring, value: expanded)
+                .animation(peeking ? peekShowSpring : peekHideSpring, value: peeking)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .animation(expanded ? expandSpring : collapseSpring, value: expanded)
-        .animation(.easeOut(duration: 0.18), value: expandedHeight)
-        .animation(.easeOut(duration: 0.14), value: isHovered)
+        .animation(
+            (expanded && !store.isAnimatingExpansion)
+                ? .spring(response: 0.28, dampingFraction: 0.90)
+                : nil,
+            value: expandedHeight
+        )
+        .environment(store)
         .accessibilityElement(children: .contain)
+        .onAppear {
+            if let current = store.completionPeek {
+                displayedPeek = current
+            }
+        }
+        .onChange(of: store.completionPeek) { _, next in
+            if let next {
+                displayedPeek = next
+            }
+        }
     }
 
     // MARK: - 物理岛体
 
     /// 岛体载体：几何随 `visualExpanded` 插值（宽高 / 底圆角 / 外耳都由 NotchShape 的
-    /// `animatableData` 平滑过渡），阴影只加在它身上，收起态恒为 0 —— 零矩形灰边。
-    private func island(shape: NotchShape, size: CGSize, expanded: Bool) -> some View {
+    /// `animatableData` 平滑过渡），阴影只加在底层纯黑形状上，收起态恒为 0 —— 零矩形灰边。
+    private func island(
+        shape: NotchShape,
+        size: CGSize,
+        expanded: Bool,
+        peeking: Bool,
+        peekSize: CGSize
+    ) -> some View {
         ZStack(alignment: .top) {
-            // 物理刘海底色
+            // 物理刘海底色（贴身柔影仅挂在纯黑形状上，与内部 ScrollView 裁切解耦）
             shape.fill(PulsePalette.island)
+                .shadow(
+                    color: Color.black.opacity(expanded ? 0.22 : (peeking ? 0.16 : 0)),
+                    radius: expanded ? 6 : (peeking ? 5 : 0),
+                    x: 0,
+                    y: expanded ? 3 : (peeking ? 2 : 0)
+                )
 
             // 极淡的顶部微光，制造磨砂玻璃的「有厚度」错觉（不用 blur）
             shape.fill(
@@ -90,11 +126,12 @@ public struct NotchRootView: View {
                 )
             )
 
-            // 悬停微亮（仅折叠态）
+            // 悬停微亮（仅折叠态/微展态，只局部作用在此高光层）
             shape.fill(Color.white.opacity(isHovered && !expanded ? 0.05 : 0))
+                .animation(.easeOut(duration: 0.14), value: isHovered)
 
             // 内容被水滴形状严密裁切，超出的部分（展开抽屉在折叠尺寸下）绝不外溢
-            drawerContent(expanded: expanded)
+            drawerContent(expanded: expanded, peeking: peeking, peekSize: peekSize)
                 .frame(width: size.width, height: size.height, alignment: .top)
                 .clipShape(shape)
 
@@ -106,24 +143,18 @@ public struct NotchRootView: View {
         .onHover { hovering in
             isHovered = hovering
         }
-        // 贴身柔影：展开态一点点落地感，收起态恒为 0；极轻的 opacity + 小半径
-        // 才是 Apple 的贴身影，太大太黑会在底部糊出一块厚黑块。
-        .shadow(
-            color: Color.black.opacity(expanded ? 0.16 : 0),
-            radius: expanded ? 6 : 0,
-            x: 0,
-            y: expanded ? 2 : 0
-        )
     }
 
-    // MARK: - 折叠 / 展开内容（同一 ZStack，靠 opacity + 位移交叉过渡）
+    // MARK: - 折叠 / 微展 / 展开内容（同一 ZStack，靠 opacity + 位移交叉过渡）
 
-    private func drawerContent(expanded: Bool) -> some View {
+    private func drawerContent(expanded: Bool, peeking: Bool, peekSize: CGSize) -> some View {
         // 抽屉内部高度跟随内容自适应高度，不再硬编码死在 540。
         let drawerHeight = min(
             max(store.desiredExpandedHeight, NotchGeometry.minExpandedHeight),
             NotchGeometry.maxExpandedHeight
         )
+        let collapsedOrPeekWidth = peeking ? peekSize.width : metrics.collapsedSize.width
+        let collapsedOrPeekHeight = peeking ? peekSize.height : metrics.collapsedSize.height
 
         return ZStack(alignment: .top) {
             // 展开抽屉：固定 610 宽排版，随水滴下滴轻微下滑 + 放大显现
@@ -138,20 +169,41 @@ public struct NotchRootView: View {
             .opacity(expanded ? 1 : 0)
             .allowsHitTesting(expanded)
 
-            // 折叠胶囊：只在未视觉展开时可见，随展开快速淡出，不与抽屉重叠
-            CollapsedPillView(
-                store: store,
-                metrics: metrics,
-                isHovered: isHovered,
-                onTap: toggleExpanded
-            )
-            .frame(width: metrics.collapsedSize.width, height: metrics.collapsedSize.height)
+            // 折叠 / 微展态：只在未视觉展开时可见，随展开快速淡出，不与抽屉重叠
+            VStack(spacing: 0) {
+                CollapsedPillView(
+                    store: store,
+                    metrics: metrics,
+                    isHovered: isHovered,
+                    onTap: handleCollapsedOrPeekTap,
+                    containerWidth: collapsedOrPeekWidth,
+                    topEarInset: peeking ? 8 : NotchShape.collapsedEarWidth
+                )
+                .frame(width: collapsedOrPeekWidth, height: metrics.collapsedSize.height)
+
+                if let peek = store.completionPeek ?? displayedPeek {
+                    CompletionPeekBarView(peek: peek, onTap: handleCollapsedOrPeekTap)
+                        .frame(width: peekSize.width, height: NotchGeometry.completionPeekShelfHeight, alignment: .top)
+                        .opacity(peeking ? 1 : 0)
+                        .offset(y: peeking ? 0 : -4)
+                        .allowsHitTesting(peeking)
+                }
+            }
+            .frame(width: collapsedOrPeekWidth, height: collapsedOrPeekHeight, alignment: .top)
             .opacity(expanded ? 0 : 1)
             .allowsHitTesting(!expanded)
         }
     }
 
     // MARK: - 交互
+
+    private func handleCollapsedOrPeekTap() {
+        if store.completionPeek != nil {
+            store.activateCompletionPeek()
+        } else {
+            toggleExpanded()
+        }
+    }
 
     /// 展开动作优先交给宿主（它要同步编排 NSPanel 的 frame 与 visualExpanded）。
     /// 若宿主的回调只做窗口尺寸、没有翻转 store，则在这里兜底翻转，
@@ -161,6 +213,113 @@ public struct NotchRootView: View {
         onToggleExpanded()
         if store.isExpanded == wasExpanded {
             store.toggleExpanded()
+        }
+    }
+}
+
+// MARK: - 完成微展底栏
+
+private struct CompletionPeekBarView: View {
+    let peek: PulseStore.CompletionPeekState
+    let onTap: () -> Void
+
+    private var statusSymbolName: String {
+        switch peek.tone {
+        case .success: return "checkmark.circle.fill"
+        case .warn: return "clock.badge.questionmark"
+        case .failed: return "xmark.circle.fill"
+        }
+    }
+
+    private var statusColor: Color {
+        switch peek.tone {
+        case .success: return PulsePalette.emerald
+        case .warn: return PulsePalette.warn
+        case .failed: return PulsePalette.coral
+        }
+    }
+
+    private var statusLabel: String {
+        switch peek.tone {
+        case .success: return "已完成"
+        case .warn: return "待核验"
+        case .failed: return "失败"
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(Color.white.opacity(0.06))
+                .frame(height: 0.75)
+                .padding(.horizontal, 20)
+
+            HStack(spacing: 10) {
+                AgentLogoView(agentType: peek.agentType, isProcessing: false, size: 32)
+                    .fixedSize()
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(peek.title)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(PulsePalette.primaryText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Text(peek.subtitle)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(PulsePalette.secondaryText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+
+                Spacer(minLength: 6)
+
+                HStack(spacing: 5) {
+                    HStack(spacing: 4) {
+                        Image(systemName: statusSymbolName)
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text(statusLabel)
+                            .font(.system(size: 9.5, weight: .semibold))
+                    }
+                    .foregroundStyle(statusColor)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(statusColor.opacity(0.14))
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .stroke(statusColor.opacity(0.26), lineWidth: 0.75)
+                    )
+                    .fixedSize()
+
+                    if peek.remainingBusyCount > 0 {
+                        Text("余 \(peek.remainingBusyCount) 运行中")
+                            .font(.system(size: 9, weight: .semibold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(Color.white.opacity(0.76))
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 3)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(Color.white.opacity(0.08))
+                            )
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .stroke(Color.white.opacity(0.12), lineWidth: 0.75)
+                            )
+                            .fixedSize()
+                    }
+                }
+                .layoutPriority(1)
+            }
+            .padding(.horizontal, 20)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            onTap()
         }
     }
 }

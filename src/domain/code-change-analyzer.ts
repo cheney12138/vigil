@@ -16,6 +16,11 @@ const NOISE_PATH_PATTERNS: readonly RegExp[] = [
   /^(?:\/private)?\/tmp\//iu,
   /^\/var\/folders\//iu,
   /\/\.gemini\//iu,
+  /\/\.claude\/(?:projects|sessions|session-env|todos|plans|shell-snapshots|statsig|telemetry|paste-cache|file-history)\//iu,
+  /\/\.codex\/(?:sessions|archived_sessions|shell_snapshots|tmp|\.tmp|cache)\//iu,
+  /\/\.workbuddy\/(?:projects|tasks|plans|file-history|traces|audit-log|app)\//iu,
+  /\/\.copilot\/(?:session-state|logs|pkg)\//iu,
+  /\/\.codebuddy\//iu,
   /\/\.agent-pulse\//iu,
   /\/Library\/Caches\//iu,
   /\/subagent-artifacts\//iu,
@@ -222,6 +227,11 @@ export function extractVerificationSummary(
     return `Swift 测试 ${swiftTestingMatch[1]} 项通过`;
   }
 
+  const zhRatioTestMatch = /((?:Swift\s*)?测试\s*\d+\/\d+\s*通过)/u.exec(output);
+  if (zhRatioTestMatch?.[1] !== undefined) {
+    return clipOneLine(zhRatioTestMatch[1], 88);
+  }
+
   if (/Built app bundle:|Build complete!/iu.test(output)) {
     return '构建成功';
   }
@@ -233,4 +243,24 @@ export function extractVerificationSummary(
   }
 
   return undefined;
+}
+
+/**
+ * 判断命令输出/摘要是否带有明确测试或构建验证特征（如 `Swift 测试 161/161 通过`、`Build complete!`）。
+ */
+export function isVerificationOutputFeature(text: string | undefined): boolean {
+  if (text === undefined) {
+    return false;
+  }
+  const trimmed = text.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  return (
+    /(?:Swift\s*)?测试\s*\d+(?:\/\d+)?\s*(?:项)?通过/u.test(trimmed) ||
+    /\d+\/\d+\s*项检查通过/u.test(trimmed) ||
+    /\bBuild complete!|Built app bundle:|构建成功|校验通过|Verify \[PASS/iu.test(trimmed) ||
+    /Executed\s+\d+\s+tests?,\s+with\s+0\s+failures?/iu.test(trimmed) ||
+    /Test run with\s+\d+\s+tests?.*passed/iu.test(trimmed)
+  );
 }

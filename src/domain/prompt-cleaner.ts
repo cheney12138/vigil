@@ -21,6 +21,8 @@
  *   d) 收敛空行与多余空白。
  */
 
+import { parseMulticaPromptMeta } from './multica.js';
+
 const MAX_CLEAN_CHARS = 400;
 /** 角色标题的显示上限（字）；超过就退化到首句截断。 */
 const MAX_ROLE_CHARS = 22;
@@ -254,6 +256,13 @@ function stripSystemFraming(raw: string): string {
       break;
     }
   }
+  // 剥离派发子代理常见的路径定位套话前缀（如「你在 `/Users/xxx/repo` 执行 ...」），让任务主体直接浮现。
+  const workspaceLeadPattern =
+    /^(?:请)?(?:你)?(?:在|于)\s*[`「“"']?\/[^\s`」”"']+[`」”"']?\s*(?:仓库|目录|项目|工作区|代码库)?(?:中|里|下)?(?:执行|负责|处理|完成|修改|排查|修复)?\s*/u;
+  const strippedLead = body.replace(workspaceLeadPattern, '').trim();
+  if (strippedLead.length >= 6) {
+    body = strippedLead;
+  }
   return body.trim();
 }
 
@@ -263,7 +272,7 @@ function stripSystemFraming(raw: string): string {
  */
 function polishRoleCore(captured: string): string {
   let core = captured.trim();
-  core = core.replace(/AgentPulse/giu, ' ');
+  core = core.replace(/AgentPulse|Vigil/giu, ' ');
   core = core.replace(/\bv?\d+(?:\.\d+)+(?:[-.\w]*)?/giu, ' ');
   core = core.replace(/「[^」]*」/gu, ' ');
   core = core.replace(/[(（][^)）]*[)）]/gu, ' ');
@@ -388,6 +397,10 @@ export function cleanPromptText(raw: string): string {
   const stripped = stripPromptMetadata(source);
   if (stripped.trim().length === 0) {
     return '';
+  }
+  const multica = parseMulticaPromptMeta(stripped);
+  if (multica?.triggerSummary !== undefined && multica.triggerSummary.length > 0) {
+    return clipText(sanitizePromptImages(multica.triggerSummary), MAX_CLEAN_CHARS);
   }
   const framed = stripSystemFraming(stripped);
   const role = framed.trim().length > 0

@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import {
   emptyTokenAmount,
   isTransientAgentSlip,
+  normalizeAdoptionAgent,
   toErrorFingerprint,
   type ActionKind,
   type AgentKind,
@@ -18,11 +19,15 @@ import {
   type AssetTier,
   type EvidenceBundle,
   type ExportTarget,
+  type HarnessAdoptionAction,
+  type HarnessAdoptionEvent,
   type IngestCursor,
   type InteractionCategory,
   type InteractionVerdict,
   type InteractionVerdictEvidence,
   type ParsedTraceBatch,
+  type PolicyHitRecord,
+  type PolicyHitStatRow,
   type ResumeContext,
   type SearchHit,
   type SearchQuery,
@@ -30,6 +35,7 @@ import {
   type SignalStatus,
   type SignalType,
   type StatsReport,
+  type SubagentRun,
   type ToolInvocation,
   type TopErrorRow,
   type TraceSession,
@@ -60,6 +66,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   project_key      TEXT,
   git_branch       TEXT,
   title            TEXT,
+  parent_session_id TEXT,
+  subagent_type    TEXT,
   started_at       INTEGER NOT NULL,
   last_active_at   INTEGER NOT NULL,
   turn_count       INTEGER NOT NULL DEFAULT 0,
@@ -110,7 +118,8 @@ CREATE TABLE IF NOT EXISTS tool_invocations (
   exit_code         INTEGER,
   error_fingerprint TEXT,
   error_snippet     TEXT,
-  duration_ms       INTEGER
+  duration_ms       INTEGER,
+  result_bytes      INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_inv_session_seq ON tool_invocations(session_id, seq);
 CREATE INDEX IF NOT EXISTS idx_inv_skeleton ON tool_invocations(cmd_skeleton, timestamp DESC);
@@ -155,6 +164,7 @@ CREATE TABLE IF NOT EXISTS assets (
   project_key            TEXT,
   title                  TEXT NOT NULL,
   fingerprint            TEXT NOT NULL,
+  signal_fingerprint     TEXT,
   target_paths_json      TEXT NOT NULL,
   content_hash           TEXT NOT NULL,
   status                 TEXT NOT NULL DEFAULT 'draft',
@@ -162,7 +172,12 @@ CREATE TABLE IF NOT EXISTS assets (
   violation_count        INTEGER NOT NULL DEFAULT 0,
   last_hit_at            INTEGER,
   created_at             INTEGER NOT NULL,
-  adopted_at             INTEGER
+  adopted_at             INTEGER,
+  ai_review_json         TEXT,
+  ai_reviewed_at         INTEGER,
+  source_digest          TEXT,
+  final_content          TEXT,
+  dismiss_reason         TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_assets_fp ON assets(fingerprint, status);
 
@@ -187,6 +202,51 @@ CREATE TABLE IF NOT EXISTS interaction_verdicts (
 );
 CREATE INDEX IF NOT EXISTS idx_iv_cat_topic ON interaction_verdicts(category, canonical_topic);
 CREATE INDEX IF NOT EXISTS idx_iv_proj ON interaction_verdicts(project_key, category);
+
+CREATE TABLE IF NOT EXISTS harness_adoptions (
+  adoption_id   TEXT PRIMARY KEY,
+  agent         TEXT NOT NULL,
+  pack_version  TEXT NOT NULL,
+  action        TEXT NOT NULL,
+  target_path   TEXT,
+  adopted_at    INTEGER NOT NULL,
+  note          TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_harness_adoptions_agent_ts
+  ON harness_adoptions(agent, adopted_at DESC);
+
+CREATE TABLE IF NOT EXISTS subagent_runs (
+  run_id            TEXT PRIMARY KEY,
+  parent_session_id TEXT NOT NULL,
+  agent             TEXT NOT NULL,
+  model             TEXT NOT NULL,
+  burn_input        INTEGER NOT NULL DEFAULT 0,
+  burn_output       INTEGER NOT NULL DEFAULT 0,
+  burn_reasoning    INTEGER NOT NULL DEFAULT 0,
+  cache_read        INTEGER NOT NULL DEFAULT 0,
+  cache_write       INTEGER NOT NULL DEFAULT 0,
+  cost_usd          REAL,
+  turns             INTEGER NOT NULL DEFAULT 0,
+  exit_code         INTEGER NOT NULL DEFAULT 0,
+  timestamp         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_subagent_runs_parent ON subagent_runs(parent_session_id);
+CREATE INDEX IF NOT EXISTS idx_subagent_runs_ts ON subagent_runs(timestamp);
+
+CREATE TABLE IF NOT EXISTS policy_hits (
+  hit_id      TEXT PRIMARY KEY,
+  timestamp   INTEGER NOT NULL,
+  agent       TEXT NOT NULL,
+  project_key TEXT,
+  rule_id     TEXT NOT NULL,
+  rule_kind   TEXT NOT NULL,
+  decision    TEXT NOT NULL,
+  tool_name   TEXT,
+  target      TEXT,
+  asset_id    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_policy_hits_rule ON policy_hits(rule_id, timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_policy_hits_ts ON policy_hits(timestamp DESC);
 `;
 
 function sanitizeFtsQuery(raw: string): string | null {
@@ -215,6 +275,10 @@ function rowToSession(r: Record<string, unknown>): TraceSession {
     projectKey: r.project_key != null ? String(r.project_key) : undefined,
     gitBranch: r.git_branch != null ? String(r.git_branch) : undefined,
     title: r.title != null ? String(r.title) : undefined,
+    parentSessionId:
+      r.parent_session_id != null ? String(r.parent_session_id) : undefined,
+    subagentType:
+      r.subagent_type != null ? String(r.subagent_type) : undefined,
     startedAt: Number(r.started_at),
     lastActiveAt: Number(r.last_active_at),
     turnCount: Number(r.turn_count ?? 0),
@@ -280,6 +344,32 @@ function rowToInvocation(r: Record<string, unknown>): ToolInvocation {
       r.error_fingerprint != null ? String(r.error_fingerprint) : undefined,
     errorSnippet: r.error_snippet != null ? String(r.error_snippet) : undefined,
     durationMs: r.duration_ms != null ? Number(r.duration_ms) : undefined,
+    resultBytes: r.result_bytes != null ? Number(r.result_bytes) : undefined,
+  };
+}
+
+function rowToSubagentRun(r: Record<string, unknown>): SubagentRun {
+  const reasoning = Number(r.burn_reasoning ?? 0);
+  return {
+    runId: String(r.run_id),
+    parentSessionId: String(r.parent_session_id),
+    agent: String(r.agent),
+    model: String(r.model),
+    tokens: {
+      burn: {
+        input: Number(r.burn_input ?? 0),
+        output: Number(r.burn_output ?? 0),
+        ...(reasoning > 0 ? { reasoning } : {}),
+      },
+      cache: {
+        read: Number(r.cache_read ?? 0),
+        write: Number(r.cache_write ?? 0),
+      },
+    },
+    cost: r.cost_usd != null ? Number(r.cost_usd) : undefined,
+    turns: Number(r.turns ?? 0),
+    exitCode: Number(r.exit_code ?? 0),
+    timestamp: Number(r.timestamp),
   };
 }
 
@@ -302,16 +392,86 @@ function rowToSignal(r: Record<string, unknown>): Signal {
   };
 }
 
+export interface SqliteTraceStoreOptions {
+  readonly readOnly?: boolean;
+  readonly busyTimeoutMs?: number;
+}
+
 export class SqliteTraceStore implements TraceStore {
   readonly db: DatabaseSync;
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, options: SqliteTraceStoreOptions = {}) {
+    const readOnly = options.readOnly === true;
+    const busyTimeoutMs =
+      typeof options.busyTimeoutMs === "number" &&
+      Number.isFinite(options.busyTimeoutMs) &&
+      options.busyTimeoutMs >= 0
+        ? Math.floor(options.busyTimeoutMs)
+        : 3000;
+
+    if (readOnly) {
+      this.db = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        this.db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs};`);
+      } catch {
+        // Ignore busy_timeout pragma failures on read-only handles.
+      }
+      return;
+    }
+
     if (dbPath !== ":memory:") {
       mkdirSync(dirname(dbPath), { recursive: true });
     }
     this.db = new DatabaseSync(dbPath);
+    this.db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs};`);
     this.db.exec(SCHEMA_DDL);
     this.migrateInteractionVerdictsSchema();
+    this.migrateTraceSchema();
+  }
+
+  private migrateTraceSchema(): void {
+    const sessionCols = this.db
+      .prepare(`PRAGMA table_info(sessions)`)
+      .all() as Array<{ name: string }>;
+    const sessionColNames = new Set(sessionCols.map((c) => c.name));
+    if (!sessionColNames.has("parent_session_id")) {
+      this.db.exec(`ALTER TABLE sessions ADD COLUMN parent_session_id TEXT`);
+    }
+    if (!sessionColNames.has("subagent_type")) {
+      this.db.exec(`ALTER TABLE sessions ADD COLUMN subagent_type TEXT`);
+    }
+    this.db.exec(
+      `CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id)`,
+    );
+
+    const invCols = this.db
+      .prepare(`PRAGMA table_info(tool_invocations)`)
+      .all() as Array<{ name: string }>;
+    const invColNames = new Set(invCols.map((c) => c.name));
+    if (!invColNames.has("result_bytes")) {
+      this.db.exec(`ALTER TABLE tool_invocations ADD COLUMN result_bytes INTEGER`);
+    }
+
+    const assetCols = this.db
+      .prepare(`PRAGMA table_info(assets)`)
+      .all() as Array<{ name: string }>;
+    const assetColNames = new Set(assetCols.map((c) => c.name));
+    const assetMissingCols: Array<[string, string]> = [
+      ["signal_fingerprint", "TEXT"],
+      ["ai_review_json", "TEXT"],
+      ["ai_reviewed_at", "INTEGER"],
+      ["source_digest", "TEXT"],
+      ["final_content", "TEXT"],
+      ["dismiss_reason", "TEXT"],
+    ];
+    for (const [col, colType] of assetMissingCols) {
+      if (!assetColNames.has(col)) {
+        this.db.exec(`ALTER TABLE assets ADD COLUMN ${col} ${colType}`);
+      }
+    }
+    this.db.exec(
+      `CREATE INDEX IF NOT EXISTS idx_assets_signal_fp ON assets(signal_fingerprint, status)`,
+    );
   }
 
   private migrateInteractionVerdictsSchema(): void {
@@ -346,6 +506,7 @@ export class SqliteTraceStore implements TraceStore {
       DELETE FROM tool_invocations;
       DELETE FROM turns;
       DELETE FROM sessions;
+      DELETE FROM subagent_runs;
       DELETE FROM ingest_cursors;
       DELETE FROM signals WHERE status = 'raw' AND llm_verdict_json IS NULL;
       COMMIT;
@@ -409,227 +570,249 @@ export class SqliteTraceStore implements TraceStore {
     const s = batch.session;
     const now = cursor.lastSyncedAt;
 
+    const isSubagentMetaOnly =
+      batch.turns.length === 0 &&
+      batch.invocations.length === 0 &&
+      batch.pendingResults.length === 0 &&
+      ((batch.subagentRuns?.length ?? 0) > 0 || s.filePath.endsWith("_meta.json"));
+
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      // 1. Upsert session row (preserve existing fields on incremental append)
-      const startedAt = s.startedAt ?? now;
-      const lastActiveAt = s.lastActiveAt ?? startedAt;
-      const costDelta = s.costUsd ?? null;
+      if (!isSubagentMetaOnly) {
+        // 1. Upsert session row (preserve existing fields on incremental append)
+        const startedAt = s.startedAt ?? now;
+        const lastActiveAt = s.lastActiveAt ?? startedAt;
+        const costDelta = s.costUsd ?? null;
 
-      this.db
-        .prepare(
-          `INSERT INTO sessions (
-             session_id, agent, file_path, cwd, project_key, git_branch, title,
-             started_at, last_active_at, turn_count,
-             burn_input, burn_output, burn_reasoning, cache_read, cache_write, cost_usd
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, ?)
-           ON CONFLICT(session_id) DO UPDATE SET
-             file_path = excluded.file_path,
-             cwd = COALESCE(excluded.cwd, sessions.cwd),
-             project_key = COALESCE(excluded.project_key, sessions.project_key),
-             git_branch = COALESCE(excluded.git_branch, sessions.git_branch),
-             title = COALESCE(sessions.title, excluded.title),
-             started_at = CASE WHEN excluded.started_at > 0 AND excluded.started_at < sessions.started_at THEN excluded.started_at ELSE sessions.started_at END,
-             last_active_at = MAX(sessions.last_active_at, excluded.last_active_at),
-             cost_usd = CASE
-               WHEN excluded.cost_usd IS NULL THEN sessions.cost_usd
-               ELSE COALESCE(sessions.cost_usd, 0) + excluded.cost_usd
-             END`,
-        )
-        .run(
-          s.sessionId,
-          s.agent,
-          s.filePath,
-          s.cwd ?? null,
-          s.projectKey ?? null,
-          s.gitBranch ?? null,
-          s.title ?? null,
-          startedAt,
-          lastActiveAt,
-          costDelta,
+        this.db
+          .prepare(
+            `INSERT INTO sessions (
+               session_id, agent, file_path, cwd, project_key, git_branch, title,
+               parent_session_id, subagent_type,
+               started_at, last_active_at, turn_count,
+               burn_input, burn_output, burn_reasoning, cache_read, cache_write, cost_usd
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, ?)
+             ON CONFLICT(session_id) DO UPDATE SET
+               file_path = excluded.file_path,
+               cwd = COALESCE(excluded.cwd, sessions.cwd),
+               project_key = COALESCE(excluded.project_key, sessions.project_key),
+               git_branch = COALESCE(excluded.git_branch, sessions.git_branch),
+               title = COALESCE(sessions.title, excluded.title),
+               parent_session_id = COALESCE(excluded.parent_session_id, sessions.parent_session_id),
+               subagent_type = COALESCE(excluded.subagent_type, sessions.subagent_type),
+               started_at = CASE WHEN excluded.started_at > 0 AND excluded.started_at < sessions.started_at THEN excluded.started_at ELSE sessions.started_at END,
+               last_active_at = MAX(sessions.last_active_at, excluded.last_active_at),
+               cost_usd = CASE
+                 WHEN excluded.cost_usd IS NULL THEN sessions.cost_usd
+                 ELSE COALESCE(sessions.cost_usd, 0) + excluded.cost_usd
+               END`,
+          )
+          .run(
+            s.sessionId,
+            s.agent,
+            s.filePath,
+            s.cwd ?? null,
+            s.projectKey ?? null,
+            s.gitBranch ?? null,
+            s.title ?? null,
+            s.parentSessionId ?? null,
+            s.subagentType ?? null,
+            startedAt,
+            lastActiveAt,
+            costDelta,
+          );
+
+        // 2. Upsert turns + turns_fts (only delete from FTS5 on conflict to avoid O(N^2) unindexed scan)
+        const turnExists = this.db.prepare(`SELECT 1 FROM turns WHERE turn_id = ?`);
+        const upsertTurn = this.db.prepare(
+          `INSERT INTO turns (
+             turn_id, session_id, seq, role, timestamp, model, provider,
+             text_content, stop_reason, burn_input, burn_output, burn_reasoning,
+             cache_read, cache_write, raw_byte_offset
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(turn_id) DO UPDATE SET
+             seq = excluded.seq,
+             role = excluded.role,
+             timestamp = excluded.timestamp,
+             model = COALESCE(excluded.model, turns.model),
+             provider = COALESCE(excluded.provider, turns.provider),
+             text_content = COALESCE(excluded.text_content, turns.text_content),
+             stop_reason = COALESCE(excluded.stop_reason, turns.stop_reason),
+             burn_input = excluded.burn_input,
+             burn_output = excluded.burn_output,
+             burn_reasoning = excluded.burn_reasoning,
+             cache_read = excluded.cache_read,
+             cache_write = excluded.cache_write,
+             raw_byte_offset = COALESCE(excluded.raw_byte_offset, turns.raw_byte_offset)`,
+        );
+        const delTurnFts = this.db.prepare(`DELETE FROM turns_fts WHERE turn_id = ?`);
+        const insTurnFts = this.db.prepare(
+          `INSERT INTO turns_fts (turn_id, session_id, text_content) VALUES (?, ?, ?)`,
         );
 
-      // 2. Upsert turns + turns_fts (only delete from FTS5 on conflict to avoid O(N^2) unindexed scan)
-      const turnExists = this.db.prepare(`SELECT 1 FROM turns WHERE turn_id = ?`);
-      const upsertTurn = this.db.prepare(
-        `INSERT INTO turns (
-           turn_id, session_id, seq, role, timestamp, model, provider,
-           text_content, stop_reason, burn_input, burn_output, burn_reasoning,
-           cache_read, cache_write, raw_byte_offset
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(turn_id) DO UPDATE SET
-           seq = excluded.seq,
-           role = excluded.role,
-           timestamp = excluded.timestamp,
-           model = COALESCE(excluded.model, turns.model),
-           provider = COALESCE(excluded.provider, turns.provider),
-           text_content = COALESCE(excluded.text_content, turns.text_content),
-           stop_reason = COALESCE(excluded.stop_reason, turns.stop_reason),
-           burn_input = excluded.burn_input,
-           burn_output = excluded.burn_output,
-           burn_reasoning = excluded.burn_reasoning,
-           cache_read = excluded.cache_read,
-           cache_write = excluded.cache_write,
-           raw_byte_offset = COALESCE(excluded.raw_byte_offset, turns.raw_byte_offset)`,
-      );
-      const delTurnFts = this.db.prepare(`DELETE FROM turns_fts WHERE turn_id = ?`);
-      const insTurnFts = this.db.prepare(
-        `INSERT INTO turns_fts (turn_id, session_id, text_content) VALUES (?, ?, ?)`,
-      );
+        for (const t of batch.turns) {
+          const tok = t.tokens ?? emptyTokenAmount();
+          const existed = turnExists.get(t.turnId) !== undefined;
+          upsertTurn.run(
+            t.turnId,
+            t.sessionId,
+            t.seq,
+            t.role,
+            t.timestamp,
+            t.model ?? null,
+            t.provider ?? null,
+            t.textContent ?? null,
+            t.stopReason ?? null,
+            tok.burn.input,
+            tok.burn.output,
+            tok.burn.reasoning ?? 0,
+            tok.cache.read,
+            tok.cache.write,
+            t.rawByteOffset ?? null,
+          );
+          if (existed) {
+            delTurnFts.run(t.turnId);
+          }
+          if (t.textContent && t.textContent.trim()) {
+            insTurnFts.run(t.turnId, t.sessionId, t.textContent);
+          }
+        }
 
-      for (const t of batch.turns) {
-        const tok = t.tokens ?? emptyTokenAmount();
-        const existed = turnExists.get(t.turnId) !== undefined;
-        upsertTurn.run(
-          t.turnId,
-          t.sessionId,
-          t.seq,
-          t.role,
-          t.timestamp,
-          t.model ?? null,
-          t.provider ?? null,
-          t.textContent ?? null,
-          t.stopReason ?? null,
-          tok.burn.input,
-          tok.burn.output,
-          tok.burn.reasoning ?? 0,
-          tok.cache.read,
-          tok.cache.write,
-          t.rawByteOffset ?? null,
+        // 3. Upsert tool_invocations + invocations_fts
+        const invExists = this.db.prepare(
+          `SELECT 1 FROM tool_invocations WHERE invocation_id = ?`,
         );
-        if (existed) {
-          delTurnFts.run(t.turnId);
-        }
-        if (t.textContent && t.textContent.trim()) {
-          insTurnFts.run(t.turnId, t.sessionId, t.textContent);
-        }
-      }
-
-      // 3. Upsert tool_invocations + invocations_fts
-      const invExists = this.db.prepare(
-        `SELECT 1 FROM tool_invocations WHERE invocation_id = ?`,
-      );
-      const upsertInv = this.db.prepare(
-        `INSERT INTO tool_invocations (
-           invocation_id, session_id, turn_id, seq, timestamp,
-           tool_name, raw_tool_name, action_kind, raw_command, cmd_skeleton,
-           primary_target, args_json, is_error, exit_code,
-           error_fingerprint, error_snippet, duration_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(invocation_id) DO UPDATE SET
-           is_error = CASE WHEN excluded.is_error != -1 THEN excluded.is_error ELSE tool_invocations.is_error END,
-           exit_code = COALESCE(excluded.exit_code, tool_invocations.exit_code),
-           error_fingerprint = COALESCE(excluded.error_fingerprint, tool_invocations.error_fingerprint),
-           error_snippet = COALESCE(excluded.error_snippet, tool_invocations.error_snippet),
-           duration_ms = COALESCE(excluded.duration_ms, tool_invocations.duration_ms)`,
-      );
-      const delInvFts = this.db.prepare(
-        `DELETE FROM invocations_fts WHERE invocation_id = ?`,
-      );
-      const insInvFts = this.db.prepare(
-        `INSERT INTO invocations_fts (
-           invocation_id, session_id, raw_command, primary_target, error_snippet
-         ) VALUES (?, ?, ?, ?, ?)`,
-      );
-
-      for (const inv of batch.invocations) {
-        const existed = invExists.get(inv.invocationId) !== undefined;
-        upsertInv.run(
-          inv.invocationId,
-          inv.sessionId,
-          inv.turnId,
-          inv.seq,
-          inv.timestamp,
-          inv.toolName,
-          inv.rawToolName,
-          inv.actionKind,
-          inv.rawCommand ?? null,
-          inv.cmdSkeleton ?? null,
-          inv.primaryTarget ?? null,
-          inv.argsJson ?? null,
-          inv.isError,
-          inv.exitCode ?? null,
-          inv.errorFingerprint ?? null,
-          inv.errorSnippet ?? null,
-          inv.durationMs ?? null,
+        const upsertInv = this.db.prepare(
+          `INSERT INTO tool_invocations (
+             invocation_id, session_id, turn_id, seq, timestamp,
+             tool_name, raw_tool_name, action_kind, raw_command, cmd_skeleton,
+             primary_target, args_json, is_error, exit_code,
+             error_fingerprint, error_snippet, duration_ms, result_bytes
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(invocation_id) DO UPDATE SET
+             is_error = CASE WHEN excluded.is_error != -1 THEN excluded.is_error ELSE tool_invocations.is_error END,
+             exit_code = COALESCE(excluded.exit_code, tool_invocations.exit_code),
+             error_fingerprint = COALESCE(excluded.error_fingerprint, tool_invocations.error_fingerprint),
+             error_snippet = COALESCE(excluded.error_snippet, tool_invocations.error_snippet),
+             duration_ms = COALESCE(excluded.duration_ms, tool_invocations.duration_ms),
+             result_bytes = COALESCE(excluded.result_bytes, tool_invocations.result_bytes)`,
         );
-        if (existed) {
-          delInvFts.run(inv.invocationId);
-        }
-        if (inv.rawCommand || inv.primaryTarget || inv.errorSnippet) {
-          insInvFts.run(
+        const delInvFts = this.db.prepare(
+          `DELETE FROM invocations_fts WHERE invocation_id = ?`,
+        );
+        const insInvFts = this.db.prepare(
+          `INSERT INTO invocations_fts (
+             invocation_id, session_id, raw_command, primary_target, error_snippet
+           ) VALUES (?, ?, ?, ?, ?)`,
+        );
+
+        for (const inv of batch.invocations) {
+          const existed = invExists.get(inv.invocationId) !== undefined;
+          upsertInv.run(
             inv.invocationId,
             inv.sessionId,
-            inv.rawCommand ?? "",
-            inv.primaryTarget ?? "",
-            inv.errorSnippet ?? "",
+            inv.turnId,
+            inv.seq,
+            inv.timestamp,
+            inv.toolName,
+            inv.rawToolName,
+            inv.actionKind,
+            inv.rawCommand ?? null,
+            inv.cmdSkeleton ?? null,
+            inv.primaryTarget ?? null,
+            inv.argsJson ?? null,
+            inv.isError,
+            inv.exitCode ?? null,
+            inv.errorFingerprint ?? null,
+            inv.errorSnippet ?? null,
+            inv.durationMs ?? null,
+            inv.resultBytes ?? null,
           );
-        }
-      }
-
-      // 4. Close any cross-batch tool results
-      if (batch.pendingResults.length > 0) {
-        const selectInv = this.db.prepare(
-          `SELECT invocation_id, tool_name, cmd_skeleton, raw_command, primary_target, timestamp
-           FROM tool_invocations WHERE invocation_id = ?`,
-        );
-        const updateInv = this.db.prepare(
-          `UPDATE tool_invocations
-           SET is_error = ?, exit_code = ?, error_fingerprint = ?, error_snippet = ?, duration_ms = ?
-           WHERE invocation_id = ?`,
-        );
-
-        for (const res of batch.pendingResults) {
-          const invId = `${res.sessionId}:${res.toolCallId}`;
-          const existing = selectInv.get(invId) as Record<string, unknown> | undefined;
-          if (!existing) continue;
-          const isErrorNum = res.isError ? 1 : 0;
-          const errFp =
-            res.isError && res.errorSnippet
-              ? toErrorFingerprint(
-                  String(existing.tool_name),
-                  String(existing.cmd_skeleton ?? ""),
-                  res.errorSnippet,
-                )
-              : null;
-          const durationMs =
-            res.durationMs ??
-            Math.max(0, res.timestamp - Number(existing.timestamp));
-
-          updateInv.run(
-            isErrorNum,
-            res.exitCode ?? null,
-            errFp || null,
-            res.errorSnippet ?? null,
-            durationMs,
-            invId,
-          );
-          delInvFts.run(invId);
-          if (existing.raw_command || existing.primary_target || res.errorSnippet) {
+          if (existed) {
+            delInvFts.run(inv.invocationId);
+          }
+          if (inv.rawCommand || inv.primaryTarget || inv.errorSnippet) {
             insInvFts.run(
-              invId,
-              res.sessionId,
-              existing.raw_command != null ? String(existing.raw_command) : "",
-              existing.primary_target != null ? String(existing.primary_target) : "",
-              res.errorSnippet ?? "",
+              inv.invocationId,
+              inv.sessionId,
+              inv.rawCommand ?? "",
+              inv.primaryTarget ?? "",
+              inv.errorSnippet ?? "",
             );
           }
         }
+
+        // 4. Close any cross-batch tool results
+        if (batch.pendingResults.length > 0) {
+          const selectInv = this.db.prepare(
+            `SELECT invocation_id, tool_name, cmd_skeleton, raw_command, primary_target, timestamp
+             FROM tool_invocations WHERE invocation_id = ?`,
+          );
+          const updateInv = this.db.prepare(
+            `UPDATE tool_invocations
+             SET is_error = ?, exit_code = ?, error_fingerprint = ?, error_snippet = ?, duration_ms = ?,
+                 result_bytes = COALESCE(?, result_bytes)
+             WHERE invocation_id = ?`,
+          );
+
+          for (const res of batch.pendingResults) {
+            const invId = `${res.sessionId}:${res.toolCallId}`;
+            const existing = selectInv.get(invId) as Record<string, unknown> | undefined;
+            if (!existing) continue;
+            const isErrorNum = res.isError ? 1 : 0;
+            const errFp =
+              res.isError && res.errorSnippet
+                ? toErrorFingerprint(
+                    String(existing.tool_name),
+                    String(existing.cmd_skeleton ?? ""),
+                    res.errorSnippet,
+                  )
+                : null;
+            const durationMs =
+              res.durationMs ??
+              Math.max(0, res.timestamp - Number(existing.timestamp));
+
+            updateInv.run(
+              isErrorNum,
+              res.exitCode ?? null,
+              errFp || null,
+              res.errorSnippet ?? null,
+              durationMs,
+              res.resultBytes ?? null,
+              invId,
+            );
+            delInvFts.run(invId);
+            if (existing.raw_command || existing.primary_target || res.errorSnippet) {
+              insInvFts.run(
+                invId,
+                res.sessionId,
+                existing.raw_command != null ? String(existing.raw_command) : "",
+                existing.primary_target != null ? String(existing.primary_target) : "",
+                res.errorSnippet ?? "",
+              );
+            }
+          }
+        }
+
+        // 5. Recompute session aggregate totals from turns for exact idempotency
+        this.db
+          .prepare(
+            `UPDATE sessions SET
+               turn_count = (SELECT COUNT(*) FROM turns WHERE session_id = sessions.session_id),
+               burn_input = COALESCE((SELECT SUM(burn_input) FROM turns WHERE session_id = sessions.session_id), 0),
+               burn_output = COALESCE((SELECT SUM(burn_output) FROM turns WHERE session_id = sessions.session_id), 0),
+               burn_reasoning = COALESCE((SELECT SUM(burn_reasoning) FROM turns WHERE session_id = sessions.session_id), 0),
+               cache_read = COALESCE((SELECT SUM(cache_read) FROM turns WHERE session_id = sessions.session_id), 0),
+               cache_write = COALESCE((SELECT SUM(cache_write) FROM turns WHERE session_id = sessions.session_id), 0)
+             WHERE session_id = ?`,
+          )
+          .run(s.sessionId);
       }
 
-      // 5. Recompute session aggregate totals from turns for exact idempotency
-      this.db
-        .prepare(
-          `UPDATE sessions SET
-             turn_count = (SELECT COUNT(*) FROM turns WHERE session_id = sessions.session_id),
-             burn_input = COALESCE((SELECT SUM(burn_input) FROM turns WHERE session_id = sessions.session_id), 0),
-             burn_output = COALESCE((SELECT SUM(burn_output) FROM turns WHERE session_id = sessions.session_id), 0),
-             burn_reasoning = COALESCE((SELECT SUM(burn_reasoning) FROM turns WHERE session_id = sessions.session_id), 0),
-             cache_read = COALESCE((SELECT SUM(cache_read) FROM turns WHERE session_id = sessions.session_id), 0),
-             cache_write = COALESCE((SELECT SUM(cache_write) FROM turns WHERE session_id = sessions.session_id), 0)
-           WHERE session_id = ?`,
-        )
-        .run(s.sessionId);
+      // 5b. Upsert standalone subagent runs if present in batch
+      if (batch.subagentRuns && batch.subagentRuns.length > 0) {
+        this.writeSubagentRuns(batch.subagentRuns);
+      }
 
       // 6. Save ingest cursor
       this.db
@@ -1025,6 +1208,88 @@ export class SqliteTraceStore implements TraceStore {
     }));
   }
 
+  private writeSubagentRuns(runs: readonly SubagentRun[]): void {
+    const stmt = this.db.prepare(
+      `INSERT INTO subagent_runs (
+         run_id, parent_session_id, agent, model,
+         burn_input, burn_output, burn_reasoning, cache_read, cache_write,
+         cost_usd, turns, exit_code, timestamp
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(run_id) DO UPDATE SET
+         parent_session_id = excluded.parent_session_id,
+         agent = excluded.agent,
+         model = excluded.model,
+         burn_input = excluded.burn_input,
+         burn_output = excluded.burn_output,
+         burn_reasoning = excluded.burn_reasoning,
+         cache_read = excluded.cache_read,
+         cache_write = excluded.cache_write,
+         cost_usd = excluded.cost_usd,
+         turns = excluded.turns,
+         exit_code = excluded.exit_code,
+         timestamp = excluded.timestamp`,
+    );
+    for (const r of runs) {
+      const tok = r.tokens ?? emptyTokenAmount();
+      stmt.run(
+        r.runId,
+        r.parentSessionId,
+        r.agent,
+        r.model,
+        tok.burn.input,
+        tok.burn.output,
+        tok.burn.reasoning ?? 0,
+        tok.cache.read,
+        tok.cache.write,
+        r.cost ?? null,
+        r.turns,
+        r.exitCode,
+        r.timestamp,
+      );
+    }
+  }
+
+  upsertSubagentRuns(runs: readonly SubagentRun[]): void {
+    if (runs.length === 0) return;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.writeSubagentRuns(runs);
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  listSubagentRuns(
+    options: { sinceMs?: number; parentSessionId?: string } = {},
+  ): SubagentRun[] {
+    const conds: string[] = [];
+    const params: (string | number)[] = [];
+    if (options.sinceMs != null) {
+      conds.push("timestamp >= ?");
+      params.push(options.sinceMs);
+    }
+    if (options.parentSessionId) {
+      conds.push("parent_session_id = ?");
+      params.push(options.parentSessionId);
+    }
+    const where = conds.length > 0 ? `WHERE ${conds.join(" AND ")}` : "";
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM subagent_runs ${where} ORDER BY timestamp DESC, run_id ASC`,
+        )
+        .all(...params) as Record<string, unknown>[];
+      return rows.map(rowToSubagentRun);
+    } catch (err) {
+      if (err instanceof Error && /no such table/i.test(err.message)) {
+        return [];
+      }
+      throw err;
+    }
+  }
+
   replaceRawSignals(signals: readonly Signal[], projectKey?: string): void {
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -1161,9 +1426,13 @@ export class SqliteTraceStore implements TraceStore {
   getActiveAssetByFingerprint(fingerprint: string): AssetRecord | null {
     const row = this.db
       .prepare(
-        `SELECT * FROM assets WHERE fingerprint = ? AND status = 'active' LIMIT 1`,
+        `SELECT * FROM assets
+         WHERE (fingerprint = ? OR signal_fingerprint = ?)
+           AND status IN ('active', 'violated')
+         ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, created_at DESC
+         LIMIT 1`,
       )
-      .get(fingerprint) as Record<string, unknown> | undefined;
+      .get(fingerprint, fingerprint) as Record<string, unknown> | undefined;
     if (!row) return null;
     return {
       assetId: String(row.asset_id),
@@ -1172,6 +1441,8 @@ export class SqliteTraceStore implements TraceStore {
       projectKey: row.project_key != null ? String(row.project_key) : null,
       title: String(row.title),
       fingerprint: String(row.fingerprint),
+      signalFingerprint:
+        row.signal_fingerprint != null ? String(row.signal_fingerprint) : undefined,
       targetPaths: JSON.parse(String(row.target_paths_json)) as string[],
       contentHash: String(row.content_hash),
       status: row.status as AssetStatus,
@@ -1195,12 +1466,13 @@ export class SqliteTraceStore implements TraceStore {
     this.db
       .prepare(
         `INSERT INTO assets (
-           asset_id, level, scope, project_key, title, fingerprint,
+           asset_id, level, scope, project_key, title, fingerprint, signal_fingerprint,
            target_paths_json, content_hash, status, evidence_signal_ids,
            violation_count, last_hit_at, created_at, adopted_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(asset_id) DO UPDATE SET
            level = excluded.level,
+           signal_fingerprint = COALESCE(excluded.signal_fingerprint, assets.signal_fingerprint),
            status = excluded.status,
            violation_count = excluded.violation_count,
            last_hit_at = excluded.last_hit_at,
@@ -1213,6 +1485,7 @@ export class SqliteTraceStore implements TraceStore {
         asset.projectKey ?? null,
         asset.title,
         asset.fingerprint,
+        asset.signalFingerprint ?? null,
         JSON.stringify(asset.targetPaths),
         asset.contentHash,
         asset.status,
@@ -1466,6 +1739,128 @@ export class SqliteTraceStore implements TraceStore {
       this.db.exec("COMMIT");
     } catch (err) {
       this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  recordHarnessAdoption(event: HarnessAdoptionEvent): void {
+    const normalizedAgent = normalizeAdoptionAgent(event.agent);
+    this.db
+      .prepare(
+        `INSERT INTO harness_adoptions (
+           adoption_id, agent, pack_version, action, target_path, adopted_at, note
+         ) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(adoption_id) DO UPDATE SET
+           agent = excluded.agent,
+           pack_version = excluded.pack_version,
+           action = excluded.action,
+           target_path = excluded.target_path,
+           adopted_at = excluded.adopted_at,
+           note = excluded.note`,
+      )
+      .run(
+        event.adoptionId,
+        normalizedAgent,
+        event.packVersion,
+        event.action,
+        event.targetPath ?? null,
+        event.adoptedAt,
+        event.note ?? null,
+      );
+  }
+
+  listHarnessAdoptions(
+    options: { agent?: string } = {},
+  ): HarnessAdoptionEvent[] {
+    let rows: Record<string, unknown>[];
+    try {
+      rows = options.agent
+        ? (this.db
+            .prepare(
+              `SELECT * FROM harness_adoptions
+               WHERE agent = ?
+               ORDER BY adopted_at ASC, adoption_id ASC`,
+            )
+            .all(normalizeAdoptionAgent(options.agent)) as Record<
+            string,
+            unknown
+          >[])
+        : (this.db
+            .prepare(
+              `SELECT * FROM harness_adoptions
+               ORDER BY adopted_at ASC, adoption_id ASC`,
+            )
+            .all() as Record<string, unknown>[]);
+    } catch (err) {
+      if (err instanceof Error && /no such table/i.test(err.message)) {
+        return [];
+      }
+      throw err;
+    }
+
+    return rows.map((r) => ({
+      adoptionId: String(r.adoption_id),
+      agent: String(r.agent),
+      packVersion: String(r.pack_version),
+      action: r.action as HarnessAdoptionAction,
+      ...(r.target_path != null ? { targetPath: String(r.target_path) } : {}),
+      adoptedAt: Number(r.adopted_at),
+      ...(r.note != null ? { note: String(r.note) } : {}),
+    }));
+  }
+
+  recordPolicyHit(hit: PolicyHitRecord): void {
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO policy_hits (
+           hit_id, timestamp, agent, project_key, rule_id, rule_kind, decision, tool_name, target, asset_id
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        hit.hitId,
+        hit.timestamp,
+        hit.agent,
+        hit.projectKey ?? null,
+        hit.ruleId,
+        hit.ruleKind,
+        hit.decision,
+        hit.toolName ?? null,
+        hit.target ?? null,
+        hit.assetId ?? null,
+      );
+  }
+
+  listPolicyHitStats(options: { sinceMs?: number } = {}): PolicyHitStatRow[] {
+    const hasSince = options.sinceMs != null;
+    const where = hasSince ? "WHERE timestamp >= ?" : "";
+    const params = hasSince ? [options.sinceMs!] : [];
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT rule_id,
+                  MAX(rule_kind) AS rule_kind,
+                  COALESCE(SUM(CASE WHEN decision = 'deny' THEN 1 ELSE 0 END), 0) AS deny_count,
+                  COALESCE(SUM(CASE WHEN decision = 'confirm' THEN 1 ELSE 0 END), 0) AS confirm_count,
+                  COALESCE(SUM(CASE WHEN decision = 'allow' THEN 1 ELSE 0 END), 0) AS allow_count,
+                  MAX(timestamp) AS last_hit_at
+           FROM policy_hits
+           ${where}
+           GROUP BY rule_id
+           ORDER BY (deny_count + confirm_count + allow_count) DESC, last_hit_at DESC, rule_id ASC`,
+        )
+        .all(...params) as Record<string, unknown>[];
+      return rows.map((r) => ({
+        ruleId: String(r.rule_id),
+        ruleKind: String(r.rule_kind),
+        denyCount: Number(r.deny_count ?? 0),
+        confirmCount: Number(r.confirm_count ?? 0),
+        allowCount: Number(r.allow_count ?? 0),
+        lastHitAt: Number(r.last_hit_at ?? 0),
+      }));
+    } catch (err) {
+      if (err instanceof Error && /no such table/i.test(err.message)) {
+        return [];
+      }
       throw err;
     }
   }

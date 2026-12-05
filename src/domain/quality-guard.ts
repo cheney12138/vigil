@@ -1,4 +1,4 @@
-import { isNoiseFilePath } from './code-change-analyzer.js';
+import { isNoiseFilePath, isVerificationOutputFeature } from './code-change-analyzer.js';
 import type {
   ActionStartedFact,
   DeliveryReceipt,
@@ -449,7 +449,7 @@ const TECH_STACK_VERIFY_HINT: Readonly<Record<TechStack, string>> = {
 };
 
 const GENERIC_VERIFY_RUNNER_PATTERN =
-  /\b(?:make|gmake|just|bazel|buck|playwright|cypress|mrn-verify)\b|(?:^|[\s/])(?:cap(?=[._-]|\b)|capture[\w.-]*|screenshot[\w.-]*)/iu;
+  /\b(?:make|gmake|just|bazel|buck|playwright|cypress|mrn-verify)\b|(?:^|[\s/])(?:cap(?=[._-]|\b)|capture[\w.-]*|screenshot[\w.-]*)|(?:^|[\s/])(?:regress[\w.-]*|verify[\w.-]*|check[\w.-]*|validate[\w.-]*|(?:[\w.-]*[._-])?ci(?:[._-][\w.-]*)?)\.(?:sh|bash)\b|(?:^|\s)(?:(?:bash|sh|zsh|dash)\s+)?(?:\.?\/)?(?:[\w.-]+\/)*(?:ci|regress|verify)\/[\w.-]+\.(?:sh|bash)\b/iu;
 
 const TS_VERIFY_PATTERN =
   /\b(?:npm|pnpm|yarn|bun|npx|pnpx|bunx|tsc|vitest|jest|eslint|biome|oxlint|tsup|rollup|webpack|tsx|ts-node)\b|\bvite\s+build\b|\bnode\b[^;&|\n]*\s--test\b|[\w./-]+\.(?:ts|tsx|js|jsx|mjs|cjs|mts|cts)\b/iu;
@@ -574,6 +574,10 @@ export function evaluateDeliveryReceipt(input: DeliveryReceiptInput): DeliveryRe
   let lastVerifyFailTs = 0;
   let lastVerifyFailOrder = -1;
   let lastVerifyFailSummary: string | undefined;
+  let lastErrorOrder = -1;
+  let lastRecoveryOrder = -1;
+  let lastFinishedIsError = false;
+  let lastFinishedErrorSummary: string | undefined;
 
   for (let order = 0; order < facts.length; order += 1) {
     const fact = facts[order];
@@ -612,7 +616,23 @@ export function evaluateDeliveryReceipt(input: DeliveryReceiptInput): DeliveryRe
 
     if (fact.kind === 'action_finished') {
       const started = callMap.get(fact.callId);
-      if (started?.category !== 'verify') {
+      lastFinishedIsError = fact.isError;
+      if (fact.isError) {
+        lastErrorOrder = order;
+        lastFinishedErrorSummary = firstCleanErrorLine(fact.errorSummary ?? fact.outputSummary);
+      } else if (
+        started?.category === 'verify' ||
+        started?.category === 'mutate' ||
+        started?.category === 'probe'
+      ) {
+        lastRecoveryOrder = order;
+      }
+
+      const isVerify =
+        started?.category === 'verify' ||
+        (started?.category === 'probe' &&
+          isVerificationOutputFeature(fact.outputSummary ?? fact.errorSummary));
+      if (!isVerify || started === undefined) {
         continue;
       }
       const verifyEffectivelyPassed =
@@ -665,10 +685,20 @@ export function evaluateDeliveryReceipt(input: DeliveryReceiptInput): DeliveryRe
       lastVerifyFailTs > lastVerifyPassTs ||
       (lastVerifyFailTs === lastVerifyPassTs && lastVerifyFailOrder > lastVerifyPassOrder));
 
+  const passedAfterLastMutation =
+    lastVerifyPassOrder >= 0 &&
+    (lastVerifyPassTs > lastSourceMutationTs ||
+      (lastVerifyPassTs === lastSourceMutationTs && lastVerifyPassOrder >= lastSourceMutationOrder));
+
+  const hasUnrecoveredErrorLoop =
+    input.hasErrorLoop === true &&
+    !passedAfterLastMutation &&
+    (lastErrorOrder < 0 || lastFinishedIsError || lastRecoveryOrder < lastErrorOrder);
+
   const mutatedCount = mutatedSourceFiles.length;
   if (mutatedCount === 0) {
     const cleanPassOnly =
-      !verifyFailedAfterPass && input.hasErrorLoop !== true && lastVerifyPassOrder >= 0;
+      !verifyFailedAfterPass && !hasUnrecoveredErrorLoop && lastVerifyPassOrder >= 0;
     return {
       verdict: 'read_only',
       summary: '',
@@ -686,29 +716,32 @@ export function evaluateDeliveryReceipt(input: DeliveryReceiptInput): DeliveryRe
 
   const topFiles = formatTopFileNames(mutatedSourceFiles);
 
-  if (input.hasErrorLoop === true || verifyFailedAfterPass) {
-    const baseSummary = `改 ${mutatedCount} 文件 · 末次校验仍失败`;
+  if (verifyFailedAfterPass || hasUnrecoveredErrorLoop) {
+    const isVerifyFail = verifyFailedAfterPass || lastVerifyFailOrder >= 0;
+    const baseSummary = isVerifyFail
+      ? `改 ${mutatedCount} 文件 · 末次校验仍失败`
+      : `改 ${mutatedCount} 文件 · 错误循环未恢复`;
+    const rawFailSummary = isVerifyFail
+      ? lastVerifyFailSummary
+      : (lastVerifyFailSummary ?? lastFinishedErrorSummary);
     let summary = baseSummary;
-    if (lastVerifyFailSummary !== undefined) {
-      const candidate = `${baseSummary}（${lastVerifyFailSummary}）`;
+    if (rawFailSummary !== undefined) {
+      const candidate = `${baseSummary}（${rawFailSummary}）`;
       if (candidate.length <= MAX_FAIL_SUMMARY_CHARS) {
         summary = candidate;
       }
     }
     const errHint =
-      lastVerifyFailSummary === undefined ? '' : `（${clipText(lastVerifyFailSummary, 48)}）`;
+      rawFailSummary === undefined ? '' : `（${clipText(rawFailSummary, 48)}）`;
     return {
       verdict: 'failing_exit',
       summary,
       mutatedSourceFiles: mutatedCount,
-      followUpPrompt: `本轮修改了 ${topFiles}，但末次校验仍处于失败状态${errHint}。请先定位并修复该报错，重新运行编译/测试确认全绿后再交付。`,
+      followUpPrompt: isVerifyFail
+        ? `本轮修改了 ${topFiles}，但末次校验仍处于失败状态${errHint}。请先定位并修复该报错，重新运行编译/测试确认全绿后再交付。`
+        : `本轮修改了 ${topFiles}，但工具执行陷入未恢复的报错循环${errHint}。请先定位并解决该报错，再补跑编译/测试确认通过。`,
     };
   }
-
-  const passedAfterLastMutation =
-    lastVerifyPassOrder >= 0 &&
-    (lastVerifyPassTs > lastSourceMutationTs ||
-      (lastVerifyPassTs === lastSourceMutationTs && lastVerifyPassOrder >= lastSourceMutationOrder));
 
   if (passedAfterLastMutation) {
     const uncoveredStacks: TechStack[] = [];
@@ -763,7 +796,7 @@ export function evaluateDeliveryReceipt(input: DeliveryReceiptInput): DeliveryRe
 
   return {
     verdict: 'unverified_mutation',
-    summary: `改 ${mutatedCount} 文件 · 末次改动后未跑校验`,
+    summary: `改 ${mutatedCount} 文件 · 末次改动后未跑编译/测试`,
     mutatedSourceFiles: mutatedCount,
     followUpPrompt: `你刚才修改了 ${topFiles}，但尚未运行任何编译或测试校验。请补跑对应验证确认无回归后再交付。`,
   };

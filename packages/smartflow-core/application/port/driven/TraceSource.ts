@@ -2,6 +2,7 @@
  * Driven Port · 多源会话轨迹数据源接口
  */
 import type { AgentKind, ToolInvocation, ToolResultEvent, TraceSession, TraceTurn } from "../../../domain/trace.js";
+import type { SubagentRun } from "../../../domain/subagent.js";
 
 export interface IngestCursor {
   filePath: string;
@@ -39,6 +40,8 @@ export interface ParsedTraceBatch {
   invocations: ToolInvocation[];
   /** 跨增量批次闭合的 tool_result（同一批次内的已在 invocations 中配对） */
   pendingResults: Array<ToolResultEvent & { sessionId: string }>;
+  /** 可选：独立进程子代理账本（如 Pi subagent-artifacts/*_meta.json） */
+  subagentRuns?: SubagentRun[];
   newByteOffset: number;
 }
 

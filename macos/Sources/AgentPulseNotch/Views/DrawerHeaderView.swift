@@ -2,7 +2,7 @@ import SwiftUI
 import Foundation
 
 // ============================================================================
-// DrawerHeaderView — 展开抽屉顶栏：静态品牌标 + 项目 Tab + 控制按钮
+// DrawerHeaderView — 展开抽屉顶栏：项目 Tab + 控制按钮
 //
 // macOS 26 避坑：不使用 `.compositingGroup()` 与 `.blur(...)`；
 // 内部 Logo 一律保持静止（isProcessing: false）。
@@ -11,32 +11,6 @@ import Foundation
 struct DrawerHeaderView: View {
     let store: PulseStore
     let onCollapse: () -> Void
-
-    /// 顶栏品牌区归属（仅用于旧版无 workspaces/notchState 的 daemon 兜底）。
-    private var brandSession: LiveSessionSnapshot? {
-        if let selected = store.selectedSession, selected.liveState.isBusy { return selected }
-        if let busy = store.sessions.first(where: { $0.liveState.isBusy }) { return busy }
-        return store.selectedSession
-    }
-
-    private var brandAgentType: String {
-        if let notch = store.notchState, !notch.brandAgentType.isEmpty {
-            return notch.brandAgentType
-        }
-        if !store.workspaces.isEmpty {
-            if let selected = store.selectedWorkspace {
-                return orchestratorBrand(of: selected) ?? selected.agentTypes.first ?? "pi"
-            }
-            if let busy = store.workspaces.first(where: \.isBusy) {
-                return orchestratorBrand(of: busy) ?? busy.agentTypes.first ?? "pi"
-            }
-            if let first = store.workspaces.first {
-                return orchestratorBrand(of: first) ?? first.agentTypes.first ?? "pi"
-            }
-            return "pi"
-        }
-        return brandSession?.agentType ?? "pi"
-    }
 
     /// 工作区的主控品牌：进行中的编排波次优先，其次任意编排波次（旧版 daemon 不发该字段时为 nil）。
     private func orchestratorBrand(of workspace: WorkspaceSummary) -> String? {
@@ -51,226 +25,78 @@ struct DrawerHeaderView: View {
         return nil
     }
 
-    var body: some View {
-        HStack(spacing: 8) {
-            // 展开抽屉保持克制静止（仅折叠态刘海跳动吸睛），避免满屏多个 Logo 同时乱跳造成视觉干扰。
-            HStack(spacing: 6) {
-                AgentLogoView(agentType: brandAgentType, isProcessing: false, size: 15)
+    private var zoneDivider: some View {
+        Rectangle()
+            .fill(Color.white.opacity(0.12))
+            .frame(width: 1, height: 13)
+    }
 
-                Text("AgentPulse")
-                    .font(.system(size: 12.5, weight: .semibold, design: .rounded))
-                    .foregroundStyle(PulsePalette.primaryText)
-                    .lineLimit(1)
+    var body: some View {
+        HStack(spacing: 0) {
+            // 左中区（项目 / 作用域上下文导航）：从左边缘清爽对齐展示
+            topSwitcher
+                .padding(.trailing, 10)
+
+            zoneDivider
+                .padding(.trailing, 10)
+
+            // 右区（收起控制）
+            HStack(spacing: 6) {
+                iconButton(systemName: "chevron.up", help: "收起") {
+                    onCollapse()
+                }
             }
             .fixedSize()
-
-            topSwitcher
-                .padding(.leading, 4)
-
-            modeSegmentedSwitcher
-            iconButton(systemName: "chevron.up", help: "收起") {
-                onCollapse()
-            }
         }
         .padding(.horizontal, 18)
         .padding(.bottom, 9)
     }
 
-    /// 顶部切换栏的数据源：资产工坊展示作用域 Tab；运行态优先项目 Tab，旧版 daemon 回落会话胶囊。
+    /// 顶部切换栏的数据源：优先项目 Tab，旧版 daemon 回落会话胶囊。
     @ViewBuilder
     private var topSwitcher: some View {
-        if store.drawerMode == .assets {
-            assetScopeSwitcher
-        } else if store.workspaces.isEmpty {
+        if store.workspaces.isEmpty {
             sessionSwitcher
         } else {
             workspaceSwitcher
         }
     }
 
-    /// 顶栏双视图分段切换器（实时任务监控 ↔ 经验资产沉淀）：
-    /// 两个模式始终并列可见，当前所在视图高亮，彻底消除「单按钮点完变身」与「纯数字 80 不知所指」的歧义。
-    private var modeSegmentedSwitcher: some View {
-        let isRuntime = store.drawerMode == .runtime
-        let isAssets = store.drawerMode == .assets
-        let running = store.activeWorkerCount
-        let hasRedAlert = store.workspaces.contains(where: \.hasVisibleRedAlert)
-        let pendingCount = store.pendingAssetCount
-
-        return HStack(spacing: 2) {
-            // 段 1：实时监控视图
-            Button {
-                withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
-                    store.setDrawerMode(.runtime)
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    if running > 0 || hasRedAlert {
-                        StatusDot(
-                            color: hasRedAlert ? PulsePalette.coral : PulsePalette.emerald,
-                            size: 5,
-                            glowing: !isRuntime
-                        )
-                    }
-                    Text("监控")
-                        .font(.system(size: 9.5, weight: isRuntime ? .semibold : .medium))
-                        .foregroundStyle(isRuntime ? PulsePalette.primaryText : PulsePalette.secondaryText)
-                }
-                .padding(.horizontal, 7.5)
-                .padding(.vertical, 3.5)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(isRuntime ? PulsePalette.cardFillStrong : Color.clear)
-                )
-                .overlay(
-                    Capsule(style: .continuous)
-                        .stroke(isRuntime ? Color.white.opacity(0.16) : Color.clear, lineWidth: 1)
-                )
-                .contentShape(Capsule(style: .continuous))
-            }
-            .buttonStyle(.plain)
-            .help("实时任务监控视图")
-
-            // 段 2：经验资产沉淀视图
-            Button {
-                withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
-                    store.setDrawerMode(.assets)
-                }
-            } label: {
-                HStack(spacing: 3.5) {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 8.5, weight: .semibold))
-                        .foregroundStyle(
-                            isAssets || pendingCount > 0
-                                ? PulsePalette.sky
-                                : PulsePalette.tertiaryText
-                        )
-                    Text("沉淀")
-                        .font(.system(size: 9.5, weight: isAssets ? .semibold : .medium))
-                        .foregroundStyle(isAssets ? PulsePalette.primaryText : PulsePalette.secondaryText)
-                    if pendingCount > 0 {
-                        Text("\(pendingCount)")
-                            .font(.system(size: 8.5, weight: .bold, design: .rounded))
-                            .monospacedDigit()
-                            .foregroundStyle(PulsePalette.sky)
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 0.5)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(PulsePalette.sky.opacity(isAssets ? 0.22 : 0.14))
-                            )
-                    }
-                }
-                .padding(.horizontal, 7.5)
-                .padding(.vertical, 3.5)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(isAssets ? PulsePalette.sky.opacity(0.14) : Color.clear)
-                )
-                .overlay(
-                    Capsule(style: .continuous)
-                        .stroke(isAssets ? PulsePalette.sky.opacity(0.36) : Color.clear, lineWidth: 1)
-                )
-                .contentShape(Capsule(style: .continuous))
-            }
-            .buttonStyle(.plain)
-            .help(
-                pendingCount > 0
-                    ? "经验沉淀工坊（共 \(pendingCount) 条待审阅规范/手册）"
-                    : "经验沉淀工坊（暂无待审阅项）"
-            )
-        }
-        .padding(2)
-        .background(
-            Capsule(style: .continuous)
-                .fill(Color.white.opacity(0.04))
-        )
-        .overlay(
-            Capsule(style: .continuous)
-                .stroke(PulsePalette.hairline, lineWidth: 1)
-        )
-        .fixedSize()
-    }
-
-    // MARK: - 经验工坊作用域 Tab
-
-    private var assetScopeSwitcher: some View {
-        let tabs = store.assetScopeTabs
-        return headerTabScrollContainer {
-            HStack(spacing: 5) {
-                ForEach(tabs) { tab in
-                    assetScopeTab(tab)
-                }
-            }
-        }
-    }
-
-    private func assetScopeTab(_ tab: PulseStore.AssetScopeTab) -> some View {
-        let isSelected = tab.id == store.selectedAssetScope
-        return Button {
-            store.selectAssetScope(tab.id)
-        } label: {
-            HStack(spacing: 4) {
-                Text(tab.label)
-                    .font(.system(size: 10, weight: isSelected ? .semibold : .medium))
-                    .foregroundStyle(isSelected ? PulsePalette.primaryText : PulsePalette.secondaryText)
-                    .lineLimit(1)
-                Text("\(tab.count)")
-                    .font(.system(size: 8.5, weight: .semibold, design: .rounded))
-                    .monospacedDigit()
-                    .foregroundStyle(isSelected ? PulsePalette.sky : PulsePalette.tertiaryText)
-                    .fixedSize()
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3.5)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(isSelected ? PulsePalette.cardFillStrong : Color.clear)
-            )
-            .overlay(
-                Capsule(style: .continuous)
-                    .stroke(isSelected ? Color.white.opacity(0.16) : Color.clear, lineWidth: 1)
-            )
-            .contentShape(Capsule(style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .fixedSize(horizontal: true, vertical: false)
-    }
-
     // MARK: - 项目工作区 Tab（同名项目永不重复）
 
     private var workspaceSwitcher: some View {
-        let visible = Array(uniqueWorkspaces.prefix(6))
-        return headerTabScrollContainer {
-            HStack(spacing: 5) {
-                ForEach(visible) { workspace in
-                    workspaceTab(workspace)
+        HStack(spacing: 4) {
+            headerTabScrollContainer {
+                HStack(spacing: 5) {
+                    ForEach(uniqueWorkspaces) { workspace in
+                        workspaceTab(workspace)
+                    }
                 }
+            }
+            if store.hasClearableCompletedWorkspaces {
+                ClearCompletedWorkspacesButton(
+                    count: store.clearableCompletedWorkspaceCount,
+                    action: {
+                        store.clearCompletedWorkspaces()
+                    }
+                )
             }
         }
     }
 
-    /// 顶栏水平切换容器：占满中间全部可用宽度，内容较少时靠右对齐，溢出时支持横向滚动并以 10pt 柔边渐隐。
+    /// 顶栏水平切换容器：占满中间可用宽度，从左向右自然排列，溢出时支持横向滚动并在右侧以 10pt 柔边渐隐。
     private func headerTabScrollContainer<Content: View>(
         @ViewBuilder content: @escaping () -> Content
     ) -> some View {
         GeometryReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 content()
-                    .padding(.horizontal, 6)
+                    .padding(.leading, 2)
+                    .padding(.trailing, 10)
                     .padding(.vertical, 1)
-                    .frame(minWidth: proxy.size.width, alignment: .trailing)
+                    .frame(minWidth: proxy.size.width, alignment: .leading)
             }
             .frame(width: proxy.size.width, height: 24)
-            .overlay(alignment: .leading) {
-                LinearGradient(
-                    colors: [PulsePalette.island, PulsePalette.island.opacity(0)],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
-                .frame(width: 10)
-                .allowsHitTesting(false)
-            }
             .overlay(alignment: .trailing) {
                 LinearGradient(
                     colors: [PulsePalette.island.opacity(0), PulsePalette.island],
@@ -281,16 +107,22 @@ struct DrawerHeaderView: View {
                 .allowsHitTesting(false)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .trailing)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .frame(height: 24)
     }
 
-    /// 同名项目只留一个 Tab（按项目名/cwd 去重）—— 彻底告别 3 个重复的 agentBuild。
+    /// 同名项目只留一个 Tab（按项目名/cwd 去重）—— 彻底告别 3 个重复的 agentBuild；
+    /// Multica 需求工作区则按 `workspace.id` 独立保留，确保不同需求各有专属 Tab。
     private var uniqueWorkspaces: [WorkspaceSummary] {
         var seen = Set<String>()
         var unique: [WorkspaceSummary] = []
         for workspace in store.workspaces {
-            let key = workspace.projectName.isEmpty ? workspace.cwd : workspace.projectName
+            let isMultica = workspace.id.hasPrefix("multica:") || workspace.multicaRequirement != nil
+            let key: String = if isMultica {
+                workspace.id
+            } else {
+                workspace.projectName.isEmpty ? workspace.cwd : workspace.projectName
+            }
             if seen.insert(key).inserted {
                 unique.append(workspace)
             }
@@ -303,26 +135,21 @@ struct DrawerHeaderView: View {
         let isWorkspaceRunning = workspace.isBusy && workspace.waves.contains(where: \.isRunning)
         let running = isWorkspaceRunning ? workspace.liveWorkerCount : 0
         let isRed = workspace.hasVisibleRedAlert
-        let isAmber = workspace.hasVisibleAmberAlert
+        let isWaiting = workspace.hasWaitingUser
         let dotColor: Color = if isRed {
             PulsePalette.coral
-        } else if isAmber {
+        } else if isWaiting {
             PulsePalette.amber
         } else if isWorkspaceRunning {
             PulsePalette.emerald
         } else {
-            PulsePalette.tertiaryText
+            Color.white.opacity(0.24)
         }
-        let agentType = orchestratorBrand(of: workspace) ?? workspace.agentTypes.first ?? "pi"
-
         return Button {
             store.selectWorkspace(workspace.id)
         } label: {
             HStack(spacing: 4.5) {
-                StatusDot(color: dotColor, size: 5, glowing: isWorkspaceRunning || isRed)
-                // 所有项目 Tab 一致展示所属 Agent 品牌标（空闲/未选中时轻度降噪，不再消失）
-                AgentLogoView(agentType: agentType, isProcessing: false, size: 9.5)
-                    .opacity(isSelected || isWorkspaceRunning ? 1.0 : 0.62)
+                StatusDot(color: dotColor, size: 5, glowing: isWorkspaceRunning || isRed || isWaiting)
                 Text(workspace.projectName)
                     .font(.system(size: 10, weight: isSelected ? .semibold : .medium))
                     .foregroundStyle(isSelected ? PulsePalette.primaryText : PulsePalette.secondaryText)
@@ -348,6 +175,8 @@ struct DrawerHeaderView: View {
             .contentShape(Capsule(style: .continuous))
         }
         .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
         .fixedSize(horizontal: true, vertical: false)
         .help("\(workspace.projectName)\n\(abbreviateHome(workspace.cwd))")
     }
@@ -450,9 +279,6 @@ struct DrawerHeaderView: View {
         } label: {
             HStack(spacing: 4) {
                 StatusDot(color: tint, size: 5.5, glowing: false)
-                if session.liveState.isBusy {
-                    AgentLogoView(agentType: session.agentType, isProcessing: false, size: 9)
-                }
                 Text(title)
                     .font(.system(size: 9.5, weight: .semibold))
                     .foregroundStyle(isSelected ? PulsePalette.primaryText : PulsePalette.secondaryText)
@@ -477,6 +303,8 @@ struct DrawerHeaderView: View {
             .contentShape(Capsule(style: .continuous))
         }
         .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
         .fixedSize(horizontal: true, vertical: false)
         .help("\(title)\n\(prettyPath)")
     }
@@ -490,6 +318,52 @@ struct DrawerHeaderView: View {
                 .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
         .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
         .help(help)
+    }
+}
+
+private struct ClearCompletedWorkspacesButton: View {
+    let count: Int
+    let action: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+
+    var body: some View {
+        Button {
+            if reduceMotion {
+                action()
+            } else {
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                    action()
+                }
+            }
+        } label: {
+            Image(systemName: "eraser")
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(isHovered ? PulsePalette.primaryText : PulsePalette.tertiaryText)
+                .frame(width: 20, height: 20)
+                .background(
+                    Circle()
+                        .fill(Color.white.opacity(isHovered ? 0.12 : 0.03))
+                )
+                .overlay(
+                    Circle()
+                        .stroke(Color.white.opacity(isHovered ? 0.16 : 0.0), lineWidth: 0.75)
+                )
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
+        .fixedSize()
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isHovered)
+        .help("一键清理已完成任务 (\(count))")
+        .accessibilityLabel("一键清理已完成任务")
     }
 }

@@ -35,7 +35,8 @@ import {
 
 const DEFAULT_POLL_INTERVAL_MS = 1200;
 const DEFAULT_ACTIVE_WINDOW_MS = 12 * 60 * 60 * 1000;
-const DEFAULT_MAX_ACTIVE_CONVERSATIONS = 10;
+const DEFAULT_MAX_ACTIVE_CONVERSATIONS = 28;
+const STALE_RUNNING_TRANSCRIPT_MS = 45 * 60 * 1000;
 const TRANSCRIPT_SEGMENTS: readonly string[] = ['.system_generated', 'logs', 'transcript.jsonl'];
 const NEWLINE = 0x0a;
 /**
@@ -58,7 +59,7 @@ export interface AntigravityLiveTailerOptions {
   readonly pollIntervalMs?: number;
   /** 只跟踪最近该窗口内修改过的会话，默认 12 小时。 */
   readonly activeWindowMs?: number;
-  /** 同时跟踪的活跃会话上限，默认 10。 */
+  /** 同时跟踪的活跃会话上限，默认 28。 */
   readonly maxActiveConversations?: number;
   readonly classifyAction?: (tool: string, args?: Record<string, unknown>) => ActionCategory;
   readonly normalizeErrorFingerprint?: (text: string) => string;
@@ -72,6 +73,7 @@ interface ConversationTarget {
   /** undefined = 状态未知（兜底扫描发现，DB 里没有记录）。 */
   readonly isRunning?: boolean;
   readonly parentConversationId?: string;
+  readonly title?: string;
 }
 
 interface ConversationCursor {
@@ -81,6 +83,7 @@ interface ConversationCursor {
   /** DB 提供的权威 cwd（空串表示未知，回退 parser 推断值）。 */
   cwd: string;
   parentConversationId?: string;
+  title?: string;
   byteOffset: number;
   remainder: Buffer;
   ready: boolean;
@@ -96,9 +99,13 @@ function createCursor(target: ConversationTarget, parserOptions: AntigravityPars
       ...parserOptions,
       sessionId: target.conversationId,
       cwd: target.cwd,
+      ...(target.parentConversationId === undefined
+        ? {}
+        : { parentSessionId: target.parentConversationId }),
     }),
     cwd: target.cwd,
     ...(target.parentConversationId === undefined ? {} : { parentConversationId: target.parentConversationId }),
+    ...(target.title === undefined ? {} : { title: target.title }),
     byteOffset: 0,
     remainder: Buffer.alloc(0),
     ready: false,
@@ -201,6 +208,14 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
 
   private async refresh(target: ConversationTarget): Promise<void> {
     const cursor = this.ensureCursor(target);
+    const incomingParentId =
+      target.parentConversationId !== undefined && target.parentConversationId.length > 0
+        ? target.parentConversationId
+        : undefined;
+    const effectiveParentId = incomingParentId ?? cursor.parentConversationId;
+    if (effectiveParentId !== undefined) {
+      cursor.parser.setParentSessionId(effectiveParentId);
+    }
 
     let info;
     try {
@@ -240,10 +255,16 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
     const askingUser = pendingTools.some((tool) => isUserQuestionTool(tool));
     // 即使上一轮轮询因 DB 先一步切 RUNNING 而短暂发过 thinking，一旦紧随其后的 transcript 确认为
     // KV-Cache 保活心跳（Reply with OK only.），立即回收到 idle，防止把已完工的历史轮次重新挂回思考中。
+    const now = this.now();
     const suppressKeepalive =
       cursor.parser.pendingToolCount === 0 &&
-      cursor.parser.isKeepaliveRecent(this.now());
-    const effectiveRunning = suppressKeepalive ? false : target.isRunning;
+      cursor.parser.isKeepaliveRecent(now);
+    const staleRunningTranscript =
+      target.isRunning === true &&
+      Number.isFinite(info.mtimeMs) &&
+      now - info.mtimeMs > STALE_RUNNING_TRANSCRIPT_MS;
+    const effectiveRunning =
+      suppressKeepalive || staleRunningTranscript ? false : target.isRunning;
     const desired: LifecycleState | undefined =
       targetCwd.length > 0 && effectiveRunning !== undefined
         ? effectiveRunning
@@ -290,33 +311,46 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
     }
     cursor.cwd = targetCwd;
 
-    const incomingParentId =
-      target.parentConversationId !== undefined && target.parentConversationId.length > 0
-        ? target.parentConversationId
-        : undefined;
-    const parentId = incomingParentId ?? cursor.parentConversationId;
+    const parentId = effectiveParentId;
     const parentAppeared =
       cursor.ready &&
       !reset &&
       incomingParentId !== undefined &&
       cursor.parentConversationId !== incomingParentId;
 
+    const incomingTitle =
+      target.title !== undefined && target.title.trim().length > 0
+        ? target.title.trim()
+        : undefined;
+    const title = incomingTitle ?? cursor.title;
+    const titleAppeared =
+      cursor.ready &&
+      !reset &&
+      parentId !== undefined &&
+      incomingTitle !== undefined &&
+      cursor.title !== incomingTitle;
+
     if (parentId !== undefined) {
       cursor.parentConversationId = parentId;
     }
+    if (title !== undefined) {
+      cursor.title = title;
+    }
+
+    const subagentType = parentId !== undefined ? title : undefined;
 
     if (reset) {
       const metaTs = cursor.parser.lastTimestamp > 0 ? cursor.parser.lastTimestamp : this.now();
-      const meta = cursor.parser.buildSessionMeta(metaTs, targetCwd, parentId);
+      const meta = cursor.parser.buildSessionMeta(metaTs, targetCwd, parentId, subagentType);
       const head = events[0];
       if (head !== undefined && head.parentId === null) {
         // 让链首事实挂在 session_meta 下，保持 parentId 链连续。
         events[0] = { ...head, parentId: meta.id } as FactEvent;
       }
       events.unshift(meta);
-    } else if (parentAppeared) {
+    } else if (parentAppeared || titleAppeared) {
       const metaTs = cursor.parser.lastTimestamp > 0 ? cursor.parser.lastTimestamp : this.now();
-      const meta = cursor.parser.buildSessionMeta(metaTs, targetCwd, incomingParentId);
+      const meta = cursor.parser.buildSessionMeta(metaTs, targetCwd, parentId, subagentType);
       const head = events[0];
       if (head !== undefined && head.parentId === null) {
         events[0] = { ...head, parentId: meta.id } as FactEvent;
@@ -365,16 +399,29 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
       limit: this.maxActiveConversations * 4,
     });
 
-    const targets: ConversationTarget[] = [];
-    const seen = new Set<string>();
-
+    const inWindowMetas: AntigravityConversationMeta[] = [];
     for (const meta of metas) {
-      if (targets.length >= this.maxActiveConversations) break;
       if (!this.isWithinWindow(meta, threshold)) {
         // 超窗口的历史会话反过来可以清掉游标，避免长期运行无限增长。
         this.tracked.delete(meta.conversationId);
         continue;
       }
+      inWindowMetas.push(meta);
+    }
+
+    // 所有正在运行的会话 100% 优先进入监听列表，防止子代理风暴把其他窗口主会话挤出上限。
+    inWindowMetas.sort((left, right) => {
+      const runningDelta = (left.isRunning ? 0 : 1) - (right.isRunning ? 0 : 1);
+      if (runningDelta !== 0) return runningDelta;
+      return right.lastModifiedAt - left.lastModifiedAt;
+    });
+
+    const targets: ConversationTarget[] = [];
+    const seen = new Set<string>();
+
+    for (const meta of inWindowMetas) {
+      if (targets.length >= this.maxActiveConversations) break;
+      if (seen.has(meta.conversationId)) continue;
       const target = this.targetFromMeta(meta);
       if (target === undefined) continue;
       seen.add(target.conversationId);
@@ -393,12 +440,14 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
 
   private targetFromMeta(meta: AntigravityConversationMeta): ConversationTarget | undefined {
     if (meta.conversationId.length === 0) return undefined;
+    const title = meta.title.trim();
     return {
       conversationId: meta.conversationId,
       transcriptPath: this.transcriptPathOf(meta.conversationId),
       cwd: meta.cwd,
       isRunning: meta.isRunning,
       ...(meta.parentConversationId === undefined ? {} : { parentConversationId: meta.parentConversationId }),
+      ...(title.length === 0 ? {} : { title }),
     };
   }
 

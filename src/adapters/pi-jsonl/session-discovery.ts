@@ -2,6 +2,7 @@
 // 本机 Pi 会话发现器
 //
 // 目录约定：~/.pi/agent/sessions/--<encoded-cwd>--/<timestamp>_<session-id>.jsonl
+//           ~/.multica/pi-sessions/.../<timestamp>_<session-id>.jsonl
 // 性能约束：对每个文件只做「一次流式单遍扫描」，同时拿到 session 头（sessionId /
 // cwd）与粗略的工具/错误计数；先排序截断再扫描，避免对全量历史做大 IO。
 // ============================================================================
@@ -24,6 +25,8 @@ const MAX_WALK_DEPTH = 3;
 
 export interface DiscoverPiSessionsOptions {
   sessionsRoot?: string;
+  sessionsRoots?: readonly string[];
+  homeDir?: string;
   limit?: number;
 }
 
@@ -34,8 +37,11 @@ interface CandidateFile {
   readonly sizeBytes: number;
 }
 
-function defaultSessionsRoot(): string {
-  return path.join(os.homedir(), '.pi', 'agent', 'sessions');
+function defaultSessionsRoots(homeDir = os.homedir()): readonly string[] {
+  return [
+    path.join(homeDir, '.pi', 'agent', 'sessions'),
+    path.join(homeDir, '.multica', 'pi-sessions'),
+  ];
 }
 
 /** `--Users-foo-bar--` → `/Users/foo/bar`（`-` 与 `/` 不可区分，仅尽力还原）。 */
@@ -153,11 +159,25 @@ async function scanSessionFile(file: CandidateFile): Promise<ScanResult> {
 export async function discoverPiSessions(
   options?: DiscoverPiSessionsOptions,
 ): Promise<readonly DiscoveredSession[]> {
-  const root = options?.sessionsRoot ?? defaultSessionsRoot();
+  const roots =
+    options?.sessionsRoot !== undefined
+      ? [options.sessionsRoot]
+      : options?.sessionsRoots !== undefined && options.sessionsRoots.length > 0
+        ? [...options.sessionsRoots]
+        : defaultSessionsRoots(options?.homeDir ?? os.homedir());
   const limit =
     options?.limit !== undefined && options.limit > 0 ? Math.floor(options.limit) : DEFAULT_LIMIT;
 
-  const candidates = await collectJsonlFiles(root);
+  const seenPaths = new Set<string>();
+  const candidates: CandidateFile[] = [];
+  for (const root of roots) {
+    const found = await collectJsonlFiles(root);
+    for (const file of found) {
+      if (seenPaths.has(file.filePath)) continue;
+      seenPaths.add(file.filePath);
+      candidates.push(file);
+    }
+  }
   if (candidates.length === 0) return [];
 
   candidates.sort((a, b) => b.modifiedAt - a.modifiedAt);

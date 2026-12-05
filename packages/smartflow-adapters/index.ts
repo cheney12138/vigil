@@ -8,3 +8,6 @@ export * from "./sources/pi-source.js";
 export * from "./sources/claude-source.js";
 export * from "./sources/codex-source.js";
 export * from "./sources/antigravity-source.js";
+export * from "./sources/workbuddy-source.js";
+export * from "./sources/dsh-source.js";
+export * from "./sources/copilot-source.js";

@@ -32,8 +32,10 @@ const MAX_WALK_DEPTH = 3;
 const NEWLINE = 0x0a;
 
 export interface PiLiveTailerOptions {
-  /** 会话根目录，默认 path.join(os.homedir(), '.pi', 'agent', 'sessions')。 */
+  /** 会话根目录，默认同时扫描 `~/.pi/agent/sessions` 与 `~/.multica/pi-sessions`。 */
   readonly sessionsRoot?: string;
+  /** 可选：显式指定多个会话根目录（覆盖默认双目录列表）。 */
+  readonly sessionsRoots?: readonly string[];
   /** 轮询间隔（毫秒），默认 800。 */
   readonly pollIntervalMs?: number;
   /** 同时跟踪的活跃会话文件上限（不含 watchFile 显式接入），默认 16。 */
@@ -197,7 +199,7 @@ function buildIsolatedContent(
 // ============================================================================
 
 export class PiLiveTailer implements LiveIngestionPort {
-  private readonly sessionsRoot: string;
+  private readonly sessionsRoots: readonly string[];
   private readonly pollIntervalMs: number;
   private readonly maxActiveFiles: number;
   private readonly activeWindowMs: number;
@@ -212,8 +214,16 @@ export class PiLiveTailer implements LiveIngestionPort {
   private running = false;
 
   constructor(options?: PiLiveTailerOptions) {
-    this.sessionsRoot =
-      options?.sessionsRoot ?? path.join(os.homedir(), '.pi', 'agent', 'sessions');
+    if (options?.sessionsRoot !== undefined) {
+      this.sessionsRoots = [options.sessionsRoot];
+    } else if (options?.sessionsRoots !== undefined && options.sessionsRoots.length > 0) {
+      this.sessionsRoots = [...options.sessionsRoots];
+    } else {
+      this.sessionsRoots = [
+        path.join(os.homedir(), '.pi', 'agent', 'sessions'),
+        path.join(os.homedir(), '.multica', 'pi-sessions'),
+      ];
+    }
     this.pollIntervalMs =
       options?.pollIntervalMs !== undefined && options.pollIntervalMs > 0
         ? Math.floor(options.pollIntervalMs)
@@ -357,7 +367,9 @@ export class PiLiveTailer implements LiveIngestionPort {
       }
     };
 
-    await walk(this.sessionsRoot, 0);
+    for (const root of this.sessionsRoots) {
+      await walk(root, 0);
+    }
     found.sort((left, right) => right.modifiedAt - left.modifiedAt);
     return found.map((candidate) => candidate.filePath);
   }

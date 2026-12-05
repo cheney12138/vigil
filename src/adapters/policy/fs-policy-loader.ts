@@ -1,8 +1,10 @@
 // ============================================================================
 // FsPolicyLoader — Read-Only Filesystem Loader & Evaluator for @agentpulse/policy
 //
-// Reads optional global (~/.agentpulse/rules.json) and repository-local
-// (<cwd>/.agentpulse/rules.json) declarative policies with mtime caching.
+// Reads optional 3-layer declarative policies with mtime caching:
+//   1. Global (~/.agentpulse/rules.json)
+//   2. Private Project (~/.vigil/projects/<slug>/rules.json)
+//   3. Repo (<cwd>/.agentpulse/rules.json)
 // Fail-safe: missing or malformed files degrade gracefully to EMPTY_POLICY.
 // ============================================================================
 
@@ -25,6 +27,7 @@ import {
 } from '@agentpulse/policy';
 
 import type { WorkWave, WorkspacePolicyEvaluation } from '../../domain/types.js';
+import { vigilProjectPolicyPath, type VigilPathOptions } from '../managed-artifacts/paths.js';
 
 const POLICY_REL_PATH = join('.agentpulse', 'rules.json');
 const MAX_POLICY_FILE_BYTES = 256 * 1024;
@@ -36,8 +39,15 @@ interface CachedPolicyFile {
   readonly policy: AgentPulsePolicy;
 }
 
-export function defaultGlobalPolicyPath(): string {
-  return join(homedir(), POLICY_REL_PATH);
+export function defaultGlobalPolicyPath(homeDir = homedir()): string {
+  return join(homeDir, POLICY_REL_PATH);
+}
+
+export function privateProjectPolicyPath(
+  cwd: string,
+  options?: { readonly homeDir?: string; readonly vigilRoot?: string },
+): string {
+  return vigilProjectPolicyPath(cwd, options);
 }
 
 export function repoPolicyPath(cwd: string): string {
@@ -57,22 +67,46 @@ function readPolicyFileSync(filePath: string): AgentPulsePolicy | undefined {
   }
 }
 
+function mergeThreeLayerPolicies(
+  globalPolicy: AgentPulsePolicy | undefined,
+  privateProjectPolicy: AgentPulsePolicy | undefined,
+  repoPolicy: AgentPulsePolicy | undefined,
+): AgentPulsePolicy {
+  if (
+    globalPolicy === undefined &&
+    privateProjectPolicy === undefined &&
+    repoPolicy === undefined
+  ) {
+    return EMPTY_POLICY;
+  }
+  const mergedPrivate =
+    privateProjectPolicy !== undefined
+      ? mergePolicies(globalPolicy, privateProjectPolicy)
+      : globalPolicy;
+  return mergePolicies(mergedPrivate, repoPolicy);
+}
+
 /**
- * Ultra-fast synchronous merged policy loader for PreToolUse Hook (<1ms when absent).
+ * Ultra-fast synchronous 3-layer merged policy loader for hooks (<1ms when absent).
+ * Precedence: Global -> Private Project (~/.vigil/projects/<slug>/rules.json) -> Repo.
  * Never throws; returns EMPTY_POLICY on any missing or malformed file.
  */
 export function loadMergedPolicySync(
   cwd: string | undefined,
-  globalPolicyPath = defaultGlobalPolicyPath(),
+  globalPolicyPath?: string,
+  options?: { readonly homeDir?: string; readonly vigilRoot?: string },
 ): AgentPulsePolicy {
-  const globalPolicy = readPolicyFileSync(globalPolicyPath);
+  const resolvedGlobalPath =
+    globalPolicyPath ?? defaultGlobalPolicyPath(options?.homeDir);
+  const globalPolicy = readPolicyFileSync(resolvedGlobalPath);
   const trimmedCwd = typeof cwd === 'string' ? cwd.trim() : '';
+  const privateProjectPolicy =
+    trimmedCwd.length > 0
+      ? readPolicyFileSync(privateProjectPolicyPath(trimmedCwd, options))
+      : undefined;
   const repoPolicy =
     trimmedCwd.length > 0 ? readPolicyFileSync(repoPolicyPath(trimmedCwd)) : undefined;
-  if (globalPolicy === undefined && repoPolicy === undefined) {
-    return EMPTY_POLICY;
-  }
-  return mergePolicies(globalPolicy, repoPolicy);
+  return mergeThreeLayerPolicies(globalPolicy, privateProjectPolicy, repoPolicy);
 }
 
 function toRelativeProjectPath(rawPath: string, cwd: string): string {
@@ -119,6 +153,8 @@ function extractExecutedVerifies(wave: WorkWave): ExecutedVerifyCommand[] {
 
 export interface FsPolicyEvaluatorOptions {
   readonly globalPolicyPath?: string;
+  readonly vigilRoot?: string;
+  readonly homeDir?: string;
 }
 
 /**
@@ -127,10 +163,16 @@ export interface FsPolicyEvaluatorOptions {
  */
 export class FsPolicyEvaluator {
   private readonly globalPolicyPath: string;
+  private readonly vigilPathOptions: VigilPathOptions;
   private readonly cache = new Map<string, CachedPolicyFile>();
 
   constructor(options?: FsPolicyEvaluatorOptions) {
-    this.globalPolicyPath = options?.globalPolicyPath ?? defaultGlobalPolicyPath();
+    this.globalPolicyPath =
+      options?.globalPolicyPath ?? defaultGlobalPolicyPath(options?.homeDir);
+    this.vigilPathOptions = {
+      ...(options?.homeDir === undefined ? {} : { homeDir: options.homeDir }),
+      ...(options?.vigilRoot === undefined ? {} : { vigilRoot: options.vigilRoot }),
+    };
   }
 
   private async readCachedPolicy(filePath: string): Promise<AgentPulsePolicy | undefined> {
@@ -156,14 +198,16 @@ export class FsPolicyEvaluator {
 
   async loadMergedPolicy(cwd: string): Promise<AgentPulsePolicy> {
     const trimmed = cwd.trim();
-    const [globalPolicy, repoPolicy] = await Promise.all([
+    const [globalPolicy, privateProjectPolicy, repoPolicy] = await Promise.all([
       this.readCachedPolicy(this.globalPolicyPath),
-      trimmed.length > 0 ? this.readCachedPolicy(repoPolicyPath(trimmed)) : Promise.resolve(undefined),
+      trimmed.length > 0
+        ? this.readCachedPolicy(privateProjectPolicyPath(trimmed, this.vigilPathOptions))
+        : Promise.resolve(undefined),
+      trimmed.length > 0
+        ? this.readCachedPolicy(repoPolicyPath(trimmed))
+        : Promise.resolve(undefined),
     ]);
-    if (globalPolicy === undefined && repoPolicy === undefined) {
-      return EMPTY_POLICY;
-    }
-    return mergePolicies(globalPolicy, repoPolicy);
+    return mergeThreeLayerPolicies(globalPolicy, privateProjectPolicy, repoPolicy);
   }
 
   async evaluateWave(cwd: string, wave: WorkWave): Promise<WorkspacePolicyEvaluation | undefined> {

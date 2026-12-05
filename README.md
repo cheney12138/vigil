@@ -1,8 +1,15 @@
-# Vigil
+<p align="center">
+  <img src="assets/brand/vigil-logo-papercraft.png" width="160" alt="Vigil — Vigilant Owl on Emerald Heartbeat Pulse Branch" />
+</p>
 
-> Independent runtime control plane, delivery QA auditor, policy enforcer, and cross-session trap memory for Coding Agents (macOS Notch + Local Daemon).
+<h1 align="center">Vigil</h1>
 
-Vigil (formerly prototyped as *AgentPulse × SmartFlow*) sits quietly in the MacBook notch as an independent 3rd-party flight recorder and control plane for Coding Agents such as **Pi** and **Antigravity**.
+<p align="center">
+  <strong>Independent runtime control plane, delivery QA auditor, policy enforcer, and cross-session trap memory for Coding Agents</strong><br />
+  macOS Dynamic Island Notch + Local Deterministic Daemon
+</p>
+
+Vigil (formerly prototyped as *AgentPulse × SmartFlow*) sits quietly in the MacBook notch as an independent 3rd-party flight recorder and control plane for Coding Agents such as **Antigravity**, **Pi**, **Claude Code**, **Codex**, and **WorkBuddy**.
 
 ## Core Capabilities (0-Token Deterministic Kernel)
 

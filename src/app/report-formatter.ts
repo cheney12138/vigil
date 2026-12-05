@@ -305,7 +305,7 @@ function renderHealthCard(projection: SessionProjection, sourcePath: string, pal
   ]);
 
   return [
-    `${healthBadge(projection.health, palette)}${palette.dim('·')} ${palette.bold('AgentPulse 会话诊断报告')}`,
+    `${healthBadge(projection.health, palette)}${palette.dim('·')} ${palette.bold('Vigil 会话诊断报告')}`,
     rule('═'),
     `${palette.gray('会话  ')}${palette.bold(projection.sessionId)} ${palette.dim(`(${projection.agentType})`)}`,
     `${palette.gray('目录  ')}${displayWidth(projection.cwd) > 64 ? truncateToWidth(projection.cwd, 61) : projection.cwd}`,

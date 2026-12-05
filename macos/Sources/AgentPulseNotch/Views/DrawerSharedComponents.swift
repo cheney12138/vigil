@@ -49,8 +49,11 @@ struct CompactAlertStrip: View {
     /// 只有真正拿到了纠偏指令，右侧才会出现复制按钮（否则整条只有一句原因）。
     var steeringPrompt: String? = nil
     var onCopy: (String) -> Void
+    var actionLabel: String? = nil
+    var actionIcon: String? = "arrow.up.forward.app"
+    var onAction: (() -> Void)? = nil
 
-    private var tint: Color { isCritical ? PulsePalette.coral : PulsePalette.amber }
+    private var tint: Color { isCritical ? PulsePalette.coral : PulsePalette.warn }
 
     var body: some View {
         HStack(alignment: .center, spacing: 5) {
@@ -63,7 +66,22 @@ struct CompactAlertStrip: View {
             Spacer(minLength: 4)
 
             if let prompt = steeringPrompt, !prompt.isEmpty {
-                copyButton(prompt)
+                capsuleButton(
+                    label: "复制纠偏指令",
+                    icon: "doc.on.doc",
+                    help: "把这条纠偏指令复制到剪贴板，直接粘给 Agent"
+                ) {
+                    onCopy(prompt)
+                }
+            }
+
+            if let actionLabel, !actionLabel.isEmpty, let onAction {
+                capsuleButton(
+                    label: actionLabel,
+                    icon: actionIcon,
+                    help: nil,
+                    action: onAction
+                )
             }
         }
         .padding(.horizontal, 10)
@@ -71,34 +89,47 @@ struct CompactAlertStrip: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(tint.opacity(0.08))
+                .fill(isCritical ? tint.opacity(0.08) : tint.opacity(0.045))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(tint.opacity(0.22), lineWidth: 1)
+                .stroke(isCritical ? tint.opacity(0.22) : tint.opacity(0.16), lineWidth: 1)
         )
     }
 
-    private func copyButton(_ prompt: String) -> some View {
-        Button {
-            onCopy(prompt)
+    @ViewBuilder
+    private func capsuleButton(
+        label: String,
+        icon: String?,
+        help: String?,
+        action: @escaping () -> Void
+    ) -> some View {
+        let button = Button {
+            action()
         } label: {
             HStack(spacing: 3) {
-                Image(systemName: "doc.on.doc")
-                    .font(.system(size: 7, weight: .bold))
-                Text("复制纠偏指令")
+                if let icon, !icon.isEmpty {
+                    Image(systemName: icon)
+                        .font(.system(size: 7, weight: .bold))
+                }
+                Text(label)
                     .font(.system(size: 8.5, weight: .semibold))
                     .lineLimit(1)
             }
             .foregroundStyle(tint)
             .padding(.horizontal, 5)
             .padding(.vertical, 1.5)
-            .background(Capsule(style: .continuous).fill(tint.opacity(0.16)))
+            .background(Capsule(style: .continuous).fill(tint.opacity(isCritical ? 0.16 : 0.12)))
             .contentShape(Capsule(style: .continuous))
             .fixedSize()
         }
         .buttonStyle(.plain)
-        .help("把这条纠偏指令复制到剪贴板，直接粘给 Agent")
+
+        if let help {
+            button.help(help)
+        } else {
+            button
+        }
     }
 }
 
@@ -233,10 +264,16 @@ struct DeliveryReceiptStrip: View {
     var onCopyFollowUp: (String) -> Void
     var onCopyHandoff: ((String) -> Void)? = nil
 
+    private var isGentleWarn: Bool {
+        guard let receipt else { return false }
+        return !receipt.isFailingExit && !receipt.isVerifiedPass
+            && (receipt.isUnverifiedMutation || receipt.hasUncoveredStacks)
+    }
+
     private var tint: Color {
         guard let receipt else { return PulsePalette.secondaryText }
         if receipt.isFailingExit { return PulsePalette.coral }
-        if receipt.isUnverifiedMutation || receipt.hasUncoveredStacks { return PulsePalette.amber }
+        if receipt.isUnverifiedMutation || receipt.hasUncoveredStacks { return PulsePalette.warn }
         if receipt.isVerifiedPass { return PulsePalette.emerald }
         return PulsePalette.secondaryText
     }
@@ -244,7 +281,7 @@ struct DeliveryReceiptStrip: View {
     private var icon: String {
         guard let receipt else { return "doc.text.fill" }
         if receipt.isFailingExit { return "xmark.octagon.fill" }
-        if receipt.isUnverifiedMutation || receipt.hasUncoveredStacks { return "exclamationmark.triangle.fill" }
+        if receipt.isUnverifiedMutation || receipt.hasUncoveredStacks { return "clock.badge.questionmark" }
         if receipt.isVerifiedPass { return "checkmark.seal.fill" }
         return "info.circle.fill"
     }
@@ -303,11 +340,11 @@ struct DeliveryReceiptStrip: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(tint.opacity(0.08))
+                .fill(isGentleWarn ? PulsePalette.warn.opacity(0.042) : tint.opacity(0.08))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(tint.opacity(0.22), lineWidth: 1)
+                .stroke(isGentleWarn ? PulsePalette.warn.opacity(0.15) : tint.opacity(0.22), lineWidth: 1)
         )
 
         if receipt?.gitReconciled == true {
@@ -350,8 +387,8 @@ struct DeliveryReceiptStrip: View {
             .foregroundStyle(tint)
             .padding(.horizontal, 8)
             .padding(.vertical, 3.5)
-            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(tint.opacity(0.18)))
-            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(tint.opacity(0.36), lineWidth: 1))
+            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(tint.opacity(isGentleWarn ? 0.10 : 0.18)))
+            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(tint.opacity(isGentleWarn ? 0.24 : 0.36), lineWidth: 1))
             .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             .fixedSize()
         }
@@ -487,7 +524,7 @@ struct UnifiedAlertPanel: View {
     }
 
     private var tint: Color {
-        hasRed ? PulsePalette.coral : PulsePalette.amber
+        hasRed ? PulsePalette.coral : PulsePalette.warn
     }
 
     private var combinedPrompt: String? {
@@ -560,11 +597,11 @@ struct UnifiedAlertPanel: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(tint.opacity(0.08))
+                    .fill(hasRed ? tint.opacity(0.08) : tint.opacity(0.045))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(tint.opacity(0.24), lineWidth: 1)
+                    .stroke(hasRed ? tint.opacity(0.24) : tint.opacity(0.16), lineWidth: 1)
             )
         }
     }
@@ -581,7 +618,7 @@ struct UnifiedAlertPanel: View {
     }
 
     private func entryRow(_ item: UnifiedAlertEntry) -> some View {
-        let itemTint = item.isRed ? PulsePalette.coral : PulsePalette.amber
+        let itemTint = item.isRed ? PulsePalette.coral : PulsePalette.warn
         return HStack(alignment: .top, spacing: 5) {
             Image(systemName: iconName(for: item))
                 .font(.system(size: 8.5, weight: .bold))
@@ -630,7 +667,7 @@ struct PolicyViolationsStrip: View {
     }
 
     private var containerTint: Color {
-        hasRed ? PulsePalette.coral : PulsePalette.amber
+        hasRed ? PulsePalette.coral : PulsePalette.warn
     }
 
     var body: some View {
@@ -655,17 +692,17 @@ struct PolicyViolationsStrip: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(containerTint.opacity(0.08))
+                    .fill(hasRed ? containerTint.opacity(0.08) : containerTint.opacity(0.045))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(containerTint.opacity(0.22), lineWidth: 1)
+                    .stroke(hasRed ? containerTint.opacity(0.22) : containerTint.opacity(0.16), lineWidth: 1)
             )
         }
     }
 
     private func violationRow(_ item: PolicyViolationItem) -> some View {
-        let itemTint = item.isRed ? PulsePalette.coral : PulsePalette.amber
+        let itemTint = item.isRed ? PulsePalette.coral : PulsePalette.warn
         let reasonText = stripRedundantLocationSuffix(item.reason, location: item.locationLabel)
         let trimmedFix = item.fixPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -749,8 +786,8 @@ struct CacheHitCapsule: View {
     }
 }
 
-/// 每秒重绘一次的「已耗时」小字：只重绘这一行，不牵动整张卡片。
-/// 超过 120s 转琥珀色，提示「这一步可能卡住了」。
+/// 每秒重绘一次的「已耗时」小字：只重绘这一行，不牵动整张卡片；收起不可见时自动休眠。
+/// 超过 120s 转柔沙金，提示「这一步可能耗时偏长」。
 struct LiveElapsedText: View {
     let startedAtMs: Double
     var tint: Color = PulsePalette.secondaryText
@@ -758,9 +795,13 @@ struct LiveElapsedText: View {
     var stuckThresholdSeconds: Double = 120
     /// 传入整波开始时间时，当总耗时 > 60s 且与本步耗时差值 ≥ 10s，自动切换为「本步 XXs」。
     var waveStartedAtMs: Double? = nil
+    var isPaused: Bool = false
+
+    @Environment(PulseStore.self) private var store: PulseStore?
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1.0)) { context in
+        let effectivelyPaused = isPaused || !(store?.visualExpanded ?? true)
+        TimelineView(.animation(minimumInterval: 1.0, paused: effectivelyPaused)) { context in
             let nowSeconds = context.date.timeIntervalSince1970
             let elapsed = max(0, nowSeconds - startedAtMs / 1000.0)
             let stuck = elapsed > stuckThresholdSeconds
@@ -768,7 +809,7 @@ struct LiveElapsedText: View {
             Text("\(effectivePrefix)\(compactDurationText(elapsed))")
                 .font(.system(size: 8.5, weight: .medium, design: .monospaced))
                 .monospacedDigit()
-                .foregroundStyle(stuck ? PulsePalette.amber : tint)
+                .foregroundStyle(stuck ? PulsePalette.warn : tint)
                 .lineLimit(1)
                 .fixedSize()
         }
@@ -959,7 +1000,7 @@ struct SessionSummaryCard: View {
                 metricChip(
                     "未验证改动",
                     "\(session.projection.summary.unverifiedMutationsRemaining)",
-                    tint: session.projection.summary.unverifiedMutationsRemaining > 0 ? PulsePalette.amber : nil
+                    tint: session.projection.summary.unverifiedMutationsRemaining > 0 ? PulsePalette.warn : nil
                 )
                 Spacer(minLength: 0)
             }
@@ -984,10 +1025,18 @@ struct SessionSummaryCard: View {
         .background(drawerCardBackground(radius: 12))
     }
 
-    /// 品牌标签：替代原来干瘪的小灰字，让 Pi / Gemini 一眼可辨。
+    /// 品牌标签：替代原来干瘪的小灰字，让 Pi / Gemini / Claude / Codex 一眼可辨。
     private func agentBadge(_ agentType: String) -> some View {
         let brand = AgentBrand(agentType: agentType)
-        let tint = brand == .gemini ? PulsePalette.sky : PulsePalette.coral
+        let tint: Color = switch brand {
+        case .gemini: PulsePalette.sky
+        case .claude: Color(agentPulseHex: 0xE28B6A)
+        case .codex: Color(agentPulseHex: 0xDCE6F5)
+        case .workbuddy: Color(agentPulseHex: 0x59DFC1)
+        case .dsh: Color(red: 0.30, green: 0.42, blue: 1.00)
+        case .copilot: Color(agentPulseHex: 0x6E8BFF)
+        case .pi: PulsePalette.coral
+        }
         return Text(AgentBrand.displayName(for: agentType))
             .font(.system(size: 8.5, weight: .semibold, design: .rounded))
             .foregroundStyle(tint.opacity(0.92))
@@ -1095,7 +1144,7 @@ private struct LegacyFileListSection: View {
     private var fileList: some View {
         VStack(alignment: .leading, spacing: 2.5) {
             ForEach(Array(touchedFiles.prefix(10).enumerated()), id: \.offset) { item in
-                fileRow(item.element, tint: PulsePalette.amber, badge: "改")
+                fileRow(item.element, tint: PulsePalette.warn, badge: "改")
             }
             ForEach(Array(inspectedFiles.prefix(10).enumerated()), id: \.offset) { item in
                 fileRow(item.element, tint: PulsePalette.tertiaryText, badge: "读")

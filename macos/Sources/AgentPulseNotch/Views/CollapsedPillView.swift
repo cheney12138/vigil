@@ -1,12 +1,12 @@
 import SwiftUI
 
 // ============================================================================
-// CollapsedPillView — 折叠态极简微耳：只保留「状态灯（左）+ 跳跃 Logo（右）」
+// CollapsedPillView — 折叠态极简微耳：只保留「状态灯 + 微型心电波纹」
 //
 // 不再加宽刘海塞项目名与大段文字，最大限度保持 MacBook 顶部干净克制：
-//   - 有刘海屏：左耳 = 15pt 外留白 + 状态灯 + 跳跃 Logo；右耳保持物理对称，
+//   - 有刘海屏：左耳 = 状态灯 + 微型单色心电波纹；右耳保持物理对称，
 //     常态纯黑融进刘海，仅在多 worker 并发或红/黄异常时露极简微标。
-//   - 无刘海屏：紧凑小药丸，同样只放「状态灯 + 跳跃 Logo」+ 可选微标。
+//   - 无刘海屏：紧凑小药丸，同样只放「状态灯 + 微型单色心电波纹」+ 可选微标。
 // ============================================================================
 
 struct CollapsedPillView: View {
@@ -14,6 +14,9 @@ struct CollapsedPillView: View {
     let metrics: NotchMetrics
     let isHovered: Bool
     let onTap: () -> Void
+    var containerWidth: CGFloat? = nil
+    /// `NotchShape` 左右顶角反向外耳的横向内缩宽度，保证状态灯与警示图标始终落在安全区内。
+    var topEarInset: CGFloat = NotchShape.collapsedEarWidth
 
     // MARK: - Derived
 
@@ -32,8 +35,9 @@ struct CollapsedPillView: View {
     private var pulseColor: Color {
         guard store.isConnected else { return PulsePalette.tertiaryText }
         if isAlerting { return PulsePalette.coral }
-        // 运行中琥珀护栏或已结束未验证交付：保持克制的琥珀色状态灯，不跳动也不弹横幅。
-        if isWatching { return PulsePalette.amber }
+        if isWaitingUser { return PulsePalette.amber }
+        // 运行中轻度关注或已结束未跑编译/测试：保持温润克制的柔沙金色，不与危险告警混淆。
+        if isWatching { return PulsePalette.warn }
         return logoIsProcessing ? PulsePalette.emerald : PulsePalette.tertiaryText
     }
 
@@ -53,9 +57,23 @@ struct CollapsedPillView: View {
         return store.overallHealth == .alert
     }
 
+    private var isWaitingUser: Bool {
+        guard store.isConnected, !isAlerting else { return false }
+        if !store.pendingInteractions.isEmpty { return true }
+        if !store.workspaces.isEmpty {
+            let busyWorkspaces = store.workspaces.filter { $0.isBusy && $0.waves.contains(where: \.isRunning) }
+            if !busyWorkspaces.isEmpty {
+                return busyWorkspaces.contains(where: \.hasWaitingUser)
+            }
+            return activeWorkspace?.hasWaitingUser == true
+        }
+        if let focus { return focus.liveState == .waitingUser }
+        return store.sessions.contains(where: { $0.liveState == .waitingUser })
+    }
+
     private var isWatching: Bool {
         guard store.isConnected else { return false }
-        guard !isAlerting else { return false }
+        guard !isAlerting && !isWaitingUser else { return false }
         if !store.workspaces.isEmpty {
             let busyWorkspaces = store.workspaces.filter { $0.isBusy && $0.waves.contains(where: \.isRunning) }
             if !busyWorkspaces.isEmpty {
@@ -79,32 +97,6 @@ struct CollapsedPillView: View {
         return store.activeWorkerCount
     }
 
-    private var logoAgentType: String {
-        if let notch = store.notchState {
-            return notch.brandAgentType.isEmpty ? "pi" : notch.brandAgentType
-        }
-        if !store.workspaces.isEmpty {
-            // 1) 主控 Agent（Antigravity / Gemini 派发 Pi 子任务）优先级最高：
-            //    不论主控在跑，还是它的 Pi 子任务在跑，左耳都跳 Gemini 极光 Logo。
-            if let orchestrator = activeWorkspace?.waves.first(where: \.isRunning)?.orchestratorAgentType,
-               !orchestrator.isEmpty {
-                return orchestrator
-            }
-            // 2) 波次已结束但仍是主控发起的工作区：保持同一个 Gemini 品牌，不来回切 Logo。
-            if let orchestrated = activeWorkspace?.waves.first(where: \.isOrchestrated)?.orchestratorAgentType,
-               !orchestrated.isEmpty {
-                return orchestrated
-            }
-            // 3) 活跃工作区的品牌顺序（daemon 已把主控排在前）。
-            if let brand = activeWorkspace?.agentTypes.first, !brand.isEmpty { return brand }
-            if let brand = focusWorkspace?.agentTypes.first, !brand.isEmpty { return brand }
-            return "pi"
-        }
-        // 仅在旧版 daemon 无 workspaces 时回落到会话级 Agent。
-        if let focus { return focus.agentType }
-        return store.sessions.first(where: { $0.liveState.isBusy })?.agentType ?? "pi"
-    }
-
     private var logoIsProcessing: Bool {
         guard store.isConnected else { return false }
         if let notch = store.notchState {
@@ -116,24 +108,35 @@ struct CollapsedPillView: View {
         return store.sessions.contains(where: { $0.liveState.isBusy })
     }
 
+    private var dotMotionStyle: BreathingDot.MotionStyle {
+        guard store.isConnected else { return .still }
+        if isAlerting { return .bounce }
+        if isWaitingUser || isWatching { return .urgentBreath }
+        if logoIsProcessing { return .calmBreath }
+        return .still
+    }
+
     // MARK: - Body
 
     var body: some View {
         // 内建屏与外接屏共用同一套左右耳翼布局和完全一致的折叠尺寸，
         // 跨屏跟随鼠标时观感连贯统一，不再出现「一屏长、一屏短」。
+        let totalWidth = containerWidth ?? metrics.collapsedSize.width
         notchEarsLayout
-            .frame(width: metrics.collapsedSize.width, height: metrics.collapsedSize.height)
+            .frame(width: totalWidth, height: metrics.collapsedSize.height)
             .opacity(isHovered ? 1 : 0.94)
+            .animation(.easeOut(duration: 0.14), value: isHovered)
             .contentShape(Rectangle())
             .onTapGesture { onTap() }
-            .help("悬停或点击展开 AgentPulse 任务看板")
+            .help("悬停或点击展开 Vigil 任务看板")
     }
 
     // MARK: - 有刘海：紧贴物理刘海的极简对称微耳
 
     private var notchEarsLayout: some View {
-        let gap = min(metrics.notchWidth, metrics.collapsedSize.width)
-        let ear = max(0, (metrics.collapsedSize.width - gap) / 2)
+        let totalWidth = containerWidth ?? metrics.collapsedSize.width
+        let gap = min(metrics.notchWidth, totalWidth)
+        let ear = max(0, (totalWidth - gap) / 2)
         return HStack(spacing: 0) {
             leftEar
                 .frame(width: ear, alignment: .leading)
@@ -147,17 +150,18 @@ struct CollapsedPillView: View {
     }
 
     private var leftEar: some View {
-        HStack(spacing: 6) {
+        let pillVisible = !store.visualExpanded
+        return HStack(spacing: 0) {
             BreathingDot(
                 color: pulseColor,
-                diameter: 6,
-                animated: store.isConnected && (logoIsProcessing || isAlerting)
+                diameter: 7,
+                animated: pillVisible && dotMotionStyle != .still,
+                motionStyle: dotMotionStyle
             )
-            AgentLogoView(agentType: logoAgentType, isProcessing: logoIsProcessing, size: 15)
             Spacer(minLength: 0)
         }
-        .padding(.leading, 15)
-        .padding(.trailing, 4)
+        .padding(.leading, topEarInset + 10)
+        .padding(.trailing, 2)
     }
 
     private var rightEar: some View {
@@ -165,23 +169,24 @@ struct CollapsedPillView: View {
             Spacer(minLength: 0)
             rightStatusBadge
         }
-        .padding(.trailing, 15)
-        .padding(.leading, 4)
+        .padding(.trailing, topEarInset + 10)
+        .padding(.leading, 2)
     }
 
     // MARK: - 无刘海：极简居中胶囊
 
     private var compactLayout: some View {
-        HStack(spacing: 7) {
+        let pillVisible = !store.visualExpanded
+        return HStack(spacing: 6) {
             BreathingDot(
                 color: pulseColor,
-                diameter: 6,
-                animated: store.isConnected && (logoIsProcessing || isAlerting)
+                diameter: 7,
+                animated: pillVisible && dotMotionStyle != .still,
+                motionStyle: dotMotionStyle
             )
-            AgentLogoView(agentType: logoAgentType, isProcessing: logoIsProcessing, size: 15)
             rightStatusBadge
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 12)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
@@ -206,14 +211,14 @@ struct CollapsedPillView: View {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 10, weight: .bold))
                 .foregroundStyle(PulsePalette.coral)
+        } else if logoIsProcessing && isWaitingUser {
+            Image(systemName: "hand.raised.fill")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(PulsePalette.amber.opacity(0.95))
         } else if logoIsProcessing && isWatching {
             Image(systemName: "eye.fill")
                 .font(.system(size: 9.5, weight: .semibold))
-                .foregroundStyle(PulsePalette.amber.opacity(0.9))
-        } else if !logoIsProcessing && !isAlerting && !isWatching && store.pendingAssetCount > 0 {
-            Image(systemName: "sparkles")
-                .font(.system(size: 9.5, weight: .semibold))
-                .foregroundStyle(PulsePalette.sky.opacity(0.88))
+                .foregroundStyle(PulsePalette.warn.opacity(0.9))
         }
     }
 }

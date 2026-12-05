@@ -1,5 +1,9 @@
 import AppKit
 
+extension Notification.Name {
+    static let vigilOpenExperienceWorkshop = Notification.Name("vigil.openExperienceWorkshop")
+}
+
 /// 应用委托：组装 `PulseStore` + `NotchPanelController` + 菜单栏托盘。
 ///
 /// 生命周期：`applicationDidFinishLaunching` 上屏面板并启动 socket 订阅；
@@ -9,13 +13,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private let store: PulseStore
     private let panelController: NotchPanelController
+    private lazy var settingsWindowController = SettingsWindowController(store: store)
 
     private var statusItem: NSStatusItem?
     private var statusMenu: NSMenu?
+    private var openExperienceWorkshopObserver: NSObjectProtocol?
     /// 菜单项引用，用于每次打开菜单时按实时状态刷新文案。
     private var statusHealthItem: NSMenuItem?
-    private var toggleExpandedItem: NSMenuItem?
-    private var togglePinnedItem: NSMenuItem?
+    private var clearCompletedItem: NSMenuItem?
+    private var autoRetryItem: NSMenuItem?
 
     // MARK: Init
 
@@ -30,13 +36,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppTraceRecorder.shared.record("app_launch")
+        if let appIcon = Self.loadAppIcon() {
+            NSApp.applicationIconImage = appIcon
+        }
+        setUpMainMenu()
         setUpStatusItem()
+        store.onWindowPreferencesChanged = { [weak self] in
+            MainActor.assumeIsolated {
+                self?.panelController.refreshWindowPreferences()
+            }
+        }
+        VigilSoundManager.shared.startMonitoring()
+        let hotKeys = GlobalHotKeyManager.shared
+        hotKeys.onAction = { [weak self] action in
+            MainActor.assumeIsolated {
+                self?.store.handleHotKeyAction(action)
+            }
+        }
+        let hotKeysEnabled = VigilHotKeyDefaults.isEnabled()
+        if hotKeys.isEnabled != hotKeysEnabled {
+            hotKeys.isEnabled = hotKeysEnabled
+        } else if hotKeysEnabled {
+            hotKeys.registerCurrentBindings()
+        }
         panelController.show()
         store.start()
+
+        openExperienceWorkshopObserver = NotificationCenter.default.addObserver(
+            forName: .vigilOpenExperienceWorkshop,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.settingsWindowController.show(
+                    tab: .labs,
+                    workshopSubtab: .experience
+                )
+            }
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let openExperienceWorkshopObserver {
+            NotificationCenter.default.removeObserver(openExperienceWorkshopObserver)
+            self.openExperienceWorkshopObserver = nil
+        }
         AppTraceRecorder.shared.record("app_terminate")
+        GlobalHotKeyManager.shared.unregisterAll()
+        VigilSoundManager.shared.stopMonitoring()
         store.stop()
         panelController.hide()
     }
@@ -45,49 +92,142 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         false
     }
 
+    // MARK: Main Menu
+
+    /// 为 `LSUIElement` 应用挂载精简原生主菜单，确保独立设置窗口内 `⌘C`/`⌘V`/`⌘A`/`⌘W`/`⌘,`/`⌘Q` 正常工作。
+    private func setUpMainMenu() {
+        let mainMenu = NSMenu()
+
+        // 1) 应用菜单：Vigil
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu(title: "Vigil")
+        let settingsMenuItem = NSMenuItem(
+            title: "设置…",
+            action: #selector(openSettingsAction(_:)),
+            keyEquivalent: ","
+        )
+        settingsMenuItem.target = self
+        appMenu.addItem(settingsMenuItem)
+        appMenu.addItem(.separator())
+        let quitMenuItem = NSMenuItem(
+            title: "退出 Vigil",
+            action: #selector(quitAction(_:)),
+            keyEquivalent: "q"
+        )
+        quitMenuItem.target = self
+        appMenu.addItem(quitMenuItem)
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        // 2) 文件 / 窗口菜单
+        let fileMenuItem = NSMenuItem()
+        let fileMenu = NSMenu(title: "文件")
+        let closeMenuItem = NSMenuItem(
+            title: "关闭窗口",
+            action: #selector(closeWindowAction(_:)),
+            keyEquivalent: "w"
+        )
+        closeMenuItem.target = self
+        fileMenu.addItem(closeMenuItem)
+        fileMenuItem.submenu = fileMenu
+        mainMenu.addItem(fileMenuItem)
+
+        // 3) 编辑菜单（经 Responder Chain 派发标准剪贴板与全选）
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(NSMenuItem(title: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x"))
+        editMenu.addItem(NSMenuItem(title: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c"))
+        editMenu.addItem(NSMenuItem(title: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v"))
+        editMenu.addItem(.separator())
+        editMenu.addItem(NSMenuItem(title: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a"))
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        NSApp.mainMenu = mainMenu
+    }
+
     // MARK: Status item
 
     private func setUpStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
 
         if let button = item.button {
-            if let image = NSImage(
-                systemSymbolName: "waveform.path.ecg",
-                accessibilityDescription: "AgentPulse"
-            ) {
-                image.isTemplate = true
+            if let image = Self.makeStatusBarIcon() {
                 button.image = image
                 button.imagePosition = .imageOnly
             } else {
                 button.title = "🫀"
             }
-            button.toolTip = "AgentPulse · Agent 心电监护仪"
+            button.toolTip = "Vigil · Agent 心电监护仪"
         }
 
         let menu = NSMenu()
         menu.delegate = self
         menu.autoenablesItems = false
 
-        let healthItem = NSMenuItem(title: "AgentPulse", action: nil, keyEquivalent: "")
+        // 1) 顶部实时状态摘要（矢量状态点 + 与灵动岛完全一致的工作区口径，零 emoji）
+        let healthItem = NSMenuItem(title: "Vigil 就绪", action: nil, keyEquivalent: "")
         healthItem.isEnabled = false
+        healthItem.image = Self.makeStatusDotImage(color: NSColor.secondaryLabelColor)
         menu.addItem(healthItem)
         menu.addItem(.separator())
 
-        let toggleItem = NSMenuItem(
-            title: "展开灵动岛",
-            action: #selector(toggleExpandedAction(_:)),
+        // 2) 高频灵动岛操作
+        let clearItem = NSMenuItem(
+            title: "清理已完成项目",
+            action: #selector(clearCompletedWorkspacesAction(_:)),
             keyEquivalent: ""
         )
-        toggleItem.target = self
-        menu.addItem(toggleItem)
+        clearItem.target = self
+        clearItem.image = Self.makeMenuSymbol("eraser")
+        menu.addItem(clearItem)
 
-        let pinItem = NSMenuItem(
-            title: "钉住展开状态（调试常驻）",
-            action: #selector(togglePinnedAction(_:)),
-            keyEquivalent: "p"
+        menu.addItem(.separator())
+
+        // 3) 核心功能直达
+        let costAuditItem = NSMenuItem(
+            title: "耗能透视…",
+            action: #selector(openCostAuditAction(_:)),
+            keyEquivalent: ""
         )
-        pinItem.target = self
-        menu.addItem(pinItem)
+        costAuditItem.target = self
+        costAuditItem.image = Self.makeMenuSymbol("flame")
+        menu.addItem(costAuditItem)
+
+        let sourcesItem = NSMenuItem(
+            title: "Agent 接入…",
+            action: #selector(openDataSourcesAction(_:)),
+            keyEquivalent: ""
+        )
+        sourcesItem.target = self
+        sourcesItem.image = Self.makeMenuSymbol("cable.connector")
+        menu.addItem(sourcesItem)
+
+        let settingsItem = NSMenuItem(
+            title: "偏好设置…",
+            action: #selector(openPreferencesAction(_:)),
+            keyEquivalent: ","
+        )
+        settingsItem.target = self
+        settingsItem.image = Self.makeMenuSymbol("gearshape")
+        menu.addItem(settingsItem)
+
+        menu.addItem(.separator())
+
+        // 4) 低频维护与排障统一收进二级子菜单，保持一级菜单清爽克制
+        let maintenanceItem = NSMenuItem(title: "维护与诊断", action: nil, keyEquivalent: "")
+        maintenanceItem.image = Self.makeMenuSymbol("wrench.and.screwdriver")
+        let maintenanceMenu = NSMenu(title: "维护与诊断")
+        maintenanceMenu.autoenablesItems = false
+
+        let refreshItem = NSMenuItem(
+            title: "刷新实时快照",
+            action: #selector(refreshAction(_:)),
+            keyEquivalent: ""
+        )
+        refreshItem.target = self
+        refreshItem.image = Self.makeMenuSymbol("arrow.clockwise")
+        maintenanceMenu.addItem(refreshItem)
 
         let repositionItem = NSMenuItem(
             title: "重新定位到当前屏幕",
@@ -95,24 +235,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             keyEquivalent: ""
         )
         repositionItem.target = self
-        menu.addItem(repositionItem)
+        repositionItem.image = Self.makeMenuSymbol("display")
+        maintenanceMenu.addItem(repositionItem)
 
-        let refreshItem = NSMenuItem(
-            title: "刷新快照",
-            action: #selector(refreshAction(_:)),
+        let replayGuideItem = NSMenuItem(
+            title: "重新演示气泡引导",
+            action: #selector(replayOnboardingAction(_:)),
             keyEquivalent: ""
         )
-        refreshItem.target = self
-        menu.addItem(refreshItem)
+        replayGuideItem.target = self
+        replayGuideItem.image = Self.makeMenuSymbol("questionmark.bubble")
+        maintenanceMenu.addItem(replayGuideItem)
+
+        maintenanceMenu.addItem(.separator())
+
+        let retryItem = NSMenuItem(
+            title: "网络中断自动重试",
+            action: #selector(toggleAutoRetryAction(_:)),
+            keyEquivalent: ""
+        )
+        retryItem.target = self
+        retryItem.image = Self.makeMenuSymbol("wifi.exclamationmark")
+        maintenanceMenu.addItem(retryItem)
+
+        let openLogsItem = NSMenuItem(
+            title: "打开黑匣子日志目录…",
+            action: #selector(openLogsDirectoryAction(_:)),
+            keyEquivalent: ""
+        )
+        openLogsItem.target = self
+        openLogsItem.image = Self.makeMenuSymbol("folder")
+        maintenanceMenu.addItem(openLogsItem)
+
+        maintenanceItem.submenu = maintenanceMenu
+        menu.addItem(maintenanceItem)
 
         menu.addItem(.separator())
 
         let quitItem = NSMenuItem(
-            title: "退出 AgentPulse",
+            title: "退出 Vigil",
             action: #selector(quitAction(_:)),
             keyEquivalent: "q"
         )
         quitItem.target = self
+        quitItem.image = Self.makeMenuSymbol("power")
         menu.addItem(quitItem)
 
         item.menu = menu
@@ -120,35 +286,167 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem = item
         statusMenu = menu
         statusHealthItem = healthItem
-        toggleExpandedItem = toggleItem
-        togglePinnedItem = pinItem
+        clearCompletedItem = clearItem
+        autoRetryItem = retryItem
     }
 
-    /// 按实时状态刷新菜单文案（每次打开菜单时调用）。
-    private func refreshMenuState() {
-        let dots: NSString
-        if !store.isConnected {
-            dots = "⏳"
-        } else {
-            switch store.overallHealth {
-            case .healthy: dots = "🟢"
-            case .watch: dots = "🟡"
-            case .alert: dots = "🔴"
-            }
+    /// 加载应用原生图标（优先读取 `Resources/AppIcon.icns`，兜底 `app_icon_ui.png`），供 Dock / 系统弹窗 / 关于面板展示。
+    private static func loadAppIcon() -> NSImage? {
+        if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+           let image = NSImage(contentsOf: url) {
+            return image
         }
-        statusHealthItem?.title = "\(dots) \(store.overallHealth.label) · \(store.activeSessionCount) 个会话"
-        toggleExpandedItem?.title = store.isExpanded ? "收起灵动岛" : "展开灵动岛"
-        togglePinnedItem?.state = store.isPinned ? .on : .off
+        if let url = Bundle.main.url(forResource: "app_icon_ui", withExtension: "png"),
+           let image = NSImage(contentsOf: url) {
+            return image
+        }
+        return nil
+    }
+
+    /// 优先加载 `Resources/menubar_icon.svg`（定制「切角监护窗 + 脉冲波 + 四芒星」矢量模板标），
+    /// 无 `.app` 资源包时用同坐标 CoreGraphics 矢量兜底，确保 `isTemplate` 完美适配浅/深色菜单栏。
+    private static func makeStatusBarIcon() -> NSImage? {
+        if let url = Bundle.main.url(forResource: "menubar_icon", withExtension: "svg"),
+           let svgImage = NSImage(contentsOf: url) {
+            svgImage.size = NSSize(width: 18, height: 18)
+            svgImage.isTemplate = true
+            return svgImage
+        }
+
+        let size = NSSize(width: 18, height: 18)
+        let fallback = NSImage(size: size, flipped: true) { rect in
+            let scale = min(rect.width, rect.height) / 20.0
+            func pt(_ x: CGFloat, _ y: CGFloat) -> NSPoint {
+                NSPoint(x: rect.minX + x * scale, y: rect.minY + y * scale)
+            }
+
+            NSColor.black.setStroke()
+            NSColor.black.setFill()
+
+            // 1) 右上切角的圆角监护外框
+            let framePath = NSBezierPath()
+            framePath.move(to: pt(10.6, 3.3))
+            framePath.line(to: pt(6.1, 3.3))
+            framePath.curve(to: pt(2.2, 7.2), controlPoint1: pt(3.95, 3.3), controlPoint2: pt(2.2, 5.05))
+            framePath.line(to: pt(2.2, 13.9))
+            framePath.curve(to: pt(6.1, 17.8), controlPoint1: pt(2.2, 16.05), controlPoint2: pt(3.95, 17.8))
+            framePath.line(to: pt(12.8, 17.8))
+            framePath.curve(to: pt(16.7, 13.9), controlPoint1: pt(14.95, 17.8), controlPoint2: pt(16.7, 16.05))
+            framePath.line(to: pt(16.7, 9.4))
+            framePath.lineWidth = 1.65 * scale
+            framePath.lineCapStyle = .round
+            framePath.lineJoinStyle = .round
+            framePath.stroke()
+
+            // 2) 视窗中心脉冲波
+            let wavePath = NSBezierPath()
+            wavePath.move(to: pt(4.85, 11.05))
+            wavePath.line(to: pt(6.55, 11.05))
+            wavePath.line(to: pt(8.35, 6.75))
+            wavePath.line(to: pt(10.6, 13.95))
+            wavePath.line(to: pt(12.2, 11.05))
+            wavePath.line(to: pt(13.95, 11.05))
+            wavePath.lineWidth = 1.48 * scale
+            wavePath.lineCapStyle = .round
+            wavePath.lineJoinStyle = .round
+            wavePath.stroke()
+
+            // 3) 右上切口内的 AI 四芒星晶核
+            let starPath = NSBezierPath()
+            starPath.move(to: pt(15.45, 1.55))
+            starPath.curve(to: pt(18.05, 4.15), controlPoint1: pt(15.76, 3.16), controlPoint2: pt(16.44, 3.84))
+            starPath.curve(to: pt(15.45, 6.75), controlPoint1: pt(16.44, 4.46), controlPoint2: pt(15.76, 5.14))
+            starPath.curve(to: pt(12.85, 4.15), controlPoint1: pt(15.14, 5.14), controlPoint2: pt(14.46, 4.46))
+            starPath.curve(to: pt(15.45, 1.55), controlPoint1: pt(14.46, 3.84), controlPoint2: pt(15.14, 3.16))
+            starPath.close()
+            starPath.lineWidth = 0.52 * scale
+            starPath.lineJoinStyle = .round
+            starPath.fill()
+            starPath.stroke()
+            return true
+        }
+        fallback.isTemplate = true
+        return fallback
+    }
+
+    private static func makeMenuSymbol(_ symbolName: String) -> NSImage? {
+        let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
+        let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
+            .withSymbolConfiguration(config)
+        image?.isTemplate = true
+        return image
+    }
+
+    private static func makeStatusDotImage(color: NSColor) -> NSImage {
+        let size = NSSize(width: 14, height: 14)
+        let image = NSImage(size: size, flipped: false) { _ in
+            // 外圈淡色微光 + 内核 7.5pt 锐利实心点（彻底替代系统大圆球 emoji）
+            color.withAlphaComponent(0.22).setFill()
+            NSBezierPath(ovalIn: NSRect(x: 1.5, y: 1.5, width: 11, height: 11)).fill()
+
+            color.setFill()
+            NSBezierPath(ovalIn: NSRect(x: 3.25, y: 3.25, width: 7.5, height: 7.5)).fill()
+            return true
+        }
+        image.isTemplate = false
+        return image
+    }
+
+    /// 按实时状态刷新菜单文案（每次打开菜单时调用，与灵动岛 `workspaces` 口径 100% 同步）。
+    private func refreshMenuState() {
+        let (summaryText, dotColor) = buildStatusSummary()
+        statusHealthItem?.title = summaryText
+        statusHealthItem?.image = Self.makeStatusDotImage(color: dotColor)
+
+        let completedCount = store.workspaces.filter { !$0.isBusy }.count
+        clearCompletedItem?.isEnabled = completedCount > 0
+        clearCompletedItem?.title = completedCount > 0
+            ? "清理已完成项目（\(completedCount)）"
+            : "暂无可清理项目"
+
+        autoRetryItem?.state = store.autoRetryEnabled ? .on : .off
+    }
+
+    private func buildStatusSummary() -> (title: String, color: NSColor) {
+        guard store.isConnected else {
+            return ("未连接后台服务", NSColor.systemGray)
+        }
+        let activePendingCount = store.pendingInteractions.filter { !$0.isExpired() }.count
+        if activePendingCount > 0 {
+            return (
+                "待确认 · \(activePendingCount) 条交互请求",
+                NSColor(srgbRed: 0.96, green: 0.65, blue: 0.14, alpha: 1.0)
+            )
+        }
+        let busyWorkspaces = store.workspaces.filter { $0.isBusy || $0.waves.contains(where: \.isRunning) }
+        let redWorkspaces = busyWorkspaces.filter(\.hasVisibleRedAlert)
+        if !redWorkspaces.isEmpty {
+            return (
+                "需关注 · \(redWorkspaces.count) 个项目异常",
+                NSColor(srgbRed: 0.96, green: 0.36, blue: 0.38, alpha: 1.0)
+            )
+        }
+        if !busyWorkspaces.isEmpty {
+            return (
+                "运行中 · \(busyWorkspaces.count) 个项目",
+                NSColor(srgbRed: 0.22, green: 0.78, blue: 0.48, alpha: 1.0)
+            )
+        }
+        let readySources = store.agentSources.filter { $0.monitoringEnabled && ($0.detectedOnDisk || $0.activeSessionCount > 0) }.count
+        if readySources > 0 {
+            return ("就绪 · 监听 \(readySources) 个数据源", NSColor.secondaryLabelColor)
+        }
+        return ("Vigil 就绪 · 等待任务", NSColor.secondaryLabelColor)
     }
 
     // MARK: Actions
 
-    @objc private func toggleExpandedAction(_ sender: Any?) {
-        store.toggleExpanded()
+    @objc private func clearCompletedWorkspacesAction(_ sender: Any?) {
+        store.clearCompletedWorkspaces()
     }
 
-    @objc private func togglePinnedAction(_ sender: Any?) {
-        store.togglePinned()
+    @objc private func toggleAutoRetryAction(_ sender: Any?) {
+        store.toggleAutoRetryEnabled()
     }
 
     @objc private func repositionAction(_ sender: Any?) {
@@ -159,8 +457,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         store.refreshSnapshot()
     }
 
+    @objc private func replayOnboardingAction(_ sender: Any?) {
+        store.replayOnboardingGuide()
+    }
+
+    @objc private func openLogsDirectoryAction(_ sender: Any?) {
+        SettingsWindowController.openLogsDirectory()
+    }
+
+    @objc private func openCostAuditAction(_ sender: Any?) {
+        settingsWindowController.showWindow(tab: .costAudit)
+    }
+
+    @objc private func openDataSourcesAction(_ sender: Any?) {
+        settingsWindowController.showWindow(tab: .dataSources)
+    }
+
+    @objc private func openPreferencesAction(_ sender: Any?) {
+        settingsWindowController.showWindow(tab: .islandScreen)
+    }
+
+    @objc private func openSettingsAction(_ sender: Any?) {
+        settingsWindowController.showWindow()
+    }
+
+    @objc private func closeWindowAction(_ sender: Any?) {
+        NSApp.sendAction(#selector(NSWindow.performClose(_:)), to: nil, from: nil)
+    }
+
     @objc private func quitAction(_ sender: Any?) {
-        NSApp.terminate(nil)
+        store.pruneExpiredInteractions()
+        let activeCount = store.activeSessionCount
+        let pendingCount = store.pendingInteractions.count
+        guard activeCount > 0 || pendingCount > 0 else {
+            NSApp.terminate(nil)
+            return
+        }
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.window.appearance = NSAppearance(named: .darkAqua)
+        if let appIcon = NSApp.applicationIconImage {
+            alert.icon = appIcon
+        }
+        alert.messageText = "确认退出 Vigil？"
+        switch (activeCount > 0, pendingCount > 0) {
+        case (true, true):
+            alert.informativeText = "当前仍有 \(activeCount) 个活跃运行中任务和 \(pendingCount) 条待审批请求，退出后将停止实时监护与快捷审批。"
+        case (true, false):
+            alert.informativeText = "当前仍有 \(activeCount) 个活跃运行中任务正在执行，退出后将停止实时监护。"
+        case (false, true):
+            alert.informativeText = "当前仍有 \(pendingCount) 条待审批请求尚未处理，退出后将无法通过灵动岛快速响应。"
+        case (false, false):
+            alert.informativeText = ""
+        }
+
+        let cancelButton = alert.addButton(withTitle: "取消")
+        cancelButton.keyEquivalent = "\r"
+        let confirmQuitButton = alert.addButton(withTitle: "仍然退出")
+        confirmQuitButton.hasDestructiveAction = true
+
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertSecondButtonReturn {
+            NSApp.terminate(nil)
+        }
     }
 }
 

@@ -66,6 +66,8 @@ struct WaveCard: View {
     var workspaceConflictPrompt: String? = nil
     /// 顶部工作区撞车横幅已展示时，抑制单波次护栏里重复的 `file_conflict` 告警条。
     var suppressFileConflictGuardrail: Bool = false
+    /// 仅首位焦点卡允许承载 Step 1 / Step 2 气泡引导，防止多波次并行时重复弹出。
+    var allowsOnboardingBubble: Bool = false
 
     /// 已结束卡片默认只展示最后 3 条节点，点开看全部。
     @State private var timelineExpanded = false
@@ -79,6 +81,10 @@ struct WaveCard: View {
     @State private var isProgressExpanded = false
     /// 结构化任务清单默认折叠（标题行已展示当前进行中步骤）。
     @State private var planStepsExpanded = false
+    /// 当前波次正在请求 DeepSeek AI 解读。
+    @State private var isDiagnosingThisWave = false
+    @State private var diagnosisResetTask: Task<Void, Never>?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// 只保留真正的项目源码文件扩展名（把 /tmp 截图、临时日志这类噪音挡在卡片外）。
     private static let sourceExtensions: Set<String> = [
@@ -126,7 +132,7 @@ struct WaveCard: View {
         case .aborted: return "已中断"
         case .failingLoop: return "报错循环"
         case .verifiedPass: return "已实测通过"
-        case .unverifiedMutation: return "未验证交付"
+        case .unverifiedMutation: return "未跑编译/测试"
         case .failingExit: return "带伤停机"
         case .llmStopError:
             let label = wave.stopAttribution?.label.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -149,7 +155,7 @@ struct WaveCard: View {
         case .aborted: return "xmark.circle.fill"
         case .failingLoop: return "arrow.triangle.2.circlepath"
         case .verifiedPass: return "checkmark.seal.fill"
-        case .unverifiedMutation: return "exclamationmark.triangle.fill"
+        case .unverifiedMutation: return "clock.badge.questionmark"
         case .failingExit: return "xmark.octagon.fill"
         case .llmStopError: return "bolt.slash.fill"
         case .llmSilentStop: return "exclamationmark.bubble.fill"
@@ -162,8 +168,9 @@ struct WaveCard: View {
         case .executingTool, .verifiedPass: return PulsePalette.emerald
         case .thinking: return PulsePalette.violet
         case .compacting, .running: return PulsePalette.sky
-        case .stalled, .waitingUser, .unverifiedMutation, .llmSilentStop: return PulsePalette.amber
-        case .aborted, .failingLoop, .failingExit, .llmStopError: return PulsePalette.coral
+        case .waitingUser: return PulsePalette.amber
+        case .unverifiedMutation, .llmSilentStop: return PulsePalette.warn
+        case .stalled, .aborted, .failingLoop, .failingExit, .llmStopError: return PulsePalette.coral
         case .done: return PulsePalette.secondaryText
         }
     }
@@ -188,6 +195,38 @@ struct WaveCard: View {
     /// 我交代了什么：用户原话（旧版 daemon 没有 userPrompt 时回落到 title）。
     private var promptText: String? {
         readableWaveText(wave.userPrompt) ?? readableWaveText(wave.title)
+    }
+
+    private var multicaIssueTitle: String? {
+        guard let raw = wave.multicaIssue?.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        return raw
+    }
+
+    private var primaryHeadlineText: String? {
+        multicaIssueTitle ?? promptText
+    }
+
+    private func multicaTriggerLine(issue: MulticaIssueContext, issueTitle: String) -> String? {
+        guard let prompt = promptText,
+              !prompt.isEmpty,
+              !isDuplicateText(prompt, of: issueTitle),
+              prompt != "处理新指派 Issue 任务" else {
+            return nil
+        }
+        if prompt.hasPrefix("唤醒：") || prompt.hasPrefix("评论：") || prompt.hasPrefix("指派：") {
+            return prompt
+        }
+        if let label = issue.triggerLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+            let prefix: String
+            switch label {
+            case "新评论": prefix = "评论"
+            case "新指派": prefix = "指派"
+            default: prefix = label
+            }
+            return "\(prefix)：\(prompt)"
+        }
+        return prompt
     }
 
     private var alertBannerText: String? {
@@ -334,30 +373,58 @@ struct WaveCard: View {
     var body: some View {
         let changes = sourceChanges
         let steps = allTimelineSteps
-        let showNarrateButton = !wave.isRunning
-            && !wave.hasRealAiNarrative
-            && (!changes.isEmpty || steps.count >= 2)
+        let canDiagnose = !wave.isRunning
+            && (wave.hasRealAiNarrative || !changes.isEmpty || steps.count >= 2)
+        let narrativeFingerprint = "\(wave.hasRealAiNarrative)|\(wave.summary.count)|\(wave.decisionNote?.count ?? 0)"
 
         let hasEvidenceSection = !steps.isEmpty
             || !changes.isEmpty
             || (wave.mode == .parallelWave && !(wave.isOrchestrated ? wave.childWorkers : wave.workers).isEmpty)
             || !(wave.subagents ?? []).isEmpty
 
-        VStack(alignment: .leading, spacing: 10) {
-            // Zone 1: 顶部状态行 + 任务焦点标题（清晰主次，无浮夸胶囊框）
-            VStack(alignment: .leading, spacing: 6) {
-                headerRow(showNarrateButton: showNarrateButton)
+        let headlineText = primaryHeadlineText
+        let triggerLine = wave.multicaIssue.flatMap { issue in
+            multicaIssueTitle.flatMap { multicaTriggerLine(issue: issue, issueTitle: $0) }
+        }
 
-                if let promptText {
-                    Text(promptText)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(PulsePalette.primaryText)
-                        .lineSpacing(2)
-                        .lineLimit(2)
-                        .truncationMode(.tail)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
+        VStack(alignment: .leading, spacing: 10) {
+            // Zone 1: 顶部状态行（含右侧生命体征示波器）+ 任务焦点标题（统一左侧 3D 手办布局）
+            headerZone(
+                headlineText: headlineText,
+                triggerLine: triggerLine,
+                canDiagnose: canDiagnose
+            )
+
+            if allowsOnboardingBubble,
+               isFocusCard,
+               let step = store.activeOnboardingStep,
+               step == .mascotNarrate || step == .jumpToHost {
+                let pointerEdge: CoachmarkPointerEdge = {
+                    switch step {
+                    case .mascotNarrate:
+                        return .topLeading(inset: 28)
+                    case .jumpToHost:
+                        return .topLeading(inset: 168)
+                    case .keyboardShortcuts:
+                        return .none
+                    }
+                }()
+
+                OnboardingCoachmarkBubble(
+                    step: step,
+                    pointerEdge: pointerEdge,
+                    onSkip: {
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.88)) {
+                            store.dismissOnboardingGuide()
+                        }
+                    },
+                    onNext: {
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.88)) {
+                            store.advanceOnboardingStep()
+                        }
+                    }
+                )
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
 
             // Zone 2: 唯一重点结论 / 异常行动带（主操作焦点）
@@ -384,6 +451,7 @@ struct WaveCard: View {
                         waveStartedAtMs: wave.startedAt,
                         liveStepStartedAtMs: liveStepStartedAt,
                         sourceChanges: changes,
+                        isDrawerVisible: store.visualExpanded,
                         isExpanded: $timelineExpanded
                     )
                     WaveCodeChangesSection(
@@ -403,7 +471,7 @@ struct WaveCard: View {
 
             WaveConclusionSection(
                 wave: wave,
-                promptText: promptText,
+                promptText: headlineText,
                 activeDeliveryReceipt: activeDeliveryReceipt
             )
         }
@@ -418,12 +486,24 @@ struct WaveCard: View {
             RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .stroke(cardStrokeColor, lineWidth: 1)
         )
-        .animation(.spring(response: 0.3, dampingFraction: 0.86), value: timelineExpanded)
-        .animation(.spring(response: 0.3, dampingFraction: 0.86), value: isCodeChangesExpanded)
-        .animation(.spring(response: 0.3, dampingFraction: 0.86), value: codeChangesShowAll)
-        .animation(.spring(response: 0.3, dampingFraction: 0.86), value: isSubtasksExpanded)
-        .animation(.spring(response: 0.3, dampingFraction: 0.86), value: planStepsExpanded)
-        .animation(.spring(response: 0.28, dampingFraction: 0.88), value: isProgressExpanded)
+        .onChange(of: narrativeFingerprint) { _, _ in
+            if isDiagnosingThisWave {
+                diagnosisResetTask?.cancel()
+                diagnosisResetTask = nil
+                isDiagnosingThisWave = false
+            }
+        }
+        .onChange(of: wave.isRunning) { _, running in
+            if running, isDiagnosingThisWave {
+                diagnosisResetTask?.cancel()
+                diagnosisResetTask = nil
+                isDiagnosingThisWave = false
+            }
+        }
+        .onDisappear {
+            diagnosisResetTask?.cancel()
+            diagnosisResetTask = nil
+        }
     }
 
     private var conflictingSessionIds: Set<String> {
@@ -513,16 +593,35 @@ struct WaveCard: View {
             if !reason.isEmpty {
                 let trimmedPrompt = attr.resumePrompt?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let prompt = (trimmedPrompt?.isEmpty == false) ? trimmedPrompt : nil
+                let showRetryAction = attr.retryable == true && isAntigravityWave
                 CompactAlertStrip(
                     reason: reason,
                     isCritical: attr.isRed,
                     steeringPrompt: prompt,
                     onCopy: { prompt in
                         store.copyToClipboard(prompt, toast: "续跑指令已复制 ✓")
-                    }
+                    },
+                    actionLabel: showRetryAction ? "去窗口重试" : nil,
+                    onAction: showRetryAction
+                        ? { store.activateWavePanel(wave, workspace: store.selectedWorkspace ?? owningWorkspace) }
+                        : nil
                 )
             }
         }
+    }
+
+    private var isAntigravityWave: Bool {
+        if let orch = wave.orchestratorAgentType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           orch == "antigravity" {
+            return true
+        }
+        if wave.agentTypes.contains(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "antigravity" }) {
+            return true
+        }
+        if wave.workers.contains(where: { $0.agentType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "antigravity" }) {
+            return true
+        }
+        return false
     }
 
     @ViewBuilder
@@ -539,17 +638,77 @@ struct WaveCard: View {
         }
     }
 
+    private var owningWorkspace: WorkspaceSummary? {
+        store.workspaces.first(where: { $0.waves.contains(where: { $0.id == wave.id }) })
+            ?? store.selectedWorkspace
+    }
+
+    private var hasPendingInteractionForCurrentWorkspace: Bool {
+        let alive = store.pendingInteractions.filter { !$0.isExpired() }
+        guard !alive.isEmpty else { return false }
+        guard let workspace = owningWorkspace else { return true }
+
+        let waveSessionIds = Set([wave.primarySessionId] + wave.workers.map(\.sessionId))
+        return alive.contains { request in
+            if !request.sessionId.isEmpty, waveSessionIds.contains(request.sessionId) {
+                return true
+            }
+            if !request.cwd.isEmpty, request.cwd == workspace.cwd {
+                return true
+            }
+            let project = request.displayProjectName
+            if !project.isEmpty, project == workspace.projectName {
+                return true
+            }
+            if request.cwd.isEmpty,
+               request.sessionId.isEmpty,
+               request.agentType.lowercased() == "antigravity",
+               workspace.agentTypes.contains(where: { $0.lowercased() == "antigravity" }) {
+                return true
+            }
+            return false
+        }
+    }
+
     @ViewBuilder
     private var nativeWaitingUserStrip: some View {
         if wave.isRunning,
            statusKind == .waitingUser,
            store.pendingInteractions.isEmpty,
            unifiedRunningAlertEntries.isEmpty {
+            let workspace = owningWorkspace
+            let waitingSession = store.waitingUserSession(for: wave, in: workspace)
+            let promptText = waitingSession?.waitingPrompt?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let reason = (promptText?.isEmpty == false ? promptText! : nil)
+                ?? "等待你在宿主窗口确认工具或命令授权，确认后将自动继续"
+            let waitingAgentType: String = {
+                if let type = waitingSession?.agentType, !type.isEmpty { return type }
+                if let type = wave.orchestratorAgentType, !type.isEmpty { return type }
+                if let type = workspace?.agentTypes.first, !type.isEmpty { return type }
+                return "antigravity"
+            }()
+            let candidateIds = Self.dedupedNonEmptyIds([
+                waitingSession?.sessionId,
+                waitingSession?.parentSessionId,
+                wave.primarySessionId,
+                workspace?.primarySessionId,
+            ].compactMap { $0 })
+
             CompactAlertStrip(
-                reason: "等待你在宿主窗口确认工具或命令授权，确认后将自动继续",
+                reason: reason,
                 isCritical: false,
                 steeringPrompt: nil,
-                onCopy: { _ in }
+                onCopy: { _ in },
+                actionLabel: "打开面板",
+                actionIcon: "arrow.up.forward",
+                onAction: {
+                    store.activateSessionPanel(
+                        sessionIds: candidateIds,
+                        projectName: workspace?.projectName ?? "",
+                        cwd: workspace?.cwd ?? "",
+                        agentType: waitingAgentType
+                    )
+                }
             )
         }
     }
@@ -617,14 +776,16 @@ struct WaveCard: View {
 
         // 3. 其它运行期护栏（如 stalled / error_loop / churn_while_failing / unverified_burst）
         // 严格跳过已被上方并入的 policy_violation 与 file_conflict，杜绝重复渲染！
+        // 若当前工作区顶部正展示交互确认卡，则跳过 stalled / 命令卡住告警避免视觉打架。
         if let guardrail = wave.activeGuardrail {
             let coveredByPolicy = guardrail.code == "policy_violation" && !violations.isEmpty
             let coveredByConflict = guardrail.isFileConflict && (!activeConflicts.isEmpty || suppressFileConflictGuardrail)
-            if !coveredByPolicy && !coveredByConflict {
+            let isStalled = guardrail.code == "stalled"
+            let suppressedByPendingInteraction = isStalled && hasPendingInteractionForCurrentWorkspace
+            if !coveredByPolicy && !coveredByConflict && !suppressedByPendingInteraction {
                 let reason = readableWaveText(guardrail.reason)
                     ?? guardrail.reason.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !reason.isEmpty {
-                    let isStalled = guardrail.code == "stalled"
                     let isCommandStall = isStalled
                         && (reason.contains("已跑 ") || reason.contains("调用命令") || reason.contains("运行 "))
                     items.append(
@@ -663,21 +824,206 @@ struct WaveCard: View {
         }
     }
 
-    // MARK: - ① 头部：Logo + 状态标签 + 唯一一个解读按钮
+    // MARK: - ① 头部：统一左侧 3D 手办 + 状态行（含右侧无框示波器）+ 全宽标题焦点
 
-    private func headerRow(showNarrateButton: Bool) -> some View {
-        HStack(spacing: 7) {
-            // 卡片头部保持静止，用利落的排版层级（无臃肿状态胶囊）呈现状态与耗时。
-            AgentLogoView(agentType: headerAgentType, isProcessing: false, size: 13)
+    private var hasPendingInteractionForThisWave: Bool {
+        let alive = store.pendingInteractions.filter { !$0.isExpired() }
+        guard !alive.isEmpty else { return false }
+        let waveSessionIds = Set(([wave.primarySessionId] + wave.workers.map(\.sessionId)).filter { !$0.isEmpty })
+        if alive.contains(where: { !$0.sessionId.isEmpty && waveSessionIds.contains($0.sessionId) }) {
+            return true
+        }
+        guard wave.isRunning || isFocusCard else { return false }
+        return alive.contains { request in
+            guard request.sessionId.isEmpty else { return false }
+            return hasPendingInteractionForCurrentWorkspace
+        }
+    }
 
+    private var isWaitingUserForWave: Bool {
+        hasPendingInteractionForThisWave || statusKind == .waitingUser
+    }
+
+    private var isAlertForWave: Bool {
+        wave.health == .alert
+            || alertIsCritical
+            || statusKind == .stalled
+            || statusKind == .failingLoop
+            || statusKind == .failingExit
+            || statusKind == .llmStopError
+    }
+
+    private var shouldShowInlinePulseMonitor: Bool {
+        wave.isRunning || isWaitingUserForWave || wave.health == .alert
+    }
+
+    private func headerZone(
+        headlineText: String?,
+        triggerLine: String?,
+        canDiagnose: Bool
+    ) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            mascotNarrateButton(size: 50, canDiagnose: canDiagnose)
+
+            VStack(alignment: .leading, spacing: 4) {
+                statusRow
+
+                headlineBlock(headlineText: headlineText, triggerLine: triggerLine)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var statusRow: some View {
+        HStack(alignment: .center, spacing: 5) {
             statusChip
+                .layoutPriority(1)
 
-            Spacer(minLength: 6)
+            if isDiagnosingThisWave {
+                Text("✨ 解读中…")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(PulsePalette.sky.opacity(0.88))
+                    .lineLimit(1)
+                    .fixedSize()
+                    .transition(.opacity)
+            }
 
-            if showNarrateButton {
-                narrateButton
+            jumpToHostInlineButton
+
+            if let issue = wave.multicaIssue {
+                multicaHeaderBadges(issue)
+            }
+
+            Spacer(minLength: 10)
+
+            if shouldShowInlinePulseMonitor {
+                WaveInlinePulseMonitorView(
+                    wave: wave,
+                    hasPendingInteraction: isWaitingUserForWave,
+                    isAlert: isAlertForWave,
+                    isPaused: !store.visualExpanded
+                )
             }
         }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: isDiagnosingThisWave)
+    }
+
+    @ViewBuilder
+    private func headlineBlock(headlineText: String?, triggerLine: String?) -> some View {
+        if let headlineText {
+            VStack(alignment: .leading, spacing: 2.5) {
+                Text(headlineText)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(PulsePalette.primaryText)
+                    .lineSpacing(2)
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                if let triggerLine {
+                    Text(triggerLine)
+                        .font(.system(size: 10))
+                        .foregroundStyle(PulsePalette.secondaryText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+    }
+
+    private func mascotNarrateButton(size: CGFloat, canDiagnose: Bool) -> some View {
+        InteractiveMascotNarrateButton(
+            agentType: headerAgentType,
+            isProcessing: wave.isRunning || isDiagnosingThisWave,
+            size: size,
+            canDiagnose: canDiagnose,
+            isInterpreted: wave.hasRealAiNarrative,
+            isDiagnosing: isDiagnosingThisWave,
+            onTriggerDiagnosis: triggerWaveDiagnosis
+        )
+        .contextMenu { mascotContextMenu }
+    }
+
+    @ViewBuilder
+    private var mascotContextMenu: some View {
+        Button {
+            store.activateWavePanel(wave, workspace: store.selectedWorkspace ?? owningWorkspace)
+        } label: {
+            Label("跳回原窗口 ↗", systemImage: "arrow.up.forward")
+        }
+    }
+
+    @ViewBuilder
+    private func multicaHeaderBadges(_ issue: MulticaIssueContext) -> some View {
+        let identifier = issue.identifier?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trigger = issue.triggerLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let repo = issue.targetRepo?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        HStack(spacing: 4) {
+            if let identifier, !identifier.isEmpty {
+                Text(identifier)
+                    .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(PulsePalette.sky)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(PulsePalette.sky.opacity(0.14))
+                    )
+                    .fixedSize()
+            }
+
+            if let trigger, !trigger.isEmpty {
+                Text(trigger)
+                    .font(.system(size: 8.5, weight: .medium))
+                    .foregroundStyle(PulsePalette.secondaryText)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(Color.white.opacity(0.07))
+                    )
+                    .fixedSize()
+            }
+
+            if let repo, !repo.isEmpty {
+                HStack(spacing: 2.5) {
+                    Image(systemName: "folder")
+                        .font(.system(size: 7.5, weight: .medium))
+                    Text(repo)
+                        .font(.system(size: 8.5, weight: .medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .foregroundStyle(PulsePalette.metaText)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1.5)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(Color.white.opacity(0.05))
+                )
+            }
+        }
+    }
+
+    private var jumpToHostInlineButton: some View {
+        let hasIssueUrl = !(wave.multicaIssue?.issueUrl?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let helpText = hasIssueUrl ? "在浏览器打开 Multica Issue" : "点击切换到对应的 Agent 宿主窗口面板"
+        return JumpToHostInlineButton(helpText: helpText) {
+            if store.activeOnboardingStep == .jumpToHost {
+                store.advanceOnboardingStep()
+            }
+            store.activateWavePanel(wave, workspace: store.selectedWorkspace ?? owningWorkspace)
+        }
+    }
+
+    private static func dedupedNonEmptyIds(_ rawIds: [String]) -> [String] {
+        var seen = Set<String>()
+        return rawIds
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
     }
 
     private var statusChip: some View {
@@ -702,7 +1048,8 @@ struct WaveCard: View {
                 LiveElapsedText(
                     startedAtMs: totalStartedAt,
                     prefix: "",
-                    stuckThresholdSeconds: .infinity
+                    stuckThresholdSeconds: .infinity,
+                    isPaused: !store.visualExpanded
                 )
             } else if let duration = wave.durationSeconds {
                 Text("·")
@@ -718,20 +1065,24 @@ struct WaveCard: View {
         .fixedSize()
     }
 
-    /// 全卡唯一一个 AI 入口：明确做成可交互的次级操作按钮（图标 + 悬停高光 + 手型光标 + 按压与解读中反馈），
-    /// 一眼可识别为可点击触发器，而非静态徽章，同时不与主告警操作抢重心。
-    private var narrateButton: some View {
-        NarrateActionButton(
-            isInterpreted: wave.hasRealAiNarrative,
-            narrativeFingerprint: "\(wave.hasRealAiNarrative)|\(wave.summary.count)|\(wave.decisionNote?.count ?? 0)"
-        ) {
-            if wave.workers.isEmpty {
-                store.requestDiagnose(sessionId: wave.primarySessionId, turnId: wave.primaryTurnId)
-            } else {
-                for worker in wave.workers {
-                    store.requestDiagnose(sessionId: worker.sessionId, turnId: worker.turnId)
-                }
+    private func triggerWaveDiagnosis() {
+        guard !isDiagnosingThisWave else { return }
+        isDiagnosingThisWave = true
+        if wave.workers.isEmpty {
+            store.requestDiagnose(sessionId: wave.primarySessionId, turnId: wave.primaryTurnId)
+        } else {
+            for worker in wave.workers {
+                store.requestDiagnose(sessionId: worker.sessionId, turnId: worker.turnId)
             }
+        }
+        if store.activeOnboardingStep == .mascotNarrate {
+            store.advanceOnboardingStep()
+        }
+        diagnosisResetTask?.cancel()
+        diagnosisResetTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(6))
+            guard !Task.isCancelled else { return }
+            isDiagnosingThisWave = false
         }
     }
 
@@ -744,9 +1095,9 @@ struct WaveCard: View {
            !rawNote.isEmpty {
             let canExpand = rawNote.count > 70
             let content = HStack(alignment: .top, spacing: 6) {
-                Image(systemName: "text.bubble.fill")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(PulsePalette.sky.opacity(0.85))
+                Image(systemName: "text.bubble")
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.50))
                     .padding(.top, 2)
 
                 Text(rawNote)
@@ -771,12 +1122,16 @@ struct WaveCard: View {
 
             if canExpand {
                 Button {
-                    isProgressExpanded.toggle()
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                        isProgressExpanded.toggle()
+                    }
                 } label: {
                     content
                         .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .focusable(false)
+                .focusEffectDisabled()
                 .help(isProgressExpanded ? "收起完整进度说明" : "点击展开完整进度说明")
             } else {
                 content
@@ -816,88 +1171,47 @@ private struct TactileActionButtonStyle: ButtonStyle {
     }
 }
 
-/// 卡片右上角「AI 解读 / 重新解读」触发按钮：带图标、顶边微光按键质感、悬停态、手型光标与点击即时反馈。
-private struct NarrateActionButton: View {
-    let isInterpreted: Bool
-    let narrativeFingerprint: String
+/// 状态行末尾无边框极轻 `↗` 按钮：平时仅显 `· ↗`，悬停平滑亮白显 `回窗口 ↗`。
+private struct JumpToHostInlineButton: View {
+    var helpText: String = "点击切换到对应的 Agent 宿主窗口面板"
     let action: () -> Void
 
     @State private var isHovered = false
-    @State private var isRequesting = false
-    @State private var resetTask: Task<Void, Never>?
-
-    private var accentColor: Color {
-        isInterpreted ? Color.white.opacity(0.75) : PulsePalette.violet
-    }
 
     var body: some View {
-        Button {
-            guard !isRequesting else { return }
-            isRequesting = true
-            action()
-            resetTask?.cancel()
-            resetTask = Task {
-                try? await Task.sleep(for: .seconds(6))
-                if !Task.isCancelled {
-                    isRequesting = false
-                }
-            }
-        } label: {
-            HStack(spacing: 4) {
-                if isRequesting {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .scaleEffect(0.55)
-                        .frame(width: 9, height: 9)
-                } else {
-                    Image(systemName: isInterpreted ? "arrow.clockwise" : "sparkles")
-                        .font(.system(size: 8.5, weight: .semibold))
-                        .foregroundStyle(isHovered ? Color.white : accentColor)
+        Button(action: action) {
+            HStack(spacing: 3) {
+                Text("·")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(
+                        isHovered ? Color.white.opacity(0.65) : Color.white.opacity(0.42)
+                    )
+
+                if isHovered {
+                    Text("回窗口")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.92))
+                        .lineLimit(1)
+                        .fixedSize()
+                        .transition(.opacity)
                 }
 
-                Text(isRequesting ? "解读中…" : (isInterpreted ? "重新解读" : "AI 解读"))
-                    .font(.system(size: 9.5, weight: .semibold))
+                Image(systemName: "arrow.up.right")
+                    .font(.system(size: 9.5, weight: isHovered ? .semibold : .medium))
                     .foregroundStyle(
-                        isRequesting
-                            ? PulsePalette.secondaryText
-                            : (isHovered ? Color.white : Color.white.opacity(0.86))
+                        isHovered ? Color.white.opacity(0.92) : Color.white.opacity(0.42)
                     )
-                    .lineLimit(1)
             }
-            .padding(.horizontal, 8.5)
-            .padding(.vertical, 3.5)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(
-                        isHovered
-                            ? (isInterpreted ? Color.white.opacity(0.15) : PulsePalette.violet.opacity(0.22))
-                            : (isInterpreted ? Color.white.opacity(0.085) : PulsePalette.violet.opacity(0.12))
-                    )
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .stroke(
-                        LinearGradient(
-                            colors: [
-                                isHovered
-                                    ? (isInterpreted ? Color.white.opacity(0.36) : PulsePalette.violet.opacity(0.65))
-                                    : (isInterpreted ? Color.white.opacity(0.22) : PulsePalette.violet.opacity(0.38)),
-                                isHovered
-                                    ? Color.white.opacity(0.16)
-                                    : Color.white.opacity(0.08),
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: 1
-                    )
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .padding(.vertical, 2)
+            .padding(.horizontal, 2)
+            .contentShape(Rectangle())
         }
         .buttonStyle(TactileActionButtonStyle())
-        .disabled(isRequesting)
+        .focusable(false)
+        .focusEffectDisabled()
+        .fixedSize()
         .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.14)) {
+            withAnimation(.easeOut(duration: 0.15)) {
                 isHovered = hovering
             }
             if hovering {
@@ -907,20 +1221,149 @@ private struct NarrateActionButton: View {
             }
         }
         .onDisappear {
-            resetTask?.cancel()
             if isHovered {
                 isHovered = false
                 NSCursor.arrow.set()
             }
         }
-        .onChange(of: narrativeFingerprint) { _, _ in
-            if isRequesting {
-                resetTask?.cancel()
-                isRequesting = false
+        .help(helpText)
+    }
+}
+
+/// 统一无边框裸 3D 手办按钮（方案 C 56pt / 方案 A 50pt 共用）：点击直接触发 AI 解读，不可解读时可爱微弹并提示。
+private struct InteractiveMascotNarrateButton: View {
+    let agentType: String
+    let isProcessing: Bool
+    let size: CGFloat
+    let canDiagnose: Bool
+    let isInterpreted: Bool
+    let isDiagnosing: Bool
+    let onTriggerDiagnosis: () -> Void
+
+    @State private var isHovered = false
+    @State private var bounceScale: CGFloat = 1.0
+    @State private var bounceOffsetY: CGFloat = 0
+    @State private var showUnavailableTapHint = false
+    @State private var unavailableHintTask: Task<Void, Never>?
+
+    private var hintText: String? {
+        if isDiagnosing {
+            return "✨ 解读中…"
+        }
+        if showUnavailableTapHint {
+            return "结束后戳我解读"
+        }
+        if isHovered {
+            if canDiagnose {
+                return isInterpreted ? "✨ 重新解读" : "✨ 点我解读"
+            }
+            return "结束后可解读"
+        }
+        return nil
+    }
+
+    private var hintColor: Color {
+        if isDiagnosing {
+            return PulsePalette.sky.opacity(0.92)
+        }
+        if showUnavailableTapHint {
+            return PulsePalette.warn.opacity(0.92)
+        }
+        if canDiagnose {
+            return Color.white.opacity(0.80)
+        }
+        return PulsePalette.metaText
+    }
+
+    private var helpText: String {
+        if canDiagnose {
+            return isInterpreted
+                ? "点击 3D 手办重新用 DeepSeek 生成大白话解读（右键可回原窗口）"
+                : "点击 3D 手办按需用 DeepSeek 生成大白话解读（右键可回原窗口）"
+        }
+        return "任务结束后点击 3D 手办触发 AI 解读（右键可回原窗口）"
+    }
+
+    var body: some View {
+        Button {
+            guard !isDiagnosing else { return }
+            if canDiagnose {
+                onTriggerDiagnosis()
+            } else {
+                playUnavailableFeedback()
+            }
+        } label: {
+            AgentLogoView(agentType: agentType, isProcessing: isProcessing, size: size)
+                .frame(width: size, height: size, alignment: .center)
+                .scaleEffect((isHovered ? 1.04 : 1.0) * bounceScale)
+                .offset(y: (isHovered ? -1.5 : 0) + bounceOffsetY)
+                .overlay(alignment: .bottom) {
+                    if let hintText {
+                        Text(hintText)
+                            .font(.system(size: 8.5, weight: .medium))
+                            .foregroundStyle(hintColor)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(Color(red: 0.08, green: 0.10, blue: 0.14).opacity(0.92))
+                            )
+                            .offset(y: 6)
+                            .transition(.opacity)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .frame(width: size + 4, height: size)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(TactileActionButtonStyle())
+        .focusable(false)
+        .focusEffectDisabled()
+        .onHover { hovering in
+            withAnimation(.spring(response: 0.22, dampingFraction: 0.78)) {
+                isHovered = hovering
+            }
+            if hovering {
+                NSCursor.pointingHand.set()
+            } else {
+                NSCursor.arrow.set()
             }
         }
-        .help(isInterpreted
-              ? "点击重新用 DeepSeek 生成这一轮的大白话解读"
-              : "点击按需调用 DeepSeek 把这一轮翻译成人话（卡片本身 0 Token）")
+        .onDisappear {
+            unavailableHintTask?.cancel()
+            unavailableHintTask = nil
+            if isHovered {
+                isHovered = false
+                NSCursor.arrow.set()
+            }
+        }
+        .help(helpText)
+    }
+
+    private func playUnavailableFeedback() {
+        withAnimation(.spring(response: 0.18, dampingFraction: 0.45)) {
+            bounceScale = 1.13
+            bounceOffsetY = -4
+        }
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(150))
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.52)) {
+                bounceScale = 1.0
+                bounceOffsetY = 0
+            }
+        }
+        withAnimation(.easeOut(duration: 0.14)) {
+            showUnavailableTapHint = true
+        }
+        unavailableHintTask?.cancel()
+        unavailableHintTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.18)) {
+                showUnavailableTapHint = false
+            }
+        }
     }
 }

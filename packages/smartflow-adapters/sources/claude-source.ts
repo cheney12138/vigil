@@ -47,7 +47,6 @@ const NOISE_TYPES = new Set([
   "last-prompt",
   "progress",
   "file-history-snapshot",
-  "system",
 ]);
 
 interface ClaudeUsage {
@@ -71,6 +70,10 @@ function toClaudeTokens(u?: ClaudeUsage): TokenAmount {
   };
 }
 
+const CLAUDE_SUBAGENT_RE = /[\\/]subagents[\\/](agent-[^\\/]+)\.jsonl$/i;
+const CLAUDE_SUBAGENT_PARENT_RE =
+  /[\\/]([^\\/]+)[\\/]subagents[\\/](agent-[^\\/]+)\.jsonl$/i;
+
 export class ClaudeTraceSource implements TraceSource {
   readonly agent: AgentKind = "claude";
   private readonly projectsDir: string;
@@ -82,7 +85,7 @@ export class ClaudeTraceSource implements TraceSource {
   async discoverFiles(lookbackSinceMs?: number): Promise<SourceFileEntry[]> {
     const files = walkJsonlFiles(this.projectsDir, {
       lookbackSinceMs,
-      excludePathPattern: /claude-mem-observer-sessions/,
+      excludePathPattern: /claude-mem-observer-sessions|[\\/]tool-results(?:[\\/]|$)/,
     });
     return files.map((f) => ({
       filePath: f.filePath,
@@ -103,14 +106,23 @@ export class ClaudeTraceSource implements TraceSource {
       entry.fileSize,
     );
 
+    const isSubagentFile = CLAUDE_SUBAGENT_RE.test(entry.filePath);
+    const fileStem = basename(entry.filePath, ".jsonl");
+    const parentMatch = CLAUDE_SUBAGENT_PARENT_RE.exec(entry.filePath);
+    const subagentParentFromPath = parentMatch?.[1];
+
     let rawSessionId = resume?.sessionId?.startsWith("claude:")
       ? resume.sessionId.slice("claude:".length)
-      : basename(entry.filePath, ".jsonl");
+      : isSubagentFile && subagentParentFromPath
+        ? `${subagentParentFromPath}:${fileStem}`
+        : fileStem;
     let sessionId = resume?.sessionId ?? `claude:${rawSessionId}`;
     let cwd = resume?.cwd;
     let projectKey = resume?.projectKey;
     let gitBranch: string | undefined;
     let title: string | undefined;
+    let rawParentId = subagentParentFromPath;
+    let subagentType: string | undefined = isSubagentFile ? "subagent" : undefined;
     let startedAt: number | undefined;
     let lastActiveAt = 0;
 
@@ -131,12 +143,39 @@ export class ClaudeTraceSource implements TraceSource {
       }
       if (!d || typeof d !== "object") continue;
 
-      if (d.isSidechain === true) continue;
+      if (!isSubagentFile && d.isSidechain === true) continue;
 
       // Capture cwd/gitBranch/sessionId metadata even from attachment lines before filtering noise
-      if (typeof d.sessionId === "string" && d.sessionId && !resume?.sessionId) {
-        rawSessionId = d.sessionId;
+      if (
+        typeof d.sessionId === "string" &&
+        d.sessionId &&
+        !resume?.sessionId &&
+        turns.length === 0 &&
+        invocations.length === 0
+      ) {
+        if (isSubagentFile && !rawParentId && !d.sessionId.endsWith(`:${fileStem}`)) {
+          rawParentId = d.sessionId;
+        }
+        rawSessionId = isSubagentFile
+          ? d.sessionId.endsWith(`:${fileStem}`)
+            ? d.sessionId
+            : `${d.sessionId}:${fileStem}`
+          : d.sessionId;
         sessionId = `claude:${rawSessionId}`;
+      }
+      if (typeof d.parentSessionId === "string" && d.parentSessionId.trim()) {
+        rawParentId = d.parentSessionId.trim();
+      }
+      const explicitSubagentType =
+        typeof d.agentType === "string"
+          ? d.agentType
+          : typeof d.subagentType === "string"
+            ? d.subagentType
+            : typeof d.subagent_type === "string"
+              ? d.subagent_type
+              : undefined;
+      if (explicitSubagentType && explicitSubagentType.trim()) {
+        subagentType = explicitSubagentType.trim();
       }
       if (typeof d.cwd === "string" && d.cwd && !cwd) {
         cwd = d.cwd;
@@ -158,10 +197,46 @@ export class ClaudeTraceSource implements TraceSource {
       }
 
       if (NOISE_TYPES.has(type)) continue;
+      if (type === "system" && d.subtype !== "compact_boundary") continue;
 
       const ts = parseTimestamp(d.timestamp, entry.mtimeMs);
       if (startedAt == null) startedAt = ts;
       if (ts > lastActiveAt) lastActiveAt = ts;
+
+      if (type === "system" && d.subtype === "compact_boundary") {
+        const compactMeta =
+          d.compactMetadata &&
+          typeof d.compactMetadata === "object" &&
+          !Array.isArray(d.compactMetadata)
+            ? (d.compactMetadata as Record<string, unknown>)
+            : undefined;
+        const preTokens =
+          typeof compactMeta?.preTokens === "number"
+            ? compactMeta.preTokens
+            : typeof d.preTokens === "number"
+              ? d.preTokens
+              : undefined;
+        const rawSummary =
+          typeof d.content === "string" && d.content.trim()
+            ? d.content.trim()
+            : typeof d.summary === "string" && d.summary.trim()
+              ? d.summary.trim()
+              : "Conversation compacted";
+        const textContent =
+          preTokens != null ? `${rawSummary} (preTokens=${preTokens})` : rawSummary;
+        const seq = turnSeq++;
+        turns.push({
+          turnId: `${sessionId}:${String(d.uuid ?? `c_${seq}`)}`,
+          sessionId,
+          seq,
+          role: "compaction",
+          timestamp: ts,
+          textContent: capString(textContent, 512),
+          tokens: emptyTokenAmount(),
+          rawByteOffset: byteOffset,
+        });
+        continue;
+      }
 
       const msg = (d.message ?? {}) as Record<string, unknown>;
 
@@ -180,6 +255,16 @@ export class ClaudeTraceSource implements TraceSource {
               if (!callId) continue;
               const isError = Boolean(b.is_error);
               const resText = extractTextContent(b.content);
+              const rawForBytes =
+                resText ||
+                (typeof b.content === "string"
+                  ? b.content
+                  : Array.isArray(b.content) && b.content.length > 0
+                    ? JSON.stringify(b.content)
+                    : b.content && typeof b.content === "object"
+                      ? JSON.stringify(b.content)
+                      : "");
+              const resultBytes = Buffer.byteLength(rawForBytes, "utf8");
               const exitCode = extractExitCodeFromText(resText);
 
               const pending = pendingByCallId.get(callId);
@@ -189,6 +274,7 @@ export class ClaudeTraceSource implements TraceSource {
                   isError,
                   exitCode,
                   errorText: isError ? resText : undefined,
+                  resultBytes,
                 });
                 pendingByCallId.delete(callId);
               } else {
@@ -199,6 +285,7 @@ export class ClaudeTraceSource implements TraceSource {
                   isError,
                   exitCode,
                   errorSnippet: isError ? capString(resText.trim(), 1024) : undefined,
+                  resultBytes,
                 });
               }
             }
@@ -297,6 +384,14 @@ export class ClaudeTraceSource implements TraceSource {
       }
     }
 
+    const parentSessionId = rawParentId
+      ? rawParentId.startsWith("claude:")
+        ? rawParentId
+        : `claude:${rawParentId}`
+      : undefined;
+    const resolvedSubagentType =
+      subagentType ?? (parentSessionId ? "subagent" : undefined);
+
     return {
       session: {
         sessionId,
@@ -306,6 +401,8 @@ export class ClaudeTraceSource implements TraceSource {
         projectKey,
         gitBranch,
         title,
+        parentSessionId,
+        subagentType: resolvedSubagentType,
         startedAt: startedAt ?? (lastActiveAt || entry.mtimeMs),
         lastActiveAt: lastActiveAt || entry.mtimeMs,
       },

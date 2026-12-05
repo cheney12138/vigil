@@ -6,6 +6,7 @@
  * 2. 按 toolCallId 配对 assistant.toolCall 与 toolResult（保留 isError、报错片段、耗时）
  * 3. 取消 bash 命令 80 字符截断（完整保留至 8KB）
  */
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import {
@@ -14,6 +15,7 @@ import {
   type ParsedTraceBatch,
   type ResumeContext,
   type SourceFileEntry,
+  type SubagentRun,
   type TokenAmount,
   type ToolInvocation,
   type ToolResultEvent,
@@ -86,6 +88,197 @@ function toTokens(u?: PiRawUsage): TokenAmount {
   };
 }
 
+function toFiniteNonNegInt(v: unknown): number {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0
+    ? Math.floor(v)
+    : 0;
+}
+
+function walkSubagentMetaFiles(
+  rootDir: string,
+  lookbackSinceMs?: number,
+): Array<{ filePath: string; fileSize: number; mtimeMs: number }> {
+  if (!existsSync(rootDir)) return [];
+  const out: Array<{ filePath: string; fileSize: number; mtimeMs: number }> = [];
+
+  const visit = (dir: string) => {
+    let entries: string[];
+    try {
+      entries = readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const name of entries) {
+      const full = join(dir, name);
+      let st;
+      try {
+        st = statSync(full);
+      } catch {
+        continue;
+      }
+      if (st.isDirectory()) {
+        if (name === "subagent-artifacts") {
+          let metaNames: string[];
+          try {
+            metaNames = readdirSync(full);
+          } catch {
+            continue;
+          }
+          for (const metaName of metaNames) {
+            if (!metaName.endsWith("_meta.json")) continue;
+            const metaPath = join(full, metaName);
+            let mst;
+            try {
+              mst = statSync(metaPath);
+            } catch {
+              continue;
+            }
+            if (!mst.isFile()) continue;
+            if (lookbackSinceMs != null && mst.mtimeMs < lookbackSinceMs) {
+              continue;
+            }
+            out.push({
+              filePath: metaPath,
+              fileSize: mst.size,
+              mtimeMs: Math.floor(mst.mtimeMs),
+            });
+          }
+        } else {
+          visit(full);
+        }
+      }
+    }
+  };
+
+  visit(rootDir);
+  return out;
+}
+
+function parsePiSubagentMetaFile(
+  entry: SourceFileEntry,
+  agent: AgentKind,
+  fromOffset: number,
+): ParsedTraceBatch {
+  let fileSize = entry.fileSize;
+  let rawText = "";
+  try {
+    fileSize = statSync(entry.filePath).size;
+    rawText = readFileSync(entry.filePath, "utf-8");
+  } catch {
+    return {
+      session: {
+        sessionId: `${agent}:meta:${basename(entry.filePath, "_meta.json")}`,
+        agent,
+        filePath: entry.filePath,
+      },
+      turns: [],
+      invocations: [],
+      pendingResults: [],
+      subagentRuns: [],
+      newByteOffset: fromOffset,
+    };
+  }
+
+  let parsed: Record<string, unknown>;
+  try {
+    const v = JSON.parse(rawText) as unknown;
+    if (!v || typeof v !== "object" || Array.isArray(v)) {
+      throw new Error("invalid meta object");
+    }
+    parsed = v as Record<string, unknown>;
+  } catch {
+    return {
+      session: {
+        sessionId: `${agent}:meta:${basename(entry.filePath, "_meta.json")}`,
+        agent,
+        filePath: entry.filePath,
+      },
+      turns: [],
+      invocations: [],
+      pendingResults: [],
+      subagentRuns: [],
+      newByteOffset: fromOffset,
+    };
+  }
+
+  const runId =
+    typeof parsed.runId === "string" && parsed.runId.trim()
+      ? parsed.runId.trim()
+      : basename(entry.filePath, "_meta.json");
+  const rawParent =
+    typeof parsed.parentSessionId === "string" ? parsed.parentSessionId.trim() : "";
+  const parentSessionId = rawParent
+    ? rawParent.startsWith("pi:") || rawParent.startsWith("multica:")
+      ? rawParent
+      : `${agent}:${rawParent}`
+    : "";
+  const subagentName =
+    typeof parsed.agent === "string" && parsed.agent.trim()
+      ? parsed.agent.trim()
+      : "unknown";
+  const model =
+    typeof parsed.model === "string" && parsed.model.trim()
+      ? parsed.model.trim()
+      : "unknown";
+  const u =
+    parsed.usage && typeof parsed.usage === "object" && !Array.isArray(parsed.usage)
+      ? (parsed.usage as Record<string, unknown>)
+      : {};
+  const reasoning = toFiniteNonNegInt(u.reasoning);
+  const cost =
+    typeof u.cost === "number" && Number.isFinite(u.cost)
+      ? u.cost
+      : typeof parsed.cost === "number" && Number.isFinite(parsed.cost)
+        ? parsed.cost
+        : undefined;
+  const turns =
+    typeof u.turns === "number" && Number.isFinite(u.turns)
+      ? Math.max(0, Math.floor(u.turns))
+      : typeof parsed.turns === "number" && Number.isFinite(parsed.turns)
+        ? Math.max(0, Math.floor(parsed.turns))
+        : 0;
+  const exitCode =
+    typeof parsed.exitCode === "number" && Number.isFinite(parsed.exitCode)
+      ? Math.floor(parsed.exitCode)
+      : 0;
+  const timestamp = parseTimestamp(parsed.timestamp, entry.mtimeMs);
+
+  const run: SubagentRun = {
+    runId,
+    parentSessionId,
+    agent: subagentName,
+    model,
+    tokens: {
+      burn: {
+        input: toFiniteNonNegInt(u.input),
+        output: toFiniteNonNegInt(u.output),
+        ...(reasoning > 0 ? { reasoning } : {}),
+      },
+      cache: {
+        read: toFiniteNonNegInt(u.cacheRead),
+        write: toFiniteNonNegInt(u.cacheWrite),
+      },
+    },
+    ...(cost !== undefined ? { cost } : {}),
+    turns,
+    exitCode,
+    timestamp,
+  };
+
+  return {
+    session: {
+      sessionId: `${agent}:meta:${runId}`,
+      agent,
+      filePath: entry.filePath,
+    },
+    turns: [],
+    invocations: [],
+    pendingResults: [],
+    subagentRuns: [run],
+    newByteOffset: fileSize,
+  };
+}
+
 export class PiTraceSource implements TraceSource {
   readonly agent: AgentKind = "pi";
   private readonly dirs: string[];
@@ -114,6 +307,15 @@ export class PiTraceSource implements TraceSource {
           mtimeMs: f.mtimeMs,
         });
       }
+      const metaFiles = walkSubagentMetaFiles(dir, lookbackSinceMs);
+      for (const mf of metaFiles) {
+        results.push({
+          filePath: mf.filePath,
+          agent,
+          fileSize: mf.fileSize,
+          mtimeMs: mf.mtimeMs,
+        });
+      }
     }
     return results.sort((a, b) => b.mtimeMs - a.mtimeMs);
   }
@@ -123,16 +325,20 @@ export class PiTraceSource implements TraceSource {
     fromOffset: number,
     resume?: ResumeContext,
   ): Promise<ParsedTraceBatch> {
+    const agent: AgentKind =
+      entry.agent === "multica" || entry.filePath.includes(".multica")
+        ? "multica"
+        : "pi";
+
+    if (entry.filePath.endsWith("_meta.json")) {
+      return parsePiSubagentMetaFile(entry, agent, fromOffset);
+    }
+
     const { lines, newByteOffset } = readLinesIncremental(
       entry.filePath,
       fromOffset,
       entry.fileSize,
     );
-
-    const agent: AgentKind =
-      entry.agent === "multica" || entry.filePath.includes(".multica")
-        ? "multica"
-        : "pi";
 
     let rawSessionId = resume?.sessionId?.startsWith(`${agent}:`)
       ? resume.sessionId.slice(agent.length + 1)
@@ -286,6 +492,16 @@ export class PiTraceSource implements TraceSource {
           if (!callId) continue;
           const isError = Boolean(m.isError);
           const text = extractTextContent(m.content);
+          const rawForBytes =
+            text ||
+            (typeof m.content === "string"
+              ? m.content
+              : Array.isArray(m.content) && m.content.length > 0
+                ? JSON.stringify(m.content)
+                : m.content && typeof m.content === "object"
+                  ? JSON.stringify(m.content)
+                  : "");
+          const resultBytes = Buffer.byteLength(rawForBytes, "utf8");
           const detailsExit =
             typeof m.details?.exitCode === "number"
               ? m.details.exitCode
@@ -303,6 +519,7 @@ export class PiTraceSource implements TraceSource {
               exitCode: detailsExit,
               errorText: isError ? text : undefined,
               durationMs,
+              resultBytes,
             });
             pendingByCallId.delete(callId);
           } else {
@@ -314,6 +531,7 @@ export class PiTraceSource implements TraceSource {
               exitCode: detailsExit,
               errorSnippet: isError ? capString(text.trim(), 1024) : undefined,
               durationMs,
+              resultBytes,
             });
           }
           continue;

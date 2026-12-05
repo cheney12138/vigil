@@ -9,6 +9,7 @@ import type {
   GuardrailCode,
   HealthLevel,
   LifecycleState,
+  MulticaIssueContext,
   NotchDotTone,
   NotchPillState,
   PlanStepItem,
@@ -25,6 +26,7 @@ import type {
   TurnMicroStep,
   TurnProjection,
   TurnTimelineStep,
+  UserPromptFact,
   WaveWorkerSummary,
   WorkWave,
   WorkspaceGitInput,
@@ -33,6 +35,7 @@ import type {
   WorkspaceSummary,
 } from './types.js';
 import { cleanPromptText, extractWorkerRoleTitle } from './prompt-cleaner.js';
+import { deriveMulticaContextFromFacts, parseMulticaWorkdirPath } from './multica.js';
 import { isNoiseFilePath } from './code-change-analyzer.js';
 import {
   detectFileTechStack,
@@ -78,11 +81,14 @@ export interface WorkWaveSessionInput {
   readonly cwd: string;
   readonly projectName: string;
   readonly parentSessionId?: string;
+  readonly subagentType?: string;
   readonly liveState: LifecycleState;
   readonly lastActivityAt: number;
   readonly headline: string;
   readonly activeTool?: WorkWaveActiveToolInput;
+  readonly waitingPrompt?: string;
   readonly stalledDiagnosis?: StalledCommandDiagnosis;
+  readonly multicaIssue?: MulticaIssueContext;
   readonly projection: SessionProjection;
 }
 
@@ -232,6 +238,210 @@ function mergeEvidenceLevels(levels: readonly EvidenceLevel[]): EvidenceLevel {
     return 'runtime_probed';
   }
   return 'static_only';
+}
+
+function scoreMulticaContext(ctx: MulticaIssueContext): number {
+  let score = 0;
+  if (ctx.issueTree !== undefined && ctx.issueTree.length > 0) {
+    score += 1000 + ctx.issueTree.length * 10;
+  }
+  if (nonEmpty(ctx.rootTitle) !== undefined) score += 100;
+  if (nonEmpty(ctx.rootIdentifier) !== undefined) score += 50;
+  if (nonEmpty(ctx.title) !== undefined) score += 20;
+  if (nonEmpty(ctx.identifier) !== undefined) score += 10;
+  if (nonEmpty(ctx.issueId) !== undefined) score += 5;
+  return score;
+}
+
+function pickBestMulticaContext(
+  contexts: readonly (MulticaIssueContext | undefined)[],
+): MulticaIssueContext | undefined {
+  let best: MulticaIssueContext | undefined;
+  let bestScore = -1;
+  for (const ctx of contexts) {
+    if (ctx === undefined) continue;
+    const score = scoreMulticaContext(ctx);
+    if (best === undefined || score > bestScore) {
+      best = ctx;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
+function resolveSessionMulticaContext(
+  session: WorkWaveSessionInput,
+): MulticaIssueContext | undefined {
+  const existing = session.multicaIssue;
+  if (existing !== undefined && nonEmpty(existing.triggerSummary) !== undefined) {
+    return deriveMulticaContextFromFacts(session.cwd, [], existing);
+  }
+  const promptFacts: UserPromptFact[] = [];
+  const turns = session.projection.turns ?? [];
+  for (let index = 0; index < turns.length; index += 1) {
+    const promptText = turns[index]?.userPrompt;
+    if (promptText !== undefined && promptText.trim().length > 0) {
+      promptFacts.push({
+        kind: 'user_prompt',
+        id: `synthetic-prompt-${index}`,
+        parentId: null,
+        ts: turns[index]?.startedAt ?? session.lastActivityAt,
+        text: promptText,
+      });
+    }
+  }
+  if (promptFacts.length === 0 && nonEmpty(session.projection.currentTurnPrompt) !== undefined) {
+    promptFacts.push({
+      kind: 'user_prompt',
+      id: 'synthetic-prompt-current',
+      parentId: null,
+      ts: session.lastActivityAt,
+      text: session.projection.currentTurnPrompt!,
+    });
+  }
+  return deriveMulticaContextFromFacts(session.cwd, promptFacts, existing);
+}
+
+function isTodoOrBacklogValue(value: string | undefined): boolean {
+  const lower = value?.trim().toLowerCase();
+  return (
+    lower === undefined ||
+    lower === 'todo' ||
+    lower === 'backlog' ||
+    lower === 'triage' ||
+    lower === 'unstarted'
+  );
+}
+
+function applyLiveIssueTreeStatus(
+  requirement: MulticaIssueContext,
+  sessions: readonly WorkWaveSessionInput[],
+): MulticaIssueContext {
+  const liveIssueIds = new Set<string>();
+  const liveIdentifiers = new Set<string>();
+  for (const session of sessions) {
+    if (!isRunningState(session.liveState)) continue;
+    const issueId = nonEmpty(session.multicaIssue?.issueId);
+    if (issueId !== undefined) liveIssueIds.add(issueId);
+    const identifier = nonEmpty(session.multicaIssue?.identifier);
+    if (identifier !== undefined) liveIdentifiers.add(identifier);
+  }
+  if (liveIssueIds.size === 0 && liveIdentifiers.size === 0) {
+    return requirement;
+  }
+
+  const matchesLive = (id: string | undefined, identifier: string | undefined): boolean => {
+    const cleanId = nonEmpty(id);
+    if (cleanId !== undefined && liveIssueIds.has(cleanId)) return true;
+    const cleanIdentifier = nonEmpty(identifier);
+    if (cleanIdentifier !== undefined && liveIdentifiers.has(cleanIdentifier)) return true;
+    return false;
+  };
+
+  let nextStatus = requirement.status;
+  let nextStatusCategory = requirement.statusCategory;
+  if (matchesLive(requirement.issueId, requirement.identifier)) {
+    if (isTodoOrBacklogValue(nextStatus)) nextStatus = 'in_progress';
+    if (isTodoOrBacklogValue(nextStatusCategory)) nextStatusCategory = 'started';
+  }
+
+  const nextTree = requirement.issueTree?.map((node) => {
+    if (!matchesLive(node.id, node.identifier)) {
+      return node;
+    }
+    const status = isTodoOrBacklogValue(node.status) ? 'in_progress' : node.status;
+    const statusCategory = isTodoOrBacklogValue(node.statusCategory)
+      ? 'started'
+      : node.statusCategory;
+    if (status === node.status && statusCategory === node.statusCategory) {
+      return node;
+    }
+    return {
+      ...node,
+      ...(status === undefined ? {} : { status }),
+      ...(statusCategory === undefined ? {} : { statusCategory }),
+    };
+  });
+
+  return {
+    ...requirement,
+    ...(nextStatus === undefined ? {} : { status: nextStatus }),
+    ...(nextStatusCategory === undefined ? {} : { statusCategory: nextStatusCategory }),
+    ...(nextTree === undefined ? {} : { issueTree: nextTree }),
+  };
+}
+
+function isGenericMulticaPrompt(text: string): boolean {
+  const trimmed = text.trim();
+  return trimmed === '处理新指派 Issue 任务' || trimmed === '处理收件箱里的消息';
+}
+
+function multicaSubIssueKey(session: WorkWaveSessionInput): string {
+  return (
+    nonEmpty(session.multicaIssue?.issueId) ??
+    nonEmpty(session.multicaIssue?.identifier) ??
+    normalizeWorkspaceId(session.cwd, session.sessionId)
+  );
+}
+
+/**
+ * 同一子 Issue 内按任务目录（`taskShortId/workdir`）再分桶，保留显式 `parentSessionId`
+ * 父子关联在同一桶内，避免把不同唤醒轮次揉成 `parallel_wave`。
+ */
+function bucketMulticaSubIssueByWorkdir(
+  subIssueSessions: readonly WorkWaveSessionInput[],
+): WorkWaveSessionInput[][] {
+  const byId = new Map<string, WorkWaveSessionInput>();
+  for (const session of subIssueSessions) {
+    byId.set(session.sessionId, session);
+  }
+  const rootOf = (session: WorkWaveSessionInput): WorkWaveSessionInput => {
+    let current = session;
+    const visited = new Set<string>([current.sessionId]);
+    for (;;) {
+      const parentId = nonEmpty(current.parentSessionId);
+      if (parentId === undefined || visited.has(parentId)) {
+        break;
+      }
+      const parent = byId.get(parentId);
+      if (parent === undefined) {
+        break;
+      }
+      visited.add(parentId);
+      current = parent;
+    }
+    return current;
+  };
+
+  const buckets = new Map<string, WorkWaveSessionInput[]>();
+  for (const session of subIssueSessions) {
+    const root = rootOf(session);
+    const key = normalizeWorkspaceId(root.cwd, root.sessionId);
+    const bucket = buckets.get(key);
+    if (bucket === undefined) {
+      buckets.set(key, [session]);
+    } else {
+      bucket.push(session);
+    }
+  }
+  return [...buckets.values()];
+}
+
+function resolveMulticaWorkspaceProjectName(
+  requirement: MulticaIssueContext | undefined,
+  ownerIssue: MulticaIssueContext | undefined,
+  cwd: string,
+): string {
+  const ctx = requirement ?? ownerIssue;
+  const pathInfo = parseMulticaWorkdirPath(cwd);
+  const rootIdentifier = nonEmpty(ctx?.rootIdentifier);
+  if (rootIdentifier !== undefined) return rootIdentifier;
+  const identifier = nonEmpty(ctx?.identifier);
+  if (identifier !== undefined) return identifier;
+  const issueId = nonEmpty(ctx?.issueId);
+  if (issueId !== undefined) return `Issue-${issueId.slice(0, 6)}`;
+  if (pathInfo !== undefined) return `Task-${pathInfo.taskShortId.slice(0, 6)}`;
+  return projectNameOf(cwd);
 }
 
 /** 稳定的项目去重键：反斜杠转正斜杠、去尾斜杠；空目录用 sessionId 兜底。 */
@@ -494,15 +704,22 @@ function turnHealthFor(
   return 'healthy';
 }
 
+const GENERIC_SUBAGENT_TYPES: ReadonlySet<string> = new Set(['self', 'default', 'general']);
+
 function buildWorker(
   session: WorkWaveSessionInput,
   turn: TurnProjection | undefined,
+  nowMs?: number,
 ): WaveWorkerSummary {
   const projection = session.projection;
   const view = annotationViewFor(projection, turn);
   const promptSource = turn?.userPrompt ?? projection.currentTurnPrompt ?? '';
   const cleanedPrompt = cleanPromptText(promptSource);
-  const roleTitle = extractWorkerRoleTitle(promptSource, view.stageTitle);
+  const rawSubagentType = nonEmpty(session.subagentType);
+  const roleTitle =
+    rawSubagentType !== undefined && !GENERIC_SUBAGENT_TYPES.has(rawSubagentType.toLowerCase())
+      ? clip(rawSubagentType, 36)
+      : extractWorkerRoleTitle(promptSource, view.stageTitle);
   const episodes = projection.episodes;
   const lastEpisode = episodes[episodes.length - 1];
   const turns = projection.turns ?? [];
@@ -518,22 +735,27 @@ function buildWorker(
     turn !== undefined && (totalPromptTurns === 0 || turn.turnIndex >= totalPromptTurns - 1);
   const isLatestSessionTurn =
     isCurrentPromptTurn && latestTurn !== undefined && turn.id === latestTurn.id;
+  const isExplicitlyAborted =
+    session.liveState === 'aborted' && (turn === undefined || isLatestSessionTurn);
   // AGY 以 DB `not_fully_idle` / Daemon watchdog 为权威活跃源：子任务或主控在等待后台命令期间
   // 可能先输出无 tool_calls 的 PLANNER_RESPONSE 让 turn.isRunning 提前变 false，最新一轮绝不能把
   // 正在跑或已标红 stalled 的权威 liveState 抹回 idle。
   const liveAgyOverride =
+    !isExplicitlyAborted &&
     isLatestSessionTurn &&
     session.agentType === 'antigravity' &&
     (isRunningState(session.liveState) || session.liveState === 'stalled');
-  const isRunning =
-    turn !== undefined
+  const isRunning = isExplicitlyAborted
+    ? false
+    : turn !== undefined
       ? turn.isRunning || (liveAgyOverride && isRunningState(session.liveState))
       : deterministicallySettled
         ? false
         : isRunningState(session.liveState);
   // 历史已结束的 Turn 绝不能继承当前正在跑的 session.liveState，否则旧轮次会全部显示「进行中」。
-  const liveState: LifecycleState =
-    turn === undefined
+  const liveState: LifecycleState = isExplicitlyAborted
+    ? 'aborted'
+    : turn === undefined
       ? deterministicallySettled
         ? projection.lifecycleState
         : session.liveState
@@ -580,7 +802,7 @@ function buildWorker(
     timeline: turn?.timeline ?? [],
   });
 
-  return {
+  const baseWorker: WaveWorkerSummary = {
     sessionId: session.sessionId,
     agentType: session.agentType,
     roleTitle,
@@ -605,6 +827,14 @@ function buildWorker(
     touchedFiles,
     inspectedFiles,
     ...(steeringGuidance === undefined ? {} : { steeringGuidance }),
+    ...(session.multicaIssue === undefined ? {} : { multicaIssue: session.multicaIssue }),
+  };
+  if (liveState !== 'stalled') {
+    return baseWorker;
+  }
+  return {
+    ...baseWorker,
+    stalledDetail: resolveStalledDetail({ session, turn, worker: baseWorker }, nowMs),
   };
 }
 
@@ -658,16 +888,22 @@ function buildRunningWaveSummary(workers: readonly WaveWorkerSummary[]): string 
   return joinWithin(waveStatusParts(workers), MAX_WAVE_SUMMARY_CHARS);
 }
 
-/** 「进行中：…；已完成：…」两段式状态，运行中卡片共用。 */
+/** 「进行中：…；已完成：…；已取消：…」三段式状态，运行中卡片共用。 */
 function waveStatusParts(workers: readonly WaveWorkerSummary[]): string[] {
   const running: string[] = [];
   const done: string[] = [];
+  const cancelled: string[] = [];
   for (const worker of workers) {
     const label = workerLabel(worker);
     if (label.length === 0) {
       continue;
     }
-    const bucket = worker.isRunning || isRunningState(worker.liveState) ? running : done;
+    const bucket =
+      worker.isRunning || isRunningState(worker.liveState)
+        ? running
+        : worker.liveState === 'aborted'
+          ? cancelled
+          : done;
     if (!bucket.includes(label)) {
       bucket.push(label);
     }
@@ -678,6 +914,9 @@ function waveStatusParts(workers: readonly WaveWorkerSummary[]): string[] {
   }
   if (done.length > 0) {
     parts.push(`已完成：${done.join('、')}`);
+  }
+  if (cancelled.length > 0) {
+    parts.push(`已取消：${cancelled.join('、')}`);
   }
   return parts;
 }
@@ -1738,6 +1977,136 @@ function mergeDeliveryReceipts(entries: readonly WorkerEntry[]): DeliveryReceipt
   };
 }
 
+const STALL_DURATION_DISPLAY_THRESHOLD_MS = 30_000;
+
+export function humanizeStallError(raw: string): string {
+  const trimmed = collapse(raw);
+  const lower = trimmed.toLowerCase();
+  if (
+    lower.includes('unexpected eof') ||
+    lower.includes('stream reading error') ||
+    lower.includes('stream')
+  ) {
+    return lower.includes('unexpected eof') ? '模型流断连 (unexpected EOF)' : '模型流断连';
+  }
+  if (lower.includes('timeout') || lower.includes('timed out') || lower.includes('etimedout')) {
+    return '远端响应超时';
+  }
+  if (lower.includes('429') || lower.includes('rate limit') || lower.includes('too many requests')) {
+    return '触发限流 (429)';
+  }
+  if (
+    lower.includes('502') ||
+    lower.includes('503') ||
+    lower.includes('504') ||
+    lower.includes('overloaded') ||
+    lower.includes('busy')
+  ) {
+    return '远端服务繁忙';
+  }
+  if (
+    lower.includes('econnreset') ||
+    lower.includes('connection') ||
+    lower.includes('network') ||
+    lower.includes('fetch failed')
+  ) {
+    return '网络连接中断';
+  }
+  return clip(trimmed, 40);
+}
+
+export function formatStallDuration(elapsedMs: number): string {
+  const safeMs = Math.max(0, Number.isFinite(elapsedMs) ? elapsedMs : 0);
+  const totalSec = Math.max(1, Math.round(safeMs / 1000));
+  if (totalSec < 60) {
+    return `${totalSec}s`;
+  }
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return secs === 0 ? `${mins}m` : `${mins}m ${secs}s`;
+}
+
+function resolveConcreteStep(entry: WorkerEntry): string | undefined {
+  const liveStepLabel = nonEmpty(resolveEntryCurrentStep(entry).currentStepLabel);
+  const turnStepLabel = nonEmpty(entry.turn?.currentStepLabel);
+  return (
+    (liveStepLabel !== undefined && !THINKING_STEP_LABELS.has(liveStepLabel)
+      ? liveStepLabel
+      : undefined) ??
+    (turnStepLabel !== undefined && !THINKING_STEP_LABELS.has(turnStepLabel)
+      ? turnStepLabel
+      : undefined)
+  );
+}
+
+function stalledErrorMessage(entry: WorkerEntry): string | undefined {
+  return (
+    nonEmpty(entry.turn?.lastErrorMessage) ?? nonEmpty(entry.turn?.stopAttribution?.errorMessage)
+  );
+}
+
+export function resolveStalledDetail(entry: WorkerEntry, nowMs?: number): string {
+  const diagnosis = entry.session.stalledDiagnosis;
+  if (diagnosis !== undefined) {
+    return diagnosis.diagnosisHeadline;
+  }
+  const errMsg = stalledErrorMessage(entry);
+  const elapsedMs =
+    nowMs === undefined ? undefined : Math.max(0, nowMs - entry.session.lastActivityAt);
+  const durationText =
+    elapsedMs !== undefined && elapsedMs >= STALL_DURATION_DISPLAY_THRESHOLD_MS
+      ? formatStallDuration(elapsedMs)
+      : undefined;
+  const durationSuffix = durationText === undefined ? '' : ` · 已停滞 ${durationText}`;
+  if (errMsg !== undefined) {
+    return `${humanizeStallError(errMsg)}${durationSuffix}`;
+  }
+  const concreteStep = resolveConcreteStep(entry);
+  if (concreteStep !== undefined) {
+    return `卡在「${concreteStep}」${durationSuffix}`;
+  }
+  return durationText === undefined
+    ? '长时间无响应'
+    : `已静默 ${durationText}（等待模型响应）`;
+}
+
+function buildStalledGuardrail(
+  entry: WorkerEntry,
+  nowMs?: number,
+): GuardrailAlert | undefined {
+  const isChildWorker = entry.worker.role === 'worker';
+  const concreteStep = resolveConcreteStep(entry);
+  const errMsg = stalledErrorMessage(entry);
+  // 严格边界：没有具体命令诊断、报错或具体卡住步骤的非子任务空壳（会渲染成「当前步骤『当前步骤』」），
+  // 绝不弹红框噪音（只有直属子任务卡死或拿到了具体步骤/命令/报错才报警）。
+  if (!isChildWorker && concreteStep === undefined && errMsg === undefined) {
+    return undefined;
+  }
+  const workerName = nonEmpty(entry.worker.roleTitle);
+  const detail = entry.worker.stalledDetail ?? resolveStalledDetail(entry, nowMs);
+  let reason: string;
+  if (isChildWorker && workerName !== undefined) {
+    reason = `子任务「${clip(workerName, 28)}」${detail}`;
+  } else if (errMsg !== undefined) {
+    reason = detail;
+  } else {
+    const stepLabel = concreteStep ?? '当前步骤';
+    const elapsedMs =
+      nowMs === undefined ? undefined : Math.max(0, nowMs - entry.session.lastActivityAt);
+    reason =
+      elapsedMs !== undefined && elapsedMs >= STALL_DURATION_DISPLAY_THRESHOLD_MS
+        ? `当前步骤「${stepLabel}」 · 已停滞 ${formatStallDuration(elapsedMs)}`
+        : `当前步骤「${stepLabel}」长时间无响应`;
+  }
+  return {
+    code: 'stalled',
+    severity: 'red',
+    proactiveBanner: true,
+    reason,
+    steeringPrompt: `刚才${reason}，已手动中止该命令。请先说明卡住原因，然后缩小范围或改用更快、带排除目录/超时的命令重试。`,
+  };
+}
+
 function buildStalledDiagnosisGuardrail(
   entry: WorkerEntry,
   diagnosis: StalledCommandDiagnosis,
@@ -1762,6 +2131,7 @@ function buildStalledDiagnosisGuardrail(
 function collectGuardrailCandidates(
   entries: readonly WorkerEntry[],
   timeline: readonly TurnTimelineStep[],
+  nowMs?: number,
 ): GuardrailAlert[] {
   const candidates: GuardrailAlert[] = [];
   for (const entry of entries) {
@@ -1773,10 +2143,16 @@ function collectGuardrailCandidates(
     if (entry.turn?.activeGuardrail !== undefined) {
       if (
         entry.turn.activeGuardrail.code === 'stalled' &&
-        entry.worker.liveState === 'stalled' &&
-        diagnosis !== undefined
+        entry.worker.liveState === 'stalled'
       ) {
-        candidates.push(buildStalledDiagnosisGuardrail(entry, diagnosis));
+        if (diagnosis !== undefined) {
+          candidates.push(buildStalledDiagnosisGuardrail(entry, diagnosis));
+        } else {
+          const guardrail = buildStalledGuardrail(entry, nowMs);
+          if (guardrail !== undefined) {
+            candidates.push(guardrail);
+          }
+        }
       } else {
         candidates.push(entry.turn.activeGuardrail);
       }
@@ -1785,40 +2161,10 @@ function collectGuardrailCandidates(
       if (diagnosis !== undefined) {
         candidates.push(buildStalledDiagnosisGuardrail(entry, diagnosis));
       } else {
-        const liveStepLabel = nonEmpty(resolveEntryCurrentStep(entry).currentStepLabel);
-        const turnStepLabel = nonEmpty(entry.turn?.currentStepLabel);
-        const concreteStep =
-          (liveStepLabel !== undefined && !THINKING_STEP_LABELS.has(liveStepLabel)
-            ? liveStepLabel
-            : undefined) ??
-          (turnStepLabel !== undefined && !THINKING_STEP_LABELS.has(turnStepLabel)
-            ? turnStepLabel
-            : undefined);
-        const isChildWorker = entry.worker.role === 'worker';
-        // 严格边界：没有具体命令诊断、也抓不到具体卡住步骤的非子任务空壳（会渲染成「当前步骤『当前步骤』」），
-        // 绝不弹红框噪音（只有直属子任务卡死或拿到了具体步骤/命令才报警）。
-        if (!isChildWorker && concreteStep === undefined) {
-          continue;
+        const guardrail = buildStalledGuardrail(entry, nowMs);
+        if (guardrail !== undefined) {
+          candidates.push(guardrail);
         }
-        const stepLabel = concreteStep ?? '当前步骤';
-        const workerName = nonEmpty(entry.worker.roleTitle);
-        const subject =
-          isChildWorker && workerName !== undefined
-            ? `子任务「${clip(workerName, 28)}」`
-            : '当前步骤';
-        const reason =
-          isChildWorker && workerName !== undefined
-            ? stepLabel === '当前步骤'
-              ? `${subject}长时间无响应`
-              : `${subject}卡在「${stepLabel}」长时间无响应`
-            : `当前步骤「${stepLabel}」长时间无响应`;
-        candidates.push({
-          code: 'stalled',
-          severity: 'red',
-          proactiveBanner: true,
-          reason,
-          steeringPrompt: `刚才${reason}，已手动中止该命令。请先说明卡住原因，然后缩小范围或改用更快、带排除目录/超时的命令重试。`,
-        });
       }
     }
     const redAlerts = redAlertsFor(entry.session.projection, entry.turn);
@@ -1844,6 +2190,7 @@ function resolveWaveGuardrailAndBanner(
   entries: readonly WorkerEntry[],
   isRunning: boolean,
   timeline: readonly TurnTimelineStep[],
+  nowMs?: number,
 ): {
   readonly activeGuardrail?: GuardrailAlert;
   readonly activeAlertBanner?: string;
@@ -1852,7 +2199,7 @@ function resolveWaveGuardrailAndBanner(
   if (!isRunning && !hasStalled) {
     return {};
   }
-  const candidates = collectGuardrailCandidates(entries, timeline);
+  const candidates = collectGuardrailCandidates(entries, timeline, nowMs);
   let activeGuardrail: GuardrailAlert | undefined;
   for (const candidate of candidates) {
     if (
@@ -1962,11 +2309,12 @@ function resolveWaveHealth(
 
 function buildParallelWave(
   sessions: readonly WorkWaveSessionInput[],
+  nowMs?: number,
 ): WorkWave {
   const entries: WorkerEntry[] = sessions
     .map((session) => {
       const turn = representativeTurn(session);
-      return { session, turn, worker: buildWorker(session, turn) };
+      return { session, turn, worker: buildWorker(session, turn, nowMs) };
     })
     .sort(compareEntries);
 
@@ -1981,14 +2329,22 @@ function buildParallelWave(
   const endedAt =
     counts.isRunning || endCandidates.length === 0 ? undefined : Math.max(...endCandidates);
   const completed = workers.filter((worker) => !worker.isRunning).length;
-  const title = counts.isRunning
-    ? buildRunningWaveTitle(counts.total, completed)
-    : buildFinishedWaveTitle(workers);
+  const primaryWorker = primary?.worker;
+  const primaryTurn = primary?.turn;
+  const waveMultica =
+    primary?.session.multicaIssue ??
+    pickBestMulticaContext(entries.map((entry) => entry.session.multicaIssue));
+  const rawUserPrompt = primaryWorker?.promptSnippet ?? '';
+  const multicaTitle = nonEmpty(waveMultica?.title);
+  const title =
+    isGenericMulticaPrompt(rawUserPrompt) && multicaTitle !== undefined
+      ? clip(multicaTitle, 60)
+      : counts.isRunning
+        ? buildRunningWaveTitle(counts.total, completed)
+        : buildFinishedWaveTitle(workers);
   const summary = counts.isRunning
     ? buildRunningWaveSummary(workers)
     : buildFinishedWaveSummary(workers);
-  const primaryWorker = primary?.worker;
-  const primaryTurn = primary?.turn;
   const decisionNote = entries
     .map((entry) => nonEmpty(entry.worker.decisionNote))
     .find((value): value is string => value !== undefined);
@@ -2006,6 +2362,7 @@ function buildParallelWave(
     entries,
     counts.isRunning,
     timeline,
+    nowMs,
   );
   const health = resolveWaveHealth(
     counts.isRunning,
@@ -2058,21 +2415,34 @@ function buildParallelWave(
     ...(deliveryReceipt === undefined ? {} : { deliveryReceipt }),
     ...(activeGuardrail === undefined ? {} : { activeGuardrail }),
     ...(stopAttribution === undefined ? {} : { stopAttribution }),
+    ...(waveMultica === undefined ? {} : { multicaIssue: waveMultica }),
   };
 }
 
 function buildSingleTurnWave(
   session: WorkWaveSessionInput,
   turn: TurnProjection | undefined,
+  nowMs?: number,
 ): WorkWave {
-  const worker = buildWorker(session, turn);
+  const worker = buildWorker(session, turn, nowMs);
   const entry: WorkerEntry = { session, turn, worker };
   const turnNumber = turn === undefined ? undefined : turn.turnIndex + 1;
   const promptSnippet = nonEmpty(worker.promptSnippet);
   const stageTitle = nonEmpty(worker.stageTitle);
   const hasAiNarrative = workerHasNarrative(worker);
+  const waveMultica = session.multicaIssue;
+  const multicaTitle = nonEmpty(waveMultica?.title);
   // 没有 AI 叙事时绝不复读 userPrompt（同一句话会在卡片内重复 4 次）；只剩「第 N 轮」兜底。
-  const title = stageTitle ?? (promptSnippet === undefined ? `第 ${turnNumber ?? 1} 轮` : '');
+  // 当 Multica prompt 只是唤醒模板词时，用 Issue title 充实波次 title。
+  const title =
+    stageTitle ??
+    (promptSnippet !== undefined &&
+    isGenericMulticaPrompt(promptSnippet) &&
+    multicaTitle !== undefined
+      ? clip(multicaTitle, 60)
+      : promptSnippet === undefined
+        ? `第 ${turnNumber ?? 1} 轮`
+        : '');
   const summary =
     nonEmpty(worker.whatChanged) ??
     nonEmpty(worker.decisionNote) ??
@@ -2093,6 +2463,7 @@ function buildSingleTurnWave(
     [entry],
     isRunning,
     timeline,
+    nowMs,
   );
   const health = resolveWaveHealth(
     isRunning,
@@ -2151,6 +2522,7 @@ function buildSingleTurnWave(
     ...(deliveryReceipt === undefined ? {} : { deliveryReceipt }),
     ...(activeGuardrail === undefined ? {} : { activeGuardrail }),
     ...(stopAttribution === undefined ? {} : { stopAttribution }),
+    ...(waveMultica === undefined ? {} : { multicaIssue: waveMultica }),
   };
 }
 
@@ -2161,28 +2533,30 @@ function buildSingleTurnWave(
 function buildSingleSessionWaves(
   session: WorkWaveSessionInput,
   maxWaves: number,
+  nowMs?: number,
 ): WorkWave[] {
   const turns = (session.projection.turns ?? []).filter(
     (turn) => turn.actionCount > 0 || turn.isRunning,
   );
   if (turns.length === 0) {
-    return [buildSingleTurnWave(session, undefined)];
+    return [buildSingleTurnWave(session, undefined, nowMs)];
   }
   if (turns.length === 1) {
-    return [buildSingleTurnWave(session, turns[0])];
+    return [buildSingleTurnWave(session, turns[0], nowMs)];
   }
-  return turns.slice(-maxWaves).map((turn) => buildSingleTurnWave(session, turn));
+  return turns.slice(-maxWaves).map((turn) => buildSingleTurnWave(session, turn, nowMs));
 }
 
 function buildWavesForCluster(
   cluster: SessionCluster,
   maxWaves: number,
+  nowMs?: number,
 ): WorkWave[] {
   if (cluster.sessions.length >= 2) {
-    return [buildParallelWave(cluster.sessions)];
+    return [buildParallelWave(cluster.sessions, nowMs)];
   }
   const session = cluster.sessions[0];
-  return session === undefined ? [] : buildSingleSessionWaves(session, maxWaves);
+  return session === undefined ? [] : buildSingleSessionWaves(session, maxWaves, nowMs);
 }
 
 // ---------------------------------------------------------------------------
@@ -2360,7 +2734,33 @@ function planOrchestrator(
   return { windows, placeholderRunning: false };
 }
 
-/** 候选条件：有显式 parentSessionId 时严格归属对应主控；否则按 Turn 时间窗附近聚类。 */
+function windowIsRunning(window: OrchestratorWindow): boolean {
+  return (
+    window.turn.isRunning ||
+    (window.isLatestTurn &&
+      isOrchestratorAgent(window.orchestrator.agentType) &&
+      isRunningState(window.orchestrator.liveState))
+  );
+}
+
+function windowTemporallyMatchesInterval(
+  window: OrchestratorWindow,
+  start: number,
+  end: number,
+): boolean {
+  if (
+    start >= window.start - ORCHESTRATOR_START_TOLERANCE_MS &&
+    (start <= window.matchEnd || windowIsRunning(window))
+  ) {
+    return true;
+  }
+  return (
+    start <= window.effectiveEnd &&
+    end >= window.start - ORCHESTRATOR_START_TOLERANCE_MS &&
+    (start <= window.matchEnd || windowIsRunning(window))
+  );
+}
+
 function windowMatchesWorker(
   window: OrchestratorWindow,
   worker: WorkWaveSessionInput,
@@ -2369,40 +2769,30 @@ function windowMatchesWorker(
   if (parentId !== undefined) {
     return parentId === window.orchestrator.sessionId;
   }
-  const interval = intervalOf(worker);
-  if (
-    interval.start >= window.start - ORCHESTRATOR_START_TOLERANCE_MS &&
-    interval.start <= window.matchEnd
-  ) {
-    return true;
+  const workerTurns = validTurnsOf(worker, false);
+  if (workerTurns.length > 0) {
+    const latestTurnId = workerTurns[workerTurns.length - 1]?.id;
+    return workerTurns.some((turn) => {
+      const turnRunning =
+        turn.isRunning || (turn.id === latestTurnId && isRunningState(worker.liveState));
+      const turnEnd = turn.endedAt ?? (turnRunning ? worker.lastActivityAt : turn.startedAt);
+      return windowTemporallyMatchesInterval(window, turn.startedAt, turnEnd);
+    });
   }
-  return interval.start <= window.effectiveEnd && interval.end >= window.start;
+  const interval = intervalOf(worker);
+  return windowTemporallyMatchesInterval(window, interval.start, interval.end);
 }
 
-/**
- * 命中多个 Turn 时：父子关系优先；否则取「startedAt <= 子任务启动 + 容差」中离它最近的那轮，
- * 保证同一子任务只会被一个 Turn 收编。
- */
-function pickWindowForWorker(
-  worker: WorkWaveSessionInput,
-  windows: readonly OrchestratorWindow[],
+function closestWindowToStart(
+  candidates: readonly OrchestratorWindow[],
+  targetStart: number,
 ): OrchestratorWindow | undefined {
-  const matches = windows.filter((window) => windowMatchesWorker(window, worker));
-  if (matches.length === 0) {
+  if (candidates.length === 0) {
     return undefined;
   }
-  const parentLinked = matches.filter(
-    (window) => worker.parentSessionId === window.orchestrator.sessionId,
-  );
-  const pool = parentLinked.length > 0 ? parentLinked : matches;
-  const workerStart = intervalOf(worker).start;
-  const ahead = pool.filter(
-    (window) => window.start <= workerStart + ORCHESTRATOR_START_TOLERANCE_MS,
-  );
-  const candidates = ahead.length > 0 ? ahead : pool;
   return candidates.reduce((best, current) => {
-    const bestDelta = Math.abs(best.start - workerStart);
-    const currentDelta = Math.abs(current.start - workerStart);
+    const bestDelta = Math.abs(best.start - targetStart);
+    const currentDelta = Math.abs(current.start - targetStart);
     if (currentDelta !== bestDelta) {
       return currentDelta < bestDelta ? current : best;
     }
@@ -2411,7 +2801,84 @@ function pickWindowForWorker(
   });
 }
 
-/** 子任务自己的哪一轮落在该窗口里：取离窗口起点最近的那一轮做展示。 */
+/**
+ * 按时间点为子任务（或子任务单个 Turn）挑选最匹配的主控波次窗口：
+ *  1) 有显式 `parentSessionId` 时严格归属对应主控；否则要求时间窗相交；
+ *  2) 在时间兼容且「主控启动 <= 子任务启动 + 容差」的候选中取离 `turnStart` 最近的一轮；
+ *  3) 若该轮正在运行且没有时间兼容的历史/活跃窗口，绝不回退嫁接到已结束的远古旧窗口。
+ */
+function pickWindowForTurnStart(
+  worker: WorkWaveSessionInput,
+  turnStart: number,
+  turnEnd: number,
+  windows: readonly OrchestratorWindow[],
+  isRunning = false,
+): OrchestratorWindow | undefined {
+  const parentId = nonEmpty(worker.parentSessionId);
+  const pool =
+    parentId !== undefined
+      ? windows.filter((window) => window.orchestrator.sessionId === parentId)
+      : windows.filter((window) => windowTemporallyMatchesInterval(window, turnStart, turnEnd));
+  if (pool.length === 0) {
+    return undefined;
+  }
+
+  const compatible = pool.filter((window) =>
+    windowTemporallyMatchesInterval(window, turnStart, turnEnd),
+  );
+  if (compatible.length === 0) {
+    if (isRunning || worker.liveState === 'stalled' || worker.liveState === 'aborted') {
+      return undefined;
+    }
+    const validFallbackPool = pool.filter(
+      (window) =>
+        (turnStart <= window.matchEnd || windowIsRunning(window)) &&
+        (turnEnd >= window.start - ORCHESTRATOR_START_TOLERANCE_MS ||
+          window.orchestrator.projection.turns.length === 0),
+    );
+    if (validFallbackPool.length === 0) {
+      return undefined;
+    }
+    return closestWindowToStart(validFallbackPool, turnStart);
+  }
+
+  const ahead = compatible.filter(
+    (window) => window.start <= turnStart + ORCHESTRATOR_START_TOLERANCE_MS,
+  );
+  return closestWindowToStart(ahead.length > 0 ? ahead : compatible, turnStart);
+}
+
+function pickLatestActiveWindowForActivity(
+  worker: WorkWaveSessionInput,
+  activityAt: number,
+  windows: readonly OrchestratorWindow[],
+  excludedWindow: OrchestratorWindow,
+): OrchestratorWindow | undefined {
+  const direct = pickWindowForTurnStart(worker, activityAt, activityAt, windows, true);
+  if (direct !== undefined && direct !== excludedWindow && windowIsRunning(direct)) {
+    return direct;
+  }
+  const parentId = nonEmpty(worker.parentSessionId);
+  const candidates = windows.filter(
+    (window) =>
+      window !== excludedWindow &&
+      window.orchestrator.sessionId === excludedWindow.orchestrator.sessionId &&
+      window.start >= excludedWindow.start &&
+      (windowIsRunning(window) ||
+        (window.isLatestTurn &&
+          (parentId !== undefined || activityAt >= window.start - ORCHESTRATOR_START_TOLERANCE_MS))),
+  );
+  const runningCandidates = candidates.filter((window) => windowIsRunning(window));
+  const pool = runningCandidates.length > 0 ? runningCandidates : candidates;
+  if (pool.length === 0) {
+    return undefined;
+  }
+  return pool.reduce((latest, current) =>
+    current.start >= latest.start ? current : latest,
+  );
+}
+
+/** 子任务自己的哪一轮落在该窗口里：取离窗口起点最近的那一轮做展示，绝不把未来/不相交轮次塞进历史窗口。 */
 function childTurnForWindow(
   worker: WorkWaveSessionInput,
   window: OrchestratorWindow,
@@ -2421,7 +2888,7 @@ function childTurnForWindow(
     if (turn.startedAt < window.start - ORCHESTRATOR_START_TOLERANCE_MS) {
       continue;
     }
-    if (turn.startedAt > window.matchEnd) {
+    if (turn.startedAt > window.matchEnd && !windowIsRunning(window)) {
       continue;
     }
     if (
@@ -2431,7 +2898,21 @@ function childTurnForWindow(
       best = turn;
     }
   }
-  return best ?? representativeTurn(worker);
+  if (best !== undefined) {
+    return best;
+  }
+  const fallback = representativeTurn(worker);
+  if (fallback === undefined) {
+    return undefined;
+  }
+  if (fallback.startedAt > window.matchEnd && !windowIsRunning(window)) {
+    return undefined;
+  }
+  const fallbackEnd = fallback.endedAt ?? (fallback.isRunning ? worker.lastActivityAt : fallback.startedAt);
+  if (fallbackEnd < window.start - ORCHESTRATOR_START_TOLERANCE_MS) {
+    return undefined;
+  }
+  return fallback;
 }
 
 function buildOrchestratorRunningSummary(children: readonly WaveWorkerSummary[]): string {
@@ -2453,8 +2934,8 @@ function buildOrchestratorFinishedSummary(children: readonly WaveWorkerSummary[]
 }
 
 /** 主控行的公共形态：主控永远排第一，且角色标题固定为「Antigravity 主控」。 */
-function orchestratorEntry(window: OrchestratorWindow): WorkerEntry {
-  const worker = buildWorker(window.orchestrator, window.turn);
+function orchestratorEntry(window: OrchestratorWindow, nowMs?: number): WorkerEntry {
+  const worker = buildWorker(window.orchestrator, window.turn, nowMs);
   return {
     session: window.orchestrator,
     turn: window.turn,
@@ -2463,8 +2944,11 @@ function orchestratorEntry(window: OrchestratorWindow): WorkerEntry {
 }
 
 /** 主控正在跑却还没有有效 Turn：先给一张占位单轮卡片，别让用户以为没在干活。 */
-function buildOrchestratorPlaceholderWave(orchestrator: WorkWaveSessionInput): WorkWave {
-  const base = buildSingleTurnWave(orchestrator, undefined);
+function buildOrchestratorPlaceholderWave(
+  orchestrator: WorkWaveSessionInput,
+  nowMs?: number,
+): WorkWave {
+  const base = buildSingleTurnWave(orchestrator, undefined, nowMs);
   const master = base.workers[0];
   const workers: readonly WaveWorkerSummary[] =
     master === undefined ? base.workers : [{ ...master, role: 'orchestrator' }];
@@ -2492,17 +2976,17 @@ function runningTurnOf(turn: TurnProjection): TurnProjection {
 function buildOrchestratedWave(
   window: OrchestratorWindow,
   rawChildren: readonly WorkerEntry[],
+  nowMs?: number,
 ): WorkWave {
   const { orchestrator, turn } = window;
   const orchestratorRunning =
-    turn.isRunning ||
-    (window.isLatestTurn &&
-      isOrchestratorAgent(orchestrator.agentType) &&
-      isRunningState(orchestrator.liveState));
+    window.isLatestTurn &&
+    (turn.isRunning ||
+      (isOrchestratorAgent(orchestrator.agentType) && isRunningState(orchestrator.liveState)));
   const effectiveTurn = orchestratorRunning && !turn.isRunning ? runningTurnOf(turn) : turn;
 
   if (rawChildren.length === 0) {
-    const base = buildSingleTurnWave(orchestrator, effectiveTurn);
+    const base = buildSingleTurnWave(orchestrator, effectiveTurn, nowMs);
     const master = base.workers[0];
     const workers: readonly WaveWorkerSummary[] =
       master === undefined ? base.workers : [{ ...master, role: 'orchestrator' }];
@@ -2516,19 +3000,48 @@ function buildOrchestratedWave(
   }
 
   const children = rawChildren
-    .map((entry) => ({ ...entry, worker: { ...entry.worker, role: 'worker' as const } }))
+    .map((entry) => {
+      const roleWorker: WaveWorkerSummary = { ...entry.worker, role: 'worker' as const };
+      // 若主控已进入后续 steering 新 Turn，历史被取代 Turn 上残留的 stalled/未收口子任务必须收口，
+      // 严禁继续亮红「响应停滞」或把旧 Turn 重新拖回进行中。
+      if (!window.isLatestTurn && (roleWorker.liveState === 'stalled' || roleWorker.isRunning)) {
+        const { stalledDetail: _stalledDetail, steeringGuidance: _steeringGuidance, ...settled } =
+          roleWorker;
+        return {
+          ...entry,
+          worker: {
+            ...settled,
+            liveState: (roleWorker.liveState === 'stalled' ? 'aborted' : 'idle') as LifecycleState,
+            isRunning: false,
+            endedAt: settled.endedAt ?? entry.session.lastActivityAt,
+          },
+        };
+      }
+      const nextEntry: WorkerEntry = { ...entry, worker: roleWorker };
+      if (roleWorker.liveState !== 'stalled') {
+        return nextEntry;
+      }
+      return {
+        ...nextEntry,
+        worker: {
+          ...roleWorker,
+          stalledDetail: resolveStalledDetail(nextEntry, nowMs),
+        },
+      };
+    })
     .sort(compareEntries);
-  const rawMaster = orchestratorEntry({ ...window, turn: effectiveTurn });
+  const rawMaster = orchestratorEntry({ ...window, turn: effectiveTurn }, nowMs);
   // 子任务口径：主控不算 worker（totalWorkerCount 只数派出去的子任务）。
   const counts = workerCounts(children);
   // 双保险：只要还有活子任务在跑，主控等待回执绝不算卡住，抹掉残留的 orchestrator stalled 状态。
-  const master: WorkerEntry =
-    counts.running > 0 && rawMaster.worker.liveState === 'stalled'
-      ? {
-          ...rawMaster,
-          worker: { ...rawMaster.worker, liveState: 'thinking', isRunning: true },
-        }
-      : rawMaster;
+  let master: WorkerEntry = rawMaster;
+  if (counts.running > 0 && rawMaster.worker.liveState === 'stalled') {
+    const { stalledDetail: _stalledDetail, ...healedMasterWorker } = rawMaster.worker;
+    master = {
+      ...rawMaster,
+      worker: { ...healedMasterWorker, liveState: 'thinking', isRunning: true },
+    };
+  }
   const entries: readonly WorkerEntry[] = [master, ...children];
   const childWorkers = children.map((entry) => entry.worker);
   const totals = sumWorkers(entries);
@@ -2546,11 +3059,17 @@ function buildOrchestratedWave(
   const view = annotationViewFor(orchestrator.projection, turn);
   const cleanedPrompt = cleanPromptText(turn.userPrompt);
   const stageTitle = nonEmpty(view.stageTitle);
+  const waveMultica =
+    orchestrator.multicaIssue ??
+    pickBestMulticaContext(entries.map((entry) => entry.session.multicaIssue));
+  const multicaTitle = nonEmpty(waveMultica?.title);
   const title =
     stageTitle ??
-    (cleanedPrompt.length > 0
-      ? clip(cleanedPrompt, MAX_WAVE_TITLE_CHARS)
-      : `协作推进 ${childWorkers.length} 个子任务`);
+    (cleanedPrompt === '处理新指派 Issue 任务' && multicaTitle !== undefined
+      ? clip(multicaTitle, 60)
+      : cleanedPrompt.length > 0
+        ? clip(cleanedPrompt, MAX_WAVE_TITLE_CHARS)
+        : `协作推进 ${childWorkers.length} 个子任务`);
   const summary = isRunning
     ? buildOrchestratorRunningSummary(childWorkers)
     : buildOrchestratorFinishedSummary(childWorkers);
@@ -2570,6 +3089,7 @@ function buildOrchestratedWave(
     entries,
     isRunning,
     timeline,
+    nowMs,
   );
   const health = resolveWaveHealth(
     isRunning,
@@ -2632,18 +3152,38 @@ function buildOrchestratedWave(
     ...(deliveryReceipt === undefined ? {} : { deliveryReceipt }),
     ...(activeGuardrail === undefined ? {} : { activeGuardrail }),
     ...(stopAttribution === undefined ? {} : { stopAttribution }),
+    ...(waveMultica === undefined ? {} : { multicaIssue: waveMultica }),
   };
 }
 
 interface OrchestratorWavesResult {
   readonly waves: readonly WorkWave[];
   readonly claimedSessionIds: ReadonlySet<string>;
+  readonly supersededStalledSessionIds: ReadonlySet<string>;
 }
 
-/** 收集所有主控的有效 Turn 窗口，把子任务各归各轮；没被认领的会话交回调用方。 */
+function shouldReplaceWindowWorkerEntry(
+  existing: WorkerEntry,
+  candidate: WorkerEntry,
+): boolean {
+  const existingRunning = workerIsRunning(existing);
+  const candidateRunning = workerIsRunning(candidate);
+  if (candidateRunning !== existingRunning) {
+    return candidateRunning;
+  }
+  const existingStart = existing.turn?.startedAt ?? existing.worker.startedAt;
+  const candidateStart = candidate.turn?.startedAt ?? candidate.worker.startedAt;
+  if (candidateStart !== existingStart) {
+    return candidateStart > existingStart;
+  }
+  return (candidate.turn?.turnIndex ?? -1) > (existing.turn?.turnIndex ?? -1);
+}
+
+/** 收集所有主控的有效 Turn 窗口，把子任务（含多轮复用子代理的各轮）各归各轮；没被认领的会话交回调用方。 */
 function buildOrchestratorWaves(
   orchestrators: readonly WorkWaveSessionInput[],
   workers: readonly WorkWaveSessionInput[],
+  nowMs?: number,
 ): OrchestratorWavesResult {
   const linkedOrchestratorIds = new Set<string>();
   for (const worker of workers) {
@@ -2658,33 +3198,179 @@ function buildOrchestratorWaves(
     const plan = planOrchestrator(orchestrator, linkedOrchestratorIds.has(orchestrator.sessionId));
     windows.push(...plan.windows);
     if (plan.placeholderRunning) {
-      placeholderWaves.push(buildOrchestratorPlaceholderWave(orchestrator));
+      placeholderWaves.push(buildOrchestratorPlaceholderWave(orchestrator, nowMs));
     }
   }
 
   const childrenByWindow = new Map<OrchestratorWindow, WorkerEntry[]>();
   const claimed = new Set<string>();
-  for (const worker of workers) {
-    const window = pickWindowForWorker(worker, windows);
-    if (window === undefined) {
-      continue;
-    }
-    const turn = childTurnForWindow(worker, window);
-    const entry: WorkerEntry = { session: worker, turn, worker: buildWorker(worker, turn) };
+  const attachWorkerEntry = (window: OrchestratorWindow, entry: WorkerEntry): void => {
     const bucket = childrenByWindow.get(window);
     if (bucket === undefined) {
       childrenByWindow.set(window, [entry]);
-    } else {
-      bucket.push(entry);
+      return;
     }
+    const existingIndex = bucket.findIndex(
+      (item) => item.session.sessionId === entry.session.sessionId,
+    );
+    if (existingIndex < 0) {
+      bucket.push(entry);
+      return;
+    }
+    const existing = bucket[existingIndex];
+    if (existing !== undefined && shouldReplaceWindowWorkerEntry(existing, entry)) {
+      bucket[existingIndex] = entry;
+    }
+  };
+
+  const hasNewerRunningSiblingWindow = (excludedWindow: OrchestratorWindow): boolean =>
+    windows.some(
+      (candidate) =>
+        candidate !== excludedWindow &&
+        candidate.orchestrator.sessionId === excludedWindow.orchestrator.sessionId &&
+        candidate.start >= excludedWindow.start &&
+        windowIsRunning(candidate),
+    );
+
+  const latestWindowStartByOrch = new Map<string, number>();
+  for (const window of windows) {
+    const prev = latestWindowStartByOrch.get(window.orchestrator.sessionId);
+    if (prev === undefined || window.start > prev) {
+      latestWindowStartByOrch.set(window.orchestrator.sessionId, window.start);
+    }
+  }
+  const supersededStalledSessionIds = new Set<string>();
+
+  for (const worker of workers) {
+    const isStoppedByState = worker.liveState === 'aborted' || worker.liveState === 'stalled';
+    const workerTurns = validTurnsOf(worker, false);
+    if (workerTurns.length > 1) {
+      let anyMatched = false;
+      const latestTurnId = workerTurns[workerTurns.length - 1]?.id;
+      for (const childTurn of workerTurns) {
+        const turnRunning =
+          !isStoppedByState &&
+          (childTurn.isRunning ||
+            (childTurn.id === latestTurnId && isRunningState(worker.liveState)));
+        const turnEnd =
+          childTurn.endedAt ?? (turnRunning ? worker.lastActivityAt : childTurn.startedAt);
+        let window = pickWindowForTurnStart(
+          worker,
+          childTurn.startedAt,
+          turnEnd,
+          windows,
+          turnRunning,
+        );
+        let reassignedFromHistorical = false;
+        if (
+          turnRunning &&
+          window !== undefined &&
+          !windowIsRunning(window) &&
+          (worker.lastActivityAt > window.matchEnd || hasNewerRunningSiblingWindow(window))
+        ) {
+          const activityWindow = pickLatestActiveWindowForActivity(
+            worker,
+            worker.lastActivityAt,
+            windows,
+            window,
+          );
+          if (activityWindow !== undefined) {
+            window = activityWindow;
+            reassignedFromHistorical = true;
+          }
+        }
+        if (window === undefined) {
+          continue;
+        }
+        const builtWorker = buildWorker(worker, childTurn, nowMs);
+        const normalizedWorker =
+          reassignedFromHistorical && builtWorker.startedAt < window.start
+            ? { ...builtWorker, startedAt: window.start }
+            : builtWorker;
+        attachWorkerEntry(window, {
+          session: worker,
+          turn: childTurn,
+          worker: normalizedWorker,
+        });
+        anyMatched = true;
+      }
+      if (anyMatched) {
+        claimed.add(worker.sessionId);
+      } else {
+        const parentId = nonEmpty(worker.parentSessionId);
+        const latestOrchStart = parentId === undefined ? undefined : latestWindowStartByOrch.get(parentId);
+        if (
+          worker.liveState === 'stalled' &&
+          latestOrchStart !== undefined &&
+          worker.lastActivityAt < latestOrchStart
+        ) {
+          supersededStalledSessionIds.add(worker.sessionId);
+        }
+      }
+      continue;
+    }
+
+    const onlyTurn = workerTurns[0];
+    const workerRunning =
+      !isStoppedByState && ((onlyTurn?.isRunning ?? false) || isRunningState(worker.liveState));
+    const matchStart = onlyTurn !== undefined ? onlyTurn.startedAt : worker.lastActivityAt;
+    const matchEnd =
+      onlyTurn !== undefined
+        ? (onlyTurn.endedAt ?? (workerRunning ? worker.lastActivityAt : onlyTurn.startedAt))
+        : worker.lastActivityAt;
+
+    let window = pickWindowForTurnStart(worker, matchStart, matchEnd, windows, workerRunning);
+    let reassignedFromHistorical = false;
+    if (
+      onlyTurn !== undefined &&
+      workerRunning &&
+      window !== undefined &&
+      !windowIsRunning(window) &&
+      (worker.lastActivityAt > window.matchEnd || hasNewerRunningSiblingWindow(window))
+    ) {
+      const activityWindow = pickLatestActiveWindowForActivity(
+        worker,
+        worker.lastActivityAt,
+        windows,
+        window,
+      );
+      if (activityWindow !== undefined) {
+        window = activityWindow;
+        reassignedFromHistorical = true;
+      }
+    }
+    if (window === undefined) {
+      const parentId = nonEmpty(worker.parentSessionId);
+      const latestOrchStart = parentId === undefined ? undefined : latestWindowStartByOrch.get(parentId);
+      if (
+        worker.liveState === 'stalled' &&
+        latestOrchStart !== undefined &&
+        worker.lastActivityAt < latestOrchStart
+      ) {
+        supersededStalledSessionIds.add(worker.sessionId);
+      }
+      continue;
+    }
+
+    const resolvedTurn = onlyTurn ?? childTurnForWindow(worker, window);
+    const builtWorker = buildWorker(worker, resolvedTurn, nowMs);
+    const normalizedWorker =
+      reassignedFromHistorical && builtWorker.startedAt < window.start
+        ? { ...builtWorker, startedAt: window.start }
+        : builtWorker;
+    attachWorkerEntry(window, {
+      session: worker,
+      turn: resolvedTurn,
+      worker: normalizedWorker,
+    });
     claimed.add(worker.sessionId);
   }
 
   const waves: WorkWave[] = [...placeholderWaves];
   for (const window of windows) {
-    waves.push(buildOrchestratedWave(window, childrenByWindow.get(window) ?? []));
+    waves.push(buildOrchestratedWave(window, childrenByWindow.get(window) ?? [], nowMs));
   }
-  return { waves, claimedSessionIds: claimed };
+  return { waves, claimedSessionIds: claimed, supersededStalledSessionIds };
 }
 
 // ---------------------------------------------------------------------------
@@ -2820,6 +3506,129 @@ function lookupByCwd<T>(
   return undefined;
 }
 
+function compareWaves(left: WorkWave, right: WorkWave): number {
+  if (left.isRunning !== right.isRunning) {
+    return left.isRunning ? -1 : 1;
+  }
+  if (right.startedAt !== left.startedAt) {
+    return right.startedAt - left.startedAt;
+  }
+  if (right.totalWorkerCount !== left.totalWorkerCount) {
+    return right.totalWorkerCount - left.totalWorkerCount;
+  }
+  return left.id.localeCompare(right.id);
+}
+
+function waveMulticaSubIssueKey(wave: WorkWave): string | undefined {
+  return nonEmpty(wave.multicaIssue?.issueId) ?? nonEmpty(wave.multicaIssue?.identifier);
+}
+
+/**
+ * Multica 工作区波次公平裁剪：
+ * 保留所有运行中波次，确保每个不同子 Issue 至少保留最新 2 条波次，剩余名额按全局排序补齐。
+ */
+function trimMulticaWaves(waves: readonly WorkWave[], maxWaves: number): WorkWave[] {
+  const distinctIssues = new Set<string>();
+  for (const wave of waves) {
+    const key = waveMulticaSubIssueKey(wave);
+    if (key !== undefined) {
+      distinctIssues.add(key);
+    }
+  }
+  const cap = Math.min(16, Math.max(maxWaves, distinctIssues.size * 2));
+  const keptIndices = new Set<number>();
+  const issueCounts = new Map<string, number>();
+
+  for (let i = 0; i < waves.length; i += 1) {
+    const wave = waves[i]!;
+    if (!wave.isRunning) {
+      continue;
+    }
+    keptIndices.add(i);
+    const key = waveMulticaSubIssueKey(wave);
+    if (key !== undefined) {
+      issueCounts.set(key, (issueCounts.get(key) ?? 0) + 1);
+    }
+  }
+
+  for (const targetMin of [1, 2]) {
+    for (let i = 0; i < waves.length; i += 1) {
+      if (keptIndices.size >= cap) {
+        break;
+      }
+      if (keptIndices.has(i)) {
+        continue;
+      }
+      const wave = waves[i]!;
+      const key = waveMulticaSubIssueKey(wave);
+      if (key === undefined) {
+        continue;
+      }
+      const currentCount = issueCounts.get(key) ?? 0;
+      if (currentCount < targetMin) {
+        keptIndices.add(i);
+        issueCounts.set(key, currentCount + 1);
+      }
+    }
+  }
+
+  for (let i = 0; i < waves.length && keptIndices.size < cap; i += 1) {
+    keptIndices.add(i);
+  }
+
+  return waves.filter((_, index) => keptIndices.has(index)).sort(compareWaves);
+}
+
+function settleSupersededSameSessionWaves(waves: readonly WorkWave[]): WorkWave[] {
+  const seenRunningPrimaryIds = new Set<string>();
+  return waves.map((wave) => {
+    if (!wave.isRunning) {
+      return wave;
+    }
+    if (!seenRunningPrimaryIds.has(wave.primarySessionId)) {
+      seenRunningPrimaryIds.add(wave.primarySessionId);
+      return wave;
+    }
+    const settledWorkers = wave.workers.map((worker) => {
+      if (!worker.isRunning && worker.liveState !== 'stalled') {
+        return worker;
+      }
+      const { stalledDetail: _stalledDetail, steeringGuidance: _steeringGuidance, ...rest } = worker;
+      return {
+        ...rest,
+        liveState: (worker.liveState === 'stalled' ? 'aborted' : 'idle') as LifecycleState,
+        isRunning: false,
+        endedAt: rest.endedAt ?? wave.startedAt,
+      };
+    });
+    const endedAt =
+      wave.endedAt ??
+      Math.max(
+        wave.startedAt,
+        ...settledWorkers
+          .map((worker) => worker.endedAt)
+          .filter((value): value is number => typeof value === 'number'),
+      );
+    const {
+      activeGuardrail: _activeGuardrail,
+      activeAlertBanner: _activeAlertBanner,
+      steeringGuidance: _steeringGuidance,
+      currentStepStartedAt: _currentStepStartedAt,
+      currentStepLabel: _currentStepLabel,
+      liveProgressNote: _liveProgressNote,
+      ...restWave
+    } = wave;
+    return {
+      ...restWave,
+      isRunning: false,
+      runningWorkerCount: 0,
+      endedAt,
+      workers: settledWorkers,
+      health: resolveWaveHealth(false, [], undefined, wave.deliveryReceipt, wave.stopAttribution),
+    };
+  });
+}
+
 function buildWorkspaceSummary(
   workspaceId: string,
   sessions: readonly WorkWaveSessionInput[],
@@ -2828,7 +3637,14 @@ function buildWorkspaceSummary(
   gitTruthByCwd?: ReadonlyMap<string, WorkspaceGitInput>,
   policyEvaluationByCwd?: ReadonlyMap<string, WorkspacePolicyEvaluation>,
   historicalTrapByCwd?: ReadonlyMap<string, WorkspaceHistoricalTrapInput>,
+  nowMs?: number,
 ): WorkspaceSummary {
+  const isMulticaGroup =
+    workspaceId.startsWith('multica:') ||
+    sessions.some(
+      (session) =>
+        session.multicaIssue !== undefined || parseMulticaWorkdirPath(session.cwd) !== undefined,
+    );
   const orchestrators = sessions
     .filter(
       (session) =>
@@ -2842,36 +3658,66 @@ function buildWorkspaceSummary(
 
   const waves: WorkWave[] = [];
   if (orchestrators.length === 0) {
-    // 没有任何主控：完全走既有路径，零改动风险。
-    for (const cluster of clusterByTime(sessions, waveGapMs)) {
-      waves.push(...buildWavesForCluster(cluster, maxWaves));
+    if (isMulticaGroup) {
+      const subIssueBuckets = new Map<string, WorkWaveSessionInput[]>();
+      for (const session of sessions) {
+        const key = multicaSubIssueKey(session);
+        const bucket = subIssueBuckets.get(key);
+        if (bucket === undefined) {
+          subIssueBuckets.set(key, [session]);
+        } else {
+          bucket.push(session);
+        }
+      }
+      for (const subIssueSessions of subIssueBuckets.values()) {
+        for (const workdirBucket of bucketMulticaSubIssueByWorkdir(subIssueSessions)) {
+          for (const cluster of clusterByTime(workdirBucket, waveGapMs)) {
+            waves.push(...buildWavesForCluster(cluster, maxWaves, nowMs));
+          }
+        }
+      }
+    } else {
+      // 没有任何主控：完全走既有路径，零改动风险。
+      for (const cluster of clusterByTime(sessions, waveGapMs)) {
+        waves.push(...buildWavesForCluster(cluster, maxWaves, nowMs));
+      }
     }
   } else {
     // 有主控：波次宿主是主控的单轮 Turn，只收编落在该 Turn 时间窗内的子任务。
-    const orchestrated = buildOrchestratorWaves(orchestrators, workers);
+    const orchestrated = buildOrchestratorWaves(orchestrators, workers, nowMs);
     waves.push(...orchestrated.waves);
-    // 没被任何主控 Turn 认领的（独立跑的 Pi）照常聚类，绝不吞并。
-    const remaining = workers.filter(
-      (worker) => !orchestrated.claimedSessionIds.has(worker.sessionId),
-    );
+    // 没被任何主控 Turn 认领的（独立跑的 Pi）照常聚类，绝不吞并；
+    // 但已明确早于主控新 Turn 停滞的旧子任务，按已终止收口以免孤立标红。
+    const remaining = workers
+      .filter((worker) => !orchestrated.claimedSessionIds.has(worker.sessionId))
+      .map((worker) => {
+        if (!orchestrated.supersededStalledSessionIds.has(worker.sessionId)) {
+          return worker;
+        }
+        return {
+          ...worker,
+          liveState: 'aborted' as const,
+          projection: {
+            ...worker.projection,
+            lifecycleState: 'aborted' as const,
+            turns: worker.projection.turns.map((turn) =>
+              turn.isRunning
+                ? { ...turn, isRunning: false, endedAt: turn.endedAt ?? worker.lastActivityAt }
+                : turn,
+            ),
+          },
+        };
+      });
     for (const cluster of clusterByTime(remaining, waveGapMs)) {
-      waves.push(...buildWavesForCluster(cluster, maxWaves));
+      waves.push(...buildWavesForCluster(cluster, maxWaves, nowMs));
     }
   }
-  waves.sort((left, right) => {
-    if (left.isRunning !== right.isRunning) {
-      return left.isRunning ? -1 : 1;
-    }
-    if (right.startedAt !== left.startedAt) {
-      return right.startedAt - left.startedAt;
-    }
-    if (right.totalWorkerCount !== left.totalWorkerCount) {
-      return right.totalWorkerCount - left.totalWorkerCount;
-    }
-    return left.id.localeCompare(right.id);
-  });
+  waves.sort(compareWaves);
+  const settledWaves = settleSupersededSameSessionWaves(waves);
 
-  const trimmedWaves = waves.slice(0, maxWaves);
+  const trimmedWaves = isMulticaGroup
+    ? trimMulticaWaves(settledWaves, maxWaves)
+    : settledWaves.slice(0, maxWaves);
   const initialRunningWaves = trimmedWaves.filter((wave) => wave.isRunning);
   const primary = primarySessionOf(sessions);
   const workspaceOwner =
@@ -2935,13 +3781,39 @@ function buildWorkspaceSummary(
     };
   });
 
+  const sessionCwdById = new Map<string, string>(
+    sessions.map((session) => [session.sessionId, session.cwd]),
+  );
   const gitInput = lookupByCwd(gitTruthByCwd, workspaceOwner.cwd, workspaceId);
-  if (gitInput !== undefined && enrichedWaves.length > 0) {
-    enrichedWaves[0] = reconcileWaveWithGitTruth(enrichedWaves[0]!, gitInput, workspaceOwner.cwd);
-  }
-  const policyEval = lookupByCwd(policyEvaluationByCwd, workspaceOwner.cwd, workspaceId);
-  if (policyEval !== undefined && enrichedWaves.length > 0) {
-    enrichedWaves[0] = reconcileWaveWithPolicy(enrichedWaves[0]!, policyEval);
+  if (isMulticaGroup) {
+    const reconciledCwds = new Set<string>();
+    for (let i = 0; i < enrichedWaves.length; i += 1) {
+      const wave = enrichedWaves[i]!;
+      const waveCwd = sessionCwdById.get(wave.primarySessionId) ?? workspaceOwner.cwd;
+      const normWaveCwd = normalizeCwdKey(waveCwd) || waveCwd;
+      if (reconciledCwds.has(normWaveCwd)) {
+        continue;
+      }
+      reconciledCwds.add(normWaveCwd);
+      let nextWave = wave;
+      const waveGitInput = lookupByCwd(gitTruthByCwd, waveCwd, workspaceId);
+      if (waveGitInput !== undefined) {
+        nextWave = reconcileWaveWithGitTruth(nextWave, waveGitInput, waveCwd);
+      }
+      const wavePolicyEval = lookupByCwd(policyEvaluationByCwd, waveCwd, workspaceId);
+      if (wavePolicyEval !== undefined) {
+        nextWave = reconcileWaveWithPolicy(nextWave, wavePolicyEval);
+      }
+      enrichedWaves[i] = nextWave;
+    }
+  } else {
+    if (gitInput !== undefined && enrichedWaves.length > 0) {
+      enrichedWaves[0] = reconcileWaveWithGitTruth(enrichedWaves[0]!, gitInput, workspaceOwner.cwd);
+    }
+    const policyEval = lookupByCwd(policyEvaluationByCwd, workspaceOwner.cwd, workspaceId);
+    if (policyEval !== undefined && enrichedWaves.length > 0) {
+      enrichedWaves[0] = reconcileWaveWithPolicy(enrichedWaves[0]!, policyEval);
+    }
   }
   const trapInput = lookupByCwd(historicalTrapByCwd, workspaceOwner.cwd, workspaceId);
   if (trapInput !== undefined && enrichedWaves.length > 0) {
@@ -3007,10 +3879,28 @@ function buildWorkspaceSummary(
     ? runningWaves.map((wave) => wave.steeringGuidance).find((value) => value !== undefined)
     : undefined;
   const activeAlertBanner = pickWorkspaceBanner(runningWaves);
+  const rawMulticaRequirement = pickBestMulticaContext(
+    sessions.map((session) => session.multicaIssue),
+  );
+  const multicaRequirement =
+    rawMulticaRequirement === undefined
+      ? undefined
+      : applyLiveIssueTreeStatus(rawMulticaRequirement, sessions);
+  const isMulticaWorkspace =
+    workspaceId.startsWith('multica:') ||
+    multicaRequirement !== undefined ||
+    parseMulticaWorkdirPath(workspaceOwner.cwd) !== undefined;
+  const projectName = isMulticaWorkspace
+    ? resolveMulticaWorkspaceProjectName(
+        multicaRequirement,
+        workspaceOwner.multicaIssue,
+        workspaceOwner.cwd,
+      )
+    : (nonEmpty(workspaceOwner.projectName) ?? projectNameOf(workspaceOwner.cwd));
 
   return {
     id: workspaceId,
-    projectName: nonEmpty(workspaceOwner.projectName) ?? projectNameOf(workspaceOwner.cwd),
+    projectName,
     cwd: workspaceOwner.cwd,
     agentTypes,
     primarySessionId: primary.sessionId,
@@ -3028,6 +3918,7 @@ function buildWorkspaceSummary(
       ? {}
       : { activeConflictPrompt: workspaceConflictGuardrail.steeringPrompt }),
     ...(gitSummary === undefined ? {} : { gitSummary }),
+    ...(multicaRequirement === undefined ? {} : { multicaRequirement }),
   };
 }
 
@@ -3070,6 +3961,43 @@ function isUnknownWorkspace(session: WorkWaveSessionInput): boolean {
     (session.cwd ?? '').trim().length === 0 ||
     (session.projectName ?? '').trim() === UNKNOWN_PROJECT_NAME
   );
+}
+
+function isGenericIdleHeadline(headline: string): boolean {
+  const trimmed = headline.trim();
+  return trimmed.length === 0 || trimmed === '空闲' || trimmed === '空闲 · 等待指令';
+}
+
+/**
+ * 纯零轮次非忙碌空壳会话（如后台脚本触发 `SessionStart -> SessionEnd` 的零事实占位）：
+ * 既不忙碌，又无 turn / episode / 工具 / 等待确认 / 活跃告警 / 实质摘要，过滤以免占领顶栏工作区。
+ */
+function isIdleEmptyShellSession(session: WorkWaveSessionInput): boolean {
+  const isBusy =
+    isRunningState(session.liveState) ||
+    session.projection.turns.some((turn) => turn.isRunning);
+  if (isBusy) {
+    return false;
+  }
+  if (session.activeTool !== undefined || (session.waitingPrompt ?? '').trim().length > 0) {
+    return false;
+  }
+  const { projection } = session;
+  if (projection.turns.length > 0 || projection.episodes.length > 0) {
+    return false;
+  }
+  if (
+    projection.summary.totalTurns > 0 ||
+    projection.summary.totalActions > 0 ||
+    projection.summary.totalFacts > 0 ||
+    projection.currentTurnPrompt.trim().length > 0
+  ) {
+    return false;
+  }
+  if (projection.alerts.some((alert) => !alert.resolved)) {
+    return false;
+  }
+  return isGenericIdleHeadline(session.headline);
 }
 
 /**
@@ -3186,18 +4114,38 @@ export function buildWorkspaceSummaries(
   const maxWorkspaces = resolveMaxWorkspaces(options);
 
   const filteredSessions = filterUnknown
-    ? sessions.filter((session) => !isUnknownWorkspace(session))
+    ? sessions.filter(
+        (session) => !isUnknownWorkspace(session) && !isIdleEmptyShellSession(session),
+      )
     : sessions;
-  const windowsByCwd = buildOrchestratorWindowsByCwd(filteredSessions);
+  const enrichedSessions = filteredSessions.map((session) => {
+    const multicaCtx = resolveSessionMulticaContext(session);
+    return multicaCtx === undefined ? session : { ...session, multicaIssue: multicaCtx };
+  });
+  const windowsByCwd = buildOrchestratorWindowsByCwd(enrichedSessions);
   const sortedOrchCwds = [...windowsByCwd.keys()].sort(
     (left, right) => right.length - left.length || left.localeCompare(right),
   );
 
   const grouped = new Map<string, WorkWaveSessionInput[]>();
-  for (const session of filteredSessions) {
-    const workspaceId =
-      findParentOrchestratorWorkspaceId(session, windowsByCwd, sortedOrchCwds) ??
-      normalizeWorkspaceId(session.cwd, session.sessionId);
+  for (const session of enrichedSessions) {
+    const multicaCtx = session.multicaIssue;
+    const pathInfo = parseMulticaWorkdirPath(session.cwd);
+    let workspaceId: string;
+    if (multicaCtx !== undefined || pathInfo !== undefined) {
+      const rootKey =
+        nonEmpty(multicaCtx?.rootIdentifier) ??
+        nonEmpty(multicaCtx?.rootIssueId) ??
+        nonEmpty(multicaCtx?.identifier) ??
+        nonEmpty(multicaCtx?.issueId) ??
+        pathInfo?.taskShortId ??
+        session.sessionId;
+      workspaceId = `multica:${rootKey}`;
+    } else {
+      workspaceId =
+        findParentOrchestratorWorkspaceId(session, windowsByCwd, sortedOrchCwds) ??
+        normalizeWorkspaceId(session.cwd, session.sessionId);
+    }
     const bucket = grouped.get(workspaceId);
     if (bucket === undefined) {
       grouped.set(workspaceId, [session]);
@@ -3217,6 +4165,7 @@ export function buildWorkspaceSummaries(
         options?.gitTruthByCwd,
         options?.policyEvaluationByCwd,
         options?.historicalTrapByCwd,
+        nowMs,
       ),
     );
   }

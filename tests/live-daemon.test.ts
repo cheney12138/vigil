@@ -647,6 +647,102 @@ describe('LiveDaemon · Beacon 实时状态流转', () => {
     expect(ipc.updates().length).toBe(9);
   });
 
+  it('beacon 长命令保留到 512 字符供 SLO 使用，同时 headline 仍截断在 60 字符内', () => {
+    const harness = createHarness();
+    const { daemon } = harness;
+    const longMvnCmd =
+      'cd /workspace/very/long/nested/service/directory/for/order-service && mvn -q -o compile -pl order-common,order-biz -am -DskipTests 2>&1 | grep -E "ERROR|error:" | head -10; echo "exit=${PIPESTATUS[0]}"';
+
+    daemon.handleBeacon(
+      beacon({
+        kind: 'tool_start',
+        toolName: 'bash',
+        toolCallId: 'call-long-1',
+        commandSnippet: longMvnCmd,
+        ts: TS + 2_000,
+      }),
+    );
+
+    const snapshot = daemon.getSnapshots()[0]!;
+    expect(snapshot.activeTool?.detail).toBe(longMvnCmd);
+    expect(snapshot.headline).toBe(`正在 bash · ${longMvnCmd.slice(0, 60)}`);
+  });
+
+  it('旧版 160 字符 beacon 切丢 && mvn compile 时，SLO 优先使用 pendingToolCalls 里的完整 fact.command', async () => {
+    const ipc = new MockIpc();
+    const ingestion = new MockIngestion();
+    const diagnoser = new MockDiagnoser();
+    let now = TS;
+    const probeCalls: { command: string; commandKey: string }[] = [];
+
+    const daemon = new LiveDaemon({
+      ingestion,
+      ipc,
+      diagnoser,
+      createEngine: () => new MockEngine(),
+      processProbe: {
+        async probeCommand(input) {
+          probeCalls.push({ command: input.command, commandKey: input.commandKey });
+          return {
+            verdict: 'active_build_tree',
+            pid: 999,
+            cpuPercent: 116.3,
+            state: 'R',
+            detail: '活跃编译/测试进程 (mvn) · CPU 116.3% · pid 999',
+          };
+        },
+      },
+      now: () => now,
+    });
+
+    const fullCommand =
+      'cd /workspace/very/deep/nested/directory/path/that/exceeds/one/hundred/and/sixty/characters/before/reaching/the/actual/maven/build/command/order-service && mvn -q -o compile -pl order-common,order-biz -am -DskipTests';
+    const truncatedSnippet = `${fullCommand.slice(0, 159)}…`;
+
+    daemon.handleBatch(
+      batch([
+        META_FACT,
+        PROMPT_FACT,
+        {
+          id: 'f3',
+          parentId: 'f2',
+          ts: TS + 2_000,
+          kind: 'action_started',
+          callId: 'call-mvn-1',
+          tool: 'bash',
+          category: 'verify',
+          command: fullCommand,
+        },
+      ]),
+    );
+    daemon.handleBeacon(
+      beacon({
+        kind: 'tool_start',
+        toolName: 'bash',
+        toolCallId: 'call-mvn-1',
+        commandSnippet: truncatedSnippet,
+        ts: TS + 2_000,
+      }),
+    );
+
+    // 90s（超过 T2 60s，但远小于 T3 mvn compile 的 240s 预算）：不得触发探针或标为 stalled
+    now = TS + 92_000;
+    daemon.checkStalled();
+    expect(probeCalls).toHaveLength(0);
+    expect(daemon.getSnapshots()[0]!.liveState).toBe('executing_tool');
+
+    // 250s（超过 T3 240s 预算）：触发探针且传入完整 command 与 commandKey='mvn compile'
+    now = TS + 252_000;
+    daemon.checkStalled();
+    await Promise.resolve();
+    expect(probeCalls).toHaveLength(1);
+    expect(probeCalls[0]).toEqual({
+      command: fullCommand,
+      commandKey: 'mvn compile',
+    });
+    expect(daemon.getSnapshots()[0]!.liveState).toBe('executing_tool');
+  });
+
   it('保留 parentSessionId / subagentType 供 M4 折叠子 Agent（含 session_meta.parentSession）', () => {
     const harness = createHarness();
     harness.daemon.handleBeacon(
@@ -1023,7 +1119,7 @@ describe('renderLiveWatchFrame', () => {
 
   it('无会话时给出友好的等待提示', () => {
     const frame = renderLiveWatchFrame([], { socketPath: '/tmp/agentpulse.sock', connected: true, noColor: true });
-    expect(frame).toContain('AgentPulse Live Watch');
+    expect(frame).toContain('Vigil Live Watch');
     expect(frame).toContain('已连接 daemon');
     expect(frame).toContain('/tmp/agentpulse.sock');
     expect(frame).toContain('等待 Agent 活动');
@@ -1115,5 +1211,419 @@ describe('renderLiveWatchFrame', () => {
   it('未连接时顶栏显示红色未连接状态', () => {
     const frame = renderLiveWatchFrame([], { connected: false, noColor: true });
     expect(frame).toContain('未连接 daemon');
+  });
+});
+
+// ============================================================================
+// Antigravity 后台全工具快速授权探测（2.5s–4.3s）
+// ============================================================================
+
+describe('LiveDaemon · Antigravity 全工具快速授权探测', () => {
+  function agyMeta(overrides: Partial<Extract<FactEvent, { kind: 'session_meta' }>> = {}): FactEvent {
+    return {
+      id: 'agy-meta',
+      parentId: null,
+      ts: TS,
+      kind: 'session_meta',
+      sessionId: 'agy-sess-1',
+      cwd: CWD,
+      agentType: 'antigravity',
+      ...overrides,
+    };
+  }
+
+  function agyBatch(events: readonly FactEvent[], overrides: Partial<LiveFactsBatch> = {}): LiveFactsBatch {
+    return {
+      sessionId: 'agy-sess-1',
+      agentType: 'antigravity',
+      cwd: CWD,
+      sourcePath: '/Users/dev/.gemini/antigravity/conversations/agy-sess-1/transcript.jsonl',
+      events,
+      warnings: [],
+      ...overrides,
+    };
+  }
+
+  it('同时间戳并行工具按 FIFO 选中阻塞项，且基于 activeToolObservedAt 排除 LLM 思考耗时失真', () => {
+    // 批到达时真实时间已经是 TS + 30_000（模拟模型思考了 30s），但 fact.ts 是 TS
+    let now = TS + 30_000;
+    const ipc = new MockIpc();
+    const daemon = new LiveDaemon({
+      ingestion: new MockIngestion(),
+      ipc,
+      diagnoser: new MockDiagnoser(),
+      createEngine: () => new MockEngine(),
+      now: () => now,
+    });
+
+    daemon.handleBatch(
+      agyBatch([
+        agyMeta(),
+        {
+          id: 'p1',
+          parentId: 'agy-meta',
+          ts: TS,
+          kind: 'user_prompt',
+          text: '检查外部文件',
+        },
+        {
+          id: 'a1',
+          parentId: 'p1',
+          ts: TS,
+          kind: 'action_started',
+          callId: 'call-spill',
+          tool: 'read_file',
+          category: 'inspect',
+          targetPath: '/Users/dev/.gemini/cache/agy-fast/spills/s1.txt',
+          requiresApprovalHint: true,
+        },
+        {
+          id: 'a2',
+          parentId: 'a1',
+          ts: TS,
+          kind: 'action_started',
+          callId: 'call-local',
+          tool: 'read_file',
+          category: 'inspect',
+          targetPath: `${CWD}/.gitignore`,
+        },
+        {
+          id: 'lc1',
+          parentId: 'a2',
+          ts: TS,
+          kind: 'lifecycle',
+          state: 'executing_tool',
+        },
+      ]),
+    );
+
+    expect(daemon.getSnapshots()[0]!.activeTool?.callId).toBe('call-spill');
+
+    // observedElapsedMs = 1_000 < 2_500（即便 now - fact.ts 已达 31s），绝不提前误报
+    now = TS + 31_000;
+    daemon.checkStalled();
+    expect(daemon.getSnapshots()[0]!.liveState).toBe('executing_tool');
+
+    // observedElapsedMs = 2_500 且 silenceMs = 2_500 -> 进入 waiting_user
+    now = TS + 32_500;
+    daemon.checkStalled();
+    const snapshot = daemon.getSnapshots()[0]!;
+    expect(snapshot.liveState).toBe('waiting_user');
+    expect(snapshot.waitingPrompt).toBe('等待你在宿主窗口确认文件读取授权');
+  });
+
+  it('同优先级同时间戳的两个未收尾工具按入队先后（FIFO）保留队首 callId', () => {
+    const harness = createHarness();
+    harness.daemon.handleBatch(
+      agyBatch([
+        agyMeta(),
+        {
+          id: 'a1',
+          parentId: 'agy-meta',
+          ts: TS,
+          kind: 'action_started',
+          callId: 'call-first',
+          tool: 'read_file',
+          category: 'inspect',
+          targetPath: `${CWD}/a.ts`,
+        },
+        {
+          id: 'a2',
+          parentId: 'a1',
+          ts: TS,
+          kind: 'action_started',
+          callId: 'call-second',
+          tool: 'read_file',
+          category: 'inspect',
+          targetPath: `${CWD}/b.ts`,
+        },
+        { id: 'lc1', parentId: 'a2', ts: TS, kind: 'lifecycle', state: 'executing_tool' },
+      ]),
+    );
+
+    expect(harness.daemon.getSnapshots()[0]!.activeTool?.callId).toBe('call-first');
+  });
+
+  it('工作区外同步写文件工具在 3.6s 触发授权等待，工作区内写文件与伴随子代理则不误报', () => {
+    let now = TS;
+    const daemon = new LiveDaemon({
+      ingestion: new MockIngestion(),
+      ipc: new MockIpc(),
+      diagnoser: new MockDiagnoser(),
+      createEngine: () => new MockEngine(),
+      now: () => now,
+    });
+
+    daemon.handleBatch(
+      agyBatch([
+        agyMeta(),
+        {
+          id: 'w1',
+          parentId: 'agy-meta',
+          ts: TS,
+          kind: 'action_started',
+          callId: 'call-write-1',
+          tool: 'write_file',
+          category: 'mutate',
+          targetPath: '/tmp/external-new.ts',
+        },
+        { id: 'lc1', parentId: 'w1', ts: TS, kind: 'lifecycle', state: 'executing_tool' },
+      ]),
+    );
+
+    now = TS + 3_000;
+    daemon.checkStalled();
+    expect(daemon.getSnapshots()[0]!.liveState).toBe('executing_tool');
+
+    now = TS + 3_600;
+    daemon.checkStalled();
+    expect(daemon.getSnapshots()[0]!.liveState).toBe('waiting_user');
+    expect(daemon.getSnapshots()[0]!.waitingPrompt).toBe('等待你在宿主窗口确认文件写入授权');
+
+    // 工作区内写文件不触发假阳性 waiting_user
+    let nowInternal = TS;
+    const daemonInternal = new LiveDaemon({
+      ingestion: new MockIngestion(),
+      ipc: new MockIpc(),
+      diagnoser: new MockDiagnoser(),
+      createEngine: () => new MockEngine(),
+      now: () => nowInternal,
+    });
+    daemonInternal.handleBatch(
+      agyBatch([
+        agyMeta({ sessionId: 'agy-sess-internal' }),
+        {
+          id: 'w-int',
+          parentId: 'agy-meta',
+          ts: TS,
+          kind: 'action_started',
+          callId: 'call-write-internal',
+          tool: 'write_file',
+          category: 'mutate',
+          targetPath: `${CWD}/src/new.ts`,
+        },
+        { id: 'lc-int', parentId: 'w-int', ts: TS, kind: 'lifecycle', state: 'executing_tool' },
+      ], { sessionId: 'agy-sess-internal' }),
+    );
+    nowInternal = TS + 5_000;
+    daemonInternal.checkStalled();
+    expect(daemonInternal.getSnapshots()[0]!.liveState).toBe('executing_tool');
+
+    // 另一会话同时有未收尾 invoke_subagent 时，read_file 不误判为授权等待
+    let now2 = TS;
+    const daemonWithSubagent = new LiveDaemon({
+      ingestion: new MockIngestion(),
+      ipc: new MockIpc(),
+      diagnoser: new MockDiagnoser(),
+      createEngine: () => new MockEngine(),
+      now: () => now2,
+    });
+    daemonWithSubagent.handleBatch(
+      agyBatch([
+        agyMeta({ sessionId: 'agy-sess-2' }),
+        {
+          id: 'r1',
+          parentId: 'agy-meta',
+          ts: TS,
+          kind: 'action_started',
+          callId: 'call-read-ext',
+          tool: 'read_file',
+          category: 'inspect',
+          targetPath: '/tmp/ext.txt',
+          requiresApprovalHint: true,
+        },
+        {
+          id: 'sub1',
+          parentId: 'r1',
+          ts: TS,
+          kind: 'action_started',
+          callId: 'call-sub-1',
+          tool: 'invoke_subagent',
+          category: 'other',
+        },
+        { id: 'lc1', parentId: 'sub1', ts: TS, kind: 'lifecycle', state: 'executing_tool' },
+      ], { sessionId: 'agy-sess-2' }),
+    );
+
+    now2 = TS + 5_000;
+    daemonWithSubagent.checkStalled();
+    expect(daemonWithSubagent.getSnapshots()[0]!.liveState).toBe('executing_tool');
+  });
+
+  it('高危 run_command 采用两步防假阳探针（2.8s + 1.5s）并在点允许后 2.5s 恢复，普通沙箱命令不误报', async () => {
+    let now = TS;
+    let probeVerdict: 'not_found' | 'alive' = 'not_found';
+    const probeCalls: number[] = [];
+
+    const daemon = new LiveDaemon({
+      ingestion: new MockIngestion(),
+      ipc: new MockIpc(),
+      diagnoser: new MockDiagnoser(),
+      createEngine: () => new MockEngine(),
+      processProbe: {
+        async probeCommand() {
+          probeCalls.push(now);
+          return probeVerdict === 'not_found'
+            ? { verdict: 'not_found' }
+            : { verdict: 'alive', pid: 4321, cpuPercent: 1.2, state: 'S', detail: 'sudo node scripts/deploy.js' };
+        },
+      },
+      now: () => now,
+    });
+
+    daemon.handleBatch(
+      agyBatch([
+        agyMeta(),
+        {
+          id: 'cmd1',
+          parentId: 'agy-meta',
+          ts: TS,
+          kind: 'action_started',
+          callId: 'call-cmd-1',
+          tool: 'run_command',
+          category: 'other',
+          command: 'sudo node scripts/deploy.js',
+        },
+        { id: 'lc1', parentId: 'cmd1', ts: TS, kind: 'lifecycle', state: 'executing_tool' },
+      ]),
+    );
+
+    // 1) 2.5s 时尚未到达 2.8s 首探阈值
+    now = TS + 2_500;
+    daemon.checkStalled();
+    await Promise.resolve();
+    expect(probeCalls).toHaveLength(0);
+
+    // 2) 2.8s 时第一次探针返回 not_found，保持 executing_tool 不立即误报
+    now = TS + 2_800;
+    daemon.checkStalled();
+    await Promise.resolve();
+    expect(probeCalls).toHaveLength(1);
+    expect(daemon.getSnapshots()[0]!.liveState).toBe('executing_tool');
+
+    // 3) 未满 1.5s 间隔不发第二次探针
+    now = TS + 3_500;
+    daemon.checkStalled();
+    await Promise.resolve();
+    expect(probeCalls).toHaveLength(1);
+    expect(daemon.getSnapshots()[0]!.liveState).toBe('executing_tool');
+
+    // 4) 跨过 1.5s 后（TS + 4_300）第二次确认仍 not_found -> waiting_user
+    now = TS + 4_300;
+    daemon.checkStalled();
+    await Promise.resolve();
+    expect(probeCalls).toHaveLength(2);
+    expect(daemon.getSnapshots()[0]!.liveState).toBe('waiting_user');
+    expect(daemon.getSnapshots()[0]!.waitingPrompt).toBe('等待你在宿主窗口确认命令授权');
+
+    // 5) 用户在宿主窗口点允许后，2.5s 内重探发现进程 alive -> 恢复 executing_tool
+    probeVerdict = 'alive';
+    now = TS + 6_800;
+    daemon.checkStalled();
+    await Promise.resolve();
+    expect(probeCalls).toHaveLength(3);
+    expect(daemon.getSnapshots()[0]!.liveState).toBe('executing_tool');
+    expect(daemon.getSnapshots()[0]!.waitingPrompt).toBeUndefined();
+  });
+
+  it('MCP 工具（无论是否附带 verify 命令）均不在 12s 快速超时中伪造授权等待', () => {
+    let now = TS;
+    const daemon = new LiveDaemon({
+      ingestion: new MockIngestion(),
+      ipc: new MockIpc(),
+      diagnoser: new MockDiagnoser(),
+      createEngine: () => new MockEngine(),
+      now: () => now,
+    });
+
+    // 会话 1：非命令类 MCP 工具
+    daemon.handleBatch(
+      agyBatch([
+        agyMeta({ sessionId: 'agy-mcp-1' }),
+        {
+          id: 'm1',
+          parentId: 'agy-meta',
+          ts: TS,
+          kind: 'action_started',
+          callId: 'call-mcp-1',
+          tool: 'mcp_agy-fast_fast_read_slices',
+          category: 'inspect',
+          targetPath: '/tmp/ext.ts',
+        },
+        { id: 'lc1', parentId: 'm1', ts: TS, kind: 'lifecycle', state: 'executing_tool' },
+      ], { sessionId: 'agy-mcp-1', sourcePath: '/tmp/agy-mcp-1.jsonl' }),
+    );
+
+    // 会话 2：带 verify 命令的 apply_edits
+    daemon.handleBatch(
+      agyBatch([
+        agyMeta({ sessionId: 'agy-mcp-2', cwd: `${CWD}-verify` }),
+        {
+          id: 'm2',
+          parentId: 'agy-meta',
+          ts: TS,
+          kind: 'action_started',
+          callId: 'call-apply-verify',
+          tool: 'mcp_agy-fast_fast_apply_edits',
+          category: 'mutate',
+          targetPath: `${CWD}-verify/src/a.ts`,
+          command: 'npm test',
+        },
+        { id: 'lc2', parentId: 'm2', ts: TS, kind: 'lifecycle', state: 'executing_tool' },
+      ], { sessionId: 'agy-mcp-2', cwd: `${CWD}-verify`, sourcePath: '/tmp/agy-mcp-2.jsonl' }),
+    );
+
+    now = TS + 12_500;
+    daemon.checkStalled();
+
+    const mcpSnap = daemon.getSnapshots().find((s) => s.sessionId === 'agy-mcp-1');
+    const verifySnap = daemon.getSnapshots().find((s) => s.sessionId === 'agy-mcp-2');
+    expect(mcpSnap?.liveState).toBe('executing_tool');
+    expect(verifySnap?.liveState).toBe('executing_tool');
+  });
+
+  it('getActiveCountsBySource 仅统计运行/等待态会话，不把留存窗口内 idle 会话算作活跃', () => {
+    const harness = createHarness();
+    const { daemon } = harness;
+
+    daemon.handleBatch(
+      agyBatch(
+        [
+          agyMeta({ sessionId: 'agy-idle-1' }),
+          { id: 'u1', parentId: 'agy-meta', ts: TS + 100, kind: 'user_prompt', text: 'done' },
+          {
+            id: 'n1',
+            parentId: 'u1',
+            ts: TS + 200,
+            kind: 'assistant_note',
+            text: 'finished',
+            hasThinking: false,
+            stopReason: 'stop',
+          },
+          { id: 'lc1', parentId: 'n1', ts: TS + 200, kind: 'lifecycle', state: 'idle' },
+        ],
+        { sessionId: 'agy-idle-1', sourcePath: '/tmp/agy-idle-1.jsonl' },
+      ),
+    );
+
+    daemon.handleBeacon(
+      beacon({
+        kind: 'user_prompt_submit',
+        agentType: 'pi',
+        sessionId: 'pi-busy-1',
+        ts: TS + 300,
+      }),
+    );
+
+    const agySnap = daemon.getSnapshots().find((s) => s.sessionId === 'agy-idle-1');
+    const piSnap = daemon.getSnapshots().find((s) => s.sessionId === 'pi-busy-1');
+    expect(agySnap?.isActive).toBe(true);
+    expect(agySnap?.liveState).toBe('idle');
+    expect(piSnap?.liveState).toBe('thinking');
+
+    const counts = daemon.getActiveCountsBySource();
+    expect(counts.get('antigravity') ?? 0).toBe(0);
+    expect(counts.get('pi')).toBe(1);
+    expect(daemon.getUsageBySource().get('antigravity')?.trackedSessions).toBe(1);
   });
 });
