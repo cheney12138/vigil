@@ -4523,4 +4523,74 @@ describe('buildWorkspaceSummaries · Steering 插入新 Turn 与 kill 子任务�
     expect(runningWaves[0]?.primaryTurnId).toBe('orch-new-steer');
     expect(runningWaves[0]?.workers.some((w) => w.sessionId === 'agy-orphan-stale')).toBe(false);
   });
+
+  it('子任务出现 failing_exit 后由主控修复并在其后跑通同技术栈验证，合并交付凭据应升级为 verified_pass', () => {
+    const orch = makeAgySession({
+      sessionId: 'agy-orch-recover-fail',
+      agentType: 'antigravity',
+      liveState: 'idle',
+      lastActivityAt: TS + 90_000,
+      projection: makeProjection({
+        sessionId: 'agy-orch-recover-fail',
+        agentType: 'antigravity',
+        lifecycleState: 'idle',
+        turns: [
+          makeTurn({
+            id: 'orch-recover-t1',
+            turnIndex: 0,
+            userPrompt: '修完单测并跑通 Swift 校验',
+            startedAt: TS,
+            endedAt: TS + 90_000,
+            isRunning: false,
+            actionCount: 4,
+            touchedFiles: ['macos/Tests/AgentPulseProtocolTests/PulseStoreInteractionTests.swift'],
+            deliveryReceipt: {
+              verdict: 'verified_pass',
+              summary: '改 1 文件 · Swift 测试通过',
+              mutatedSourceFiles: 1,
+              verifiedStacks: ['swift'],
+              lastVerifyPassTs: TS + 85_000,
+              lastVerifyPassSummary: 'Swift 测试 203/203 通过',
+            },
+          }),
+        ],
+      }),
+    });
+
+    const failingWorker = makeAgySession({
+      sessionId: 'agy-child-fail-first',
+      agentType: 'antigravity',
+      parentSessionId: 'agy-orch-recover-fail',
+      subagentType: 'macOS UI Worker',
+      liveState: 'idle',
+      lastActivityAt: TS + 45_000,
+      projection: makeProjection({
+        sessionId: 'agy-child-fail-first',
+        agentType: 'antigravity',
+        lifecycleState: 'idle',
+        turns: [
+          makeTurn({
+            id: 'child-fail-t1',
+            turnIndex: 0,
+            startedAt: TS + 5_000,
+            endedAt: TS + 45_000,
+            isRunning: false,
+            actionCount: 6,
+            touchedFiles: ['macos/Sources/AgentPulseNotch/Views/WaveCardView.swift'],
+            deliveryReceipt: {
+              verdict: 'failing_exit',
+              summary: '改 1 文件 · 末次校验仍失败',
+              mutatedSourceFiles: 1,
+              uncoveredStacks: ['swift'],
+              followUpPrompt: '请修复失败的 Swift 单测',
+            },
+          }),
+        ],
+      }),
+    });
+
+    const wave = buildWorkspaceSummaries([orch, failingWorker], { nowMs: TS + 100_000 })[0]!.waves[0]!;
+    expect(wave.deliveryReceipt?.verdict).toBe('verified_pass');
+    expect(wave.health).toBe('healthy');
+  });
 });

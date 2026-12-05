@@ -133,22 +133,42 @@ struct CompactAlertStrip: View {
     }
 }
 
-/// v1.2 跨 Agent 并发文件撞车横幅：克制的深珊瑚警示条 + 撞车文件胶囊 + 一键复制协调指令。
+/// v1.2 跨 Agent 并发文件撞车横幅：克制的深珊瑚警示条 + 可点击打开的撞车文件胶囊 + 冲突 Agent 快捷跳转 + 一键复制协调指令。
 struct FileConflictBanner: View {
     let conflicts: [FileConflictDetail]
     let activeConflictPrompt: String?
+    var workspaceCwd: String? = nil
     var onCopyPrompt: (String) -> Void
+    var onOpenFile: ((String) -> Void)? = nil
+    var onFocusSession: ((String) -> Void)? = nil
 
-    private var uniqueFileNames: [String] {
+    @State private var hoveredFileId: String? = nil
+    @State private var hoveredSessionId: String? = nil
+
+    private struct ConflictFileItem: Identifiable, Equatable {
+        var id: String { path.isEmpty ? name : path }
+        let path: String
+        let name: String
+    }
+
+    private struct ConflictAgentTarget: Identifiable, Equatable {
+        var id: String { sessionId }
+        let sessionId: String
+        let label: String
+    }
+
+    private var uniqueFiles: [ConflictFileItem] {
         var seen = Set<String>()
-        var names: [String] = []
+        var items: [ConflictFileItem] = []
         for conflict in conflicts {
+            let trimmedPath = conflict.filePath.trimmingCharacters(in: .whitespacesAndNewlines)
             let trimmedName = conflict.fileName.trimmingCharacters(in: .whitespacesAndNewlines)
-            let resolved = trimmedName.isEmpty ? fileName(conflict.filePath) : trimmedName
-            guard !resolved.isEmpty, seen.insert(resolved).inserted else { continue }
-            names.append(resolved)
+            let resolvedName = trimmedName.isEmpty ? fileName(trimmedPath) : trimmedName
+            let resolvedPath = trimmedPath.isEmpty ? resolvedName : trimmedPath
+            guard !resolvedName.isEmpty, seen.insert(resolvedPath).inserted else { continue }
+            items.append(ConflictFileItem(path: resolvedPath, name: resolvedName))
         }
-        return names
+        return items
     }
 
     private var uniqueAgentLabels: [String] {
@@ -164,16 +184,43 @@ struct FileConflictBanner: View {
         return labels
     }
 
+    private var uniqueAgentTargets: [ConflictAgentTarget] {
+        var seen = Set<String>()
+        var targets: [ConflictAgentTarget] = []
+        for conflict in conflicts {
+            let fallbackLabel = conflict.agentLabels.compactMap { raw -> String? in
+                let cleaned = singleLinePrompt(raw)
+                return cleaned.isEmpty ? nil : cleaned
+            }.first
+            for (index, rawSessionId) in conflict.sessionIds.enumerated() {
+                let sid = rawSessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !sid.isEmpty, seen.insert(sid).inserted else { continue }
+                let rawLabel = index < conflict.agentLabels.count ? conflict.agentLabels[index] : nil
+                let cleanedLabel = rawLabel.map(singleLinePrompt)
+                let resolvedLabel = (cleanedLabel?.isEmpty == false ? cleanedLabel! : nil)
+                    ?? fallbackLabel
+                    ?? sid
+                targets.append(ConflictAgentTarget(sessionId: sid, label: resolvedLabel))
+            }
+        }
+        return targets
+    }
+
     private var trimmedPrompt: String? {
         guard let raw = activeConflictPrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty else { return nil }
         return raw
     }
 
+    private var canOpenFiles: Bool {
+        onOpenFile != nil || !(workspaceCwd ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var body: some View {
-        let files = uniqueFileNames
+        let files = uniqueFiles
         let visibleFiles = Array(files.prefix(3))
         let labels = uniqueAgentLabels
+        let agentTargets = Array(uniqueAgentTargets.prefix(3))
 
         VStack(alignment: .leading, spacing: 3.5) {
             HStack(alignment: .center, spacing: 5) {
@@ -186,18 +233,8 @@ struct FileConflictBanner: View {
                     .foregroundStyle(PulsePalette.coral)
                     .fixedSize()
 
-                ForEach(visibleFiles, id: \.self) { name in
-                    Text(name)
-                        .font(.system(size: 8.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(PulsePalette.primaryText)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1.5)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(Color.white.opacity(0.08))
-                        )
+                ForEach(visibleFiles) { item in
+                    fileCapsule(item)
                 }
 
                 if files.count > 3 {
@@ -213,7 +250,7 @@ struct FileConflictBanner: View {
                     Button {
                         onCopyPrompt(prompt)
                     } label: {
-                        HStack(spacing: 3) {
+                        HStack(alignment: .center, spacing: 3) {
                             Image(systemName: "doc.on.doc")
                                 .font(.system(size: 7, weight: .bold))
                             Text("复制协调")
@@ -235,7 +272,26 @@ struct FileConflictBanner: View {
                 }
             }
 
-            if !labels.isEmpty {
+            if onFocusSession != nil, !agentTargets.isEmpty {
+                HStack(alignment: .center, spacing: 5) {
+                    Text("涉及：")
+                        .font(.system(size: 8.5, weight: .medium))
+                        .foregroundStyle(PulsePalette.secondaryText)
+                        .fixedSize()
+
+                    ForEach(Array(agentTargets.enumerated()), id: \.element.id) { index, target in
+                        if index > 0 {
+                            Text("·")
+                                .font(.system(size: 8.5, weight: .medium))
+                                .foregroundStyle(PulsePalette.tertiaryText)
+                                .fixedSize()
+                        }
+                        agentFocusLink(target)
+                    }
+
+                    Spacer(minLength: 0)
+                }
+            } else if !labels.isEmpty {
                 Text("涉及：\(labels.joined(separator: " · "))")
                     .font(.system(size: 8.5, weight: .medium))
                     .foregroundStyle(PulsePalette.secondaryText)
@@ -255,14 +311,101 @@ struct FileConflictBanner: View {
                 .stroke(PulsePalette.coral.opacity(0.24), lineWidth: 1)
         )
     }
+
+    @ViewBuilder
+    private func fileCapsule(_ item: ConflictFileItem) -> some View {
+        let isHovered = hoveredFileId == item.id && canOpenFiles
+        let pill = Text(item.name)
+            .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+            .foregroundStyle(isHovered ? Color.white : PulsePalette.primaryText)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1.5)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(Color.white.opacity(isHovered ? 0.14 : 0.08))
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .stroke(
+                        isHovered ? PulsePalette.coral.opacity(0.45) : Color.white.opacity(0.06),
+                        lineWidth: 0.75
+                    )
+            )
+            .contentShape(Capsule(style: .continuous))
+            .animation(.easeOut(duration: 0.12), value: isHovered)
+
+        if canOpenFiles {
+            Button {
+                triggerOpenFile(item.path)
+            } label: {
+                pill
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering in
+                if hovering {
+                    hoveredFileId = item.id
+                } else if hoveredFileId == item.id {
+                    hoveredFileId = nil
+                }
+            }
+            .help("在默认编辑器中打开 \(item.path)")
+        } else {
+            pill
+        }
+    }
+
+    private func triggerOpenFile(_ path: String) {
+        if let onOpenFile {
+            onOpenFile(path)
+            return
+        }
+        let cwd = (workspaceCwd ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cwd.isEmpty,
+              let safe = FileDiffReader.resolveSafeFileURL(cwd: cwd, filePath: path),
+              FileManager.default.fileExists(atPath: safe.url.path) else {
+            return
+        }
+        FileEditorLauncher.openFile(safe.url)
+    }
+
+    @ViewBuilder
+    private func agentFocusLink(_ target: ConflictAgentTarget) -> some View {
+        let isHovered = hoveredSessionId == target.sessionId
+        Button {
+            onFocusSession?(target.sessionId)
+        } label: {
+            Text("去 \(target.label) ↗")
+                .font(.system(size: 8.5, weight: .medium))
+                .foregroundStyle(isHovered ? PulsePalette.primaryText : PulsePalette.coral.opacity(0.92))
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .animation(.easeOut(duration: 0.12), value: isHovered)
+        .onHover { hovering in
+            if hovering {
+                hoveredSessionId = target.sessionId
+            } else if hoveredSessionId == target.sessionId {
+                hoveredSessionId = nil
+            }
+        }
+        .help("切到 \(target.label) 对应窗口")
+    }
 }
 
-/// v1.1 三秒交付质检单条：左竖线 + 结论图标 + 一行交付凭据 + （可选）右侧「复制摘要」与「复制追问」。
+/// v1.1 三秒交付质检单条：结论图标 + 一行交付凭据 + 紧凑验收闭环操作栏（看 Diff / 复制追问 / 交接包 / 已知晓）。
 struct DeliveryReceiptStrip: View {
     let receipt: DeliveryReceipt?
     var handoffSummary: String? = nil
+    var lineDelta: (added: Int, removed: Int)? = nil
+    var isDiffActive: Bool = false
+    var onToggleDiff: (() -> Void)? = nil
     var onCopyFollowUp: (String) -> Void
     var onCopyHandoff: ((String) -> Void)? = nil
+    var onAcknowledge: (() -> Void)? = nil
 
     private var isGentleWarn: Bool {
         guard let receipt else { return false }
@@ -294,6 +437,10 @@ struct DeliveryReceiptStrip: View {
         return "已完成本轮代码改动"
     }
 
+    private var summaryHasLineDelta: Bool {
+        summaryText.range(of: #"[+-]\d+"#, options: .regularExpression) != nil
+    }
+
     private var followUpPrompt: String? {
         guard let receipt,
               receipt.isUnverifiedMutation || receipt.isFailingExit || receipt.hasUncoveredStacks else { return nil }
@@ -308,31 +455,50 @@ struct DeliveryReceiptStrip: View {
         return raw
     }
 
+    private var hasAnyActionButton: Bool {
+        onToggleDiff != nil
+            || followUpPrompt != nil
+            || (trimmedHandoff != nil && onCopyHandoff != nil)
+            || onAcknowledge != nil
+    }
+
     var body: some View {
-        let content = HStack(alignment: .center, spacing: 8) {
-            Image(systemName: icon)
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(tint)
+        let content = VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 7) {
+                Image(systemName: icon)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(tint)
 
-            Text(summaryText)
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(PulsePalette.primaryText.opacity(0.92))
-                .lineLimit(receipt?.hasUncoveredStacks == true ? 3 : 2)
-                .truncationMode(.tail)
-                .fixedSize(horizontal: false, vertical: true)
+                Text(summaryText)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(PulsePalette.primaryText.opacity(0.92))
+                    .lineLimit(receipt?.hasUncoveredStacks == true ? 3 : 2)
+                    .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true)
 
-            Spacer(minLength: 6)
-
-            if trimmedHandoff != nil || followUpPrompt != nil {
-                HStack(spacing: 5) {
-                    if let handoff = trimmedHandoff, let onCopyHandoff {
-                        handoffCopyButton(handoff, action: onCopyHandoff)
+                if let delta = lineDelta, !summaryHasLineDelta {
+                    if let added = LineDeltaText.added(delta.added) {
+                        Text(added)
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(PulsePalette.emerald)
+                            .fixedSize()
                     }
-                    if let prompt = followUpPrompt {
-                        followUpCopyButton(prompt)
+                    if let removed = LineDeltaText.removed(delta.removed) {
+                        Text(removed)
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(PulsePalette.coral)
+                            .fixedSize()
                     }
                 }
-                .fixedSize()
+
+                Spacer(minLength: 0)
+            }
+
+            if hasAnyActionButton {
+                HStack(alignment: .center, spacing: 5) {
+                    Spacer(minLength: 0)
+                    actionButtonsRow
+                }
             }
         }
         .padding(.horizontal, 10)
@@ -354,11 +520,56 @@ struct DeliveryReceiptStrip: View {
         }
     }
 
+    @ViewBuilder
+    private var actionButtonsRow: some View {
+        // 最多展示 3 个紧凑场景化动作，避免按钮堆砌
+        let hasToggleDiff = onToggleDiff != nil
+        let hasFollowUp = followUpPrompt != nil
+        let hasHandoff = trimmedHandoff != nil && onCopyHandoff != nil
+        let showAcknowledge = onAcknowledge != nil
+            && ((hasToggleDiff ? 1 : 0) + (hasFollowUp ? 1 : 0) + (hasHandoff ? 1 : 0) < 3)
+
+        if let onToggleDiff {
+            diffToggleButton(action: onToggleDiff)
+        }
+        if let prompt = followUpPrompt {
+            followUpCopyButton(prompt)
+        }
+        if let handoff = trimmedHandoff, let onCopyHandoff {
+            handoffCopyButton(handoff, action: onCopyHandoff)
+        }
+        if showAcknowledge, let onAcknowledge {
+            acknowledgeButton(action: onAcknowledge)
+        }
+    }
+
+    private func diffToggleButton(action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(isDiffActive ? "收起 Diff" : "看 Diff")
+                .font(.system(size: 9, weight: .semibold))
+                .lineLimit(1)
+                .foregroundStyle(isDiffActive ? PulsePalette.sky : PulsePalette.primaryText.opacity(0.86))
+                .padding(.horizontal, 7.5)
+                .padding(.vertical, 3.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(isDiffActive ? PulsePalette.sky.opacity(0.14) : Color.white.opacity(0.055))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(isDiffActive ? PulsePalette.sky.opacity(0.35) : PulsePalette.hairline, lineWidth: 1)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .fixedSize()
+        }
+        .buttonStyle(.plain)
+    }
+
     private func handoffCopyButton(_ handoff: String, action: @escaping (String) -> Void) -> some View {
         Button {
             action(handoff)
         } label: {
-            Text("复制摘要")
+            Text("交接包")
                 .font(.system(size: 9, weight: .medium))
                 .lineLimit(1)
                 .foregroundStyle(PulsePalette.secondaryText)
@@ -370,7 +581,7 @@ struct DeliveryReceiptStrip: View {
                 .fixedSize()
         }
         .buttonStyle(.plain)
-        .help("复制 0-Token 交付摘要，可直接贴进 PR 描述或对话交接")
+        .help("复制 0-Token 跨 Agent 结构化交接包")
     }
 
     private func followUpCopyButton(_ prompt: String) -> some View {
@@ -394,6 +605,29 @@ struct DeliveryReceiptStrip: View {
         }
         .buttonStyle(.plain)
         .help("复制追问指令，直接粘给 Agent 补跑验证或修复报错")
+    }
+
+    private func acknowledgeButton(action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text("已知晓")
+                .font(.system(size: 9, weight: .semibold))
+                .lineLimit(1)
+                .foregroundStyle(PulsePalette.emerald)
+                .padding(.horizontal, 7.5)
+                .padding(.vertical, 3.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(PulsePalette.emerald.opacity(0.12))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(PulsePalette.emerald.opacity(0.30), lineWidth: 1)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .fixedSize()
+        }
+        .buttonStyle(.plain)
+        .help("确认本轮交付并优雅收起抽屉")
     }
 }
 

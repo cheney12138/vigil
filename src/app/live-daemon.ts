@@ -1,5 +1,7 @@
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, posix } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 import {
   extractSubagentKillSignal,
@@ -13,6 +15,9 @@ import {
   type CodexDesktopThreadRecord,
 } from '../adapters/codex/index.js';
 import type {
+  ActivePeerMutation,
+  ApprovalAuditRecord,
+  ApprovalAuditSnapshot,
   ArtifactUninstallMode,
   ArtifactUninstallResult,
   AssetAiReview,
@@ -38,6 +43,7 @@ import { buildStalledCommandDiagnosis, evaluateCommandSlo } from '../domain/comm
 import { deriveMulticaContextFromFacts, parseMulticaWorkdirPath } from '../domain/multica.js';
 import { buildNotchPillState, buildWorkspaceSummaries } from '../domain/work-wave.js';
 import type { FsPolicyEvaluator } from '../adapters/policy/fs-policy-loader.js';
+import { persistDenyCommandRuleSync } from '../adapters/policy/fs-policy-writer.js';
 import { FsArtifactRegistry } from '../adapters/managed-artifacts/fs-artifact-registry.js';
 import { FsHandbookStore } from '../adapters/managed-artifacts/fs-handbook-store.js';
 import type { TrapMemoryPort } from '../adapters/smartflow/trap-memory.js';
@@ -258,6 +264,30 @@ function normalizeManagedSourceId(agentType: string): ManagedAgentSourceId | und
   if (normalized === 'dsh' || normalized === 'deepseek-harness') return 'dsh';
   if (normalized === 'copilot' || normalized === 'github-copilot') return 'copilot';
   return undefined;
+}
+
+function formatAgentLabel(agentType: string): string {
+  const sourceId = normalizeManagedSourceId(agentType);
+  switch (sourceId) {
+    case 'antigravity':
+      return 'Antigravity';
+    case 'claude-code':
+      return 'Claude Code';
+    case 'codex':
+      return 'Codex';
+    case 'pi':
+      return 'Pi';
+    case 'copilot':
+      return 'Copilot';
+    case 'dsh':
+      return 'DSH';
+    case 'workbuddy':
+      return 'WorkBuddy';
+    default: {
+      const trimmed = nonEmpty(agentType);
+      return trimmed ?? 'Agent';
+    }
+  }
 }
 
 export function isExternalApprovalTargetPath(
@@ -848,6 +878,48 @@ export class LiveDaemon {
           this.collectActiveSessionRefsForDeferral(),
           this.paneFocusProber,
         ),
+      onPersistDenyRule: (request, response) => {
+        const pattern =
+          nonEmpty(response.denyRulePattern) ??
+          nonEmpty(request.brief?.denyRuleSuggestion?.regexPattern);
+        if (pattern === undefined) {
+          return { ok: false, error: '未提供可落盘的拦截正则表达式' };
+        }
+        const reason =
+          nonEmpty(response.reason) ??
+          nonEmpty(request.brief?.denyRuleSuggestion?.reason) ??
+          '用户拒绝并设为拦截底线';
+        const displayLabel =
+          nonEmpty(request.brief?.denyRuleSuggestion?.displayLabel) ??
+          nonEmpty(request.command)?.slice(0, 32);
+        const cwd = nonEmpty(request.cwd);
+        const result = persistDenyCommandRuleSync({
+          ...(cwd === undefined ? {} : { cwd }),
+          pattern,
+          reason,
+          ...(displayLabel === undefined ? {} : { displayLabel }),
+          ...(this.options.homeDir === undefined ? {} : { homeDir: this.options.homeDir }),
+          ...(this.options.vigilRoot === undefined ? {} : { vigilRoot: this.options.vigilRoot }),
+        });
+        if (result.ok) {
+          this.log(
+            `拦截底线规则已${result.alreadyExists ? '确认存在' : '写入'}（${result.ruleId}）：${result.filePath}`,
+          );
+        } else {
+          this.log(`拦截底线规则写入失败：${result.error ?? 'unknown'}`);
+        }
+        return result;
+      },
+      onAuditChanged: (_snapshot, lastRuleNotice) => {
+        const audit = this.buildApprovalAuditSnapshot();
+        this.options.ipc.broadcast({
+          type: 'approval_audit_update',
+          audit,
+          ...(lastRuleNotice === undefined ? {} : { lastRuleNotice }),
+          ts: this.now(),
+        });
+      },
+      getActivePeerMutations: (request) => this.collectActivePeerMutations(request),
       now: () => this.now(),
       log: (message) => this.log(message),
     });
@@ -1062,6 +1134,12 @@ export class LiveDaemon {
       onInteractionRequest: (request, context) =>
         this.handleInteractionRequest(request, context),
       onInteractionResponse: (response) => this.handleInteractionResponse(response),
+      getApprovalAudit: () => this.buildApprovalAuditSnapshot(),
+      onApprovalAuditRefresh: () => this.buildApprovalAuditSnapshot(),
+      onRevokeAlwaysAllowRule: (payload) => {
+        this.interactions.revokeAlwaysAllowRule(payload, { silent: true });
+        return this.buildApprovalAuditSnapshot();
+      },
     });
     await this.options.ingestion.start((batch) => this.handleBatch(batch));
     if (this.codexBridge !== undefined && (this.options.isSourceMonitoringEnabled?.('codex') ?? true)) {
@@ -1685,6 +1763,93 @@ export class LiveDaemon {
     return this.interactions.getPendingInteractions();
   }
 
+  buildApprovalAuditSnapshot(): ApprovalAuditSnapshot {
+    return this.interactions.getApprovalAuditSnapshot(this.readRecentPolicyHitAuditRecords());
+  }
+
+  private readRecentPolicyHitAuditRecords(): readonly ApprovalAuditRecord[] {
+    if (
+      this.options.homeDir === undefined &&
+      (process.env['VITEST'] === 'true' || process.env['NODE_ENV'] === 'test')
+    ) {
+      return [];
+    }
+    const baseHome = nonEmpty(this.options.homeDir) ?? homedir();
+    const dbPath = join(baseHome, '.smartflow', 'trace.db');
+    if (!existsSync(dbPath)) {
+      return [];
+    }
+    let db: DatabaseSync | undefined;
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true });
+      const tableRow = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'policy_hits' LIMIT 1")
+        .get() as { readonly name?: unknown } | undefined;
+      if (tableRow?.name !== 'policy_hits') {
+        return [];
+      }
+      const rows = db
+        .prepare(
+          `SELECT hit_id, timestamp, agent, project_key, rule_id, decision, tool_name, target
+           FROM policy_hits
+           WHERE decision IN ('deny', 'confirm')
+           ORDER BY timestamp DESC
+           LIMIT 50`,
+        )
+        .all() as Array<{
+        readonly hit_id?: unknown;
+        readonly timestamp?: unknown;
+        readonly agent?: unknown;
+        readonly project_key?: unknown;
+        readonly rule_id?: unknown;
+        readonly decision?: unknown;
+        readonly tool_name?: unknown;
+        readonly target?: unknown;
+      }>;
+      const out: ApprovalAuditRecord[] = [];
+      for (const row of rows) {
+        const hitId = typeof row.hit_id === 'string' ? row.hit_id.trim() : '';
+        const ts =
+          typeof row.timestamp === 'number' && Number.isFinite(row.timestamp) ? row.timestamp : 0;
+        const ruleId = typeof row.rule_id === 'string' ? row.rule_id.trim() : '';
+        if (!hitId || ts <= 0 || !ruleId) continue;
+        const decision = row.decision === 'deny' ? 'deny' : 'confirm';
+        const agentType =
+          typeof row.agent === 'string' && row.agent.trim() ? row.agent.trim() : 'unknown';
+        const cwd = typeof row.project_key === 'string' ? row.project_key.trim() : '';
+        const projectName = cwd ? basename(cwd) || cwd : '全局';
+        const toolName =
+          typeof row.tool_name === 'string' && row.tool_name.trim() ? row.tool_name.trim() : 'Bash';
+        const command =
+          typeof row.target === 'string' && row.target.trim() ? row.target.trim() : undefined;
+        out.push({
+          id: `policy-hit:${hitId}`,
+          ts,
+          agentType,
+          projectName,
+          cwd,
+          toolName,
+          ...(command === undefined ? {} : { command }),
+          headline: decision === 'deny' ? `策略拦截：${ruleId}` : `策略触发确认：${ruleId}`,
+          riskLevel: decision === 'deny' ? 'high' : 'medium',
+          outcome: decision === 'deny' ? 'policy_block' : 'policy_confirm',
+          ruleId,
+        });
+      }
+      return out;
+    } catch {
+      return [];
+    } finally {
+      if (db !== undefined) {
+        try {
+          db.close();
+        } catch {
+          // Ignore close failure
+        }
+      }
+    }
+  }
+
   handleInteractionRequest(
     request: InteractionRequest,
     context: { readonly hasSubscribers: boolean },
@@ -1709,6 +1874,111 @@ export class LiveDaemon {
 
   cancelExternalInteraction(requestId: string, reason = 'resolved_externally'): boolean {
     return this.interactions.cancelExternalRequest(requestId, reason);
+  }
+
+  private collectActivePeerMutations(
+    request: InteractionRequest,
+  ): readonly ActivePeerMutation[] {
+    const now = this.now();
+    const requestCwdKey = normalizeCwdKey(request.cwd);
+    const requestSessionId = nonEmpty(request.sessionId);
+    const peers: ActivePeerMutation[] = [];
+
+    for (const record of this.records.values()) {
+      if (
+        requestSessionId !== undefined &&
+        (record.sessionId === requestSessionId || record.aliases.has(requestSessionId))
+      ) {
+        continue;
+      }
+
+      if (requestCwdKey.length > 0) {
+        const recordCwdKey = normalizeCwdKey(record.cwd);
+        if (recordCwdKey.length === 0) {
+          continue;
+        }
+        const isSameOrNestedWorkspace =
+          recordCwdKey === requestCwdKey ||
+          (recordCwdKey.length > 1 &&
+            requestCwdKey.length > 1 &&
+            (recordCwdKey.startsWith(`${requestCwdKey}/`) ||
+              requestCwdKey.startsWith(`${recordCwdKey}/`)));
+        if (!isSameOrNestedWorkspace) {
+          continue;
+        }
+      }
+
+      const projection = record.engine.getProjection();
+      const turns = projection.turns ?? [];
+      const latestTurn = turns.length > 0 ? turns[turns.length - 1] : undefined;
+      const isRunning =
+        isBusyState(record.liveState) ||
+        (record.liveState !== 'aborted' && latestTurn?.isRunning === true);
+      if (!isRunning) {
+        continue;
+      }
+
+      const mutatedFiles: string[] = [];
+      const addMutatedFile = (rawPath: string | undefined): void => {
+        const trimmed = nonEmpty(rawPath);
+        if (trimmed === undefined) {
+          return;
+        }
+        if (!mutatedFiles.includes(trimmed)) {
+          mutatedFiles.push(trimmed);
+        }
+      };
+
+      if (latestTurn !== undefined) {
+        if (latestTurn.isRunning || now - record.lastActivityAt <= FILE_CONFLICT_WINDOW_MS) {
+          for (const file of latestTurn.touchedFiles) {
+            addMutatedFile(file);
+          }
+          if (latestTurn.codeChanges !== undefined) {
+            for (const change of latestTurn.codeChanges) {
+              addMutatedFile(change.path);
+            }
+          }
+        }
+      } else if (now - record.lastActivityAt <= FILE_CONFLICT_WINDOW_MS) {
+        for (const file of projection.summary.uniqueTouchedFiles) {
+          addMutatedFile(file);
+        }
+      }
+
+      if (record.activeTool !== undefined && isMutatingFileTool(record.activeTool.toolName)) {
+        addMutatedFile(resolvePendingTargetPath(record) ?? record.activeTool.detail);
+      }
+      for (const fact of record.pendingToolCalls.values()) {
+        if (fact.category === 'mutate' || isMutatingFileTool(fact.tool)) {
+          addMutatedFile(fact.targetPath);
+        }
+      }
+      for (const [pathKey, touches] of this.recentFileTouches) {
+        if (
+          touches.some(
+            (entry) =>
+              now - entry.ts <= FILE_CONFLICT_WINDOW_MS &&
+              (entry.sessionId === record.sessionId || record.aliases.has(entry.sessionId)),
+          )
+        ) {
+          addMutatedFile(pathKey);
+        }
+      }
+
+      if (mutatedFiles.length === 0) {
+        continue;
+      }
+
+      peers.push({
+        sessionId: record.sessionId,
+        agentLabel: formatAgentLabel(record.agentType),
+        isRunning: true,
+        mutatedFiles,
+      });
+    }
+
+    return peers;
   }
 
   private findSessionForInteraction(request: InteractionRequest): SessionRecord | undefined {
@@ -3717,6 +3987,7 @@ export class LiveDaemon {
         ? {}
         : { managedArtifacts: this.latestManagedArtifacts }),
       ...(llmConfig === undefined ? {} : { llmConfig }),
+      approvalAudit: this.buildApprovalAuditSnapshot(),
       ts: this.now(),
     });
   }

@@ -1,0 +1,701 @@
+import { describe, expect, it } from 'vitest';
+
+import {
+  SessionEngine,
+  aggregateTurnTelemetry,
+  buildWaveLiveTelemetry,
+  buildWorkspaceSummaries,
+  lookupModelSpec,
+} from '../../src/domain/index.js';
+import type { WorkWaveSessionInput } from '../../src/domain/work-wave.js';
+import type { FactEvent, TurnProjection } from '../../src/domain/types.js';
+
+const TS = 1_735_000_000_000;
+const CWD = '/Users/dev/agent-pulse';
+
+function makeTurn(overrides: Partial<TurnProjection> = {}): TurnProjection {
+  return {
+    id: 'turn-1',
+    turnIndex: 0,
+    userPrompt: '实现遥测模块',
+    startedAt: TS,
+    endedAt: TS + 30_000,
+    isRunning: false,
+    dominantPhase: 'mutating',
+    evidenceLevel: 'verified_pass',
+    microSteps: [],
+    episodeIds: ['ep-1'],
+    representativeEpisodeId: 'ep-1',
+    actionCount: 2,
+    mutationCount: 1,
+    verifyPassCount: 1,
+    verifyFailCount: 0,
+    probeCount: 0,
+    toolsUsed: {},
+    touchedFiles: ['src/a.ts'],
+    inspectedFiles: [],
+    activeAlertCount: 0,
+    contentHash: 'hash-1',
+    ...overrides,
+  };
+}
+
+describe('lookupModelSpec', () => {
+  it('matches Claude, OpenAI/Codex, Gemini/AGY, DeepSeek, and domestic models with mini-first precedence', () => {
+    expect(lookupModelSpec('anthropic/claude-opus-4-6')).toEqual({
+      inputPerM: 15,
+      outputPerM: 75,
+      contextWindow: 200_000,
+    });
+    expect(lookupModelSpec('Claude Sonnet 4')).toEqual({
+      inputPerM: 3,
+      outputPerM: 15,
+      contextWindow: 200_000,
+    });
+    expect(lookupModelSpec('claude-haiku-4.5')).toEqual({
+      inputPerM: 0.8,
+      outputPerM: 4,
+      contextWindow: 200_000,
+    });
+
+    // mini variants must beat base variants
+    expect(lookupModelSpec('openai/codex-mini')).toEqual({
+      inputPerM: 1.1,
+      outputPerM: 4.4,
+      contextWindow: 200_000,
+    });
+    expect(lookupModelSpec('o4-mini')).toEqual({
+      inputPerM: 1.1,
+      outputPerM: 4.4,
+      contextWindow: 200_000,
+    });
+    expect(lookupModelSpec('gpt-5-codex')).toEqual({
+      inputPerM: 2.5,
+      outputPerM: 10,
+      contextWindow: 400_000,
+    });
+    expect(lookupModelSpec('openai/o3')).toEqual({
+      inputPerM: 2.5,
+      outputPerM: 10,
+      contextWindow: 400_000,
+    });
+    expect(lookupModelSpec('gpt-4o-mini')).toEqual({
+      inputPerM: 0.4,
+      outputPerM: 1.6,
+      contextWindow: 128_000,
+    });
+    expect(lookupModelSpec('gpt-4.1-mini')).toEqual({
+      inputPerM: 0.4,
+      outputPerM: 1.6,
+      contextWindow: 128_000,
+    });
+    expect(lookupModelSpec('gpt-4.1')).toEqual({
+      inputPerM: 2.5,
+      outputPerM: 10,
+      contextWindow: 128_000,
+    });
+    expect(lookupModelSpec('gpt-4o')).toEqual({
+      inputPerM: 2.5,
+      outputPerM: 10,
+      contextWindow: 128_000,
+    });
+
+    // Gemini & AGY aliases
+    expect(lookupModelSpec('google/gemini-2.5-pro')).toEqual({
+      inputPerM: 1.25,
+      outputPerM: 10,
+      contextWindow: 1_000_000,
+    });
+    expect(lookupModelSpec('Gemini 3 Pro / Carbon')).toEqual({
+      inputPerM: 1.25,
+      outputPerM: 10,
+      contextWindow: 1_000_000,
+    });
+    expect(lookupModelSpec('gemini-3-flash')).toEqual({
+      inputPerM: 0.3,
+      outputPerM: 2.5,
+      contextWindow: 1_000_000,
+    });
+    expect(lookupModelSpec('Gemini 4 Hydrogen')).toEqual({
+      inputPerM: 0.3,
+      outputPerM: 2.5,
+      contextWindow: 1_000_000,
+    });
+
+    // DeepSeek (including -flash variant that must NOT hit Gemini Flash)
+    expect(lookupModelSpec('deepseek-reasoner')).toEqual({
+      inputPerM: 0.55,
+      outputPerM: 2.19,
+      contextWindow: 128_000,
+    });
+    expect(lookupModelSpec('catpaw-cli/deepseek-v4.1-flash')).toEqual({
+      inputPerM: 0.55,
+      outputPerM: 2.19,
+      contextWindow: 128_000,
+    });
+
+    // Qwen / GLM / Kimi / MiniMax
+    expect(lookupModelSpec('qwen3-coder')).toEqual({
+      inputPerM: 0.5,
+      outputPerM: 2.0,
+      contextWindow: 128_000,
+    });
+    expect(lookupModelSpec('glm-4.5')).toEqual({
+      inputPerM: 0.5,
+      outputPerM: 2.0,
+      contextWindow: 128_000,
+    });
+    expect(lookupModelSpec('kimi-k2')).toEqual({
+      inputPerM: 0.5,
+      outputPerM: 2.0,
+      contextWindow: 128_000,
+    });
+    expect(lookupModelSpec('MiniMax-M2')).toEqual({
+      inputPerM: 0.5,
+      outputPerM: 2.0,
+      contextWindow: 128_000,
+    });
+  });
+
+  it('returns undefined for unknown or empty model strings', () => {
+    expect(lookupModelSpec(undefined)).toBeUndefined();
+    expect(lookupModelSpec('   ')).toBeUndefined();
+    expect(lookupModelSpec('llama-3.3-70b-instruct')).toBeUndefined();
+    expect(lookupModelSpec('custom-local-proto3')).toBeUndefined();
+  });
+});
+
+describe('aggregateTurnTelemetry', () => {
+  it('accumulates multi-step LLM tokens and resets latestContextTokens on compaction', () => {
+    const facts: FactEvent[] = [
+      { id: 'f1', parentId: null, ts: TS, kind: 'user_prompt', text: '重构模块' },
+      {
+        id: 'f2',
+        parentId: 'f1',
+        ts: TS + 100,
+        kind: 'assistant_note',
+        text: '',
+        hasThinking: false,
+        stopReason: 'tool_use',
+        model: 'anthropic/claude-sonnet-4',
+        outputTokens: 1_000,
+        totalTokens: 51_000,
+      },
+      {
+        id: 'f3',
+        parentId: 'f2',
+        ts: TS + 200,
+        kind: 'assistant_note',
+        text: '',
+        hasThinking: false,
+        stopReason: 'tool_use',
+        model: 'anthropic/claude-sonnet-4',
+        outputTokens: 2_000,
+        totalTokens: 162_000,
+      },
+      {
+        id: 'f4',
+        parentId: 'f3',
+        ts: TS + 300,
+        kind: 'compaction',
+        tokensBefore: 162_000,
+        summarySnippet: 'compacted history',
+      },
+      {
+        id: 'f5',
+        parentId: 'f4',
+        ts: TS + 400,
+        kind: 'assistant_note',
+        text: '完成重构',
+        hasThinking: false,
+        stopReason: 'stop',
+        model: 'anthropic/claude-opus-4-5',
+        outputTokens: 500,
+        totalTokens: 24_500,
+      },
+    ];
+
+    const telemetry = aggregateTurnTelemetry(facts);
+    expect(telemetry).toEqual({
+      inputTokens: 50_000 + 160_000 + 24_000,
+      outputTokens: 1_000 + 2_000 + 500,
+      totalTokens: 51_000 + 162_000 + 24_500,
+      llmCalls: 3,
+      latestContextTokens: 24_000,
+      latestModel: 'anthropic/claude-opus-4-5',
+    });
+  });
+
+  it('clears latestContextTokens when compaction occurs after the last assistant_note', () => {
+    const facts: FactEvent[] = [
+      {
+        id: 'f1',
+        parentId: null,
+        ts: TS,
+        kind: 'assistant_note',
+        text: '',
+        hasThinking: false,
+        model: 'openai/gpt-5',
+        outputTokens: 400,
+        totalTokens: 100_400,
+      },
+      {
+        id: 'f2',
+        parentId: 'f1',
+        ts: TS + 100,
+        kind: 'compaction',
+        tokensBefore: 100_400,
+      },
+    ];
+
+    const telemetry = aggregateTurnTelemetry(facts);
+    expect(telemetry).toEqual({
+      inputTokens: 100_000,
+      outputTokens: 400,
+      totalTokens: 100_400,
+      llmCalls: 1,
+      latestModel: 'openai/gpt-5',
+    });
+    expect(telemetry && 'latestContextTokens' in telemetry).toBe(false);
+  });
+
+  it('returns undefined when no LLM usage facts exist', () => {
+    const facts: FactEvent[] = [
+      { id: 'f1', parentId: null, ts: TS, kind: 'user_prompt', text: 'hello' },
+      {
+        id: 'f2',
+        parentId: 'f1',
+        ts: TS + 100,
+        kind: 'assistant_note',
+        text: 'hi',
+        hasThinking: false,
+        model: 'gpt-4o',
+      },
+    ];
+    expect(aggregateTurnTelemetry(facts)).toBeUndefined();
+  });
+
+  it('handles outputTokens without totalTokens cleanly', () => {
+    const facts: FactEvent[] = [
+      {
+        id: 'f1',
+        parentId: null,
+        ts: TS,
+        kind: 'assistant_note',
+        text: 'ok',
+        hasThinking: false,
+        model: 'gpt-4o',
+        outputTokens: 250,
+      },
+    ];
+    expect(aggregateTurnTelemetry(facts)).toEqual({
+      inputTokens: 0,
+      outputTokens: 250,
+      totalTokens: 250,
+      llmCalls: 1,
+      latestModel: 'gpt-4o',
+    });
+  });
+});
+
+describe('buildWaveLiveTelemetry', () => {
+  it('computes accurate USD cost and context fill ratio for known models', () => {
+    // Claude Sonnet 4: $3 / 1M input, $15 / 1M output, 200_000 ctx
+    // 100_000 * 3 / 1e6 + 20_000 * 15 / 1e6 = 0.3 + 0.3 = 0.6
+    // 100_000 / 200_000 = 0.5
+    const turn = makeTurn({
+      telemetry: {
+        inputTokens: 100_000,
+        outputTokens: 20_000,
+        totalTokens: 120_000,
+        llmCalls: 2,
+        latestContextTokens: 100_000,
+        latestModel: 'claude-sonnet-4',
+      },
+    });
+
+    const live = buildWaveLiveTelemetry([turn]);
+    expect(live).toEqual({
+      inputTokens: 100_000,
+      outputTokens: 20_000,
+      totalTokens: 120_000,
+      llmCalls: 2,
+      estimatedCostUsd: 0.6,
+      latestContextTokens: 100_000,
+      contextWindowTokens: 200_000,
+      contextFillRatio: 0.5,
+      model: 'claude-sonnet-4',
+    });
+    expect(live && 'budgetAlert' in live).toBe(false);
+  });
+
+  it('does not fabricate cost or context ratio for unknown models', () => {
+    const turn = makeTurn({
+      telemetry: {
+        inputTokens: 50_000,
+        outputTokens: 4_000,
+        totalTokens: 54_000,
+        llmCalls: 3,
+        latestContextTokens: 48_000,
+        latestModel: 'my-private-llama-v2',
+      },
+    });
+
+    const live = buildWaveLiveTelemetry([turn]);
+    expect(live).toEqual({
+      inputTokens: 50_000,
+      outputTokens: 4_000,
+      totalTokens: 54_000,
+      llmCalls: 3,
+      latestContextTokens: 48_000,
+      model: 'my-private-llama-v2',
+    });
+    expect(live && 'estimatedCostUsd' in live).toBe(false);
+    expect(live && 'contextWindowTokens' in live).toBe(false);
+    expect(live && 'contextFillRatio' in live).toBe(false);
+    expect(live && 'budgetAlert' in live).toBe(false);
+  });
+
+  it('enforces amber/red guardrail thresholds and red-over-amber priority', () => {
+    // 1. Context amber at exactly 72% (144_000 / 200_000) with low cost
+    const ctxAmber = buildWaveLiveTelemetry([
+      makeTurn({
+        telemetry: {
+          inputTokens: 144_000,
+          outputTokens: 1_000,
+          totalTokens: 145_000,
+          llmCalls: 1,
+          latestContextTokens: 144_000,
+          latestModel: 'claude-sonnet-4',
+        },
+      }),
+    ]);
+    expect(ctxAmber?.budgetAlert).toEqual({
+      severity: 'amber',
+      reason: '上下文水位已达 72%',
+      suggestion: '接近压缩阈值，任务收尾前可提前备好交接包',
+    });
+
+    // 2. Context red at >= 85% (170_000 / 200_000 = 0.85)
+    const ctxRed = buildWaveLiveTelemetry([
+      makeTurn({
+        telemetry: {
+          inputTokens: 170_000,
+          outputTokens: 1_000,
+          totalTokens: 171_000,
+          llmCalls: 1,
+          latestContextTokens: 170_000,
+          latestModel: 'claude-sonnet-4',
+        },
+      }),
+    ]);
+    expect(ctxRed?.budgetAlert).toEqual({
+      severity: 'red',
+      reason: '上下文水位已达 85%',
+      suggestion: '继续对话易失忆或触发频繁压缩，建议复制止损交接包切新会话',
+    });
+
+    // 3. Cost amber at >= $1.00 (with context < 72%)
+    // Gemini 2.5 Pro ($1.25 / $10, 1M ctx): 400_000 in ($0.50) + 50_000 out ($0.50) = $1.00
+    const costAmber = buildWaveLiveTelemetry([
+      makeTurn({
+        telemetry: {
+          inputTokens: 400_000,
+          outputTokens: 50_000,
+          totalTokens: 450_000,
+          llmCalls: 2,
+          latestContextTokens: 200_000,
+          latestModel: 'gemini-2.5-pro',
+        },
+      }),
+    ]);
+    expect(costAmber?.estimatedCostUsd).toBe(1);
+    expect(costAmber?.budgetAlert).toEqual({
+      severity: 'amber',
+      reason: '本波估算消耗约 $1.00',
+      suggestion: '可留意迭代步数，避免隐性空转',
+    });
+
+    // 4. Priority: Cost red (>= $2.50) overrides Context amber (75% = 150_000 / 200_000)
+    // Claude Opus 4 ($15 / $75, 200k ctx): 150_000 in ($2.25) + 10_000 out ($0.75) = $3.00
+    const redCostOverAmberCtx = buildWaveLiveTelemetry([
+      makeTurn({
+        telemetry: {
+          inputTokens: 150_000,
+          outputTokens: 10_000,
+          totalTokens: 160_000,
+          llmCalls: 2,
+          latestContextTokens: 150_000,
+          latestModel: 'claude-opus-4',
+        },
+      }),
+    ]);
+    expect(redCostOverAmberCtx?.contextFillRatio).toBe(0.75);
+    expect(redCostOverAmberCtx?.estimatedCostUsd).toBe(3);
+    expect(redCostOverAmberCtx?.budgetAlert).toEqual({
+      severity: 'red',
+      reason: '本波估算消耗已达 $3.00',
+      suggestion: '开销较高，建议检查方向或复制交接包收敛范围',
+    });
+
+    // 5. Caps contextFillRatio at 1 when context exceeds nominal window
+    const capped = buildWaveLiveTelemetry([
+      makeTurn({
+        telemetry: {
+          inputTokens: 250_000,
+          outputTokens: 1_000,
+          totalTokens: 251_000,
+          llmCalls: 1,
+          latestContextTokens: 250_000,
+          latestModel: 'claude-sonnet-4',
+        },
+      }),
+    ]);
+    expect(capped?.contextFillRatio).toBe(1);
+    expect(capped?.budgetAlert?.severity).toBe('red');
+    expect(capped?.budgetAlert?.reason).toBe('上下文水位已达 100%');
+  });
+});
+
+describe('End-to-end SessionEngine -> buildWorkspaceSummaries', () => {
+  it('populates TurnProjection.telemetry and WorkWave.liveTelemetry for single and parallel waves', () => {
+    const engine1 = new SessionEngine();
+    engine1.appendAll([
+      {
+        id: 's1-meta',
+        parentId: null,
+        ts: TS,
+        kind: 'session_meta',
+        sessionId: 'sess-1',
+        cwd: CWD,
+        agentType: 'pi',
+      },
+      {
+        id: 's1-p1',
+        parentId: 's1-meta',
+        ts: TS + 1_000,
+        kind: 'user_prompt',
+        text: '实现遥测监控',
+      },
+      {
+        id: 's1-a1',
+        parentId: 's1-p1',
+        ts: TS + 2_000,
+        kind: 'action_started',
+        callId: 'c1',
+        tool: 'edit',
+        category: 'mutate',
+        targetPath: 'src/domain/wave-telemetry.ts',
+      },
+      {
+        id: 's1-a1-end',
+        parentId: 's1-a1',
+        ts: TS + 3_000,
+        kind: 'action_finished',
+        callId: 'c1',
+        tool: 'edit',
+        isError: false,
+      },
+      {
+        id: 's1-note1',
+        parentId: 's1-a1-end',
+        ts: TS + 4_000,
+        kind: 'assistant_note',
+        text: '已实现遥测模块',
+        hasThinking: false,
+        stopReason: 'stop',
+        model: 'anthropic/claude-sonnet-4',
+        outputTokens: 2_000,
+        totalTokens: 152_000,
+      },
+    ]);
+
+    const proj1 = engine1.getProjection();
+    expect(proj1.turns).toHaveLength(1);
+    expect(proj1.turns[0]?.telemetry).toEqual({
+      inputTokens: 150_000,
+      outputTokens: 2_000,
+      totalTokens: 152_000,
+      llmCalls: 1,
+      latestContextTokens: 150_000,
+      latestModel: 'anthropic/claude-sonnet-4',
+    });
+
+    // Single-session workspace summary
+    const singleInput: WorkWaveSessionInput = {
+      sessionId: 'sess-1',
+      agentType: 'pi',
+      cwd: CWD,
+      projectName: 'agent-pulse',
+      liveState: proj1.lifecycleState,
+      lastActivityAt: TS + 4_000,
+      headline: '已完成',
+      projection: proj1,
+    };
+    const singleWorkspaces = buildWorkspaceSummaries([singleInput]);
+    const singleWave = singleWorkspaces[0]?.waves[0];
+    expect(singleWave?.mode).toBe('single_turn');
+    expect(singleWave?.liveTelemetry).toEqual({
+      inputTokens: 150_000,
+      outputTokens: 2_000,
+      totalTokens: 152_000,
+      llmCalls: 1,
+      estimatedCostUsd: 0.48,
+      latestContextTokens: 150_000,
+      contextWindowTokens: 200_000,
+      contextFillRatio: 0.75,
+      model: 'anthropic/claude-sonnet-4',
+      budgetAlert: {
+        severity: 'amber',
+        reason: '上下文水位已达 75%',
+        suggestion: '接近压缩阈值，任务收尾前可提前备好交接包',
+      },
+    });
+
+    // Second parallel worker in the same wave window
+    const engine2 = new SessionEngine();
+    engine2.appendAll([
+      {
+        id: 's2-meta',
+        parentId: null,
+        ts: TS + 500,
+        kind: 'session_meta',
+        sessionId: 'sess-2',
+        cwd: CWD,
+        agentType: 'pi',
+      },
+      {
+        id: 's2-p1',
+        parentId: 's2-meta',
+        ts: TS + 1_500,
+        kind: 'user_prompt',
+        text: '补充单元测试',
+      },
+      {
+        id: 's2-a1',
+        parentId: 's2-p1',
+        ts: TS + 2_500,
+        kind: 'action_started',
+        callId: 'c2',
+        tool: 'write',
+        category: 'mutate',
+        targetPath: 'tests/domain/wave-telemetry.test.ts',
+      },
+      {
+        id: 's2-a1-end',
+        parentId: 's2-a1',
+        ts: TS + 3_500,
+        kind: 'action_finished',
+        callId: 'c2',
+        tool: 'write',
+        isError: false,
+      },
+      {
+        id: 's2-note1',
+        parentId: 's2-a1-end',
+        ts: TS + 5_000,
+        kind: 'assistant_note',
+        text: '测试已完成',
+        hasThinking: false,
+        stopReason: 'stop',
+        model: 'anthropic/claude-sonnet-4',
+        outputTokens: 4_000,
+        totalTokens: 184_000,
+      },
+    ]);
+
+    const proj2 = engine2.getProjection();
+    const parallelWorkspaces = buildWorkspaceSummaries([
+      singleInput,
+      {
+        sessionId: 'sess-2',
+        agentType: 'pi',
+        cwd: CWD,
+        projectName: 'agent-pulse',
+        liveState: proj2.lifecycleState,
+        lastActivityAt: TS + 5_000,
+        headline: '已完成',
+        projection: proj2,
+      },
+    ]);
+    const parallelWave = parallelWorkspaces[0]?.waves[0];
+    expect(parallelWave?.mode).toBe('parallel_wave');
+    expect(parallelWave?.liveTelemetry).toEqual({
+      inputTokens: 330_000,
+      outputTokens: 6_000,
+      totalTokens: 336_000,
+      llmCalls: 2,
+      estimatedCostUsd: 1.08,
+      latestContextTokens: 180_000,
+      contextWindowTokens: 200_000,
+      contextFillRatio: 0.9,
+      model: 'anthropic/claude-sonnet-4',
+      budgetAlert: {
+        severity: 'red',
+        reason: '上下文水位已达 90%',
+        suggestion: '继续对话易失忆或触发频繁压缩，建议复制止损交接包切新会话',
+      },
+    });
+  });
+
+  it('omits telemetry and liveTelemetry keys when turns have no token data', () => {
+    const engine = new SessionEngine();
+    engine.appendAll([
+      {
+        id: 'm1',
+        parentId: null,
+        ts: TS,
+        kind: 'session_meta',
+        sessionId: 'sess-plain',
+        cwd: CWD,
+        agentType: 'pi',
+      },
+      {
+        id: 'p1',
+        parentId: 'm1',
+        ts: TS + 100,
+        kind: 'user_prompt',
+        text: '查看目录',
+      },
+      {
+        id: 'a1',
+        parentId: 'p1',
+        ts: TS + 200,
+        kind: 'action_started',
+        callId: 'c1',
+        tool: 'read',
+        category: 'inspect',
+        targetPath: 'package.json',
+      },
+      {
+        id: 'a2',
+        parentId: 'a1',
+        ts: TS + 300,
+        kind: 'action_finished',
+        callId: 'c1',
+        tool: 'read',
+        isError: false,
+      },
+    ]);
+
+    const proj = engine.getProjection();
+    expect(proj.turns).toHaveLength(1);
+    expect(proj.turns[0] && 'telemetry' in proj.turns[0]).toBe(false);
+
+    const workspaces = buildWorkspaceSummaries([
+      {
+        sessionId: 'sess-plain',
+        agentType: 'pi',
+        cwd: CWD,
+        projectName: 'agent-pulse',
+        liveState: proj.lifecycleState,
+        lastActivityAt: TS + 300,
+        headline: '查看完成',
+        projection: proj,
+      },
+    ]);
+    const wave = workspaces[0]?.waves[0];
+    expect(wave).toBeDefined();
+    expect(wave && 'liveTelemetry' in wave).toBe(false);
+  });
+});

@@ -1089,6 +1089,8 @@ private struct AutomationSettingsTab: View {
             }
         }
 
+        ApprovalAuditSettingsSection(store: store)
+
         VigilSettingsSection("后台授权体验") {
             VigilSettingsRow(
                 title: "后台放行后无感切回原面板",
@@ -1207,6 +1209,8 @@ private struct AutomationSettingsTab: View {
                 loginItemModel.refresh()
             }
         }
+
+        DaemonLifecycleSettingsSection(store: store)
     }
 
     private func openRulesFile() {
@@ -1221,6 +1225,312 @@ private struct AutomationSettingsTab: View {
             }
         }
         AgentInstructionFileResolver.openFileURL(fileURL)
+    }
+}
+
+struct DaemonLifecycleSettingsSection: View {
+    let store: PulseStore
+
+    var body: some View {
+        VigilSettingsSection("后台守护进程与开机保活") {
+            HStack(alignment: .center, spacing: 14) {
+                HStack(alignment: .center, spacing: 8) {
+                    Circle()
+                        .fill(store.isConnected ? PulsePalette.emerald : PulsePalette.amber)
+                        .frame(width: 6, height: 6)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Vigil 后台守护进程")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(VigilSettingsTheme.rowTitle)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Text("\(store.isConnected ? "运行中" : "未连接") · \(store.daemonProbe.launchAgentInstalled ? "LaunchAgent 已开启" : "LaunchAgent 未开启")")
+                            .font(.system(size: 12, weight: .regular))
+                            .foregroundStyle(VigilSettingsTheme.rowDescription)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                HStack(alignment: .center, spacing: 8) {
+                    VigilActionButton(
+                        title: store.isConnected ? "重启守护进程" : "一键启动",
+                        icon: store.isConnected ? "arrow.triangle.2.circlepath" : "play.fill",
+                        tone: store.isConnected ? .neutral : .emerald
+                    ) {
+                        if store.isConnected {
+                            store.restartLocalDaemon()
+                        } else {
+                            store.startLocalDaemon()
+                        }
+                    }
+                    .disabled(store.isDaemonActionInFlight)
+                    .opacity(store.isDaemonActionInFlight ? 0.55 : 1.0)
+
+                    VigilActionButton(
+                        title: "刷新状态",
+                        icon: "arrow.clockwise",
+                        tone: .neutral
+                    ) {
+                        store.refreshDaemonLifecycle()
+                    }
+                    .disabled(store.isDaemonActionInFlight)
+                    .opacity(store.isDaemonActionInFlight ? 0.55 : 1.0)
+                }
+                .layoutPriority(1)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 13)
+
+            VigilSettingsDivider()
+
+            VigilSettingsRow(
+                title: "开机自启与崩溃保活（LaunchAgent）",
+                description: "随 macOS 登录自动启动并在异常退出后 3 秒内自动拉起"
+            ) {
+                Toggle(
+                    "开机自启与崩溃保活（LaunchAgent）",
+                    isOn: Binding(
+                        get: { store.daemonProbe.launchAgentInstalled },
+                        set: { next in
+                            store.setLaunchAgentEnabled(next)
+                        }
+                    )
+                )
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .disabled(!store.daemonProbe.canManageLocally || store.isDaemonActionInFlight)
+            }
+
+            if let notice = store.lastDaemonActionNotice?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !notice.isEmpty {
+                VigilSettingsDivider()
+
+                Text(notice)
+                    .font(.system(size: 10, weight: .regular))
+                    .foregroundStyle(Color.white.opacity(0.68))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .onAppear {
+            store.refreshDaemonLifecycle()
+        }
+    }
+}
+
+private struct ApprovalAuditSettingsSection: View {
+    let store: PulseStore
+
+    var body: some View {
+        let audit = store.approvalAudit
+        let recentRecords = Array(audit.records.prefix(15))
+
+        VigilSettingsSection("审批决策与审计") {
+            if let notice = store.lastApprovalRuleNotice?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !notice.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(PulsePalette.emerald)
+                    Text(notice)
+                        .font(.system(size: 12, weight: .regular))
+                        .foregroundStyle(Color.white.opacity(0.84))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 11)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                VigilSettingsDivider()
+            }
+
+            if !audit.activeRules.isEmpty {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: 8) {
+                        Text("本会话已记住的同类放行")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(VigilSettingsTheme.sectionTitle)
+                        Spacer(minLength: 8)
+                        Button {
+                            store.clearAllAlwaysAllowRules()
+                        } label: {
+                            Text("全部清空")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(PulsePalette.coral.opacity(0.92))
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .focusable(false)
+                        .focusEffectDisabled()
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+                    .padding(.bottom, 8)
+
+                    ForEach(Array(audit.activeRules.enumerated()), id: \.element.id) { index, rule in
+                        if index > 0 {
+                            VigilSettingsDivider()
+                        }
+                        HStack(spacing: 8) {
+                            Text(rule.displayLabel)
+                                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                .foregroundStyle(VigilSettingsTheme.rowTitle)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+
+                            Text("· \(rule.projectName) · 自动放行 \(rule.hitCount) 次")
+                                .font(.system(size: 11.5, weight: .regular))
+                                .foregroundStyle(VigilSettingsTheme.rowDescription)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+
+                            Spacer(minLength: 8)
+
+                            Button {
+                                store.revokeAlwaysAllowRule(sessionId: rule.sessionId, ruleKey: rule.ruleKey)
+                            } label: {
+                                Text("撤销")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(PulsePalette.sky.opacity(0.92))
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .focusable(false)
+                            .focusEffectDisabled()
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 9)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+
+                VigilSettingsDivider()
+            }
+
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 8) {
+                    Text("近期审批与拦截记录")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(VigilSettingsTheme.sectionTitle)
+                    Spacer(minLength: 8)
+                    Button {
+                        store.refreshApprovalAudit()
+                    } label: {
+                        Text("刷新")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Color.white.opacity(0.68))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .focusEffectDisabled()
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 8)
+
+                if recentRecords.isEmpty {
+                    Text("暂无近期审批或拦截记录。后台触发权限确认或命中规则后会实时显示在这里。")
+                        .font(.system(size: 12, weight: .regular))
+                        .foregroundStyle(Color.white.opacity(0.50))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 13)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    ForEach(Array(recentRecords.enumerated()), id: \.element.id) { index, record in
+                        if index > 0 {
+                            VigilSettingsDivider()
+                        }
+                        VStack(alignment: .leading, spacing: 3.5) {
+                            HStack(spacing: 7) {
+                                Circle()
+                                    .fill(Self.outcomeColor(record.outcome))
+                                    .frame(width: 6, height: 6)
+
+                                Text(record.headline.isEmpty ? record.toolName : record.headline)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(VigilSettingsTheme.rowTitle)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+
+                                Spacer(minLength: 8)
+
+                                Text(Self.relativeTimeLabel(for: record.ts))
+                                    .font(.system(size: 11, weight: .regular))
+                                    .monospacedDigit()
+                                    .foregroundStyle(Color.white.opacity(0.46))
+                                    .lineLimit(1)
+                            }
+
+                            Text(Self.auditDetailLine(for: record))
+                                .font(.system(size: 10.5, weight: .regular, design: .monospaced))
+                                .foregroundStyle(Color.white.opacity(0.54))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            }
+        }
+        .onAppear {
+            store.refreshApprovalAudit()
+        }
+    }
+
+    private static func outcomeColor(_ outcome: ApprovalAuditOutcome) -> Color {
+        switch outcome {
+        case .allow:
+            return PulsePalette.emerald
+        case .alwaysAllow, .autoAllow:
+            return PulsePalette.sky
+        case .deny, .denyAndRule, .policyBlock:
+            return PulsePalette.coral
+        case .policyConfirm:
+            return PulsePalette.amber
+        case .fallbackNative, .timeout:
+            return Color.white.opacity(0.38)
+        }
+    }
+
+    private static func auditDetailLine(for record: ApprovalAuditRecord) -> String {
+        var parts = [record.outcome.label]
+        let project = record.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !project.isEmpty {
+            parts.append(project)
+        }
+        if let matched = record.matchedPattern?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !matched.isEmpty {
+            parts.append(matched)
+        } else if let rawCommand = record.command?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawCommand.isEmpty {
+            let singleLine = rawCommand
+                .components(separatedBy: .whitespacesAndNewlines)
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+            let clipped = singleLine.count > 60 ? String(singleLine.prefix(60)) + "…" : singleLine
+            parts.append(clipped)
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private static func relativeTimeLabel(for rawTs: Double, now: Date = Date()) -> String {
+        guard rawTs > 0, rawTs.isFinite else { return "" }
+        let tsMs = rawTs < 100_000_000_000 ? rawTs * 1000 : rawTs
+        let deltaSeconds = max(0, Int((now.timeIntervalSince1970 * 1000 - tsMs) / 1000))
+        if deltaSeconds < 60 { return "刚刚" }
+        if deltaSeconds < 3600 { return "\(deltaSeconds / 60) 分钟前" }
+        if deltaSeconds < 86400 { return "\(deltaSeconds / 3600) 小时前" }
+        return "\(deltaSeconds / 86400) 天前"
     }
 }
 
@@ -1775,6 +2085,7 @@ private struct DataSourcesSettingsTab: View {
         let totalActions = resolvedPairs.reduce(0) { $0 + $1.1.totalActions }
         let supportedHooks = sources.filter(\.hookSupported).count
         let installedHooks = sources.filter { $0.hookSupported && $0.hookInstalled }.count
+        let missingHooks = PulseStore.missingHookAgentSources(in: sources)
         let barShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
 
         return HStack(alignment: .center, spacing: 16) {
@@ -1844,7 +2155,7 @@ private struct DataSourcesSettingsTab: View {
                     )
                 }
 
-                HStack(spacing: 6) {
+                HStack(alignment: .center, spacing: 6) {
                     Text("累计 \(totalTurns) 轮")
                         .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                         .foregroundStyle(Color.white.opacity(0.62))
@@ -1855,7 +2166,42 @@ private struct DataSourcesSettingsTab: View {
                             .foregroundStyle(Color.white.opacity(0.44))
                             .lineLimit(1)
                     }
-                    Spacer(minLength: 0)
+                    Spacer(minLength: 6)
+                    if !missingHooks.isEmpty {
+                        Button {
+                            store.installMissingAgentHooks()
+                        } label: {
+                            HStack(alignment: .center, spacing: 4) {
+                                Image(systemName: store.isBatchHookInstallInFlight ? "arrow.triangle.2.circlepath" : "link.badge.plus")
+                                    .font(.system(size: 9, weight: .semibold))
+                                Text(store.isBatchHookInstallInFlight ? "安装中…" : "一键补齐 Hook (\(missingHooks.count))")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(store.isBatchHookInstallInFlight ? Color.white.opacity(0.65) : PulsePalette.sky)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(PulsePalette.sky.opacity(store.isBatchHookInstallInFlight ? 0.08 : 0.14))
+                                    .overlay(
+                                        Capsule(style: .continuous)
+                                            .stroke(PulsePalette.sky.opacity(0.28), lineWidth: 0.75)
+                                    )
+                            )
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .buttonStyle(.plain)
+                        .focusable(false)
+                        .focusEffectDisabled()
+                        .disabled(store.isBatchHookInstallInFlight)
+                    } else if supportedHooks > 0 && installedHooks == supportedHooks {
+                        Text("Hook 全部就绪")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(PulsePalette.emerald.opacity(0.8))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

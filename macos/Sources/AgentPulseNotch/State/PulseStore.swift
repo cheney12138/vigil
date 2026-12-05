@@ -92,6 +92,12 @@ public final class PulseStore {
         public let completedCount: Int
         public let remainingBusyCount: Int
         public let tone: CompletionPeekTone
+        public let followUpPrompt: String?
+        public let hasCodeChanges: Bool
+        public let cwd: String
+        public let sessionId: String
+        public let projectName: String
+        public let terminal: TerminalRoutingHint?
 
         public init(
             id: String,
@@ -102,7 +108,13 @@ public final class PulseStore {
             subtitle: String,
             completedCount: Int,
             remainingBusyCount: Int,
-            tone: CompletionPeekTone
+            tone: CompletionPeekTone,
+            followUpPrompt: String? = nil,
+            hasCodeChanges: Bool = false,
+            cwd: String = "",
+            sessionId: String = "",
+            projectName: String = "",
+            terminal: TerminalRoutingHint? = nil
         ) {
             self.id = id
             self.workspaceId = workspaceId
@@ -113,6 +125,12 @@ public final class PulseStore {
             self.completedCount = completedCount
             self.remainingBusyCount = remainingBusyCount
             self.tone = tone
+            self.followUpPrompt = followUpPrompt
+            self.hasCodeChanges = hasCodeChanges
+            self.cwd = cwd
+            self.sessionId = sessionId
+            self.projectName = projectName
+            self.terminal = terminal
         }
     }
 
@@ -300,6 +318,23 @@ public final class PulseStore {
     public var lastLlmTestResult: LlmConnectivityTestResult?
     public var testingLlmTargetKey: String?
 
+    /// 审批决策简报审计与会话同类放行规则。
+    public private(set) var approvalAudit: ApprovalAuditSnapshot = .empty
+    public private(set) var lastApprovalRuleNotice: String?
+
+    /// 本地 Daemon 生命周期探测与批量 Hook 安装状态。
+    public private(set) var daemonProbe: DaemonInstallationProbe = DaemonInstallationProbe(
+        nodePath: nil,
+        cliPath: nil,
+        workingDirectory: nil,
+        launchAgentPlistPath: DaemonLifecycleManager.defaultLaunchAgentPlistPath(),
+        launchAgentInstalled: false,
+        launchAgentLoaded: false
+    )
+    public private(set) var isDaemonActionInFlight: Bool = false
+    public private(set) var lastDaemonActionNotice: String? = nil
+    public private(set) var isBatchHookInstallInFlight: Bool = false
+
     // MARK: - Private wiring
 
     @ObservationIgnored private let client: PulseSocketClient
@@ -313,6 +348,9 @@ public final class PulseStore {
     @ObservationIgnored private var assetReviewTimeoutTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var managedArtifactsActionTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var managedArtifactsRefreshTimeoutTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingBatchHookInstallSourceIds: Set<String> = []
+    @ObservationIgnored private var batchHookInstallTimeoutTask: Task<Void, Never>?
+    @ObservationIgnored private var daemonProbeTask: Task<Void, Never>?
     @ObservationIgnored private var activeLlmSaveRequestId: String?
     @ObservationIgnored private var activeLlmTestRequestId: String?
     @ObservationIgnored private var llmSaveTimeoutTask: Task<Void, Never>?
@@ -366,6 +404,7 @@ public final class PulseStore {
     @ObservationIgnored private var seenCompletedSignatures: Set<String> = []
     @ObservationIgnored private var completionPeekGeneration = 0
     @ObservationIgnored private var completionPeekTask: Task<Void, Never>?
+    @ObservationIgnored private var isCompletionPeekHovered = false
     @ObservationIgnored private var hasSeededRedAlertWorkspaces = false
     @ObservationIgnored private var previousRedAlertWorkspaceIds: Set<String> = []
 
@@ -547,6 +586,9 @@ public final class PulseStore {
             }
         )
         syncAxApprovalBridgePolling()
+        if !Self.isRunningUnderXCTest {
+            refreshDaemonLifecycle()
+        }
     }
 
     internal func handleConnectionStatusChanged(_ connected: Bool) {
@@ -594,11 +636,16 @@ public final class PulseStore {
         dismissCompletionPeek()
         clearDaemonPendingInteractionsOnDisconnect()
         syncAxApprovalBridgePolling()
+        daemonProbeTask?.cancel()
+        daemonProbeTask = nil
     }
 
     /// Re-requests a full snapshot from the daemon (cheap reconciliation path).
     public func refreshSnapshot() {
         client.send(.getSnapshot)
+        if !Self.isRunningUnderXCTest {
+            refreshDaemonLifecycle()
+        }
     }
 
     /// Immediately recovers the daemon socket and prunes expired interactions on system/screen wake.
@@ -962,16 +1009,26 @@ public final class PulseStore {
         }
         let workspace = selectedWorkspace
         let agentType = workspace?.agentTypes.compactMap(nonEmptyTrimmed).first ?? "pi"
+        let previewSession = workspace.flatMap { ws in
+            rawSessions.first(where: { $0.sessionId == ws.primarySessionId })
+                ?? rawSessions.first(where: { !ws.cwd.isEmpty && $0.cwd == ws.cwd })
+        }
         let previewState = CompletionPeekState(
             id: "preview:\(UUID().uuidString)",
             workspaceId: workspace?.id ?? "",
             multicaIssueId: nil,
             agentType: agentType,
             title: workspace?.projectName ?? "Vigil 演练",
-            subtitle: "已完成 · 实测通过",
+            subtitle: "改 3 文件 +84 -19 · 校验通过",
             completedCount: 1,
             remainingBusyCount: currentRemainingBusyCount,
-            tone: .success
+            tone: .success,
+            followUpPrompt: nil,
+            hasCodeChanges: true,
+            cwd: workspace?.cwd ?? "",
+            sessionId: workspace?.primarySessionId ?? previewSession?.sessionId ?? "",
+            projectName: workspace?.projectName ?? "Vigil 演练",
+            terminal: previewSession?.terminal
         )
         presentCompletionPeek(previewState)
     }
@@ -1732,6 +1789,89 @@ public final class PulseStore {
         )
     }
 
+    // MARK: - 本地 Daemon 生命周期管理与批量 Hook 补齐
+
+    public static func missingHookAgentSources(in sources: [AgentSourceStatus]) -> [AgentSourceStatus] {
+        sources.filter { $0.detectedOnDisk && $0.hookSupported && !$0.hookInstalled }
+    }
+
+    public func refreshDaemonLifecycle() {
+        daemonProbeTask?.cancel()
+        daemonProbeTask = Task { @MainActor [weak self] in
+            let probed = await Task.detached(priority: .utility) {
+                DaemonLifecycleManager.probe()
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            self.daemonProbe = probed
+        }
+    }
+
+    public func startLocalDaemon() {
+        runDaemonLifecycleAction(reconnectOnSuccess: true) {
+            await DaemonLifecycleManager.startDaemon()
+        }
+    }
+
+    public func restartLocalDaemon() {
+        runDaemonLifecycleAction(reconnectOnSuccess: true) {
+            await DaemonLifecycleManager.restartDaemon()
+        }
+    }
+
+    public func setLaunchAgentEnabled(_ enabled: Bool) {
+        runDaemonLifecycleAction(reconnectOnSuccess: enabled) {
+            await DaemonLifecycleManager.setLaunchAgentEnabled(enabled)
+        }
+    }
+
+    private func runDaemonLifecycleAction(
+        reconnectOnSuccess: Bool,
+        operation: @escaping @Sendable () async -> DaemonActionResult
+    ) {
+        guard !isDaemonActionInFlight else { return }
+        isDaemonActionInFlight = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.isDaemonActionInFlight = false }
+            let result = await operation()
+            let refreshed = await Task.detached(priority: .utility) {
+                DaemonLifecycleManager.probe()
+            }.value
+            self.daemonProbe = refreshed
+            self.lastDaemonActionNotice = result.message
+            self.showToast(result.message)
+            if result.ok && reconnectOnSuccess {
+                self.client.reconnectOrPing()
+                self.refreshSnapshot()
+            }
+        }
+    }
+
+    public func installMissingAgentHooks() {
+        guard !isBatchHookInstallInFlight else { return }
+        let targets = Self.missingHookAgentSources(in: agentSources)
+        guard !targets.isEmpty else {
+            showToast("所有已检测 Agent 的 Hook 均已就绪 ✓")
+            return
+        }
+
+        isBatchHookInstallInFlight = true
+        pendingBatchHookInstallSourceIds = Set(targets.map(\.id))
+        batchHookInstallTimeoutTask?.cancel()
+        batchHookInstallTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.pendingBatchHookInstallSourceIds.removeAll()
+            self.isBatchHookInstallInFlight = false
+            self.batchHookInstallTimeoutTask = nil
+        }
+
+        showToast("正在为 \(targets.count) 个 Agent 安装 Hook…")
+        for source in targets {
+            toggleAgentSourceHook(sourceId: source.id, install: true)
+        }
+    }
+
     private func sendSourceControlToggle(
         sourceId: String,
         op: SourceControlOp,
@@ -1801,6 +1941,14 @@ public final class PulseStore {
             case .setMonitoring, .installHook, .uninstallHook:
                 inFlightSourceIds.remove(lastResult.sourceId)
                 inFlightSourceTimeoutTasks.removeValue(forKey: lastResult.sourceId)?.cancel()
+                if !pendingBatchHookInstallSourceIds.isEmpty {
+                    pendingBatchHookInstallSourceIds.remove(lastResult.sourceId)
+                    if pendingBatchHookInstallSourceIds.isEmpty {
+                        isBatchHookInstallInFlight = false
+                        batchHookInstallTimeoutTask?.cancel()
+                        batchHookInstallTimeoutTask = nil
+                    }
+                }
             case .setHarnessPlaybook:
                 clearInFlightPlaybooks(forSourceId: lastResult.sourceId)
                 if let message = lastResult.message, !message.isEmpty {
@@ -2311,6 +2459,11 @@ public final class PulseStore {
         inFlightManagedArtifactAction = nil
         managedArtifactsActionTimeoutTask?.cancel()
         managedArtifactsActionTimeoutTask = nil
+
+        isBatchHookInstallInFlight = false
+        pendingBatchHookInstallSourceIds.removeAll()
+        batchHookInstallTimeoutTask?.cancel()
+        batchHookInstallTimeoutTask = nil
     }
 
     private func clearInFlightPlaybooks(forSourceId sourceId: String? = nil) {
@@ -2328,6 +2481,30 @@ public final class PulseStore {
             }
             inFlightPlaybookTimeoutTasks.removeAll()
         }
+    }
+
+    public func clearAllAlwaysAllowRules() {
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "clear_all_always_allow_rules"]
+        )
+        client.sendRevokeAlwaysAllowRule(sessionId: nil, ruleKey: nil, clearAll: true)
+    }
+
+    public func refreshApprovalAudit() {
+        client.sendApprovalAuditRefresh()
+    }
+
+    public func revokeAlwaysAllowRule(sessionId: String, ruleKey: String) {
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "revoke_always_allow_rule",
+                "sessionId": sessionId,
+                "ruleKey": ruleKey,
+            ]
+        )
+        client.sendRevokeAlwaysAllowRule(sessionId: sessionId, ruleKey: ruleKey, clearAll: false)
     }
 
     // MARK: - v0.9 交互请求（权限确认 / 单选多选问答）
@@ -2835,7 +3012,7 @@ public final class PulseStore {
 
     public func handle(_ message: IpcServerMessage) {
         switch message {
-        case let .snapshot(incoming, incomingWorkspaces, usage, incomingInteractions, incomingNotch, incomingAgentSources, incomingHarnessWorkshop, incomingManagedArtifacts, _):
+        case let .snapshot(incoming, incomingWorkspaces, usage, incomingInteractions, incomingNotch, incomingAgentSources, incomingHarnessWorkshop, incomingManagedArtifacts, incomingApprovalAudit, _):
             applySnapshot(
                 sessions: incoming,
                 workspaces: incomingWorkspaces,
@@ -2844,7 +3021,8 @@ public final class PulseStore {
                 notch: incomingNotch,
                 agentSources: incomingAgentSources,
                 harnessWorkshop: incomingHarnessWorkshop,
-                managedArtifacts: incomingManagedArtifacts
+                managedArtifacts: incomingManagedArtifacts,
+                approvalAudit: incomingApprovalAudit
             )
 
         case let .sessionUpdate(session, incomingWorkspaces, usage, incomingNotch, _):
@@ -2946,6 +3124,10 @@ public final class PulseStore {
                 lastLlmTestResult = result
             }
 
+        case let .approvalAuditUpdate(audit, lastRuleNotice, _):
+            self.approvalAudit = audit
+            self.lastApprovalRuleNotice = lastRuleNotice
+
         case .ack, .pong:
             break
         }
@@ -2960,7 +3142,8 @@ public final class PulseStore {
         agentSources incomingAgentSources: [AgentSourceStatus]? = nil,
         harnessWorkshop incomingHarnessWorkshop: HarnessWorkshopSnapshot? = nil,
         managedArtifacts incomingManagedArtifacts: ManagedArtifactsSnapshot? = nil,
-        llmConfig incomingLlmConfig: LlmConfigSnapshot? = nil
+        llmConfig incomingLlmConfig: LlmConfigSnapshot? = nil,
+        approvalAudit incomingApprovalAudit: ApprovalAuditSnapshot? = nil
     ) {
         rawSessions = Self.sortedByRecency(incoming)
         if let incomingWorkspaces { rawWorkspaces = incomingWorkspaces }
@@ -2980,6 +3163,9 @@ public final class PulseStore {
         }
         if let incomingLlmConfig {
             llmConfig = incomingLlmConfig
+        }
+        if let incomingApprovalAudit {
+            approvalAudit = incomingApprovalAudit
         }
         // v0.9：daemon 主动下发待处理队列时以它为准（重连 / 重放后的唯一真源）；
         // 旧版 daemon 不发该字段 → 保留本地队列，只做一次过期清扫。
@@ -3586,11 +3772,36 @@ public final class PulseStore {
     // MARK: - 并行任务完成轻量微展（Completion Peek）
 
     public func dismissCompletionPeek() {
+        isCompletionPeekHovered = false
         guard completionPeek != nil || completionPeekTask != nil else { return }
         completionPeekGeneration += 1
         completionPeekTask?.cancel()
         completionPeekTask = nil
         completionPeek = nil
+    }
+
+    public func setCompletionPeekHovered(_ hovered: Bool) {
+        guard hovered != isCompletionPeekHovered else { return }
+        isCompletionPeekHovered = hovered
+        if hovered {
+            completionPeekGeneration += 1
+            completionPeekTask?.cancel()
+            completionPeekTask = nil
+        } else if completionPeek != nil {
+            completionPeekGeneration += 1
+            let generation = completionPeekGeneration
+            completionPeekTask?.cancel()
+            completionPeekTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                guard let self,
+                      !Task.isCancelled,
+                      self.completionPeekGeneration == generation,
+                      !self.isCompletionPeekHovered else {
+                    return
+                }
+                self.dismissCompletionPeek()
+            }
+        }
     }
 
     public func activateCompletionPeek() {
@@ -3608,6 +3819,33 @@ public final class PulseStore {
         setExpanded(true, autoFocusActiveWorkspace: false)
     }
 
+    public func jumpFromCompletionPeek() {
+        guard let peek = completionPeek else { return }
+        dismissCompletionPeek()
+        Task { @MainActor in
+            await HostWindowNavigator.navigateToSession(
+                agentType: peek.agentType,
+                sessionId: peek.sessionId,
+                cwd: peek.cwd,
+                projectName: peek.projectName,
+                terminal: peek.terminal
+            )
+        }
+    }
+
+    public func copyCompletionPeekFollowUp() {
+        guard let prompt = nonEmptyTrimmed(completionPeek?.followUpPrompt) else { return }
+        copyToClipboard(prompt, toast: "追问指令已复制 ✓")
+        dismissCompletionPeek()
+    }
+
+    public func acknowledgeCompletedWave() {
+        dismissCompletionPeek()
+        if !isPinned {
+            setExpanded(false)
+        }
+    }
+
     private func resetCompletionPeekTracking() {
         hasSeededRunningUnits = false
         observedRunningUnits.removeAll()
@@ -3622,6 +3860,12 @@ public final class PulseStore {
         let subtitle: String
         let tone: CompletionPeekTone
         let completedAt: Double
+        let followUpPrompt: String?
+        let hasCodeChanges: Bool
+        let cwd: String
+        let sessionId: String
+        let projectName: String
+        let terminal: TerminalRoutingHint?
     }
 
     private var currentRemainingBusyCount: Int {
@@ -3718,7 +3962,13 @@ public final class PulseStore {
                 subtitle: resolvedSubtitle,
                 completedCount: totalCompleted,
                 remainingBusyCount: remainingBusy,
-                tone: latest.tone
+                tone: latest.tone,
+                followUpPrompt: latest.followUpPrompt,
+                hasCodeChanges: latest.hasCodeChanges,
+                cwd: latest.cwd,
+                sessionId: latest.sessionId,
+                projectName: latest.projectName,
+                terminal: latest.terminal
             )
             presentCompletionPeek(nextState)
             playSoundIfAllowed(.completion)
@@ -3754,7 +4004,13 @@ public final class PulseStore {
                     subtitle: currentPeek.subtitle,
                     completedCount: currentPeek.completedCount,
                     remainingBusyCount: remainingBusy,
-                    tone: currentPeek.tone
+                    tone: currentPeek.tone,
+                    followUpPrompt: currentPeek.followUpPrompt,
+                    hasCodeChanges: currentPeek.hasCodeChanges,
+                    cwd: currentPeek.cwd,
+                    sessionId: currentPeek.sessionId,
+                    projectName: currentPeek.projectName,
+                    terminal: currentPeek.terminal
                 )
             }
         }
@@ -3953,24 +4209,30 @@ public final class PulseStore {
             return workspace.projectName
         }()
 
-        let (tone, subtitle): (CompletionPeekTone, String) = {
+        let tone: CompletionPeekTone = {
             if wave.deliveryReceipt?.isFailingExit == true
+                || wave.evidenceLevel == .failingLoop
                 || (wave.stopAttribution?.isLlmFault == true && wave.stopAttribution?.isRed == true) {
-                let label = nonEmptyTrimmed(wave.stopAttribution?.label) ?? "执行异常中止"
-                return (.failed, label)
+                return .failed
             }
-            if wave.stopAttribution?.kind == "user_aborted" {
-                return (.warn, "已中断")
+            if wave.stopAttribution?.kind == "user_aborted"
+                || wave.deliveryReceipt?.isUnverifiedMutation == true
+                || wave.deliveryReceipt?.hasUncoveredStacks == true
+                || wave.evidenceLevel == .unverifiedMutation
+                || wave.stopAttribution?.isLlmFault == true {
+                return .warn
             }
-            if wave.deliveryReceipt?.isUnverifiedMutation == true {
-                return (.warn, "已完成 · 未跑编译/测试")
-            }
-            if wave.deliveryReceipt?.isVerifiedPass == true {
-                return (.success, "已完成 · 实测通过")
-            }
-            let fileCount = wave.touchedFiles.count
-            return (.success, fileCount > 0 ? "已完成 · 改 \(fileCount) 文件" : "已完成")
+            return .success
         }()
+
+        let subtitle = CompletionPeekFormatter.formatSubtitle(wave: wave)
+        let needsAttention = tone != .success
+            || wave.deliveryReceipt?.isFailingExit == true
+            || wave.deliveryReceipt?.isUnverifiedMutation == true
+            || wave.deliveryReceipt?.hasUncoveredStacks == true
+        let followUpPrompt = needsAttention
+            ? nonEmptyTrimmed(wave.deliveryReceipt?.followUpPrompt)
+            : nil
 
         let agentType = nonEmptyTrimmed(wave.orchestratorAgentType)
             ?? wave.agentTypes.compactMap(nonEmptyTrimmed).first
@@ -3978,6 +4240,13 @@ public final class PulseStore {
             ?? "pi"
 
         let multicaIssueId = resolvedWaveMulticaIssueId(wave, in: workspace) ?? unit.multicaIssueId
+        let snapshotSessions = rawSessions
+        let candidateSessionIds = [wave.primarySessionId] + wave.workers.map(\.sessionId) + [workspace.primarySessionId]
+        let resolvedTerminal = candidateSessionIds.lazy
+            .filter { !$0.isEmpty }
+            .compactMap { id in snapshotSessions.first(where: { $0.sessionId == id })?.terminal }
+            .first
+            ?? snapshotSessions.first(where: { !workspace.cwd.isEmpty && $0.cwd == workspace.cwd && $0.terminal != nil })?.terminal
 
         return CompletionCandidate(
             signature: signature,
@@ -3987,11 +4256,18 @@ public final class PulseStore {
             title: title,
             subtitle: subtitle,
             tone: tone,
-            completedAt: wave.endedAt ?? wave.startedAt
+            completedAt: wave.endedAt ?? wave.startedAt,
+            followUpPrompt: followUpPrompt,
+            hasCodeChanges: !(wave.codeChanges ?? []).isEmpty,
+            cwd: workspace.cwd,
+            sessionId: wave.primarySessionId,
+            projectName: workspace.projectName,
+            terminal: resolvedTerminal
         )
     }
 
     private func presentCompletionPeek(_ state: CompletionPeekState) {
+        isCompletionPeekHovered = false
         completionPeekGeneration += 1
         let generation = completionPeekGeneration
         completionPeek = state
@@ -3999,7 +4275,12 @@ public final class PulseStore {
         let lingerSeconds = completionPeekDurationPreset.seconds
         completionPeekTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(lingerSeconds * 1_000_000_000))
-            guard let self, !Task.isCancelled, self.completionPeekGeneration == generation else { return }
+            guard let self,
+                  !Task.isCancelled,
+                  self.completionPeekGeneration == generation,
+                  !self.isCompletionPeekHovered else {
+                return
+            }
             self.dismissCompletionPeek()
         }
     }

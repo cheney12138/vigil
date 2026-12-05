@@ -84,6 +84,8 @@ struct WaveCard: View {
     /// 当前波次正在请求 DeepSeek AI 解读。
     @State private var isDiagnosingThisWave = false
     @State private var diagnosisResetTask: Task<Void, Never>?
+    /// 当前选中展开内联 Git Diff 的文件路径。
+    @State private var selectedDiffPath: String?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// 只保留真正的项目源码文件扩展名（把 /tmp 截图、临时日志这类噪音挡在卡片外）。
@@ -424,13 +426,14 @@ struct WaveCard: View {
                         }
                     }
                 )
-                .transition(.opacity.combined(with: .move(edge: .top)))
+                .transition(.opacity)
             }
 
             // Zone 2: 唯一重点结论 / 异常行动带（主操作焦点）
             deliveryReceiptStrip
             stopAttributionStrip
             unifiedRunningAlertPanel
+            budgetAlertStrip
             nativeWaitingUserStrip
             historicalTrapStrip
             finishedPolicyViolationsStrip
@@ -459,7 +462,13 @@ struct WaveCard: View {
                         isFocusCard: isFocusCard,
                         isWaveRunning: wave.isRunning,
                         overrideExpanded: $codeChangesOverride,
-                        showAll: $codeChangesShowAll
+                        showAll: $codeChangesShowAll,
+                        workspaceCwd: owningWorkspace?.cwd ?? "",
+                        selectedDiffPath: $selectedDiffPath,
+                        preferredAgentType: headerAgentType,
+                        onFileOpened: { fileName, appName in
+                            store.showToast("已在 \(appName) 打开 \(fileName)")
+                        }
                     )
                     WaveSubtasksSection(
                         wave: wave,
@@ -568,18 +577,54 @@ struct WaveCard: View {
 
     @ViewBuilder
     private var deliveryReceiptStrip: some View {
-        if activeDeliveryReceipt != nil || trimmedHandoffSummary != nil {
+        if !wave.isRunning && (activeDeliveryReceipt != nil || trimmedHandoffSummary != nil) {
+            let changes = sourceChanges
+            let totalAdded = changes.reduce(0) { $0 + max(0, $1.addedLines) }
+            let totalRemoved = changes.reduce(0) { $0 + max(0, $1.removedLines) }
+            let lineDelta: (added: Int, removed: Int)? = (totalAdded > 0 || totalRemoved > 0)
+                ? (totalAdded, totalRemoved)
+                : nil
+
             let isCleanPass = activeDeliveryReceipt?.isVerifiedPass == true
                 && activeDeliveryReceipt?.hasUncoveredStacks != true
+            let hasMutationsOrNeedsHandoff = !changes.isEmpty
+                || (activeDeliveryReceipt?.mutatedSourceFiles ?? 0) > 0
+                || activeDeliveryReceipt?.isUnverifiedMutation == true
+                || activeDeliveryReceipt?.isFailingExit == true
+                || activeDeliveryReceipt?.hasUncoveredStacks == true
+                || trimmedHandoffSummary != nil
+            let handoffBundle: String? = hasMutationsOrNeedsHandoff
+                ? CrossAgentHandoffBuilder.build(wave: wave, workspace: owningWorkspace)
+                : trimmedHandoffSummary
+
+            let toggleDiffAction: (() -> Void)? = changes.isEmpty ? nil : {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                    if selectedDiffPath != nil {
+                        selectedDiffPath = nil
+                    } else {
+                        codeChangesOverride = true
+                        selectedDiffPath = changes.first?.path
+                    }
+                }
+            }
+
+            let acknowledgeAction: (() -> Void)? = (isFocusCard && isCleanPass)
+                ? { store.acknowledgeCompletedWave() }
+                : nil
+
             DeliveryReceiptStrip(
                 receipt: activeDeliveryReceipt,
-                handoffSummary: isCleanPass ? nil : trimmedHandoffSummary,
+                handoffSummary: handoffBundle,
+                lineDelta: lineDelta,
+                isDiffActive: selectedDiffPath != nil,
+                onToggleDiff: toggleDiffAction,
                 onCopyFollowUp: { prompt in
                     store.copyToClipboard(prompt, toast: "追问指令已复制 ✓")
                 },
                 onCopyHandoff: { handoff in
-                    store.copyToClipboard(handoff, toast: "交付摘要已复制 ✓")
-                }
+                    store.copyToClipboard(handoff, toast: "交接包已复制 ✓")
+                },
+                onAcknowledge: acknowledgeAction
             )
         }
     }
@@ -635,6 +680,94 @@ struct WaveCard: View {
                     store.copyToClipboard(prompt, toast: toast)
                 }
             )
+        }
+    }
+
+    @ViewBuilder
+    private var budgetAlertStrip: some View {
+        if wave.isRunning,
+           let alert = wave.liveTelemetry?.budgetAlert {
+            let reason = alert.reason.trimmingCharacters(in: .whitespacesAndNewlines)
+            let suggestion = alert.suggestion.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !reason.isEmpty || !suggestion.isEmpty {
+                let hasUrgentRedPanel = unifiedRunningAlertEntries.contains(where: \.isRed)
+                let tint = alert.isRed ? PulsePalette.coral : PulsePalette.warn
+                let fillOpacity: Double = hasUrgentRedPanel
+                    ? 0.05
+                    : (alert.isRed ? 0.11 : 0.09)
+                let strokeOpacity: Double = hasUrgentRedPanel
+                    ? 0.14
+                    : (alert.isRed ? 0.22 : 0.18)
+
+                HStack(alignment: .center, spacing: 6) {
+                    Circle()
+                        .fill(tint)
+                        .frame(width: 6, height: 6)
+
+                    HStack(alignment: .center, spacing: 4) {
+                        if !reason.isEmpty {
+                            Text(reason)
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundStyle(PulsePalette.bodyText)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .layoutPriority(1)
+                        }
+
+                        if !suggestion.isEmpty {
+                            Text(reason.isEmpty ? suggestion : "· \(suggestion)")
+                                .font(.system(size: 9.5, weight: .regular))
+                                .foregroundStyle(PulsePalette.secondaryText)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                    }
+                    .help(suggestion.isEmpty ? reason : "\(reason)\n\(suggestion)")
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        let handoff = CrossAgentHandoffBuilder.buildStopLossHandoff(
+                            wave: wave,
+                            workspaceName: owningWorkspace?.projectName,
+                            workspaceCwd: owningWorkspace?.cwd
+                        )
+                        store.copyToClipboard(handoff, toast: "止损交接包已复制 ✓（可直接贴入新会话）")
+                    } label: {
+                        HStack(alignment: .center, spacing: 3) {
+                            Image(systemName: "doc.on.doc")
+                                .font(.system(size: 7.5, weight: .bold))
+                            Text("止损交接")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(tint)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(tint.opacity(alert.isRed ? 0.16 : 0.12))
+                        )
+                        .contentShape(Capsule(style: .continuous))
+                        .fixedSize()
+                    }
+                    .buttonStyle(TactileActionButtonStyle())
+                    .focusable(false)
+                    .focusEffectDisabled()
+                    .help("复制止损交接包，直接贴入新会话继续收尾")
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 36, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(tint.opacity(fillOpacity))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(tint.opacity(strokeOpacity), lineWidth: 1)
+                )
+            }
         }
     }
 
@@ -879,6 +1012,8 @@ struct WaveCard: View {
             statusChip
                 .layoutPriority(1)
 
+            liveTelemetryLabel
+
             if isDiagnosingThisWave {
                 Text("✨ 解读中…")
                     .font(.system(size: 9.5, weight: .medium))
@@ -1030,7 +1165,7 @@ struct WaveCard: View {
         let tint = statusTint
         let totalStartedAt = wave.startedAt > 0 ? wave.startedAt : liveStepStartedAt
 
-        return HStack(spacing: 5) {
+        return HStack(alignment: .center, spacing: 5) {
             Image(systemName: statusIcon)
                 .font(.system(size: 9, weight: .semibold))
                 .foregroundStyle(tint)
@@ -1063,6 +1198,31 @@ struct WaveCard: View {
             }
         }
         .fixedSize()
+    }
+
+    @ViewBuilder
+    private var liveTelemetryLabel: some View {
+        if let telemetry = wave.liveTelemetry,
+           let summary = WaveTelemetryFormatter.compactSummary(telemetry) {
+            let tint: Color = {
+                guard let alert = telemetry.budgetAlert else { return PulsePalette.tertiaryText }
+                return alert.isRed ? PulsePalette.coral : PulsePalette.warn
+            }()
+
+            HStack(alignment: .center, spacing: 5) {
+                Text("·")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(PulsePalette.tertiaryText)
+
+                Text(summary)
+                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(tint)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .help(WaveTelemetryFormatter.tooltipText(telemetry))
+        }
     }
 
     private func triggerWaveDiagnosis() {

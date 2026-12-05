@@ -41,8 +41,14 @@ struct CollapsedPillView: View {
         return logoIsProcessing ? PulsePalette.emerald : PulsePalette.tertiaryText
     }
 
+    private var hasActiveFileConflict: Bool {
+        guard store.isConnected else { return false }
+        return store.workspaces.contains(where: \.hasActiveFileConflict)
+    }
+
     private var isAlerting: Bool {
         guard store.isConnected else { return false }
+        if hasActiveFileConflict { return true }
         if !store.workspaces.isEmpty {
             let busyWorkspaces = store.workspaces.filter { $0.isBusy && $0.waves.contains(where: \.isRunning) }
             if !busyWorkspaces.isEmpty {
@@ -194,7 +200,11 @@ struct CollapsedPillView: View {
 
     @ViewBuilder
     private var rightStatusBadge: some View {
-        if workerCount > 1 {
+        if hasActiveFileConflict {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(PulsePalette.coral)
+        } else if workerCount > 1 {
             let badgeColor = isAlerting ? PulsePalette.coral : PulsePalette.sky
             Text("×\(workerCount)")
                 .font(.system(size: 9, weight: .bold, design: .rounded))

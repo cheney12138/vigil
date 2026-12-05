@@ -123,6 +123,8 @@ private struct InteractionCardBody: View {
     /// 折叠式拒绝理由输入（默认折叠，零平时占地）。
     @State private var showDenyReasonField = false
     @State private var denyReasonText = ""
+    @State private var isCommandExpanded = false
+    @State private var persistDenyRuleChecked = false
     @FocusState private var isDenyReasonFocused: Bool
     @AppStorage(VigilHotKeyPreferenceKeys.enabled) private var hotKeysEnabled = true
 
@@ -177,6 +179,13 @@ private struct InteractionCardBody: View {
                 .stroke(Color.white.opacity(0.14), lineWidth: 1)
         )
         .animation(.spring(response: 0.26, dampingFraction: 0.9), value: clampedQuestionIndex)
+        .onChange(of: request.requestId) { _, _ in
+            isCommandExpanded = false
+            persistDenyRuleChecked = false
+            showDenyReasonField = false
+            denyReasonText = ""
+            isDenyReasonFocused = false
+        }
     }
 
     // MARK: - ① 头部（26pt 静态 3D 手办 + 状态点 + 项目名 + 状态说明 + 翻页/倒计时/去原窗口）
@@ -276,6 +285,9 @@ private struct InteractionCardBody: View {
     // MARK: - ② 权限确认形态
 
     private var permissionHeadlineText: String {
+        if let briefHeadline = cleanText(request.brief?.headline) {
+            return briefHeadline
+        }
         if isNativeAxApproval,
            let rawTool = cleanText(request.toolName),
            rawTool.lowercased().hasPrefix("allow ") {
@@ -285,6 +297,52 @@ private struct InteractionCardBody: View {
             return "Agent 已完成规划，请确认是否执行"
         }
         return request.permissionHeadline
+    }
+
+    private func riskColor(for level: ApprovalRiskLevel) -> Color {
+        switch level {
+        case .high: return PulsePalette.coral
+        case .medium: return PulsePalette.amber
+        case .low: return PulsePalette.emerald
+        }
+    }
+
+    private func briefSubtitleAttributedString(_ brief: ApprovalDecisionBrief) -> (attributed: AttributedString, plain: String)? {
+        let factors = brief.factors.compactMap { cleanText($0) }
+        let targets = brief.targets.compactMap { cleanText($0) }
+        guard !factors.isEmpty || !targets.isEmpty else { return nil }
+
+        var result = AttributedString()
+        var plainParts: [String] = []
+        let mutedColor = Color.white.opacity(0.62)
+
+        func appendSeparator() {
+            guard !result.characters.isEmpty else { return }
+            var sep = AttributedString(" · ")
+            sep.font = .system(size: 10.5, weight: .regular)
+            sep.foregroundColor = mutedColor
+            result.append(sep)
+        }
+
+        for factor in factors {
+            appendSeparator()
+            var part = AttributedString(factor)
+            part.font = .system(size: 10.5, weight: .regular)
+            part.foregroundColor = mutedColor
+            result.append(part)
+            plainParts.append(factor)
+        }
+
+        for target in targets {
+            appendSeparator()
+            var part = AttributedString(target)
+            part.font = .system(size: 10.5, weight: .regular, design: .monospaced)
+            part.foregroundColor = mutedColor
+            result.append(part)
+            plainParts.append(target)
+        }
+
+        return (result, plainParts.joined(separator: " · "))
     }
 
     private var exitPlanDisplayContent: (plan: String?, supplementaryReason: String?) {
@@ -301,12 +359,33 @@ private struct InteractionCardBody: View {
 
     private var permissionSection: some View {
         VStack(alignment: .leading, spacing: 9) {
-            Text(permissionHeadlineText)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(PulsePalette.primaryText)
-                .lineSpacing(2)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .center, spacing: 6) {
+                    if let brief = request.brief {
+                        Circle()
+                            .fill(riskColor(for: brief.riskLevel))
+                            .frame(width: 6, height: 6)
+                    }
+
+                    headlineTextView
+                        .lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                if let brief = request.brief,
+                   let subtitle = briefSubtitleAttributedString(brief) {
+                    Text(subtitle.attributed)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(subtitle.plain)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+
+            if let conflicts = request.brief?.activeConflicts, !conflicts.isEmpty {
+                conflictWarningStrip(conflicts)
+            }
 
             if isExitPlanMode {
                 let content = exitPlanDisplayContent
@@ -333,8 +412,87 @@ private struct InteractionCardBody: View {
                 denyReasonInputRow
             }
 
+            if !isNativeAxApproval,
+               request.brief?.riskLevel == .high,
+               let suggestion = request.brief?.denyRuleSuggestion {
+                persistDenyRuleRow(suggestion)
+            }
+
             permissionButtons
         }
+    }
+
+    private var headlineTextView: Text {
+        var base = Text(permissionHeadlineText)
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(PulsePalette.primaryText)
+        if request.brief?.riskLevel == .high {
+            let badge = Text("  高危")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(PulsePalette.coral)
+            base = base + badge
+        }
+        return base
+    }
+
+    private func conflictWarningStrip(_ conflicts: [ApprovalFileConflictHint]) -> some View {
+        var seenAgents = Set<String>()
+        var agents: [String] = []
+        var seenFiles = Set<String>()
+        var fileNames: [String] = []
+
+        for conflict in conflicts {
+            for raw in conflict.conflictingAgents {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, seenAgents.insert(trimmed).inserted else { continue }
+                agents.append(trimmed)
+            }
+            let trimmedName = conflict.fileName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let fallback = conflict.filePath
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .split(separator: "/")
+                .last
+                .map(String.init) ?? ""
+            let resolved = trimmedName.isEmpty ? fallback : trimmedName
+            guard !resolved.isEmpty, seenFiles.insert(resolved).inserted else { continue }
+            fileNames.append(resolved)
+        }
+
+        let agentText = agents.isEmpty ? "其他 Agent" : agents.joined(separator: "、")
+        let visibleFiles = Array(fileNames.prefix(2))
+        let fileText: String = {
+            if fileNames.isEmpty { return "同一文件" }
+            if fileNames.count > 2 {
+                return "\(visibleFiles.joined(separator: ", ")) 等 \(fileNames.count) 个"
+            }
+            return visibleFiles.joined(separator: ", ")
+        }()
+        let message = "写冲突 · 与 \(agentText) 同时触及 \(fileText)"
+
+        return HStack(alignment: .center, spacing: 5) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(PulsePalette.coral)
+
+            Text(message)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(PulsePalette.coral)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(PulsePalette.coral.opacity(0.11))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .stroke(PulsePalette.coral.opacity(0.32), lineWidth: 0.75)
+        )
+        .help(message)
     }
 
     private func reasonRow(_ reason: String) -> some View {
@@ -402,74 +560,145 @@ private struct InteractionCardBody: View {
     }
 
     private var denyReasonInputRow: some View {
-        HStack(spacing: 6) {
-            TextField("可选：告诉 Agent 为什么拒绝或如何修改…", text: $denyReasonText)
-                .textFieldStyle(.plain)
-                .font(.system(size: 10.5))
-                .foregroundStyle(PulsePalette.primaryText)
-                .focused($isDenyReasonFocused)
-                .onSubmit {
-                    submitDeny()
-                }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5.5)
-                .frame(maxWidth: .infinity)
-                .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(Color.black.opacity(0.35))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .stroke(PulsePalette.coral.opacity(0.35), lineWidth: 1)
-                )
-
-            Button {
-                withAnimation(.spring(response: 0.2, dampingFraction: 0.9)) {
-                    showDenyReasonField = false
-                    denyReasonText = ""
-                    isDenyReasonFocused = false
-                }
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(PulsePalette.secondaryText)
-                    .frame(width: 22, height: 22)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                TextField("可选：告诉 Agent 为什么拒绝或如何修改…", text: $denyReasonText)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(PulsePalette.primaryText)
+                    .focused($isDenyReasonFocused)
+                    .onSubmit {
+                        submitDeny()
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5.5)
+                    .frame(maxWidth: .infinity)
                     .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(Color.white.opacity(0.05))
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(Color.black.opacity(0.35))
                     )
-                    .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .stroke(PulsePalette.coral.opacity(0.35), lineWidth: 1)
+                    )
+
+                Button {
+                    withAnimation(.spring(response: 0.2, dampingFraction: 0.9)) {
+                        showDenyReasonField = false
+                        denyReasonText = ""
+                        isDenyReasonFocused = false
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(PulsePalette.secondaryText)
+                        .frame(width: 22, height: 22)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color.white.opacity(0.05))
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .help("收起理由输入")
             }
-            .buttonStyle(.plain)
-            .help("收起理由输入")
+
+            if request.brief?.riskLevel != .high,
+               let suggestion = request.brief?.denyRuleSuggestion {
+                persistDenyRuleRow(suggestion)
+            }
         }
-        .transition(.opacity.combined(with: .move(edge: .top)))
+        .transition(.opacity)
     }
 
-    /// 深色等宽命令块：完整可选择文本，超过 130pt 内部滚动并显示滚动条。
+    private func persistDenyRuleRow(_ suggestion: ApprovalDenyRuleSuggestion) -> some View {
+        Button {
+            persistDenyRuleChecked.toggle()
+        } label: {
+            HStack(alignment: .center, spacing: 6) {
+                RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                    .fill(persistDenyRuleChecked ? PulsePalette.coral : Color.white.opacity(0.04))
+                    .frame(width: 13, height: 13)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                            .stroke(
+                                persistDenyRuleChecked ? PulsePalette.coral : PulsePalette.secondaryText.opacity(0.5),
+                                lineWidth: 1.2
+                            )
+                    )
+                    .overlay(
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 7.5, weight: .bold))
+                            .foregroundStyle(Color.black.opacity(0.88))
+                            .opacity(persistDenyRuleChecked ? 1 : 0)
+                    )
+
+                Text("拒绝并写入拦截底线（以后自动拦 \(suggestion.displayLabel)）")
+                    .font(.system(size: 10.5, weight: .regular))
+                    .foregroundStyle(persistDenyRuleChecked ? PulsePalette.primaryText : PulsePalette.secondaryText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(suggestion.reason)
+    }
+
+    /// 深色等宽命令块：完整可选择文本，支持风险子句智能高亮与低危长命令折叠。
     private var commandBlock: some View {
         let command = cleanText(request.command) ?? "（这条请求没有附带命令文本）"
+        let highlighted = Self.highlightedCommandAttributedString(command, brief: request.brief)
+        let lineCount = command.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count
+        let isLowRiskFoldable = request.brief?.riskLevel == .low && (lineCount > 3 || command.count > 220)
 
-        return ScrollView(.vertical, showsIndicators: true) {
-            Text(command)
-                .font(.system(size: 11, weight: .regular, design: .monospaced))
-                .lineSpacing(2)
-                .foregroundStyle(PulsePalette.primaryText)
-                .textSelection(.enabled)
-                .lineLimit(nil)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: true)
-                .background(
-                    GeometryReader { proxy in
-                        Color.clear.preference(key: InteractionCommandHeightKey.self, value: proxy.size.height)
+        return VStack(alignment: .leading, spacing: 5) {
+            if isLowRiskFoldable && !isCommandExpanded {
+                Text(highlighted)
+                    .lineSpacing(2)
+                    .textSelection(.enabled)
+                    .lineLimit(3)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                ScrollView(.vertical, showsIndicators: true) {
+                    Text(highlighted)
+                        .lineSpacing(2)
+                        .textSelection(.enabled)
+                        .lineLimit(nil)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .background(
+                            GeometryReader { proxy in
+                                Color.clear.preference(key: InteractionCommandHeightKey.self, value: proxy.size.height)
+                            }
+                        )
+                }
+                .frame(height: commandContentHeight > 0 ? min(commandContentHeight, Self.commandMaxHeight) : nil)
+                .frame(maxHeight: Self.commandMaxHeight)
+                .onPreferenceChange(InteractionCommandHeightKey.self) { height in
+                    guard height > 0, abs(height - commandContentHeight) >= 0.5 else { return }
+                    commandContentHeight = height
+                }
+            }
+
+            if isLowRiskFoldable {
+                HStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    Button {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            isCommandExpanded.toggle()
+                        }
+                    } label: {
+                        Text(isCommandExpanded ? "收起" : "展开完整命令")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(PulsePalette.secondaryText)
+                            .contentShape(Rectangle())
                     }
-                )
-        }
-        .frame(height: commandContentHeight > 0 ? min(commandContentHeight, Self.commandMaxHeight) : nil)
-        .frame(maxHeight: Self.commandMaxHeight)
-        .onPreferenceChange(InteractionCommandHeightKey.self) { height in
-            guard height > 0, abs(height - commandContentHeight) >= 0.5 else { return }
-            commandContentHeight = height
+                    .buttonStyle(.plain)
+                }
+            }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
@@ -484,13 +713,51 @@ private struct InteractionCardBody: View {
         )
     }
 
+    static func highlightedCommandAttributedString(
+        _ command: String,
+        brief: ApprovalDecisionBrief?
+    ) -> AttributedString {
+        var attributed = AttributedString(command)
+        attributed.font = .system(size: 11, weight: .regular, design: .monospaced)
+        attributed.foregroundColor = PulsePalette.primaryText
+
+        guard let brief, !brief.riskHighlights.isEmpty else {
+            return attributed
+        }
+
+        let highlightForeground = brief.riskLevel == .high ? PulsePalette.coral : PulsePalette.amber
+        let highlightBackground = brief.riskLevel == .high
+            ? PulsePalette.coral.opacity(0.18)
+            : PulsePalette.amber.opacity(0.16)
+
+        for rawSnippet in brief.riskHighlights {
+            let snippet = rawSnippet.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !snippet.isEmpty else { continue }
+            var searchStart = attributed.startIndex
+            while searchStart < attributed.endIndex,
+                  let range = attributed[searchStart..<attributed.endIndex].range(of: snippet) {
+                attributed[range].foregroundColor = highlightForeground
+                attributed[range].backgroundColor = highlightBackground
+                searchStart = range.upperBound
+            }
+        }
+        return attributed
+    }
+
     private func shortcutBadge(for action: VigilHotKeyAction) -> String? {
         guard hotKeysEnabled else { return nil }
         return VigilHotKeyDefaults.displayLabel(for: action)
     }
 
     private func submitDeny() {
-        respond(action: .deny, reason: cleanText(denyReasonText))
+        let suggestion = request.brief?.denyRuleSuggestion
+        let shouldPersist = !isNativeAxApproval && persistDenyRuleChecked && suggestion != nil
+        respond(
+            action: .deny,
+            reason: cleanText(denyReasonText),
+            persistDenyRule: shouldPersist ? true : nil,
+            denyRulePattern: shouldPersist ? suggestion?.regexPattern : nil
+        )
     }
 
     private var permissionButtons: some View {
@@ -572,14 +839,23 @@ private struct InteractionCardBody: View {
                     submitDeny()
                 }
 
-                if supportsAlwaysAllowHook {
+                if supportsAlwaysAllowHook && request.brief?.riskLevel != .high {
+                    let allowRawLabel = cleanText(request.brief?.allowPattern?.displayLabel)
+                    let allowButtonTitle: String = {
+                        guard let allowRawLabel else { return "始终允许" }
+                        let truncated = allowRawLabel.count > 20
+                            ? String(allowRawLabel.prefix(20)) + "…"
+                            : allowRawLabel
+                        return "放行 \(truncated)"
+                    }()
                     InteractionActionButton(
-                        title: "始终允许",
+                        title: allowButtonTitle,
                         tint: PulsePalette.sky,
                         style: .outline
                     ) {
                         respond(action: .alwaysAllow)
                     }
+                    .help(allowRawLabel.map { "本会话自动放行匹配 \($0) 的安全命令" } ?? "本会话始终允许同类安全请求")
                 }
 
                 InteractionActionButton(
@@ -850,9 +1126,20 @@ private struct InteractionCardBody: View {
         .buttonStyle(.plain)
     }
 
-    private func respond(action: InteractionAction, reason: String? = nil) {
+    private func respond(
+        action: InteractionAction,
+        reason: String? = nil,
+        persistDenyRule: Bool? = nil,
+        denyRulePattern: String? = nil
+    ) {
         store.respondToInteraction(
-            InteractionResponse(requestId: request.requestId, action: action, reason: reason)
+            InteractionResponse(
+                requestId: request.requestId,
+                action: action,
+                reason: reason,
+                persistDenyRule: persistDenyRule,
+                denyRulePattern: denyRulePattern
+            )
         )
     }
 

@@ -377,6 +377,94 @@ public struct DeliveryReceipt: Codable, Equatable, Sendable {
     public var hasUncoveredStacks: Bool { !(uncoveredStacks ?? []).isEmpty }
 }
 
+/// 运行期预算与上下文水位告警（0-Token 确定性护栏）。
+public struct WaveBudgetAlert: Codable, Equatable, Sendable {
+    public let severity: String // "amber" | "red"
+    public let reason: String
+    public let suggestion: String
+
+    public init(
+        severity: String = "amber",
+        reason: String,
+        suggestion: String
+    ) {
+        self.severity = severity
+        self.reason = reason
+        self.suggestion = suggestion
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case severity, reason, suggestion
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        severity = container.tolerant(String.self, forKey: .severity) ?? "amber"
+        reason = container.tolerant(String.self, forKey: .reason) ?? ""
+        suggestion = container.tolerant(String.self, forKey: .suggestion) ?? ""
+    }
+
+    public var isRed: Bool { severity == "red" }
+}
+
+/// 波次实时 Token 开销与上下文水位遥测。
+public struct WaveLiveTelemetry: Codable, Equatable, Sendable {
+    public let inputTokens: Int
+    public let outputTokens: Int
+    public let totalTokens: Int
+    public let llmCalls: Int
+    public let estimatedCostUsd: Double?
+    public let latestContextTokens: Int?
+    public let contextWindowTokens: Int?
+    public let contextFillRatio: Double?
+    public let model: String?
+    public let budgetAlert: WaveBudgetAlert?
+
+    public init(
+        inputTokens: Int = 0,
+        outputTokens: Int = 0,
+        totalTokens: Int = 0,
+        llmCalls: Int = 0,
+        estimatedCostUsd: Double? = nil,
+        latestContextTokens: Int? = nil,
+        contextWindowTokens: Int? = nil,
+        contextFillRatio: Double? = nil,
+        model: String? = nil,
+        budgetAlert: WaveBudgetAlert? = nil
+    ) {
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.totalTokens = totalTokens
+        self.llmCalls = llmCalls
+        self.estimatedCostUsd = estimatedCostUsd
+        self.latestContextTokens = latestContextTokens
+        self.contextWindowTokens = contextWindowTokens
+        self.contextFillRatio = contextFillRatio
+        self.model = model
+        self.budgetAlert = budgetAlert
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case inputTokens, outputTokens, totalTokens, llmCalls
+        case estimatedCostUsd, latestContextTokens, contextWindowTokens
+        case contextFillRatio, model, budgetAlert
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        inputTokens = container.tolerant(Int.self, forKey: .inputTokens) ?? 0
+        outputTokens = container.tolerant(Int.self, forKey: .outputTokens) ?? 0
+        totalTokens = container.tolerant(Int.self, forKey: .totalTokens) ?? 0
+        llmCalls = container.tolerant(Int.self, forKey: .llmCalls) ?? 0
+        estimatedCostUsd = container.tolerant(Double.self, forKey: .estimatedCostUsd)
+        latestContextTokens = container.tolerant(Int.self, forKey: .latestContextTokens)
+        contextWindowTokens = container.tolerant(Int.self, forKey: .contextWindowTokens)
+        contextFillRatio = container.tolerant(Double.self, forKey: .contextFillRatio)
+        model = container.tolerant(String.self, forKey: .model)
+        budgetAlert = container.tolerant(WaveBudgetAlert.self, forKey: .budgetAlert)
+    }
+}
+
 /// v1.4 声明式仓库规则 / 红线违约条目（0-Token 确定性事实）。
 public struct PolicyViolationItem: Codable, Equatable, Sendable, Identifiable {
     public let ruleId: String
@@ -1735,6 +1823,8 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
     /// - `false` / `nil`：仍是 0-Token 本地模式（旧版 daemon 完全不发该字段），
     ///   此时 `title` 往往只是复读用户提问，UI 绝不能据此声称「已解读」。
     public let hasAiNarrative: Bool?
+    /// 实时 Token 开销与上下文水位遥测。旧版 daemon 不发该字段 → nil。
+    public let liveTelemetry: WaveLiveTelemetry?
 
     private enum CodingKeys: String, CodingKey {
         case id, mode, title, summary, decisionNote, userPrompt, agentTypes, orchestratorAgentType
@@ -1746,7 +1836,7 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         case timeline, codeChanges, subagents, currentStepStartedAt, currentStepLabel
         case activeAlertBanner, liveProgressNote, planSteps, deliveryReceipt, activeGuardrail
         case fileConflicts, handoffSummary, policyViolations, historicalTrap, stopAttribution
-        case multicaIssue
+        case multicaIssue, liveTelemetry
     }
 
     public init(from decoder: Decoder) throws {
@@ -1804,6 +1894,7 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         // 0-Token 异常/静默停机归因，旧版 daemon 或正常完成不发 → nil。
         stopAttribution = container.tolerant(StopAttribution.self, forKey: .stopAttribution)
         multicaIssue = container.tolerant(MulticaIssueContext.self, forKey: .multicaIssue)
+        liveTelemetry = container.tolerant(WaveLiveTelemetry.self, forKey: .liveTelemetry)
     }
 
     /// 是否真的跑过并落地了 AI 解读（`nil` / `false` 都算没跑过）。
@@ -1942,7 +2033,8 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
             historicalTrap: historicalTrap,
             stopAttribution: stopAttribution,
             multicaIssue: multicaIssue,
-            hasAiNarrative: hasAiNarrative
+            hasAiNarrative: hasAiNarrative,
+            liveTelemetry: liveTelemetry
         )
     }
 
@@ -1992,7 +2084,8 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         historicalTrap: HistoricalTrapMatch?,
         stopAttribution: StopAttribution?,
         multicaIssue: MulticaIssueContext?,
-        hasAiNarrative: Bool?
+        hasAiNarrative: Bool?,
+        liveTelemetry: WaveLiveTelemetry? = nil
     ) {
         self.id = id
         self.mode = mode
@@ -2040,6 +2133,7 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         self.stopAttribution = stopAttribution
         self.multicaIssue = multicaIssue
         self.hasAiNarrative = hasAiNarrative
+        self.liveTelemetry = liveTelemetry
     }
 }
 
@@ -2225,6 +2319,11 @@ public struct WorkspaceSummary: Codable, Sendable, Identifiable, Equatable {
         }
         return false
     }
+
+    /// 工作区当前是否存在并发文件撞车（仅在工作区处于忙碌态时生效）。
+    public var hasActiveFileConflict: Bool {
+        isBusy && !(fileConflicts ?? []).isEmpty
+    }
 }
 
 // ============================================================================
@@ -2282,6 +2381,324 @@ public struct InteractionQuestionItem: Codable, Sendable, Equatable {
     }
 }
 
+// MARK: - Approval Decision Brief & Audit (0-Token 审批决策简报与审计)
+
+public enum ApprovalRiskLevel: String, Codable, Sendable, Equatable {
+    case low
+    case medium
+    case high
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = ApprovalRiskLevel(rawValue: raw) ?? .medium
+    }
+}
+
+public struct ApprovalAllowPattern: Codable, Sendable, Equatable {
+    public let pattern: String
+    public let displayLabel: String
+
+    private enum CodingKeys: String, CodingKey {
+        case pattern, displayLabel
+    }
+
+    public init(pattern: String, displayLabel: String) {
+        self.pattern = pattern
+        self.displayLabel = displayLabel
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        pattern = container.tolerant(String.self, forKey: .pattern) ?? ""
+        displayLabel = container.tolerant(String.self, forKey: .displayLabel) ?? ""
+    }
+}
+
+public struct ApprovalDenyRuleSuggestion: Codable, Sendable, Equatable {
+    public let regexPattern: String
+    public let displayLabel: String
+    public let reason: String
+
+    private enum CodingKeys: String, CodingKey {
+        case regexPattern, displayLabel, reason
+    }
+
+    public init(regexPattern: String, displayLabel: String, reason: String) {
+        self.regexPattern = regexPattern
+        self.displayLabel = displayLabel
+        self.reason = reason
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        regexPattern = container.tolerant(String.self, forKey: .regexPattern) ?? ""
+        displayLabel = container.tolerant(String.self, forKey: .displayLabel) ?? ""
+        reason = container.tolerant(String.self, forKey: .reason) ?? ""
+    }
+}
+
+public struct ApprovalFileConflictHint: Codable, Equatable, Sendable, Hashable {
+    public let filePath: String
+    public let fileName: String
+    public let conflictingAgents: [String]
+
+    private enum CodingKeys: String, CodingKey {
+        case filePath, fileName, conflictingAgents
+    }
+
+    public init(
+        filePath: String,
+        fileName: String,
+        conflictingAgents: [String] = []
+    ) {
+        self.filePath = filePath
+        self.fileName = fileName
+        self.conflictingAgents = conflictingAgents
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedPath = container.tolerant(String.self, forKey: .filePath) ?? ""
+        filePath = decodedPath
+        let decodedName = container.tolerant(String.self, forKey: .fileName)
+        if let decodedName, !decodedName.isEmpty {
+            fileName = decodedName
+        } else {
+            fileName = decodedPath.split(separator: "/").last.map(String.init) ?? decodedPath
+        }
+        conflictingAgents = container.tolerant([String].self, forKey: .conflictingAgents) ?? []
+    }
+}
+
+public struct ApprovalDecisionBrief: Codable, Sendable, Equatable {
+    public let riskLevel: ApprovalRiskLevel
+    public let headline: String
+    public let factors: [String]
+    public let targets: [String]
+    public let riskHighlights: [String]
+    public let allowPattern: ApprovalAllowPattern?
+    public let denyRuleSuggestion: ApprovalDenyRuleSuggestion?
+    public let activeConflicts: [ApprovalFileConflictHint]?
+
+    private enum CodingKeys: String, CodingKey {
+        case riskLevel, headline, factors, targets, riskHighlights, allowPattern, denyRuleSuggestion
+        case activeConflicts
+    }
+
+    public init(
+        riskLevel: ApprovalRiskLevel = .medium,
+        headline: String,
+        factors: [String] = [],
+        targets: [String] = [],
+        riskHighlights: [String] = [],
+        allowPattern: ApprovalAllowPattern? = nil,
+        denyRuleSuggestion: ApprovalDenyRuleSuggestion? = nil,
+        activeConflicts: [ApprovalFileConflictHint]? = nil
+    ) {
+        self.riskLevel = riskLevel
+        self.headline = headline
+        self.factors = factors
+        self.targets = targets
+        self.riskHighlights = riskHighlights
+        self.allowPattern = allowPattern
+        self.denyRuleSuggestion = denyRuleSuggestion
+        self.activeConflicts = activeConflicts
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        riskLevel = container.tolerant(ApprovalRiskLevel.self, forKey: .riskLevel) ?? .medium
+        headline = container.tolerant(String.self, forKey: .headline) ?? ""
+        factors = container.tolerant([String].self, forKey: .factors) ?? []
+        targets = container.tolerant([String].self, forKey: .targets) ?? []
+        riskHighlights = container.tolerant([String].self, forKey: .riskHighlights) ?? []
+        allowPattern = container.tolerant(ApprovalAllowPattern.self, forKey: .allowPattern)
+        denyRuleSuggestion = container.tolerant(ApprovalDenyRuleSuggestion.self, forKey: .denyRuleSuggestion)
+        activeConflicts = container.tolerant([ApprovalFileConflictHint].self, forKey: .activeConflicts)
+    }
+}
+
+public enum ApprovalAuditOutcome: String, Codable, Sendable, Equatable {
+    case allow
+    case alwaysAllow = "always_allow"
+    case autoAllow = "auto_allow"
+    case deny
+    case denyAndRule = "deny_and_rule"
+    case policyBlock = "policy_block"
+    case policyConfirm = "policy_confirm"
+    case fallbackNative = "fallback_native"
+    case timeout
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = ApprovalAuditOutcome(rawValue: raw) ?? .fallbackNative
+    }
+
+    public var label: String {
+        switch self {
+        case .allow: return "允许"
+        case .alwaysAllow: return "始终允许"
+        case .autoAllow: return "自动放行"
+        case .deny: return "拒绝"
+        case .denyAndRule: return "拒绝并建规"
+        case .policyBlock: return "底线拦截"
+        case .policyConfirm: return "高危确认"
+        case .fallbackNative: return "回原窗口"
+        case .timeout: return "超时"
+        }
+    }
+}
+
+public struct ApprovalAuditRecord: Codable, Sendable, Identifiable, Equatable {
+    public let id: String
+    public let ts: Double
+    public let agentType: String
+    public let projectName: String
+    public let cwd: String
+    public let toolName: String
+    public let command: String?
+    public let headline: String
+    public let riskLevel: ApprovalRiskLevel
+    public let outcome: ApprovalAuditOutcome
+    public let matchedPattern: String?
+    public let ruleId: String?
+    public let reason: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, ts, agentType, projectName, cwd, toolName, command
+        case headline, riskLevel, outcome, matchedPattern, ruleId, reason
+    }
+
+    public init(
+        id: String,
+        ts: Double,
+        agentType: String,
+        projectName: String,
+        cwd: String,
+        toolName: String,
+        command: String? = nil,
+        headline: String,
+        riskLevel: ApprovalRiskLevel = .medium,
+        outcome: ApprovalAuditOutcome,
+        matchedPattern: String? = nil,
+        ruleId: String? = nil,
+        reason: String? = nil
+    ) {
+        self.id = id
+        self.ts = ts
+        self.agentType = agentType
+        self.projectName = projectName
+        self.cwd = cwd
+        self.toolName = toolName
+        self.command = command
+        self.headline = headline
+        self.riskLevel = riskLevel
+        self.outcome = outcome
+        self.matchedPattern = matchedPattern
+        self.ruleId = ruleId
+        self.reason = reason
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = container.tolerant(String.self, forKey: .id) ?? UUID().uuidString
+        ts = container.tolerant(Double.self, forKey: .ts) ?? 0
+        agentType = container.tolerant(String.self, forKey: .agentType) ?? ""
+        projectName = container.tolerant(String.self, forKey: .projectName) ?? ""
+        cwd = container.tolerant(String.self, forKey: .cwd) ?? ""
+        toolName = container.tolerant(String.self, forKey: .toolName) ?? ""
+        command = container.tolerant(String.self, forKey: .command)
+        headline = container.tolerant(String.self, forKey: .headline) ?? ""
+        riskLevel = container.tolerant(ApprovalRiskLevel.self, forKey: .riskLevel) ?? .medium
+        outcome = container.tolerant(ApprovalAuditOutcome.self, forKey: .outcome) ?? .fallbackNative
+        matchedPattern = container.tolerant(String.self, forKey: .matchedPattern)
+        ruleId = container.tolerant(String.self, forKey: .ruleId)
+        reason = container.tolerant(String.self, forKey: .reason)
+    }
+}
+
+public struct SessionAlwaysAllowRuleSummary: Codable, Sendable, Identifiable, Equatable {
+    public var id: String { "\(sessionId)::\(ruleKey)" }
+
+    public let ruleKey: String
+    public let sessionId: String
+    public let agentType: String
+    public let projectName: String
+    public let toolName: String
+    public let pattern: String
+    public let displayLabel: String
+    public let hitCount: Int
+    public let createdAt: Double
+
+    private enum CodingKeys: String, CodingKey {
+        case ruleKey, sessionId, agentType, projectName, toolName, pattern, displayLabel, hitCount, createdAt
+    }
+
+    public init(
+        ruleKey: String,
+        sessionId: String,
+        agentType: String,
+        projectName: String,
+        toolName: String,
+        pattern: String,
+        displayLabel: String,
+        hitCount: Int = 0,
+        createdAt: Double = 0
+    ) {
+        self.ruleKey = ruleKey
+        self.sessionId = sessionId
+        self.agentType = agentType
+        self.projectName = projectName
+        self.toolName = toolName
+        self.pattern = pattern
+        self.displayLabel = displayLabel
+        self.hitCount = hitCount
+        self.createdAt = createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        ruleKey = container.tolerant(String.self, forKey: .ruleKey) ?? ""
+        sessionId = container.tolerant(String.self, forKey: .sessionId) ?? ""
+        agentType = container.tolerant(String.self, forKey: .agentType) ?? ""
+        projectName = container.tolerant(String.self, forKey: .projectName) ?? ""
+        toolName = container.tolerant(String.self, forKey: .toolName) ?? ""
+        pattern = container.tolerant(String.self, forKey: .pattern) ?? ""
+        displayLabel = container.tolerant(String.self, forKey: .displayLabel) ?? ""
+        hitCount = container.tolerant(Int.self, forKey: .hitCount) ?? 0
+        createdAt = container.tolerant(Double.self, forKey: .createdAt) ?? 0
+    }
+}
+
+public struct ApprovalAuditSnapshot: Codable, Sendable, Equatable {
+    public let records: [ApprovalAuditRecord]
+    public let activeRules: [SessionAlwaysAllowRuleSummary]
+    public let ts: Double
+
+    public static let empty = ApprovalAuditSnapshot(records: [], activeRules: [], ts: 0)
+
+    private enum CodingKeys: String, CodingKey {
+        case records, activeRules, ts
+    }
+
+    public init(
+        records: [ApprovalAuditRecord] = [],
+        activeRules: [SessionAlwaysAllowRuleSummary] = [],
+        ts: Double = 0
+    ) {
+        self.records = records
+        self.activeRules = activeRules
+        self.ts = ts
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        records = container.tolerant([ApprovalAuditRecord].self, forKey: .records) ?? []
+        activeRules = container.tolerant([SessionAlwaysAllowRuleSummary].self, forKey: .activeRules) ?? []
+        ts = container.tolerant(Double.self, forKey: .ts) ?? 0
+    }
+}
+
 /// 一条待用户处理的交互请求（权限确认 / 问答）。
 public struct InteractionRequest: Codable, Sendable, Identifiable, Equatable {
     public var id: String { requestId }
@@ -2301,10 +2718,12 @@ public struct InteractionRequest: Codable, Sendable, Identifiable, Equatable {
     public let terminal: TerminalRoutingHint?
     /// `kind == .question` 时有值：一道或多道题。
     public let questions: [InteractionQuestionItem]?
+    /// v1.5：0-Token 审批决策简报（旧版 daemon 不发 → nil）。
+    public let brief: ApprovalDecisionBrief?
 
     private enum CodingKeys: String, CodingKey {
         case requestId, kind, agentType, sessionId, cwd, projectName, toolName
-        case createdAt, expiresAt, command, reason, terminal, questions
+        case createdAt, expiresAt, command, reason, terminal, questions, brief
     }
 
     public init(
@@ -2320,7 +2739,8 @@ public struct InteractionRequest: Codable, Sendable, Identifiable, Equatable {
         command: String? = nil,
         reason: String? = nil,
         terminal: TerminalRoutingHint? = nil,
-        questions: [InteractionQuestionItem]? = nil
+        questions: [InteractionQuestionItem]? = nil,
+        brief: ApprovalDecisionBrief? = nil
     ) {
         self.requestId = requestId
         self.kind = kind
@@ -2335,6 +2755,7 @@ public struct InteractionRequest: Codable, Sendable, Identifiable, Equatable {
         self.reason = reason
         self.terminal = terminal
         self.questions = questions
+        self.brief = brief
     }
 
     public init(from decoder: Decoder) throws {
@@ -2352,6 +2773,7 @@ public struct InteractionRequest: Codable, Sendable, Identifiable, Equatable {
         reason = container.tolerant(String.self, forKey: .reason)
         terminal = container.tolerant(TerminalRoutingHint.self, forKey: .terminal)
         questions = container.tolerant([InteractionQuestionItem].self, forKey: .questions)
+        brief = container.tolerant(ApprovalDecisionBrief.self, forKey: .brief)
     }
 
     /// 协议里其余时间戳都是毫秒；这里再兼容一次秒级（小于 1e11 视为秒），
@@ -2457,21 +2879,27 @@ public struct InteractionResponse: Codable, Sendable, Equatable {
     public let action: InteractionAction
     public let reason: String?
     public let answers: [InteractionAnswer]?
+    public let persistDenyRule: Bool?
+    public let denyRulePattern: String?
 
     private enum CodingKeys: String, CodingKey {
-        case requestId, action, reason, answers
+        case requestId, action, reason, answers, persistDenyRule, denyRulePattern
     }
 
     public init(
         requestId: String,
         action: InteractionAction,
         reason: String? = nil,
-        answers: [InteractionAnswer]? = nil
+        answers: [InteractionAnswer]? = nil,
+        persistDenyRule: Bool? = nil,
+        denyRulePattern: String? = nil
     ) {
         self.requestId = requestId
         self.action = action
         self.reason = reason
         self.answers = answers
+        self.persistDenyRule = persistDenyRule
+        self.denyRulePattern = denyRulePattern
     }
 
     public init(from decoder: Decoder) throws {
@@ -2480,6 +2908,8 @@ public struct InteractionResponse: Codable, Sendable, Equatable {
         action = container.tolerant(InteractionAction.self, forKey: .action) ?? .fallbackNative
         reason = container.tolerant(String.self, forKey: .reason)
         answers = container.tolerant([InteractionAnswer].self, forKey: .answers)
+        persistDenyRule = container.tolerant(Bool.self, forKey: .persistDenyRule)
+        denyRulePattern = container.tolerant(String.self, forKey: .denyRulePattern)
     }
 }
 
@@ -5510,6 +5940,7 @@ public enum IpcServerMessage: Sendable, Equatable {
         agentSources: [AgentSourceStatus]?,
         harnessWorkshop: HarnessWorkshopSnapshot?,
         managedArtifacts: ManagedArtifactsSnapshot?,
+        approvalAudit: ApprovalAuditSnapshot?,
         ts: Double
     )
     case sessionUpdate(
@@ -5572,6 +6003,8 @@ public enum IpcServerMessage: Sendable, Equatable {
     case llmConfigSaveResult(requestId: String, result: LlmConfigSaveResult, ts: Double)
     /// 模型连通性探测结果。
     case llmConfigTestResult(requestId: String, result: LlmConnectivityTestResult, ts: Double)
+    /// 审批决策审计记录与会话同类放行规则更新。
+    case approvalAuditUpdate(audit: ApprovalAuditSnapshot, lastRuleNotice: String?, ts: Double)
 }
 
 extension IpcServerMessage: Decodable {
@@ -5583,6 +6016,7 @@ extension IpcServerMessage: Decodable {
         case harnessWorkshop, workshop
         case managedArtifacts, snapshot, lastActionMessage, lastActionOk
         case llmConfig, result
+        case approvalAudit, audit, lastRuleNotice
     }
 
     public init(from decoder: Decoder) throws {
@@ -5601,6 +6035,7 @@ extension IpcServerMessage: Decodable {
             let agentSources = container.tolerant([AgentSourceStatus].self, forKey: .agentSources)
             let harnessWorkshop = container.tolerant(HarnessWorkshopSnapshot.self, forKey: .harnessWorkshop)
             let managedArtifacts = container.tolerant(ManagedArtifactsSnapshot.self, forKey: .managedArtifacts)
+            let approvalAudit = container.tolerant(ApprovalAuditSnapshot.self, forKey: .approvalAudit)
             self = .snapshot(
                 sessions: sessions,
                 workspaces: workspaces,
@@ -5610,6 +6045,7 @@ extension IpcServerMessage: Decodable {
                 agentSources: agentSources,
                 harnessWorkshop: harnessWorkshop,
                 managedArtifacts: managedArtifacts,
+                approvalAudit: approvalAudit,
                 ts: ts
             )
         case "session_update":
@@ -5713,6 +6149,10 @@ extension IpcServerMessage: Decodable {
             let result = container.tolerant(LlmConnectivityTestResult.self, forKey: .result)
                 ?? LlmConnectivityTestResult(ok: false, latencyMs: 0)
             self = .llmConfigTestResult(requestId: requestId, result: result, ts: ts)
+        case "approval_audit_update":
+            let audit = container.tolerant(ApprovalAuditSnapshot.self, forKey: .audit) ?? .empty
+            let lastRuleNotice = container.tolerant(String.self, forKey: .lastRuleNotice)
+            self = .approvalAuditUpdate(audit: audit, lastRuleNotice: lastRuleNotice, ts: ts)
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .type,
@@ -5769,6 +6209,10 @@ public enum IpcClientMessage: Sendable, Encodable {
     case llmConfigTest(requestId: String, target: [String: IpcJsonValue])
     /// 运行时护栏提醒与高危终端命令二次确认开关配置。
     case runtimeGuardrailConfig(enabled: Bool, dangerousCommandGuardEnabled: Bool? = nil)
+    /// 刷新审批决策审计记录与活跃会话同类放行规则。
+    case approvalAuditRefresh
+    /// 撤销单条或清空全部会话同类放行规则。
+    case revokeAlwaysAllowRule(sessionId: String?, ruleKey: String?, clearAll: Bool)
 
     private enum CodingKeys: String, CodingKey {
         case type, ts, sessionId, episodeId, turnId, response, decision, control, state, days, sync
@@ -5776,6 +6220,7 @@ public enum IpcClientMessage: Sendable, Encodable {
         case candidateId, force, instruction, currentTitle, currentDraft, currentExportKind
         case requestId, config, target
         case enabled, dangerousCommandGuardEnabled
+        case ruleKey, clearAll
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -5846,6 +6291,13 @@ public enum IpcClientMessage: Sendable, Encodable {
             try container.encode("runtime_guardrail_config", forKey: .type)
             try container.encode(enabled, forKey: .enabled)
             try container.encodeIfPresent(dangerousCommandGuardEnabled, forKey: .dangerousCommandGuardEnabled)
+        case .approvalAuditRefresh:
+            try container.encode("approval_audit_refresh", forKey: .type)
+        case let .revokeAlwaysAllowRule(sessionId, ruleKey, clearAll):
+            try container.encode("revoke_always_allow_rule", forKey: .type)
+            try container.encodeIfPresent(sessionId, forKey: .sessionId)
+            try container.encodeIfPresent(ruleKey, forKey: .ruleKey)
+            try container.encode(clearAll, forKey: .clearAll)
         }
     }
 }

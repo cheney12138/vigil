@@ -1,0 +1,1025 @@
+import AppKit
+import Foundation
+
+// ============================================================================
+// DeliveryHandoffEngine — 交付态 Diff 预览 / 5 秒微展条摘要 / 跨 Agent 交接包
+// ----------------------------------------------------------------------------
+// 全部保持 0-Token 确定性逻辑；FileDiffReader 严格校验 cwd 路径边界并在后台异步执行
+// 只读 git 命令（带 GIT_OPTIONAL_LOCKS=0 与 2.5s 超时保护），绝不阻塞主线程。
+// ============================================================================
+
+public enum GitDiffLineKind: String, Equatable, Sendable {
+    case meta     // @@ -10,4 +10,8 @@ ...
+    case added    // +...
+    case removed  // -...
+    case context  // 常规上下文行
+}
+
+public struct GitDiffLine: Identifiable, Equatable, Sendable {
+    public let id: Int
+    public let kind: GitDiffLineKind
+    public let text: String
+
+    public init(id: Int, kind: GitDiffLineKind, text: String) {
+        self.id = id
+        self.kind = kind
+        self.text = text
+    }
+}
+
+public struct FileDiffPreview: Equatable, Sendable {
+    public let relativePath: String
+    public let lines: [GitDiffLine]
+    public let addedCount: Int
+    public let removedCount: Int
+    public let isTruncated: Bool
+    public let isUntracked: Bool
+    public let emptyReason: String?
+
+    public init(
+        relativePath: String,
+        lines: [GitDiffLine],
+        addedCount: Int,
+        removedCount: Int,
+        isTruncated: Bool,
+        isUntracked: Bool,
+        emptyReason: String?
+    ) {
+        self.relativePath = relativePath
+        self.lines = lines
+        self.addedCount = addedCount
+        self.removedCount = removedCount
+        self.isTruncated = isTruncated
+        self.isUntracked = isUntracked
+        self.emptyReason = emptyReason
+    }
+}
+
+// MARK: - GitDiffParser
+
+public enum GitDiffParser {
+    private static let binaryEmptyReason = "二进制文件，点击右侧在编辑器中查看"
+    private static let noDiffEmptyReason = "当前工作区无未提交的 Git 差异（可能已提交或已还原）"
+
+    private static let metaPrefixes: [String] = [
+        "diff --git",
+        "index ",
+        "new file mode",
+        "deleted file mode",
+        "old mode",
+        "new mode",
+        "similarity index",
+        "rename from",
+        "rename to",
+    ]
+
+    public static func parse(
+        _ rawDiff: String,
+        relativePath: String,
+        maxLines: Int = 80
+    ) -> FileDiffPreview {
+        let normalized = rawDiff.replacingOccurrences(of: "\r\n", with: "\n")
+        let rawLines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let lineLimit = max(0, maxLines)
+
+        var parsedLines: [GitDiffLine] = []
+        var addedCount = 0
+        var removedCount = 0
+        var isTruncated = false
+        var sawBinaryMarker = false
+        var inHunk = false
+
+        for line in rawLines {
+            if line.isEmpty {
+                continue
+            }
+
+            if line.hasPrefix("diff --git") {
+                inHunk = false
+                continue
+            }
+
+            if line.hasPrefix("Binary files ") {
+                sawBinaryMarker = true
+                inHunk = false
+                continue
+            }
+
+            if metaPrefixes.contains(where: { line.hasPrefix($0) }) {
+                continue
+            }
+
+            if !inHunk && (line.hasPrefix("--- ") || line.hasPrefix("+++ ")) {
+                continue
+            }
+
+            if line.hasPrefix("\\ No newline at end of file") {
+                continue
+            }
+
+            let kind: GitDiffLineKind
+            if line.hasPrefix("@@") {
+                inHunk = true
+                kind = .meta
+            } else if line.hasPrefix("+") && (inHunk || !line.hasPrefix("+++")) {
+                kind = .added
+                addedCount += 1
+            } else if line.hasPrefix("-") && (inHunk || !line.hasPrefix("---")) {
+                kind = .removed
+                removedCount += 1
+            } else {
+                kind = .context
+            }
+
+            if parsedLines.count < lineLimit {
+                parsedLines.append(GitDiffLine(id: parsedLines.count, kind: kind, text: line))
+            } else {
+                isTruncated = true
+            }
+        }
+
+        let emptyReason: String?
+        if parsedLines.isEmpty {
+            emptyReason = sawBinaryMarker ? binaryEmptyReason : noDiffEmptyReason
+        } else {
+            emptyReason = nil
+        }
+
+        return FileDiffPreview(
+            relativePath: relativePath,
+            lines: parsedLines,
+            addedCount: addedCount,
+            removedCount: removedCount,
+            isTruncated: isTruncated,
+            isUntracked: false,
+            emptyReason: emptyReason
+        )
+    }
+}
+
+// MARK: - FileDiffReader
+
+public enum FileDiffReader {
+    private static let gitPath = "/usr/bin/git"
+    private static let gitTimeoutSeconds: TimeInterval = 2.5
+    private static let maxUntrackedBytes = 256 * 1024
+
+    public static func resolveSafeFileURL(
+        cwd: String,
+        filePath: String
+    ) -> (url: URL, relativePath: String)? {
+        let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedFilePath = filePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedCwd.isEmpty, !trimmedFilePath.isEmpty else {
+            return nil
+        }
+
+        let cwdURL = URL(fileURLWithPath: trimmedCwd, isDirectory: true).standardizedFileURL
+        let cwdPath = stripTrailingSlash(cwdURL.path)
+
+        let targetURL: URL
+        if trimmedFilePath.hasPrefix("/") {
+            targetURL = URL(fileURLWithPath: trimmedFilePath).standardizedFileURL
+        } else {
+            targetURL = cwdURL.appendingPathComponent(trimmedFilePath).standardizedFileURL
+        }
+        let targetPath = stripTrailingSlash(targetURL.path)
+
+        let lexicalInside = isPath(targetPath, insideOrEqualTo: cwdPath)
+
+        let cwdExists = FileManager.default.fileExists(atPath: cwdPath)
+        let targetExists = FileManager.default.fileExists(atPath: targetPath)
+
+        let resolvedCwdPath = stripTrailingSlash(cwdURL.resolvingSymlinksInPath().path)
+        let resolvedTargetPath = stripTrailingSlash(targetURL.resolvingSymlinksInPath().path)
+        let resolvedInside = isPath(resolvedTargetPath, insideOrEqualTo: resolvedCwdPath)
+
+        // 若目标在磁盘上真实存在，必须同时满足真实物理路径不越出 cwd 子树（防止符号链接逃逸）。
+        if targetExists && !resolvedInside {
+            return nil
+        }
+
+        if lexicalInside {
+            let relative = makeRelativePath(targetPath: targetPath, basePath: cwdPath)
+            return (targetURL, relative)
+        }
+
+        // 处理 macOS 常见别名场景（如 /var 与 /private/var）且 cwd 存在时。
+        if cwdExists && resolvedInside {
+            let relative = makeRelativePath(targetPath: resolvedTargetPath, basePath: resolvedCwdPath)
+            return (targetURL, relative)
+        }
+
+        return nil
+    }
+
+    public static func loadDiff(
+        cwd: String,
+        filePath: String,
+        maxLines: Int = 80
+    ) async -> FileDiffPreview {
+        await Task.detached(priority: .userInitiated) {
+            let fallbackPath = filePath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let safe = resolveSafeFileURL(cwd: cwd, filePath: filePath) else {
+                return FileDiffPreview(
+                    relativePath: fallbackPath,
+                    lines: [],
+                    addedCount: 0,
+                    removedCount: 0,
+                    isTruncated: false,
+                    isUntracked: false,
+                    emptyReason: "文件路径不在当前项目目录内"
+                )
+            }
+
+            if safe.relativePath.isEmpty {
+                return FileDiffPreview(
+                    relativePath: "",
+                    lines: [],
+                    addedCount: 0,
+                    removedCount: 0,
+                    isTruncated: false,
+                    isUntracked: false,
+                    emptyReason: "请选择具体文件查看差异"
+                )
+            }
+
+            let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+            let headResult = await runGit(
+                cwd: trimmedCwd,
+                arguments: ["diff", "--no-color", "-U2", "HEAD", "--", safe.relativePath]
+            )
+
+            let effectiveDiffOutput: String
+            if headResult.exitCode == 0 {
+                effectiveDiffOutput = headResult.stdout
+            } else {
+                // 例如初始空仓库尚无 HEAD，降级执行不带 HEAD 的只读 diff。
+                let fallbackResult = await runGit(
+                    cwd: trimmedCwd,
+                    arguments: ["diff", "--no-color", "-U2", "--", safe.relativePath]
+                )
+                effectiveDiffOutput = fallbackResult.stdout
+            }
+
+            if !effectiveDiffOutput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return GitDiffParser.parse(
+                    effectiveDiffOutput,
+                    relativePath: safe.relativePath,
+                    maxLines: maxLines
+                )
+            }
+
+            // Diff 为空时检查是否为未追踪新文件（??）。
+            let statusResult = await runGit(
+                cwd: trimmedCwd,
+                arguments: ["status", "--porcelain", "--", safe.relativePath]
+            )
+            let isUntracked = statusResult.exitCode == 0 && statusResult.stdout
+                .split(separator: "\n", omittingEmptySubsequences: true)
+                .contains { $0.hasPrefix("?? ") || $0.hasPrefix("??\t") }
+
+            if isUntracked {
+                return buildUntrackedPreview(fileURL: safe.url, relativePath: safe.relativePath, maxLines: maxLines)
+            }
+
+            return FileDiffPreview(
+                relativePath: safe.relativePath,
+                lines: [],
+                addedCount: 0,
+                removedCount: 0,
+                isTruncated: false,
+                isUntracked: false,
+                emptyReason: "当前工作区无未提交的 Git 差异（可能已提交或已还原）"
+            )
+        }.value
+    }
+
+    // MARK: - Private Helpers
+
+    private static func stripTrailingSlash(_ path: String) -> String {
+        if path.count > 1 && path.hasSuffix("/") {
+            return String(path.dropLast())
+        }
+        return path
+    }
+
+    private static func isPath(_ target: String, insideOrEqualTo base: String) -> Bool {
+        if target == base {
+            return true
+        }
+        if base == "/" {
+            return target.hasPrefix("/")
+        }
+        return target.hasPrefix(base + "/")
+    }
+
+    private static func makeRelativePath(targetPath: String, basePath: String) -> String {
+        if targetPath == basePath {
+            return ""
+        }
+        let prefix = basePath == "/" ? "/" : basePath + "/"
+        var rel = targetPath.hasPrefix(prefix) ? String(targetPath.dropFirst(prefix.count)) : targetPath
+        while rel.hasPrefix("/") {
+            rel.removeFirst()
+        }
+        return rel
+    }
+
+    private static func buildUntrackedPreview(
+        fileURL: URL,
+        relativePath: String,
+        maxLines: Int
+    ) -> FileDiffPreview {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: fileURL.path, isDirectory: &isDirectory),
+              !isDirectory.boolValue else {
+            return FileDiffPreview(
+                relativePath: relativePath,
+                lines: [],
+                addedCount: 0,
+                removedCount: 0,
+                isTruncated: false,
+                isUntracked: true,
+                emptyReason: "当前工作区无未提交的 Git 差异（可能已提交或已还原）"
+            )
+        }
+
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+           let fileSize = attrs[.size] as? NSNumber,
+           fileSize.intValue > maxUntrackedBytes {
+            return FileDiffPreview(
+                relativePath: relativePath,
+                lines: [],
+                addedCount: 0,
+                removedCount: 0,
+                isTruncated: false,
+                isUntracked: true,
+                emptyReason: "文件超过 256 KB，点击右侧在编辑器中查看"
+            )
+        }
+
+        guard let data = try? Data(contentsOf: fileURL) else {
+            return FileDiffPreview(
+                relativePath: relativePath,
+                lines: [],
+                addedCount: 0,
+                removedCount: 0,
+                isTruncated: false,
+                isUntracked: true,
+                emptyReason: "无法读取文件内容"
+            )
+        }
+
+        if data.contains(0) {
+            return FileDiffPreview(
+                relativePath: relativePath,
+                lines: [],
+                addedCount: 0,
+                removedCount: 0,
+                isTruncated: false,
+                isUntracked: true,
+                emptyReason: "二进制文件，点击右侧在编辑器中查看"
+            )
+        }
+
+        guard let text = String(data: data, encoding: .utf8) else {
+            return FileDiffPreview(
+                relativePath: relativePath,
+                lines: [],
+                addedCount: 0,
+                removedCount: 0,
+                isTruncated: false,
+                isUntracked: true,
+                emptyReason: "非 UTF-8 文本文件，点击右侧在编辑器中查看"
+            )
+        }
+
+        if text.isEmpty {
+            return FileDiffPreview(
+                relativePath: relativePath,
+                lines: [],
+                addedCount: 0,
+                removedCount: 0,
+                isTruncated: false,
+                isUntracked: true,
+                emptyReason: "新建空文件，暂无文本内容"
+            )
+        }
+
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+        var rawLines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        if rawLines.last == "" {
+            rawLines.removeLast()
+        }
+
+        let lineLimit = max(0, maxLines)
+        let totalCount = rawLines.count
+        let isTruncated = totalCount > lineLimit
+        let visibleLines = rawLines.prefix(lineLimit).enumerated().map { idx, content in
+            GitDiffLine(id: idx, kind: .added, text: "+\(content)")
+        }
+
+        return FileDiffPreview(
+            relativePath: relativePath,
+            lines: visibleLines,
+            addedCount: totalCount,
+            removedCount: 0,
+            isTruncated: isTruncated,
+            isUntracked: true,
+            emptyReason: visibleLines.isEmpty ? "新建空文件，暂无文本内容" : nil
+        )
+    }
+
+    private struct GitCommandResult: Sendable {
+        let exitCode: Int32
+        let stdout: String
+        let timedOut: Bool
+    }
+
+    private final class GitProcessGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var finished = false
+        private var timeoutItem: DispatchWorkItem?
+        private var continuation: CheckedContinuation<GitCommandResult, Never>?
+        private var capturedData = Data()
+        private var exitStatus: Int32 = -1
+
+        init(continuation: CheckedContinuation<GitCommandResult, Never>) {
+            self.continuation = continuation
+        }
+
+        func setTimeoutItem(_ item: DispatchWorkItem) {
+            lock.lock()
+            timeoutItem = item
+            lock.unlock()
+        }
+
+        func setCapturedData(_ data: Data) {
+            lock.lock()
+            capturedData = data
+            lock.unlock()
+        }
+
+        func setExitStatus(_ status: Int32) {
+            lock.lock()
+            exitStatus = status
+            lock.unlock()
+        }
+
+        func finishFromGroup() {
+            lock.lock()
+            let data = capturedData
+            let status = exitStatus
+            lock.unlock()
+            let text = String(data: data, encoding: .utf8) ?? ""
+            finish(GitCommandResult(exitCode: status, stdout: text, timedOut: false))
+        }
+
+        func finish(_ result: GitCommandResult) {
+            lock.lock()
+            guard !finished, let cont = continuation else {
+                lock.unlock()
+                return
+            }
+            finished = true
+            continuation = nil
+            let item = timeoutItem
+            timeoutItem = nil
+            lock.unlock()
+
+            item?.cancel()
+            cont.resume(returning: result)
+        }
+    }
+
+    private static func runGit(
+        cwd: String,
+        arguments: [String]
+    ) async -> GitCommandResult {
+        await withCheckedContinuation { continuation in
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: gitPath)
+            process.arguments = ["-C", cwd] + arguments
+
+            var env = ProcessInfo.processInfo.environment
+            env["GIT_OPTIONAL_LOCKS"] = "0"
+            process.environment = env
+
+            let stdoutPipe = Pipe()
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = stdoutPipe
+            process.standardError = FileHandle.nullDevice
+
+            let gate = GitProcessGate(continuation: continuation)
+            let timeoutItem = DispatchWorkItem {
+                if process.isRunning {
+                    process.terminate()
+                }
+                gate.finish(GitCommandResult(exitCode: -1, stdout: "", timedOut: true))
+            }
+            gate.setTimeoutItem(timeoutItem)
+
+            let outputQueue = DispatchQueue(label: "com.agentpulse.gitdiff.read", qos: .userInitiated)
+            let group = DispatchGroup()
+
+            group.enter()
+            outputQueue.async {
+                let data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                gate.setCapturedData(data)
+                group.leave()
+            }
+
+            group.enter()
+            process.terminationHandler = { proc in
+                gate.setExitStatus(proc.terminationStatus)
+                group.leave()
+            }
+
+            do {
+                try process.run()
+            } catch {
+                // 进程未成功启动时 terminationHandler 不会触发；关闭写端确保 readDataToEndOfFile 立即返回。
+                try? stdoutPipe.fileHandleForWriting.close()
+                group.leave()
+                gate.finish(GitCommandResult(exitCode: -1, stdout: "", timedOut: false))
+                return
+            }
+
+            // 在父进程关闭 pipe 写端，确保子进程退出后读端收到 EOF。
+            try? stdoutPipe.fileHandleForWriting.close()
+
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(
+                deadline: .now() + gitTimeoutSeconds,
+                execute: timeoutItem
+            )
+
+            group.notify(queue: DispatchQueue.global(qos: .userInitiated)) {
+                gate.finishFromGroup()
+            }
+        }
+    }
+}
+
+// MARK: - CompletionPeekFormatter
+
+public enum CompletionPeekFormatter {
+    public static func formatSubtitle(wave: WorkWave) -> String {
+        let changes = wave.codeChanges ?? []
+        let fileCount: Int
+        let totalAdded: Int
+        let totalRemoved: Int
+
+        if !changes.isEmpty {
+            fileCount = changes.count
+            totalAdded = changes.reduce(0) { $0 + max(0, $1.addedLines) }
+            totalRemoved = changes.reduce(0) { $0 + max(0, $1.removedLines) }
+        } else if let mutated = wave.deliveryReceipt?.mutatedSourceFiles, mutated > 0 {
+            fileCount = mutated
+            totalAdded = 0
+            totalRemoved = 0
+        } else if wave.deliveryReceipt == nil && wave.effectiveTouchedFileCount > 0 {
+            fileCount = wave.effectiveTouchedFileCount
+            totalAdded = 0
+            totalRemoved = 0
+        } else {
+            fileCount = 0
+            totalAdded = 0
+            totalRemoved = 0
+        }
+
+        let leftSegment: String?
+        if fileCount > 0 {
+            if totalAdded > 0 && totalRemoved > 0 {
+                leftSegment = "改 \(fileCount) 文件 +\(totalAdded) -\(totalRemoved)"
+            } else if totalAdded > 0 {
+                leftSegment = "改 \(fileCount) 文件 +\(totalAdded)"
+            } else if totalRemoved > 0 {
+                leftSegment = "改 \(fileCount) 文件 -\(totalRemoved)"
+            } else {
+                leftSegment = "改 \(fileCount) 文件"
+            }
+        } else {
+            leftSegment = nil
+        }
+
+        let rightSegment: String
+        if let receipt = wave.deliveryReceipt {
+            if receipt.isFailingExit {
+                rightSegment = "末次校验失败"
+            } else if receipt.isUnverifiedMutation || receipt.hasUncoveredStacks {
+                rightSegment = "改动后未跑校验"
+            } else if receipt.isVerifiedPass {
+                if let passSummary = passedVerifySummary(from: wave) {
+                    rightSegment = passSummary
+                } else {
+                    rightSegment = "校验通过"
+                }
+            } else {
+                rightSegment = fallbackSingleLineSummary(
+                    primary: receipt.summary,
+                    secondary: wave.summary,
+                    tertiary: wave.title
+                )
+            }
+        } else if fileCount > 0 {
+            switch wave.evidenceLevel {
+            case .verifiedPass:
+                rightSegment = passedVerifySummary(from: wave) ?? "校验通过"
+            case .failingLoop:
+                rightSegment = "末次校验失败"
+            case .unverifiedMutation:
+                rightSegment = "改动后未跑校验"
+            case .runtimeProbed, .staticOnly:
+                rightSegment = fallbackSingleLineSummary(
+                    primary: wave.summary,
+                    secondary: wave.title,
+                    tertiary: "已完成"
+                )
+            }
+        } else {
+            rightSegment = fallbackSingleLineSummary(
+                primary: wave.summary,
+                secondary: wave.title,
+                tertiary: "已完成"
+            )
+        }
+
+        if let leftSegment, !rightSegment.isEmpty {
+            return "\(leftSegment) · \(rightSegment)"
+        }
+        return leftSegment ?? rightSegment
+    }
+
+    private static func passedVerifySummary(from wave: WorkWave) -> String? {
+        guard let step = wave.timeline?.last(where: {
+            $0.kind == "verify" && ($0.status == "ok" || $0.status == "pass")
+        }) else {
+            return nil
+        }
+        let cleaned = sanitizeSingleLine(step.label, maxLength: 36)
+        guard !cleaned.isEmpty else { return nil }
+        if cleaned.contains("通过") || cleaned.contains("✓") {
+            return cleaned
+        }
+        return "\(cleaned) 通过"
+    }
+
+    private static func fallbackSingleLineSummary(
+        primary: String?,
+        secondary: String?,
+        tertiary: String
+    ) -> String {
+        for candidate in [primary, secondary, tertiary] {
+            if let candidate {
+                let cleaned = sanitizeSingleLine(candidate, maxLength: 48)
+                if !cleaned.isEmpty {
+                    return cleaned
+                }
+            }
+        }
+        return "已完成"
+    }
+
+    private static func sanitizeSingleLine(_ text: String, maxLength: Int) -> String {
+        let collapsed = text
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard collapsed.count > maxLength, maxLength > 1 else {
+            return collapsed
+        }
+        return String(collapsed.prefix(maxLength - 1)) + "…"
+    }
+}
+
+// MARK: - WaveTelemetryFormatter
+
+public enum WaveTelemetryFormatter {
+    private static let posixLocale = Locale(identifier: "en_US_POSIX")
+
+    public static func compactTokenLabel(_ totalTokens: Int) -> String {
+        let clamped = max(0, totalTokens)
+        if clamped < 1_000 {
+            return "\(clamped) tok"
+        }
+        if clamped < 1_000_000 {
+            return String(format: "%.1fK tok", locale: posixLocale, Double(clamped) / 1_000.0)
+        }
+        return String(format: "%.2fM tok", locale: posixLocale, Double(clamped) / 1_000_000.0)
+    }
+
+    public static func compactCostLabel(_ usd: Double?) -> String? {
+        guard let usd, usd.isFinite, usd >= 0.01 else { return nil }
+        return "~$" + String(format: "%.2f", locale: posixLocale, usd)
+    }
+
+    public static func compactSummary(_ telemetry: WaveLiveTelemetry) -> String? {
+        guard telemetry.totalTokens > 0 else { return nil }
+        var parts = [compactTokenLabel(telemetry.totalTokens)]
+        if let cost = compactCostLabel(telemetry.estimatedCostUsd) {
+            parts.append(cost)
+        }
+        if let ratio = telemetry.contextFillRatio, ratio.isFinite, ratio >= 0.65 {
+            parts.append("CTX \(Int(round(ratio * 100)))%")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    public static func tooltipText(_ telemetry: WaveLiveTelemetry) -> String {
+        var lines: [String] = []
+        var ioLine = "输入 \(compactTokenLabel(telemetry.inputTokens)) / 输出 \(compactTokenLabel(telemetry.outputTokens))"
+        if telemetry.llmCalls > 0 {
+            ioLine += " · \(telemetry.llmCalls) 次调用"
+        }
+        lines.append(ioLine)
+
+        if let model = telemetry.model?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
+            lines.append("模型：\(model)")
+        }
+
+        if let latest = telemetry.latestContextTokens, latest > 0 {
+            var ctxLine = "上下文占用：\(compactTokenLabel(latest))"
+            if let window = telemetry.contextWindowTokens, window > 0 {
+                ctxLine += " / \(compactTokenLabel(window))"
+            }
+            if let ratio = telemetry.contextFillRatio, ratio.isFinite {
+                ctxLine += "（\(Int(round(ratio * 100)))%）"
+            }
+            lines.append(ctxLine)
+        } else if let ratio = telemetry.contextFillRatio, ratio.isFinite, ratio > 0 {
+            lines.append("上下文占用：\(Int(round(ratio * 100)))%")
+        }
+
+        if let cost = compactCostLabel(telemetry.estimatedCostUsd) {
+            lines.append("估算费用：\(cost)")
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
+// MARK: - CrossAgentHandoffBuilder
+
+public enum CrossAgentHandoffBuilder {
+    private static let maxListedFiles = 12
+
+    public static func build(wave: WorkWave, workspace: WorkspaceSummary?) -> String {
+        buildBody(
+            wave: wave,
+            workspaceName: workspace?.projectName,
+            workspaceCwd: workspace?.cwd,
+            workspaceHeadline: workspace?.headline
+        )
+    }
+
+    public static func buildStopLossHandoff(
+        wave: WorkWave,
+        workspaceName: String? = nil,
+        workspaceCwd: String? = nil
+    ) -> String {
+        var intro: [String] = [
+            "> **上下文/预算止损接力说明**",
+        ]
+
+        if let telemetry = wave.liveTelemetry {
+            var telemetryParts: [String] = []
+            if let summary = WaveTelemetryFormatter.compactSummary(telemetry) {
+                telemetryParts.append(summary)
+            }
+            if let ratio = telemetry.contextFillRatio, ratio.isFinite, ratio > 0 {
+                let pct = Int(round(ratio * 100))
+                if let latest = telemetry.latestContextTokens,
+                   let window = telemetry.contextWindowTokens,
+                   latest > 0, window > 0 {
+                    telemetryParts.append("上下文水位 \(pct)%（\(WaveTelemetryFormatter.compactTokenLabel(latest)) / \(WaveTelemetryFormatter.compactTokenLabel(window))）")
+                } else if ratio < 0.65 {
+                    telemetryParts.append("上下文水位 \(pct)%")
+                }
+            }
+            if let model = nonEmptyTrimmed(telemetry.model) {
+                telemetryParts.append("模型 `\(model)`")
+            }
+            if !telemetryParts.isEmpty {
+                intro.append("> - **本波消耗**：\(telemetryParts.joined(separator: " · "))")
+            }
+
+            if let alert = telemetry.budgetAlert {
+                let reason = nonEmptyTrimmed(alert.reason)
+                let suggestion = nonEmptyTrimmed(alert.suggestion)
+                if let reason, let suggestion {
+                    intro.append("> - **止损原因**：\(singleLine(reason))（\(singleLine(suggestion))）")
+                } else if let detail = reason ?? suggestion {
+                    intro.append("> - **止损原因**：\(singleLine(detail))")
+                }
+            }
+        }
+
+        intro.append("> - **接力指令**：请直接基于当前工作区现状继续收尾，**不要重复探索已读文件或从头重做**。")
+
+        let body = buildBody(
+            wave: wave,
+            workspaceName: workspaceName,
+            workspaceCwd: workspaceCwd,
+            workspaceHeadline: nil
+        )
+        return intro.joined(separator: "\n") + "\n\n" + body
+    }
+
+    private static func buildBody(
+        wave: WorkWave,
+        workspaceName: String?,
+        workspaceCwd: String?,
+        workspaceHeadline: String?
+    ) -> String {
+        let rawCwd = workspaceCwd?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawProject = workspaceName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let fallbackProject = rawCwd.split(separator: "/").last.map(String.init) ?? ""
+        let projectName = !rawProject.isEmpty
+            ? rawProject
+            : (!fallbackProject.isEmpty ? fallbackProject : "当前项目")
+
+        var lines: [String] = []
+        if !rawCwd.isEmpty {
+            lines.append("## 任务交接：\(projectName) (`\(rawCwd)`)")
+        } else {
+            lines.append("## 任务交接：\(projectName)")
+        }
+
+        let goal = nonEmptyTrimmed(wave.title)
+            ?? nonEmptyTrimmed(wave.userPrompt)
+            ?? nonEmptyTrimmed(workspaceHeadline)
+            ?? "未记录"
+        lines.append("")
+        lines.append("- **上一轮目标**：\(singleLine(goal))")
+
+        // 改动文件清单（最多 12 个）
+        let changes = wave.codeChanges ?? []
+        if !changes.isEmpty {
+            let totalAdded = changes.reduce(0) { $0 + max(0, $1.addedLines) }
+            let totalRemoved = changes.reduce(0) { $0 + max(0, $1.removedLines) }
+            lines.append("- **改动文件（\(changes.count) 个，+\(totalAdded) / -\(totalRemoved)）**：")
+            for change in changes.prefix(maxListedFiles) {
+                var entry = "  - `\(change.path)` (+\(change.addedLines)/-\(change.removedLines))"
+                let symbols = change.symbols
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                if !symbols.isEmpty {
+                    entry += " · 符号：\(symbols.prefix(4).joined(separator: ", "))"
+                }
+                lines.append(entry)
+            }
+            if changes.count > maxListedFiles {
+                lines.append("  - … 其余 \(changes.count - maxListedFiles) 个文件未展开")
+            }
+        } else if !wave.touchedFiles.isEmpty {
+            lines.append("- **改动文件（\(wave.touchedFiles.count) 个，+0 / -0）**：")
+            for path in wave.touchedFiles.prefix(maxListedFiles) {
+                lines.append("  - `\(path)`")
+            }
+            if wave.touchedFiles.count > maxListedFiles {
+                lines.append("  - … 其余 \(wave.touchedFiles.count - maxListedFiles) 个文件未展开")
+            }
+        } else if let mutated = wave.deliveryReceipt?.mutatedSourceFiles, mutated > 0 {
+            lines.append("- **改动文件（\(mutated) 个，+0 / -0）**：未提供逐文件明细")
+        } else {
+            lines.append("- **改动文件（0 个，+0 / -0）**：无源码改动")
+        }
+
+        // 当前验收状态
+        let statusSummary = nonEmptyTrimmed(wave.deliveryReceipt?.summary)
+            ?? nonEmptyTrimmed(wave.summary)
+            ?? wave.evidenceLevel.badgeLabel
+        var statusExtras: [String] = []
+
+        let passedVerifyCommands = collectPassedVerifyCommands(from: wave)
+        if !passedVerifyCommands.isEmpty {
+            statusExtras.append("已通过命令：`\(passedVerifyCommands.joined(separator: "`, `"))`")
+        }
+
+        if let uncovered = wave.deliveryReceipt?.uncoveredStacks?.filter({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
+           !uncovered.isEmpty {
+            statusExtras.append("未校验栈：\(uncovered.joined(separator: ", "))")
+        }
+
+        if let stopAttr = wave.stopAttribution {
+            let label = nonEmptyTrimmed(stopAttr.label)
+            let reason = nonEmptyTrimmed(stopAttr.reason)
+            if let label, let reason, label != reason {
+                statusExtras.append("中断原因：\(label)（\(singleLine(reason))）")
+            } else if let detail = label ?? reason {
+                statusExtras.append("中断原因：\(singleLine(detail))")
+            }
+        }
+
+        let violationCount = wave.policyViolations?.count ?? wave.deliveryReceipt?.policyViolationCount ?? 0
+        if violationCount > 0 {
+            statusExtras.append("规则违约：\(violationCount) 项")
+        }
+
+        if statusExtras.isEmpty {
+            lines.append("- **当前验收状态**：\(singleLine(statusSummary))")
+        } else {
+            lines.append("- **当前验收状态**：\(singleLine(statusSummary))（\(statusExtras.joined(separator: "；"))）")
+        }
+
+        // 建议下一步
+        let nextStep = nonEmptyTrimmed(wave.deliveryReceipt?.followUpPrompt)
+            ?? nonEmptyTrimmed(wave.stopAttribution?.resumePrompt)
+            ?? defaultNextStep(for: wave)
+        lines.append("- **建议下一步**：\(singleLine(nextStep))")
+
+        return lines.joined(separator: "\n")
+    }
+
+    private static func collectPassedVerifyCommands(from wave: WorkWave) -> [String] {
+        guard let timeline = wave.timeline else { return [] }
+        var seen = Set<String>()
+        var commands: [String] = []
+        for step in timeline where step.kind == "verify" && (step.status == "ok" || step.status == "pass") {
+            let candidate = nonEmptyTrimmed(step.detail) ?? nonEmptyTrimmed(step.label)
+            if let cmd = candidate, seen.insert(cmd).inserted {
+                commands.append(cmd)
+            }
+        }
+        return commands
+    }
+
+    private static func defaultNextStep(for wave: WorkWave) -> String {
+        if wave.deliveryReceipt?.isFailingExit == true {
+            return "请先定位并修复上述失败的校验命令，确保全部测试与编译通过后再交付。"
+        }
+        if wave.deliveryReceipt?.isUnverifiedMutation == true || wave.deliveryReceipt?.hasUncoveredStacks == true {
+            return "请补充运行对应技术栈的编译与测试校验，确认改动回归通过。"
+        }
+        return "请基于以上改动与验收状态继续推进后续开发，并在改动完成后运行校验。"
+    }
+
+    private static func nonEmptyTrimmed(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func singleLine(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+// MARK: - FileEditorLauncher
+
+@MainActor
+public enum FileEditorLauncher {
+    private static let fallbackEditorPaths: [String] = [
+        "/Applications/Cursor.app",
+        "/Applications/Visual Studio Code.app",
+        "/Applications/Sublime Text.app",
+        "/System/Applications/TextEdit.app",
+    ]
+
+    /// 优先尊重 macOS LaunchServices 为该文件类型绑定的系统默认打开方式
+    ///（如 `.java` → IntelliJ IDEA、`.swift` → Xcode、`.ts` → Sublime Text / VS Code 等）；
+    /// 仅当系统未注册任何默认应用时，才回落到已安装的通用文本编辑器。
+    public static func resolvePreferredEditorURL(
+        for fileURL: URL,
+        preferredAgentType _: String? = nil
+    ) -> URL? {
+        if let systemDefault = NSWorkspace.shared.urlForApplication(toOpen: fileURL) {
+            return systemDefault
+        }
+        let fm = FileManager.default
+        for path in fallbackEditorPaths where fm.fileExists(atPath: path) {
+            return URL(fileURLWithPath: path)
+        }
+        return nil
+    }
+
+    @discardableResult
+    public static func openFile(
+        _ fileURL: URL,
+        preferredAgentType _: String? = nil
+    ) -> String? {
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+
+        if let defaultAppURL = resolvePreferredEditorURL(for: fileURL) {
+            NSWorkspace.shared.open([fileURL], withApplicationAt: defaultAppURL, configuration: config)
+            return displayName(for: defaultAppURL)
+        }
+
+        if NSWorkspace.shared.open(fileURL) {
+            return "默认应用"
+        }
+
+        NSWorkspace.shared.activateFileViewerSelecting([fileURL])
+        return "Finder"
+    }
+
+    private static func displayName(for editorURL: URL) -> String {
+        let rawName = editorURL.deletingPathExtension().lastPathComponent
+        switch rawName.lowercased() {
+        case "visual studio code": return "VS Code"
+        default: return rawName.isEmpty ? "默认应用" : rawName
+        }
+    }
+}

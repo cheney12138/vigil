@@ -58,4 +58,11 @@ export {
   evaluateStopAttribution,
 } from './stop-attribution.js';
 export type { StopAttributionInput } from './stop-attribution.js';
+export {
+  aggregateTurnTelemetry,
+  buildWaveLiveTelemetry,
+  lookupModelSpec,
+} from './wave-telemetry.js';
+export type { ModelSpec } from './wave-telemetry.js';
+export * from './approval-brief.js';
 export { SessionEngine } from './session-engine.js';

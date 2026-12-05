@@ -1,4 +1,15 @@
-import type { LifecycleState } from '../../domain/types.js';
+import {
+  analyzeApprovalRequest,
+  applyApprovalPeerConflicts,
+  matchesAllowPattern,
+  type ActivePeerMutation,
+  type ApprovalAuditOutcome,
+  type ApprovalAuditRecord,
+  type ApprovalAuditSnapshot,
+  type ApprovalDecisionBrief,
+  type LifecycleState,
+  type SessionAlwaysAllowRuleSummary,
+} from '../../domain/index.js';
 import type {
   BeaconEventKind,
   InteractionRequest,
@@ -28,12 +39,37 @@ const TURN_OR_SESSION_BOUNDARY_KINDS: ReadonlySet<BeaconEventKind> = new Set([
 /** 会话级 always_allow 记忆容量上限（防长期运行进程内存无界增长）。 */
 const MAX_ALWAYS_ALLOW_SESSIONS = 128;
 const MAX_ALWAYS_ALLOW_RULES_PER_SESSION = 64;
+/** 近期决策审计账本环形缓存上限。 */
+const MAX_AUDIT_RECORDS = 50;
 
-function permissionSignatureKey(request: InteractionRequest): string {
-  const toolKey = request.toolName.trim().toLowerCase();
-  const rawCommand = nonEmpty(request.command);
-  const commandKey = rawCommand === undefined ? '' : collapse(rawCommand);
-  return `${toolKey}::${commandKey}`;
+const NOISE_FALLBACK_REASONS: ReadonlySet<string> = new Set([
+  'superseded',
+  'no_ui_subscribers',
+  'daemon_stopped',
+  'requester_disconnected',
+  'client_disconnected',
+  'resolved_in_terminal',
+  'resolved_externally',
+  'daemon_no_handler',
+]);
+
+function isNoiseFallbackReason(reason: string | undefined): boolean {
+  const trimmed = nonEmpty(reason);
+  if (trimmed === undefined) return false;
+  if (NOISE_FALLBACK_REASONS.has(trimmed)) return true;
+  return trimmed.startsWith('foreground_host:') || trimmed.startsWith('daemon_handler_error:');
+}
+
+interface SessionAlwaysAllowEntry {
+  readonly ruleKey: string;
+  readonly sessionId: string;
+  readonly agentType: string;
+  readonly projectName: string;
+  readonly toolName: string;
+  readonly pattern: string;
+  readonly displayLabel: string;
+  hitCount: number;
+  readonly createdAt: number;
 }
 
 /** 一条挂起中的交互请求（hook 在阻塞等回答，Daemon 记着怎么收口）。 */
@@ -56,8 +92,17 @@ export function interactionPromptOf(request: InteractionRequest): string {
     const question = nonEmpty(first);
     return question === undefined ? '等待你回答问题' : `等待你回答 · ${collapse(question).slice(0, 60)}`;
   }
-  const detail = nonEmpty(request.command) ?? nonEmpty(request.reason);
+  const detail =
+    nonEmpty(request.brief?.headline) ?? nonEmpty(request.command) ?? nonEmpty(request.reason);
   return detail === undefined ? '等待你确认操作' : `等待你确认 · ${collapse(detail).slice(0, 60)}`;
+}
+
+export interface PersistDenyRuleCallbackResult {
+  readonly ok: boolean;
+  readonly ruleId?: string;
+  readonly alreadyExists?: boolean;
+  readonly filePath?: string;
+  readonly error?: string;
 }
 
 export interface InteractionBrokerOptions {
@@ -70,16 +115,30 @@ export interface InteractionBrokerOptions {
   readonly shouldDeferToForeground?: (
     request: InteractionRequest,
   ) => Promise<ForegroundDeferralDecision> | ForegroundDeferralDecision;
+  readonly onPersistDenyRule?: (
+    request: InteractionRequest,
+    response: InteractionResponse,
+  ) => PersistDenyRuleCallbackResult | undefined;
+  readonly onAuditChanged?: (
+    snapshot: ApprovalAuditSnapshot,
+    lastRuleNotice?: string,
+  ) => void;
+  readonly getActivePeerMutations?: (
+    request: InteractionRequest,
+  ) => readonly ActivePeerMutation[];
 }
 
 /**
- * v0.9 阻塞式 Hook ⇄ UI 交互总线协调器：
- * 管理挂起队列、TTL 超时回退、会话 `waiting_user` 现场保存/恢复、客户端断连清理与停机兜底。
+ * v0.9+ 阻塞式 Hook ⇄ UI 交互总线协调器：
+ * 管理挂起队列、0-Token 决策简报自动注入、安全可控的会话级同类放行、
+ * 近期审批审计账本（50 条环形缓存）、TTL 超时回退与停机兜底。
  */
 export class InteractionBroker {
   private readonly pendingInteractions = new Map<string, PendingInteractionEntry>();
-  /** sessionId → 已点击「本次会话始终允许」的工具签名集合。 */
-  private readonly sessionAlwaysAllowed = new Map<string, Set<string>>();
+  /** sessionId → (ruleKey → 结构化始终允许规则)。 */
+  private readonly sessionAlwaysAllowed = new Map<string, Map<string, SessionAlwaysAllowEntry>>();
+  private readonly auditRecords: ApprovalAuditRecord[] = [];
+  private auditSeq = 0;
   private readonly options: InteractionBrokerOptions;
 
   constructor(options: InteractionBrokerOptions) {
@@ -120,31 +179,160 @@ export class InteractionBroker {
   clearSessionAlwaysAllowed(sessionId: string): void {
     const normalized = nonEmpty(sessionId);
     if (normalized === undefined) return;
-    this.sessionAlwaysAllowed.delete(normalized);
+    const existed = this.sessionAlwaysAllowed.delete(normalized);
+    if (existed) {
+      this.emitAuditChanged();
+    }
+  }
+
+  /** 获取审批决策审计账本与当前生效的会话豁免规则快照。 */
+  getApprovalAuditSnapshot(
+    extraPolicyRecords?: readonly ApprovalAuditRecord[],
+  ): ApprovalAuditSnapshot {
+    const mergedById = new Map<string, ApprovalAuditRecord>();
+    for (const record of this.auditRecords) {
+      mergedById.set(record.id, record);
+    }
+    if (extraPolicyRecords !== undefined) {
+      for (const record of extraPolicyRecords) {
+        if (!mergedById.has(record.id)) {
+          mergedById.set(record.id, record);
+        }
+      }
+    }
+    const records = [...mergedById.values()]
+      .sort((a, b) => b.ts - a.ts || b.id.localeCompare(a.id))
+      .slice(0, MAX_AUDIT_RECORDS);
+
+    const activeRules: SessionAlwaysAllowRuleSummary[] = [];
+    for (const rules of this.sessionAlwaysAllowed.values()) {
+      for (const entry of rules.values()) {
+        activeRules.push({
+          ruleKey: entry.ruleKey,
+          sessionId: entry.sessionId,
+          agentType: entry.agentType,
+          projectName: entry.projectName,
+          toolName: entry.toolName,
+          pattern: entry.pattern,
+          displayLabel: entry.displayLabel,
+          hitCount: entry.hitCount,
+          createdAt: entry.createdAt,
+        });
+      }
+    }
+    activeRules.sort(
+      (a, b) => b.createdAt - a.createdAt || a.ruleKey.localeCompare(b.ruleKey),
+    );
+
+    return {
+      records,
+      activeRules,
+      ts: this.options.now(),
+    };
+  }
+
+  /** 撤销单条（按 sessionId + ruleKey）或全部会话豁免规则，并广播审计更新。 */
+  revokeAlwaysAllowRule(
+    params: {
+      readonly sessionId?: string;
+      readonly ruleKey?: string;
+      readonly clearAll?: boolean;
+    },
+    options?: { readonly silent?: boolean },
+  ): ApprovalAuditSnapshot {
+    let removedCount = 0;
+    const sid = nonEmpty(params.sessionId);
+    const rk = nonEmpty(params.ruleKey);
+
+    if (params.clearAll === true) {
+      if (sid !== undefined) {
+        const existing = this.sessionAlwaysAllowed.get(sid);
+        if (existing !== undefined) {
+          removedCount = existing.size;
+          this.sessionAlwaysAllowed.delete(sid);
+        }
+      } else {
+        for (const rules of this.sessionAlwaysAllowed.values()) {
+          removedCount += rules.size;
+        }
+        this.sessionAlwaysAllowed.clear();
+      }
+    } else if (sid !== undefined && rk !== undefined) {
+      const rules = this.sessionAlwaysAllowed.get(sid);
+      if (rules !== undefined && rules.delete(rk)) {
+        removedCount = 1;
+        if (rules.size === 0) {
+          this.sessionAlwaysAllowed.delete(sid);
+        }
+      }
+    } else if (sid !== undefined) {
+      const rules = this.sessionAlwaysAllowed.get(sid);
+      if (rules !== undefined) {
+        removedCount = rules.size;
+        this.sessionAlwaysAllowed.delete(sid);
+      }
+    } else if (rk !== undefined) {
+      for (const [sessionKey, rules] of [...this.sessionAlwaysAllowed.entries()]) {
+        if (rules.delete(rk)) {
+          removedCount += 1;
+          if (rules.size === 0) {
+            this.sessionAlwaysAllowed.delete(sessionKey);
+          }
+        }
+      }
+    }
+
+    if (options?.silent !== true) {
+      const notice =
+        removedCount > 0
+          ? params.clearAll === true
+            ? '已清除全部会话豁免规则'
+            : '已撤销会话豁免规则'
+          : undefined;
+      this.emitAuditChanged(notice);
+    }
+
+    return this.getApprovalAuditSnapshot();
+  }
+
+  /** 供 Daemon 补录策略命中等外部审批审计事件。 */
+  recordExternalAuditEvent(record: ApprovalAuditRecord): void {
+    if (this.auditRecords.some((existing) => existing.id === record.id)) {
+      return;
+    }
+    this.pushAuditRecord(record);
+    this.emitAuditChanged();
   }
 
   /**
    * hook 发起阻塞式交互请求（权限确认 / 提问），等灵动岛回执。
-   * 若已命中本次会话 `always_allow` 记忆，直接秒回放行；
+   * 自动注入 0-Token 决策简报；若安全命中本次会话 `always_allow` 记忆，直接秒回放行；
    * 没有任何 UI 订阅者或命中前台宿主退让策略时必须 **零延迟** 回退原生弹窗，绝不干等超时。
    */
   async handleRequest(
     request: InteractionRequest,
     context: { readonly hasSubscribers: boolean },
   ): Promise<InteractionResponse> {
-    if (this.matchesSessionAlwaysAllowed(request)) {
+    const enriched = this.enrichRequestWithBrief(request);
+    const matchedRule = this.matchesSessionAlwaysAllowed(enriched);
+    if (matchedRule !== undefined) {
       this.options.log(
-        `交互请求命中会话级 always_allow 规则，自动放行（${request.sessionId} / ${request.toolName}）`,
+        `交互请求命中会话级 always_allow 规则（${matchedRule.pattern}），自动放行（${enriched.sessionId} / ${enriched.toolName}）`,
       );
+      this.recordDecisionAudit(enriched, 'auto_allow', {
+        matchedPattern: matchedRule.pattern,
+        reason: '已命中本次会话始终允许规则',
+      });
+      this.emitAuditChanged();
       return {
-        requestId: request.requestId,
+        requestId: enriched.requestId,
         action: 'allow',
         reason: '已命中本次会话始终允许规则',
       };
     }
     if (!context.hasSubscribers) {
       return {
-        requestId: request.requestId,
+        requestId: enriched.requestId,
         action: 'fallback_native',
         reason: 'no_ui_subscribers',
       };
@@ -152,46 +340,47 @@ export class InteractionBroker {
     if (this.options.shouldDeferToForeground !== undefined) {
       let decision: ForegroundDeferralDecision | undefined;
       try {
-        decision = await this.options.shouldDeferToForeground(request);
+        decision = await this.options.shouldDeferToForeground(enriched);
       } catch {
         decision = undefined;
       }
       if (decision?.defer === true) {
         this.options.log(
-          `交互请求已前台退让（${request.agentType} / ${request.toolName}）：${decision.reason}`,
+          `交互请求已前台退让（${enriched.agentType} / ${enriched.toolName}）：${decision.reason}`,
         );
         return {
-          requestId: request.requestId,
+          requestId: enriched.requestId,
           action: 'fallback_native',
           reason: `foreground_host:${decision.reason}`,
         };
       }
     }
-    return this.enqueue(request);
+    return this.enqueue(enriched);
   }
 
   /** 入队挂起请求，设置超时定时器，同步会话 `waiting_user` 并广播 `interaction_prompt`。 */
   enqueue(request: InteractionRequest): Promise<InteractionResponse> {
+    const enriched = this.enrichRequestWithBrief(request);
     const fallback = (reason: string): InteractionResponse => ({
-      requestId: request.requestId,
+      requestId: enriched.requestId,
       action: 'fallback_native',
       reason,
     });
 
     // 同一 requestId 重复上报（hook 重试）：先把旧的收口，绝不遗留悬挂 Promise。
-    if (this.pendingInteractions.has(request.requestId)) {
-      this.settle(request.requestId, fallback('superseded'));
+    if (this.pendingInteractions.has(enriched.requestId)) {
+      this.settle(enriched.requestId, fallback('superseded'));
     }
 
     // 重放去重：同 session / kind / toolName 且 (toolUseId 匹配 或 command 相同) 的挂起项先收口。
-    const incomingToolUseId = nonEmpty(request.toolUseId);
-    const incomingCommand = nonEmpty(request.command);
+    const incomingToolUseId = nonEmpty(enriched.toolUseId);
+    const incomingCommand = nonEmpty(enriched.command);
     for (const [existingId, existingEntry] of [...this.pendingInteractions.entries()]) {
       const prev = existingEntry.request;
       if (
-        prev.sessionId !== request.sessionId ||
-        prev.kind !== request.kind ||
-        prev.toolName !== request.toolName
+        prev.sessionId !== enriched.sessionId ||
+        prev.kind !== enriched.kind ||
+        prev.toolName !== enriched.toolName
       ) {
         continue;
       }
@@ -211,17 +400,17 @@ export class InteractionBroker {
     return new Promise<InteractionResponse>((resolve) => {
       const now = this.options.now();
       const rawTtl =
-        Number.isFinite(request.expiresAt) && request.expiresAt > 0
-          ? request.expiresAt - now
+        Number.isFinite(enriched.expiresAt) && enriched.expiresAt > 0
+          ? enriched.expiresAt - now
           : DEFAULT_INTERACTION_TTL_MS;
       const ttl = Math.max(
         MIN_INTERACTION_TTL_MS,
         Math.min(MAX_INTERACTION_TTL_MS, rawTtl > 0 ? rawTtl : DEFAULT_INTERACTION_TTL_MS),
       );
 
-      const record = this.options.findSession(request);
+      const record = this.options.findSession(enriched);
       const entry: PendingInteractionEntry = {
-        request,
+        request: enriched,
         resolve,
         deadlineAt: now + ttl,
         ...(record === undefined
@@ -234,19 +423,19 @@ export class InteractionBroker {
             }),
       };
       // 先入队再广播：UI 的回执必须先能找到挂起项。
-      this.pendingInteractions.set(request.requestId, entry);
+      this.pendingInteractions.set(enriched.requestId, entry);
 
       const timer = setTimeout(() => {
-        this.options.log(`交互请求超时回退（${request.requestId}）：${request.toolName}`);
-        this.settle(request.requestId, fallback('timeout'));
+        this.options.log(`交互请求超时回退（${enriched.requestId}）：${enriched.toolName}`);
+        this.settle(enriched.requestId, fallback('timeout'));
       }, ttl);
       if (typeof timer.unref === 'function') timer.unref();
       entry.timer = timer;
 
-      this.applyWaitingUserState(record, request);
+      this.applyWaitingUserState(record, enriched);
       this.options.broadcast({
         type: 'interaction_prompt',
-        request,
+        request: enriched,
         ts: this.options.now(),
       });
     });
@@ -368,7 +557,7 @@ export class InteractionBroker {
     this.sessionAlwaysAllowed.clear();
   }
 
-  /** 唯一的收口出口：清定时器 → 出队 → 记入会话豁免 → 恢复现场 → 广播 resolved → resolve Promise。 */
+  /** 唯一的收口出口：清定时器 → 出队 → 安全记录豁免/落盘/审计 → 恢复现场 → 广播 → resolve Promise。 */
   private settle(requestId: string, response: InteractionResponse): InteractionResponse {
     const entry = this.pendingInteractions.get(requestId);
     if (entry === undefined) {
@@ -379,32 +568,175 @@ export class InteractionBroker {
       clearTimeout(entry.timer);
       entry.timer = undefined;
     }
-    if (response.action === 'always_allow' && entry.request.kind === 'permission') {
-      this.recordSessionAlwaysAllowed(entry.request);
+
+    let effectiveResponse = response;
+    let lastRuleNotice: string | undefined;
+    let shouldEmitAudit = false;
+
+    if (entry.request.kind === 'permission') {
+      const brief = entry.request.brief ?? this.analyzeBriefForRequest(entry.request);
+
+      if (response.action === 'always_allow') {
+        if (brief.riskLevel === 'high') {
+          // 安全铁律：高危操作严禁记入任何同类放行规则，强制降级为单次 allow。
+          effectiveResponse = { ...response, action: 'allow' };
+          lastRuleNotice = '高危操作不可设为同类始终允许，已降级为仅放行本次';
+          this.recordDecisionAudit(entry.request, 'allow', {
+            reason: nonEmpty(response.reason) ?? '高危操作降级为单次放行',
+          });
+          shouldEmitAudit = true;
+        } else {
+          const recordedRule = this.recordSessionAlwaysAllowed(entry.request);
+          if (recordedRule !== undefined) {
+            this.recordDecisionAudit(entry.request, 'always_allow', {
+              matchedPattern: recordedRule.pattern,
+              reason: nonEmpty(response.reason),
+            });
+            lastRuleNotice = `已添加会话豁免：${recordedRule.displayLabel}`;
+          } else {
+            this.recordDecisionAudit(entry.request, 'allow', {
+              reason: nonEmpty(response.reason),
+            });
+          }
+          shouldEmitAudit = true;
+        }
+      } else if (response.action === 'allow') {
+        this.recordDecisionAudit(entry.request, 'allow', {
+          reason: nonEmpty(response.reason),
+        });
+        shouldEmitAudit = true;
+      } else if (response.action === 'deny') {
+        if (response.persistDenyRule === true && this.options.onPersistDenyRule !== undefined) {
+          let persistResult: PersistDenyRuleCallbackResult | undefined;
+          try {
+            persistResult = this.options.onPersistDenyRule(entry.request, response);
+          } catch (error) {
+            persistResult = {
+              ok: false,
+              error: error instanceof Error ? error.message : String(error),
+            };
+          }
+          const matchedPattern =
+            nonEmpty(response.denyRulePattern) ??
+            nonEmpty(brief.denyRuleSuggestion?.regexPattern);
+          const denyReason =
+            nonEmpty(response.reason) ?? nonEmpty(brief.denyRuleSuggestion?.reason);
+          if (persistResult?.ok === true) {
+            const label =
+              nonEmpty(brief.denyRuleSuggestion?.displayLabel) ??
+              matchedPattern ??
+              nonEmpty(entry.request.command)?.slice(0, 32) ??
+              entry.request.toolName;
+            lastRuleNotice = persistResult.alreadyExists
+              ? `拦截底线已存在：${label}`
+              : `已写入拦截底线：${label}`;
+            this.recordDecisionAudit(entry.request, 'deny_and_rule', {
+              ...(matchedPattern === undefined ? {} : { matchedPattern }),
+              ...(nonEmpty(persistResult.ruleId) === undefined
+                ? {}
+                : { ruleId: persistResult.ruleId }),
+              ...(denyReason === undefined ? {} : { reason: denyReason }),
+            });
+          } else {
+            if (nonEmpty(persistResult?.error) !== undefined) {
+              lastRuleNotice = `拦截规则写入失败：${persistResult!.error}`;
+            }
+            this.recordDecisionAudit(entry.request, 'deny', {
+              reason: nonEmpty(response.reason),
+            });
+          }
+        } else {
+          this.recordDecisionAudit(entry.request, 'deny', {
+            reason: nonEmpty(response.reason),
+          });
+        }
+        shouldEmitAudit = true;
+      } else if (response.action === 'fallback_native') {
+        if (response.reason === 'timeout') {
+          this.recordDecisionAudit(entry.request, 'timeout', { reason: 'timeout' });
+          shouldEmitAudit = true;
+        } else if (!isNoiseFallbackReason(response.reason)) {
+          this.recordDecisionAudit(entry.request, 'fallback_native', {
+            reason: nonEmpty(response.reason),
+          });
+          shouldEmitAudit = true;
+        }
+      }
     }
+
     this.restoreSessionAfterInteraction(entry);
     this.options.broadcast({
       type: 'interaction_resolved',
       requestId,
-      action: response.action,
+      action: effectiveResponse.action,
       ts: this.options.now(),
     });
-    entry.resolve(response);
-    return response;
+    if (shouldEmitAudit) {
+      this.emitAuditChanged(lastRuleNotice);
+    }
+    entry.resolve(effectiveResponse);
+    return effectiveResponse;
   }
 
-  private matchesSessionAlwaysAllowed(request: InteractionRequest): boolean {
-    if (request.kind !== 'permission') return false;
+  private matchesSessionAlwaysAllowed(
+    request: InteractionRequest,
+  ): SessionAlwaysAllowEntry | undefined {
+    if (request.kind !== 'permission') return undefined;
     const sessionId = nonEmpty(request.sessionId);
-    if (sessionId === undefined) return false;
+    if (sessionId === undefined) return undefined;
     const rules = this.sessionAlwaysAllowed.get(sessionId);
-    if (rules === undefined) return false;
-    return rules.has(permissionSignatureKey(request));
+    if (rules === undefined || rules.size === 0) return undefined;
+
+    const brief = request.brief ?? this.analyzeBriefForRequest(request);
+    if (brief.riskLevel === 'high' || (brief.activeConflicts?.length ?? 0) > 0) {
+      return undefined;
+    }
+
+    const incomingToolKey = request.toolName.trim().toLowerCase();
+    const rawCommand = nonEmpty(request.command);
+    const collapsedCommand = rawCommand === undefined ? '' : collapse(rawCommand);
+
+    for (const entry of rules.values()) {
+      let matched = false;
+      if (entry.pattern.endsWith(' *')) {
+        matched = matchesAllowPattern(
+          { toolName: request.toolName, command: request.command, cwd: request.cwd },
+          entry.toolName,
+          entry.pattern,
+        );
+      } else if (incomingToolKey === entry.toolName.trim().toLowerCase()) {
+        matched = collapsedCommand === entry.pattern;
+      }
+      if (matched) {
+        entry.hitCount += 1;
+        return entry;
+      }
+    }
+    return undefined;
   }
 
-  private recordSessionAlwaysAllowed(request: InteractionRequest): void {
+  private recordSessionAlwaysAllowed(
+    request: InteractionRequest,
+  ): SessionAlwaysAllowEntry | undefined {
     const sessionId = nonEmpty(request.sessionId);
-    if (sessionId === undefined) return;
+    if (sessionId === undefined) return undefined;
+
+    const brief = request.brief ?? this.analyzeBriefForRequest(request);
+    // 安全铁律：high 风险或跨 Agent 写冲突绝不记录任何同类放行规则
+    if (brief.riskLevel === 'high' || (brief.activeConflicts?.length ?? 0) > 0) {
+      return undefined;
+    }
+
+    const rawCommand = nonEmpty(request.command);
+    const collapsedCommand = rawCommand === undefined ? '' : collapse(rawCommand);
+    const allowPattern = brief.riskLevel === 'low' ? brief.allowPattern : undefined;
+    const pattern = allowPattern?.pattern ?? collapsedCommand;
+    const displayLabel =
+      allowPattern?.displayLabel ??
+      (collapsedCommand.length > 0 ? collapsedCommand.slice(0, 48) : request.toolName.trim());
+    const toolKey = request.toolName.trim().toLowerCase();
+    const ruleKey = `${toolKey}::${pattern}`;
+
     let rules = this.sessionAlwaysAllowed.get(sessionId);
     if (rules === undefined) {
       while (this.sessionAlwaysAllowed.size >= MAX_ALWAYS_ALLOW_SESSIONS) {
@@ -412,22 +744,143 @@ export class InteractionBroker {
         if (oldest.done === true) break;
         this.sessionAlwaysAllowed.delete(oldest.value);
       }
-      rules = new Set<string>();
+      rules = new Map<string, SessionAlwaysAllowEntry>();
       this.sessionAlwaysAllowed.set(sessionId, rules);
     } else {
       // 刷新 LRU 顺序
       this.sessionAlwaysAllowed.delete(sessionId);
       this.sessionAlwaysAllowed.set(sessionId, rules);
     }
-    const key = permissionSignatureKey(request);
-    if (!rules.has(key)) {
-      while (rules.size >= MAX_ALWAYS_ALLOW_RULES_PER_SESSION) {
-        const oldestRule = rules.values().next();
-        if (oldestRule.done === true) break;
-        rules.delete(oldestRule.value);
-      }
-      rules.add(key);
+
+    const existing = rules.get(ruleKey);
+    if (existing !== undefined) {
+      rules.delete(ruleKey);
+      rules.set(ruleKey, existing);
+      return existing;
     }
+
+    while (rules.size >= MAX_ALWAYS_ALLOW_RULES_PER_SESSION) {
+      const oldestRule = rules.keys().next();
+      if (oldestRule.done === true) break;
+      rules.delete(oldestRule.value);
+    }
+
+    const entry: SessionAlwaysAllowEntry = {
+      ruleKey,
+      sessionId,
+      agentType: request.agentType,
+      projectName: request.projectName,
+      toolName: request.toolName,
+      pattern,
+      displayLabel,
+      hitCount: 0,
+      createdAt: this.options.now(),
+    };
+    rules.set(ruleKey, entry);
+    return entry;
+  }
+
+  private recordDecisionAudit(
+    request: InteractionRequest,
+    outcome: ApprovalAuditOutcome,
+    extra?: {
+      readonly matchedPattern?: string;
+      readonly ruleId?: string;
+      readonly reason?: string;
+    },
+  ): void {
+    const brief = request.brief ?? this.analyzeBriefForRequest(request);
+    this.auditSeq += 1;
+    const ts = this.options.now();
+    const command = nonEmpty(request.command);
+    const reason = nonEmpty(extra?.reason);
+    const matchedPattern = nonEmpty(extra?.matchedPattern);
+    const ruleId = nonEmpty(extra?.ruleId);
+
+    this.pushAuditRecord({
+      id: `audit:${request.requestId}:${this.auditSeq}`,
+      ts,
+      agentType: request.agentType,
+      projectName: request.projectName,
+      cwd: request.cwd,
+      toolName: request.toolName,
+      ...(command === undefined ? {} : { command }),
+      headline: brief.headline,
+      riskLevel: brief.riskLevel,
+      outcome,
+      ...(matchedPattern === undefined ? {} : { matchedPattern }),
+      ...(ruleId === undefined ? {} : { ruleId }),
+      ...(reason === undefined ? {} : { reason }),
+    });
+  }
+
+  private pushAuditRecord(record: ApprovalAuditRecord): void {
+    this.auditRecords.push(record);
+    if (this.auditRecords.length > MAX_AUDIT_RECORDS) {
+      this.auditRecords.splice(0, this.auditRecords.length - MAX_AUDIT_RECORDS);
+    }
+  }
+
+  private emitAuditChanged(lastRuleNotice?: string): void {
+    const snapshot = this.getApprovalAuditSnapshot();
+    if (this.options.onAuditChanged !== undefined) {
+      this.options.onAuditChanged(snapshot, lastRuleNotice);
+      return;
+    }
+    this.options.broadcast({
+      type: 'approval_audit_update',
+      audit: snapshot,
+      ...(lastRuleNotice === undefined ? {} : { lastRuleNotice }),
+      ts: this.options.now(),
+    });
+  }
+
+  private analyzeBriefForRequest(request: InteractionRequest): ApprovalDecisionBrief {
+    const activePeerMutations = this.options.getActivePeerMutations?.(request);
+    return analyzeApprovalRequest({
+      toolName: request.toolName,
+      command: request.command,
+      reason: request.reason,
+      cwd: request.cwd,
+      requestSessionId: request.sessionId,
+      ...(activePeerMutations === undefined ? {} : { activePeerMutations }),
+    });
+  }
+
+  private enrichRequestWithBrief(request: InteractionRequest): InteractionRequest {
+    if (request.kind !== 'permission') {
+      return request;
+    }
+    const activePeerMutations = this.options.getActivePeerMutations?.(request);
+    if (request.brief === undefined) {
+      const brief = analyzeApprovalRequest({
+        toolName: request.toolName,
+        command: request.command,
+        reason: request.reason,
+        cwd: request.cwd,
+        requestSessionId: request.sessionId,
+        ...(activePeerMutations === undefined ? {} : { activePeerMutations }),
+      });
+      return { ...request, brief };
+    }
+    if (
+      request.brief.activeConflicts === undefined &&
+      activePeerMutations !== undefined &&
+      activePeerMutations.length > 0
+    ) {
+      const brief = applyApprovalPeerConflicts(request.brief, {
+        toolName: request.toolName,
+        command: request.command,
+        reason: request.reason,
+        cwd: request.cwd,
+        requestSessionId: request.sessionId,
+        activePeerMutations,
+      });
+      if (brief !== request.brief) {
+        return { ...request, brief };
+      }
+    }
+    return request;
   }
 
   /** 把对应会话临时置为 `waiting_user`（顶部卡片一眼看出是在等人）。 */

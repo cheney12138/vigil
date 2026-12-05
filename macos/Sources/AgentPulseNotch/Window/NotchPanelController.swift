@@ -688,20 +688,31 @@ final class NotchPanelController {
             hoverCollapseTask?.cancel()
             hoverCollapseTask = nil
 
+            let isPeeking = store.visualPeek || store.completionPeek != nil
+            if isPeeking {
+                let peekRect = NotchGeometry.peekHitRect(
+                    for: metrics,
+                    horizontalOffset: horizontalAvoidanceOffset
+                )
+                hoverExpandTask?.cancel()
+                hoverExpandTask = nil
+                store.setCompletionPeekHovered(peekRect.contains(mouseLocation))
+                return
+            }
+
+            store.setCompletionPeekHovered(false)
+
             guard store.hoverToExpandEnabled else {
                 hoverExpandTask?.cancel()
                 hoverExpandTask = nil
                 return
             }
 
-            let isPeeking = store.visualPeek || store.completionPeek != nil
-            let hitRect = isPeeking
-                ? NotchGeometry.peekHitRect(for: metrics, horizontalOffset: horizontalAvoidanceOffset)
-                : NotchGeometry.collapsedHitRect(
-                    for: metrics,
-                    alertBannerVisible: false,
-                    horizontalOffset: horizontalAvoidanceOffset
-                )
+            let hitRect = NotchGeometry.collapsedHitRect(
+                for: metrics,
+                alertBannerVisible: false,
+                horizontalOffset: horizontalAvoidanceOffset
+            )
             let inCollapsed = hitRect.contains(mouseLocation)
 
             guard inCollapsed else {
@@ -720,13 +731,12 @@ final class NotchPanelController {
                     guard !Task.isCancelled, let self else { return }
                     self.hoverExpandTask = nil
                     let stillPeeking = self.store.visualPeek || self.store.completionPeek != nil
-                    let currentHitRect = stillPeeking
-                        ? NotchGeometry.peekHitRect(for: self.metrics, horizontalOffset: self.horizontalAvoidanceOffset)
-                        : NotchGeometry.collapsedHitRect(
-                            for: self.metrics,
-                            alertBannerVisible: false,
-                            horizontalOffset: self.horizontalAvoidanceOffset
-                        )
+                    guard !stillPeeking else { return }
+                    let currentHitRect = NotchGeometry.collapsedHitRect(
+                        for: self.metrics,
+                        alertBannerVisible: false,
+                        horizontalOffset: self.horizontalAvoidanceOffset
+                    )
                     guard self.isVisible,
                           !self.isHiddenForFullscreen,
                           !self.store.isExpanded,
@@ -734,14 +744,11 @@ final class NotchPanelController {
                           !self.suppressHoverExpandUntilExit,
                           NSEvent.pressedMouseButtons == 0,
                           currentHitRect.contains(NSEvent.mouseLocation) else { return }
-                    if self.store.completionPeek != nil {
-                        self.store.activateCompletionPeek()
-                    } else {
-                        self.store.setExpanded(true)
-                    }
+                    self.store.setExpanded(true)
                 }
             }
         } else {
+            store.setCompletionPeekHovered(false)
             hoverExpandTask?.cancel()
             hoverExpandTask = nil
 

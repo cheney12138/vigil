@@ -357,6 +357,34 @@ export interface StopAttribution {
   readonly errorMessage?: string;
 }
 
+export interface TurnTelemetry {
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly totalTokens: number;
+  readonly llmCalls: number;
+  readonly latestContextTokens?: number;
+  readonly latestModel?: string;
+}
+
+export interface WaveBudgetAlert {
+  readonly severity: 'amber' | 'red';
+  readonly reason: string;
+  readonly suggestion: string;
+}
+
+export interface WaveLiveTelemetry {
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly totalTokens: number;
+  readonly llmCalls: number;
+  readonly estimatedCostUsd?: number;
+  readonly latestContextTokens?: number;
+  readonly contextWindowTokens?: number;
+  readonly contextFillRatio?: number;
+  readonly model?: string;
+  readonly budgetAlert?: WaveBudgetAlert;
+}
+
 export interface TurnProjection {
   readonly id: string;
   readonly turnIndex: number;
@@ -407,6 +435,8 @@ export interface TurnProjection {
   readonly stopAttribution?: StopAttribution;
   /** Latest error message captured from an in-flight failed LLM response (cleared on subsequent activity). */
   readonly lastErrorMessage?: string;
+  /** Pure 0-token live LLM token & context telemetry for this turn. */
+  readonly telemetry?: TurnTelemetry;
 }
 
 export type SteeringDecision = 'observe' | 'intervene';
@@ -656,6 +686,8 @@ export interface WorkWave {
   readonly historicalTrap?: HistoricalTrapMatch;
   /** Deterministic 0-token attribution when this wave stopped abnormally or silently. */
   readonly stopAttribution?: StopAttribution;
+  /** Pure 0-token live cost, token, context fill ratio, and budget guardrail telemetry. */
+  readonly liveTelemetry?: WaveLiveTelemetry;
   readonly multicaIssue?: MulticaIssueContext;
 }
 
@@ -979,3 +1011,16 @@ export type HarnessPlaybookId =
 
 export type * from './managed-artifacts.js';
 export type * from './llm-config.js';
+export type {
+  ActivePeerMutation,
+  AnalyzeApprovalInput,
+  ApprovalAllowPattern,
+  ApprovalAuditOutcome,
+  ApprovalAuditRecord,
+  ApprovalAuditSnapshot,
+  ApprovalDecisionBrief,
+  ApprovalDenyRuleSuggestion,
+  ApprovalFileConflictHint,
+  ApprovalRiskLevel,
+  SessionAlwaysAllowRuleSummary,
+} from './approval-brief.js';

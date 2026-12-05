@@ -930,6 +930,12 @@ export class UnixSocketServer implements IpcServerPort {
       case 'llm_config_test':
         this.handleLlmConfigTest(state, message);
         return;
+      case 'approval_audit_refresh':
+        this.handleApprovalAuditRefresh(state);
+        return;
+      case 'revoke_always_allow_rule':
+        this.handleRevokeAlwaysAllowRule(state, message);
+        return;
       default:
         this.write(state, {
           type: 'error',
@@ -955,6 +961,7 @@ export class UnixSocketServer implements IpcServerPort {
     const costAuditSnapshot = this.handlers?.getCostAuditSnapshot?.();
     const managedArtifacts = this.handlers?.getManagedArtifacts?.();
     const llmConfig = this.handlers?.getLlmConfig?.();
+    const approvalAudit = this.handlers?.getApprovalAudit?.();
     this.write(state, {
       type: 'snapshot',
       sessions,
@@ -970,6 +977,7 @@ export class UnixSocketServer implements IpcServerPort {
       ...(harnessWorkshop === undefined ? {} : { harnessWorkshop }),
       ...(managedArtifacts === undefined ? {} : { managedArtifacts }),
       ...(llmConfig === undefined ? {} : { llmConfig }),
+      ...(approvalAudit === undefined ? {} : { approvalAudit }),
       ts: Date.now(),
     });
     if (assetCandidates !== undefined) {
@@ -2077,6 +2085,94 @@ export class UnixSocketServer implements IpcServerPort {
             latencyMs: Math.max(0, Date.now() - startedAt),
             errorMessage: error instanceof Error ? error.message : String(error),
           },
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleApprovalAuditRefresh(state: ClientState): void {
+    const handler = this.handlers?.onApprovalAuditRefresh;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'approval_audit_refresh',
+        ok: false,
+        detail: '审批审计服务未启用',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler())
+      .then((audit) => {
+        this.write(state, {
+          type: 'approval_audit_update',
+          audit,
+          ts: Date.now(),
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'approval_audit_refresh',
+          ok: false,
+          detail: error instanceof Error ? error.message : String(error),
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleRevokeAlwaysAllowRule(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'revoke_always_allow_rule' }>,
+  ): void {
+    const handler = this.handlers?.onRevokeAlwaysAllowRule;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'revoke_always_allow_rule',
+        ok: false,
+        detail: '审批规则撤销服务未启用',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const raw = message as unknown as Record<string, unknown>;
+    const sessionId = nonEmptyString(raw.sessionId);
+    const ruleKey = nonEmptyString(raw.ruleKey);
+    const clearAll = typeof raw.clearAll === 'boolean' ? raw.clearAll : undefined;
+
+    void Promise.resolve()
+      .then(() =>
+        handler({
+          ...(sessionId === undefined ? {} : { sessionId }),
+          ...(ruleKey === undefined ? {} : { ruleKey }),
+          ...(clearAll === undefined ? {} : { clearAll }),
+        }),
+      )
+      .then((audit) => {
+        const ts = Date.now();
+        this.write(state, {
+          type: 'ack',
+          requestType: 'revoke_always_allow_rule',
+          ok: true,
+          ts,
+        });
+        this.broadcast({
+          type: 'approval_audit_update',
+          audit,
+          lastRuleNotice: clearAll === true ? '已清除全部会话豁免规则' : '已撤销会话豁免规则',
+          ts,
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'revoke_always_allow_rule',
+          ok: false,
+          detail: error instanceof Error ? error.message : String(error),
           ts: Date.now(),
         });
       });

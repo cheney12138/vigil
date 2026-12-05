@@ -1,0 +1,531 @@
+import Foundation
+import SwiftUI
+import XCTest
+
+@testable import AgentPulseNotch
+
+final class ApprovalDecisionBriefTests: XCTestCase {
+
+    // MARK: - Helpers
+
+    private func makeIsolatedDefaults() -> UserDefaults {
+        let suiteName = "ApprovalDecisionBriefTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        return defaults
+    }
+
+    private func decodeJsonObject(_ line: String) throws -> [String: Any] {
+        let obj = try JSONSerialization.jsonObject(with: Data(line.utf8))
+        return try XCTUnwrap(obj as? [String: Any])
+    }
+
+    // MARK: - InteractionRequest + Brief
+
+    func testInteractionRequestDecodesFullBriefAndLegacyWithoutBrief() throws {
+        let withBriefJson = """
+        {
+          "requestId": "req-brief-1",
+          "kind": "permission",
+          "agentType": "claude-code",
+          "sessionId": "sess-1",
+          "cwd": "/Users/dev/agentBuild",
+          "projectName": "agentBuild",
+          "toolName": "Bash",
+          "createdAt": 1759260000000,
+          "expiresAt": 1759260060000,
+          "command": "rm -rf dist && git push --force origin main",
+          "reason": "清理产物并强推",
+          "brief": {
+            "riskLevel": "high",
+            "headline": "删除 dist 目录并强推远端分支",
+            "factors": ["不可逆删除", "强推远端"],
+            "targets": ["dist", "origin/main"],
+            "riskHighlights": ["rm -rf dist", "git push --force"],
+            "allowPattern": {
+              "pattern": "git status",
+              "displayLabel": "git status"
+            },
+            "denyRuleSuggestion": {
+              "regexPattern": "git\\\\s+push\\\\s+--force",
+              "displayLabel": "git push --force",
+              "reason": "禁止强制覆盖远端分支历史"
+            },
+            "extraFutureField": "ignored"
+          }
+        }
+        """
+
+        let fullRequest = try JSONDecoder().decode(InteractionRequest.self, from: Data(withBriefJson.utf8))
+        XCTAssertEqual(fullRequest.requestId, "req-brief-1")
+        let brief = try XCTUnwrap(fullRequest.brief)
+        XCTAssertEqual(brief.riskLevel, .high)
+        XCTAssertEqual(brief.headline, "删除 dist 目录并强推远端分支")
+        XCTAssertEqual(brief.factors, ["不可逆删除", "强推远端"])
+        XCTAssertEqual(brief.targets, ["dist", "origin/main"])
+        XCTAssertEqual(brief.riskHighlights, ["rm -rf dist", "git push --force"])
+        XCTAssertEqual(brief.allowPattern?.pattern, "git status")
+        XCTAssertEqual(brief.allowPattern?.displayLabel, "git status")
+        XCTAssertEqual(brief.denyRuleSuggestion?.regexPattern, "git\\s+push\\s+--force")
+        XCTAssertEqual(brief.denyRuleSuggestion?.displayLabel, "git push --force")
+        XCTAssertEqual(brief.denyRuleSuggestion?.reason, "禁止强制覆盖远端分支历史")
+        XCTAssertNil(brief.activeConflicts, "未提供 activeConflicts 时应向后兼容为 nil")
+
+        // 旧版 Daemon 不发送 brief：必须平稳解码为 nil
+        let legacyJson = """
+        {
+          "requestId": "req-legacy-1",
+          "kind": "permission",
+          "agentType": "pi",
+          "sessionId": "sess-2",
+          "cwd": "/Users/dev/agentBuild",
+          "projectName": "agentBuild",
+          "toolName": "bash",
+          "createdAt": 1759260000000,
+          "expiresAt": 0,
+          "command": "npm test"
+        }
+        """
+        let legacyRequest = try JSONDecoder().decode(InteractionRequest.self, from: Data(legacyJson.utf8))
+        XCTAssertNil(legacyRequest.brief)
+
+        // 未知 riskLevel 宽容回落为 .medium
+        let unknownRiskJson = """
+        {
+          "riskLevel": "extreme_future",
+          "headline": "未知风险级别测试"
+        }
+        """
+        let tolerantBrief = try JSONDecoder().decode(ApprovalDecisionBrief.self, from: Data(unknownRiskJson.utf8))
+        XCTAssertEqual(tolerantBrief.riskLevel, .medium)
+        XCTAssertEqual(tolerantBrief.factors, [])
+        XCTAssertEqual(tolerantBrief.targets, [])
+        XCTAssertEqual(tolerantBrief.riskHighlights, [])
+        XCTAssertNil(tolerantBrief.activeConflicts)
+    }
+
+    func testApprovalDecisionBriefDecodesActiveConflictsAndDefaultsNilWhenMissing() throws {
+        let withConflictsJson = """
+        {
+          "riskLevel": "high",
+          "headline": "修改正在被其他 Agent 编辑的源文件",
+          "factors": ["跨 Agent 文件冲突"],
+          "targets": ["src/app.ts"],
+          "riskHighlights": [],
+          "activeConflicts": [
+            {
+              "filePath": "src/app.ts",
+              "fileName": "app.ts",
+              "conflictingAgents": ["Codex", "Claude Code"]
+            },
+            {
+              "filePath": "src/domain/types.ts",
+              "conflictingAgents": ["Pi"]
+            }
+          ]
+        }
+        """
+
+        let briefWithConflicts = try JSONDecoder().decode(
+            ApprovalDecisionBrief.self,
+            from: Data(withConflictsJson.utf8)
+        )
+        let conflicts = try XCTUnwrap(briefWithConflicts.activeConflicts)
+        XCTAssertEqual(conflicts.count, 2)
+        XCTAssertEqual(conflicts[0], ApprovalFileConflictHint(
+            filePath: "src/app.ts",
+            fileName: "app.ts",
+            conflictingAgents: ["Codex", "Claude Code"]
+        ))
+        XCTAssertEqual(conflicts[1].filePath, "src/domain/types.ts")
+        XCTAssertEqual(conflicts[1].fileName, "types.ts")
+        XCTAssertEqual(conflicts[1].conflictingAgents, ["Pi"])
+
+        let withoutConflictsJson = """
+        {
+          "riskLevel": "low",
+          "headline": "运行只读测试"
+        }
+        """
+        let legacyBrief = try JSONDecoder().decode(
+            ApprovalDecisionBrief.self,
+            from: Data(withoutConflictsJson.utf8)
+        )
+        XCTAssertNil(legacyBrief.activeConflicts)
+
+        let conflictDetail = FileConflictDetail(
+            filePath: "src/app.ts",
+            fileName: "app.ts",
+            sessionIds: ["s1", "s2"],
+            agentLabels: ["Claude", "Codex"]
+        )
+        let busyConflictWs = WorkspaceSummary(
+            id: "ws-conflict",
+            projectName: "agentBuild",
+            cwd: "/Users/dev/agentBuild",
+            isBusy: true,
+            fileConflicts: [conflictDetail]
+        )
+        let idleConflictWs = WorkspaceSummary(
+            id: "ws-idle",
+            projectName: "agentBuild",
+            cwd: "/Users/dev/agentBuild",
+            isBusy: false,
+            fileConflicts: [conflictDetail]
+        )
+        let busyCleanWs = WorkspaceSummary(
+            id: "ws-clean",
+            projectName: "agentBuild",
+            cwd: "/Users/dev/agentBuild",
+            isBusy: true,
+            fileConflicts: []
+        )
+        XCTAssertTrue(busyConflictWs.hasActiveFileConflict)
+        XCTAssertFalse(idleConflictWs.hasActiveFileConflict)
+        XCTAssertFalse(busyCleanWs.hasActiveFileConflict)
+    }
+
+    // MARK: - InteractionResponse Persist Deny Rule
+
+    func testInteractionResponseEncodesPersistDenyRuleAndOmitsNilOptionals() throws {
+        let withRule = IpcClientMessage.interactionResponse(
+            InteractionResponse(
+                requestId: "req-deny-rule",
+                action: .deny,
+                reason: "禁止强推",
+                persistDenyRule: true,
+                denyRulePattern: "git\\s+push\\s+--force"
+            )
+        )
+        let withRuleData = try JSONEncoder().encode(withRule)
+        let withRuleObj = try decodeJsonObject(try XCTUnwrap(String(data: withRuleData, encoding: .utf8)))
+        XCTAssertEqual(withRuleObj["type"] as? String, "interaction_response")
+        let withRuleBody = try XCTUnwrap(withRuleObj["response"] as? [String: Any])
+        XCTAssertEqual(withRuleBody["requestId"] as? String, "req-deny-rule")
+        XCTAssertEqual(withRuleBody["action"] as? String, "deny")
+        XCTAssertEqual(withRuleBody["reason"] as? String, "禁止强推")
+        XCTAssertEqual(withRuleBody["persistDenyRule"] as? Bool, true)
+        XCTAssertEqual(withRuleBody["denyRulePattern"] as? String, "git\\s+push\\s+--force")
+
+        let plainAllow = IpcClientMessage.interactionResponse(
+            InteractionResponse(requestId: "req-allow-plain", action: .allow)
+        )
+        let plainData = try JSONEncoder().encode(plainAllow)
+        let plainObj = try decodeJsonObject(try XCTUnwrap(String(data: plainData, encoding: .utf8)))
+        let plainBody = try XCTUnwrap(plainObj["response"] as? [String: Any])
+        XCTAssertNil(plainBody["persistDenyRule"], "nil 的 persistDenyRule 不应序列化进 JSON")
+        XCTAssertNil(plainBody["denyRulePattern"], "nil 的 denyRulePattern 不应序列化进 JSON")
+    }
+
+    // MARK: - ServerMessage Snapshot & ApprovalAuditUpdate
+
+    func testServerMessageDecodesApprovalAuditInSnapshotAndUpdate() throws {
+        let snapshotJson = """
+        {
+          "type": "snapshot",
+          "sessions": [],
+          "approvalAudit": {
+            "records": [
+              {
+                "id": "aud-1",
+                "ts": 1759260100000,
+                "agentType": "claude-code",
+                "projectName": "agentBuild",
+                "cwd": "/Users/dev/agentBuild",
+                "toolName": "Bash",
+                "command": "npm test",
+                "headline": "运行测试套件",
+                "riskLevel": "low",
+                "outcome": "auto_allow",
+                "matchedPattern": "npm test"
+              }
+            ],
+            "activeRules": [
+              {
+                "ruleKey": "rk-1",
+                "sessionId": "sess-1",
+                "agentType": "claude-code",
+                "projectName": "agentBuild",
+                "toolName": "Bash",
+                "pattern": "npm test",
+                "displayLabel": "npm test",
+                "hitCount": 3,
+                "createdAt": 1759260000000
+              }
+            ],
+            "ts": 1759260105000
+          },
+          "ts": 1759260105000
+        }
+        """
+
+        let snapshotMsg = try JSONDecoder().decode(IpcServerMessage.self, from: Data(snapshotJson.utf8))
+        guard case let .snapshot(_, _, _, _, _, _, _, _, approvalAudit, ts) = snapshotMsg else {
+            return XCTFail("expected .snapshot, got \(snapshotMsg)")
+        }
+        XCTAssertEqual(ts, 1_759_260_105_000)
+        let snapshotAudit = try XCTUnwrap(approvalAudit)
+        XCTAssertEqual(snapshotAudit.records.count, 1)
+        XCTAssertEqual(snapshotAudit.records.first?.outcome, .autoAllow)
+        XCTAssertEqual(snapshotAudit.records.first?.riskLevel, .low)
+        XCTAssertEqual(snapshotAudit.activeRules.count, 1)
+        XCTAssertEqual(snapshotAudit.activeRules.first?.id, "sess-1::rk-1")
+        XCTAssertEqual(snapshotAudit.activeRules.first?.hitCount, 3)
+
+        let updateJson = """
+        {
+          "type": "approval_audit_update",
+          "audit": {
+            "records": [
+              {
+                "id": "aud-2",
+                "ts": 1759260200000,
+                "agentType": "pi",
+                "projectName": "agentBuild",
+                "cwd": "/Users/dev/agentBuild",
+                "toolName": "bash",
+                "command": "git push --force",
+                "headline": "强制推送远端分支",
+                "riskLevel": "high",
+                "outcome": "deny_and_rule",
+                "ruleId": "custom-deny-1",
+                "reason": "禁止强推"
+              },
+              {
+                "id": "aud-3",
+                "ts": 1759260150000,
+                "agentType": "codex",
+                "projectName": "agentBuild",
+                "cwd": "/Users/dev/agentBuild",
+                "toolName": "bash",
+                "headline": "未来未知结果枚举",
+                "riskLevel": "future_level",
+                "outcome": "future_outcome"
+              }
+            ],
+            "activeRules": [],
+            "ts": 1759260200000
+          },
+          "lastRuleNotice": "已写入拦截底线：git push --force",
+          "ts": 1759260200000
+        }
+        """
+
+        let updateMsg = try JSONDecoder().decode(IpcServerMessage.self, from: Data(updateJson.utf8))
+        guard case let .approvalAuditUpdate(audit, notice, updateTs) = updateMsg else {
+            return XCTFail("expected .approvalAuditUpdate, got \(updateMsg)")
+        }
+        XCTAssertEqual(updateTs, 1_759_260_200_000)
+        XCTAssertEqual(notice, "已写入拦截底线：git push --force")
+        XCTAssertEqual(audit.records.count, 2)
+        XCTAssertEqual(audit.records[0].outcome, .denyAndRule)
+        XCTAssertEqual(audit.records[0].ruleId, "custom-deny-1")
+        XCTAssertEqual(audit.records[1].riskLevel, .medium)
+        XCTAssertEqual(audit.records[1].outcome, .fallbackNative)
+    }
+
+    // MARK: - PulseStore Integration & Outbound Commands
+
+    @MainActor
+    func testPulseStoreUpdatesApprovalAuditAndSendsAuditCommands() throws {
+        let client = PulseSocketClient(socketPath: "/tmp/agent-pulse-test-\(UUID().uuidString).sock")
+        let recorder = SentJsonRecorder()
+        client.onSendRawJsonForTesting = { line in
+            recorder.append(line)
+        }
+
+        let store = PulseStore(
+            socketPath: client.socketPath,
+            client: client,
+            userDefaults: makeIsolatedDefaults()
+        )
+
+        XCTAssertEqual(store.approvalAudit, .empty)
+        XCTAssertNil(store.lastApprovalRuleNotice)
+
+        let audit = ApprovalAuditSnapshot(
+            records: [
+                ApprovalAuditRecord(
+                    id: "rec-1",
+                    ts: 1_759_260_300_000,
+                    agentType: "claude-code",
+                    projectName: "agentBuild",
+                    cwd: "/Users/dev/agentBuild",
+                    toolName: "Bash",
+                    command: "npm run typecheck",
+                    headline: "运行 TypeScript 类型检查",
+                    riskLevel: .low,
+                    outcome: .alwaysAllow,
+                    matchedPattern: "npm run typecheck"
+                )
+            ],
+            activeRules: [
+                SessionAlwaysAllowRuleSummary(
+                    ruleKey: "rk-typecheck",
+                    sessionId: "sess-a",
+                    agentType: "claude-code",
+                    projectName: "agentBuild",
+                    toolName: "Bash",
+                    pattern: "npm run typecheck",
+                    displayLabel: "npm run typecheck",
+                    hitCount: 2,
+                    createdAt: 1_759_260_250_000
+                )
+            ],
+            ts: 1_759_260_300_000
+        )
+
+        store.handle(.approvalAuditUpdate(
+            audit: audit,
+            lastRuleNotice: "已为本会话记住安全同类放行：npm run typecheck",
+            ts: 1_759_260_300_000
+        ))
+
+        XCTAssertEqual(store.approvalAudit, audit)
+        XCTAssertEqual(store.lastApprovalRuleNotice, "已为本会话记住安全同类放行：npm run typecheck")
+
+        store.refreshApprovalAudit()
+        let refreshObj = try decodeJsonObject(try XCTUnwrap(recorder.last()))
+        XCTAssertEqual(refreshObj["type"] as? String, "approval_audit_refresh")
+
+        store.revokeAlwaysAllowRule(sessionId: "sess-a", ruleKey: "rk-typecheck")
+        let revokeObj = try decodeJsonObject(try XCTUnwrap(recorder.last()))
+        XCTAssertEqual(revokeObj["type"] as? String, "revoke_always_allow_rule")
+        XCTAssertEqual(revokeObj["sessionId"] as? String, "sess-a")
+        XCTAssertEqual(revokeObj["ruleKey"] as? String, "rk-typecheck")
+        XCTAssertEqual(revokeObj["clearAll"] as? Bool, false)
+
+        store.clearAllAlwaysAllowRules()
+        let clearObj = try decodeJsonObject(try XCTUnwrap(recorder.last()))
+        XCTAssertEqual(clearObj["type"] as? String, "revoke_always_allow_rule")
+        XCTAssertNil(clearObj["sessionId"])
+        XCTAssertNil(clearObj["ruleKey"])
+        XCTAssertEqual(clearObj["clearAll"] as? Bool, true)
+    }
+
+    @MainActor
+    func testBriefCardAndAutomationAuditSettingsRenderOffscreenAt760pt() throws {
+        let store = PulseStore(
+            socketPath: "/tmp/agent-pulse-test-\(UUID().uuidString).sock",
+            userDefaults: makeIsolatedDefaults()
+        )
+        let highRequest = InteractionRequest(
+            requestId: "req-ui-high",
+            kind: .permission,
+            agentType: "claude-code",
+            sessionId: "sess-ui",
+            cwd: "/Users/dev/agentBuild",
+            projectName: "agentBuild",
+            toolName: "Bash",
+            createdAt: 1_759_260_000_000,
+            expiresAt: 0,
+            command: "rm -rf dist && git push --force origin main",
+            reason: "需要确认危险命令",
+            brief: ApprovalDecisionBrief(
+                riskLevel: .high,
+                headline: "删除产物并强推远端分支",
+                factors: ["不可逆删除", "强推远端"],
+                targets: ["dist", "origin/main"],
+                riskHighlights: ["rm -rf dist", "git push --force"],
+                allowPattern: nil,
+                denyRuleSuggestion: ApprovalDenyRuleSuggestion(
+                    regexPattern: "git\\s+push\\s+--force",
+                    displayLabel: "git push --force",
+                    reason: "禁止强推"
+                ),
+                activeConflicts: [
+                    ApprovalFileConflictHint(
+                        filePath: "src/a.ts",
+                        fileName: "a.ts",
+                        conflictingAgents: ["Codex"]
+                    ),
+                    ApprovalFileConflictHint(
+                        filePath: "src/b.ts",
+                        fileName: "b.ts",
+                        conflictingAgents: ["Claude"]
+                    ),
+                    ApprovalFileConflictHint(
+                        filePath: "src/c.ts",
+                        fileName: "c.ts",
+                        conflictingAgents: ["Pi"]
+                    ),
+                ]
+            )
+        )
+        let cardView = InteractionPromptCard(store: store, requests: [highRequest])
+            .frame(width: 440)
+            .environment(store)
+            .environment(\.colorScheme, .dark)
+        let cardRenderer = ImageRenderer(content: cardView)
+        cardRenderer.scale = 2.0
+        XCTAssertNotNil(cardRenderer.cgImage)
+
+        store.handle(.approvalAuditUpdate(
+            audit: ApprovalAuditSnapshot(
+                records: [
+                    ApprovalAuditRecord(
+                        id: "rec-ui-1",
+                        ts: 1_759_260_300_000,
+                        agentType: "claude-code",
+                        projectName: "agentBuild",
+                        cwd: "/Users/dev/agentBuild",
+                        toolName: "Bash",
+                        command: "npm test",
+                        headline: "运行测试套件",
+                        riskLevel: .low,
+                        outcome: .autoAllow,
+                        matchedPattern: "npm test"
+                    )
+                ],
+                activeRules: [
+                    SessionAlwaysAllowRuleSummary(
+                        ruleKey: "rk-ui",
+                        sessionId: "sess-ui",
+                        agentType: "claude-code",
+                        projectName: "agentBuild",
+                        toolName: "Bash",
+                        pattern: "npm test",
+                        displayLabel: "npm test",
+                        hitCount: 1,
+                        createdAt: 1_759_260_200_000
+                    )
+                ],
+                ts: 1_759_260_300_000
+            ),
+            lastRuleNotice: "已为本会话记住安全同类放行：npm test",
+            ts: 1_759_260_300_000
+        ))
+
+        let settingsView = SettingsView(
+            store: store,
+            accessibilityMonitor: AccessibilityTrustMonitor(),
+            loginItemModel: LoginItemStatusModel(),
+            initialTab: .automation
+        )
+        .frame(width: 760, height: 820)
+        .environment(\.colorScheme, .dark)
+        .environment(\.vigilEmbedInScrollView, false)
+        let settingsRenderer = ImageRenderer(content: settingsView)
+        settingsRenderer.scale = 2.0
+        let settingsImage = try XCTUnwrap(settingsRenderer.cgImage)
+        XCTAssertEqual(settingsImage.width, 760 * 2)
+        XCTAssertEqual(settingsImage.height, 820 * 2)
+    }
+}
+
+private final class SentJsonRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lines: [String] = []
+
+    func append(_ line: String) {
+        lock.lock()
+        lines.append(line)
+        lock.unlock()
+    }
+
+    func last() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lines.last
+    }
+}

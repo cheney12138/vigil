@@ -132,6 +132,14 @@ public final class PulseSocketClient: @unchecked Sendable {
         sendRawEncodable(RuntimeGuardrailConfigPayload(enabled: enabled))
     }
 
+    public func sendApprovalAuditRefresh() {
+        send(.approvalAuditRefresh)
+    }
+
+    public func sendRevokeAlwaysAllowRule(sessionId: String?, ruleKey: String?, clearAll: Bool) {
+        send(.revokeAlwaysAllowRule(sessionId: sessionId, ruleKey: ruleKey, clearAll: clearAll))
+    }
+
     private func sendRawEncodable<T: Encodable>(_ message: T) {
         guard var payload = try? JSONEncoder().encode(message) else { return }
         if let line = String(data: payload, encoding: .utf8) {

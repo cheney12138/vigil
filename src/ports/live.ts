@@ -1,4 +1,11 @@
 import type {
+  ApprovalAllowPattern,
+  ApprovalAuditOutcome,
+  ApprovalAuditRecord,
+  ApprovalAuditSnapshot,
+  ApprovalDecisionBrief,
+  ApprovalDenyRuleSuggestion,
+  ApprovalRiskLevel,
   ArtifactUninstallMode,
   ArtifactUninstallResult,
   AssetAiReview,
@@ -21,6 +28,7 @@ import type {
   MulticaIssueContext,
   NotchPillState,
   PlanStepItem,
+  SessionAlwaysAllowRuleSummary,
   SessionProjection,
   StalledCommandDiagnosis,
   WorkspaceSummary,
@@ -174,6 +182,7 @@ export interface InteractionRequest {
   /** Populated when kind === 'permission'. */
   readonly command?: string;
   readonly reason?: string;
+  readonly brief?: ApprovalDecisionBrief;
   /** Populated when kind === 'question'. */
   readonly questions?: readonly InteractionQuestionItem[];
 }
@@ -197,6 +206,8 @@ export interface InteractionResponse {
   readonly action: InteractionAction;
   readonly reason?: string;
   readonly answers?: readonly InteractionAnswer[];
+  readonly persistDenyRule?: boolean;
+  readonly denyRulePattern?: string;
 }
 
 // ============================================================================
@@ -204,6 +215,14 @@ export interface InteractionResponse {
 // ============================================================================
 
 export type {
+  ApprovalAllowPattern,
+  ApprovalAuditOutcome,
+  ApprovalAuditRecord,
+  ApprovalAuditSnapshot,
+  ApprovalDecisionBrief,
+  ApprovalDenyRuleSuggestion,
+  ApprovalRiskLevel,
+  SessionAlwaysAllowRuleSummary,
   ManagedAgentSourceId,
   HarnessPlaybookId,
   ArtifactUninstallMode,
@@ -656,6 +675,13 @@ export type IpcClientMessage =
       readonly type: 'llm_config_test';
       readonly requestId: string;
       readonly target: LlmConfigTestRequest;
+    }
+  | { readonly type: 'approval_audit_refresh' }
+  | {
+      readonly type: 'revoke_always_allow_rule';
+      readonly sessionId?: string;
+      readonly ruleKey?: string;
+      readonly clearAll?: boolean;
     };
 
 export type IpcServerMessage =
@@ -671,6 +697,7 @@ export type IpcServerMessage =
       readonly harnessWorkshop?: HarnessWorkshopSnapshot;
       readonly managedArtifacts?: ManagedArtifactsSnapshot;
       readonly llmConfig?: LlmConfigSnapshot;
+      readonly approvalAudit?: ApprovalAuditSnapshot;
       readonly ts: number;
     }
   | {
@@ -756,6 +783,12 @@ export type IpcServerMessage =
       readonly type: 'llm_config_test_result';
       readonly requestId: string;
       readonly result: LlmConnectivityTestResult;
+      readonly ts: number;
+    }
+  | {
+      readonly type: 'approval_audit_update';
+      readonly audit: ApprovalAuditSnapshot;
+      readonly lastRuleNotice?: string;
       readonly ts: number;
     }
   | {
@@ -867,6 +900,13 @@ export interface IpcServerHandlers {
   ) => Promise<InteractionResponse>;
   /** Called when a subscribed UI client submits an interaction_response. */
   readonly onInteractionResponse?: (response: InteractionResponse) => void;
+  readonly getApprovalAudit?: () => ApprovalAuditSnapshot;
+  readonly onApprovalAuditRefresh?: () => ApprovalAuditSnapshot | Promise<ApprovalAuditSnapshot>;
+  readonly onRevokeAlwaysAllowRule?: (payload: {
+    readonly sessionId?: string;
+    readonly ruleKey?: string;
+    readonly clearAll?: boolean;
+  }) => ApprovalAuditSnapshot | Promise<ApprovalAuditSnapshot>;
 }
 
 export interface IpcServerPort {

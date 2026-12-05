@@ -24,6 +24,7 @@ import { isNoiseFilePath, isVerificationOutputFeature } from './code-change-anal
 import { extractCommandKey } from './command-slo.js';
 import { evaluateDeliveryReceipt, evaluateRuntimeGuardrails } from './quality-guard.js';
 import { evaluateStopAttribution } from './stop-attribution.js';
+import { aggregateTurnTelemetry } from './wave-telemetry.js';
 
 /**
  * Turn-level roll-up (Layer 2, pure deterministic projection).
@@ -1085,6 +1086,7 @@ function buildTurn(
   const stopAttribution = hasTurnFacts
     ? evaluateStopAttribution({ facts: turnFacts, isRunning })
     : undefined;
+  const telemetry = hasTurnFacts ? aggregateTurnTelemetry(turnFacts) : undefined;
   const evidenceLevel = computeTurnEvidenceLevel(episodes, totals, activeAlerts, deliveryReceipt);
 
   let activeGuardrail: GuardrailAlert | undefined;
@@ -1165,6 +1167,7 @@ function buildTurn(
     ...(deliveryReceipt === undefined ? {} : { deliveryReceipt }),
     ...(activeGuardrail === undefined ? {} : { activeGuardrail }),
     ...(stopAttribution === undefined ? {} : { stopAttribution }),
+    ...(telemetry === undefined ? {} : { telemetry }),
   };
 }
 
@@ -1229,6 +1232,8 @@ function buildZeroActionTurn(
     hasFactsLedger && turnFacts.length > 0
       ? evaluateStopAttribution({ facts: turnFacts, isRunning })
       : undefined;
+  const telemetry =
+    hasFactsLedger && turnFacts.length > 0 ? aggregateTurnTelemetry(turnFacts) : undefined;
   const hasLlmStopFault = stopAttribution?.blame === 'llm';
 
   // 已收口且无计划步骤、无 LLM 故障的纯聊天回合不落卡片，保持编码时间线干净；
@@ -1322,6 +1327,7 @@ function buildZeroActionTurn(
     ...(deliveryReceipt === undefined ? {} : { deliveryReceipt }),
     ...(activeGuardrail === undefined ? {} : { activeGuardrail }),
     ...(stopAttribution === undefined ? {} : { stopAttribution }),
+    ...(telemetry === undefined ? {} : { telemetry }),
   };
 }
 

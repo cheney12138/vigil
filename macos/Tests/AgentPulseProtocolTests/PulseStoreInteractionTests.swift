@@ -360,6 +360,7 @@ final class PulseStoreInteractionTests: XCTestCase {
             agentSources: nil,
             harnessWorkshop: nil,
             managedArtifacts: nil,
+            approvalAudit: nil,
             ts: 1_759_260_500_000
         ))
         XCTAssertEqual(store.notchState, idleNotch)
@@ -1140,7 +1141,8 @@ final class PulseStoreInteractionTests: XCTestCase {
         XCTAssertFalse(store.isExpanded)
         let preview = try XCTUnwrap(store.completionPeek)
         XCTAssertEqual(preview.title, "alpha")
-        XCTAssertEqual(preview.subtitle, "已完成 · 实测通过")
+        XCTAssertEqual(preview.subtitle, "改 3 文件 +84 -19 · 校验通过")
+        XCTAssertTrue(preview.hasCodeChanges)
         XCTAssertEqual(preview.completedCount, 1)
         XCTAssertEqual(preview.remainingBusyCount, 1)
         XCTAssertEqual(preview.tone, .success)
@@ -1337,6 +1339,7 @@ final class PulseStoreInteractionTests: XCTestCase {
             agentSources: populatedSources,
             harnessWorkshop: nil,
             managedArtifacts: nil,
+            approvalAudit: nil,
             ts: nowMs
         ))
 
@@ -1377,6 +1380,7 @@ final class PulseStoreInteractionTests: XCTestCase {
             agentSources: sixSources,
             harnessWorkshop: nil,
             managedArtifacts: nil,
+            approvalAudit: nil,
             ts: nowMs
         ))
         let sixView = SettingsView(
@@ -1629,6 +1633,7 @@ final class PulseStoreInteractionTests: XCTestCase {
             agentSources: snapshotSources,
             harnessWorkshop: nil,
             managedArtifacts: nil,
+            approvalAudit: nil,
             ts: 1_759_260_700_000
         ))
         XCTAssertEqual(store.agentSources, snapshotSources)
@@ -3253,6 +3258,7 @@ final class PulseStoreInteractionTests: XCTestCase {
             agentSources: nil,
             harnessWorkshop: nil,
             managedArtifacts: initialSnapshot,
+            approvalAudit: nil,
             ts: 1_759_261_000_000
         ))
         XCTAssertFalse(store.isManagedArtifactsRefreshing)

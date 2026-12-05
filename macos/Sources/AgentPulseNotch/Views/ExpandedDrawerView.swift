@@ -56,6 +56,7 @@ struct ExpandedDrawerView: View {
     @State private var heightReportTask: Task<Void, Never>?
     @State private var selectedMulticaIssueId: String? = nil
     @State private var lastAppliedFocusWorkspaceId: String? = nil
+    @State private var showManualDaemonCommand: Bool = false
 
     /// 展开态内容需要避开屏幕顶部的物理刘海。
     private var topInset: CGFloat {
@@ -290,12 +291,9 @@ struct ExpandedDrawerView: View {
         let guidanceFallback = workspace.steeringGuidance ?? latestGuidance(in: workspace)
         let alertFallback = alertFallbackText(in: workspace)
         let workspaceConflicts = workspace.fileConflicts ?? []
-        let activeRunningCount = primaryWaves.filter(\.isRunning).count
-        // 单张活跃卡时把并发撞车直接收进卡片内统一的异常纠偏区，避免卡片外再挂一条红框导致多个复制按钮；
-        // 仅当同一工作区有 ≥2 张并列活跃卡跨卡撞车时，才在顶部挂全局并发撞车横幅。
-        let showWorkspaceConflictBanner = workspace.isBusy
-            && !workspaceConflicts.isEmpty
-            && activeRunningCount > 1
+        // 只要工作区处于忙碌态且存在并发文件撞车（含跨 Agent 异构碰撞），即在顶部挂出可操作的防撞横幅，
+        // 同时通过 suppressFileConflictGuardrail 抑制卡片内重复提醒。
+        let showWorkspaceConflictBanner = workspace.hasActiveFileConflict
 
         return VStack(alignment: .leading, spacing: 8) {
             if let req = workspace.multicaRequirement {
@@ -312,8 +310,15 @@ struct ExpandedDrawerView: View {
                 FileConflictBanner(
                     conflicts: workspaceConflicts,
                     activeConflictPrompt: workspace.activeConflictPrompt,
+                    workspaceCwd: workspace.cwd,
                     onCopyPrompt: { prompt in
                         store.copyToClipboard(prompt, toast: "冲突协调指令已复制 ✓")
+                    },
+                    onOpenFile: { filePath in
+                        openConflictFile(filePath, in: workspace)
+                    },
+                    onFocusSession: { sessionId in
+                        focusConflictSession(sessionId, in: workspace)
                     }
                 )
             }
@@ -340,6 +345,58 @@ struct ExpandedDrawerView: View {
                 }
             }
         }
+    }
+
+    private func openConflictFile(_ filePath: String, in workspace: WorkspaceSummary) {
+        let trimmedPath = filePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPath.isEmpty else { return }
+        if let safe = FileDiffReader.resolveSafeFileURL(cwd: workspace.cwd, filePath: trimmedPath) {
+            guard FileManager.default.fileExists(atPath: safe.url.path) else {
+                store.showToast("未找到文件：\(safe.url.lastPathComponent)")
+                return
+            }
+            if let appName = FileEditorLauncher.openFile(
+                safe.url,
+                preferredAgentType: workspace.agentTypes.first
+            ) {
+                store.showToast("已在 \(appName) 打开 \(safe.url.lastPathComponent)")
+            }
+            return
+        }
+        if workspace.cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           trimmedPath.hasPrefix("/"),
+           FileManager.default.fileExists(atPath: trimmedPath) {
+            let url = URL(fileURLWithPath: trimmedPath)
+            if let appName = FileEditorLauncher.openFile(
+                url,
+                preferredAgentType: workspace.agentTypes.first
+            ) {
+                store.showToast("已在 \(appName) 打开 \(url.lastPathComponent)")
+            }
+            return
+        }
+        store.showToast("未找到可打开的文件：\(fileName(trimmedPath))")
+    }
+
+    private func focusConflictSession(_ sessionId: String, in workspace: WorkspaceSummary) {
+        let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        store.selectSession(trimmed)
+        let matchedSession = store.sessions.first(where: { $0.sessionId == trimmed })
+        let matchedWorker = workspace.waves.flatMap(\.workers).first(where: { $0.sessionId == trimmed })
+        let agentType = matchedSession?.agentType
+            ?? matchedWorker?.agentType
+            ?? workspace.agentTypes.first
+            ?? "antigravity"
+        let projectName = matchedSession?.projectName ?? workspace.projectName
+        let cwd = matchedSession?.cwd ?? workspace.cwd
+        store.activateSessionPanel(
+            sessionIds: [trimmed],
+            projectName: projectName,
+            cwd: cwd,
+            agentType: agentType,
+            terminal: matchedSession?.terminal
+        )
     }
 
     /// Multica 需求聚合工作区空闲态：按子 Issue 标识去重，展示最多 4 个不同子 Issue 的最新交付卡；
@@ -486,93 +543,195 @@ struct ExpandedDrawerView: View {
 
     // MARK: - 兜底引导 & 浮层
 
+    @ViewBuilder
     private var emptyState: some View {
+        if store.isConnected {
+            connectedEmptyCard
+        } else {
+            disconnectedCard
+        }
+    }
+
+    private var connectedEmptyCard: some View {
         VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 7) {
-                Image(systemName: store.isConnected ? "tray" : "bolt.horizontal.circle")
+            HStack(alignment: .center, spacing: 7) {
+                Image(systemName: "tray")
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(store.isConnected ? PulsePalette.secondaryText : PulsePalette.warn)
-                Text(store.isConnected ? "Daemon 已连接，暂无活跃会话" : "未连接到 Vigil Daemon")
+                    .foregroundStyle(PulsePalette.secondaryText)
+                Text("Daemon 已连接，暂无活跃会话")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(PulsePalette.primaryText)
                 Spacer(minLength: 0)
             }
 
-            Text(store.isConnected
-                 ? "在任意项目目录里跑一次 Agent（或重放一段历史），会话会自动出现在这里。"
-                 : "在你的项目目录启动守护进程，灵动岛会自动连上本地 Unix Socket：")
+            Text("在任意项目目录里跑一次 Agent（或重放一段历史），会话会自动出现在这里。")
                 .font(.system(size: 9.5))
                 .foregroundStyle(PulsePalette.secondaryText)
                 .fixedSize(horizontal: false, vertical: true)
-
-            HStack(spacing: 6) {
-                Text(Self.drawerCommand)
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundStyle(PulsePalette.bodyText)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer(minLength: 4)
-                Button {
-                    store.copyToClipboard(Self.drawerCommand, toast: "启动命令已复制 ✓")
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "doc.on.doc")
-                            .font(.system(size: 7.5, weight: .bold))
-                        Text("复制")
-                            .font(.system(size: 9, weight: .semibold))
-                    }
-                    .foregroundStyle(PulsePalette.sky)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Capsule(style: .continuous).fill(PulsePalette.sky.opacity(0.16)))
-                    .contentShape(Capsule(style: .continuous))
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(Color.black.opacity(0.35))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .stroke(PulsePalette.hairline, lineWidth: 1)
-            )
-
-            HStack(spacing: 5) {
-                Image(systemName: "network")
-                    .font(.system(size: 8, weight: .medium))
-                Text(store.socketPath)
-                    .font(.system(size: 8.5, design: .monospaced))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer(minLength: 0)
-            }
-            .foregroundStyle(PulsePalette.tertiaryText)
-
-            Button {
-                store.refreshSnapshot()
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 8.5, weight: .bold))
-                    Text("重新连接")
-                        .font(.system(size: 9.5, weight: .semibold))
-                }
-                .foregroundStyle(PulsePalette.primaryText)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
-                .background(Capsule(style: .continuous).fill(PulsePalette.cardFillStrong))
-                .contentShape(Capsule(style: .continuous))
-            }
-            .buttonStyle(.plain)
 
             Spacer(minLength: 0)
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(drawerCardBackground(radius: 12))
+    }
+
+    private var disconnectedCard: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .center, spacing: 7) {
+                Image(systemName: "bolt.horizontal.circle")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(PulsePalette.warn)
+                Text("未连接到 Vigil Daemon")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(PulsePalette.primaryText)
+                Spacer(minLength: 0)
+            }
+
+            Text("无需手动敲命令，点击下方按钮即可自动拉起本地守护进程并接入 Unix Socket。")
+                .font(.system(size: 9.5))
+                .foregroundStyle(PulsePalette.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(alignment: .center, spacing: 8) {
+                Button {
+                    store.startLocalDaemon()
+                } label: {
+                    HStack(alignment: .center, spacing: 4) {
+                        Image(systemName: store.isDaemonActionInFlight ? "hourglass" : "play.fill")
+                            .font(.system(size: 8.5, weight: .bold))
+                        Text(store.isDaemonActionInFlight ? "正在启动…" : "一键启动守护进程")
+                            .font(.system(size: 9.5, weight: .semibold))
+                    }
+                    .foregroundStyle(Color(agentPulseHex: 0x071018))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4.5)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(PulsePalette.emerald.opacity(store.isDaemonActionInFlight ? 0.55 : 0.94))
+                    )
+                    .contentShape(Capsule(style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(store.isDaemonActionInFlight)
+
+                Button {
+                    store.refreshSnapshot()
+                } label: {
+                    HStack(alignment: .center, spacing: 4) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 8.5, weight: .bold))
+                        Text("重新连接")
+                            .font(.system(size: 9.5, weight: .semibold))
+                    }
+                    .foregroundStyle(PulsePalette.primaryText)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4.5)
+                    .background(Capsule(style: .continuous).fill(PulsePalette.cardFillStrong))
+                    .contentShape(Capsule(style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                if store.daemonProbe.canManageLocally && !store.daemonProbe.launchAgentInstalled {
+                    Button {
+                        store.setLaunchAgentEnabled(true)
+                    } label: {
+                        Text("开启开机自启")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(PulsePalette.sky.opacity(store.isDaemonActionInFlight ? 0.45 : 0.90))
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 4)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(store.isDaemonActionInFlight)
+                }
+
+                Spacer(minLength: 0)
+            }
+
+            if let notice = store.lastDaemonActionNotice?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !notice.isEmpty {
+                Text(notice)
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(PulsePalette.warn)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Button {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                        showManualDaemonCommand.toggle()
+                    }
+                } label: {
+                    HStack(alignment: .center, spacing: 4) {
+                        Image(systemName: showManualDaemonCommand ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 8, weight: .semibold))
+                        Text("手动命令")
+                            .font(.system(size: 9.5, weight: .medium))
+                    }
+                    .foregroundStyle(PulsePalette.tertiaryText)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if showManualDaemonCommand {
+                    HStack(alignment: .center, spacing: 6) {
+                        Text(Self.drawerCommand)
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundStyle(PulsePalette.bodyText)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 4)
+                        Button {
+                            store.copyToClipboard(Self.drawerCommand, toast: "启动命令已复制 ✓")
+                        } label: {
+                            HStack(alignment: .center, spacing: 3) {
+                                Image(systemName: "doc.on.doc")
+                                    .font(.system(size: 7.5, weight: .bold))
+                                Text("复制")
+                                    .font(.system(size: 9, weight: .semibold))
+                            }
+                            .foregroundStyle(PulsePalette.sky)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Capsule(style: .continuous).fill(PulsePalette.sky.opacity(0.16)))
+                            .contentShape(Capsule(style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(Color.black.opacity(0.35))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .stroke(PulsePalette.hairline, lineWidth: 1)
+                    )
+
+                    HStack(alignment: .center, spacing: 5) {
+                        Image(systemName: "network")
+                            .font(.system(size: 8, weight: .medium))
+                        Text(store.socketPath)
+                            .font(.system(size: 8.5, design: .monospaced))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 0)
+                    }
+                    .foregroundStyle(PulsePalette.tertiaryText)
+                }
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(drawerCardBackground(radius: 12))
+        .onAppear {
+            store.refreshDaemonLifecycle()
+        }
     }
 
     @ViewBuilder

@@ -245,7 +245,7 @@ final class LlmConfigProtocolTests: XCTestCase {
         """
 
         let legacyMessage = try JSONDecoder().decode(IpcServerMessage.self, from: Data(legacySnapshotJson.utf8))
-        guard case let .snapshot(sessions, _, _, _, _, _, _, _, ts) = legacyMessage else {
+        guard case let .snapshot(sessions, _, _, _, _, _, _, _, _, ts) = legacyMessage else {
             return XCTFail("expected .snapshot, got \(legacyMessage)")
         }
         XCTAssertTrue(sessions.isEmpty)

@@ -1,5 +1,6 @@
 import SwiftUI
 import Foundation
+import AppKit
 
 // ============================================================================
 // WaveSubsections — WaveCard 内部的独立子区块视图
@@ -319,17 +320,48 @@ struct WaveTimelineSection: View {
     }
 }
 
-/// 0-Token 代码级改动汇总（过滤噪音后；焦点卡默认展开前 3 个文件）。
+/// 0-Token 代码级改动汇总（过滤噪音后；焦点卡默认展开前 3 个文件，支持点击展开本地只读 Git Diff）。
 struct WaveCodeChangesSection: View {
     let sourceChanges: [FileChangeSummary]
     let isFocusCard: Bool
     var isWaveRunning: Bool = false
     @Binding var overrideExpanded: Bool?
     @Binding var showAll: Bool
+    var workspaceCwd: String = ""
+    var selectedDiffPath: Binding<String?>? = nil
+    var preferredAgentType: String? = nil
+    var onOpenFile: ((URL) -> Void)? = nil
+    var onFileOpened: ((String, String) -> Void)? = nil
+
+    @State private var internalSelectedDiffPath: String? = nil
+    @State private var diffCache: [String: FileDiffPreview] = [:]
+    @State private var loadingDiffPath: String? = nil
+    @State private var hoveredPath: String? = nil
 
     private static let maxCodeChangeRows = 8
+    private static let maxDiffLines = 80
     /// 焦点卡默认先亮的文件数（再多就收成一行「展开其余 M 个文件」）。
     private static let focusCodeChangePreview = 3
+
+    private var trimmedCwd: String {
+        workspaceCwd.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var canInspectDiff: Bool {
+        !trimmedCwd.isEmpty
+    }
+
+    private var activeDiffPath: String? {
+        selectedDiffPath?.wrappedValue ?? internalSelectedDiffPath
+    }
+
+    private func setActiveDiffPath(_ next: String?) {
+        if let selectedDiffPath {
+            selectedDiffPath.wrappedValue = next
+        } else {
+            internalSelectedDiffPath = next
+        }
+    }
 
     private var totalAddedLines: Int { sourceChanges.reduce(0) { $0 + max(0, $1.addedLines) } }
     private var totalRemovedLines: Int { sourceChanges.reduce(0) { $0 + max(0, $1.removedLines) } }
@@ -360,7 +392,7 @@ struct WaveCodeChangesSection: View {
                         overrideExpanded = !isExpanded
                     }
                 } label: {
-                    HStack(spacing: 4) {
+                    HStack(alignment: .center, spacing: 4) {
                         Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                             .font(.system(size: 6.5, weight: .bold))
                         Text("代码改动 · \(sourceChanges.count) 文件")
@@ -385,9 +417,14 @@ struct WaveCodeChangesSection: View {
                 .help(isExpanded ? "收起代码改动明细" : "展开代码改动明细")
 
                 if isExpanded {
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 4) {
                         ForEach(visibleCodeChanges) { change in
-                            codeChangeRow(change)
+                            VStack(alignment: .leading, spacing: 4) {
+                                codeChangeRow(change)
+                                if canInspectDiff && activeDiffPath == change.path {
+                                    inlineDiffPanel(for: change)
+                                }
+                            }
                         }
                         if canExpandRemainingChanges {
                             expandRemainingChangesButton(sourceChanges.count - Self.focusCodeChangePreview)
@@ -402,6 +439,24 @@ struct WaveCodeChangesSection: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.top, 2)
+            .task(id: activeDiffPath) {
+                guard let targetPath = activeDiffPath,
+                      canInspectDiff,
+                      diffCache[targetPath] == nil else {
+                    return
+                }
+                loadingDiffPath = targetPath
+                let preview = await FileDiffReader.loadDiff(
+                    cwd: trimmedCwd,
+                    filePath: targetPath,
+                    maxLines: Self.maxDiffLines
+                )
+                guard !Task.isCancelled else { return }
+                diffCache[targetPath] = preview
+                if loadingDiffPath == targetPath {
+                    loadingDiffPath = nil
+                }
+            }
         }
     }
 
@@ -426,31 +481,257 @@ struct WaveCodeChangesSection: View {
     }
 
     private func codeChangeRow(_ change: FileChangeSummary) -> some View {
-        HStack(spacing: 5) {
-            Text(fileName(change.path))
+        let isRowExpanded = canInspectDiff && activeDiffPath == change.path
+        let safeURL = existingFileURL(for: change.path)
+        let isHovered = hoveredPath == change.path
+        let showOpenButton = safeURL != nil && (isHovered || isRowExpanded)
+
+        return HStack(alignment: .center, spacing: 5) {
+            Button {
+                guard canInspectDiff else { return }
+                let nextPath = isRowExpanded ? nil : change.path
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                    setActiveDiffPath(nextPath)
+                }
+            } label: {
+                HStack(alignment: .center, spacing: 5) {
+                    if canInspectDiff {
+                        Image(systemName: isRowExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 6.5, weight: .bold))
+                            .foregroundStyle(isRowExpanded ? PulsePalette.sky : PulsePalette.tertiaryText)
+                            .frame(width: 8, alignment: .center)
+                    }
+
+                    Text(fileName(change.path))
+                        .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(isRowExpanded ? PulsePalette.primaryText : PulsePalette.bodyText)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    // 纯符号改名 / 空改动时后端会下发 0/0：绝不渲染「+0 -0」这种假零。
+                    if let added = LineDeltaText.added(change.addedLines) {
+                        Text(added)
+                            .font(.system(size: 8, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(PulsePalette.emerald)
+                    }
+                    if let removed = LineDeltaText.removed(change.removedLines) {
+                        Text(removed)
+                            .font(.system(size: 8, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(PulsePalette.coral)
+                    }
+                    if !change.symbols.isEmpty {
+                        Text(change.symbols.prefix(4).joined(separator: ", "))
+                            .font(.system(size: 8))
+                            .foregroundStyle(PulsePalette.metaText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if let url = safeURL {
+                Button {
+                    openFile(url)
+                } label: {
+                    Image(systemName: "arrow.up.forward.square")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(isHovered ? PulsePalette.primaryText : PulsePalette.secondaryText)
+                        .frame(width: 18, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .opacity(showOpenButton ? 0.92 : 0.0)
+                .allowsHitTesting(showOpenButton)
+                .animation(.easeOut(duration: 0.14), value: showOpenButton)
+                .help("在编辑器中打开完整文件")
+            }
+        }
+        .padding(.horizontal, 5)
+        .padding(.vertical, 2.5)
+        .background(
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .fill(isRowExpanded ? Color.white.opacity(0.065) : (isHovered ? Color.white.opacity(0.04) : Color.clear))
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+        .animation(.easeOut(duration: 0.12), value: isHovered)
+        .onHover { hovering in
+            if hovering {
+                hoveredPath = change.path
+            } else if hoveredPath == change.path {
+                hoveredPath = nil
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func inlineDiffPanel(for change: FileChangeSummary) -> some View {
+        let preview = diffCache[change.path]
+        let isLoading = loadingDiffPath == change.path || preview == nil
+
+        VStack(alignment: .leading, spacing: 5) {
+            if isLoading {
+                Text("正在读取 Git Diff…")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(PulsePalette.secondaryText)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 7)
+            } else if let preview {
+                if !preview.lines.isEmpty {
+                    diffToolbar(for: preview, changePath: change.path)
+
+                    let scrollHeight = min(
+                        CGFloat(180),
+                        max(CGFloat(24), CGFloat(preview.lines.count) * 14.5 + 6)
+                    )
+                    ScrollView([.vertical, .horizontal], showsIndicators: true) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            ForEach(preview.lines) { line in
+                                diffLineRow(line)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 3)
+                    }
+                    .frame(height: scrollHeight)
+                    .padding(.bottom, 3)
+                } else {
+                    Text(preview.emptyReason ?? "暂无未提交的 Git 差异")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(PulsePalette.secondaryText)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 7)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(Color.black.opacity(0.42))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .stroke(Color.white.opacity(0.09), lineWidth: 1)
+        )
+    }
+
+    private func diffToolbar(
+        for preview: FileDiffPreview,
+        changePath: String
+    ) -> some View {
+        HStack(alignment: .center, spacing: 6) {
+            Text(preview.relativePath.isEmpty ? fileName(changePath) : preview.relativePath)
                 .font(.system(size: 8.5, weight: .medium, design: .monospaced))
-                .foregroundStyle(PulsePalette.bodyText)
+                .foregroundStyle(PulsePalette.secondaryText)
                 .lineLimit(1)
                 .truncationMode(.middle)
-            // 纯符号改名 / 空改动时后端会下发 0/0：绝不渲染「+0 -0」这种假零。
-            if let added = LineDeltaText.added(change.addedLines) {
+
+            if preview.isUntracked {
+                Text("新文件")
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(PulsePalette.emerald)
+                    .fixedSize()
+            }
+
+            if let added = LineDeltaText.added(preview.addedCount) {
                 Text(added)
                     .font(.system(size: 8, weight: .semibold, design: .monospaced))
                     .foregroundStyle(PulsePalette.emerald)
+                    .fixedSize()
             }
-            if let removed = LineDeltaText.removed(change.removedLines) {
+            if let removed = LineDeltaText.removed(preview.removedCount) {
                 Text(removed)
                     .font(.system(size: 8, weight: .semibold, design: .monospaced))
                     .foregroundStyle(PulsePalette.coral)
+                    .fixedSize()
             }
-            if !change.symbols.isEmpty {
-                Text(change.symbols.prefix(4).joined(separator: ", "))
-                    .font(.system(size: 8))
+
+            if preview.isTruncated {
+                Text("· 仅前 \(Self.maxDiffLines) 行")
+                    .font(.system(size: 8, weight: .regular))
                     .foregroundStyle(PulsePalette.metaText)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                    .fixedSize()
             }
-            Spacer(minLength: 0)
+
+            Spacer(minLength: 4)
+
+            Button {
+                refreshDiff(for: changePath)
+            } label: {
+                Text("刷新")
+                    .font(.system(size: 8.5, weight: .medium))
+                    .foregroundStyle(PulsePalette.metaText)
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+        }
+        .padding(.horizontal, 8)
+        .padding(.top, 6)
+    }
+
+    private func diffLineRow(_ line: GitDiffLine) -> some View {
+        let textColor: Color = {
+            switch line.kind {
+            case .meta: return PulsePalette.sky.opacity(0.75)
+            case .added: return PulsePalette.emerald
+            case .removed: return PulsePalette.coral
+            case .context: return PulsePalette.primaryText.opacity(0.72)
+            }
+        }()
+        let rowBackground: Color = {
+            switch line.kind {
+            case .added: return PulsePalette.emerald.opacity(0.08)
+            case .removed: return PulsePalette.coral.opacity(0.08)
+            case .meta, .context: return Color.clear
+            }
+        }()
+
+        return Text(line.text)
+            .font(.system(size: 9.5, design: .monospaced))
+            .foregroundStyle(textColor)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 0.75)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(rowBackground)
+    }
+
+    private func existingFileURL(for path: String) -> URL? {
+        guard canInspectDiff,
+              let safe = FileDiffReader.resolveSafeFileURL(cwd: trimmedCwd, filePath: path),
+              FileManager.default.fileExists(atPath: safe.url.path) else {
+            return nil
+        }
+        return safe.url
+    }
+
+    private func openFile(_ url: URL) {
+        if let onOpenFile {
+            onOpenFile(url)
+        } else if let appName = FileEditorLauncher.openFile(url, preferredAgentType: preferredAgentType) {
+            onFileOpened?(url.lastPathComponent, appName)
+        }
+    }
+
+    private func refreshDiff(for path: String) {
+        guard canInspectDiff else { return }
+        diffCache.removeValue(forKey: path)
+        loadingDiffPath = path
+        Task { @MainActor in
+            let preview = await FileDiffReader.loadDiff(
+                cwd: trimmedCwd,
+                filePath: path,
+                maxLines: Self.maxDiffLines
+            )
+            diffCache[path] = preview
+            if loadingDiffPath == path {
+                loadingDiffPath = nil
+            }
         }
     }
 }

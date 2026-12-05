@@ -182,11 +182,16 @@ public struct NotchRootView: View {
                 .frame(width: collapsedOrPeekWidth, height: metrics.collapsedSize.height)
 
                 if let peek = store.completionPeek ?? displayedPeek {
-                    CompletionPeekBarView(peek: peek, onTap: handleCollapsedOrPeekTap)
-                        .frame(width: peekSize.width, height: NotchGeometry.completionPeekShelfHeight, alignment: .top)
-                        .opacity(peeking ? 1 : 0)
-                        .offset(y: peeking ? 0 : -4)
-                        .allowsHitTesting(peeking)
+                    CompletionPeekBarView(
+                        peek: peek,
+                        onTap: handleCollapsedOrPeekTap,
+                        onCopyFollowUp: { store.copyCompletionPeekFollowUp() },
+                        onJumpToHost: { store.jumpFromCompletionPeek() }
+                    )
+                    .frame(width: peekSize.width, height: NotchGeometry.completionPeekShelfHeight, alignment: .top)
+                    .opacity(peeking ? 1 : 0)
+                    .offset(y: peeking ? 0 : -4)
+                    .allowsHitTesting(peeking)
                 }
             }
             .frame(width: collapsedOrPeekWidth, height: collapsedOrPeekHeight, alignment: .top)
@@ -217,19 +222,13 @@ public struct NotchRootView: View {
     }
 }
 
-// MARK: - 完成微展底栏
+// MARK: - 完成微展底栏（5 秒交付速览条）
 
-private struct CompletionPeekBarView: View {
+struct CompletionPeekBarView: View {
     let peek: PulseStore.CompletionPeekState
     let onTap: () -> Void
-
-    private var statusSymbolName: String {
-        switch peek.tone {
-        case .success: return "checkmark.circle.fill"
-        case .warn: return "clock.badge.questionmark"
-        case .failed: return "xmark.circle.fill"
-        }
-    }
+    var onCopyFollowUp: (() -> Void)? = nil
+    var onJumpToHost: (() -> Void)? = nil
 
     private var statusColor: Color {
         switch peek.tone {
@@ -239,12 +238,17 @@ private struct CompletionPeekBarView: View {
         }
     }
 
-    private var statusLabel: String {
-        switch peek.tone {
-        case .success: return "已完成"
-        case .warn: return "待核验"
-        case .failed: return "失败"
+    private var trimmedFollowUpPrompt: String? {
+        guard let raw = peek.followUpPrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
         }
+        return raw
+    }
+
+    private var canJumpToHost: Bool {
+        !peek.cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !peek.sessionId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
@@ -252,18 +256,33 @@ private struct CompletionPeekBarView: View {
             Rectangle()
                 .fill(Color.white.opacity(0.06))
                 .frame(height: 0.75)
-                .padding(.horizontal, 20)
+                .padding(.horizontal, 18)
 
-            HStack(spacing: 10) {
+            HStack(alignment: .center, spacing: 10) {
                 AgentLogoView(agentType: peek.agentType, isProcessing: false, size: 32)
                     .fixedSize()
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(peek.title)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(PulsePalette.primaryText)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                    HStack(alignment: .center, spacing: 5) {
+                        Circle()
+                            .fill(statusColor)
+                            .frame(width: 6, height: 6)
+
+                        Text(peek.title)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(PulsePalette.primaryText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        if peek.remainingBusyCount > 0 {
+                            Text("· 余 \(peek.remainingBusyCount) 运行中")
+                                .font(.system(size: 10, weight: .medium))
+                                .monospacedDigit()
+                                .foregroundStyle(PulsePalette.secondaryText)
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                    }
 
                     Text(peek.subtitle)
                         .font(.system(size: 10.5, weight: .medium))
@@ -274,52 +293,79 @@ private struct CompletionPeekBarView: View {
 
                 Spacer(minLength: 6)
 
-                HStack(spacing: 5) {
-                    HStack(spacing: 4) {
-                        Image(systemName: statusSymbolName)
-                            .font(.system(size: 9.5, weight: .semibold))
-                        Text(statusLabel)
-                            .font(.system(size: 9.5, weight: .semibold))
-                    }
-                    .foregroundStyle(statusColor)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(statusColor.opacity(0.14))
-                    )
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .stroke(statusColor.opacity(0.26), lineWidth: 0.75)
-                    )
-                    .fixedSize()
-
-                    if peek.remainingBusyCount > 0 {
-                        Text("余 \(peek.remainingBusyCount) 运行中")
-                            .font(.system(size: 9, weight: .semibold, design: .rounded))
-                            .monospacedDigit()
-                            .foregroundStyle(Color.white.opacity(0.76))
-                            .padding(.horizontal, 6.5)
-                            .padding(.vertical, 3)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(Color.white.opacity(0.08))
+                HStack(alignment: .center, spacing: 5) {
+                    if trimmedFollowUpPrompt != nil {
+                        let followUpTint = peek.tone == .failed ? PulsePalette.coral : PulsePalette.warn
+                        compactPeekButton(
+                            title: "复制追问",
+                            foreground: followUpTint,
+                            fill: followUpTint.opacity(0.14),
+                            stroke: followUpTint.opacity(0.32),
+                            action: { onCopyFollowUp?() }
+                        )
+                        compactPeekButton(
+                            title: "去窗口",
+                            foreground: PulsePalette.primaryText.opacity(0.88),
+                            fill: Color.white.opacity(0.065),
+                            stroke: Color.white.opacity(0.12),
+                            action: { onJumpToHost?() }
+                        )
+                    } else {
+                        compactPeekButton(
+                            title: peek.hasCodeChanges ? "看改动" : "查看",
+                            foreground: PulsePalette.primaryText.opacity(0.92),
+                            fill: Color.white.opacity(0.08),
+                            stroke: Color.white.opacity(0.14),
+                            action: onTap
+                        )
+                        if canJumpToHost {
+                            compactPeekButton(
+                                title: "去窗口",
+                                foreground: PulsePalette.secondaryText,
+                                fill: Color.white.opacity(0.05),
+                                stroke: Color.white.opacity(0.10),
+                                action: { onJumpToHost?() }
                             )
-                            .overlay(
-                                Capsule(style: .continuous)
-                                    .stroke(Color.white.opacity(0.12), lineWidth: 0.75)
-                            )
-                            .fixedSize()
+                        }
                     }
                 }
+                .fixedSize()
                 .layoutPriority(1)
             }
-            .padding(.horizontal, 20)
+            .padding(.horizontal, 18)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
         }
         .contentShape(Rectangle())
         .onTapGesture {
             onTap()
         }
+    }
+
+    private func compactPeekButton(
+        title: String,
+        foreground: Color,
+        fill: Color,
+        stroke: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 9.5, weight: .semibold))
+                .lineLimit(1)
+                .foregroundStyle(foreground)
+                .padding(.horizontal, 8)
+                .frame(height: 22)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(fill)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(stroke, lineWidth: 0.75)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .fixedSize()
+        }
+        .buttonStyle(.plain)
     }
 }

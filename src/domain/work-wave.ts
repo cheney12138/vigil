@@ -53,6 +53,7 @@ import {
   buildWorkspaceGitSummary,
   reconcileWaveWithGitTruth,
 } from './git-reconciler.js';
+import { buildWaveLiveTelemetry } from './wave-telemetry.js';
 
 /**
  * 抽象任务波次（WorkWave）+ 项目工作区聚合（纯领域，零 I/O）。
@@ -1772,7 +1773,8 @@ function isWorkerCoveredByOrchestratorPass(
 ): boolean {
   if (
     workerItem.entry.worker.role === 'orchestrator' ||
-    workerItem.receipt.verdict !== 'unverified_mutation'
+    (workerItem.receipt.verdict !== 'unverified_mutation' &&
+      workerItem.receipt.verdict !== 'failing_exit')
   ) {
     return false;
   }
@@ -2357,6 +2359,11 @@ function buildParallelWave(
   const planSteps = pickPlanSteps(primaryTurn, entries);
   const deliveryReceipt = mergeDeliveryReceipts(entries);
   const stopAttribution = mergeStopAttribution(entries, counts.isRunning);
+  const liveTelemetry = buildWaveLiveTelemetry(
+    entries
+      .map((entry) => entry.turn)
+      .filter((turn): turn is TurnProjection => turn !== undefined),
+  );
   // 已结束的波次不挂告警横幅：昨天的 red 告警不能冒泡到今天。
   const { activeGuardrail, activeAlertBanner } = resolveWaveGuardrailAndBanner(
     entries,
@@ -2415,6 +2422,7 @@ function buildParallelWave(
     ...(deliveryReceipt === undefined ? {} : { deliveryReceipt }),
     ...(activeGuardrail === undefined ? {} : { activeGuardrail }),
     ...(stopAttribution === undefined ? {} : { stopAttribution }),
+    ...(liveTelemetry === undefined ? {} : { liveTelemetry }),
     ...(waveMultica === undefined ? {} : { multicaIssue: waveMultica }),
   };
 }
@@ -2459,6 +2467,7 @@ function buildSingleTurnWave(
   const planSteps = pickPlanSteps(turn);
   const deliveryReceipt = turn?.deliveryReceipt;
   const stopAttribution = isRunning ? undefined : turn?.stopAttribution;
+  const liveTelemetry = turn === undefined ? undefined : buildWaveLiveTelemetry([turn]);
   const { activeGuardrail, activeAlertBanner } = resolveWaveGuardrailAndBanner(
     [entry],
     isRunning,
@@ -2522,6 +2531,7 @@ function buildSingleTurnWave(
     ...(deliveryReceipt === undefined ? {} : { deliveryReceipt }),
     ...(activeGuardrail === undefined ? {} : { activeGuardrail }),
     ...(stopAttribution === undefined ? {} : { stopAttribution }),
+    ...(liveTelemetry === undefined ? {} : { liveTelemetry }),
     ...(waveMultica === undefined ? {} : { multicaIssue: waveMultica }),
   };
 }
@@ -3085,6 +3095,11 @@ function buildOrchestratedWave(
   const planSteps = pickPlanSteps(turn, entries);
   const deliveryReceipt = mergeDeliveryReceipts(entries);
   const stopAttribution = mergeStopAttribution(entries, isRunning);
+  const liveTelemetry = buildWaveLiveTelemetry(
+    entries
+      .map((entry) => entry.turn)
+      .filter((turn): turn is TurnProjection => turn !== undefined),
+  );
   const { activeGuardrail, activeAlertBanner } = resolveWaveGuardrailAndBanner(
     entries,
     isRunning,
@@ -3152,6 +3167,7 @@ function buildOrchestratedWave(
     ...(deliveryReceipt === undefined ? {} : { deliveryReceipt }),
     ...(activeGuardrail === undefined ? {} : { activeGuardrail }),
     ...(stopAttribution === undefined ? {} : { stopAttribution }),
+    ...(liveTelemetry === undefined ? {} : { liveTelemetry }),
     ...(waveMultica === undefined ? {} : { multicaIssue: waveMultica }),
   };
 }

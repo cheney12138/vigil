@@ -22,6 +22,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusHealthItem: NSMenuItem?
     private var clearCompletedItem: NSMenuItem?
     private var autoRetryItem: NSMenuItem?
+    private var daemonActionItem: NSMenuItem?
 
     // MARK: Init
 
@@ -220,6 +221,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let maintenanceMenu = NSMenu(title: "维护与诊断")
         maintenanceMenu.autoenablesItems = false
 
+        let daemonItem = NSMenuItem(
+            title: "一键启动守护进程",
+            action: #selector(daemonLifecycleAction(_:)),
+            keyEquivalent: ""
+        )
+        daemonItem.target = self
+        daemonItem.image = Self.makeMenuSymbol("play.circle")
+        maintenanceMenu.addItem(daemonItem)
+        maintenanceMenu.addItem(.separator())
+
         let refreshItem = NSMenuItem(
             title: "刷新实时快照",
             action: #selector(refreshAction(_:)),
@@ -288,6 +299,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusHealthItem = healthItem
         clearCompletedItem = clearItem
         autoRetryItem = retryItem
+        daemonActionItem = daemonItem
     }
 
     /// 加载应用原生图标（优先读取 `Resources/AppIcon.icns`，兜底 `app_icon_ui.png`），供 Dock / 系统弹窗 / 关于面板展示。
@@ -405,6 +417,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             : "暂无可清理项目"
 
         autoRetryItem?.state = store.autoRetryEnabled ? .on : .off
+
+        if let daemonActionItem {
+            daemonActionItem.title = store.isConnected ? "重启守护进程" : "一键启动守护进程"
+            daemonActionItem.image = Self.makeMenuSymbol(
+                store.isConnected ? "arrow.triangle.2.circlepath" : "play.circle"
+            )
+            daemonActionItem.isEnabled = !store.isDaemonActionInFlight
+        }
     }
 
     private func buildStatusSummary() -> (title: String, color: NSColor) {
@@ -455,6 +475,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func refreshAction(_ sender: Any?) {
         store.refreshSnapshot()
+    }
+
+    @objc private func daemonLifecycleAction(_ sender: Any?) {
+        if store.isConnected {
+            store.restartLocalDaemon()
+        } else {
+            store.startLocalDaemon()
+        }
     }
 
     @objc private func replayOnboardingAction(_ sender: Any?) {

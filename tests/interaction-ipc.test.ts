@@ -649,14 +649,14 @@ describe('交互总线与 Daemon 稳定性加固', () => {
     const ui = await connectUi(bus.socketPath);
     const hook = await RawHook.connect(bus.socketPath);
 
-    // 1) 首次请求 rm -rf dist -> UI 选择 always_allow
+    // 1) 首次请求 cp dist/a.js dist/b.js -> UI 选择 always_allow
     hook.send({
       type: 'interaction_request',
       request: permissionRequest({
         requestId: 'req-aa-1',
         sessionId: 'sess-aa',
         toolName: 'Bash',
-        command: 'rm -rf   dist',
+        command: 'cp   dist/a.js dist/b.js',
       }),
     });
     await waitFor(
@@ -681,7 +681,7 @@ describe('交互总线与 Daemon 稳定性加固', () => {
         requestId: 'req-aa-2',
         sessionId: 'sess-aa',
         toolName: 'Bash',
-        command: 'rm -rf dist',
+        command: 'cp dist/a.js dist/b.js',
       }),
     });
     const secondResult = await waitFor(
@@ -732,7 +732,7 @@ describe('交互总线与 Daemon 稳定性加固', () => {
         requestId: 'req-aa-4',
         sessionId: 'sess-aa',
         toolName: 'Bash',
-        command: 'rm -rf dist',
+        command: 'cp dist/a.js dist/b.js',
       }),
     });
     await waitFor(
