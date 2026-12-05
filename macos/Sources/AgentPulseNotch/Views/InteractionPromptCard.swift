@@ -150,6 +150,19 @@ private struct InteractionCardBody: View {
             || normalized == "workbuddy"
     }
 
+    private var effectiveBrief: ApprovalDecisionBrief? {
+        if let brief = request.brief {
+            return brief
+        }
+        guard isPermission, !isExitPlanMode else { return nil }
+        return LocalApprovalBriefAnalyzer.analyze(
+            command: request.command,
+            toolName: request.toolName,
+            reason: request.reason,
+            cwd: request.cwd
+        )
+    }
+
     private var clampedQuestionIndex: Int {
         guard !questions.isEmpty else { return 0 }
         return min(max(0, questionIndex), questions.count - 1)
@@ -285,16 +298,14 @@ private struct InteractionCardBody: View {
     // MARK: - ② 权限确认形态
 
     private var permissionHeadlineText: String {
-        if let briefHeadline = cleanText(request.brief?.headline) {
+        if let briefHeadline = cleanText(effectiveBrief?.headline) {
             return briefHeadline
-        }
-        if isNativeAxApproval,
-           let rawTool = cleanText(request.toolName),
-           rawTool.lowercased().hasPrefix("allow ") {
-            return rawTool
         }
         if isExitPlanMode {
             return "Agent 已完成规划，请确认是否执行"
+        }
+        if isNativeAxApproval {
+            return "请求授权执行操作"
         }
         return request.permissionHeadline
     }
@@ -361,7 +372,7 @@ private struct InteractionCardBody: View {
         VStack(alignment: .leading, spacing: 9) {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .center, spacing: 6) {
-                    if let brief = request.brief {
+                    if let brief = effectiveBrief {
                         Circle()
                             .fill(riskColor(for: brief.riskLevel))
                             .frame(width: 6, height: 6)
@@ -373,7 +384,7 @@ private struct InteractionCardBody: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
-                if let brief = request.brief,
+                if let brief = effectiveBrief,
                    let subtitle = briefSubtitleAttributedString(brief) {
                     Text(subtitle.attributed)
                         .lineLimit(1)
@@ -383,7 +394,7 @@ private struct InteractionCardBody: View {
                 }
             }
 
-            if let conflicts = request.brief?.activeConflicts, !conflicts.isEmpty {
+            if let conflicts = effectiveBrief?.activeConflicts, !conflicts.isEmpty {
                 conflictWarningStrip(conflicts)
             }
 
@@ -413,8 +424,8 @@ private struct InteractionCardBody: View {
             }
 
             if !isNativeAxApproval,
-               request.brief?.riskLevel == .high,
-               let suggestion = request.brief?.denyRuleSuggestion {
+               effectiveBrief?.riskLevel == .high,
+               let suggestion = effectiveBrief?.denyRuleSuggestion {
                 persistDenyRuleRow(suggestion)
             }
 
@@ -426,7 +437,7 @@ private struct InteractionCardBody: View {
         var base = Text(permissionHeadlineText)
             .font(.system(size: 12, weight: .semibold))
             .foregroundStyle(PulsePalette.primaryText)
-        if request.brief?.riskLevel == .high {
+        if effectiveBrief?.riskLevel == .high {
             let badge = Text("  高危")
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(PulsePalette.coral)
@@ -603,8 +614,8 @@ private struct InteractionCardBody: View {
                 .help("收起理由输入")
             }
 
-            if request.brief?.riskLevel != .high,
-               let suggestion = request.brief?.denyRuleSuggestion {
+            if effectiveBrief?.riskLevel != .high,
+               let suggestion = effectiveBrief?.denyRuleSuggestion {
                 persistDenyRuleRow(suggestion)
             }
         }
@@ -649,9 +660,9 @@ private struct InteractionCardBody: View {
     /// 深色等宽命令块：完整可选择文本，支持风险子句智能高亮与低危长命令折叠。
     private var commandBlock: some View {
         let command = cleanText(request.command) ?? "（这条请求没有附带命令文本）"
-        let highlighted = Self.highlightedCommandAttributedString(command, brief: request.brief)
+        let highlighted = Self.highlightedCommandAttributedString(command, brief: effectiveBrief)
         let lineCount = command.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count
-        let isLowRiskFoldable = request.brief?.riskLevel == .low && (lineCount > 3 || command.count > 220)
+        let isLowRiskFoldable = effectiveBrief?.riskLevel == .low && (lineCount > 3 || command.count > 220)
 
         return VStack(alignment: .leading, spacing: 5) {
             if isLowRiskFoldable && !isCommandExpanded {
@@ -750,7 +761,7 @@ private struct InteractionCardBody: View {
     }
 
     private func submitDeny() {
-        let suggestion = request.brief?.denyRuleSuggestion
+        let suggestion = effectiveBrief?.denyRuleSuggestion
         let shouldPersist = !isNativeAxApproval && persistDenyRuleChecked && suggestion != nil
         respond(
             action: .deny,
@@ -779,7 +790,8 @@ private struct InteractionCardBody: View {
                     )
                 }
 
-                if radioOptions.contains(where: { $0.localizedCaseInsensitiveContains("always allow") }) {
+                if effectiveBrief?.riskLevel != .high,
+                   radioOptions.contains(where: { $0.localizedCaseInsensitiveContains("always allow") }) {
                     InteractionActionButton(
                         title: "始终允许",
                         tint: PulsePalette.sky,
@@ -839,8 +851,8 @@ private struct InteractionCardBody: View {
                     submitDeny()
                 }
 
-                if supportsAlwaysAllowHook && request.brief?.riskLevel != .high {
-                    let allowRawLabel = cleanText(request.brief?.allowPattern?.displayLabel)
+                if supportsAlwaysAllowHook && effectiveBrief?.riskLevel != .high {
+                    let allowRawLabel = cleanText(effectiveBrief?.allowPattern?.displayLabel)
                     let allowButtonTitle: String = {
                         guard let allowRawLabel else { return "始终允许" }
                         let truncated = allowRawLabel.count > 20

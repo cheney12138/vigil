@@ -511,6 +511,104 @@ final class ApprovalDecisionBriefTests: XCTestCase {
         XCTAssertEqual(settingsImage.width, 760 * 2)
         XCTAssertEqual(settingsImage.height, 820 * 2)
     }
+
+    // MARK: - LocalApprovalBriefAnalyzer
+
+    func testLocalAnalyzerCompoundGitCommitSuppressesAllowAndReadOnlyFactor() {
+        let brief = LocalApprovalBriefAnalyzer.analyze(
+            command: #"git add -A && git commit -m "feat: add Vigil ATC upgrades and longer summary message" && git status --short && git log -n 2 --oneline"#,
+            toolName: "Allow stage and commit Vigil ATC upgrades?",
+            reason: nil,
+            cwd: "/Users/dev/agentBuild"
+        )
+
+        XCTAssertEqual(brief.riskLevel, .medium)
+        XCTAssertEqual(brief.headline, "暂存并提交 Git 变更")
+        XCTAssertFalse(brief.headline.localizedCaseInsensitiveContains("allow"))
+        XCTAssertFalse(brief.factors.contains("纯只读"), "非低危命令绝不应混入纯只读因子")
+        XCTAssertTrue(brief.factors.contains("写入本地仓库"))
+        XCTAssertTrue(brief.factors.contains("暂存全部变更"))
+        XCTAssertFalse(brief.targets.contains { $0.contains("feat: add Vigil ATC upgrades") })
+    }
+
+    func testLocalAnalyzerCompoundForcePushIsHighRiskAndHighlightsDangerousSegment() {
+        let brief = LocalApprovalBriefAnalyzer.analyze(
+            command: "git status && git push --force origin main",
+            toolName: "Allow git push?",
+            reason: nil,
+            cwd: "/Users/dev/agentBuild"
+        )
+
+        XCTAssertEqual(brief.riskLevel, .high)
+        XCTAssertEqual(brief.headline, "强制推送代码到远程仓库")
+        XCTAssertFalse(brief.factors.contains("纯只读"), "高危命令绝不应混入纯只读因子")
+        XCTAssertTrue(brief.factors.contains("强制推送"))
+        XCTAssertTrue(brief.riskHighlights.contains("git push --force origin main"))
+        XCTAssertEqual(brief.targets, ["origin", "main"])
+    }
+
+    func testLocalAnalyzerSwiftTestIsLowRiskChineseBrief() {
+        let brief = LocalApprovalBriefAnalyzer.analyze(
+            command: "swift test --package-path macos",
+            toolName: "Allow running tests?",
+            reason: nil,
+            cwd: "/Users/dev/agentBuild"
+        )
+
+        XCTAssertEqual(brief.riskLevel, .low)
+        XCTAssertEqual(brief.headline, "运行项目测试套件")
+        XCTAssertTrue(brief.factors.contains("测试与校验"))
+        XCTAssertTrue(brief.riskHighlights.isEmpty)
+    }
+
+    func testLocalAnalyzerEmptyCommandNeverLeaksEnglishAllowTemplate() {
+        let brief = LocalApprovalBriefAnalyzer.analyze(
+            command: nil,
+            toolName: "Allow something mysterious?",
+            reason: nil,
+            cwd: nil
+        )
+
+        XCTAssertEqual(brief.riskLevel, .medium)
+        XCTAssertEqual(brief.headline, "请求授权执行操作")
+        XCTAssertFalse(brief.headline.localizedCaseInsensitiveContains("allow"))
+    }
+
+    @MainActor
+    func testNativeAxCardWithoutServerBriefRendersViaEffectiveBriefFallback() {
+        let store = PulseStore(
+            socketPath: "/tmp/agent-pulse-test-\(UUID().uuidString).sock",
+            userDefaults: makeIsolatedDefaults()
+        )
+        let nativeAxRequest = InteractionRequest(
+            requestId: "\(PulseStore.nativeAxRequestPrefix)test-fallback",
+            kind: .permission,
+            agentType: "antigravity",
+            sessionId: "sess-ax",
+            cwd: "/Users/dev/agentBuild",
+            projectName: "agentBuild",
+            toolName: "Allow stage and commit Vigil ATC upgrades?",
+            createdAt: 1_759_260_000_000,
+            expiresAt: 0,
+            command: "git status && git push --force origin main",
+            reason: nil,
+            questions: [
+                InteractionQuestionItem(
+                    question: "Allow stage and commit Vigil ATC upgrades?",
+                    options: ["1 Yes, allow this time", "3 Yes, and always allow", "4 No"],
+                    isMultiSelect: false
+                )
+            ],
+            brief: nil
+        )
+        let cardView = InteractionPromptCard(store: store, requests: [nativeAxRequest])
+            .frame(width: 440)
+            .environment(store)
+            .environment(\.colorScheme, .dark)
+        let renderer = ImageRenderer(content: cardView)
+        renderer.scale = 2.0
+        XCTAssertNotNil(renderer.cgImage)
+    }
 }
 
 private final class SentJsonRecorder: @unchecked Sendable {

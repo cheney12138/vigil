@@ -350,7 +350,13 @@ final class AntigravityAXApprovalBridge {
                             options: radioTitles,
                             isMultiSelect: false
                         )
-                    ]
+                    ],
+                    brief: LocalApprovalBriefAnalyzer.analyze(
+                        command: displayCommand,
+                        toolName: card.headline,
+                        reason: nil,
+                        cwd: resolvedCwd
+                    )
                 )
             )
         }
@@ -458,7 +464,13 @@ final class AntigravityAXApprovalBridge {
                             options: ["1 Yes, allow this time", "3 Yes, and always allow", "4 No"],
                             isMultiSelect: false
                         )
-                    ]
+                    ],
+                    brief: LocalApprovalBriefAnalyzer.analyze(
+                        command: displayCommand,
+                        toolName: headline,
+                        reason: nil,
+                        cwd: resolvedCwd
+                    )
                 )
             )
         }
