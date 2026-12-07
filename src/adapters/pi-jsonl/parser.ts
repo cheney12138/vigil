@@ -391,6 +391,19 @@ function extractText(content: unknown): string {
   return chunks.join('\n');
 }
 
+function countImageParts(content: unknown): number {
+  const parts = asArray(content);
+  if (!parts) return 0;
+  let count = 0;
+  for (const part of parts) {
+    const obj = asObject(part);
+    if (obj && asString(obj['type']) === 'image') {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 function hasThinkingPart(content: readonly unknown[] | undefined): boolean {
   if (!content) return false;
   return content.some((part) => asString(asObject(part)?.['type']) === 'thinking');
@@ -772,12 +785,14 @@ export function parsePiSessionJsonl(
 
         if (role === 'user') {
           const text = extractText(messageContent).trim();
+          const imageCount = countImageParts(messageContent);
           const prompt: UserPromptFact = {
             kind: 'user_prompt',
             id: `${entry.id}:prompt`,
             parentId: previousFactId,
             ts: factTs,
             text,
+            ...(imageCount > 0 ? { imageCount } : {}),
           };
           pushFact(prompt);
           continue;
@@ -899,6 +914,21 @@ export function parsePiSessionJsonl(
           const usage = asObject(message['usage']);
           const outputTokens = asNumber(usage?.['output']);
           const totalTokens = asNumber(usage?.['totalTokens']);
+          const inputTokensRaw = asNumber(usage?.['input']);
+          const cacheReadRaw = asNumber(usage?.['cacheRead']);
+          const cacheWriteRaw = asNumber(usage?.['cacheWrite']);
+          const hasPromptTokens =
+            inputTokensRaw !== undefined ||
+            cacheReadRaw !== undefined ||
+            cacheWriteRaw !== undefined;
+          const uncachedInputTokens = hasPromptTokens
+            ? Math.max(0, Math.round((inputTokensRaw ?? 0) + (cacheWriteRaw ?? 0)))
+            : undefined;
+          const cacheReadTokens = hasPromptTokens
+            ? Math.max(0, Math.round(cacheReadRaw ?? 0))
+            : undefined;
+          const cacheWriteTokens =
+            cacheWriteRaw !== undefined ? Math.max(0, Math.round(cacheWriteRaw)) : undefined;
           const note: AssistantNoteFact = {
             kind: 'assistant_note',
             id: `${entry.id}:note`,
@@ -914,6 +944,9 @@ export function parsePiSessionJsonl(
             toolCallCount: actionSeq,
             ...(outputTokens !== undefined ? { outputTokens } : {}),
             ...(totalTokens !== undefined ? { totalTokens } : {}),
+            ...(uncachedInputTokens !== undefined ? { uncachedInputTokens } : {}),
+            ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+            ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
           };
           pushFact(note);
           continue;

@@ -468,7 +468,7 @@ describe('Pi beacon — .agentpulse/rules.json commandGuards 与 subagentType', 
     expect(receivedRequests[0]?.kind).toBe('permission');
     expect(receivedRequests[0]?.reason).toContain('confirm-npm-publish');
 
-    // 3. 同会话再次命中 confirm 规则，直接内存放行不再弹窗
+    // 3. 同会话再次命中 confirm 规则，仍由 Daemon 仲裁（不在 Pi 内存按 ruleId 缓存旁路）
     const secondConfirm = await toolCall(
       {
         toolName: 'bash',
@@ -478,7 +478,7 @@ describe('Pi beacon — .agentpulse/rules.json commandGuards 与 subagentType', 
       ctx,
     );
     expect(secondConfirm).toBeUndefined();
-    expect(receivedRequests).toHaveLength(1);
+    expect(receivedRequests).toHaveLength(2);
 
     // 4. deny 规则永远不会被 always_allow 绕过
     const stillDenied = (await toolCall(
@@ -491,7 +491,7 @@ describe('Pi beacon — .agentpulse/rules.json commandGuards 与 subagentType', 
     )) as { block?: boolean; reason?: string } | undefined;
     expect(stillDenied?.block).toBe(true);
 
-    // 5. session_shutdown 清理会话级 always_allow 缓存
+    // 5. session_shutdown 清理会话状态后继续正常向 Daemon 请求仲裁
     handlers.get('session_shutdown')?.({ reason: 'exit' }, ctx);
     const afterShutdown = await toolCall(
       {
@@ -502,7 +502,7 @@ describe('Pi beacon — .agentpulse/rules.json commandGuards 与 subagentType', 
       ctx,
     );
     expect(afterShutdown).toBeUndefined();
-    expect(receivedRequests).toHaveLength(2);
+    expect(receivedRequests).toHaveLength(3);
   });
 
   it('before_agent_start 在 PI_SUBAGENT_PARENT_SESSION 存在时提取 subagentType 并附加到后续 beacon', async () => {

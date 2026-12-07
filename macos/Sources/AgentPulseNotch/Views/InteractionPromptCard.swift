@@ -1,3 +1,4 @@
+import ApplicationServices
 import SwiftUI
 
 // ============================================================================
@@ -18,6 +19,7 @@ struct InteractionPromptCard: View {
 
     /// 用户手动翻到的那一条（nil = 用默认排序的第一条）。
     @State private var selectedRequestId: String?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     // MARK: - 排队口径
 
@@ -72,9 +74,26 @@ struct InteractionPromptCard: View {
         guard !list.isEmpty else { return }
         let count = list.count
         let next = ((index + delta) % count + count) % count
-        withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) {
+        withAnimation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.9)) {
             selectedRequestId = list[next].requestId
         }
+    }
+
+    nonisolated static func shouldShowRulesButton(origin: ApprovalOrigin) -> Bool {
+        origin == .vigilPolicyHook
+    }
+
+    nonisolated static func shouldShowTopFallbackButton(
+        origin: ApprovalOrigin,
+        mode: InteractionPresentationMode
+    ) -> Bool {
+        origin != .vigilPolicyHook && mode != .openHostOnly
+    }
+
+    nonisolated static func openHostOnlyNoticeText(isAccessibilityTrusted: Bool) -> String {
+        isAccessibilityTrusted
+            ? "Antigravity 原生权限请求，请点下方按钮切回原窗口确认"
+            : "未开启辅助功能，无法读取原窗口确认状态，请切回原窗口查看"
     }
 }
 
@@ -127,20 +146,35 @@ private struct InteractionCardBody: View {
     @State private var persistDenyRuleChecked = false
     @FocusState private var isDenyReasonFocused: Bool
     @AppStorage(VigilHotKeyPreferenceKeys.enabled) private var hotKeysEnabled = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let optionsMaxHeight: CGFloat = 300
     private static let commandMaxHeight: CGFloat = 130
     private static let planPreviewMaxHeight: CGFloat = 180
 
+    private var pipeline: InteractionRequest.ResolvedApprovalPipeline { request.resolvedPipeline }
     private var questions: [InteractionQuestionItem] { request.questions ?? [] }
-    private var isPermission: Bool { request.kind == .permission }
-    private var isNativeAxApproval: Bool { request.requestId.hasPrefix(PulseStore.nativeAxRequestPrefix) }
-    private var isExitPlanMode: Bool {
-        let normalized = request.toolName
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-            .replacingOccurrences(of: "_", with: "")
-        return normalized == "exitplanmode"
+    private var isQuestionMode: Bool {
+        pipeline.mode == .singleSelect || pipeline.mode == .multiSelect
+    }
+    private var isPlanReviewMode: Bool { pipeline.mode == .planReview }
+    private var isOpenHostOnlyMode: Bool { pipeline.mode == .openHostOnly }
+    private var isNativeAxRequestId: Bool { request.requestId.hasPrefix(PulseStore.nativeAxRequestPrefix) }
+    private var isAxDrivenTransport: Bool {
+        pipeline.transport == .axMirror || pipeline.transport == .backgroundHint || isNativeAxRequestId
+    }
+    private var hostDisplayName: String {
+        AgentBrand.displayName(for: request.agentType)
+    }
+    private var hostShortName: String {
+        let lower = request.agentType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.contains("antigravity") || lower.contains("agy") {
+            return "AGY"
+        }
+        if lower.contains("deepseek") || lower == "dsh" {
+            return "DSH"
+        }
+        return hostDisplayName
     }
     private var supportsAlwaysAllowHook: Bool {
         let normalized = request.agentType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -151,15 +185,17 @@ private struct InteractionCardBody: View {
     }
 
     private var effectiveBrief: ApprovalDecisionBrief? {
+        let hasCheckpoint = store.hasActiveWaveCheckpoint(forCwd: request.cwd)
         if let brief = request.brief {
-            return brief
+            return brief.upgradedForActiveWaveCheckpoint(hasCheckpoint)
         }
-        guard isPermission, !isExitPlanMode else { return nil }
+        guard !isQuestionMode, !isPlanReviewMode else { return nil }
         return LocalApprovalBriefAnalyzer.analyze(
             command: request.command,
             toolName: request.toolName,
             reason: request.reason,
-            cwd: request.cwd
+            cwd: request.cwd,
+            hasActiveWaveCheckpoint: hasCheckpoint
         )
     }
 
@@ -174,10 +210,10 @@ private struct InteractionCardBody: View {
         VStack(alignment: .leading, spacing: 10) {
             header
 
-            if isPermission {
-                permissionSection
-            } else {
+            if isQuestionMode {
                 questionSection
+            } else {
+                permissionSection
             }
         }
         .padding(.horizontal, 12)
@@ -191,7 +227,7 @@ private struct InteractionCardBody: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke(Color.white.opacity(0.14), lineWidth: 1)
         )
-        .animation(.spring(response: 0.26, dampingFraction: 0.9), value: clampedQuestionIndex)
+        .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.9), value: clampedQuestionIndex)
         .onChange(of: request.requestId) { _, _ in
             isCommandExpanded = false
             persistDenyRuleChecked = false
@@ -201,7 +237,69 @@ private struct InteractionCardBody: View {
         }
     }
 
-    // MARK: - ① 头部（26pt 静态 3D 手办 + 状态点 + 项目名 + 状态说明 + 翻页/倒计时/去原窗口）
+    // MARK: - ① 头部（26pt 静态 3D 手办 + 状态点 + 项目名 + 来源徽标 + 状态说明 + 翻页/倒计时/去原窗口）
+
+    private var originBadgeSpec: (symbol: String, title: String, tint: Color) {
+        switch pipeline.origin {
+        case .vigilPolicyHook:
+            return ("shield.lefthalf.filled", "Vigil 门禁", PulsePalette.amber)
+        case .hostNativePrompt:
+            switch pipeline.transport {
+            case .protocolHook:
+                return ("terminal", "\(hostDisplayName) 原生", PulsePalette.sky)
+            case .axMirror:
+                return ("macwindow", "\(hostShortName) 原生", PulsePalette.sky)
+            case .backgroundHint:
+                if pipeline.mode == .openHostOnly {
+                    if AXIsProcessTrusted() {
+                        return ("macwindow.on.rectangle", "\(hostShortName) 后台待确认", PulsePalette.sky)
+                    }
+                    return ("exclamationmark.bubble", "\(hostShortName) 疑似待确认", PulsePalette.amber)
+                }
+                return ("macwindow.on.rectangle", "\(hostShortName) 后台面板", PulsePalette.sky)
+            }
+        }
+    }
+
+    private var headerStatusSuffix: String {
+        switch pipeline.mode {
+        case .policyGate:
+            return ""
+        case .hostPermission:
+            return pipeline.transport == .backgroundHint ? "· 切窗提交" : ""
+        case .singleSelect:
+            return "· 单选"
+        case .multiSelect:
+            return "· 多选"
+        case .planReview:
+            return "· 确认计划"
+        case .openHostOnly:
+            return ""
+        }
+    }
+
+    private var originBadgePill: some View {
+        let spec = originBadgeSpec
+        return HStack(spacing: 3.5) {
+            Image(systemName: spec.symbol)
+                .font(.system(size: 8.5, weight: .semibold))
+            Text(spec.title)
+                .font(.system(size: 9, weight: .semibold))
+                .lineLimit(1)
+        }
+        .foregroundStyle(spec.tint)
+        .padding(.horizontal, 5.5)
+        .padding(.vertical, 2)
+        .background(
+            Capsule(style: .continuous)
+                .fill(spec.tint.opacity(0.13))
+        )
+        .overlay(
+            Capsule(style: .continuous)
+                .stroke(spec.tint.opacity(0.32), lineWidth: 0.75)
+        )
+        .fixedSize()
+    }
 
     private var header: some View {
         HStack(alignment: .center, spacing: 7) {
@@ -215,18 +313,21 @@ private struct InteractionCardBody: View {
                     .foregroundStyle(PulsePalette.primaryText)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                    .layoutPriority(1)
 
-                Text(isNativeAxApproval ? "· 等待授权确认" : (isExitPlanMode ? "· 待确认计划" : (isPermission ? "· 请求执行命令" : "· 请选择")))
-                    .font(.system(size: 10, weight: .regular))
-                    .foregroundStyle(PulsePalette.secondaryText)
-                    .lineLimit(1)
-                    .fixedSize()
+                originBadgePill
+
+                if !headerStatusSuffix.isEmpty {
+                    Text(headerStatusSuffix)
+                        .font(.system(size: 10, weight: .regular))
+                        .foregroundStyle(PulsePalette.secondaryText)
+                        .lineLimit(1)
+                        .fixedSize()
+                }
             }
 
             Spacer(minLength: 6)
 
-            if !isPermission, questions.count > 1 {
+            if isQuestionMode, questions.count > 1 {
                 questionPager
             }
 
@@ -234,14 +335,20 @@ private struct InteractionCardBody: View {
                 requestPager
             }
 
-            if isPermission, request.expiresTimestampMs > 0 {
+            if !isQuestionMode, request.expiresTimestampMs > 0 {
                 InteractionCountdownText(
                     expiresAtMs: request.expiresTimestampMs,
                     isPaused: !store.visualExpanded
                 )
             }
 
-            fallbackNativeButton()
+            if InteractionPromptCard.shouldShowRulesButton(origin: pipeline.origin) {
+                openRulesButton()
+            }
+
+            if InteractionPromptCard.shouldShowTopFallbackButton(origin: pipeline.origin, mode: pipeline.mode) {
+                fallbackNativeButton()
+            }
         }
     }
 
@@ -290,7 +397,7 @@ private struct InteractionCardBody: View {
         guard !questions.isEmpty else { return }
         let count = questions.count
         let next = ((clampedQuestionIndex + delta) % count + count) % count
-        withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) {
+        withAnimation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.9)) {
             questionIndex = next
         }
     }
@@ -301,10 +408,10 @@ private struct InteractionCardBody: View {
         if let briefHeadline = cleanText(effectiveBrief?.headline) {
             return briefHeadline
         }
-        if isExitPlanMode {
+        if isPlanReviewMode {
             return "Agent 已完成规划，请确认是否执行"
         }
-        if isNativeAxApproval {
+        if isAxDrivenTransport {
             return "请求授权执行操作"
         }
         return request.permissionHeadline
@@ -370,60 +477,56 @@ private struct InteractionCardBody: View {
 
     private var permissionSection: some View {
         VStack(alignment: .leading, spacing: 9) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .center, spacing: 6) {
-                    if let brief = effectiveBrief {
-                        Circle()
-                            .fill(riskColor(for: brief.riskLevel))
-                            .frame(width: 6, height: 6)
-                    }
-
-                    headlineTextView
-                        .lineSpacing(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(alignment: .center, spacing: 6) {
+                if let brief = effectiveBrief {
+                    Circle()
+                        .fill(riskColor(for: brief.riskLevel))
+                        .frame(width: 6, height: 6)
                 }
 
-                if let brief = effectiveBrief,
-                   let subtitle = briefSubtitleAttributedString(brief) {
-                    Text(subtitle.attributed)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .help(subtitle.plain)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
+                headlineTextView
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
 
             if let conflicts = effectiveBrief?.activeConflicts, !conflicts.isEmpty {
                 conflictWarningStrip(conflicts)
             }
 
-            if isExitPlanMode {
+            if isPlanReviewMode {
                 let content = exitPlanDisplayContent
                 if let plan = content.plan {
                     planPreviewBlock(plan)
-                } else if !isNativeAxApproval {
+                } else if !isAxDrivenTransport {
                     commandBlock
                 }
 
-                if let extraReason = content.supplementaryReason {
+                if let extraReason = content.supplementaryReason,
+                   shouldDisplaySupplementaryReason(extraReason) {
                     reasonRow(extraReason)
                 }
             } else {
-                if !isNativeAxApproval || cleanText(request.command) != nil {
+                if !isAxDrivenTransport || cleanText(request.command) != nil {
                     commandBlock
                 }
 
-                if let reason = cleanText(request.reason) {
+                if let reason = cleanText(request.reason),
+                   shouldDisplaySupplementaryReason(reason) {
                     reasonRow(reason)
                 }
             }
 
-            if showDenyReasonField, !isNativeAxApproval {
+            if isOpenHostOnlyMode {
+                openHostOnlyNoticeRow
+            }
+
+            if showDenyReasonField, !isAxDrivenTransport, !isOpenHostOnlyMode {
                 denyReasonInputRow
             }
 
-            if !isNativeAxApproval,
+            if !isAxDrivenTransport,
+               !isOpenHostOnlyMode,
                effectiveBrief?.riskLevel == .high,
                let suggestion = effectiveBrief?.denyRuleSuggestion {
                 persistDenyRuleRow(suggestion)
@@ -433,14 +536,202 @@ private struct InteractionCardBody: View {
         }
     }
 
+    private struct ReversibilityBadgeSpec {
+        let symbol: String
+        let text: String
+        let foreground: Color
+        let fill: Color
+        let stroke: Color
+        let tooltip: String
+    }
+
+    private func reversibilityBadgeSpec(
+        for reversibility: ApprovalReversibility,
+        brief: ApprovalDecisionBrief
+    ) -> ReversibilityBadgeSpec? {
+        let reason = cleanText(brief.reversibilityReason)
+        switch reversibility {
+        case .irreversibleExternal:
+            let label = if let reason, !reason.isEmpty, reason != "不可逆外部副作用" {
+                "不可逆外部副作用 · \(reason)"
+            } else {
+                "不可逆外部副作用"
+            }
+            return ReversibilityBadgeSpec(
+                symbol: "exclamationmark.triangle.fill",
+                text: label,
+                foreground: PulsePalette.coral,
+                fill: PulsePalette.coral.opacity(0.12),
+                stroke: PulsePalette.coral.opacity(0.32),
+                tooltip: label
+            )
+        case .localStateChange:
+            let label = if let reason, !reason.isEmpty, reason != "本地环境变更" {
+                "本地环境变更 · \(reason)"
+            } else {
+                "本地环境变更"
+            }
+            return ReversibilityBadgeSpec(
+                symbol: "wrench.and.screwdriver.fill",
+                text: label,
+                foreground: PulsePalette.amber,
+                fill: PulsePalette.amber.opacity(0.11),
+                stroke: PulsePalette.amber.opacity(0.28),
+                tooltip: label
+            )
+        case .reversibleSnapshot:
+            let label = "已建本轮快照 · 可一键回退"
+            return ReversibilityBadgeSpec(
+                symbol: "arrow.uturn.backward.circle.fill",
+                text: label,
+                foreground: PulsePalette.emerald,
+                fill: PulsePalette.emerald.opacity(0.11),
+                stroke: PulsePalette.emerald.opacity(0.28),
+                tooltip: reason ?? label
+            )
+        case .reversibleLocal:
+            let label = "本地工作区可撤回"
+            return ReversibilityBadgeSpec(
+                symbol: "doc.badge.gearshape",
+                text: label,
+                foreground: PulsePalette.secondaryText,
+                fill: Color.white.opacity(0.06),
+                stroke: PulsePalette.hairline,
+                tooltip: reason ?? label
+            )
+        case .readOnly:
+            if brief.factors.contains(where: { $0.contains("纯只读") }) {
+                return nil
+            }
+            return ReversibilityBadgeSpec(
+                symbol: "eye",
+                text: "纯只读",
+                foreground: PulsePalette.metaText,
+                fill: Color.white.opacity(0.045),
+                stroke: PulsePalette.hairline,
+                tooltip: reason ?? "纯只读，无副作用"
+            )
+        }
+    }
+
+    private func reversibilityBadge(_ spec: ReversibilityBadgeSpec) -> some View {
+        HStack(spacing: 4.5) {
+            Image(systemName: spec.symbol)
+                .font(.system(size: 8.5, weight: .semibold))
+            Text(spec.text)
+                .font(.system(size: 9.5, weight: .medium))
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .foregroundStyle(spec.foreground)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2.5)
+        .background(
+            Capsule(style: .continuous)
+                .fill(spec.fill)
+        )
+        .overlay(
+            Capsule(style: .continuous)
+                .stroke(spec.stroke, lineWidth: 0.75)
+        )
+        .help(spec.tooltip)
+    }
+
+    private func policyRuleBadge(_ ruleLabel: String) -> some View {
+        HStack(spacing: 4.5) {
+            Image(systemName: "shield.lefthalf.filled")
+                .font(.system(size: 9, weight: .semibold))
+            Text("命中规则: \(ruleLabel)")
+                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .foregroundStyle(PulsePalette.amber)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .fill(PulsePalette.amber.opacity(0.11))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .stroke(PulsePalette.amber.opacity(0.28), lineWidth: 0.75)
+        )
+    }
+
+    private var openHostOnlyNoticeRow: some View {
+        let isTrusted = AXIsProcessTrusted()
+        let tint = isTrusted ? PulsePalette.sky : PulsePalette.amber
+        let icon = isTrusted ? "macwindow.on.rectangle" : "hand.raised.circle"
+        let message = InteractionPromptCard.openHostOnlyNoticeText(isAccessibilityTrusted: isTrusted)
+
+        return HStack(alignment: .top, spacing: 6) {
+            Image(systemName: icon)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(tint)
+                .padding(.top, 1.5)
+
+            Text(message)
+                .font(.system(size: 10.5, weight: .regular))
+                .lineSpacing(2)
+                .foregroundStyle(PulsePalette.bodyText)
+                .lineLimit(nil)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(tint.opacity(0.09))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .stroke(tint.opacity(0.24), lineWidth: 0.75)
+        )
+    }
+
+    private func shouldDisplaySupplementaryReason(_ reason: String) -> Bool {
+        let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != permissionHeadlineText else { return false }
+        let redundantSnippets = [
+            "Vigil 高危拦截",
+            "非宿主原生弹窗",
+            "非 Pi 原生弹窗",
+            "内置高危命令门禁",
+            "策略阻塞",
+            "等待确认",
+        ]
+        if redundantSnippets.contains(where: { trimmed.contains($0) }) {
+            return false
+        }
+        return true
+    }
+
     private var headlineTextView: Text {
         var base = Text(permissionHeadlineText)
             .font(.system(size: 12, weight: .semibold))
             .foregroundStyle(PulsePalette.primaryText)
-        if effectiveBrief?.riskLevel == .high {
+
+        let isHigh = effectiveBrief?.riskLevel == .high
+        let rev = effectiveBrief?.reversibility
+
+        if rev == .irreversibleExternal {
+            let label = isHigh ? "  高危 · 不可撤回" : "  不可撤回"
+            let badge = Text(label)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(PulsePalette.coral)
+            base = base + badge
+        } else if isHigh {
             let badge = Text("  高危")
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(PulsePalette.coral)
+            base = base + badge
+        } else if rev == .reversibleSnapshot {
+            let badge = Text("  可一键回退")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(PulsePalette.emerald)
             base = base + badge
         }
         return base
@@ -594,7 +885,7 @@ private struct InteractionCardBody: View {
                     )
 
                 Button {
-                    withAnimation(.spring(response: 0.2, dampingFraction: 0.9)) {
+                    withAnimation(reduceMotion ? nil : .spring(response: 0.2, dampingFraction: 0.9)) {
                         showDenyReasonField = false
                         denyReasonText = ""
                         isDenyReasonFocused = false
@@ -698,7 +989,7 @@ private struct InteractionCardBody: View {
                 HStack(spacing: 0) {
                     Spacer(minLength: 0)
                     Button {
-                        withAnimation(.easeOut(duration: 0.16)) {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
                             isCommandExpanded.toggle()
                         }
                     } label: {
@@ -756,13 +1047,12 @@ private struct InteractionCardBody: View {
     }
 
     private func shortcutBadge(for action: VigilHotKeyAction) -> String? {
-        guard hotKeysEnabled else { return nil }
-        return VigilHotKeyDefaults.displayLabel(for: action)
+        nil
     }
 
     private func submitDeny() {
         let suggestion = effectiveBrief?.denyRuleSuggestion
-        let shouldPersist = !isNativeAxApproval && persistDenyRuleChecked && suggestion != nil
+        let shouldPersist = !isAxDrivenTransport && persistDenyRuleChecked && suggestion != nil
         respond(
             action: .deny,
             reason: cleanText(denyReasonText),
@@ -775,7 +1065,25 @@ private struct InteractionCardBody: View {
         HStack(spacing: 8) {
             Spacer(minLength: 0)
 
-            if isNativeAxApproval {
+            if isOpenHostOnlyMode {
+                if !AXIsProcessTrusted() {
+                    InteractionActionButton(
+                        title: "开启辅助功能",
+                        tint: PulsePalette.amber,
+                        style: .outline
+                    ) {
+                        PermissionDragOverlay.shared.openAccessibilitySettingsAndShow()
+                    }
+                }
+
+                InteractionActionButton(
+                    title: "去原窗口确认",
+                    tint: PulsePalette.sky,
+                    style: .filled
+                ) {
+                    openHostPanel()
+                }
+            } else if isAxDrivenTransport {
                 let radioOptions = questions.first?.options ?? []
 
                 InteractionActionButton(
@@ -817,7 +1125,7 @@ private struct InteractionCardBody: View {
                 }
             } else {
                 Button {
-                    withAnimation(.spring(response: 0.22, dampingFraction: 0.9)) {
+                    withAnimation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.9)) {
                         showDenyReasonField.toggle()
                     }
                     if showDenyReasonField {
@@ -893,13 +1201,18 @@ private struct InteractionCardBody: View {
             let item = questions[index]
 
             VStack(alignment: .leading, spacing: 9) {
-                Text(cleanText(item.question) ?? "请选择一个选项")
-                    .font(.system(size: 12, weight: .semibold))
-                    .lineSpacing(2)
-                    .foregroundStyle(PulsePalette.primaryText)
-                    .lineLimit(nil)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(alignment: .top, spacing: 6) {
+                    Text(cleanText(item.question) ?? "请选择一个选项")
+                        .font(.system(size: 12, weight: .semibold))
+                        .lineSpacing(2)
+                        .foregroundStyle(PulsePalette.primaryText)
+                        .lineLimit(nil)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    selectionKindPill(isMultiSelect: item.isMultiSelect)
+                        .padding(.top, 1)
+                }
 
                 optionsList(item: item, questionIndex: index)
 
@@ -912,6 +1225,24 @@ private struct InteractionCardBody: View {
                 questionBottomBar(questionIndex: index)
             }
         }
+    }
+
+    private func selectionKindPill(isMultiSelect: Bool) -> some View {
+        let tint = isMultiSelect ? PulsePalette.emerald : PulsePalette.sky
+        return Text(isMultiSelect ? "多选" : "单选")
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(tint.opacity(0.14))
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .stroke(tint.opacity(0.32), lineWidth: 0.75)
+            )
+            .fixedSize()
     }
 
     private var noQuestionFallback: some View {
@@ -1094,29 +1425,62 @@ private struct InteractionCardBody: View {
 
     // MARK: - 共享动作
 
+    private func openHostPanel() {
+        if isNativeAxRequestId {
+            store.respondToNativeAxInteraction(
+                requestId: request.requestId,
+                choice: .openPanel
+            )
+        } else {
+            respond(action: .fallbackNative)
+            if !store.isPinned {
+                store.setExpanded(false)
+            }
+            Task { @MainActor in
+                await HostWindowNavigator.navigateToSession(
+                    agentType: request.agentType,
+                    sessionId: request.sessionId,
+                    cwd: request.cwd,
+                    projectName: request.projectName,
+                    terminal: request.terminal
+                )
+            }
+        }
+    }
+
+    private func openRulesButton() -> some View {
+        Button {
+            SettingsWindowController.open(tab: .rulesAndAudit, store: store)
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 8.5, weight: .medium))
+                Text("规则")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(PulsePalette.secondaryText.opacity(0.86))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.white.opacity(0.045))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .stroke(Color.white.opacity(0.10), lineWidth: 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .fixedSize()
+        }
+        .buttonStyle(.plain)
+        .help("打开 Vigil「规则与审计」")
+    }
+
     /// 一键退让：把这条请求交回原窗口处理，并立即直达对应终端或宿主应用窗口。
     private func fallbackNativeButton() -> some View {
         Button {
-            if isNativeAxApproval {
-                store.respondToNativeAxInteraction(
-                    requestId: request.requestId,
-                    choice: .openPanel
-                )
-            } else {
-                respond(action: .fallbackNative)
-                if !store.isPinned {
-                    store.setExpanded(false)
-                }
-                Task { @MainActor in
-                    await HostWindowNavigator.navigateToSession(
-                        agentType: request.agentType,
-                        sessionId: request.sessionId,
-                        cwd: request.cwd,
-                        projectName: request.projectName,
-                        terminal: request.terminal
-                    )
-                }
-            }
+            openHostPanel()
         } label: {
             Text("去原窗口")
                 .font(.system(size: 9.5, weight: .medium))
@@ -1186,7 +1550,7 @@ private struct InteractionCardBody: View {
         singleChoices[questionIndex] = optionIndex
         skippedQuestions.remove(questionIndex)
         if questions.count > 1, questionIndex < questions.count - 1 {
-            withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) {
+            withAnimation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.9)) {
                 self.questionIndex = questionIndex + 1
             }
         }
@@ -1245,7 +1609,7 @@ private struct InteractionCardBody: View {
         customTexts[index] = ""
 
         if index < questions.count - 1 {
-            withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) {
+            withAnimation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.9)) {
                 questionIndex = index + 1
             }
         } else {
@@ -1299,7 +1663,7 @@ private struct InteractionCardBody: View {
 // 小原语：原生风格操作按钮 / 倒计时
 // ============================================================================
 
-private struct InteractionActionButton: View {
+struct InteractionActionButton: View {
     enum Style {
         case filled
         case outline

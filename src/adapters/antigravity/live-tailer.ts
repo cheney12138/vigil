@@ -79,7 +79,7 @@ interface ConversationTarget {
 interface ConversationCursor {
   readonly conversationId: string;
   readonly transcriptPath: string;
-  readonly parser: AntigravityTranscriptParser;
+  parser: AntigravityTranscriptParser;
   /** DB 提供的权威 cwd（空串表示未知，回退 parser 推断值）。 */
   cwd: string;
   parentConversationId?: string;
@@ -91,18 +91,30 @@ interface ConversationCursor {
   lastLifecycleState?: LifecycleState;
 }
 
+function createParserForCursor(
+  conversationId: string,
+  cwd: string,
+  parentConversationId: string | undefined,
+  parserOptions: AntigravityParserOptions,
+): AntigravityTranscriptParser {
+  return new AntigravityTranscriptParser({
+    ...parserOptions,
+    sessionId: conversationId,
+    cwd,
+    ...(parentConversationId === undefined ? {} : { parentSessionId: parentConversationId }),
+  });
+}
+
 function createCursor(target: ConversationTarget, parserOptions: AntigravityParserOptions): ConversationCursor {
   return {
     conversationId: target.conversationId,
     transcriptPath: target.transcriptPath,
-    parser: new AntigravityTranscriptParser({
-      ...parserOptions,
-      sessionId: target.conversationId,
-      cwd: target.cwd,
-      ...(target.parentConversationId === undefined
-        ? {}
-        : { parentSessionId: target.parentConversationId }),
-    }),
+    parser: createParserForCursor(
+      target.conversationId,
+      target.cwd,
+      target.parentConversationId,
+      parserOptions,
+    ),
     cwd: target.cwd,
     ...(target.parentConversationId === undefined ? {} : { parentConversationId: target.parentConversationId }),
     ...(target.title === undefined ? {} : { title: target.title }),
@@ -232,7 +244,7 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
 
     const consumedEnd = cursor.byteOffset + cursor.remainder.length;
     if (!cursor.ready || info.size < consumedEnd) {
-      const replayed = await this.replayFull(cursor);
+      const replayed = await this.replayFull(cursor, effectiveParentId);
       if (replayed === undefined) return;
       events.push(...replayed.events);
       warnings.push(...replayed.warnings);
@@ -494,6 +506,7 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
 
   private async replayFull(
     cursor: ConversationCursor,
+    effectiveParentId?: string,
   ): Promise<{ events: FactEvent[]; warnings: string[] } | undefined> {
     let buffer: Buffer;
     try {
@@ -501,6 +514,17 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
     } catch {
       this.tracked.delete(cursor.conversationId);
       return undefined;
+    }
+
+    // 文件被截断/轮转回退时必须重建 parser，彻底清空旧 previousFactId、pending 工具队列和去重集。
+    if (cursor.ready) {
+      cursor.parser = createParserForCursor(
+        cursor.conversationId,
+        cursor.cwd,
+        effectiveParentId ?? cursor.parentConversationId,
+        this.parserOptions,
+      );
+      cursor.lastLifecycleState = undefined;
     }
 
     const lastNewline = buffer.lastIndexOf(NEWLINE);

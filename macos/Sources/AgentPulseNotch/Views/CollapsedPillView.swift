@@ -175,8 +175,8 @@ struct CollapsedPillView: View {
             Spacer(minLength: 0)
             rightStatusBadge
         }
-        .padding(.trailing, topEarInset + 10)
-        .padding(.leading, 2)
+        .padding(.trailing, topEarInset + 4)
+        .padding(.leading, 3)
     }
 
     // MARK: - 无刘海：极简居中胶囊
@@ -210,7 +210,7 @@ struct CollapsedPillView: View {
                 .font(.system(size: 9, weight: .bold, design: .rounded))
                 .monospacedDigit()
                 .foregroundStyle(badgeColor)
-                .padding(.horizontal, 5)
+                .padding(.horizontal, 4.5)
                 .padding(.vertical, 1.5)
                 .background(
                     Capsule(style: .continuous)

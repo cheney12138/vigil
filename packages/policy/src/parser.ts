@@ -43,15 +43,401 @@ function stringList(value: unknown): string[] {
   return out;
 }
 
-function isValidRegex(pattern: string): boolean {
-  try {
-    // Reject pathological empty patterns
-    if (pattern.trim().length === 0) return false;
-    new RegExp(pattern, 'u');
-    return true;
-  } catch {
+export const MAX_POLICY_REGEX_LENGTH = 512;
+const REGEX_CACHE_MAX_ENTRIES = 512;
+const MAX_REGEX_GROUP_DEPTH = 8;
+const MAX_REGEX_QUANTIFIER_BOUND = 1000;
+
+const compiledRegexCache = new Map<string, RegExp>();
+
+interface QuantifierParseResult {
+  readonly matched: boolean;
+  readonly repeating: boolean;
+  readonly minZero: boolean;
+  readonly nextPos: number;
+  readonly invalid?: boolean;
+}
+
+interface RegexGroupFrame {
+  hasQuantifier: boolean;
+  hasAlternation: boolean;
+  hasBackref: boolean;
+  altStart: number;
+  alternatives: string[];
+  canMatchEmpty: boolean;
+  currentAltEmpty: boolean;
+  prevAltEmpty: boolean;
+}
+
+function parseQuantifierAt(pattern: string, pos: number): QuantifierParseResult {
+  if (pos >= pattern.length) {
+    return { matched: false, repeating: false, minZero: false, nextPos: pos };
+  }
+  const ch = pattern[pos]!;
+  if (ch === '+' || ch === '*') {
+    const nextPos = pattern[pos + 1] === '?' ? pos + 2 : pos + 1;
+    return { matched: true, repeating: true, minZero: ch === '*', nextPos };
+  }
+  if (ch === '?') {
+    const nextPos = pattern[pos + 1] === '?' ? pos + 2 : pos + 1;
+    return { matched: true, repeating: false, minZero: true, nextPos };
+  }
+  if (ch === '{') {
+    const braceMatch = /^\{(\d+)(?:,(\d*))?\}/u.exec(pattern.slice(pos));
+    if (braceMatch === null) {
+      return { matched: false, repeating: false, minZero: false, nextPos: pos };
+    }
+    const min = Number(braceMatch[1]);
+    const hasComma = braceMatch[2] !== undefined;
+    const maxRaw = braceMatch[2];
+    const max =
+      !hasComma ? min : maxRaw === undefined || maxRaw.length === 0 ? undefined : Number(maxRaw);
+    if (
+      !Number.isFinite(min) ||
+      min > MAX_REGEX_QUANTIFIER_BOUND ||
+      (max !== undefined && (!Number.isFinite(max) || max < min || max > MAX_REGEX_QUANTIFIER_BOUND))
+    ) {
+      return {
+        matched: true,
+        repeating: true,
+        minZero: false,
+        nextPos: pos + braceMatch[0].length,
+        invalid: true,
+      };
+    }
+    let nextPos = pos + braceMatch[0].length;
+    if (pattern[nextPos] === '?') {
+      nextPos += 1;
+    }
+    const repeating = max === undefined ? true : max >= 2;
+    return { matched: true, repeating, minZero: min === 0, nextPos };
+  }
+  return { matched: false, repeating: false, minZero: false, nextPos: pos };
+}
+
+function hasWildcardOrEscapeClass(alt: string): boolean {
+  let i = 0;
+  while (i < alt.length) {
+    const ch = alt[i]!;
+    if (ch === '\\') {
+      const next = alt[i + 1];
+      if (next === undefined) return true;
+      if ('dDsSwWpP'.includes(next)) {
+        return true;
+      }
+      i += 2;
+      continue;
+    }
+    if (ch === '.' || ch === '[' || ch === '(') {
+      return true;
+    }
+    i += 1;
+  }
+  return false;
+}
+
+function extractLiteralAtom(alt: string): string | undefined {
+  if (hasWildcardOrEscapeClass(alt)) {
+    return undefined;
+  }
+  let out = '';
+  let i = 0;
+  while (i < alt.length) {
+    const ch = alt[i]!;
+    if (ch === '\\') {
+      const next = alt[i + 1];
+      if (next === undefined || 'bB'.includes(next)) {
+        return undefined;
+      }
+      out += next;
+      i += 2;
+      continue;
+    }
+    if ('^$+*?{'.includes(ch)) {
+      return undefined;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function hasAmbiguousAlternation(alternatives: readonly string[]): boolean {
+  const literals: string[] = [];
+  for (const alt of alternatives) {
+    if (alt.length === 0) {
+      return true;
+    }
+    const lit = extractLiteralAtom(alt);
+    if (lit === undefined || lit.length === 0) {
+      return true;
+    }
+    literals.push(lit);
+  }
+  for (let i = 0; i < literals.length; i += 1) {
+    for (let j = i + 1; j < literals.length; j += 1) {
+      const a = literals[i]!;
+      const b = literals[j]!;
+      if (a.startsWith(b) || b.startsWith(a)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Deterministic structural pre-check rejecting excessively long patterns and
+ * catastrophic ReDoS constructs (nested quantifiers, empty-matching loops,
+ * overlapping quantified alternations) without invoking `new RegExp`.
+ */
+export function isSafeRegexPattern(pattern: string): boolean {
+  if (typeof pattern !== 'string') return false;
+  if (pattern.trim().length === 0 || pattern.length > MAX_POLICY_REGEX_LENGTH) {
     return false;
   }
+
+  const stack: RegexGroupFrame[] = [
+    {
+      hasQuantifier: false,
+      hasAlternation: false,
+      hasBackref: false,
+      altStart: 0,
+      alternatives: [],
+      canMatchEmpty: false,
+      currentAltEmpty: true,
+      prevAltEmpty: true,
+    },
+  ];
+  let lastAtom: 'none' | 'assertion' | 'atom' | 'quantified' = 'none';
+  let i = 0;
+
+  while (i < pattern.length) {
+    const top = stack[stack.length - 1]!;
+    const ch = pattern[i]!;
+
+    if (ch === '\\') {
+      const next = pattern[i + 1];
+      if (next === undefined) {
+        return false;
+      }
+      if (next >= '1' && next <= '9') {
+        top.hasBackref = true;
+        top.prevAltEmpty = top.currentAltEmpty;
+        top.currentAltEmpty = false;
+        lastAtom = 'atom';
+      } else if (next === 'b' || next === 'B') {
+        lastAtom = 'assertion';
+      } else {
+        top.prevAltEmpty = top.currentAltEmpty;
+        top.currentAltEmpty = false;
+        lastAtom = 'atom';
+      }
+      i += 2;
+      continue;
+    }
+
+    if (ch === '[') {
+      let j = i + 1;
+      if (j < pattern.length && pattern[j] === '^') {
+        j += 1;
+      }
+      if (j < pattern.length && pattern[j] === ']') {
+        j += 1;
+      }
+      let closed = false;
+      while (j < pattern.length) {
+        if (pattern[j] === '\\') {
+          j += 2;
+          continue;
+        }
+        if (pattern[j] === ']') {
+          closed = true;
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      if (!closed) {
+        return false;
+      }
+      top.prevAltEmpty = top.currentAltEmpty;
+      top.currentAltEmpty = false;
+      lastAtom = 'atom';
+      i = j;
+      continue;
+    }
+
+    if (ch === '(') {
+      if (stack.length >= MAX_REGEX_GROUP_DEPTH) {
+        return false;
+      }
+      let bodyStart = i + 1;
+      if (pattern[bodyStart] === '?') {
+        const marker = pattern.slice(bodyStart, bodyStart + 3);
+        if (marker === '?<=' || marker === '?<!') {
+          bodyStart += 3;
+        } else if (
+          pattern[bodyStart + 1] === ':' ||
+          pattern[bodyStart + 1] === '=' ||
+          pattern[bodyStart + 1] === '!'
+        ) {
+          bodyStart += 2;
+        } else if (pattern[bodyStart + 1] === '<') {
+          const closeAngle = pattern.indexOf('>', bodyStart + 2);
+          if (closeAngle < 0) {
+            return false;
+          }
+          bodyStart = closeAngle + 1;
+        }
+      }
+      stack.push({
+        hasQuantifier: false,
+        hasAlternation: false,
+        hasBackref: false,
+        altStart: bodyStart,
+        alternatives: [],
+        canMatchEmpty: false,
+        currentAltEmpty: true,
+        prevAltEmpty: true,
+      });
+      lastAtom = 'none';
+      i = bodyStart;
+      continue;
+    }
+
+    if (ch === '|') {
+      top.alternatives.push(pattern.slice(top.altStart, i));
+      if (top.currentAltEmpty) {
+        top.canMatchEmpty = true;
+      }
+      top.hasAlternation = true;
+      top.altStart = i + 1;
+      top.currentAltEmpty = true;
+      top.prevAltEmpty = true;
+      lastAtom = 'none';
+      i += 1;
+      continue;
+    }
+
+    if (ch === ')') {
+      if (stack.length <= 1) {
+        return false;
+      }
+      const frame = stack.pop()!;
+      frame.alternatives.push(pattern.slice(frame.altStart, i));
+      if (frame.currentAltEmpty) {
+        frame.canMatchEmpty = true;
+      }
+
+      const q = parseQuantifierAt(pattern, i + 1);
+      if (q.invalid) {
+        return false;
+      }
+      if (q.matched) {
+        const chained = parseQuantifierAt(pattern, q.nextPos);
+        if (chained.matched) {
+          return false;
+        }
+      }
+
+      if (q.matched && q.repeating) {
+        if (frame.hasQuantifier || frame.hasBackref || frame.canMatchEmpty) {
+          return false;
+        }
+        if (frame.hasAlternation && hasAmbiguousAlternation(frame.alternatives)) {
+          return false;
+        }
+      }
+
+      const parent = stack[stack.length - 1]!;
+      if (q.repeating || frame.hasQuantifier) {
+        parent.hasQuantifier = true;
+      }
+      if (frame.hasBackref) {
+        parent.hasBackref = true;
+      }
+      parent.prevAltEmpty = parent.currentAltEmpty;
+      if (!frame.canMatchEmpty && !(q.matched && q.minZero)) {
+        parent.currentAltEmpty = false;
+      }
+      lastAtom = q.matched ? 'quantified' : 'atom';
+      i = q.nextPos;
+      continue;
+    }
+
+    if (ch === '+' || ch === '*' || ch === '?' || ch === '{') {
+      const q = parseQuantifierAt(pattern, i);
+      if (q.invalid) {
+        return false;
+      }
+      if (q.matched) {
+        if (lastAtom === 'quantified' || lastAtom === 'none' || lastAtom === 'assertion') {
+          return false;
+        }
+        const chained = parseQuantifierAt(pattern, q.nextPos);
+        if (chained.matched) {
+          return false;
+        }
+        if (q.repeating) {
+          top.hasQuantifier = true;
+        }
+        if (q.minZero) {
+          top.currentAltEmpty = top.prevAltEmpty;
+        }
+        lastAtom = 'quantified';
+        i = q.nextPos;
+        continue;
+      }
+    }
+
+    if (ch === '^' || ch === '$') {
+      lastAtom = 'assertion';
+      i += 1;
+      continue;
+    }
+
+    top.prevAltEmpty = top.currentAltEmpty;
+    top.currentAltEmpty = false;
+    lastAtom = 'atom';
+    i += 1;
+  }
+
+  return stack.length === 1;
+}
+
+/**
+ * Validates, guards against ReDoS, and compiles a policy regex using a
+ * bounded LRU cache (max 512 entries).
+ */
+export function compilePolicyRegex(pattern: string, flags = 'u'): RegExp | undefined {
+  if (!isSafeRegexPattern(pattern)) {
+    return undefined;
+  }
+  const cacheKey = `${flags}\u0000${pattern}`;
+  const cached = compiledRegexCache.get(cacheKey);
+  if (cached !== undefined) {
+    compiledRegexCache.delete(cacheKey);
+    compiledRegexCache.set(cacheKey, cached);
+    return cached;
+  }
+  try {
+    const compiled = new RegExp(pattern, flags);
+    if (compiledRegexCache.size >= REGEX_CACHE_MAX_ENTRIES) {
+      const oldestKey = compiledRegexCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        compiledRegexCache.delete(oldestKey);
+      }
+    }
+    compiledRegexCache.set(cacheKey, compiled);
+    return compiled;
+  } catch {
+    return undefined;
+  }
+}
+
+function isValidRegex(pattern: string): boolean {
+  return compilePolicyRegex(pattern, 'u') !== undefined;
 }
 
 function parseSource(value: unknown): PolicyRuleSource | undefined {
@@ -192,34 +578,59 @@ export function parsePolicyJson(rawText: string): AgentPulsePolicy {
   }
 }
 
-function mergeById<T extends { readonly id: string; readonly enabled?: boolean }>(
+export interface MergePoliciesOptions {
+  readonly allowDowngrade?: boolean;
+}
+
+function mergeRulesById<T extends { readonly id: string; readonly enabled?: boolean }>(
   base: readonly T[],
   override: readonly T[],
+  isProtected: (existing: T) => boolean,
 ): T[] {
   const byId = new Map<string, T>();
   for (const item of base) {
     byId.set(item.id, item);
   }
   for (const item of override) {
+    const existing = byId.get(item.id);
+    if (existing !== undefined && isProtected(existing)) {
+      continue;
+    }
     byId.set(item.id, item);
   }
   return [...byId.values()].filter((item) => item.enabled !== false);
 }
 
 /**
- * Merges a global policy with a repository policy (repo rules override global rules by `id`;
- * `enabled: false` disables an inherited rule cleanly).
+ * Merges a base policy with an override policy by rule `id`.
+ * When `allowDowngrade` is false (the default for untrusted repo rules), active `deny`
+ * command guards, `red` code rules, and active delivery contracts cannot be disabled
+ * or weakened by same-id overrides.
  */
 export function mergePolicies(
   globalPolicy: AgentPulsePolicy | undefined,
   repoPolicy: AgentPulsePolicy | undefined,
+  options?: MergePoliciesOptions,
 ): AgentPulsePolicy {
   const g = globalPolicy ?? EMPTY_POLICY;
   const r = repoPolicy ?? EMPTY_POLICY;
+  const allowDowngrade = options?.allowDowngrade ?? false;
   return {
     version: POLICY_SCHEMA_VERSION,
-    commandGuards: mergeById(g.commandGuards, r.commandGuards),
-    codeRules: mergeById(g.codeRules, r.codeRules),
-    deliveryContracts: mergeById(g.deliveryContracts, r.deliveryContracts),
+    commandGuards: mergeRulesById(
+      g.commandGuards,
+      r.commandGuards,
+      (existing) => !allowDowngrade && existing.enabled !== false && existing.action === 'deny',
+    ),
+    codeRules: mergeRulesById(
+      g.codeRules,
+      r.codeRules,
+      (existing) => !allowDowngrade && existing.enabled !== false && existing.severity === 'red',
+    ),
+    deliveryContracts: mergeRulesById(
+      g.deliveryContracts,
+      r.deliveryContracts,
+      (existing) => !allowDowngrade && existing.enabled !== false,
+    ),
   };
 }

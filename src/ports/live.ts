@@ -15,6 +15,7 @@ import type {
   AssetExportKind,
   FactEvent,
   HarnessPlaybookId,
+  HeadlessSteeringMode,
   LegacyMigrationResult,
   LifecycleState,
   LlmConfigSaveRequest,
@@ -27,10 +28,14 @@ import type {
   ManagedArtifactsSnapshot,
   MulticaIssueContext,
   NotchPillState,
+  PersistedCommandGuardSummary,
   PlanStepItem,
+  PolicyRuleScope,
   SessionAlwaysAllowRuleSummary,
+  SessionDiskFootprint,
   SessionProjection,
   StalledCommandDiagnosis,
+  WaveFileDiffInput,
   WorkspaceSummary,
 } from '../domain/types.js';
 
@@ -160,6 +165,18 @@ export interface LlmUsageSummary {
 
 export type InteractionKind = 'permission' | 'question';
 
+export type ApprovalOrigin = 'vigil_policy_hook' | 'host_native_prompt';
+
+export type ApprovalTransport = 'protocol_hook' | 'ax_mirror' | 'background_hint';
+
+export type InteractionPresentationMode =
+  | 'policy_gate'
+  | 'host_permission'
+  | 'single_select'
+  | 'multi_select'
+  | 'plan_review'
+  | 'open_host_only';
+
 export interface InteractionQuestionItem {
   readonly question: string;
   readonly options: readonly string[];
@@ -169,6 +186,10 @@ export interface InteractionQuestionItem {
 export interface InteractionRequest {
   readonly requestId: string;
   readonly kind: InteractionKind;
+  readonly origin?: ApprovalOrigin;
+  readonly transport?: ApprovalTransport;
+  readonly presentationMode?: InteractionPresentationMode;
+  readonly policyRuleLabel?: string;
   readonly agentType: string;
   readonly sessionId: string;
   readonly cwd: string;
@@ -222,6 +243,8 @@ export type {
   ApprovalDecisionBrief,
   ApprovalDenyRuleSuggestion,
   ApprovalRiskLevel,
+  PersistedCommandGuardSummary,
+  PolicyRuleScope,
   SessionAlwaysAllowRuleSummary,
   ManagedAgentSourceId,
   HarnessPlaybookId,
@@ -264,6 +287,16 @@ export interface AgentSourceUsage {
   readonly latestModel?: string;
 }
 
+export type ThirdPartyHookIssueKind = 'broken_binary' | 'coexisting_hook';
+
+export interface ThirdPartyHookIssue {
+  readonly kind: ThirdPartyHookIssueKind;
+  readonly name: string;
+  readonly missingPath?: string;
+  readonly events?: readonly string[];
+  readonly message: string;
+}
+
 export interface AgentSourceStatus {
   readonly id: ManagedAgentSourceId;
   /** True when live JSONL / transcript monitoring is enabled in Vigil (~/.agentpulse/sources.json). */
@@ -286,6 +319,8 @@ export interface AgentSourceStatus {
   readonly harnessPackPath?: string;
   /** 当前 Daemon 观测窗口内该数据源的聚合用量统计（会话数、轮次、Token 等）。 */
   readonly usage?: AgentSourceUsage;
+  /** Read-only diagnostics for third-party hooks in the same host config (broken binaries or overlapping interactive hooks). */
+  readonly hookIssues?: readonly ThirdPartyHookIssue[];
 }
 
 export type SourceControlOp =
@@ -591,6 +626,34 @@ export interface CostAuditSnapshot {
 // Unix Domain Socket NDJSON Protocol (Client <-> AgentPulse Daemon)
 // ============================================================================
 
+export type LiveCorrectionKind =
+  | 'approval_deny'
+  | 'approval_deny_rule'
+  | 'wave_rollback'
+  | 'manual_interrupt'
+  | 'copy_steering';
+
+export interface LiveCorrectionEventInput {
+  readonly kind: LiveCorrectionKind;
+  readonly agent: string;
+  readonly cwd?: string;
+  readonly projectName?: string;
+  readonly title: string;
+  readonly detail?: string;
+  readonly command?: string;
+  readonly reason?: string;
+  readonly sessionId?: string;
+  readonly timestamp?: number;
+  readonly eventId?: string;
+}
+
+export interface PolicyRuleMutationResult {
+  readonly ok: boolean;
+  readonly audit?: ApprovalAuditSnapshot;
+  readonly notice?: string;
+  readonly error?: string;
+}
+
 export type IpcClientMessage =
   | { readonly type: 'subscribe' }
   | { readonly type: 'get_snapshot' }
@@ -656,6 +719,7 @@ export type IpcClientMessage =
       readonly type: 'runtime_guardrail_config';
       readonly enabled?: boolean;
       readonly dangerousCommandGuardEnabled?: boolean;
+      readonly headlessGitGuardEnabled?: boolean;
     }
   | { readonly type: 'managed_artifacts_refresh' }
   | {
@@ -682,6 +746,69 @@ export type IpcClientMessage =
       readonly sessionId?: string;
       readonly ruleKey?: string;
       readonly clearAll?: boolean;
+    }
+  | {
+      readonly type: 'rollback_wave_checkpoint';
+      readonly requestId: string;
+      readonly cwd: string;
+      readonly waveId: string;
+      readonly checkpointId?: string;
+      readonly filePaths?: readonly string[];
+    }
+  | {
+      readonly type: 'undo_wave_rollback';
+      readonly requestId: string;
+      readonly cwd: string;
+      readonly waveId: string;
+      readonly checkpointId?: string;
+    }
+  | {
+      readonly type: 'policy_rule_upsert';
+      readonly scope: 'global' | 'private_project';
+      readonly cwd?: string;
+      readonly ruleId?: string;
+      readonly pattern: string;
+      readonly action: 'deny' | 'confirm' | 'allow';
+      readonly reason: string;
+      readonly enabled?: boolean;
+    }
+  | {
+      readonly type: 'policy_rule_delete';
+      readonly filePath: string;
+      readonly ruleId: string;
+    }
+  | {
+      readonly type: 'record_live_correction';
+      readonly kind: LiveCorrectionKind;
+      readonly agent: string;
+      readonly cwd?: string;
+      readonly projectName?: string;
+      readonly title: string;
+      readonly detail?: string;
+      readonly command?: string;
+      readonly reason?: string;
+      readonly sessionId?: string;
+    }
+  | {
+      readonly type: 'headless_steer_enqueue';
+      readonly requestId: string;
+      readonly cwd: string;
+      readonly sessionId?: string;
+      readonly mode: HeadlessSteeringMode;
+      readonly message: string;
+    }
+  | {
+      readonly type: 'headless_steer_clear';
+      readonly requestId: string;
+      readonly cwd: string;
+    }
+  | {
+      readonly type: 'orchestrator_post_comment';
+      readonly requestId: string;
+      readonly provider: string;
+      readonly issueId: string;
+      readonly cwd?: string;
+      readonly content: string;
     };
 
 export type IpcServerMessage =
@@ -792,6 +919,29 @@ export type IpcServerMessage =
       readonly ts: number;
     }
   | {
+      readonly type: 'wave_checkpoint_result';
+      readonly requestId: string;
+      readonly action: 'rollback' | 'undo';
+      readonly cwd: string;
+      readonly waveId: string;
+      readonly ok: boolean;
+      readonly summary: string;
+      readonly restoredCount?: number;
+      readonly removedCount?: number;
+      readonly error?: string;
+      readonly ts: number;
+    }
+  | {
+      readonly type: 'headless_control_result';
+      readonly requestId: string;
+      readonly action: 'steer_enqueue' | 'steer_clear' | 'post_comment';
+      readonly cwd: string;
+      readonly ok: boolean;
+      readonly summary: string;
+      readonly error?: string;
+      readonly ts: number;
+    }
+  | {
       readonly type: 'ack';
       readonly requestType: string;
       readonly ok: boolean;
@@ -840,6 +990,53 @@ export interface MulticaIssueResolverPort {
   resolveIssueContext(input: MulticaIssueLookupInput): Promise<MulticaIssueContext | undefined>;
 }
 
+// ============================================================================
+// Extensible Session Footprint Probe Port (Adapter Seam for 10+ Agents)
+// ============================================================================
+
+export interface SessionFootprintProbeInput {
+  readonly sessionId: string;
+  readonly agentType: string;
+  readonly cwd: string;
+  readonly sourcePath?: string;
+  /** Candidate ephemeral/temp paths observed in Layer 1 facts for this session. */
+  readonly observedTempPaths?: readonly string[];
+}
+
+export interface SessionFootprintProbePort {
+  probe(input: SessionFootprintProbeInput): Promise<SessionDiskFootprint | undefined>;
+}
+
+// ============================================================================
+// Wave-Scoped Read-Only Diff Fetcher Port (for 0-Token Silent Risk Radar)
+// ============================================================================
+
+export interface WaveDiffFetchInput {
+  readonly cwd: string;
+  /** Exact project-relative file paths mutated in the target wave (`codeChanges`). */
+  readonly filePaths: readonly string[];
+  readonly maxBytesPerFile?: number;
+  readonly maxTotalBytes?: number;
+}
+
+export interface WaveDiffFetcherPort {
+  fetchWaveDiffs(input: WaveDiffFetchInput): Promise<readonly WaveFileDiffInput[]>;
+}
+
+export interface WaveCheckpointActionResult {
+  readonly ok: boolean;
+  readonly summary: string;
+  readonly restoredCount?: number;
+  readonly removedCount?: number;
+  readonly error?: string;
+}
+
+export interface HeadlessControlActionResult {
+  readonly ok: boolean;
+  readonly summary: string;
+  readonly error?: string;
+}
+
 export interface IpcServerHandlers {
   readonly getSnapshot: () => readonly LiveSessionSnapshot[];
   readonly getWorkspaces?: () => readonly WorkspaceSummary[];
@@ -876,7 +1073,10 @@ export interface IpcServerHandlers {
     readonly maxWorkspaces?: number;
   }) => void;
   readonly onClearCompletedWorkspaces?: () => void;
-  readonly onRuntimeGuardrailConfig?: (enabled: boolean) => void;
+  readonly onRuntimeGuardrailConfig?: (
+    enabled: boolean,
+    extra?: { readonly headlessGitGuardEnabled?: boolean; readonly skipRuntimeHintsUpdate?: boolean },
+  ) => void;
   readonly onDangerousCommandGuardConfig?: (enabled: boolean) => void;
   readonly onManagedArtifactsRefresh?: () => Promise<void> | void;
   readonly onManagedArtifactsUninstall?: (req: {
@@ -907,6 +1107,53 @@ export interface IpcServerHandlers {
     readonly ruleKey?: string;
     readonly clearAll?: boolean;
   }) => ApprovalAuditSnapshot | Promise<ApprovalAuditSnapshot>;
+  readonly onRollbackWaveCheckpoint?: (req: {
+    readonly requestId: string;
+    readonly cwd: string;
+    readonly waveId: string;
+    readonly checkpointId?: string;
+    readonly filePaths?: readonly string[];
+  }) => Promise<WaveCheckpointActionResult> | WaveCheckpointActionResult;
+  readonly onUndoWaveRollback?: (req: {
+    readonly requestId: string;
+    readonly cwd: string;
+    readonly waveId: string;
+    readonly checkpointId?: string;
+  }) => Promise<WaveCheckpointActionResult> | WaveCheckpointActionResult;
+  readonly onPolicyRuleUpsert?: (payload: {
+    readonly scope: 'global' | 'private_project';
+    readonly cwd?: string;
+    readonly ruleId?: string;
+    readonly pattern: string;
+    readonly action: 'deny' | 'confirm' | 'allow';
+    readonly reason: string;
+    readonly enabled?: boolean;
+  }) => PolicyRuleMutationResult | Promise<PolicyRuleMutationResult>;
+  readonly onPolicyRuleDelete?: (payload: {
+    readonly filePath: string;
+    readonly ruleId: string;
+  }) => PolicyRuleMutationResult | Promise<PolicyRuleMutationResult>;
+  readonly onRecordLiveCorrection?: (
+    payload: LiveCorrectionEventInput,
+  ) => void | Promise<void>;
+  readonly onHeadlessSteerEnqueue?: (req: {
+    readonly requestId: string;
+    readonly cwd: string;
+    readonly sessionId?: string;
+    readonly mode: HeadlessSteeringMode;
+    readonly message: string;
+  }) => Promise<HeadlessControlActionResult> | HeadlessControlActionResult;
+  readonly onHeadlessSteerClear?: (req: {
+    readonly requestId: string;
+    readonly cwd: string;
+  }) => Promise<HeadlessControlActionResult> | HeadlessControlActionResult;
+  readonly onOrchestratorPostComment?: (req: {
+    readonly requestId: string;
+    readonly provider: string;
+    readonly issueId: string;
+    readonly cwd?: string;
+    readonly content: string;
+  }) => Promise<HeadlessControlActionResult> | HeadlessControlActionResult;
 }
 
 export interface IpcServerPort {

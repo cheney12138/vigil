@@ -10,7 +10,30 @@
  *   - Bypass-proof `matchesAllowPattern` evaluation
  */
 
+import {
+  type ShellToken,
+  SHELL_WRAPPER_BINS,
+  extractCommandSubstitutions,
+  extractShellRedirections,
+  extractShellWrapperCommand,
+  hasShellCommandSubstitution,
+  parseGitCommandTokens,
+  parseSubcommandSkippingFlags,
+  shellCommandBasename,
+  splitShellPipeSegments,
+  splitShellStatements,
+  tokenizeShellSegment,
+  unwrapPrivilegeTokens,
+} from './shell-command-utils.js';
+
 export type ApprovalRiskLevel = 'low' | 'medium' | 'high';
+
+export type ApprovalReversibility =
+  | 'read_only'
+  | 'reversible_snapshot'
+  | 'reversible_local'
+  | 'local_state_change'
+  | 'irreversible_external';
 
 export interface ApprovalAllowPattern {
   readonly pattern: string;
@@ -45,6 +68,8 @@ export interface ApprovalDecisionBrief {
   readonly allowPattern?: ApprovalAllowPattern;
   readonly denyRuleSuggestion?: ApprovalDenyRuleSuggestion;
   readonly activeConflicts?: readonly ApprovalFileConflictHint[];
+  readonly reversibility?: ApprovalReversibility;
+  readonly reversibilityReason?: string;
 }
 
 export type ApprovalAuditOutcome =
@@ -86,9 +111,26 @@ export interface SessionAlwaysAllowRuleSummary {
   readonly createdAt: number;
 }
 
+export type PolicyRuleScope = 'global' | 'private_project' | 'repo';
+
+export interface PersistedCommandGuardSummary {
+  readonly id: string;
+  readonly scope: PolicyRuleScope;
+  readonly filePath: string;
+  readonly projectName?: string;
+  readonly cwd?: string;
+  readonly pattern: string;
+  readonly action: 'deny' | 'confirm' | 'allow';
+  readonly reason: string;
+  readonly enabled: boolean;
+  readonly hitCount: number;
+}
+
 export interface ApprovalAuditSnapshot {
   readonly records: readonly ApprovalAuditRecord[];
   readonly activeRules: readonly SessionAlwaysAllowRuleSummary[];
+  readonly persistedRules?: readonly PersistedCommandGuardSummary[];
+  readonly globalPolicyPath?: string;
   readonly ts: number;
 }
 
@@ -99,6 +141,7 @@ export interface AnalyzeApprovalInput {
   readonly cwd?: string;
   readonly requestSessionId?: string;
   readonly activePeerMutations?: readonly ActivePeerMutation[];
+  readonly hasActiveWaveCheckpoint?: boolean;
 }
 
 // ============================================================================
@@ -184,7 +227,6 @@ const PURE_READ_ONLY_CMDS = new Set([
   'stat',
   'tree',
   'jq',
-  'awk',
   'which',
   'type',
   'whoami',
@@ -259,6 +301,9 @@ const GIT_MUTATION_SUBCMDS = new Set([
   'reset',
   'clean',
   'tag',
+  'restore',
+  'rm',
+  'mv',
 ]);
 
 const GIT_READ_SUBCMDS = new Set([
@@ -271,8 +316,94 @@ const GIT_READ_SUBCMDS = new Set([
   'grep',
   'blame',
   'describe',
-  'remote',
-  'config',
+]);
+
+const MAX_SHELL_UNWRAP_DEPTH = 3;
+
+const DANGEROUS_GIT_CONFIG_KEYS = new Set([
+  'core.fsmonitor',
+  'core.hookspath',
+  'core.sshcommand',
+  'core.pager',
+  'core.editor',
+  'credential.helper',
+]);
+
+const GIT_CONFIG_WRITE_FLAGS = new Set([
+  '--unset',
+  '--unset-all',
+  '--replace-all',
+  '--add',
+  '--remove-section',
+  '--rename-section',
+  '-e',
+  '--edit',
+]);
+
+const GIT_CONFIG_READ_FLAGS = new Set([
+  '--list',
+  '-l',
+  '--get',
+  '--get-all',
+  '--get-regexp',
+  '--get-urlmatch',
+  '--get-color',
+  '--get-colorbool',
+]);
+
+const GIT_CONFIG_VALUE_FLAGS = new Set([
+  '-f',
+  '--file',
+  '--blob',
+  '-t',
+  '--type',
+  '--default',
+]);
+
+const GIT_REMOTE_MUTATION_SUBCMDS = new Set([
+  'add',
+  'remove',
+  'rm',
+  'rename',
+  'set-url',
+  'set-head',
+  'set-branches',
+  'prune',
+  'update',
+]);
+
+const GIT_PUSH_VALUE_FLAGS = new Set([
+  '--repo',
+  '-o',
+  '--push-option',
+  '--receive-pack',
+  '--exec',
+]);
+
+const NPX_RUNNER_VALUE_FLAGS = new Set([
+  '-p',
+  '--package',
+  '-c',
+  '--call',
+  '--cache',
+  '--userconfig',
+  '--registry',
+  '--prefix',
+]);
+
+const NPX_RUNNER_BOOL_FLAGS = new Set([
+  '-y',
+  '--yes',
+  '-n',
+  '--no',
+  '--no-install',
+  '-q',
+  '--quiet',
+  '-s',
+  '--silent',
+  '--ignore-existing',
+  '--prefer-offline',
+  '--offline',
 ]);
 
 const SAFE_SCRIPT_NAME_RE = /^(?:test|typecheck|build|lint|check|verify|format:check)(?:[:\-_].*)?$/i;
@@ -304,11 +435,7 @@ const RISK_ORDER: Readonly<Record<ApprovalRiskLevel, number>> = {
 // Quote-Aware Shell Parsing & Path Normalization Helpers
 // ============================================================================
 
-interface RawToken {
-  readonly text: string;
-  readonly raw: string;
-  readonly wasQuoted: boolean;
-}
+type RawToken = ShellToken;
 
 interface ParsedCommandResult {
   readonly risk: ApprovalRiskLevel;
@@ -326,163 +453,16 @@ function maxRisk(a: ApprovalRiskLevel, b: ApprovalRiskLevel): ApprovalRiskLevel 
   return RISK_ORDER[a] >= RISK_ORDER[b] ? a : b;
 }
 
-/**
- * Splits a shell command string by a predicate at depth 0 outside single/double quotes and backticks.
- */
-function splitOutsideQuotes(
-  input: string,
-  matchDelimiter: (str: string, index: number) => number,
-): string[] {
-  const parts: string[] = [];
-  let start = 0;
-  let inSingle = false;
-  let inDouble = false;
-  let inBacktick = false;
-  let parenDepth = 0;
-
-  for (let i = 0; i < input.length; i++) {
-    const ch = input[i]!;
-    if (inSingle) {
-      if (ch === "'") inSingle = false;
-      continue;
-    }
-    if (ch === '\\') {
-      i++;
-      continue;
-    }
-    if (inDouble) {
-      if (ch === '"') inDouble = false;
-      continue;
-    }
-    if (inBacktick) {
-      if (ch === '`') inBacktick = false;
-      continue;
-    }
-    if (ch === "'") {
-      inSingle = true;
-      continue;
-    }
-    if (ch === '"') {
-      inDouble = true;
-      continue;
-    }
-    if (ch === '`') {
-      inBacktick = true;
-      continue;
-    }
-    if (ch === '(') {
-      parenDepth++;
-      continue;
-    }
-    if (ch === ')' && parenDepth > 0) {
-      parenDepth--;
-      continue;
-    }
-    if (parenDepth === 0) {
-      const len = matchDelimiter(input, i);
-      if (len > 0) {
-        const piece = input.slice(start, i).trim();
-        if (piece.length > 0) parts.push(piece);
-        i += len - 1;
-        start = i + 1;
-      }
-    }
-  }
-  const tail = input.slice(start).trim();
-  if (tail.length > 0) parts.push(tail);
-  return parts;
-}
-
 function splitStatements(command: string): string[] {
-  return splitOutsideQuotes(command, (str, i) => {
-    const two = str.slice(i, i + 2);
-    if (two === '&&' || two === '||') return 2;
-    const ch = str[i];
-    if (ch === ';' || ch === '\n' || ch === '\r') return 1;
-    return 0;
-  });
+  return splitShellStatements(command);
 }
 
 function splitPipeSegments(statement: string): string[] {
-  return splitOutsideQuotes(statement, (str, i) => {
-    if (str[i] === '|' && str[i + 1] !== '|' && str[i - 1] !== '|') {
-      return 1;
-    }
-    return 0;
-  });
+  return splitShellPipeSegments(statement);
 }
 
 function tokenizeSegment(segment: string): RawToken[] {
-  const tokens: RawToken[] = [];
-  let i = 0;
-  const n = segment.length;
-
-  while (i < n) {
-    while (i < n && /\s/.test(segment[i]!)) i++;
-    if (i >= n) break;
-
-    const tokenStart = i;
-    let text = '';
-    let wasQuoted = false;
-    let inSingle = false;
-    let inDouble = false;
-
-    while (i < n) {
-      const ch = segment[i]!;
-      if (inSingle) {
-        if (ch === "'") {
-          inSingle = false;
-        } else {
-          text += ch;
-        }
-        i++;
-        continue;
-      }
-      if (inDouble) {
-        if (ch === '\\' && i + 1 < n) {
-          const next = segment[i + 1]!;
-          if (next === '"' || next === '\\' || next === '$' || next === '`') {
-            text += next;
-            i += 2;
-            continue;
-          }
-        }
-        if (ch === '"') {
-          inDouble = false;
-          i++;
-          continue;
-        }
-        text += ch;
-        i++;
-        continue;
-      }
-      if (/\s/.test(ch)) break;
-      if (ch === "'") {
-        inSingle = true;
-        wasQuoted = true;
-        i++;
-        continue;
-      }
-      if (ch === '"') {
-        inDouble = true;
-        wasQuoted = true;
-        i++;
-        continue;
-      }
-      if (ch === '\\' && i + 1 < n) {
-        text += segment[i + 1]!;
-        i += 2;
-        continue;
-      }
-      text += ch;
-      i++;
-    }
-
-    const raw = segment.slice(tokenStart, i);
-    tokens.push({ text, raw, wasQuoted });
-  }
-
-  return tokens;
+  return tokenizeShellSegment(segment);
 }
 
 function expandVariables(text: string, vars: ReadonlyMap<string, string>): string {
@@ -573,76 +553,11 @@ function isSensitivePathText(text: string): boolean {
 }
 
 function hasCommandSubstitution(command: string): boolean {
-  let inSingle = false;
-  for (let i = 0; i < command.length; i++) {
-    const ch = command[i]!;
-    if (inSingle) {
-      if (ch === "'") inSingle = false;
-      continue;
-    }
-    if (ch === '\\') {
-      i++;
-      continue;
-    }
-    if (ch === "'") {
-      inSingle = true;
-      continue;
-    }
-    if (ch === '`') return true;
-    if (ch === '$' && command[i + 1] === '(') return true;
-  }
-  return false;
+  return hasShellCommandSubstitution(command);
 }
 
-interface RedirectionExtract {
-  readonly cleanTokens: readonly RawToken[];
-  readonly writeTargets: readonly string[];
-  readonly hasNonNullWriteRedir: boolean;
-}
-
-function extractRedirections(tokens: readonly RawToken[]): RedirectionExtract {
-  const cleanTokens: RawToken[] = [];
-  const writeTargets: string[] = [];
-  let hasNonNullWriteRedir = false;
-
-  for (let i = 0; i < tokens.length; i++) {
-    const tok = tokens[i]!;
-    if (tok.wasQuoted) {
-      cleanTokens.push(tok);
-      continue;
-    }
-    const t = tok.text;
-
-    // fd duplication / stderr merge like 2>&1, 1>&2, >&2, &>/dev/null
-    if (/^(?:[012]?>>?|[012]?&>>?)$/.test(t)) {
-      const next = tokens[i + 1];
-      if (next) {
-        if (next.text !== '/dev/null' && !next.text.startsWith('&')) {
-          hasNonNullWriteRedir = true;
-          writeTargets.push(next.text);
-        }
-        i++;
-      }
-      continue;
-    }
-    const inlineRedir = /^(?:[012]?>>?|[012]?&>>?)(.+)$/.exec(t);
-    if (inlineRedir) {
-      const dest = inlineRedir[1]!;
-      if (dest !== '/dev/null' && !dest.startsWith('&')) {
-        hasNonNullWriteRedir = true;
-        writeTargets.push(dest);
-      }
-      continue;
-    }
-    if (/^[012]?<.*$/.test(t)) {
-      if (t === '<' && tokens[i + 1]) i++;
-      continue;
-    }
-
-    cleanTokens.push(tok);
-  }
-
-  return { cleanTokens, writeTargets, hasNonNullWriteRedir };
+function extractRedirections(tokens: readonly RawToken[]) {
+  return extractShellRedirections(tokens);
 }
 
 function isEnvAssignmentToken(token: RawToken): { readonly key: string; readonly value: string } | null {
@@ -703,16 +618,33 @@ function stripHarmlessPrefixes(
       }
       return { tokens: [], isPureAssignmentOrSet: true };
     }
-    if (cmd === 'time' || cmd === 'command' || cmd === 'nohup') {
+    if (cmd === 'time' || cmd === 'command' || cmd === 'nohup' || cmd === 'exec' || cmd === 'builtin') {
       idx++;
       continue;
     }
     if (cmd === 'env') {
       idx++;
-      while (idx < tokens.length && (tokens[idx]!.text.startsWith('-') || isEnvAssignmentToken(tokens[idx]!))) {
-        const eq = isEnvAssignmentToken(tokens[idx]!);
-        if (eq) vars.set(eq.key, expandVariables(eq.value, vars));
-        idx++;
+      while (idx < tokens.length) {
+        const tok = tokens[idx]!;
+        const t = tok.text;
+        const eq = isEnvAssignmentToken(tok);
+        if (eq) {
+          vars.set(eq.key, expandVariables(eq.value, vars));
+          idx++;
+          continue;
+        }
+        if (
+          (t === '-u' || t === '--unset' || t === '-C' || t === '--chdir' || t === '-S' || t === '--split-string') &&
+          idx + 1 < tokens.length
+        ) {
+          idx += 2;
+          continue;
+        }
+        if (t.startsWith('-')) {
+          idx++;
+          continue;
+        }
+        break;
       }
       continue;
     }
@@ -738,8 +670,7 @@ function stripHarmlessPrefixes(
 }
 
 function cmdBasename(cmd: string): string {
-  const slash = cmd.lastIndexOf('/');
-  return slash >= 0 ? cmd.slice(slash + 1) : cmd;
+  return shellCommandBasename(cmd);
 }
 
 function truncateHighlight(snippet: string): string {
@@ -819,6 +750,457 @@ function extractUrlTarget(tokens: readonly RawToken[]): string | undefined {
   return undefined;
 }
 
+function isDangerousGitConfigKey(key: string): boolean {
+  const lower = key.trim().toLowerCase();
+  return DANGEROUS_GIT_CONFIG_KEYS.has(lower) || lower.startsWith('alias.');
+}
+
+function classifyGitConfig(subArgs: readonly RawToken[]): {
+  readonly kind: 'read_only' | 'mutate';
+  readonly risk: ApprovalRiskLevel;
+  readonly targets: readonly string[];
+} {
+  let hasWriteFlag = false;
+  let hasReadFlag = false;
+  let isGlobalOrSystem = false;
+  const positionals: string[] = [];
+  let endOfFlags = false;
+
+  for (let i = 0; i < subArgs.length; i++) {
+    const t = subArgs[i]!.text;
+    if (!endOfFlags && t === '--') {
+      endOfFlags = true;
+      continue;
+    }
+    if (!endOfFlags && t.startsWith('-') && t.length > 1) {
+      if (t === '--global' || t === '--system') {
+        isGlobalOrSystem = true;
+      }
+      if (GIT_CONFIG_WRITE_FLAGS.has(t)) {
+        hasWriteFlag = true;
+        continue;
+      }
+      if (GIT_CONFIG_READ_FLAGS.has(t)) {
+        hasReadFlag = true;
+        continue;
+      }
+      if (GIT_CONFIG_VALUE_FLAGS.has(t)) {
+        if (i + 1 < subArgs.length) i++;
+        continue;
+      }
+      continue;
+    }
+    positionals.push(t);
+  }
+
+  const firstPos = positionals[0] ?? '';
+  if (
+    firstPos === 'set' ||
+    firstPos === 'unset' ||
+    firstPos === 'remove-section' ||
+    firstPos === 'rename-section' ||
+    firstPos === 'edit'
+  ) {
+    hasWriteFlag = true;
+  } else if (firstPos === 'list' || firstPos === 'get') {
+    hasReadFlag = true;
+  }
+
+  if (!hasWriteFlag && (hasReadFlag || positionals.length === 1)) {
+    return { kind: 'read_only', risk: 'low', targets: positionals.slice(0, 2) };
+  }
+
+  const hasDangerousKey = positionals.some((p) => isDangerousGitConfigKey(p));
+  return {
+    kind: 'mutate',
+    risk: isGlobalOrSystem || hasDangerousKey ? 'high' : 'medium',
+    targets: positionals.slice(0, 2),
+  };
+}
+
+function classifyGitRemote(subArgs: readonly RawToken[]): {
+  readonly kind: 'read_only' | 'mutate';
+  readonly targets: readonly string[];
+} {
+  const positionals = extractNonFlagArgs(subArgs);
+  const remoteSub = positionals[0] ?? '';
+  if (remoteSub === '' || remoteSub === 'show' || remoteSub === 'get-url') {
+    return { kind: 'read_only', targets: positionals.slice(0, 2) };
+  }
+  void GIT_REMOTE_MUTATION_SUBCMDS;
+  return { kind: 'mutate', targets: positionals.slice(0, 2) };
+}
+
+function isMutatingLintOrFormat(toolBase: string, toolArgs: readonly RawToken[]): boolean {
+  if (toolBase === 'eslint') {
+    return toolArgs.some((a) => a.text === '--fix');
+  }
+  if (toolBase === 'prettier') {
+    return toolArgs.some((a) => a.text === '--write' || a.text === '-w');
+  }
+  return false;
+}
+
+const AWK_BINS = new Set(['awk', 'gawk', 'mawk', 'nawk']);
+
+const AWK_SEPARATE_VALUE_FLAGS = new Set([
+  '-F',
+  '-v',
+  '-f',
+  '-E',
+  '-l',
+  '--field-separator',
+  '--assign',
+  '--file',
+  '--include',
+  '--exec',
+  '--load',
+]);
+
+interface AwkProgramAnalysis {
+  readonly hasSystemCall: boolean;
+  readonly hasPipeGetline: boolean;
+  readonly hasOutputRedirect: boolean;
+  readonly redirectTargets: readonly string[];
+}
+
+interface AwkCommandAnalysis {
+  readonly hasInPlace: boolean;
+  readonly hasSystemCall: boolean;
+  readonly hasPipeGetline: boolean;
+  readonly hasOutputRedirect: boolean;
+  readonly isMutatingOrExec: boolean;
+  readonly inputFiles: readonly string[];
+  readonly writeTargets: readonly string[];
+}
+
+const AWK_REGEX_PRECEDING_WORDS = new Set([
+  'if',
+  'while',
+  'print',
+  'printf',
+  'return',
+  'for',
+  'do',
+  'else',
+]);
+
+function analyzeAwkProgram(program: string): AwkProgramAnalysis {
+  let stripped = '';
+  const strContents: string[] = [];
+  let inString = false;
+  let inComment = false;
+  let inRegex = false;
+  let inCharClass = false;
+  let lastWord = '';
+  let lastSigChar = '';
+
+  for (let i = 0; i < program.length; i++) {
+    const ch = program[i]!;
+
+    if (inComment) {
+      if (ch === '\n' || ch === '\r') {
+        inComment = false;
+        stripped += ch;
+        lastSigChar = '\n';
+        lastWord = '';
+      }
+      continue;
+    }
+
+    if (inString) {
+      if (ch === '\\' && i + 1 < program.length) {
+        strContents[strContents.length - 1] += ch + program[i + 1]!;
+        i++;
+        continue;
+      }
+      if (ch === '"') {
+        inString = false;
+        continue;
+      }
+      strContents[strContents.length - 1] += ch;
+      continue;
+    }
+
+    if (inRegex) {
+      if (ch === '\\' && i + 1 < program.length) {
+        i++;
+        continue;
+      }
+      if (ch === '[') {
+        inCharClass = true;
+        continue;
+      }
+      if (ch === ']' && inCharClass) {
+        inCharClass = false;
+        continue;
+      }
+      if (ch === '/' && !inCharClass) {
+        inRegex = false;
+        lastSigChar = ')';
+        lastWord = '';
+      }
+      continue;
+    }
+
+    if (ch === '#') {
+      inComment = true;
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      const idx = strContents.length;
+      strContents.push('');
+      stripped += ` __STR_${idx}__ `;
+      lastSigChar = '"';
+      lastWord = '';
+      continue;
+    }
+
+    if (ch === '/') {
+      const prevIsValue =
+        /[A-Za-z0-9_.)\]]/.test(lastSigChar) && !AWK_REGEX_PRECEDING_WORDS.has(lastWord);
+      if (!prevIsValue) {
+        inRegex = true;
+        inCharClass = false;
+        stripped += ' __RE__ ';
+        continue;
+      }
+    }
+
+    stripped += ch;
+    if (/[A-Za-z0-9_]/.test(ch)) {
+      lastWord += ch;
+      lastSigChar = ch;
+    } else if (!/\s/.test(ch)) {
+      lastWord = '';
+      lastSigChar = ch;
+    }
+  }
+
+  const hasSystemCall = /\bsystem\s*\(/u.test(stripped);
+  const hasPipeGetline = /\|&?\s*getline\b/u.test(stripped);
+  const strippedWithoutOr = stripped.replace(/\|\|/g, '  ');
+  const hasPipeOutput = /\|/u.test(strippedWithoutOr);
+
+  let hasOutputRedirect = hasPipeOutput;
+  const redirectTargets: string[] = [];
+  let inPrintStmt = false;
+  let printParenDepth = 0;
+
+  for (let i = 0; i < stripped.length; i++) {
+    const ch = stripped[i]!;
+    if (/[A-Za-z_]/.test(ch)) {
+      let end = i + 1;
+      while (end < stripped.length && /[A-Za-z0-9_]/.test(stripped[end]!)) end++;
+      const word = stripped.slice(i, end);
+      if (word === 'print' || word === 'printf') {
+        inPrintStmt = true;
+        printParenDepth = 0;
+      }
+      i = end - 1;
+      continue;
+    }
+
+    if (inPrintStmt) {
+      if (ch === '(') {
+        printParenDepth++;
+      } else if (ch === ')' && printParenDepth > 0) {
+        printParenDepth--;
+      } else if (printParenDepth === 0 && (ch === ';' || ch === '}' || ch === '\n' || ch === '\r')) {
+        inPrintStmt = false;
+      }
+    }
+
+    if (ch === '>' && stripped[i + 1] === '>') {
+      hasOutputRedirect = true;
+      const match = /^\s*__STR_(\d+)__/.exec(stripped.slice(i + 2));
+      if (match) {
+        const target = strContents[Number(match[1])];
+        if (target) redirectTargets.push(target);
+      }
+      i++;
+      continue;
+    }
+
+    if (
+      ch === '>' &&
+      stripped[i + 1] !== '=' &&
+      stripped[i - 1] !== '<' &&
+      inPrintStmt &&
+      printParenDepth === 0
+    ) {
+      hasOutputRedirect = true;
+      const match = /^\s*__STR_(\d+)__/.exec(stripped.slice(i + 1));
+      if (match) {
+        const target = strContents[Number(match[1])];
+        if (target) redirectTargets.push(target);
+      }
+    }
+  }
+
+  return {
+    hasSystemCall,
+    hasPipeGetline,
+    hasOutputRedirect,
+    redirectTargets,
+  };
+}
+
+function analyzeAwkCommand(args: readonly RawToken[]): AwkCommandAnalysis {
+  let hasInPlace = false;
+  let hasProgramFile = false;
+  const positionals: string[] = [];
+  let endOfFlags = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const t = args[i]!.text;
+    if (!endOfFlags && t === '--') {
+      endOfFlags = true;
+      continue;
+    }
+    if (!endOfFlags && t.startsWith('-') && t.length > 1) {
+      if (
+        t === '-f' ||
+        t === '--file' ||
+        t.startsWith('--file=') ||
+        t === '-E' ||
+        t === '--exec' ||
+        t.startsWith('--exec=') ||
+        (t.startsWith('-f') && t.length > 2) ||
+        (t.startsWith('-E') && t.length > 2)
+      ) {
+        hasProgramFile = true;
+      }
+      if (t === '-i') {
+        hasInPlace = true;
+        const next = args[i + 1]?.text;
+        if (next !== undefined && !next.startsWith('-') && !next.includes('{') && !next.includes(';')) {
+          i++;
+        }
+        continue;
+      }
+      if (t.startsWith('-i') && t.length > 2) {
+        hasInPlace = true;
+        continue;
+      }
+      if (t === '--include' || t.startsWith('--include=')) {
+        hasInPlace = true;
+        if (t === '--include' && i + 1 < args.length) i++;
+        continue;
+      }
+      if (t.startsWith('--') && t.includes('=')) {
+        continue;
+      }
+      if (
+        !t.startsWith('--') &&
+        (t.startsWith('-F') ||
+          t.startsWith('-v') ||
+          t.startsWith('-f') ||
+          t.startsWith('-E') ||
+          t.startsWith('-l')) &&
+        t.length > 2
+      ) {
+        continue;
+      }
+      if (AWK_SEPARATE_VALUE_FLAGS.has(t) && i + 1 < args.length) {
+        i++;
+      }
+      continue;
+    }
+    positionals.push(t);
+  }
+
+  const program = !hasProgramFile && positionals.length > 0 ? positionals[0] : undefined;
+  const inputFiles = !hasProgramFile && positionals.length > 0 ? positionals.slice(1) : positionals;
+  const programInfo =
+    program !== undefined
+      ? analyzeAwkProgram(program)
+      : {
+          hasSystemCall: false,
+          hasPipeGetline: false,
+          hasOutputRedirect: false,
+          redirectTargets: [],
+        };
+
+  const writeTargets: string[] = [];
+  if (hasInPlace) {
+    writeTargets.push(...inputFiles);
+  }
+  for (const rt of programInfo.redirectTargets) {
+    if (!writeTargets.includes(rt)) {
+      writeTargets.push(rt);
+    }
+  }
+
+  return {
+    hasInPlace,
+    hasSystemCall: programInfo.hasSystemCall,
+    hasPipeGetline: programInfo.hasPipeGetline,
+    hasOutputRedirect: programInfo.hasOutputRedirect,
+    isMutatingOrExec:
+      hasInPlace ||
+      programInfo.hasSystemCall ||
+      programInfo.hasPipeGetline ||
+      programInfo.hasOutputRedirect,
+    inputFiles,
+    writeTargets,
+  };
+}
+
+function unwrapRunnerPackageTool(
+  bin: string,
+  args: readonly RawToken[],
+): { readonly toolBase: string; readonly toolArgs: readonly RawToken[]; readonly allowNpxWildcard: boolean } | undefined {
+  let idx = 0;
+  let hadOverride = false;
+  while (idx < args.length) {
+    const t = args[idx]!.text;
+    if (t === '--') {
+      idx++;
+      break;
+    }
+    if (NPX_RUNNER_VALUE_FLAGS.has(t)) {
+      if (t === '-p' || t === '--package' || t === '-c' || t === '--call') {
+        hadOverride = true;
+      }
+      idx += idx + 1 < args.length ? 2 : 1;
+      continue;
+    }
+    if (
+      t.startsWith('--package=') ||
+      t.startsWith('--call=') ||
+      t.startsWith('--cache=') ||
+      t.startsWith('--userconfig=') ||
+      t.startsWith('--registry=') ||
+      t.startsWith('--prefix=')
+    ) {
+      if (t.startsWith('--package=') || t.startsWith('--call=')) {
+        hadOverride = true;
+      }
+      idx++;
+      continue;
+    }
+    if (NPX_RUNNER_BOOL_FLAGS.has(t) || t === '--shell-mode') {
+      idx++;
+      continue;
+    }
+    if (t.startsWith('-')) {
+      idx++;
+      continue;
+    }
+    break;
+  }
+  const tool = args[idx];
+  if (!tool) return undefined;
+  return {
+    toolBase: cmdBasename(tool.text),
+    toolArgs: args.slice(idx + 1),
+    allowNpxWildcard: bin === 'npx' && !hadOverride,
+  };
+}
+
 function evaluateSingleCommand(
   rawSegment: string,
   tokens: readonly RawToken[],
@@ -826,6 +1208,7 @@ function evaluateSingleCommand(
   vars: Map<string, string>,
   hasWriteRedirection: boolean,
   writeRedirTargets: readonly string[],
+  depth = 0,
 ): SegmentEval {
   const rawCmd = tokens[0]!.text;
   const bin = cmdBasename(rawCmd);
@@ -878,6 +1261,13 @@ function evaluateSingleCommand(
       factors.push('修改工作区');
     }
     for (const wt of writeRedirTargets) {
+      const expandedWt = expandVariables(wt, vars);
+      if (isSensitivePathText(expandedWt)) {
+        risk = maxRisk(risk, 'high');
+        if (!factors.includes('敏感路径')) {
+          factors.push('敏感路径');
+        }
+      }
       targets.push(formatDisplayTarget(wt, vars));
     }
   }
@@ -886,26 +1276,16 @@ function evaluateSingleCommand(
   if (bin === 'sudo' || bin === 'doas' || bin === 'su') {
     risk = 'high';
     factors.push('系统提权');
-    // Also inspect inner command after sudo flags
-    let innerIdx = 1;
-    while (innerIdx < tokens.length && tokens[innerIdx]!.text.startsWith('-')) {
-      if ((tokens[innerIdx]!.text === '-u' || tokens[innerIdx]!.text === '-g') && innerIdx + 1 < tokens.length) {
-        innerIdx += 2;
-      } else {
-        innerIdx++;
-      }
-    }
-    if (innerIdx < tokens.length) {
+    const { innerTokens } = unwrapPrivilegeTokens(tokens);
+    if (innerTokens.length > 0) {
       const inner = evaluateSingleCommand(
-        tokens
-          .slice(innerIdx)
-          .map((t) => t.raw)
-          .join(' '),
-        tokens.slice(innerIdx),
+        innerTokens.map((t) => t.raw).join(' '),
+        innerTokens,
         currentCwd,
         vars,
         false,
         [],
+        depth,
       );
       factors.push(...inner.factors);
       targets.push(...inner.targets);
@@ -918,6 +1298,54 @@ function evaluateSingleCommand(
       isTmpOnlyMutation: false,
       isSetupOnly: false,
       headlineHint: factors.includes('不可逆删除') ? '提权并递归删除目录' : '以管理员权限执行命令',
+      containsForbiddenAllowBin: true,
+    };
+  }
+
+  // 1b. Subshell wrappers (`sh -c`, `bash -lc`, `zsh -ec`, `dash -euo pipefail -c`, etc.)
+  if (SHELL_WRAPPER_BINS.has(bin)) {
+    const innerScript = extractShellWrapperCommand(tokens);
+    if (innerScript !== undefined && depth < MAX_SHELL_UNWRAP_DEPTH) {
+      const innerParsed = analyzeShellCommandInternal(innerScript, currentCwd, depth + 1);
+      risk = maxRisk(risk, innerParsed.risk);
+      factors.push(...innerParsed.factors);
+      targets.push(...innerParsed.targets);
+      if (!headlineHint && innerParsed.headlineHint) {
+        headlineHint = innerParsed.headlineHint;
+      }
+      isTmpOnlyMutation =
+        innerParsed.hasTmpOperation &&
+        risk === 'low' &&
+        (!hasWriteRedirection || isTmpOnlyMutation);
+      testRunnerName = innerParsed.testRunnerName;
+      isGitRead = innerParsed.hasGitRead ?? false;
+      return {
+        risk,
+        factors,
+        targets,
+        highlight: risk !== 'low' ? truncateHighlight(rawSegment) : undefined,
+        isTmpOnlyMutation,
+        isSetupOnly: false,
+        testRunnerName,
+        isGitRead,
+        headlineHint,
+        allowCandidate: undefined,
+        containsForbiddenAllowBin: true,
+      };
+    }
+
+    risk = maxRisk(risk, 'medium');
+    factors.push('执行命令');
+    targets.push(...extractNonFlagArgs(args).slice(0, 2).map((t) => formatDisplayTarget(t, vars)));
+    return {
+      risk,
+      factors,
+      targets,
+      highlight: truncateHighlight(rawSegment),
+      isTmpOnlyMutation: false,
+      isSetupOnly: false,
+      headlineHint: `执行 ${bin} 命令`,
+      allowCandidate: undefined,
       containsForbiddenAllowBin: true,
     };
   }
@@ -958,23 +1386,28 @@ function evaluateSingleCommand(
 
   // 3. `git`
   if (bin === 'git') {
-    // Skip global git flags before subcommand like `git -C /path diff`
-    let subIdx = 1;
-    while (subIdx < tokens.length && tokens[subIdx]!.text.startsWith('-')) {
-      if ((tokens[subIdx]!.text === '-C' || tokens[subIdx]!.text === '-c') && subIdx + 1 < tokens.length) {
-        subIdx += 2;
-      } else {
-        subIdx++;
-      }
-    }
-    const subcmd = tokens[subIdx]?.text ?? '';
-    const subArgs = tokens.slice(subIdx + 1);
+    const { subcommand: subcmd, subIdx, subArgs, hadHelpOrVersionBeforeSubcmd } =
+      parseGitCommandTokens(tokens);
     const subArgTexts = subArgs.map((a) => a.text);
 
-    if (subcmd === 'push') {
-      const isForce = subArgTexts.some(
-        (a) => a === '--force' || a === '-f' || a === '--force-with-lease' || a.startsWith('+'),
-      );
+    if (hadHelpOrVersionBeforeSubcmd) {
+      factors.push('纯只读');
+      isGitRead = true;
+    } else if (subcmd === 'push') {
+      const pushPosArgs = extractNonFlagArgsSkippingValues(subArgs, GIT_PUSH_VALUE_FLAGS);
+      let isForce = pushPosArgs.some((a) => a.startsWith('+'));
+      for (let i = 0; i < subArgTexts.length; i++) {
+        const a = subArgTexts[i]!;
+        if (a === '--') break;
+        if (GIT_PUSH_VALUE_FLAGS.has(a)) {
+          i++;
+          continue;
+        }
+        if (a === '--force' || a === '-f' || a === '--force-with-lease') {
+          isForce = true;
+          break;
+        }
+      }
       if (isForce) {
         risk = maxRisk(risk, 'high');
         factors.push('强制推送');
@@ -984,8 +1417,7 @@ function evaluateSingleCommand(
         factors.push('Git 变更');
         headlineHint = '推送代码到远端仓库';
       }
-      const nonFlags = extractNonFlagArgs(subArgs);
-      targets.push(...nonFlags.slice(0, 2));
+      targets.push(...pushPosArgs.slice(0, 2));
     } else if (subcmd === 'reset' && subArgTexts.includes('--hard')) {
       risk = maxRisk(risk, 'high');
       factors.push('丢弃本地变更');
@@ -1023,11 +1455,39 @@ function evaluateSingleCommand(
         }
       }
       targets.push(...extractNonFlagArgs(subArgs).slice(0, 2));
+    } else if (subcmd === 'config') {
+      const cfg = classifyGitConfig(subArgs);
+      targets.push(...cfg.targets.map((t) => formatDisplayTarget(t, vars)));
+      if (cfg.kind === 'read_only') {
+        factors.push('纯只读');
+        isGitRead = true;
+      } else {
+        risk = maxRisk(risk, cfg.risk);
+        factors.push('Git 变更');
+        headlineHint =
+          cfg.risk === 'high' ? '修改全局或高危 Git 配置' : '修改 Git 仓库配置';
+      }
+    } else if (subcmd === 'remote') {
+      const rem = classifyGitRemote(subArgs);
+      targets.push(...rem.targets.map((t) => formatDisplayTarget(t, vars)));
+      if (rem.kind === 'read_only') {
+        factors.push('纯只读');
+        isGitRead = true;
+      } else {
+        risk = maxRisk(risk, 'medium');
+        factors.push('Git 变更');
+        headlineHint = '修改 Git 远程仓库配置';
+      }
     } else if (GIT_MUTATION_SUBCMDS.has(subcmd)) {
       risk = maxRisk(risk, 'medium');
       factors.push('Git 变更');
       headlineHint = '执行 Git 仓库变更操作';
-      targets.push(...extractNonFlagArgs(subArgs).slice(0, 2));
+      targets.push(
+        ...extractNonFlagArgsSkippingValues(
+          subArgs,
+          new Set(['-m', '--message', '-F', '--file', '-C', '-c', '--author', '--date', '-t', '--template']),
+        ).slice(0, 2),
+      );
     } else if (GIT_READ_SUBCMDS.has(subcmd)) {
       factors.push('纯只读');
       isGitRead = true;
@@ -1210,18 +1670,22 @@ function evaluateSingleCommand(
   }
 
   if (bin === 'kubectl') {
-    const sub = argTexts[0] ?? '';
-    if (sub === 'delete' || sub === 'apply') {
+    const { subcommand: sub, positionals } = parseSubcommandSkippingFlags(
+      args,
+      KUBECTL_VALUE_FLAGS,
+      KUBECTL_SHORT_ATTACHED_PREFIXES,
+    );
+    if (KUBECTL_MUTATING_SUBCMDS.has(sub)) {
       risk = maxRisk(risk, 'high');
       factors.push('集群变更');
       headlineHint = '变更 Kubernetes 集群资源';
-    } else if (sub === 'get' || sub === 'describe' || sub === 'logs') {
+    } else if (KUBECTL_READ_SUBCMDS.has(sub)) {
       factors.push('纯只读');
     } else {
       risk = maxRisk(risk, 'medium');
       factors.push('进程/容器');
     }
-    targets.push(...extractNonFlagArgs(args).slice(0, 2));
+    targets.push(...positionals.slice(0, 2));
     return {
       risk,
       factors,
@@ -1234,8 +1698,11 @@ function evaluateSingleCommand(
     };
   }
 
-  if (bin === 'docker' || bin === 'docker-compose') {
-    const sub = argTexts[0] ?? '';
+  if (bin === 'docker' || bin === 'docker-compose' || bin === 'podman') {
+    const { subcommand: sub, positionals } = parseSubcommandSkippingFlags(
+      args,
+      DOCKER_GLOBAL_VALUE_FLAGS,
+    );
     if (sub === 'push') {
       risk = maxRisk(risk, 'high');
       factors.push('推送镜像');
@@ -1247,7 +1714,7 @@ function evaluateSingleCommand(
       factors.push('进程/容器');
       headlineHint = '控制本地容器状态';
     }
-    targets.push(...extractNonFlagArgs(args).slice(0, 2));
+    targets.push(...positionals.slice(0, 2));
     return {
       risk,
       factors,
@@ -1260,9 +1727,71 @@ function evaluateSingleCommand(
     };
   }
 
-  // 6. Package managers / test / build runners (`npm`, `pnpm`, `yarn`, `npx`, `swift`, `cargo`, `go`, `pip`, `brew`)
-  if (bin === 'npm' || bin === 'pnpm' || bin === 'yarn') {
+  // 6. Package managers / test / build runners (`npm`, `pnpm`, `yarn`, `bun`, `npx`, `swift`, `cargo`, `go`, `pip`, `brew`)
+  if (bin === 'npm' || bin === 'pnpm' || bin === 'yarn' || bin === 'bun') {
     const sub = argTexts[0] ?? '';
+    const subBase = cmdBasename(sub);
+    if ((sub === 'dlx' || sub === 'exec') && args.length > 1) {
+      const unwrapped = unwrapRunnerPackageTool(bin, args.slice(1));
+      if (unwrapped && (unwrapped.toolBase === 'eslint' || unwrapped.toolBase === 'prettier')) {
+        if (isMutatingLintOrFormat(unwrapped.toolBase, unwrapped.toolArgs)) {
+          risk = maxRisk(risk, 'medium');
+          factors.push('修改工作区');
+          headlineHint =
+            unwrapped.toolBase === 'prettier' ? '格式化并修改工作区文件' : '自动修复代码格式或 Lint 问题';
+          targets.push(
+            ...extractNonFlagArgs(unwrapped.toolArgs)
+              .slice(0, 2)
+              .map((t) => formatDisplayTarget(t, vars)),
+          );
+        } else {
+          factors.push('测试与校验');
+          testRunnerName = unwrapped.toolBase;
+          targets.push(
+            ...extractNonFlagArgs(unwrapped.toolArgs)
+              .slice(0, 2)
+              .map((t) => formatDisplayTarget(t, vars)),
+          );
+        }
+        return {
+          risk,
+          factors,
+          targets,
+          highlight: risk !== 'low' ? truncateHighlight(rawSegment) : undefined,
+          isTmpOnlyMutation,
+          isSetupOnly: false,
+          testRunnerName,
+          headlineHint,
+          allowCandidate: undefined,
+          containsForbiddenAllowBin,
+        };
+      }
+    }
+    if ((bin === 'yarn' || bin === 'pnpm' || bin === 'bun') && (subBase === 'eslint' || subBase === 'prettier')) {
+      const toolArgs = args.slice(1);
+      if (isMutatingLintOrFormat(subBase, toolArgs)) {
+        risk = maxRisk(risk, 'medium');
+        factors.push('修改工作区');
+        headlineHint =
+          subBase === 'prettier' ? '格式化并修改工作区文件' : '自动修复代码格式或 Lint 问题';
+      } else {
+        factors.push('测试与校验');
+        testRunnerName = subBase;
+      }
+      targets.push(...extractNonFlagArgs(toolArgs).slice(0, 2).map((t) => formatDisplayTarget(t, vars)));
+      return {
+        risk,
+        factors,
+        targets,
+        highlight: risk !== 'low' ? truncateHighlight(rawSegment) : undefined,
+        isTmpOnlyMutation,
+        isSetupOnly: false,
+        testRunnerName,
+        headlineHint,
+        allowCandidate: undefined,
+        containsForbiddenAllowBin,
+      };
+    }
     if (sub === 'publish') {
       risk = maxRisk(risk, 'high');
       factors.push('发布制品');
@@ -1324,22 +1853,32 @@ function evaluateSingleCommand(
   }
 
   if (bin === 'npx' || bin === 'bunx') {
-    const tool = argTexts[0] ?? '';
-    const toolBase = cmdBasename(tool);
+    const unwrapped = unwrapRunnerPackageTool(bin, args);
+    const toolBase = unwrapped?.toolBase ?? '';
+    const toolArgs = unwrapped?.toolArgs ?? [];
     if (ALLOWABLE_NPX_TOOLS.has(toolBase)) {
-      factors.push('测试与校验');
-      testRunnerName = toolBase;
-      targets.push(...extractNonFlagArgs(args.slice(1)).slice(0, 2).map((t) => formatDisplayTarget(t, vars)));
-      if (bin === 'npx' && !hasWriteRedirection) {
-        allowCandidate = {
-          pattern: `npx ${toolBase} *`,
-          displayLabel: `npx ${toolBase} *`,
-        };
+      if (isMutatingLintOrFormat(toolBase, toolArgs)) {
+        risk = maxRisk(risk, 'medium');
+        factors.push('修改工作区');
+        headlineHint =
+          toolBase === 'prettier' ? '格式化并修改工作区文件' : '自动修复代码格式或 Lint 问题';
+        targets.push(...extractNonFlagArgs(toolArgs).slice(0, 2).map((t) => formatDisplayTarget(t, vars)));
+        allowCandidate = undefined;
+      } else {
+        factors.push('测试与校验');
+        testRunnerName = toolBase;
+        targets.push(...extractNonFlagArgs(toolArgs).slice(0, 2).map((t) => formatDisplayTarget(t, vars)));
+        if (unwrapped?.allowNpxWildcard && !hasWriteRedirection) {
+          allowCandidate = {
+            pattern: `npx ${toolBase} *`,
+            displayLabel: `npx ${toolBase} *`,
+          };
+        }
       }
     } else {
       risk = maxRisk(risk, 'medium');
       factors.push('执行脚本');
-      if (tool) targets.push(tool);
+      if (toolBase) targets.push(toolBase);
     }
     return {
       risk,
@@ -1349,6 +1888,7 @@ function evaluateSingleCommand(
       isTmpOnlyMutation,
       isSetupOnly: false,
       testRunnerName,
+      headlineHint,
       allowCandidate: risk === 'low' ? allowCandidate : undefined,
       containsForbiddenAllowBin,
     };
@@ -1422,13 +1962,26 @@ function evaluateSingleCommand(
     };
   }
 
-  if (bin === 'vitest' || bin === 'jest' || bin === 'pytest' || bin === 'tsc' || bin === 'eslint') {
-    factors.push('测试与校验');
-    testRunnerName = bin;
-    targets.push(...extractNonFlagArgs(args).slice(0, 2).map((t) => formatDisplayTarget(t, vars)));
-    if (ALLOWABLE_SINGLE_CMDS.has(bin) && !hasWriteRedirection) {
-      allowCandidate = { pattern: `${bin} *`, displayLabel: `${bin} *` };
+  if (
+    bin === 'vitest' ||
+    bin === 'jest' ||
+    bin === 'pytest' ||
+    bin === 'tsc' ||
+    bin === 'eslint' ||
+    bin === 'prettier'
+  ) {
+    if (isMutatingLintOrFormat(bin, args)) {
+      risk = maxRisk(risk, 'medium');
+      factors.push('修改工作区');
+      headlineHint = bin === 'prettier' ? '格式化并修改工作区文件' : '自动修复代码格式或 Lint 问题';
+    } else {
+      factors.push('测试与校验');
+      testRunnerName = bin;
+      if (ALLOWABLE_SINGLE_CMDS.has(bin) && !hasWriteRedirection) {
+        allowCandidate = { pattern: `${bin} *`, displayLabel: `${bin} *` };
+      }
     }
+    targets.push(...extractNonFlagArgs(args).slice(0, 2).map((t) => formatDisplayTarget(t, vars)));
     return {
       risk,
       factors,
@@ -1437,13 +1990,61 @@ function evaluateSingleCommand(
       isTmpOnlyMutation,
       isSetupOnly: false,
       testRunnerName,
+      headlineHint,
       allowCandidate: risk === 'low' ? allowCandidate : undefined,
       containsForbiddenAllowBin,
     };
   }
 
-  // 7. Network commands (`ssh`, `scp`, `sftp`, `gh`)
-  if (bin === 'ssh' || bin === 'scp' || bin === 'sftp' || bin === 'gh') {
+  // 7. Network commands (`gh`, `ssh`, `scp`, `sftp`)
+  if (bin === 'gh') {
+    const { positionals } = parseSubcommandSkippingFlags(
+      args,
+      GH_GLOBAL_VALUE_FLAGS,
+      GH_SHORT_ATTACHED_PREFIXES,
+    );
+    const sub1 = positionals[0] ?? '';
+    const sub2 = positionals[1] ?? '';
+    const isRemoteWrite =
+      (sub1 === 'pr' &&
+        ['create', 'merge', 'close', 'comment', 'edit', 'ready', 'reopen'].includes(sub2)) ||
+      ((sub1 === 'release' || sub1 === 'issue') &&
+        sub2 !== '' &&
+        !['list', 'view', 'status'].includes(sub2)) ||
+      (sub1 === 'repo' && ['delete', 'archive', 'rename', 'create', 'fork'].includes(sub2)) ||
+      (sub1 === 'workflow' && ['run', 'enable', 'disable'].includes(sub2)) ||
+      (sub1 === 'api' && hasMutatingHttpFlags('gh', argTexts));
+    const isReadOnlyGh =
+      ['list', 'view', 'status', 'diff', 'checks'].includes(sub2) ||
+      sub1 === 'status' ||
+      (sub1 === 'auth' && sub2 === 'status') ||
+      (sub1 === 'api' && !hasMutatingHttpFlags('gh', argTexts));
+
+    if (isRemoteWrite) {
+      risk = maxRisk(risk, 'high');
+      factors.push('远端变更');
+      headlineHint = '变更远端 GitHub 仓库或 PR';
+    } else if (isReadOnlyGh) {
+      factors.push('访问网络');
+    } else {
+      risk = maxRisk(risk, 'medium');
+      factors.push('访问网络');
+      headlineHint = '访问外部网络或远端主机';
+    }
+    targets.push(...positionals.slice(0, 3).map((t) => formatDisplayTarget(t, vars)));
+    return {
+      risk,
+      factors,
+      targets,
+      highlight: risk !== 'low' ? truncateHighlight(rawSegment) : undefined,
+      isTmpOnlyMutation: false,
+      isSetupOnly: false,
+      headlineHint,
+      containsForbiddenAllowBin: true,
+    };
+  }
+
+  if (bin === 'ssh' || bin === 'scp' || bin === 'sftp') {
     risk = maxRisk(risk, 'medium');
     factors.push('访问网络');
     headlineHint = '访问外部网络或远端主机';
@@ -1591,6 +2192,47 @@ function evaluateSingleCommand(
     };
   }
 
+  if (AWK_BINS.has(bin)) {
+    const awkInfo = analyzeAwkCommand(args);
+    const displayTargets =
+      awkInfo.writeTargets.length > 0 ? awkInfo.writeTargets : awkInfo.inputFiles;
+    targets.push(...displayTargets.slice(0, 2).map((t) => formatDisplayTarget(t, vars)));
+    for (const rt of awkInfo.writeTargets) {
+      if (isSensitivePathText(expandVariables(rt, vars))) {
+        risk = maxRisk(risk, 'high');
+        if (!factors.includes('敏感路径')) factors.push('敏感路径');
+      }
+    }
+
+    if (awkInfo.hasSystemCall) {
+      risk = maxRisk(risk, 'high');
+      factors.push('执行系统命令');
+      headlineHint = '在 awk 中执行外部系统命令';
+    } else if (awkInfo.hasInPlace || awkInfo.hasOutputRedirect) {
+      risk = maxRisk(risk, 'medium');
+      factors.push('修改工作区');
+      headlineHint = '原地修改或重定向写入文件';
+    } else if (awkInfo.hasPipeGetline) {
+      risk = maxRisk(risk, 'medium');
+      factors.push('执行命令');
+      headlineHint = '通过管道执行外部命令';
+    } else {
+      factors.push('纯只读');
+    }
+
+    return {
+      risk,
+      factors,
+      targets,
+      highlight: risk !== 'low' ? truncateHighlight(rawSegment) : undefined,
+      isTmpOnlyMutation: awkInfo.isMutatingOrExec ? false : isTmpOnlyMutation,
+      isSetupOnly: false,
+      headlineHint,
+      allowCandidate: undefined,
+      containsForbiddenAllowBin: containsForbiddenAllowBin || awkInfo.isMutatingOrExec,
+    };
+  }
+
   // 10. Pure read-only commands
   if (PURE_READ_ONLY_CMDS.has(bin)) {
     factors.push('纯只读');
@@ -1627,6 +2269,14 @@ function evaluateSingleCommand(
 }
 
 function analyzeShellCommand(command: string, initialCwd?: string): ParsedCommandResult {
+  return analyzeShellCommandInternal(command, initialCwd, 0);
+}
+
+function analyzeShellCommandInternal(
+  command: string,
+  initialCwd: string | undefined,
+  depth: number,
+): ParsedCommandResult {
   const vars = new Map<string, string>();
   let currentCwd = initialCwd && initialCwd.trim().length > 0 ? initialCwd.trim() : '';
 
@@ -1647,27 +2297,50 @@ function analyzeShellCommand(command: string, initialCwd?: string): ParsedComman
   const effectiveEvals: SegmentEval[] = [];
   let totalPipeChains = 0;
 
-  if (hasCommandSubstitution(command)) {
+  const substitutions = extractCommandSubstitutions(command);
+  if (substitutions.length > 0 || hasCommandSubstitution(command)) {
     forbiddenAllowSeen = true;
     overallRisk = maxRisk(overallRisk, 'medium');
     mediumFactors.push('命令替换');
     mediumHighlights.push(truncateHighlight(command));
+    if (depth < MAX_SHELL_UNWRAP_DEPTH) {
+      for (const subCmd of substitutions) {
+        const subParsed = analyzeShellCommandInternal(subCmd, currentCwd, depth + 1);
+        overallRisk = maxRisk(overallRisk, subParsed.risk);
+        if (subParsed.risk === 'high') {
+          highFactors.push(...subParsed.factors);
+          highHighlights.push(...subParsed.highlights);
+          if (subParsed.headlineHint && !headlineHint) {
+            headlineHint = subParsed.headlineHint;
+          }
+        } else if (subParsed.risk === 'medium') {
+          mediumFactors.push(...subParsed.factors);
+          mediumHighlights.push(...subParsed.highlights);
+        }
+        targets.push(...subParsed.targets);
+      }
+    }
   }
 
   for (const stmt of statements) {
     const pipeSegments = splitPipeSegments(stmt);
     if (pipeSegments.length === 0) continue;
 
-    // Check pipe-level remote script execution: curl/wget ... | sh/bash/python...
+    // Check pipe-level remote script execution: curl/wget/mtcurl ... | [sudo] sh/bash/python...
     if (pipeSegments.length >= 2) {
       let hasRemoteFetch = false;
       let hasShellPipeTarget = false;
       for (let i = 0; i < pipeSegments.length; i++) {
         const segTokens = tokenizeSegment(pipeSegments[i]!);
         const { tokens: stripped } = stripHarmlessPrefixes(segTokens, vars, false);
-        if (stripped.length === 0) continue;
-        const bin = cmdBasename(stripped[0]!.text);
-        if (i < pipeSegments.length - 1 && (bin === 'curl' || bin === 'wget')) {
+        const { innerTokens } = unwrapPrivilegeTokens(stripped);
+        const { tokens: effective } = stripHarmlessPrefixes(innerTokens, vars, false);
+        if (effective.length === 0) continue;
+        const bin = cmdBasename(effective[0]!.text);
+        if (
+          i < pipeSegments.length - 1 &&
+          (bin === 'curl' || bin === 'wget' || bin === 'mtcurl')
+        ) {
           hasRemoteFetch = true;
         }
         if (i > 0 && PIPE_EXEC_TARGETS.has(bin)) {
@@ -1715,6 +2388,7 @@ function analyzeShellCommand(command: string, initialCwd?: string): ParsedComman
         vars,
         hasNonNullWriteRedir,
         writeTargets,
+        depth,
       );
       effectiveEvals.push(evalResult);
 
@@ -1839,6 +2513,9 @@ function buildShellHeadline(parsed: ParsedCommandResult): string {
     if (f.includes('发布制品') || f.includes('推送镜像') || f.includes('集群变更')) {
       return '发布制品或变更线上资源';
     }
+    if (f.includes('远端变更')) {
+      return '变更远端 GitHub 仓库或 PR';
+    }
     return parsed.headlineHint ?? '执行高危系统命令';
   }
 
@@ -1905,13 +2582,14 @@ function buildDenyRuleSuggestion(command: string, parsed: ParsedCommandResult): 
   }> = [
     {
       condition: parsed.factors.includes('远程脚本执行'),
-      regexPattern: '\\b(?:curl|wget)\\b.*\\|\\s*(?:sh|bash|zsh|python3?|node)\\b',
+      regexPattern:
+        '\\b(?:curl|wget|mtcurl)\\b.*\\|\\s*(?:(?:sudo|doas)\\s+(?:-[A-Za-z]+(?:\\s+\\S+)?\\s+)*)?(?:sh|bash|zsh|dash|ksh|python3?|node|ruby|perl)\\b',
       displayLabel: 'curl/wget | sh',
       reason: '阻止直接下载并执行未审计的远程脚本',
     },
     {
       condition: parsed.factors.includes('强制推送'),
-      regexPattern: '\\bgit\\s+push\\b.*(?:--force(?:-with-lease)?|-f\\b)',
+      regexPattern: '\\bgit\\b[^;&|\\n]*\\s+push\\b.*(?:--force(?:-with-lease)?|-f\\b)',
       displayLabel: 'git push --force / -f',
       reason: '阻止强制推送覆盖远端分支历史',
     },
@@ -1922,14 +2600,15 @@ function buildDenyRuleSuggestion(command: string, parsed: ParsedCommandResult): 
       reason: '阻止递归删除目录导致不可逆数据丢失',
     },
     {
-      condition: parsed.factors.includes('丢弃本地变更') && /\bgit\s+reset\s+--hard\b/.test(trimmed),
-      regexPattern: '\\bgit\\s+reset\\s+--hard\\b',
+      condition:
+        parsed.factors.includes('丢弃本地变更') && /\bgit\b[^;&|\n]*\s+reset\b[^;&|\n]*--hard\b/.test(trimmed),
+      regexPattern: '\\bgit\\b[^;&|\\n]*\\s+reset\\b[^;&|\\n]*--hard\\b',
       displayLabel: 'git reset --hard',
       reason: '阻止不可逆丢弃本地未提交变更',
     },
     {
-      condition: parsed.factors.includes('丢弃本地变更') && /\bgit\s+clean\b/.test(trimmed),
-      regexPattern: '\\bgit\\s+clean\\s+-[a-zA-Z]*f',
+      condition: parsed.factors.includes('丢弃本地变更') && /\bgit\b[^;&|\n]*\s+clean\b/.test(trimmed),
+      regexPattern: '\\bgit\\b[^;&|\\n]*\\s+clean\\s+-[a-zA-Z]*f',
       displayLabel: 'git clean -f',
       reason: '阻止强制清理工作区未跟踪文件',
     },
@@ -1996,6 +2675,108 @@ function buildDenyRuleSuggestion(command: string, parsed: ParsedCommandResult): 
 
   if (coreTokens.length > 0) {
     const t0 = coreTokens[0]!.text;
+    const bin = cmdBasename(t0);
+    const t0Boundary = wrapWordBoundary(escapeRegexLiteral(t0), t0);
+
+    if (bin === 'git') {
+      const { subcommand, subIdx } = parseGitCommandTokens(coreTokens);
+      if (subcommand && /^[A-Za-z0-9:_-]{1,32}$/.test(subcommand)) {
+        const subBoundary = wrapWordBoundary(escapeRegexLiteral(subcommand), subcommand);
+        const sep = subIdx === 1 ? '\\s+' : '[^;&|\\n]*\\s+';
+        const regexPattern = `${t0Boundary}${sep}${subBoundary}`;
+        const displayLabel = `${t0} ${subcommand}`;
+        if (validateRegexMatch(regexPattern, trimmed)) {
+          return {
+            regexPattern,
+            displayLabel,
+            reason: `阻止执行 ${displayLabel}`,
+          };
+        }
+      }
+    }
+
+    if (bin === 'kubectl') {
+      const { subcommand, hadFlagsBeforeSubcmd } = parseSubcommandSkippingFlags(
+        coreTokens.slice(1),
+        KUBECTL_VALUE_FLAGS,
+        KUBECTL_SHORT_ATTACHED_PREFIXES,
+      );
+      if (subcommand && /^[A-Za-z0-9:_-]{1,32}$/.test(subcommand)) {
+        const subBoundary = wrapWordBoundary(escapeRegexLiteral(subcommand), subcommand);
+        const sep = hadFlagsBeforeSubcmd ? '[^;&|\\n]*\\s+' : '\\s+';
+        const regexPattern = `${t0Boundary}${sep}${subBoundary}`;
+        const displayLabel = `${t0} ${subcommand}`;
+        if (validateRegexMatch(regexPattern, trimmed)) {
+          return {
+            regexPattern,
+            displayLabel,
+            reason: `阻止执行 ${displayLabel}`,
+          };
+        }
+      }
+    }
+
+    if (bin === 'docker' || bin === 'docker-compose' || bin === 'podman') {
+      const { subcommand, hadFlagsBeforeSubcmd } = parseSubcommandSkippingFlags(
+        coreTokens.slice(1),
+        DOCKER_GLOBAL_VALUE_FLAGS,
+      );
+      if (subcommand && /^[A-Za-z0-9:_-]{1,32}$/.test(subcommand)) {
+        const subBoundary = wrapWordBoundary(escapeRegexLiteral(subcommand), subcommand);
+        const sep = hadFlagsBeforeSubcmd ? '[^;&|\\n]*\\s+' : '\\s+';
+        const regexPattern = `${t0Boundary}${sep}${subBoundary}`;
+        const displayLabel = `${t0} ${subcommand}`;
+        if (validateRegexMatch(regexPattern, trimmed)) {
+          return {
+            regexPattern,
+            displayLabel,
+            reason: `阻止执行 ${displayLabel}`,
+          };
+        }
+      }
+    }
+
+    if (bin === 'gh') {
+      const { positionals } = parseSubcommandSkippingFlags(
+        coreTokens.slice(1),
+        GH_GLOBAL_VALUE_FLAGS,
+        GH_SHORT_ATTACHED_PREFIXES,
+      );
+      const sub1 = positionals[0];
+      const sub2 = positionals[1];
+      if (sub1 && /^[A-Za-z0-9:_-]{1,32}$/.test(sub1)) {
+        const sub1Boundary = wrapWordBoundary(escapeRegexLiteral(sub1), sub1);
+        if (sub2 && /^[A-Za-z0-9:_-]{1,32}$/.test(sub2)) {
+          const sub2Boundary = wrapWordBoundary(escapeRegexLiteral(sub2), sub2);
+          const contiguous =
+            coreTokens[1]?.text === sub1 && coreTokens[2]?.text === sub2;
+          const regexPattern = contiguous
+            ? `${t0Boundary}\\s+${sub1Boundary}\\s+${sub2Boundary}`
+            : `${t0Boundary}[^;&|\\n]*\\s+${sub1Boundary}[^;&|\\n]*\\s+${sub2Boundary}`;
+          const displayLabel = `${t0} ${sub1} ${sub2}`;
+          if (validateRegexMatch(regexPattern, trimmed)) {
+            return {
+              regexPattern,
+              displayLabel,
+              reason: `阻止执行 ${displayLabel}`,
+            };
+          }
+        }
+        const contiguous1 = coreTokens[1]?.text === sub1;
+        const regexPattern = contiguous1
+          ? `${t0Boundary}\\s+${sub1Boundary}`
+          : `${t0Boundary}[^;&|\\n]*\\s+${sub1Boundary}`;
+        const displayLabel = `${t0} ${sub1}`;
+        if (validateRegexMatch(regexPattern, trimmed)) {
+          return {
+            regexPattern,
+            displayLabel,
+            reason: `阻止执行 ${displayLabel}`,
+          };
+        }
+      }
+    }
+
     const t1 = coreTokens[1]?.text;
     const isSubcmd =
       t1 !== undefined &&
@@ -2356,33 +3137,19 @@ function extractSegmentWriteCandidates(
   const argTexts = args.map((a) => a.text);
 
   if (bin === 'sudo' || bin === 'doas' || bin === 'su') {
-    let innerIdx = 1;
-    while (innerIdx < tokens.length && tokens[innerIdx]!.text.startsWith('-')) {
-      if (
-        (tokens[innerIdx]!.text === '-u' || tokens[innerIdx]!.text === '-g') &&
-        innerIdx + 1 < tokens.length
-      ) {
-        innerIdx += 2;
-      } else {
-        innerIdx++;
-      }
-    }
-    if (innerIdx < tokens.length) {
+    const { innerTokens } = unwrapPrivilegeTokens(tokens);
+    if (innerTokens.length > 0) {
       candidates.push(
-        ...extractSegmentWriteCandidates(tokens.slice(innerIdx), currentCwd, vars, [], depth),
+        ...extractSegmentWriteCandidates(innerTokens, currentCwd, vars, [], depth),
       );
     }
     return candidates;
   }
 
-  if ((bin === 'bash' || bin === 'sh' || bin === 'zsh' || bin === 'dash') && depth < 3) {
-    for (let i = 0; i < args.length; i++) {
-      const t = args[i]!.text;
-      if ((t === '-c' || /^-[a-zA-Z]*c$/.test(t)) && i + 1 < args.length) {
-        const innerScript = args[i + 1]!.text;
-        candidates.push(...extractShellWriteCandidates(innerScript, currentCwd, depth + 1));
-        break;
-      }
+  if (SHELL_WRAPPER_BINS.has(bin) && depth < MAX_SHELL_UNWRAP_DEPTH) {
+    const innerScript = extractShellWrapperCommand(tokens);
+    if (innerScript !== undefined) {
+      candidates.push(...extractShellWriteCandidates(innerScript, currentCwd, depth + 1));
     }
     return candidates;
   }
@@ -2471,18 +3238,10 @@ function extractSegmentWriteCandidates(
     return candidates;
   }
 
-  if (bin === 'awk' || bin === 'gawk') {
-    const isInPlace = argTexts.some(
-      (a, idx) =>
-        a === '-iinplace' ||
-        a.startsWith('-iinplace') ||
-        (a === '-i' && argTexts[idx + 1] === 'inplace'),
-    );
-    if (isInPlace) {
-      const positionals = extractNonFlagArgsSkippingValues(args, new Set(['-i', '-F', '-v', '-f']));
-      for (const target of positionals.slice(1)) {
-        pushResolved(target);
-      }
+  if (AWK_BINS.has(bin)) {
+    const awkInfo = analyzeAwkCommand(args);
+    for (const target of awkInfo.writeTargets) {
+      pushResolved(target);
     }
     return candidates;
   }
@@ -2546,21 +3305,21 @@ function extractSegmentWriteCandidates(
 
   if (bin === 'git') {
     let gitCwd = currentCwd;
-    let subIdx = 1;
-    while (subIdx < tokens.length && tokens[subIdx]!.text.startsWith('-')) {
-      const flag = tokens[subIdx]!.text;
-      if (flag === '-C' && subIdx + 1 < tokens.length) {
-        const dirVal = expandVariables(tokens[subIdx + 1]!.text, vars);
+    const { subcommand: subcmd, subIdx, subArgs } = parseGitCommandTokens(tokens);
+    for (let i = 1; i < subIdx; i++) {
+      const flag = tokens[i]!.text;
+      if ((flag === '-C' || flag === '--work-tree') && i + 1 < subIdx) {
+        const dirVal = expandVariables(tokens[i + 1]!.text, vars);
         gitCwd = resolvePathForTmpCheck(dirVal, gitCwd || '/');
-        subIdx += 2;
-      } else if (flag === '-c' && subIdx + 1 < tokens.length) {
-        subIdx += 2;
-      } else {
-        subIdx++;
+        i++;
+      } else if (flag.startsWith('-C') && flag.length > 2) {
+        const dirVal = expandVariables(flag.slice(2), vars);
+        gitCwd = resolvePathForTmpCheck(dirVal, gitCwd || '/');
+      } else if (flag.startsWith('--work-tree=') && flag.length > '--work-tree='.length) {
+        const dirVal = expandVariables(flag.slice('--work-tree='.length), vars);
+        gitCwd = resolvePathForTmpCheck(dirVal, gitCwd || '/');
       }
     }
-    const subcmd = tokens[subIdx]?.text ?? '';
-    const subArgs = tokens.slice(subIdx + 1);
     if (
       subcmd === 'checkout' ||
       subcmd === 'restore' ||
@@ -2634,13 +3393,36 @@ function extractSegmentWriteCandidates(
   }
 
   if (bin === 'npx' || bin === 'bunx') {
-    const tool = cmdBasename(argTexts[0] ?? '');
-    if (tool === 'prettier' || tool === 'eslint') {
-      return extractSegmentWriteCandidates(args, currentCwd, vars, [], depth);
+    const unwrapped = unwrapRunnerPackageTool(bin, args);
+    if (unwrapped && (unwrapped.toolBase === 'prettier' || unwrapped.toolBase === 'eslint')) {
+      return extractSegmentWriteCandidates(
+        [{ text: unwrapped.toolBase, raw: unwrapped.toolBase, wasQuoted: false }, ...unwrapped.toolArgs],
+        currentCwd,
+        vars,
+        [],
+        depth,
+      );
     }
-    if (ALLOWABLE_NPX_TOOLS.has(tool)) {
+    if (unwrapped && ALLOWABLE_NPX_TOOLS.has(unwrapped.toolBase)) {
       return candidates;
     }
+  }
+
+  if ((bin === 'pnpm' || bin === 'yarn' || bin === 'npm' || bin === 'bun') && (argTexts[0] === 'dlx' || argTexts[0] === 'exec')) {
+    const unwrapped = unwrapRunnerPackageTool(bin, args.slice(1));
+    if (unwrapped && (unwrapped.toolBase === 'prettier' || unwrapped.toolBase === 'eslint')) {
+      return extractSegmentWriteCandidates(
+        [{ text: unwrapped.toolBase, raw: unwrapped.toolBase, wasQuoted: false }, ...unwrapped.toolArgs],
+        currentCwd,
+        vars,
+        [],
+        depth,
+      );
+    }
+  }
+
+  if ((bin === 'yarn' || bin === 'pnpm' || bin === 'bun') && (cmdBasename(argTexts[0] ?? '') === 'prettier' || cmdBasename(argTexts[0] ?? '') === 'eslint')) {
+    return extractSegmentWriteCandidates(args, currentCwd, vars, [], depth);
   }
 
   if (
@@ -2708,6 +3490,12 @@ function extractShellWriteCandidates(
   const vars = new Map<string, string>();
   let currentCwd = initialCwd && initialCwd.trim().length > 0 ? initialCwd.trim() : '';
   const candidates: string[] = [];
+
+  if (depth < MAX_SHELL_UNWRAP_DEPTH) {
+    for (const subCmd of extractCommandSubstitutions(command)) {
+      candidates.push(...extractShellWriteCandidates(subCmd, currentCwd, depth + 1));
+    }
+  }
 
   const statements = splitStatements(command);
   for (const stmt of statements) {
@@ -2933,6 +3721,1390 @@ function extractNonShellTargets(command?: string): string[] {
 }
 
 // ============================================================================
+// Reversibility Classification (P6, 0-Token)
+// ============================================================================
+
+const REVERSIBILITY_SEVERITY: Readonly<Record<ApprovalReversibility, number>> = {
+  read_only: 0,
+  reversible_snapshot: 1,
+  reversible_local: 2,
+  local_state_change: 3,
+  irreversible_external: 4,
+};
+
+const LOCAL_BUILD_CACHE_DIRS = new Set([
+  'dist',
+  'build',
+  '.build',
+  '.next',
+  'node_modules',
+  'coverage',
+  '.cache',
+  'tmp',
+]);
+
+const DB_CLI_BINS = new Set(['psql', 'mysql', 'sqlite3', 'mongosh', 'redis-cli']);
+
+const DB_MUTATION_RE =
+  /\b(?:DROP|DELETE|TRUNCATE|UPDATE|INSERT|ALTER|FLUSHALL|FLUSHDB)\b|\bDEL\s+|\.(?:drop|deleteOne|deleteMany|insertOne|insertMany|updateOne|updateMany)\s*\(/i;
+
+const KUBECTL_VALUE_FLAGS = new Set([
+  '-n',
+  '--namespace',
+  '--context',
+  '--kubeconfig',
+  '--cluster',
+  '--user',
+  '--as',
+  '--as-group',
+  '--token',
+  '--server',
+  '-s',
+  '--certificate-authority',
+  '--client-certificate',
+  '--client-key',
+  '-l',
+  '--selector',
+  '-o',
+  '--output',
+  '-f',
+  '--filename',
+  '--request-timeout',
+]);
+
+const KUBECTL_SHORT_ATTACHED_PREFIXES = ['-n', '-f', '-l', '-o', '-s'];
+
+const KUBECTL_MUTATING_SUBCMDS = new Set([
+  'apply',
+  'delete',
+  'patch',
+  'scale',
+  'rollout',
+  'replace',
+  'exec',
+  'create',
+  'edit',
+  'drain',
+  'cordon',
+  'uncordon',
+  'taint',
+  'expose',
+  'autoscale',
+  'set',
+]);
+
+const DOCKER_GLOBAL_VALUE_FLAGS = new Set([
+  '-H',
+  '--host',
+  '-c',
+  '--context',
+  '--config',
+  '-l',
+  '--log-level',
+  '--tlscacert',
+  '--tlscert',
+  '--tlskey',
+  '-f',
+  '--file',
+  '-p',
+  '--project-name',
+  '--project-directory',
+  '--env-file',
+  '--profile',
+]);
+
+const GH_GLOBAL_VALUE_FLAGS = new Set(['-R', '--repo', '-H', '--hostname']);
+const GH_SHORT_ATTACHED_PREFIXES = ['-R', '-H'];
+
+const KUBECTL_READ_SUBCMDS = new Set([
+  'get',
+  'describe',
+  'logs',
+  'top',
+  'explain',
+  'version',
+  'api-resources',
+  'api-versions',
+]);
+
+const GIT_LOCAL_MUTATION_SUBCMDS = new Set([
+  'commit',
+  'reset',
+  'rebase',
+  'merge',
+  'checkout',
+  'switch',
+  'stash',
+  'clean',
+  'cherry-pick',
+  'revert',
+  'pull',
+  'fetch',
+  'add',
+  'restore',
+  'am',
+  'apply',
+  'rm',
+  'mv',
+]);
+
+const OS_LOCAL_STATE_BINS = new Set([
+  'launchctl',
+  'systemctl',
+  'service',
+  'kill',
+  'pkill',
+  'killall',
+  'chmod',
+  'chown',
+  'chgrp',
+  'sudo',
+  'doas',
+  'su',
+  'codesign',
+  'security',
+  'tccutil',
+  'open',
+  'osascript',
+]);
+
+interface ReversibilityVerdict {
+  readonly level: ApprovalReversibility;
+  readonly reason: string;
+  readonly explicit: boolean;
+}
+
+function worseVerdict(
+  a: ReversibilityVerdict | undefined,
+  b: ReversibilityVerdict,
+): ReversibilityVerdict {
+  if (!a) return b;
+  return REVERSIBILITY_SEVERITY[b.level] > REVERSIBILITY_SEVERITY[a.level] ? b : a;
+}
+
+function isPathOutsideCwd(rawTarget: string, cwd?: string): boolean {
+  if (!cwd || cwd.trim().length === 0) return false;
+  const cleaned = rawTarget
+    .trim()
+    .replace(/^['"]|['"]$/g, '')
+    .replace(/\\/g, '/')
+    .replace(/\/+/g, '/');
+  if (!cleaned) return false;
+  if (cleaned.startsWith('~/') || cleaned === '~') return true;
+
+  const cleanCwd = cwd.trim().replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/+$/g, '');
+  const normCwd = normalizePosixPath(cleanCwd);
+  if (!normCwd || normCwd === '.') return false;
+
+  if (cleaned.startsWith('/')) {
+    const normTarget = normalizePosixPath(cleaned);
+    if (normCwd === '/') return false;
+    return normTarget !== normCwd && !normTarget.startsWith(`${normCwd}/`);
+  }
+
+  const normRel = normalizePosixPath(cleaned);
+  return normRel === '..' || normRel.startsWith('../');
+}
+
+function isLocalBuildOrCacheDir(
+  rawTarget: string,
+  currentCwd: string,
+  initialCwd: string | undefined,
+  vars: ReadonlyMap<string, string>,
+): boolean {
+  const expanded = expandVariables(rawTarget, vars)
+    .trim()
+    .replace(/^['"]|['"]$/g, '');
+  if (!expanded || /\$[A-Za-z_{]/.test(expanded) || /[*?]/.test(expanded)) {
+    return false;
+  }
+  if (isStrictlyInsideTmp(rawTarget, currentCwd, vars)) {
+    return true;
+  }
+  if (isSensitivePathText(expanded)) {
+    return false;
+  }
+  const effectiveCwd = initialCwd && initialCwd.trim().length > 0 ? initialCwd : currentCwd || undefined;
+  if (isPathOutsideCwd(expanded, effectiveCwd)) {
+    return false;
+  }
+  const norm = normalizePosixPath(expanded.replace(/\\/g, '/').replace(/\/+$/g, ''));
+  if (!norm || norm === '.' || norm === '/' || norm === '..' || norm.startsWith('../')) {
+    return false;
+  }
+  if (norm.startsWith('/') && !effectiveCwd) {
+    return false;
+  }
+  const slash = norm.lastIndexOf('/');
+  const base = slash >= 0 ? norm.slice(slash + 1) : norm;
+  return LOCAL_BUILD_CACHE_DIRS.has(base);
+}
+
+function hasRemoteHostTarget(args: readonly RawToken[], vars: ReadonlyMap<string, string>): boolean {
+  for (const tok of extractNonFlagArgs(args)) {
+    const expanded = expandVariables(tok, vars).trim();
+    if (!expanded) continue;
+    if (/^[A-Za-z]:/.test(expanded)) continue;
+    if (/^https?:\/\//i.test(expanded)) continue;
+    if (/^[^/\s]+:[^\s]*$/.test(expanded)) return true;
+  }
+  return false;
+}
+
+function hasMutatingHttpFlags(bin: string, argTexts: readonly string[]): boolean {
+  for (let i = 0; i < argTexts.length; i++) {
+    const a = argTexts[i]!;
+    if (
+      a === '-d' ||
+      a === '--data' ||
+      a === '--data-raw' ||
+      a === '--data-binary' ||
+      a === '--data-urlencode' ||
+      a === '-F' ||
+      a === '--form' ||
+      a === '-T' ||
+      a === '--upload-file' ||
+      a === '--post-data' ||
+      a === '--post-file'
+    ) {
+      return true;
+    }
+    if (
+      /^-(?:d|F|T).+/.test(a) ||
+      /^--(?:data|data-raw|data-binary|data-urlencode|form|upload-file|post-data|post-file)=/.test(
+        a,
+      )
+    ) {
+      return true;
+    }
+    if (a === '-X' || a === '--request' || a === '--method') {
+      const method = argTexts[i + 1]?.toUpperCase();
+      if (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') {
+        return true;
+      }
+    }
+    if (
+      /^-X(POST|PUT|PATCH|DELETE)$/i.test(a) ||
+      /^--(?:request|method)=(POST|PUT|PATCH|DELETE)$/i.test(a)
+    ) {
+      return true;
+    }
+    if ((bin === 'http' || bin === 'https') && /^(?:POST|PUT|PATCH|DELETE)$/i.test(a)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function classifyWriteTargetsReversibility(
+  targets: readonly string[],
+  currentCwd: string,
+  initialCwd: string | undefined,
+  vars: ReadonlyMap<string, string>,
+): ReversibilityVerdict {
+  const effectiveCwd = initialCwd && initialCwd.trim().length > 0 ? initialCwd : undefined;
+  for (const rawTarget of targets) {
+    const expanded = expandVariables(rawTarget, vars).trim();
+    if (!expanded) continue;
+    const resolved =
+      !expanded.startsWith('/') &&
+      !expanded.startsWith('~') &&
+      currentCwd &&
+      currentCwd !== effectiveCwd
+        ? normalizePosixPath(`${currentCwd}/${expanded}`)
+        : expanded;
+    if (isSensitivePathText(expanded) || isSensitivePathText(resolved)) {
+      return {
+        level: 'local_state_change',
+        reason: '修改工作区外或敏感文件',
+        explicit: true,
+      };
+    }
+    if (effectiveCwd && (isPathOutsideCwd(resolved, effectiveCwd) || isPathOutsideCwd(expanded, effectiveCwd))) {
+      return {
+        level: 'local_state_change',
+        reason: '修改工作区外或敏感文件',
+        explicit: true,
+      };
+    }
+  }
+  return {
+    level: 'reversible_local',
+    reason: '仅改本地工作区，可 Git 撤回',
+    explicit: true,
+  };
+}
+
+function classifySegmentReversibility(
+  rawSegment: string,
+  tokens: readonly RawToken[],
+  currentCwd: string,
+  initialCwd: string | undefined,
+  vars: Map<string, string>,
+  hasWriteRedirection: boolean,
+  writeRedirTargets: readonly string[],
+  depth = 0,
+): ReversibilityVerdict {
+  const bin = cmdBasename(tokens[0]!.text);
+  const args = tokens.slice(1);
+  const argTexts = args.map((a) => a.text);
+  const expandedFull = expandVariables(rawSegment, vars);
+
+  let redirVerdict: ReversibilityVerdict | undefined;
+  if (hasWriteRedirection) {
+    redirVerdict = classifyWriteTargetsReversibility(writeRedirTargets, currentCwd, initialCwd, vars);
+  }
+
+  const wrapWithRedir = (verdict: ReversibilityVerdict): ReversibilityVerdict =>
+    worseVerdict(redirVerdict, verdict);
+
+  // 1. Privilege escalation (`sudo` / `doas` / `su`): inspect inner command first
+  if (bin === 'sudo' || bin === 'doas' || bin === 'su') {
+    const { innerTokens } = unwrapPrivilegeTokens(tokens);
+    if (innerTokens.length > 0) {
+      const innerVerdict = classifySegmentReversibility(
+        innerTokens.map((t) => t.raw).join(' '),
+        innerTokens,
+        currentCwd,
+        initialCwd,
+        vars,
+        false,
+        [],
+        depth,
+      );
+      if (innerVerdict.level === 'irreversible_external') {
+        return wrapWithRedir(innerVerdict);
+      }
+    }
+    return wrapWithRedir({
+      level: 'local_state_change',
+      reason: '影响本地进程或系统配置',
+      explicit: true,
+    });
+  }
+
+  // 1b. Subshell wrappers (`sh -c`, `bash -lc`, `zsh -ec`, `dash -euo pipefail -c`, etc.)
+  if (SHELL_WRAPPER_BINS.has(bin)) {
+    const innerScript = extractShellWrapperCommand(tokens);
+    if (innerScript !== undefined && depth < MAX_SHELL_UNWRAP_DEPTH) {
+      const innerVerdict = classifyShellReversibilityRaw(
+        innerScript,
+        currentCwd,
+        initialCwd,
+        new Map(vars),
+        depth + 1,
+      );
+      if (innerVerdict) {
+        return wrapWithRedir(innerVerdict);
+      }
+    }
+    return wrapWithRedir({
+      level: 'local_state_change',
+      reason: '可能改变本地状态',
+      explicit: false,
+    });
+  }
+
+  // 2. `rm`
+  if (bin === 'rm') {
+    const { recursive, force, targets: rmTargets } = extractRmFlagsAndTargets(args);
+    if (recursive) {
+      const onlyBuildCacheDirs =
+        rmTargets.length > 0 &&
+        rmTargets.every((t) => isLocalBuildOrCacheDir(t, currentCwd, initialCwd, vars));
+      if (onlyBuildCacheDirs) {
+        return wrapWithRedir({
+          level: 'local_state_change',
+          reason: '清理本地构建/依赖目录',
+          explicit: true,
+        });
+      }
+      return wrapWithRedir({
+        level: 'irreversible_external',
+        reason: force ? '强制删除不可通过快照恢复' : '递归删除不可通过快照恢复',
+        explicit: true,
+      });
+    }
+    if (rmTargets.length === 0) {
+      return wrapWithRedir({
+        level: 'local_state_change',
+        reason: '可能改变本地状态',
+        explicit: true,
+      });
+    }
+    return wrapWithRedir(
+      classifyWriteTargetsReversibility(rmTargets, currentCwd, initialCwd, vars),
+    );
+  }
+
+  // 3. `git`
+  if (bin === 'git') {
+    const { subcommand: subcmd, subArgs, hadHelpOrVersionBeforeSubcmd } =
+      parseGitCommandTokens(tokens);
+    const subArgTexts = subArgs.map((a) => a.text);
+
+    if (hadHelpOrVersionBeforeSubcmd) {
+      return wrapWithRedir({
+        level: 'read_only',
+        reason: '纯只读或校验命令，无副作用',
+        explicit: true,
+      });
+    }
+
+    if (subcmd === 'push') {
+      return wrapWithRedir({
+        level: 'irreversible_external',
+        reason: '远程推送，无法通过快照撤回',
+        explicit: true,
+      });
+    }
+    if (subcmd === 'send-email') {
+      return wrapWithRedir({
+        level: 'irreversible_external',
+        reason: '发送邮件补丁，产生外部副作用',
+        explicit: true,
+      });
+    }
+    if (subcmd === 'tag') {
+      if (subArgTexts.some((a) => a === '-d' || a === '--delete')) {
+        return wrapWithRedir({
+          level: 'irreversible_external',
+          reason: '删除 Git 标签，无法通过快照撤回',
+          explicit: true,
+        });
+      }
+      return wrapWithRedir({
+        level: 'local_state_change',
+        reason: '修改 Git 分支/提交历史',
+        explicit: true,
+      });
+    }
+    if (subcmd === 'branch') {
+      const isMutatingBranch = subArgTexts.some(
+        (a) =>
+          a === '-D' ||
+          a === '-d' ||
+          a === '--delete' ||
+          a === '-m' ||
+          a === '-M' ||
+          a === '--move' ||
+          a === '-c' ||
+          a === '-C' ||
+          a === '--copy',
+      );
+      return wrapWithRedir(
+        isMutatingBranch
+          ? {
+              level: 'local_state_change',
+              reason: '修改 Git 分支/提交历史',
+              explicit: true,
+            }
+          : {
+              level: 'read_only',
+              reason: '纯只读或校验命令，无副作用',
+              explicit: true,
+            },
+      );
+    }
+    if (subcmd === 'config') {
+      const cfg = classifyGitConfig(subArgs);
+      if (cfg.kind === 'read_only') {
+        return wrapWithRedir({
+          level: 'read_only',
+          reason: '纯只读或校验命令，无副作用',
+          explicit: true,
+        });
+      }
+      return wrapWithRedir({
+        level: 'local_state_change',
+        reason: '修改本地或全局 Git 配置',
+        explicit: true,
+      });
+    }
+    if (subcmd === 'remote') {
+      const rem = classifyGitRemote(subArgs);
+      if (rem.kind === 'read_only') {
+        return wrapWithRedir({
+          level: 'read_only',
+          reason: '纯只读或校验命令，无副作用',
+          explicit: true,
+        });
+      }
+      return wrapWithRedir({
+        level: 'local_state_change',
+        reason: '修改 Git 远端配置',
+        explicit: true,
+      });
+    }
+    if (GIT_LOCAL_MUTATION_SUBCMDS.has(subcmd)) {
+      return wrapWithRedir({
+        level: 'local_state_change',
+        reason: '修改 Git 分支/提交历史',
+        explicit: true,
+      });
+    }
+    if (GIT_READ_SUBCMDS.has(subcmd)) {
+      return wrapWithRedir({
+        level: 'read_only',
+        reason: '纯只读或校验命令，无副作用',
+        explicit: true,
+      });
+    }
+    return wrapWithRedir({
+      level: 'local_state_change',
+      reason: '修改 Git 分支/提交历史',
+      explicit: true,
+    });
+  }
+
+  // 4. `gh` (GitHub CLI)
+  if (bin === 'gh') {
+    const { positionals } = parseSubcommandSkippingFlags(
+      args,
+      GH_GLOBAL_VALUE_FLAGS,
+      GH_SHORT_ATTACHED_PREFIXES,
+    );
+    const sub1 = positionals[0] ?? '';
+    const sub2 = positionals[1] ?? '';
+    if (
+      (sub1 === 'pr' &&
+        ['create', 'merge', 'close', 'comment', 'edit', 'ready', 'reopen'].includes(sub2)) ||
+      ((sub1 === 'release' || sub1 === 'issue') &&
+        sub2 !== '' &&
+        !['list', 'view', 'status'].includes(sub2)) ||
+      (sub1 === 'repo' && ['delete', 'archive', 'rename', 'create', 'fork'].includes(sub2)) ||
+      (sub1 === 'workflow' && ['run', 'enable', 'disable'].includes(sub2)) ||
+      (sub1 === 'api' && hasMutatingHttpFlags('gh', argTexts))
+    ) {
+      return wrapWithRedir({
+        level: 'irreversible_external',
+        reason: '触发远端协作平台变更，无法通过快照撤回',
+        explicit: true,
+      });
+    }
+    if (
+      ['list', 'view', 'status', 'diff', 'checks'].includes(sub2) ||
+      sub1 === 'status' ||
+      (sub1 === 'auth' && sub2 === 'status') ||
+      (sub1 === 'api' && !hasMutatingHttpFlags('gh', argTexts))
+    ) {
+      return wrapWithRedir({
+        level: 'read_only',
+        reason: '纯只读或校验命令，无副作用',
+        explicit: true,
+      });
+    }
+    return wrapWithRedir({
+      level: 'local_state_change',
+      reason: '可能改变本地状态',
+      explicit: false,
+    });
+  }
+
+  // 5. Publish / Release / Deploy / Cloud / Remote Transfer
+  if (
+    ((bin === 'npm' || bin === 'yarn' || bin === 'pnpm' || bin === 'cargo') &&
+      argTexts[0] === 'publish') ||
+    (bin === 'twine' && argTexts[0] === 'upload') ||
+    (bin === 'gem' && argTexts[0] === 'push') ||
+    (bin === 'mcak' && argTexts[0] === 'release')
+  ) {
+    return wrapWithRedir({
+      level: 'irreversible_external',
+      reason: '触发发布/部署，产生外部副作用',
+      explicit: true,
+    });
+  }
+
+  if (bin === 'mcak') {
+    const sub = argTexts[0] ?? '';
+    if (sub === 'dev' || sub === 'signing' || sub === 'update') {
+      return wrapWithRedir({
+        level: 'local_state_change',
+        reason: '影响本地进程或系统配置',
+        explicit: true,
+      });
+    }
+    if (sub === 'doctor') {
+      return wrapWithRedir({
+        level: 'read_only',
+        reason: '纯只读或校验命令，无副作用',
+        explicit: true,
+      });
+    }
+  }
+
+  if (
+    (bin === 'vercel' && (argTexts[0] === 'deploy' || argTexts.includes('--prod'))) ||
+    ((bin === 'netlify' ||
+      bin === 'fly' ||
+      bin === 'flyctl' ||
+      bin === 'firebase' ||
+      bin === 'serverless' ||
+      bin === 'sls') &&
+      argTexts[0] === 'deploy') ||
+    (bin === 'wrangler' && (argTexts[0] === 'deploy' || argTexts[0] === 'publish')) ||
+    ((bin === 'terraform' || bin === 'tofu') &&
+      (argTexts[0] === 'apply' || argTexts[0] === 'destroy')) ||
+    (bin === 'helm' &&
+      ['install', 'upgrade', 'uninstall', 'delete'].includes(argTexts[0] ?? ''))
+  ) {
+    return wrapWithRedir({
+      level: 'irreversible_external',
+      reason: '触发发布/部署，产生外部副作用',
+      explicit: true,
+    });
+  }
+
+  if (bin === 'kubectl') {
+    const { subcommand: sub } = parseSubcommandSkippingFlags(
+      args,
+      KUBECTL_VALUE_FLAGS,
+      KUBECTL_SHORT_ATTACHED_PREFIXES,
+    );
+    if (KUBECTL_MUTATING_SUBCMDS.has(sub)) {
+      return wrapWithRedir({
+        level: 'irreversible_external',
+        reason: '变更 Kubernetes 集群资源，不可快照撤回',
+        explicit: true,
+      });
+    }
+    if (KUBECTL_READ_SUBCMDS.has(sub)) {
+      return wrapWithRedir({
+        level: 'read_only',
+        reason: '纯只读或校验命令，无副作用',
+        explicit: true,
+      });
+    }
+    return wrapWithRedir({
+      level: 'local_state_change',
+      reason: '影响本地进程或系统配置',
+      explicit: true,
+    });
+  }
+
+  if (bin === 'aws') {
+    const positionals = extractNonFlagArgs(args);
+    const service = positionals[0] ?? '';
+    const sub = positionals[1] ?? '';
+    const isS3Mut = service === 's3' && ['cp', 'mv', 'rm', 'sync'].includes(sub);
+    const isMutVerb = positionals.some((p) =>
+      /^(?:put|delete|create|update|terminate|deploy)(?:-|$)/i.test(p),
+    );
+    if (isS3Mut || isMutVerb) {
+      return wrapWithRedir({
+        level: 'irreversible_external',
+        reason: '触发发布/部署，产生外部副作用',
+        explicit: true,
+      });
+    }
+  }
+
+  if (bin === 'gcloud') {
+    const positionals = extractNonFlagArgs(args);
+    if (positionals.some((p) => /^(?:deploy|delete|create|update)$/i.test(p))) {
+      return wrapWithRedir({
+        level: 'irreversible_external',
+        reason: '触发发布/部署，产生外部副作用',
+        explicit: true,
+      });
+    }
+  }
+
+  if (bin === 'docker' || bin === 'docker-compose' || bin === 'podman') {
+    const { subcommand: sub } = parseSubcommandSkippingFlags(args, DOCKER_GLOBAL_VALUE_FLAGS);
+    if (sub === 'push') {
+      return wrapWithRedir({
+        level: 'irreversible_external',
+        reason: '触发发布/部署，产生外部副作用',
+        explicit: true,
+      });
+    }
+    if (sub === 'ps' || sub === 'images' || sub === 'logs' || sub === 'inspect') {
+      return wrapWithRedir({
+        level: 'read_only',
+        reason: '纯只读或校验命令，无副作用',
+        explicit: true,
+      });
+    }
+    return wrapWithRedir({
+      level: 'local_state_change',
+      reason: '影响本地进程或系统配置',
+      explicit: true,
+    });
+  }
+
+  if (bin === 'scp' || bin === 'rsync') {
+    if (hasRemoteHostTarget(args, vars)) {
+      return wrapWithRedir({
+        level: 'irreversible_external',
+        reason: '向远端主机传输文件，产生外部副作用',
+        explicit: true,
+      });
+    }
+    const positionals = extractNonFlagArgs(args);
+    const dest = positionals.length > 0 ? [positionals[positionals.length - 1]!] : [];
+    return wrapWithRedir(
+      classifyWriteTargetsReversibility(dest, currentCwd, initialCwd, vars),
+    );
+  }
+
+  // 6. Mutating HTTP (`curl`, `wget`, `mtcurl`, `http`, `https`)
+  if (bin === 'curl' || bin === 'wget' || bin === 'mtcurl' || bin === 'http' || bin === 'https') {
+    if (hasMutatingHttpFlags(bin, argTexts)) {
+      return wrapWithRedir({
+        level: 'irreversible_external',
+        reason: '向外部接口提交变更请求',
+        explicit: true,
+      });
+    }
+    return wrapWithRedir({
+      level: 'local_state_change',
+      reason: '可能改变本地状态',
+      explicit: false,
+    });
+  }
+
+  // 7. Database mutation (`psql`, `mysql`, `sqlite3`, `mongosh`, `redis-cli`, `prisma`, `drizzle-kit`)
+  if (DB_CLI_BINS.has(bin) && DB_MUTATION_RE.test(expandedFull)) {
+    return wrapWithRedir({
+      level: 'irreversible_external',
+      reason: '数据库写操作，不可快照撤回',
+      explicit: true,
+    });
+  }
+
+  if (
+    (bin === 'prisma' &&
+      ((argTexts[0] === 'migrate' && argTexts[1] === 'deploy') ||
+        (argTexts[0] === 'db' && argTexts[1] === 'push'))) ||
+    (bin === 'drizzle-kit' && argTexts[0] === 'push')
+  ) {
+    return wrapWithRedir({
+      level: 'irreversible_external',
+      reason: '数据库写操作，不可快照撤回',
+      explicit: true,
+    });
+  }
+
+  // 8. Package / Environment managers
+  if (bin === 'npm' || bin === 'pnpm' || bin === 'yarn' || bin === 'bun') {
+    const sub = argTexts[0] ?? '';
+    if (
+      sub === 'install' ||
+      sub === 'i' ||
+      sub === 'add' ||
+      sub === 'remove' ||
+      sub === 'rm' ||
+      sub === 'uninstall' ||
+      sub === 'ci' ||
+      sub === 'update' ||
+      sub === 'upgrade'
+    ) {
+      return wrapWithRedir({
+        level: 'local_state_change',
+        reason: '变更本地依赖或环境状态',
+        explicit: true,
+      });
+    }
+    if ((sub === 'exec' || sub === 'dlx') && argTexts.length > 1) {
+      const unwrapped = unwrapRunnerPackageTool(bin, args.slice(1));
+      if (unwrapped) {
+        const syntheticTokens: RawToken[] = [
+          { text: unwrapped.toolBase, raw: unwrapped.toolBase, wasQuoted: false },
+          ...unwrapped.toolArgs,
+        ];
+        return wrapWithRedir(
+          classifySegmentReversibility(
+            syntheticTokens.map((t) => t.raw).join(' '),
+            syntheticTokens,
+            currentCwd,
+            initialCwd,
+            vars,
+            false,
+            [],
+            depth,
+          ),
+        );
+      }
+    }
+    if (
+      (bin === 'yarn' || bin === 'pnpm' || bin === 'bun') &&
+      (cmdBasename(sub) === 'eslint' || cmdBasename(sub) === 'prettier')
+    ) {
+      return wrapWithRedir(
+        classifySegmentReversibility(
+          tokens
+            .slice(1)
+            .map((t) => t.raw)
+            .join(' '),
+          tokens.slice(1),
+          currentCwd,
+          initialCwd,
+          vars,
+          false,
+          [],
+          depth,
+        ),
+      );
+    }
+    if (
+      (bin === 'pnpm' || bin === 'yarn') &&
+      argTexts[0] === 'prisma' &&
+      ((argTexts[1] === 'migrate' && argTexts[2] === 'deploy') ||
+        (argTexts[1] === 'db' && argTexts[2] === 'push'))
+    ) {
+      return wrapWithRedir({
+        level: 'irreversible_external',
+        reason: '数据库写操作，不可快照撤回',
+        explicit: true,
+      });
+    }
+    if (
+      sub === 'test' ||
+      sub === 't' ||
+      (sub === 'run' && argTexts[1] !== undefined && SAFE_SCRIPT_NAME_RE.test(argTexts[1]))
+    ) {
+      return wrapWithRedir({
+        level: 'read_only',
+        reason: '纯只读或校验命令，无副作用',
+        explicit: true,
+      });
+    }
+    return wrapWithRedir({
+      level: 'local_state_change',
+      reason: '可能改变本地状态',
+      explicit: false,
+    });
+  }
+
+  if (bin === 'npx' || bin === 'bunx') {
+    const unwrapped = unwrapRunnerPackageTool(bin, args);
+    if (unwrapped) {
+      const syntheticTokens: RawToken[] = [
+        { text: unwrapped.toolBase, raw: unwrapped.toolBase, wasQuoted: false },
+        ...unwrapped.toolArgs,
+      ];
+      return wrapWithRedir(
+        classifySegmentReversibility(
+          syntheticTokens.map((t) => t.raw).join(' '),
+          syntheticTokens,
+          currentCwd,
+          initialCwd,
+          vars,
+          false,
+          [],
+          depth,
+        ),
+      );
+    }
+    return wrapWithRedir({
+      level: 'local_state_change',
+      reason: '可能改变本地状态',
+      explicit: false,
+    });
+  }
+
+  if (bin === 'brew') {
+    const sub = argTexts[0] ?? '';
+    if (sub === 'install' || sub === 'uninstall' || sub === 'upgrade' || sub === 'reinstall') {
+      return wrapWithRedir({
+        level: 'local_state_change',
+        reason: '变更本地依赖或环境状态',
+        explicit: true,
+      });
+    }
+    if (sub === 'list' || sub === 'info' || sub === 'search') {
+      return wrapWithRedir({
+        level: 'read_only',
+        reason: '纯只读或校验命令，无副作用',
+        explicit: true,
+      });
+    }
+  }
+
+  if (bin === 'pip' || bin === 'pip3' || bin === 'uv' || bin === 'poetry') {
+    const sub = argTexts[0] ?? '';
+    const sub2 = argTexts[1] ?? '';
+    if (
+      sub === 'install' ||
+      sub === 'uninstall' ||
+      sub === 'add' ||
+      sub === 'remove' ||
+      sub === 'sync' ||
+      (bin === 'uv' && sub === 'pip' && (sub2 === 'install' || sub2 === 'uninstall'))
+    ) {
+      return wrapWithRedir({
+        level: 'local_state_change',
+        reason: '变更本地依赖或环境状态',
+        explicit: true,
+      });
+    }
+    if (sub === 'list' || sub === 'show' || sub === 'freeze') {
+      return wrapWithRedir({
+        level: 'read_only',
+        reason: '纯只读或校验命令，无副作用',
+        explicit: true,
+      });
+    }
+  }
+
+  if (bin === 'pod') {
+    const sub = argTexts[0] ?? '';
+    if (sub === 'install' || sub === 'update') {
+      return wrapWithRedir({
+        level: 'local_state_change',
+        reason: '变更本地依赖或环境状态',
+        explicit: true,
+      });
+    }
+  }
+
+  if (bin === 'cargo') {
+    const sub = argTexts[0] ?? '';
+    if (sub === 'install' || sub === 'add' || sub === 'remove' || sub === 'update') {
+      return wrapWithRedir({
+        level: 'local_state_change',
+        reason: '变更本地依赖或环境状态',
+        explicit: true,
+      });
+    }
+    if (sub === 'test' || sub === 'check' || sub === 'build') {
+      return wrapWithRedir({
+        level: 'read_only',
+        reason: '纯只读或校验命令，无副作用',
+        explicit: true,
+      });
+    }
+  }
+
+  if (bin === 'swift') {
+    const sub = argTexts[0] ?? '';
+    const sub2 = argTexts[1] ?? '';
+    if (sub === 'package' && (sub2 === 'update' || sub2 === 'resolve' || sub2 === 'reset')) {
+      return wrapWithRedir({
+        level: 'local_state_change',
+        reason: '变更本地依赖或环境状态',
+        explicit: true,
+      });
+    }
+    if (sub === 'test' || sub === 'build') {
+      return wrapWithRedir({
+        level: 'read_only',
+        reason: '纯只读或校验命令，无副作用',
+        explicit: true,
+      });
+    }
+  }
+
+  if (bin === 'go') {
+    const sub = argTexts[0] ?? '';
+    if (sub === 'test' || sub === 'check' || sub === 'build' || sub === 'vet') {
+      return wrapWithRedir({
+        level: 'read_only',
+        reason: '纯只读或校验命令，无副作用',
+        explicit: true,
+      });
+    }
+  }
+
+  // 9. OS / Process / Daemon / Signing
+  if (OS_LOCAL_STATE_BINS.has(bin) || (bin === 'defaults' && (argTexts[0] === 'write' || argTexts[0] === 'delete'))) {
+    return wrapWithRedir({
+      level: 'local_state_change',
+      reason: '影响本地进程或系统配置',
+      explicit: true,
+    });
+  }
+
+  // 10. Local workspace file edits / formatters / generators
+  if (bin === 'sed' || bin === 'gsed') {
+    const isInPlace = argTexts.some((a) => a === '-i' || a.startsWith('-i') || a === '--in-place');
+    if (isInPlace) {
+      const targets = extractSedInPlaceTargets(args);
+      return wrapWithRedir(
+        classifyWriteTargetsReversibility(targets, currentCwd, initialCwd, vars),
+      );
+    }
+    return wrapWithRedir({
+      level: 'read_only',
+      reason: '纯只读或校验命令，无副作用',
+      explicit: true,
+    });
+  }
+
+  if (bin === 'perl' || bin === 'ruby') {
+    const isInPlace = argTexts.some(
+      (a) => a === '-i' || /^-[a-zA-Z]*i/.test(a) || a.startsWith('--in-place'),
+    );
+    if (isInPlace) {
+      const targets = extractPerlOrRubyInPlaceTargets(args);
+      return wrapWithRedir(
+        classifyWriteTargetsReversibility(targets, currentCwd, initialCwd, vars),
+      );
+    }
+  }
+
+  if (bin === 'prettier') {
+    const isMutating = argTexts.includes('--write') || argTexts.includes('-w');
+    if (isMutating) {
+      return wrapWithRedir(
+        classifyWriteTargetsReversibility(extractNonFlagArgs(args), currentCwd, initialCwd, vars),
+      );
+    }
+    return wrapWithRedir({
+      level: 'read_only',
+      reason: '纯只读或校验命令，无副作用',
+      explicit: true,
+    });
+  }
+
+  if (bin === 'eslint') {
+    if (argTexts.includes('--fix')) {
+      return wrapWithRedir(
+        classifyWriteTargetsReversibility(extractNonFlagArgs(args), currentCwd, initialCwd, vars),
+      );
+    }
+    return wrapWithRedir({
+      level: 'read_only',
+      reason: '纯只读或校验命令，无副作用',
+      explicit: true,
+    });
+  }
+
+  if (bin === 'ruff') {
+    if (argTexts.includes('--fix') || argTexts[0] === 'format') {
+      return wrapWithRedir(
+        classifyWriteTargetsReversibility(extractNonFlagArgs(args), currentCwd, initialCwd, vars),
+      );
+    }
+    return wrapWithRedir({
+      level: 'read_only',
+      reason: '纯只读或校验命令，无副作用',
+      explicit: true,
+    });
+  }
+
+  if (bin === 'gofmt') {
+    if (argTexts.includes('-w')) {
+      return wrapWithRedir(
+        classifyWriteTargetsReversibility(extractNonFlagArgs(args), currentCwd, initialCwd, vars),
+      );
+    }
+    return wrapWithRedir({
+      level: 'read_only',
+      reason: '纯只读或校验命令，无副作用',
+      explicit: true,
+    });
+  }
+
+  if (bin === 'swiftformat') {
+    if (argTexts.includes('--lint')) {
+      return wrapWithRedir({
+        level: 'read_only',
+        reason: '纯只读或校验命令，无副作用',
+        explicit: true,
+      });
+    }
+    return wrapWithRedir(
+      classifyWriteTargetsReversibility(extractNonFlagArgs(args), currentCwd, initialCwd, vars),
+    );
+  }
+
+  if (
+    bin === 'mkdir' ||
+    bin === 'touch' ||
+    bin === 'cp' ||
+    bin === 'mv' ||
+    bin === 'ln' ||
+    bin === 'tee' ||
+    bin === 'patch' ||
+    bin === 'apply_patch' ||
+    bin === 'truncate'
+  ) {
+    const fileArgs = extractNonFlagArgs(args);
+    const writeTargets = bin === 'cp' && fileArgs.length > 0 ? [fileArgs[fileArgs.length - 1]!] : fileArgs;
+    return wrapWithRedir(
+      classifyWriteTargetsReversibility(writeTargets, currentCwd, initialCwd, vars),
+    );
+  }
+
+  // 11. `find`
+  if (bin === 'find') {
+    if (argTexts.includes('-delete')) {
+      const searchPaths = extractNonFlagArgs(args).filter((a) => !a.startsWith('(') && a !== '!');
+      const onlyBuildCache =
+        searchPaths.length > 0 &&
+        searchPaths.every((p) => isLocalBuildOrCacheDir(p, currentCwd, initialCwd, vars));
+      return wrapWithRedir(
+        onlyBuildCache
+          ? {
+              level: 'local_state_change',
+              reason: '清理本地构建/依赖目录',
+              explicit: true,
+            }
+          : {
+              level: 'irreversible_external',
+              reason: '强制删除不可通过快照恢复',
+              explicit: true,
+            },
+      );
+    }
+    if (argTexts.some((a) => a === '-exec' || a === '-execdir' || a === '-ok')) {
+      return wrapWithRedir({
+        level: 'local_state_change',
+        reason: '可能改变本地状态',
+        explicit: false,
+      });
+    }
+    return wrapWithRedir({
+      level: 'read_only',
+      reason: '纯只读或校验命令，无副作用',
+      explicit: true,
+    });
+  }
+
+  if (AWK_BINS.has(bin)) {
+    const awkInfo = analyzeAwkCommand(args);
+    if (awkInfo.hasSystemCall) {
+      return wrapWithRedir({
+        level: 'local_state_change',
+        reason: '在 awk 中执行外部系统命令',
+        explicit: false,
+      });
+    }
+    if (awkInfo.hasPipeGetline || (awkInfo.hasOutputRedirect && awkInfo.writeTargets.length === 0)) {
+      return wrapWithRedir({
+        level: 'local_state_change',
+        reason: '在 awk 中执行管道命令或重定向输出',
+        explicit: true,
+      });
+    }
+    if (awkInfo.hasInPlace || awkInfo.hasOutputRedirect) {
+      if (awkInfo.writeTargets.length === 0) {
+        return wrapWithRedir({
+          level: 'local_state_change',
+          reason: '原地修改或重定向写入文件',
+          explicit: true,
+        });
+      }
+      return wrapWithRedir(
+        classifyWriteTargetsReversibility(awkInfo.writeTargets, currentCwd, initialCwd, vars),
+      );
+    }
+    if (isSensitivePathText(expandedFull)) {
+      return wrapWithRedir({
+        level: 'local_state_change',
+        reason: '读取敏感路径文件',
+        explicit: true,
+      });
+    }
+    return wrapWithRedir({
+      level: 'read_only',
+      reason: '纯只读或校验命令，无副作用',
+      explicit: true,
+    });
+  }
+
+  // 12. Pure read / test / check commands
+  if (
+    PURE_READ_ONLY_CMDS.has(bin) ||
+    bin === 'vitest' ||
+    bin === 'jest' ||
+    bin === 'pytest' ||
+    bin === 'tsc' ||
+    ((bin === 'python' || bin === 'python3') &&
+      argTexts[0] === '-m' &&
+      (argTexts[1] === 'pytest' || argTexts[1] === 'unittest')) ||
+    (bin === 'node' &&
+      (argTexts.includes('--test') || argTexts.includes('--check') || argTexts.includes('-c')))
+  ) {
+    if (isSensitivePathText(expandedFull)) {
+      return wrapWithRedir({
+        level: 'local_state_change',
+        reason: '读取敏感路径文件',
+        explicit: true,
+      });
+    }
+    return wrapWithRedir({
+      level: 'read_only',
+      reason: '纯只读或校验命令，无副作用',
+      explicit: true,
+    });
+  }
+
+  // 13. Ambiguous command (let caller combine with parsed.risk fallback)
+  return wrapWithRedir({
+    level: 'local_state_change',
+    reason: '可能改变本地状态',
+    explicit: false,
+  });
+}
+
+export function finalizeReversibility(
+  level: ApprovalReversibility,
+  reason: string,
+  hasActiveWaveCheckpoint?: boolean,
+): { readonly reversibility: ApprovalReversibility; readonly reversibilityReason: string } {
+  if (level === 'reversible_local' && hasActiveWaveCheckpoint === true) {
+    return {
+      reversibility: 'reversible_snapshot',
+      reversibilityReason: '已建本轮快照，可一键回退',
+    };
+  }
+  return {
+    reversibility: level,
+    reversibilityReason: reason,
+  };
+}
+
+function classifyShellReversibilityRaw(
+  command: string,
+  initialCurrentCwd: string,
+  initialCwd: string | undefined,
+  vars: Map<string, string>,
+  depth: number,
+  state?: { sawAmbiguousSegment: boolean },
+): ReversibilityVerdict | undefined {
+  let currentCwd = initialCurrentCwd;
+  const statements = splitStatements(command);
+  let worst: ReversibilityVerdict | undefined;
+
+  const substitutions = extractCommandSubstitutions(command);
+  if (substitutions.length > 0 || hasCommandSubstitution(command)) {
+    if (state) state.sawAmbiguousSegment = true;
+    worst = worseVerdict(worst, {
+      level: 'local_state_change',
+      reason: '可能改变本地状态',
+      explicit: false,
+    });
+    if (depth < MAX_SHELL_UNWRAP_DEPTH) {
+      for (const subCmd of substitutions) {
+        const subVerdict = classifyShellReversibilityRaw(
+          subCmd,
+          currentCwd,
+          initialCwd,
+          new Map(vars),
+          depth + 1,
+          state,
+        );
+        if (subVerdict) {
+          worst = worseVerdict(worst, subVerdict);
+        }
+      }
+    }
+  }
+
+  for (const stmt of statements) {
+    const pipeSegments = splitPipeSegments(stmt);
+    if (pipeSegments.length === 0) continue;
+
+    if (pipeSegments.length >= 2) {
+      let hasRemoteFetch = false;
+      let hasShellPipeTarget = false;
+      for (let i = 0; i < pipeSegments.length; i++) {
+        const segTokens = tokenizeSegment(pipeSegments[i]!);
+        const { tokens: stripped } = stripHarmlessPrefixes(segTokens, vars, false);
+        const { innerTokens } = unwrapPrivilegeTokens(stripped);
+        const { tokens: effective } = stripHarmlessPrefixes(innerTokens, vars, false);
+        if (effective.length === 0) continue;
+        const bin = cmdBasename(effective[0]!.text);
+        if (i < pipeSegments.length - 1 && (bin === 'curl' || bin === 'wget' || bin === 'mtcurl')) {
+          hasRemoteFetch = true;
+        }
+        if (i > 0 && PIPE_EXEC_TARGETS.has(bin)) {
+          hasShellPipeTarget = true;
+        }
+      }
+      if (hasRemoteFetch && hasShellPipeTarget) {
+        worst = worseVerdict(worst, {
+          level: 'irreversible_external',
+          reason: '下载并直接执行远程脚本，不可撤回',
+          explicit: true,
+        });
+      }
+    }
+
+    for (const seg of pipeSegments) {
+      const rawTokens = tokenizeSegment(seg);
+      if (rawTokens.length === 0) continue;
+
+      const { cleanTokens, writeTargets, hasNonNullWriteRedir } = extractRedirections(rawTokens);
+      const { tokens, isPureAssignmentOrSet } = stripHarmlessPrefixes(cleanTokens, vars, true);
+      if (isPureAssignmentOrSet || tokens.length === 0) continue;
+
+      const firstBin = cmdBasename(tokens[0]!.text);
+      if (firstBin === 'cd' || firstBin === 'pushd' || firstBin === 'popd') {
+        const dirArg = tokens[1]?.text;
+        if (dirArg) {
+          const expandedDir = expandVariables(dirArg, vars);
+          currentCwd = resolvePathForTmpCheck(expandedDir, currentCwd || '/');
+        }
+        continue;
+      }
+
+      const segVerdict = classifySegmentReversibility(
+        seg,
+        tokens,
+        currentCwd,
+        initialCwd,
+        vars,
+        hasNonNullWriteRedir,
+        writeTargets,
+        depth,
+      );
+      if (!segVerdict.explicit && state) {
+        state.sawAmbiguousSegment = true;
+      }
+      worst = worseVerdict(worst, segVerdict);
+    }
+  }
+
+  return worst;
+}
+
+export function classifyShellReversibility(
+  command: string,
+  parsed: ParsedCommandResult,
+  initialCwd?: string,
+  hasActiveWaveCheckpoint?: boolean,
+): { readonly reversibility: ApprovalReversibility; readonly reversibilityReason: string } {
+  const vars = new Map<string, string>();
+  const currentCwd = initialCwd && initialCwd.trim().length > 0 ? initialCwd.trim() : '';
+  const state = { sawAmbiguousSegment: false };
+  const worst = classifyShellReversibilityRaw(command, currentCwd, initialCwd, vars, 0, state);
+  const sawAmbiguousSegment = state.sawAmbiguousSegment;
+
+  if (!worst) {
+    if (parsed.risk === 'high') {
+      return finalizeReversibility(
+        'irreversible_external',
+        '高风险操作，建议确认可否撤回',
+        hasActiveWaveCheckpoint,
+      );
+    }
+    if (parsed.risk === 'low') {
+      return finalizeReversibility('read_only', '纯只读或校验命令，无副作用', hasActiveWaveCheckpoint);
+    }
+    return finalizeReversibility('local_state_change', '可能改变本地状态', hasActiveWaveCheckpoint);
+  }
+
+  if (
+    parsed.risk === 'high' &&
+    sawAmbiguousSegment &&
+    REVERSIBILITY_SEVERITY[worst.level] < REVERSIBILITY_SEVERITY.irreversible_external
+  ) {
+    return finalizeReversibility(
+      'irreversible_external',
+      '高风险操作，建议确认可否撤回',
+      hasActiveWaveCheckpoint,
+    );
+  }
+
+  return finalizeReversibility(worst.level, worst.reason, hasActiveWaveCheckpoint);
+}
+
+// ============================================================================
 // Public Pure API
 // ============================================================================
 
@@ -2952,6 +5124,8 @@ export function analyzeApprovalRequest(input: AnalyzeApprovalInput): ApprovalDec
       targets: [],
       riskHighlights: [],
       allowPattern: undefined,
+      reversibility: 'read_only',
+      reversibilityReason: '纯只读，无副作用',
     };
   }
 
@@ -2962,11 +5136,30 @@ export function analyzeApprovalRequest(input: AnalyzeApprovalInput): ApprovalDec
       factors: ['纯只读'],
       targets: extractNonShellTargets(rawCommand),
       riskHighlights: [],
+      reversibility: 'read_only',
+      reversibilityReason: '纯只读，无副作用',
     };
   }
 
   if (WRITE_TOOL_NAMES.has(normalizedTool)) {
     const isSensitive = isSensitivePathText(rawCommand);
+    const writeTargets = extractWriteToolTargetCandidates(rawCommand, input.reason, undefined);
+    const isOutsideWorkspace =
+      input.cwd !== undefined &&
+      input.cwd.trim().length > 0 &&
+      writeTargets.some((target) => isPathOutsideCwd(target, input.cwd));
+    const reversibilityInfo =
+      isSensitive || isOutsideWorkspace
+        ? finalizeReversibility(
+            'local_state_change',
+            '修改工作区外或敏感文件',
+            input.hasActiveWaveCheckpoint,
+          )
+        : finalizeReversibility(
+            'reversible_local',
+            '仅改本地工作区，可 Git 撤回',
+            input.hasActiveWaveCheckpoint,
+          );
     const baseBrief: ApprovalDecisionBrief = isSensitive
       ? {
           riskLevel: 'high',
@@ -2974,6 +5167,7 @@ export function analyzeApprovalRequest(input: AnalyzeApprovalInput): ApprovalDec
           factors: ['敏感路径', '写入文件'],
           targets: extractNonShellTargets(rawCommand),
           riskHighlights: rawCommand ? [truncateHighlight(rawCommand)] : [],
+          ...reversibilityInfo,
         }
       : {
           riskLevel: 'medium',
@@ -2981,6 +5175,7 @@ export function analyzeApprovalRequest(input: AnalyzeApprovalInput): ApprovalDec
           factors: ['修改工作区'],
           targets: extractNonShellTargets(rawCommand),
           riskHighlights: rawCommand ? [truncateHighlight(rawCommand)] : [],
+          ...reversibilityInfo,
         };
     return applyApprovalPeerConflicts(baseBrief, input);
   }
@@ -2992,6 +5187,8 @@ export function analyzeApprovalRequest(input: AnalyzeApprovalInput): ApprovalDec
       factors: ['外网只读'],
       targets: extractNonShellTargets(rawCommand),
       riskHighlights: [],
+      reversibility: 'read_only',
+      reversibilityReason: '纯只读，无副作用',
     };
   }
 
@@ -3003,6 +5200,8 @@ export function analyzeApprovalRequest(input: AnalyzeApprovalInput): ApprovalDec
       factors: ['工具调用'],
       targets: [],
       riskHighlights: [],
+      reversibility: 'local_state_change',
+      reversibilityReason: '工具调用可能改变本地状态',
     };
     return applyApprovalPeerConflicts(baseBrief, input);
   }
@@ -3014,12 +5213,20 @@ export function analyzeApprovalRequest(input: AnalyzeApprovalInput): ApprovalDec
       factors: ['待确认'],
       targets: [],
       riskHighlights: [],
+      reversibility: 'local_state_change',
+      reversibilityReason: '待确认命令行副作用',
     };
   }
 
   const parsed = analyzeShellCommand(rawCommand, input.cwd);
   const headline = buildShellHeadline(parsed);
   const denyRuleSuggestion = buildDenyRuleSuggestion(rawCommand, parsed);
+  const reversibilityInfo = classifyShellReversibility(
+    rawCommand,
+    parsed,
+    input.cwd,
+    input.hasActiveWaveCheckpoint,
+  );
 
   const baseBrief: ApprovalDecisionBrief = {
     riskLevel: parsed.risk,
@@ -3029,6 +5236,7 @@ export function analyzeApprovalRequest(input: AnalyzeApprovalInput): ApprovalDec
     riskHighlights: parsed.highlights,
     ...(parsed.allowPattern ? { allowPattern: parsed.allowPattern } : {}),
     ...(denyRuleSuggestion ? { denyRuleSuggestion } : {}),
+    ...reversibilityInfo,
   };
   return applyApprovalPeerConflicts(baseBrief, input);
 }

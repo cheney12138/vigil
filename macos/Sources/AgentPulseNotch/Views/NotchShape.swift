@@ -243,8 +243,12 @@ struct BreathingDot: View {
     @State private var breathing = false
 
     private var effectiveStyle: MotionStyle {
-        guard animated else { return .still }
+        guard animated, !reduceMotion else { return .still }
         return motionStyle ?? .calmBreath
+    }
+
+    private var showsCalmStaticHalo: Bool {
+        animated && reduceMotion && (motionStyle ?? .calmBreath) != .still
     }
 
     var body: some View {
@@ -263,6 +267,9 @@ struct BreathingDot: View {
         .onChange(of: effectiveStyle) { _, newStyle in
             updateBreathing(style: newStyle)
         }
+        .onChange(of: reduceMotion) { _, _ in
+            updateBreathing(style: effectiveStyle)
+        }
     }
 
     private func breathingDot(halo: CGFloat) -> some View {
@@ -271,13 +278,14 @@ struct BreathingDot: View {
         let haloOpacityMax = isUrgent ? 0.95 : 0.85
         let coreScaleMax: CGFloat = isUrgent ? 1.15 : 1.08
         let coreScaleMin: CGFloat = isUrgent ? 0.84 : 0.88
+        let staticHaloOpacity = showsCalmStaticHalo ? 0.24 : 0
 
         return ZStack {
             Circle()
                 .fill(color.opacity(isUrgent ? 0.38 : 0.30))
                 .frame(width: halo, height: halo)
-                .scaleEffect(breathing ? 1.04 : 0.42)
-                .opacity(effectiveStyle == .still ? 0 : (breathing ? haloOpacityMin : haloOpacityMax))
+                .scaleEffect(effectiveStyle == .still ? (showsCalmStaticHalo ? 0.78 : 0.42) : (breathing ? 1.04 : 0.42))
+                .opacity(effectiveStyle == .still ? staticHaloOpacity : (breathing ? haloOpacityMin : haloOpacityMax))
             Circle()
                 .fill(color)
                 .frame(width: diameter, height: diameter)
@@ -286,7 +294,7 @@ struct BreathingDot: View {
     }
 
     private func bouncingDot(halo: CGFloat) -> some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: reduceMotion || effectiveStyle != .bounce)) { context in
             let period = 0.76
             let phase = context.date.timeIntervalSinceReferenceDate
                 .truncatingRemainder(dividingBy: period) / period
@@ -338,6 +346,12 @@ struct BreathingDot: View {
     }
 
     private func updateBreathing(style: MotionStyle) {
+        guard !reduceMotion else {
+            withAnimation(.linear(duration: 0)) {
+                breathing = false
+            }
+            return
+        }
         switch style {
         case .calmBreath:
             breathing = false

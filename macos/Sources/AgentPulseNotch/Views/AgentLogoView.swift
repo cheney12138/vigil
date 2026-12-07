@@ -514,8 +514,12 @@ public struct AgentLogoView: View {
     public let agentType: String
     public let isProcessing: Bool
     public var size: CGFloat = 15
+    public var isVisible: Bool = true
 
     public static let mascotSizeThreshold: CGFloat = 20
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.vigilDrawerVisible) private var drawerVisible
 
     @AppStorage(VigilPreferenceKeys.claudeMascotVariant)
     private var claudeVariantRaw: String = ClaudeMascotVariant.auto.rawValue
@@ -526,10 +530,20 @@ public struct AgentLogoView: View {
     @AppStorage(VigilPreferenceKeys.copilotMascotVariant)
     private var copilotVariantRaw: String = CopilotMascotVariant.auto.rawValue
 
-    public init(agentType: String, isProcessing: Bool, size: CGFloat = 15) {
+    public init(agentType: String, isProcessing: Bool, size: CGFloat = 15, isVisible: Bool = true) {
         self.agentType = agentType
         self.isProcessing = isProcessing
         self.size = size
+        self.isVisible = isVisible
+    }
+
+    public static func shouldAnimate(
+        isProcessing: Bool,
+        isVisible: Bool = true,
+        drawerVisible: Bool = true,
+        reduceMotion: Bool
+    ) -> Bool {
+        isProcessing && isVisible && drawerVisible && !reduceMotion
     }
 
     /// 2D 图标弹跳周期：0.86s 一个完整循环
@@ -626,12 +640,19 @@ public struct AgentLogoView: View {
     private var canvasHeight: CGFloat { size }
 
     public var body: some View {
+        let shouldAnimate = Self.shouldAnimate(
+            isProcessing: isProcessing,
+            isVisible: isVisible,
+            drawerVisible: drawerVisible,
+            reduceMotion: reduceMotion
+        )
         // 使用原生 `.animation(paused:)` 自动对齐 60Hz / ProMotion 120Hz VSync，消除节流微抖与低帧感。
-        TimelineView(.animation(paused: !isProcessing)) { context in
-            let pose = Self.pose(at: context.date, processing: isProcessing, brand: brand, size: size)
+        // 收起态或减动效模式下彻底暂停 TimelineView，避免后台 120Hz 空转。
+        TimelineView(.animation(paused: !shouldAnimate)) { context in
+            let pose = Self.pose(at: context.date, processing: shouldAnimate, brand: brand, size: size)
 
             ZStack(alignment: .center) {
-                if isProcessing {
+                if shouldAnimate {
                     if Self.shouldUseMascot(forSize: size) {
                         mascotEnergyBase(pose: pose)
                             .offset(y: size * 0.44)

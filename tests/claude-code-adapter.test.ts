@@ -599,7 +599,7 @@ describe('ClaudeCodeAdapter.discoverSessions & ClaudeCodeLiveTailer', () => {
     }
   });
 
-  it('handles MultiEdit, Write, summary compaction, api error notes, stop_hook_summary, and watchFile', async () => {
+  it('handles MultiEdit, Write, ignores summary nodes, api error notes, stop_hook_summary, and watchFile', async () => {
     const root = await makeTempDir('claude-extra-');
     const extraFile = path.join(root, 'extra-session.jsonl');
     await writeFile(
@@ -698,7 +698,7 @@ describe('ClaudeCodeAdapter.discoverSessions & ClaudeCodeLiveTailer', () => {
       const compactions = batch.events.filter(
         (e): e is CompactionFact => e.kind === 'compaction',
       );
-      expect(compactions[0]?.summarySnippet).toBe('Refactored helperA and helperB into utils.ts');
+      expect(compactions).toHaveLength(0);
 
       const notes = batch.events.filter(
         (e): e is AssistantNoteFact => e.kind === 'assistant_note',
@@ -855,5 +855,41 @@ describe('ClaudeCodeAdapter.discoverSessions & ClaudeCodeLiveTailer', () => {
     // Silent task state tools must not emit action_started / action_finished
     expect(result.events.filter((e) => e.kind === 'action_started')).toHaveLength(0);
     expect(result.events.filter((e) => e.kind === 'action_finished')).toHaveLength(0);
+  });
+
+  it('does not emit compaction for type="summary" resume/title nodes while emitting compaction for compact_boundary', () => {
+    const content = toJsonl([
+      {
+        type: 'summary',
+        sessionId: 'claude-comp-1',
+        timestamp: '2026-12-03T10:00:00Z',
+        summary: 'Resumed session title summary',
+      },
+      {
+        type: 'user',
+        sessionId: 'claude-comp-1',
+        cwd: '/workspace/demo-app',
+        timestamp: '2026-12-03T10:00:01Z',
+        message: { role: 'user', content: 'Continue working' },
+      },
+      {
+        type: 'system',
+        subtype: 'compact_boundary',
+        sessionId: 'claude-comp-1',
+        timestamp: '2026-12-03T10:00:02Z',
+        content: 'Conversation compacted',
+        compactMetadata: { preTokens: 145000 },
+      },
+    ]);
+
+    const result = parseClaudeSessionJsonl(content, '/tmp/claude-comp-1.jsonl');
+    const compactions = result.events.filter(
+      (e): e is CompactionFact => e.kind === 'compaction',
+    );
+    expect(compactions).toHaveLength(1);
+    expect(compactions[0]).toMatchObject({
+      tokensBefore: 145000,
+      summarySnippet: 'Conversation compacted',
+    });
   });
 });

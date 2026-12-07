@@ -713,10 +713,10 @@ public enum WaveTelemetryFormatter {
         return "~$" + String(format: "%.2f", locale: posixLocale, usd)
     }
 
-    public static func compactSummary(_ telemetry: WaveLiveTelemetry) -> String? {
+    public static func compactSummary(_ telemetry: WaveLiveTelemetry, includeCost: Bool = true) -> String? {
         guard telemetry.totalTokens > 0 else { return nil }
         var parts = [compactTokenLabel(telemetry.totalTokens)]
-        if let cost = compactCostLabel(telemetry.estimatedCostUsd) {
+        if includeCost, let cost = compactCostLabel(telemetry.estimatedCostUsd) {
             parts.append(cost)
         }
         if let ratio = telemetry.contextFillRatio, ratio.isFinite, ratio >= 0.65 {
@@ -769,6 +769,95 @@ public enum CrossAgentHandoffBuilder {
             workspaceCwd: workspace?.cwd,
             workspaceHeadline: workspace?.headline
         )
+    }
+
+    public static func buildCleanRolloverHandoff(
+        wave: WorkWave,
+        workspace: WorkspaceSummary?,
+        hygiene: SessionHygieneReport
+    ) -> String {
+        let rawCwd = workspace?.cwd.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawProject = workspace?.projectName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let fallbackProject = rawCwd.split(separator: "/").last.map(String.init) ?? ""
+        let projectName = !rawProject.isEmpty
+            ? rawProject
+            : (!fallbackProject.isEmpty ? fallbackProject : "当前项目")
+
+        var lines: [String] = []
+        if !rawCwd.isEmpty {
+            lines.append("# 净身换窗交接包 · \(projectName) (`\(rawCwd)`)")
+        } else {
+            lines.append("# 净身换窗交接包 · \(projectName)")
+        }
+
+        // Section 1: 换窗原因（已体检）
+        let hygieneSummary = nonEmptyTrimmed(hygiene.summary)
+            ?? nonEmptyTrimmed(hygiene.headline)
+            ?? "长会话上下文或体积偏重，建议切换新会话保持高响应"
+        lines.append("")
+        lines.append("## 换窗原因（已体检）")
+        lines.append("- \(singleLine(hygieneSummary))")
+
+        // Section 2: 刚完成的已验证进展
+        lines.append("")
+        lines.append("## 刚完成的已验证进展")
+
+        let promptGoal = nonEmptyTrimmed(wave.userPrompt)
+            ?? nonEmptyTrimmed(wave.title)
+            ?? "未记录任务目标"
+        lines.append("- **本轮目标**：\(singleLine(promptGoal))")
+
+        let receiptSummary = nonEmptyTrimmed(wave.deliveryReceipt?.summary)
+            ?? nonEmptyTrimmed(wave.summary)
+            ?? wave.evidenceLevel.badgeLabel
+        lines.append("- **交付结论**：\(singleLine(receiptSummary))")
+
+        let changes = wave.codeChanges ?? []
+        if !changes.isEmpty {
+            lines.append("- **核心改动文件（前 \(min(changes.count, 8)) 个）**：")
+            for change in changes.prefix(8) {
+                var entry = "  - `\(change.path)` (+\(change.addedLines)/-\(change.removedLines))"
+                let symbols = change.symbols
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                if !symbols.isEmpty {
+                    entry += " · 符号：\(symbols.prefix(4).joined(separator: ", "))"
+                }
+                lines.append(entry)
+            }
+            if changes.count > 8 {
+                lines.append("  - … 其余 \(changes.count - 8) 个文件未展开")
+            }
+        } else if !wave.touchedFiles.isEmpty {
+            lines.append("- **核心改动文件（前 \(min(wave.touchedFiles.count, 8)) 个）**：")
+            for path in wave.touchedFiles.prefix(8) {
+                lines.append("  - `\(path)`")
+            }
+            if wave.touchedFiles.count > 8 {
+                lines.append("  - … 其余 \(wave.touchedFiles.count - 8) 个文件未展开")
+            }
+        } else {
+            lines.append("- **核心改动文件**：无源码文件改动")
+        }
+
+        // Section 3: 下一步衔接建议
+        lines.append("")
+        lines.append("## 下一步衔接建议")
+        let needsFollowUpVerification = wave.deliveryReceipt?.isFailingExit == true
+            || wave.deliveryReceipt?.isUnverifiedMutation == true
+            || wave.deliveryReceipt?.hasUncoveredStacks == true
+            || wave.verifyFailCount > 0
+
+        if needsFollowUpVerification,
+           let followUp = nonEmptyTrimmed(wave.deliveryReceipt?.followUpPrompt) {
+            lines.append("- \(singleLine(followUp))")
+        } else if needsFollowUpVerification {
+            lines.append("- \(defaultNextStep(for: wave))")
+        } else {
+            lines.append("- 请直接基于当前 Git 工作区现状继续后续开发，无需重复探索或重跑已完成的工作。")
+        }
+
+        return lines.joined(separator: "\n")
     }
 
     public static func buildStopLossHandoff(

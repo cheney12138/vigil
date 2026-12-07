@@ -406,11 +406,78 @@ struct DeliveryReceiptStrip: View {
     var onCopyFollowUp: (String) -> Void
     var onCopyHandoff: ((String) -> Void)? = nil
     var onAcknowledge: (() -> Void)? = nil
+    var hasSilentRisk: Bool = false
+    var checkpoint: WaveCheckpointInfo? = nil
+    var isCheckpointBusy: Bool = false
+    var onRollbackCheckpoint: (() -> Void)? = nil
+    var onUndoRollback: (() -> Void)? = nil
+
+    @State private var isConfirmingRollback = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(
+        receipt: DeliveryReceipt?,
+        handoffSummary: String? = nil,
+        lineDelta: (added: Int, removed: Int)? = nil,
+        isDiffActive: Bool = false,
+        onToggleDiff: (() -> Void)? = nil,
+        onCopyFollowUp: @escaping (String) -> Void,
+        onCopyHandoff: ((String) -> Void)? = nil,
+        onAcknowledge: (() -> Void)? = nil,
+        hasSilentRisk: Bool = false,
+        checkpoint: WaveCheckpointInfo? = nil,
+        isCheckpointBusy: Bool = false,
+        onRollbackCheckpoint: (() -> Void)? = nil,
+        onUndoRollback: (() -> Void)? = nil
+    ) {
+        self.receipt = receipt
+        self.handoffSummary = handoffSummary
+        self.lineDelta = lineDelta
+        self.isDiffActive = isDiffActive
+        self.onToggleDiff = onToggleDiff
+        self.onCopyFollowUp = onCopyFollowUp
+        self.onCopyHandoff = onCopyHandoff
+        self.onAcknowledge = onAcknowledge
+        self.hasSilentRisk = hasSilentRisk
+        self.checkpoint = checkpoint
+        self.isCheckpointBusy = isCheckpointBusy
+        self.onRollbackCheckpoint = onRollbackCheckpoint
+        self.onUndoRollback = onUndoRollback
+    }
 
     private var isGentleWarn: Bool {
         guard let receipt else { return false }
         return !receipt.isFailingExit && !receipt.isVerifiedPass
             && (receipt.isUnverifiedMutation || receipt.hasUncoveredStacks)
+    }
+
+    private var isRiskyDelivery: Bool {
+        receipt?.isFailingExit == true
+            || receipt?.isUnverifiedMutation == true
+            || receipt?.hasUncoveredStacks == true
+            || hasSilentRisk
+    }
+
+    private var canUndoRollback: Bool {
+        checkpoint?.status == .rolledBack
+            && checkpoint?.canUndoRollback == true
+            && onUndoRollback != nil
+    }
+
+    private var canRollback: Bool {
+        guard let checkpoint else { return false }
+        return (checkpoint.status == .ready || checkpoint.status == .undone)
+            && checkpoint.rollbackFileCount > 0
+            && onRollbackCheckpoint != nil
+    }
+
+    private var rolledBackStatusNote: String? {
+        guard checkpoint?.status == .rolledBack,
+              let summary = checkpoint?.lastActionSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !summary.isEmpty else {
+            return nil
+        }
+        return summary
     }
 
     private var tint: Color {
@@ -422,7 +489,10 @@ struct DeliveryReceiptStrip: View {
     }
 
     private var icon: String {
-        guard let receipt else { return "doc.text.fill" }
+        guard let receipt else {
+            if checkpoint?.status == .rolledBack { return "arrow.uturn.backward.circle.fill" }
+            return "doc.text.fill"
+        }
         if receipt.isFailingExit { return "xmark.octagon.fill" }
         if receipt.isUnverifiedMutation || receipt.hasUncoveredStacks { return "clock.badge.questionmark" }
         if receipt.isVerifiedPass { return "checkmark.seal.fill" }
@@ -432,9 +502,27 @@ struct DeliveryReceiptStrip: View {
     private var summaryText: String {
         if let receipt {
             let trimmed = receipt.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty { return trimmed }
+            if !trimmed.isEmpty {
+                return Self.compactReceiptSummary(trimmed)
+            }
+        }
+        if let checkpoint {
+            if checkpoint.status == .rolledBack {
+                let actionSummary = checkpoint.lastActionSummary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return actionSummary.isEmpty ? "已回退本轮代码改动" : actionSummary
+            }
+            if checkpoint.rollbackFileCount > 0 {
+                return "本轮触碰 \(checkpoint.rollbackFileCount) 个文件"
+            }
         }
         return "已完成本轮代码改动"
+    }
+
+    private static func compactReceiptSummary(_ raw: String) -> String {
+        raw
+            .replacingOccurrences(of: "末次改动后未跑编译/测试", with: "未跑编译/测试")
+            .replacingOccurrences(of: "处静默风险待复核", with: "处风险")
+            .replacingOccurrences(of: "含 ", with: "")
     }
 
     private var summaryHasLineDelta: Bool {
@@ -460,74 +548,148 @@ struct DeliveryReceiptStrip: View {
             || followUpPrompt != nil
             || (trimmedHandoff != nil && onCopyHandoff != nil)
             || onAcknowledge != nil
+            || canRollback
+            || canUndoRollback
     }
 
-    var body: some View {
-        let content = VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .center, spacing: 7) {
-                Image(systemName: icon)
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(tint)
+    @ViewBuilder
+    private var lineDeltaBadges: some View {
+        if let delta = lineDelta, !summaryHasLineDelta {
+            HStack(alignment: .center, spacing: 5) {
+                if let added = LineDeltaText.added(delta.added) {
+                    Text(added)
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(PulsePalette.emerald)
+                        .fixedSize()
+                }
+                if let removed = LineDeltaText.removed(delta.removed) {
+                    Text(removed)
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(PulsePalette.coral)
+                        .fixedSize()
+                }
+            }
+        }
+    }
 
+    @ViewBuilder
+    private func summaryRow(singleLine: Bool, includeDelta: Bool = true) -> some View {
+        HStack(alignment: .center, spacing: 6) {
+            Image(systemName: icon)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(tint)
+
+            if singleLine {
+                Text(summaryText)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(PulsePalette.primaryText.opacity(0.92))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: true)
+            } else {
                 Text(summaryText)
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(PulsePalette.primaryText.opacity(0.92))
                     .lineLimit(receipt?.hasUncoveredStacks == true ? 3 : 2)
                     .truncationMode(.tail)
                     .fixedSize(horizontal: false, vertical: true)
+            }
 
-                if let delta = lineDelta, !summaryHasLineDelta {
-                    if let added = LineDeltaText.added(delta.added) {
-                        Text(added)
-                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(PulsePalette.emerald)
-                            .fixedSize()
-                    }
-                    if let removed = LineDeltaText.removed(delta.removed) {
-                        Text(removed)
-                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(PulsePalette.coral)
-                            .fixedSize()
-                    }
-                }
+            if includeDelta {
+                lineDeltaBadges
+            }
 
+            if !singleLine {
                 Spacer(minLength: 0)
             }
+        }
+    }
 
-            if hasAnyActionButton {
-                HStack(alignment: .center, spacing: 5) {
-                    Spacer(minLength: 0)
-                    actionButtonsRow
+    var body: some View {
+        let stripCard = VStack(alignment: .leading, spacing: 6) {
+            Group {
+                if hasAnyActionButton {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .center, spacing: 8) {
+                            summaryRow(singleLine: true, includeDelta: true)
+                            Spacer(minLength: 8)
+                            HStack(alignment: .center, spacing: 5) {
+                                actionButtonsRow
+                            }
+                            .fixedSize()
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            summaryRow(singleLine: false, includeDelta: false)
+                            HStack(alignment: .center, spacing: 6) {
+                                if lineDelta != nil && !summaryHasLineDelta {
+                                    lineDeltaBadges
+                                    Spacer(minLength: 6)
+                                }
+                                HStack(alignment: .center, spacing: 5) {
+                                    actionButtonsRow
+                                }
+                                if lineDelta == nil || summaryHasLineDelta {
+                                    Spacer(minLength: 0)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    summaryRow(singleLine: false, includeDelta: true)
                 }
             }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7.5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(isGentleWarn ? PulsePalette.warn.opacity(0.042) : tint.opacity(0.08))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(isGentleWarn ? PulsePalette.warn.opacity(0.15) : tint.opacity(0.22), lineWidth: 1)
+            )
+
+            if receipt != nil, let note = rolledBackStatusNote {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.uturn.backward.circle")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(PulsePalette.amber)
+                    Text(note)
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(PulsePalette.secondaryText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .padding(.horizontal, 4)
+            }
+
+            if isConfirmingRollback, canRollback, let cp = checkpoint {
+                rollbackConfirmStrip(cp)
+            }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7.5)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(isGentleWarn ? PulsePalette.warn.opacity(0.042) : tint.opacity(0.08))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(isGentleWarn ? PulsePalette.warn.opacity(0.15) : tint.opacity(0.22), lineWidth: 1)
-        )
+        .onChange(of: checkpoint?.checkpointId) { _, _ in
+            isConfirmingRollback = false
+        }
+        .onChange(of: checkpoint?.status) { _, _ in
+            isConfirmingRollback = false
+        }
 
         if receipt?.gitReconciled == true {
-            content.help("已与本地 Git 工作区只读核验")
+            stripCard.help("已与本地 Git 工作区只读核验")
         } else {
-            content
+            stripCard
         }
     }
 
     @ViewBuilder
     private var actionButtonsRow: some View {
-        // 最多展示 3 个紧凑场景化动作，避免按钮堆砌
         let hasToggleDiff = onToggleDiff != nil
         let hasFollowUp = followUpPrompt != nil
         let hasHandoff = trimmedHandoff != nil && onCopyHandoff != nil
+        let hasCheckpointAction = canRollback || canUndoRollback
         let showAcknowledge = onAcknowledge != nil
-            && ((hasToggleDiff ? 1 : 0) + (hasFollowUp ? 1 : 0) + (hasHandoff ? 1 : 0) < 3)
+            && ((hasToggleDiff ? 1 : 0) + (hasFollowUp ? 1 : 0) + (hasHandoff ? 1 : 0) + (hasCheckpointAction ? 1 : 0) < 4)
 
         if let onToggleDiff {
             diffToggleButton(action: onToggleDiff)
@@ -538,9 +700,206 @@ struct DeliveryReceiptStrip: View {
         if let handoff = trimmedHandoff, let onCopyHandoff {
             handoffCopyButton(handoff, action: onCopyHandoff)
         }
+        if canUndoRollback {
+            undoRollbackButton()
+        } else if canRollback {
+            rollbackButton()
+        }
         if showAcknowledge, let onAcknowledge {
             acknowledgeButton(action: onAcknowledge)
         }
+    }
+
+    private func rollbackButton() -> some View {
+        let highlightTint = receipt?.isFailingExit == true ? PulsePalette.coral : PulsePalette.amber
+        let foreground: Color = if isConfirmingRollback {
+            PulsePalette.amber
+        } else if isRiskyDelivery {
+            highlightTint
+        } else {
+            PulsePalette.secondaryText
+        }
+        let fill: Color = if isConfirmingRollback {
+            PulsePalette.amber.opacity(0.16)
+        } else if isRiskyDelivery {
+            highlightTint.opacity(0.14)
+        } else {
+            Color.white.opacity(0.055)
+        }
+        let stroke: Color = if isConfirmingRollback {
+            PulsePalette.amber.opacity(0.38)
+        } else if isRiskyDelivery {
+            highlightTint.opacity(0.34)
+        } else {
+            PulsePalette.hairline
+        }
+
+        return Button {
+            withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.9)) {
+                isConfirmingRollback.toggle()
+            }
+        } label: {
+            HStack(spacing: 3.5) {
+                if isCheckpointBusy {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.6)
+                        .frame(width: 9, height: 9)
+                } else {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.system(size: 8, weight: .semibold))
+                }
+                Text("回退")
+                    .font(.system(size: 9, weight: isRiskyDelivery ? .semibold : .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(foreground)
+            .padding(.horizontal, 7.5)
+            .padding(.vertical, 3.5)
+            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(fill))
+            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(stroke, lineWidth: 1))
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .fixedSize()
+        }
+        .buttonStyle(.plain)
+        .disabled(isCheckpointBusy)
+        .help("仅还原本轮触碰的文件（保留其他未提交改动）")
+    }
+
+    private func undoRollbackButton() -> some View {
+        Button {
+            onUndoRollback?()
+        } label: {
+            HStack(spacing: 3.5) {
+                if isCheckpointBusy {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.6)
+                        .frame(width: 9, height: 9)
+                } else {
+                    Image(systemName: "arrow.uturn.forward")
+                        .font(.system(size: 8, weight: .semibold))
+                }
+                Text("撤销回滚")
+                    .font(.system(size: 9, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(PulsePalette.amber)
+            .padding(.horizontal, 7.5)
+            .padding(.vertical, 3.5)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(PulsePalette.amber.opacity(0.14))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .stroke(PulsePalette.amber.opacity(0.34), lineWidth: 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .fixedSize()
+        }
+        .buttonStyle(.plain)
+        .disabled(isCheckpointBusy)
+        .help("恢复刚刚回退掉的本轮改动")
+    }
+
+    private func rollbackConfirmStrip(_ cp: WaveCheckpointInfo) -> some View {
+        let previewFiles = cp.rollbackFiles.prefix(3).map { path in
+            (path as NSString).lastPathComponent
+        }.filter { !$0.isEmpty }
+        let totalCount = max(cp.rollbackFileCount, cp.rollbackFiles.count)
+        let previewText: String? = if previewFiles.isEmpty {
+            nil
+        } else if totalCount > previewFiles.count {
+            "\(previewFiles.joined(separator: ", ")) 等 \(totalCount) 个文件"
+        } else {
+            previewFiles.joined(separator: ", ")
+        }
+        let confirmTint = receipt?.isFailingExit == true ? PulsePalette.coral : PulsePalette.amber
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "arrow.uturn.backward.circle.fill")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(PulsePalette.amber)
+                    .padding(.top, 1)
+
+                VStack(alignment: .leading, spacing: 2.5) {
+                    Text("将仅还原本轮触碰的 \(cp.rollbackFileCount) 个文件（保留无关脏文件，回滚前自动存保护快照）")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(PulsePalette.bodyText)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if let previewText {
+                        Text(previewText)
+                            .font(.system(size: 8.5, weight: .regular, design: .monospaced))
+                            .foregroundStyle(PulsePalette.metaText)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            HStack(spacing: 6) {
+                Spacer(minLength: 0)
+
+                Button {
+                    withAnimation(reduceMotion ? nil : .spring(response: 0.2, dampingFraction: 0.9)) {
+                        isConfirmingRollback = false
+                    }
+                } label: {
+                    Text("取消")
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(PulsePalette.secondaryText)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color.white.opacity(0.055))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .stroke(PulsePalette.hairline, lineWidth: 1)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    isConfirmingRollback = false
+                    onRollbackCheckpoint?()
+                } label: {
+                    Text("确认回退")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(confirmTint)
+                        .padding(.horizontal, 8.5)
+                        .padding(.vertical, 3.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(confirmTint.opacity(0.16))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .stroke(confirmTint.opacity(0.38), lineWidth: 1)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.black.opacity(0.32))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(PulsePalette.amber.opacity(0.32), lineWidth: 1)
+        )
     }
 
     private func diffToggleButton(action: @escaping () -> Void) -> some View {

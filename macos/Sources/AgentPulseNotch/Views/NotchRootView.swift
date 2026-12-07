@@ -25,6 +25,7 @@ public struct NotchRootView: View {
     private let metrics: NotchMetrics
     private let onToggleExpanded: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
     /// 缓存最近一次微展内容，确保 1.85s 到期收回的弹簧过程中底栏平滑上滑淡出而非首帧瞬时卸载。
     @State private var displayedPeek: PulseStore.CompletionPeekState?
@@ -72,12 +73,12 @@ public struct NotchRootView: View {
                 .allowsHitTesting(false)
 
             island(shape: shape, size: islandSize, expanded: expanded, peeking: peeking, peekSize: peekSize)
-                .animation(expanded ? expandSpring : collapseSpring, value: expanded)
-                .animation(peeking ? peekShowSpring : peekHideSpring, value: peeking)
+                .animation(reduceMotion ? nil : (expanded ? expandSpring : collapseSpring), value: expanded)
+                .animation(reduceMotion ? nil : (peeking ? peekShowSpring : peekHideSpring), value: peeking)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .animation(
-            (expanded && !store.isAnimatingExpansion)
+            (!reduceMotion && expanded && !store.isAnimatingExpansion)
                 ? .spring(response: 0.28, dampingFraction: 0.90)
                 : nil,
             value: expandedHeight
@@ -128,7 +129,7 @@ public struct NotchRootView: View {
 
             // 悬停微亮（仅折叠态/微展态，只局部作用在此高光层）
             shape.fill(Color.white.opacity(isHovered && !expanded ? 0.05 : 0))
-                .animation(.easeOut(duration: 0.14), value: isHovered)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isHovered)
 
             // 内容被水滴形状严密裁切，超出的部分（展开抽屉在折叠尺寸下）绝不外溢
             drawerContent(expanded: expanded, peeking: peeking, peekSize: peekSize)
@@ -164,8 +165,8 @@ public struct NotchRootView: View {
                 onCollapse: toggleExpanded
             )
             .frame(width: metrics.expandedSize.width, height: drawerHeight, alignment: .top)
-            .offset(y: expanded ? 0 : -14)
-            .scaleEffect(expanded ? 1 : 0.96, anchor: .top)
+            .offset(y: (expanded || reduceMotion) ? 0 : -14)
+            .scaleEffect((expanded || reduceMotion) ? 1 : 0.96, anchor: .top)
             .opacity(expanded ? 1 : 0)
             .allowsHitTesting(expanded)
 
@@ -190,7 +191,7 @@ public struct NotchRootView: View {
                     )
                     .frame(width: peekSize.width, height: NotchGeometry.completionPeekShelfHeight, alignment: .top)
                     .opacity(peeking ? 1 : 0)
-                    .offset(y: peeking ? 0 : -4)
+                    .offset(y: (peeking || reduceMotion) ? 0 : -4)
                     .allowsHitTesting(peeking)
                 }
             }

@@ -40,6 +40,17 @@ private struct DrawerHeaderHeightKey: PreferenceKey {
 /// 首帧尚未完成测量时的顶栏兜底高度。
 private let drawerHeaderHeightFallback: CGFloat = 36
 
+private struct VigilDrawerVisibleKey: EnvironmentKey {
+    static let defaultValue: Bool = true
+}
+
+extension EnvironmentValues {
+    var vigilDrawerVisible: Bool {
+        get { self[VigilDrawerVisibleKey.self] }
+        set { self[VigilDrawerVisibleKey.self] = newValue }
+    }
+}
+
 struct ExpandedDrawerView: View {
     let store: PulseStore
     let metrics: NotchMetrics
@@ -51,6 +62,7 @@ struct ExpandedDrawerView: View {
     /// 顶栏下方那条 0.75pt 分隔线。
     private static let headerHairlineHeight: CGFloat = 0.75
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var measuredContentHeight: CGFloat = 0
     @State private var measuredHeaderHeight: CGFloat = drawerHeaderHeightFallback
     @State private var heightReportTask: Task<Void, Never>?
@@ -81,17 +93,17 @@ struct ExpandedDrawerView: View {
                             step: step,
                             pointerEdge: .none,
                             onSkip: {
-                                withAnimation(.spring(response: 0.25, dampingFraction: 0.88)) {
+                                withAnimation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.88)) {
                                     store.dismissOnboardingGuide()
                                 }
                             },
                             onNext: {
-                                withAnimation(.spring(response: 0.25, dampingFraction: 0.88)) {
+                                withAnimation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.88)) {
                                     store.advanceOnboardingStep()
                                 }
                             }
                         )
-                        .transition(.opacity.combined(with: .move(edge: .top)))
+                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
                     }
 
                     // v0.9：交互请求永远置顶 —— 等待用户点头的事最急，不能被任务卡挤到折叠区。
@@ -132,9 +144,10 @@ struct ExpandedDrawerView: View {
         }
         .padding(.top, topInset)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .environment(\.vigilDrawerVisible, store.isExpanded)
         .overlay(alignment: .bottom) { toastLayer }
-        .animation(.spring(response: 0.28, dampingFraction: 0.9), value: store.toastMessage)
-        .animation(.spring(response: 0.28, dampingFraction: 0.88), value: store.activeOnboardingStep)
+        .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.9), value: store.toastMessage)
+        .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.88), value: store.activeOnboardingStep)
         .onAppear {
             consumePendingMulticaIssueFocus()
             triggerOnboardingIfNeeded()
@@ -232,11 +245,12 @@ struct ExpandedDrawerView: View {
         }
     }
 
-    /// 合并同一布局周期的高度回调；若正在展开/收起弹簧飞行途中则暂缓写入，等动画落稳后统一提交。
+    /// 合并同一布局周期的高度回调；仅在收起回弹途中冻结高度，
+    /// 展开态及展开动画期间实时刷新真实内容高度，避免短内容先按旧高度撑大再回缩。
     private func scheduleDesiredHeightReport() {
         heightReportTask?.cancel()
         heightReportTask = Task { @MainActor in
-            guard !store.isAnimatingExpansion else { return }
+            guard !(store.isAnimatingExpansion && !store.isExpanded) else { return }
             reportDesiredHeight()
         }
     }
@@ -660,7 +674,7 @@ struct ExpandedDrawerView: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 Button {
-                    withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                    withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.88)) {
                         showManualDaemonCommand.toggle()
                     }
                 } label: {
@@ -813,6 +827,8 @@ private struct MulticaRequirementStrip: View {
     let waves: [WorkWave]
     @Binding var selectedIssueId: String?
     let onOpenURL: (String) -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static func nonEmpty(_ raw: String?) -> String? {
         guard let raw else { return nil }
@@ -969,7 +985,7 @@ private struct MulticaRequirementStrip: View {
 
     private func allIssuesPill(isSelected: Bool) -> some View {
         Button {
-            withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+            withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.88)) {
                 selectedIssueId = nil
             }
         } label: {
@@ -1017,7 +1033,7 @@ private struct MulticaRequirementStrip: View {
         }()
 
         return Button {
-            withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+            withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.88)) {
                 selectedIssueId = (selectedIssueId == node.id) ? nil : node.id
             }
         } label: {

@@ -1,4 +1,4 @@
-import { normalizeErrorFingerprint } from './action-classifier.js';
+import { classifyAction, normalizeErrorFingerprint } from './action-classifier.js';
 import { isVerificationOutputFeature } from './code-change-analyzer.js';
 import type {
   Episode,
@@ -107,6 +107,21 @@ export function verifyAnnotation(
         ? undefined
         : turns.find((candidate) => candidate.id === annotation.targetTurnId);
     if (turn !== undefined) {
+      if (
+        turn.deliveryReceipt?.verdict === 'failing_exit' ||
+        turn.deliveryReceipt?.verdict === 'unverified_mutation'
+      ) {
+        return sameAnnotation(annotation, {
+          verificationStatus: 'rejected_hallucination',
+          rejectionReason: `轮次 ${turn.id} 当前交付状态为 ${turn.deliveryReceipt.verdict}，无法支撑 grounded_progress。`,
+        });
+      }
+      if (turn.evidenceLevel === 'failing_loop' || turn.evidenceLevel === 'unverified_mutation') {
+        return sameAnnotation(annotation, {
+          verificationStatus: 'rejected_hallucination',
+          rejectionReason: `轮次 ${turn.id} 当前实证等级为 ${turn.evidenceLevel}，无法支撑 grounded_progress。`,
+        });
+      }
       // Turn-level verdict: the loop may have been closed by a *later* episode of
       // the same turn, so judge the whole turn, not just the representative episode.
       const turnMutatedWithoutEvidence =
@@ -117,15 +132,42 @@ export function verifyAnnotation(
           rejectionReason: `轮次 ${turn.id} 有 ${turn.mutationCount} 次修改但零验证通过、零运行时探测，无法支撑 grounded_progress。`,
         });
       }
+      if (turn.verifyFailCount > 0 && turn.verifyPassCount === 0 && turn.probeCount === 0) {
+        return sameAnnotation(annotation, {
+          verificationStatus: 'rejected_hallucination',
+          rejectionReason: `轮次 ${turn.id} 校验失败且零验证通过，无法支撑 grounded_progress。`,
+        });
+      }
     } else {
       const episode = episodes.find((candidate) => candidate.id === annotation.targetEpisodeId);
       if (episode !== undefined) {
+        if (
+          episode.evidenceLevel === 'failing_loop' ||
+          episode.evidenceLevel === 'unverified_mutation'
+        ) {
+          return sameAnnotation(annotation, {
+            verificationStatus: 'rejected_hallucination',
+            rejectionReason: `Episode ${episode.id} 当前实证等级为 ${episode.evidenceLevel}，无法支撑 grounded_progress。`,
+          });
+        }
+        if (episode.ruleAlerts.some((alert) => alert.code === 'error_loop' && alert.resolved !== true)) {
+          return sameAnnotation(annotation, {
+            verificationStatus: 'rejected_hallucination',
+            rejectionReason: `Episode ${episode.id} 存在未解决的 error_loop，无法支撑 grounded_progress。`,
+          });
+        }
         const mutatedWithoutEvidence =
           episode.mutationCount > 0 && episode.verifyPassCount === 0 && episode.probeCount === 0;
         if (mutatedWithoutEvidence) {
           return sameAnnotation(annotation, {
             verificationStatus: 'rejected_hallucination',
             rejectionReason: `Episode ${episode.id} 有 ${episode.mutationCount} 次修改但零验证通过、零运行时探测，无法支撑 grounded_progress。`,
+          });
+        }
+        if (episode.verifyFailCount > 0 && episode.verifyPassCount === 0 && episode.probeCount === 0) {
+          return sameAnnotation(annotation, {
+            verificationStatus: 'rejected_hallucination',
+            rejectionReason: `Episode ${episode.id} 校验失败且零验证通过，无法支撑 grounded_progress。`,
           });
         }
       }
@@ -223,6 +265,62 @@ function isBenignSearchExit(tool: string, category: string | undefined, summary:
     return true;
   }
   if (/\*\*\s*build succeeded\s*\*\*/i.test(text) && !/\berror:/i.test(text)) {
+    return true;
+  }
+  return false;
+}
+
+function isShellExecToolName(tool: string): boolean {
+  const lowerTool = tool.trim().toLowerCase();
+  return (
+    lowerTool === 'bash' ||
+    lowerTool === 'run_command' ||
+    lowerTool === 'run_shell_command' ||
+    lowerTool === 'shell' ||
+    lowerTool === 'exec_command' ||
+    lowerTool === 'mcp_agy-fast_fast_run_checks' ||
+    lowerTool === 'mcp_agy_fast_fast_run_checks'
+  );
+}
+
+const HARD_SECURITY_DENIAL_PATTERN =
+  /(?:\brm\s+-[a-zA-Z]*r[a-zA-Z]*f|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r|\bgit\s+push\b|\bsudo\b|\b(?:safety|security)\s+policy\b|\bpolicy\s+(?:hard[-_\s]?deny|violation|forbidden|block(?:ed)?)\b|\bhard[-_\s]?deny\b|\bdangerous\s+command\b|\b(?:forbidden|prohibited|unauthorized|secret\s+access)\b|\b(?:secret|credential|private[_\s-]?key|api[_\s-]?key|id_rsa)\b|(?:^|[\s/'"])\.(?:ssh|env)(?:$|[\s/'".]))/i;
+
+/**
+ * Identify benign third-party pre-tool hook soft blocks (e.g. read quota guards
+ * or confirmation prompts) so they do not falsely trigger `error_loop`, while
+ * preserving hard security denials on high-risk commands.
+ */
+export function isBenignPluginPreToolHookBlock(
+  errorSummary: string | undefined,
+  category?: string,
+  tool?: string,
+): boolean {
+  const text = (errorSummary ?? '').trim();
+  if (text.length === 0) {
+    return false;
+  }
+  const hasPreToolHookDenial = /(?:tool call denied|blocked|denied) by pre-tool hook/i.test(text);
+  if (!hasPreToolHookDenial) {
+    return false;
+  }
+  if (HARD_SECURITY_DENIAL_PATTERN.test(text)) {
+    return false;
+  }
+  const lowerCategory = category?.trim().toLowerCase();
+  if (lowerCategory === 'read') {
+    return true;
+  }
+  if (lowerCategory === 'inspect' && tool !== undefined && !isShellExecToolName(tool)) {
+    return true;
+  }
+  if (/\b(?:read quota guard|quota guard|billion[-_\s]?context)\b/i.test(text)) {
+    return true;
+  }
+  if (/\bre-call\b/i.test(text) && /\bonce more\b/i.test(text)) {
+    return true;
+  }
+  if (/\b(?:if full read is strictly required|read targeted|use this outline)\b/i.test(text)) {
     return true;
   }
   return false;
@@ -556,41 +654,68 @@ export class AnomalyEngine {
   ): AlertDraft[] {
     const limit = this.thresholds.errorLoopAlert;
     const peaks = new Map<string, { metric: number; factIds: string[]; detectedAt: number }>();
-    const callInfo = new Map<string, { category: string; tool: string }>();
+    const callInfo = new Map<string, { category: string; tool: string; command?: string }>();
     for (const fact of facts) {
       if (fact.kind === 'action_started') {
-        callInfo.set(fact.callId, { category: fact.category, tool: fact.tool });
+        callInfo.set(fact.callId, {
+          category: fact.category,
+          tool: fact.tool,
+          ...(fact.command === undefined ? {} : { command: fact.command }),
+        });
       }
     }
 
     let lastFingerprint: string | undefined;
     let lastErrorTool: string | undefined;
+    let lastErrorCategory: string | undefined;
+    let lastErrorWasShellOrVerify = false;
     let count = 0;
     let group: string[] = [];
 
     for (const fact of facts) {
+      if (fact.kind === 'user_prompt' || fact.kind === 'compaction') {
+        lastFingerprint = undefined;
+        lastErrorTool = undefined;
+        lastErrorCategory = undefined;
+        lastErrorWasShellOrVerify = false;
+        count = 0;
+        group = [];
+        continue;
+      }
       if (fact.kind !== 'action_finished') {
         continue;
       }
       const info = callInfo.get(fact.callId);
       if (!fact.isError) {
-        // Only reset the loop when a verification/probe or the same failing shell tool succeeds;
-        // intermediate read/edit steps are part of a retry cycle and must not mask an error loop.
-        const lowerTool = fact.tool.trim().toLowerCase();
-        const isShellExecTool =
-          lowerTool === 'bash' ||
-          lowerTool === 'run_command' ||
-          lowerTool === 'run_shell_command' ||
-          lowerTool === 'shell' ||
-          lowerTool === 'exec_command' ||
-          lowerTool === 'mcp_agy_fast_fast_run_checks';
+        // Reset when a non-read-only verify/probe succeeds, when a meaningful same-category
+        // shell command succeeds, or when a non-shell/non-verify tool succeeds after its own error;
+        // read-only shell commands (ls/cat/git status/rg/find/etc.) never clear build/test loops.
+        const isReadOnlyShell =
+          isShellExecToolName(fact.tool) &&
+          (info?.category === 'inspect' ||
+            (info?.command !== undefined &&
+              classifyAction('bash', { command: info.command }) === 'inspect'));
+        const sameCategory =
+          info?.category !== undefined &&
+          lastErrorCategory !== undefined &&
+          info.category === lastErrorCategory;
         const resetsLoop =
-          info?.category === 'verify' ||
-          info?.category === 'probe' ||
-          (lastErrorTool !== undefined && fact.tool === lastErrorTool && isShellExecTool);
+          (!isReadOnlyShell && (info?.category === 'verify' || info?.category === 'probe')) ||
+          (lastErrorTool !== undefined &&
+            (!lastErrorWasShellOrVerify
+              ? fact.tool === lastErrorTool
+              : isShellExecToolName(fact.tool) &&
+                (lastErrorCategory === 'inspect'
+                  ? sameCategory && fact.tool === lastErrorTool
+                  : !isReadOnlyShell &&
+                    (sameCategory ||
+                      lastErrorCategory === 'other' ||
+                      info?.category === 'other'))));
         if (resetsLoop) {
           lastFingerprint = undefined;
           lastErrorTool = undefined;
+          lastErrorCategory = undefined;
+          lastErrorWasShellOrVerify = false;
           count = 0;
           group = [];
         }
@@ -599,17 +724,34 @@ export class AnomalyEngine {
       if (isBenignSearchExit(fact.tool, info?.category, fact.errorSummary)) {
         continue;
       }
+      if (isBenignPluginPreToolHookBlock(fact.errorSummary, info?.category, fact.tool)) {
+        continue;
+      }
       const rawFingerprint =
         fact.errorFingerprint !== undefined && fact.errorFingerprint.length > 0
           ? fact.errorFingerprint
           : normalizeErrorFingerprint(fact.errorSummary ?? '');
-      const fingerprint = rawFingerprint.length > 0 ? rawFingerprint : 'unknown';
+      const baseFingerprint = rawFingerprint.length > 0 ? rawFingerprint : 'unknown';
+      const isGenericFingerprint =
+        baseFingerprint === 'unknown' ||
+        /^(?:command )?exited with code <n>$/.test(baseFingerprint) ||
+        /^exit code <n>$/.test(baseFingerprint);
+      const fingerprint =
+        isGenericFingerprint && info?.command !== undefined && info.command.trim().length > 0
+          ? `${baseFingerprint}::${info.tool}::${info.command.trim().slice(0, 80)}`
+          : baseFingerprint;
+      const errorIsShellOrVerify = isShellExecToolName(fact.tool) || info?.category === 'verify';
       if (fingerprint !== lastFingerprint) {
         lastFingerprint = fingerprint;
         lastErrorTool = fact.tool;
+        lastErrorCategory = info?.category;
+        lastErrorWasShellOrVerify = errorIsShellOrVerify;
         count = 1;
         group = [fact.id];
       } else {
+        lastErrorTool = fact.tool;
+        lastErrorCategory = info?.category;
+        lastErrorWasShellOrVerify = errorIsShellOrVerify;
         count += 1;
         group.push(fact.id);
       }

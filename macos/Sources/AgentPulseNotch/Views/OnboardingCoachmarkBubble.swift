@@ -125,11 +125,38 @@ struct OnboardingCoachmarkBubble: View {
             : "下一步 (\(step.stepNumber)/\(step.totalSteps))"
     }
 
+    private var displayIcon: String {
+        switch step {
+        case .mascotNarrate: return "sparkles"
+        case .jumpToHost: return "arrow.up.right"
+        case .keyboardShortcuts: return "bell.badge"
+        }
+    }
+
+    private var displayTitle: String {
+        switch step {
+        case .mascotNarrate: return "戳 3D 手办触发 AI 解读"
+        case .jumpToHost: return "点状态行 ↗ 回原窗口"
+        case .keyboardShortcuts: return "跨应用提醒与门禁直批"
+        }
+    }
+
+    private var displayMessage: String {
+        switch step {
+        case .mascotNarrate:
+            return "任务结束后点击 3D 手办，按需生成实质改动与关键取舍的中文交付解读。"
+        case .jumpToHost:
+            return "状态耗时末尾的 ↗ 平时保持极简，悬停显「回窗口」，轻点精准切回对应终端或 IDE。"
+        case .keyboardShortcuts:
+            return "悬停或点击灵动岛展开控制台；待确认审批或卡住时自动弹出提醒，支持直批 Hook 门禁或回原窗口。"
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             // 标题行：图标 + 粗体短标题 + 步骤进度点
             HStack(alignment: .center, spacing: 6) {
-                Image(systemName: step.icon)
+                Image(systemName: displayIcon)
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(PulsePalette.sky)
                     .frame(width: 18, height: 18)
@@ -138,7 +165,7 @@ struct OnboardingCoachmarkBubble: View {
                             .fill(PulsePalette.sky.opacity(0.16))
                     )
 
-                Text(step.title)
+                Text(displayTitle)
                     .font(.system(size: 11.5, weight: .bold))
                     .foregroundStyle(PulsePalette.primaryText)
                     .lineLimit(1)
@@ -158,15 +185,11 @@ struct OnboardingCoachmarkBubble: View {
                 }
             }
 
-            if step == .keyboardShortcuts {
-                shortcutKeycapRow
-            }
-
-            Text(step.message)
+            Text(displayMessage)
                 .font(.system(size: 10.5, weight: .regular))
                 .foregroundStyle(PulsePalette.bodyText)
                 .lineSpacing(2)
-                .lineLimit(2)
+                .lineLimit(3)
                 .fixedSize(horizontal: false, vertical: true)
 
             // 底部动作栏：左跳过 + 右主色胶囊
@@ -245,29 +268,4 @@ struct OnboardingCoachmarkBubble: View {
         }
     }
 
-    private var shortcutKeycapRow: some View {
-        HStack(spacing: 6) {
-            shortcutPill(keys: "⌘⇧V", label: "呼出/收起")
-            shortcutPill(keys: "⌘⇧A / D", label: "批准/拒绝")
-            shortcutPill(keys: "⌘⇧J", label: "回窗口")
-            Spacer(minLength: 0)
-        }
-    }
-
-    private func shortcutPill(keys: String, label: String) -> some View {
-        HStack(spacing: 4) {
-            Text(keys)
-                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                .foregroundStyle(PulsePalette.sky)
-                .padding(.horizontal, 5)
-                .padding(.vertical, 2)
-                .background(
-                    RoundedRectangle(cornerRadius: 4.5, style: .continuous)
-                        .fill(PulsePalette.sky.opacity(0.14))
-                )
-            Text(label)
-                .font(.system(size: 9.5, weight: .medium))
-                .foregroundStyle(PulsePalette.secondaryText)
-        }
-    }
 }

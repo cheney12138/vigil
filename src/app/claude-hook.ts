@@ -25,10 +25,17 @@ import {
 } from '@agentpulse/policy';
 
 import { defaultSocketPath } from '../adapters/ipc/index.js';
+import {
+  consumeHeadlessSteeringSync,
+  isHeadlessGitGuardEnabledSync,
+  isHeadlessRuntimeProcess,
+  peekHeadlessSteeringSync,
+} from '../adapters/headless-steering/fs-steering-store.js';
 import { buildPrivateProjectHandbookHintSync } from '../adapters/managed-artifacts/fs-handbook-store.js';
 import { loadMergedPolicySync } from '../adapters/policy/fs-policy-loader.js';
 import { recordPolicyHitBestEffort } from '../adapters/smartflow/policy-hit-recorder.js';
 import { FileTraceRecorder } from '../adapters/trace-recorder/index.js';
+import { matchHeadlessGitWriteGuard } from '../domain/headless-control.js';
 import type {
   BeaconEvent,
   BeaconEventKind,
@@ -61,7 +68,8 @@ import {
 export const CLAUDE_CODE_AGENT_TYPE = 'claude-code';
 export const BEACON_TIMEOUT_MS = 250;
 export const HINT_BEACON_TIMEOUT_MS = 150;
-export const CLAUDE_PERMISSION_TIMEOUT_MS = 600_000;
+/** 9 分钟交互等待上限，较宿主 600s 硬杀留出 60s 安全余量以便优雅收口并补发 ui_prompt_end。 */
+export const CLAUDE_PERMISSION_TIMEOUT_MS = 540_000;
 
 const CLAUDE_MUTATING_FILE_TOOLS: ReadonlySet<string> = new Set([
   'edit',
@@ -652,6 +660,9 @@ export interface ClaudeHookDeps {
   readonly homeDir?: string;
   readonly vigilRoot?: string;
   readonly policyDbPath?: string;
+  readonly steeringDir?: string;
+  readonly guardConfigPath?: string;
+  readonly env?: NodeJS.ProcessEnv;
 }
 
 export interface ClaudeHookResult {
@@ -1065,14 +1076,14 @@ export async function handleClaudeCompatibleHook(
     return {};
   }
 
-  // 1) 普通非阻塞生命周期事件（含 PreToolUse 的 tool_start）
+  // 1) 普通非阻塞生命周期事件（PreToolUse 的 tool_start 延迟到确定放行后再发送，避免本地拦截留下幽灵 executing_tool）
   //    仅对「写文件工具 PreToolUse」与「PostToolUseFailure」两个窄门查询可选软提醒，零污染 prompt cache。
   const mappedKind = CLAUDE_BEACON_EVENT_MAP[hookEventName];
   let runtimeHint: RuntimeGuardrailHint | undefined;
-  if (mappedKind !== undefined) {
+  if (mappedKind !== undefined && hookEventName !== 'PreToolUse') {
     const nowMs = nowFn();
     if (guardKey !== undefined) {
-      if (hookEventName === 'PreToolUse' || hookEventName === 'UserPromptSubmit') {
+      if (hookEventName === 'UserPromptSubmit') {
         recentSettledActivityAt.delete(guardKey);
       } else if (
         hookEventName === 'PostToolUse' ||
@@ -1092,14 +1103,8 @@ export async function handleClaudeCompatibleHook(
       nowMs,
       terminal,
     );
-    const isMutatingPreToolGate =
-      hookEventName === 'PreToolUse' &&
-      fileGuardResult?.decision !== 'deny' &&
-      (isClaudeMutatingFileTool(toolName) || isFileMutationToolName(toolName)) &&
-      beaconEvent.targetPath !== undefined &&
-      beaconEvent.targetPath.length > 0;
     const isFailureGate = hookEventName === 'PostToolUseFailure';
-    if (isMutatingPreToolGate || isFailureGate) {
+    if (isFailureGate) {
       runtimeHint = await sendHintedBeacon(beaconEvent);
     } else {
       await sendBeacon(beaconEvent);
@@ -1149,6 +1154,11 @@ export async function handleClaudeCompatibleHook(
         const request: InteractionRequest = {
           requestId: randomUUID(),
           kind: 'question',
+          origin: 'host_native_prompt',
+          transport: 'protocol_hook',
+          presentationMode: extracted.questions.some((q) => q.isMultiSelect)
+            ? 'multi_select'
+            : 'single_select',
           agentType: profile.agentType,
           sessionId,
           cwd,
@@ -1215,11 +1225,15 @@ export async function handleClaudeCompatibleHook(
       }
 
       const effectiveToolName = toolName || 'tool';
+      const isExitPlanTool = effectiveToolName.trim().toLowerCase().replace(/_/g, '') === 'exitplanmode';
       const summary = summarizeToolInput(effectiveToolName, toolInput);
       const createdAt = nowFn();
       const request: InteractionRequest = {
         requestId: randomUUID(),
         kind: 'permission',
+        origin: 'host_native_prompt',
+        transport: 'protocol_hook',
+        presentationMode: isExitPlanTool ? 'plan_review' : 'host_permission',
         agentType: profile.agentType,
         sessionId,
         cwd,
@@ -1239,24 +1253,33 @@ export async function handleClaudeCompatibleHook(
       interactionResponse = response;
 
       if (response.action === 'always_allow') {
-        const rule = effectiveToolName.startsWith('mcp__')
-          ? { toolName: effectiveToolName }
-          : { toolName: effectiveToolName, ruleContent: '*' };
+        if (effectiveToolName.startsWith('mcp__')) {
+          return {
+            stdoutJson: {
+              hookSpecificOutput: {
+                hookEventName: 'PermissionRequest',
+                decision: {
+                  behavior: 'allow',
+                  updatedPermissions: [
+                    {
+                      type: 'addRules',
+                      rules: [{ toolName: effectiveToolName }],
+                      behavior: 'allow',
+                      destination: 'session',
+                    },
+                  ],
+                },
+              },
+            },
+          };
+        }
+        // 安全铁律：绝不向 Claude Code 下发 `Bash(*)` 或任何裸 `'*'` 通配符规则；
+        // 省略 updatedPermissions，由 Daemon InteractionBroker 持有唯一且可撤销的窄化会话白名单。
         return {
           stdoutJson: {
             hookSpecificOutput: {
               hookEventName: 'PermissionRequest',
-              decision: {
-                behavior: 'allow',
-                updatedPermissions: [
-                  {
-                    type: 'addRules',
-                    rules: [rule],
-                    behavior: 'allow',
-                    destination: 'session',
-                  },
-                ],
-              },
+              decision: { behavior: 'allow' },
             },
           },
         };
@@ -1297,33 +1320,359 @@ export async function handleClaudeCompatibleHook(
     }
   }
 
-  // 3) PreToolUse：文件写入工具命中 codeRules（protectPath / forbidPattern）时物理拦截或提醒
-  if (hookEventName === 'PreToolUse' && fileGuardResult !== undefined) {
-    if (fileGuardResult.decision === 'deny') {
-      const primaryViolation = fileGuardResult.violations[0];
+  // 3) Phase 5 (严格仅限无窗托管会话): S4 纠偏指令处理
+  //    - hard_brake 优先拦截；
+  //    - soft_inject 仅在确认不被本地红线/交互拒绝时再消费，避免被 deny 吞掉。
+  const isHeadlessSession =
+    hookEventName === 'PreToolUse' &&
+    isHeadlessRuntimeProcess(cwd, deps.env ?? process.env);
+  const steeringDir =
+    deps.steeringDir ??
+    (deps.homeDir !== undefined ? join(deps.homeDir, '.agentpulse', 'steering') : undefined);
+  const consumePreToolSteering = () =>
+    consumeHeadlessSteeringSync(cwd, {
+      sessionId,
+      nowMs: nowFn(),
+      ...(steeringDir === undefined ? {} : { steeringDir }),
+    });
+  let preToolStartEmitted = false;
+  const emitPreToolStart = async (): Promise<void> => {
+    if (preToolStartEmitted || hookEventName !== 'PreToolUse') return;
+    preToolStartEmitted = true;
+    const nowMs = nowFn();
+    if (guardKey !== undefined) {
+      recentSettledActivityAt.delete(guardKey);
+    }
+    const beaconEvent = buildClaudeBeaconEvent(
+      profile.agentType,
+      'tool_start',
+      root,
+      toolInput,
+      nowMs,
+      terminal,
+    );
+    const isMutatingPreToolGate =
+      fileGuardResult?.decision !== 'deny' &&
+      (isClaudeMutatingFileTool(toolName) || isFileMutationToolName(toolName)) &&
+      beaconEvent.targetPath !== undefined &&
+      beaconEvent.targetPath.length > 0;
+    if (isMutatingPreToolGate) {
+      runtimeHint = await sendHintedBeacon(beaconEvent);
+    } else {
+      await sendBeacon(beaconEvent);
+    }
+  };
+  const buildHardBrakeDenyResult = (formattedHookMessage: string): ClaudeHookResult => {
+    recordClaudeDecision(deps, {
+      agentType: profile.agentType,
+      action: 'deny',
+      ruleId: 'headless_hard_brake',
+      reason: formattedHookMessage,
+      command: toolName || 'tool',
+      cwd,
+    });
+    return {
+      stdoutJson: {
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: formattedHookMessage,
+        },
+      },
+    };
+  };
+
+  let softSteeringContext: string | undefined;
+  if (isHeadlessSession) {
+    const peekedSteering = peekHeadlessSteeringSync(cwd, {
+      nowMs: nowFn(),
+      ...(steeringDir === undefined ? {} : { steeringDir }),
+    });
+    if (peekedSteering?.mode === 'hard_brake') {
+      const steeringDirective = consumePreToolSteering();
+      if (steeringDirective?.mode === 'hard_brake') {
+        return buildHardBrakeDenyResult(steeringDirective.formattedHookMessage);
+      }
+    }
+  }
+
+  // 3b) PreToolUse：文件写入工具命中 codeRules（protectPath / forbidPattern）时物理拦截（warn 留待确认不拦截后再合并发送）
+  if (hookEventName === 'PreToolUse' && fileGuardResult?.decision === 'deny') {
+    const primaryViolation = fileGuardResult.violations[0];
+    recordClaudeDecision(deps, {
+      agentType: profile.agentType,
+      action: 'deny',
+      ruleId: primaryViolation?.ruleId ?? 'code-rule',
+      reason: fileGuardResult.reason ?? primaryViolation?.reason ?? '命中代码红线拦截',
+      command: primaryViolation?.filePath ?? toolName,
+      cwd,
+    });
+    return {
+      stdoutJson: {
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: fileGuardResult.reason,
+        },
+      },
+    };
+  }
+
+  // 4) PreToolUse：Shell 工具命中 .agentpulse/rules.json 显式 commandGuards 或无窗 P7 防乱推/提交门禁时拦截
+  if (hookEventName === 'PreToolUse' && isClaudeShellTool(toolName)) {
+    const command = pickString(toolInput, ['command', 'cmd', 'script', 'shell_command']);
+    const policy =
+      command === undefined
+        ? undefined
+        : (deps.policy ??
+            loadMergedPolicySync(cwd, deps.globalPolicyPath, {
+              ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
+              ...(deps.vigilRoot === undefined ? {} : { vigilRoot: deps.vigilRoot }),
+            }));
+    const guardHit =
+      command !== undefined && policy !== undefined
+        ? evaluateCommandGuards(command, policy)
+        : undefined;
+    const headlessGitMatch =
+      command !== undefined &&
+      guardHit === undefined &&
+      isHeadlessSession &&
+      isHeadlessGitGuardEnabledSync(deps.homeDir, deps.guardConfigPath)
+        ? matchHeadlessGitWriteGuard(command)
+        : undefined;
+
+    if (command !== undefined && (guardHit !== undefined || headlessGitMatch !== undefined)) {
+      if (guardHit !== undefined && guardHit.rule.action === 'deny') {
+        recordClaudeDecision(deps, {
+          agentType: profile.agentType,
+          action: 'deny',
+          ruleId: guardHit.rule.id,
+          reason: guardHit.rule.reason,
+          command,
+          cwd,
+        });
+        recordPolicyHitBestEffort(
+          {
+            agent: profile.agentType,
+            ...(cwd ? { projectKey: basename(cwd) } : {}),
+            ruleId: guardHit.rule.id,
+            ruleKind: 'command_guard',
+            decision: 'deny',
+            toolName: toolName || 'Bash',
+            target: command,
+            ...(guardHit.rule.assetId !== undefined ? { assetId: guardHit.rule.assetId } : {}),
+          },
+          deps.policyDbPath,
+        );
+        return {
+          stdoutJson: {
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'deny',
+              permissionDecisionReason: `【仓库红线拦截 · ${guardHit.rule.id}】${guardHit.rule.reason}`,
+            },
+          },
+        };
+      }
+
+      const gateRuleLabel = guardHit !== undefined ? guardHit.rule.id : '无窗防乱推护栏';
+      const reason =
+        guardHit !== undefined
+          ? `【仓库门禁 · ${guardHit.rule.id}】${guardHit.rule.reason}`
+          : headlessGitMatch!.reason;
+      const createdAt = nowFn();
+      const request: InteractionRequest = {
+        requestId: randomUUID(),
+        kind: 'permission',
+        origin: 'vigil_policy_hook',
+        transport: 'protocol_hook',
+        presentationMode: 'policy_gate',
+        policyRuleLabel: gateRuleLabel,
+        agentType: profile.agentType,
+        sessionId,
+        cwd,
+        projectName,
+        toolName: toolName || 'Bash',
+        createdAt,
+        expiresAt: createdAt + CLAUDE_PERMISSION_TIMEOUT_MS,
+        ...(toolUseId === undefined ? {} : { toolUseId }),
+        ...(agentId === undefined ? {} : { agentId }),
+        ...(terminal === undefined ? {} : { terminal }),
+        command,
+        reason,
+      };
+
+      beginInteractionGuard(guardKey);
+      let response: InteractionResponse | undefined;
+      try {
+        response = await requestInteraction(request, CLAUDE_PERMISSION_TIMEOUT_MS).catch(
+          (): InteractionResponse => ({ requestId: request.requestId, action: 'fallback_native' }),
+        );
+      } finally {
+        endInteractionGuard(guardKey, response, nowFn(), deps);
+      }
+
+      if (response.action === 'deny') {
+        const denyReason = response.reason?.trim() || '用户在 Vigil 灵动岛拒绝了该命令执行';
+        recordClaudeDecision(deps, {
+          agentType: profile.agentType,
+          action: 'deny',
+          ruleId: gateRuleLabel,
+          reason: denyReason,
+          command,
+          cwd,
+        });
+        if (guardHit !== undefined) {
+          recordPolicyHitBestEffort(
+            {
+              agent: profile.agentType,
+              ...(cwd ? { projectKey: basename(cwd) } : {}),
+              ruleId: guardHit.rule.id,
+              ruleKind: 'command_guard',
+              decision: 'deny',
+              toolName: toolName || 'Bash',
+              target: command,
+              ...(guardHit.rule.assetId !== undefined ? { assetId: guardHit.rule.assetId } : {}),
+            },
+            deps.policyDbPath,
+          );
+        }
+        return {
+          stdoutJson: {
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'deny',
+              permissionDecisionReason: denyReason,
+            },
+          },
+        };
+      }
+
+      if (isHeadlessSession) {
+        const steeringDirective = consumePreToolSteering();
+        if (steeringDirective !== undefined) {
+          if (steeringDirective.mode === 'hard_brake') {
+            return buildHardBrakeDenyResult(steeringDirective.formattedHookMessage);
+          }
+          softSteeringContext = steeringDirective.formattedHookMessage;
+        }
+      }
+
+      await emitPreToolStart();
+
+      if (response.action === 'always_allow') {
+        if (guardHit !== undefined) {
+          recordPolicyHitBestEffort(
+            {
+              agent: profile.agentType,
+              ...(cwd ? { projectKey: basename(cwd) } : {}),
+              ruleId: guardHit.rule.id,
+              ruleKind: 'command_guard',
+              decision: 'allow',
+              toolName: toolName || 'Bash',
+              target: command,
+              ...(guardHit.rule.assetId !== undefined ? { assetId: guardHit.rule.assetId } : {}),
+            },
+            deps.policyDbPath,
+          );
+        }
+        const allowContext = [
+          softSteeringContext,
+          `用户已在 Vigil 灵动岛选择本次会话永久放行（always_allow）：${gateRuleLabel}`,
+        ]
+          .filter((part): part is string => part !== undefined && part.length > 0)
+          .join('\n');
+        return {
+          stdoutJson: {
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'allow',
+              additionalContext: allowContext,
+            },
+          },
+        };
+      }
+
+      if (response.action === 'allow') {
+        if (guardHit !== undefined) {
+          recordPolicyHitBestEffort(
+            {
+              agent: profile.agentType,
+              ...(cwd ? { projectKey: basename(cwd) } : {}),
+              ruleId: guardHit.rule.id,
+              ruleKind: 'command_guard',
+              decision: 'allow',
+              toolName: toolName || 'Bash',
+              target: command,
+              ...(guardHit.rule.assetId !== undefined ? { assetId: guardHit.rule.assetId } : {}),
+            },
+            deps.policyDbPath,
+          );
+        }
+        return {
+          stdoutJson: {
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'allow',
+              ...(softSteeringContext === undefined ? {} : { additionalContext: softSteeringContext }),
+            },
+          },
+        };
+      }
+
       recordClaudeDecision(deps, {
         agentType: profile.agentType,
-        action: 'deny',
-        ruleId: primaryViolation?.ruleId ?? 'code-rule',
-        reason: fileGuardResult.reason ?? primaryViolation?.reason ?? '命中代码红线拦截',
-        command: primaryViolation?.filePath ?? toolName,
+        action: 'confirm',
+        ruleId: gateRuleLabel,
+        reason,
+        command,
         cwd,
       });
-      return {
-        stdoutJson: {
-          hookSpecificOutput: {
-            hookEventName: 'PreToolUse',
-            permissionDecision: 'deny',
-            permissionDecisionReason: fileGuardResult.reason,
+      if (guardHit !== undefined) {
+        recordPolicyHitBestEffort(
+          {
+            agent: profile.agentType,
+            ...(cwd ? { projectKey: basename(cwd) } : {}),
+            ruleId: guardHit.rule.id,
+            ruleKind: 'command_guard',
+            decision: 'confirm',
+            toolName: toolName || 'Bash',
+            target: command,
+            ...(guardHit.rule.assetId !== undefined ? { assetId: guardHit.rule.assetId } : {}),
           },
-        },
-      };
+          deps.policyDbPath,
+        );
+      }
+      return softSteeringContext !== undefined
+        ? {
+            stdoutJson: {
+              hookSpecificOutput: {
+                hookEventName: 'PreToolUse',
+                additionalContext: softSteeringContext,
+              },
+            },
+          }
+        : {};
     }
-    if (fileGuardResult.decision === 'warn' && fileGuardResult.additionalContext !== undefined) {
-      const combinedContext =
-        runtimeHint !== undefined
-          ? `${fileGuardResult.additionalContext}\n${runtimeHint.message}`
-          : fileGuardResult.additionalContext;
+  }
+
+  if (hookEventName === 'PreToolUse') {
+    if (isHeadlessSession) {
+      const steeringDirective = consumePreToolSteering();
+      if (steeringDirective !== undefined) {
+        if (steeringDirective.mode === 'hard_brake') {
+          return buildHardBrakeDenyResult(steeringDirective.formattedHookMessage);
+        }
+        softSteeringContext = steeringDirective.formattedHookMessage;
+      }
+    }
+
+    await emitPreToolStart();
+
+    if (fileGuardResult?.decision === 'warn' && fileGuardResult.additionalContext !== undefined) {
+      const combinedContext = [softSteeringContext, fileGuardResult.additionalContext, runtimeHint?.message]
+        .filter((part): part is string => part !== undefined && part.length > 0)
+        .join('\n');
       return {
         stdoutJson: {
           hookSpecificOutput: {
@@ -1333,205 +1682,36 @@ export async function handleClaudeCompatibleHook(
         },
       };
     }
-  }
 
-  // 4) PreToolUse：Shell 工具命中 .agentpulse/rules.json 显式 commandGuards 时拦截
-  if (hookEventName === 'PreToolUse' && isClaudeShellTool(toolName)) {
-    const command = pickString(toolInput, ['command', 'cmd', 'script', 'shell_command']);
-    if (command === undefined) return {};
-
-    const policy =
-      deps.policy ??
-      loadMergedPolicySync(cwd, deps.globalPolicyPath, {
-        ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
-        ...(deps.vigilRoot === undefined ? {} : { vigilRoot: deps.vigilRoot }),
-      });
-    const guardHit = evaluateCommandGuards(command, policy);
-
-    if (guardHit === undefined) return {};
-
-    if (guardHit.rule.action === 'deny') {
-      recordClaudeDecision(deps, {
-        agentType: profile.agentType,
-        action: 'deny',
-        ruleId: guardHit.rule.id,
-        reason: guardHit.rule.reason,
-        command,
-        cwd,
-      });
-      recordPolicyHitBestEffort(
-        {
-          agent: profile.agentType,
-          ...(cwd ? { projectKey: basename(cwd) } : {}),
-          ruleId: guardHit.rule.id,
-          ruleKind: 'command_guard',
-          decision: 'deny',
-          toolName: toolName || 'Bash',
-          target: command,
-          ...(guardHit.rule.assetId !== undefined ? { assetId: guardHit.rule.assetId } : {}),
-        },
-        deps.policyDbPath,
-      );
+    if (
+      runtimeHint !== undefined &&
+      (isClaudeMutatingFileTool(toolName) || isFileMutationToolName(toolName))
+    ) {
+      const combinedContext = [softSteeringContext, runtimeHint.message]
+        .filter((part): part is string => part !== undefined && part.length > 0)
+        .join('\n');
       return {
         stdoutJson: {
           hookSpecificOutput: {
             hookEventName: 'PreToolUse',
-            permissionDecision: 'deny',
-            permissionDecisionReason: `【仓库红线拦截 · ${guardHit.rule.id}】${guardHit.rule.reason}`,
+            additionalContext: combinedContext,
           },
         },
       };
     }
 
-    const reason = `【仓库门禁 · ${guardHit.rule.id}】${guardHit.rule.reason}`;
-    const createdAt = nowFn();
-    const request: InteractionRequest = {
-      requestId: randomUUID(),
-      kind: 'permission',
-      agentType: profile.agentType,
-      sessionId,
-      cwd,
-      projectName,
-      toolName: toolName || 'Bash',
-      createdAt,
-      expiresAt: createdAt + CLAUDE_PERMISSION_TIMEOUT_MS,
-      ...(toolUseId === undefined ? {} : { toolUseId }),
-      ...(agentId === undefined ? {} : { agentId }),
-      ...(terminal === undefined ? {} : { terminal }),
-      command,
-      reason,
-    };
-
-    beginInteractionGuard(guardKey);
-    let response: InteractionResponse | undefined;
-    try {
-      response = await requestInteraction(request, CLAUDE_PERMISSION_TIMEOUT_MS).catch(
-        (): InteractionResponse => ({ requestId: request.requestId, action: 'fallback_native' }),
-      );
-    } finally {
-      endInteractionGuard(guardKey, response, nowFn(), deps);
-    }
-
-    if (response.action === 'always_allow') {
-      recordPolicyHitBestEffort(
-        {
-          agent: profile.agentType,
-          ...(cwd ? { projectKey: basename(cwd) } : {}),
-          ruleId: guardHit.rule.id,
-          ruleKind: 'command_guard',
-          decision: 'allow',
-          toolName: toolName || 'Bash',
-          target: command,
-          ...(guardHit.rule.assetId !== undefined ? { assetId: guardHit.rule.assetId } : {}),
-        },
-        deps.policyDbPath,
-      );
+    if (softSteeringContext !== undefined) {
       return {
         stdoutJson: {
           hookSpecificOutput: {
             hookEventName: 'PreToolUse',
-            permissionDecision: 'allow',
-            additionalContext: `用户已在 Vigil 灵动岛选择本次会话永久放行（always_allow）：${guardHit.rule.id}`,
+            additionalContext: softSteeringContext,
           },
         },
       };
     }
 
-    if (response.action === 'allow') {
-      recordPolicyHitBestEffort(
-        {
-          agent: profile.agentType,
-          ...(cwd ? { projectKey: basename(cwd) } : {}),
-          ruleId: guardHit.rule.id,
-          ruleKind: 'command_guard',
-          decision: 'allow',
-          toolName: toolName || 'Bash',
-          target: command,
-          ...(guardHit.rule.assetId !== undefined ? { assetId: guardHit.rule.assetId } : {}),
-        },
-        deps.policyDbPath,
-      );
-      return {
-        stdoutJson: {
-          hookSpecificOutput: {
-            hookEventName: 'PreToolUse',
-            permissionDecision: 'allow',
-          },
-        },
-      };
-    }
-
-    if (response.action === 'deny') {
-      const denyReason = response.reason?.trim() || '用户在 Vigil 灵动岛拒绝了该命令执行';
-      recordClaudeDecision(deps, {
-        agentType: profile.agentType,
-        action: 'deny',
-        ruleId: guardHit.rule.id,
-        reason: denyReason,
-        command,
-        cwd,
-      });
-      recordPolicyHitBestEffort(
-        {
-          agent: profile.agentType,
-          ...(cwd ? { projectKey: basename(cwd) } : {}),
-          ruleId: guardHit.rule.id,
-          ruleKind: 'command_guard',
-          decision: 'deny',
-          toolName: toolName || 'Bash',
-          target: command,
-          ...(guardHit.rule.assetId !== undefined ? { assetId: guardHit.rule.assetId } : {}),
-        },
-        deps.policyDbPath,
-      );
-      return {
-        stdoutJson: {
-          hookSpecificOutput: {
-            hookEventName: 'PreToolUse',
-            permissionDecision: 'deny',
-            permissionDecisionReason: denyReason,
-          },
-        },
-      };
-    }
-
-    recordClaudeDecision(deps, {
-      agentType: profile.agentType,
-      action: 'confirm',
-      ruleId: guardHit.rule.id,
-      reason,
-      command,
-      cwd,
-    });
-    recordPolicyHitBestEffort(
-      {
-        agent: profile.agentType,
-        ...(cwd ? { projectKey: basename(cwd) } : {}),
-        ruleId: guardHit.rule.id,
-        ruleKind: 'command_guard',
-        decision: 'confirm',
-        toolName: toolName || 'Bash',
-        target: command,
-        ...(guardHit.rule.assetId !== undefined ? { assetId: guardHit.rule.assetId } : {}),
-      },
-      deps.policyDbPath,
-    );
     return {};
-  }
-
-  if (
-    runtimeHint !== undefined &&
-    hookEventName === 'PreToolUse' &&
-    (isClaudeMutatingFileTool(toolName) || isFileMutationToolName(toolName))
-  ) {
-    return {
-      stdoutJson: {
-        hookSpecificOutput: {
-          hookEventName: 'PreToolUse',
-          additionalContext: runtimeHint.message,
-        },
-      },
-    };
   }
 
   if (runtimeHint !== undefined && hookEventName === 'PostToolUseFailure') {

@@ -1,0 +1,63 @@
+name: Vigil
+options:
+  bundleIdPrefix: com.agentpulse
+  deploymentTarget:
+    macOS: "14.0"
+  xcodeVersion: "15.0"
+packages:
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    from: 2.6.0
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "202612071157"
+targets:
+  Vigil:
+    type: application
+    platform: macOS
+    deploymentTarget: "14.0"
+    sources:
+      - path: Sources/AgentPulseNotch
+      - path: Resources
+        excludes:
+          - Info.plist
+        buildPhase: resources
+    dependencies:
+      - package: Sparkle
+        product: Sparkle
+    info:
+      path: Resources/Info.plist
+      properties:
+        CFBundleDevelopmentRegion: zh_CN
+        CFBundleExecutable: $(EXECUTABLE_NAME)
+        CFBundleIdentifier: com.agentpulse.notch
+        CFBundleInfoDictionaryVersion: "6.0"
+        CFBundleName: Vigil
+        CFBundleDisplayName: Vigil
+        CFBundleIconFile: AppIcon
+        CFBundleIconName: AppIcon
+        CFBundlePackageType: APPL
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        LSMinimumSystemVersion: $(MACOSX_DEPLOYMENT_TARGET)
+        LSUIElement: true
+        NSHighResolutionCapable: true
+        SUFeedURL: https://github.com/cheney12138/vigil/releases/latest/download/appcast.xml
+        SUPublicEDKey: MlGoA0GpJ2kSEic+i14l6Fi88pYkw8t0tT8t1yMlrlo=
+        SUEnableAutomaticChecks: true
+        SUScheduledCheckInterval: 3600
+    settings:
+      base:
+        PRODUCT_NAME: Vigil
+        PRODUCT_BUNDLE_IDENTIFIER: com.agentpulse.notch
+        ASSETCATALOG_COMPILER_APPICON_NAME: ""
+        ENABLE_HARDENED_RUNTIME: false
+        ENABLE_DEBUG_DYLIB: false
+        ENABLE_USER_SCRIPT_SANDBOXING: false
+    postBuildScripts:
+      - name: Stage Vigil Node Daemon Bundle
+        script: |
+          "${PROJECT_DIR}/scripts/stage-daemon-bundle.sh" "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/daemon"

@@ -12,10 +12,12 @@ import type {
   MulticaIssueContext,
   NotchDotTone,
   NotchPillState,
+  PendingHeadlessSteeringSummary,
   PlanStepItem,
   RuleAlert,
   RuleAlertCode,
   SemanticAnnotation,
+  SessionDiskFootprint,
   SessionProjection,
   StalledCommandDiagnosis,
   SteeringGuidance,
@@ -27,15 +29,19 @@ import type {
   TurnProjection,
   TurnTimelineStep,
   UserPromptFact,
+  WaveCheckpointInfo,
   WaveWorkerSummary,
   WorkWave,
+  WorkspaceCheckpointInput,
   WorkspaceGitInput,
   WorkspaceHistoricalTrapInput,
   WorkspacePolicyEvaluation,
+  WorkspaceSilentRiskInput,
   WorkspaceSummary,
 } from './types.js';
 import { cleanPromptText, extractWorkerRoleTitle } from './prompt-cleaner.js';
 import { deriveMulticaContextFromFacts, parseMulticaWorkdirPath } from './multica.js';
+import { detectExecutionSurface } from './headless-control.js';
 import { isNoiseFilePath } from './code-change-analyzer.js';
 import {
   detectFileTechStack,
@@ -54,6 +60,8 @@ import {
   reconcileWaveWithGitTruth,
 } from './git-reconciler.js';
 import { buildWaveLiveTelemetry } from './wave-telemetry.js';
+import { evaluateSessionHygiene } from './session-hygiene.js';
+import { reconcileWaveWithSilentRisk } from './silent-risk-scanner.js';
 
 /**
  * 抽象任务波次（WorkWave）+ 项目工作区聚合（纯领域，零 I/O）。
@@ -119,6 +127,14 @@ export interface WorkWaveOptions {
   readonly policyEvaluationByCwd?: ReadonlyMap<string, WorkspacePolicyEvaluation>;
   /** 可选：由 SmartFlow 只读 SQLite 适配器检索注入的历史踩坑回魂结果（纯数据，无 I/O）。 */
   readonly historicalTrapByCwd?: ReadonlyMap<string, WorkspaceHistoricalTrapInput>;
+  /** 可选：由外部只读 SessionFootprintProbePort 注入的按 sessionId 归类的磁盘体积快照（纯数据，无 I/O）。 */
+  readonly sessionFootprintBySessionId?: ReadonlyMap<string, SessionDiskFootprint>;
+  /** 可选：由外部只读 WaveDiffFetcherPort 注入的按 cwd 归类的本轮 Wave 增量 Diff（纯数据，无 I/O）。 */
+  readonly silentRiskInputByCwd?: ReadonlyMap<string, WorkspaceSilentRiskInput>;
+  /** 可选：由外部只读 Checkpoint 状态源注入的按 cwd 归类的本轮 Wave 快照状态（纯数据，无 I/O）。 */
+  readonly checkpointInputByCwd?: ReadonlyMap<string, WorkspaceCheckpointInput>;
+  /** 可选：按 cwd 归类的无窗托管运行时待消费实时纠偏指令（纯数据，无 I/O）。 */
+  readonly pendingSteeringByCwd?: ReadonlyMap<string, PendingHeadlessSteeringSummary>;
 }
 
 const DEFAULT_WAVE_GAP_MS = 5 * 60 * 1000;
@@ -746,25 +762,32 @@ function buildWorker(
     isLatestSessionTurn &&
     session.agentType === 'antigravity' &&
     (isRunningState(session.liveState) || session.liveState === 'stalled');
-  const isRunning = isExplicitlyAborted
-    ? false
-    : turn !== undefined
-      ? turn.isRunning || (liveAgyOverride && isRunningState(session.liveState))
-      : deterministicallySettled
-        ? false
-        : isRunningState(session.liveState);
+  const isStalledActive =
+    !isExplicitlyAborted &&
+    session.liveState === 'stalled' &&
+    (turn === undefined ? !deterministicallySettled : turn.isRunning || liveAgyOverride);
+  const isRunning =
+    isExplicitlyAborted || isStalledActive
+      ? false
+      : turn !== undefined
+        ? turn.isRunning || (liveAgyOverride && isRunningState(session.liveState))
+        : deterministicallySettled
+          ? false
+          : isRunningState(session.liveState);
   // 历史已结束的 Turn 绝不能继承当前正在跑的 session.liveState，否则旧轮次会全部显示「进行中」。
   const liveState: LifecycleState = isExplicitlyAborted
     ? 'aborted'
-    : turn === undefined
-      ? deterministicallySettled
-        ? projection.lifecycleState
-        : session.liveState
-      : liveAgyOverride
-        ? session.liveState
-        : isRunning
+    : isStalledActive
+      ? 'stalled'
+      : turn === undefined
+        ? deterministicallySettled
+          ? projection.lifecycleState
+          : session.liveState
+        : liveAgyOverride
           ? session.liveState
-          : 'idle';
+          : isRunning
+            ? session.liveState
+            : 'idle';
   const safeHeadline = isLegacyAlertRatioHeadline(session.headline)
     ? undefined
     : nonEmpty(session.headline);
@@ -782,7 +805,8 @@ function buildWorker(
       : clip(fallbackSnippet, MAX_PROMPT_SNIPPET_CHARS);
   const health = turnHealthFor(projection, turn);
   const startedAt = turn?.startedAt ?? episodes[0]?.startedAt ?? session.lastActivityAt;
-  const endedAt = turn?.endedAt ?? (isRunning ? undefined : session.lastActivityAt);
+  const endedAt =
+    turn?.endedAt ?? (isRunning || liveState === 'stalled' ? undefined : session.lastActivityAt);
 
   const actionCount = turn?.actionCount ?? projection.summary.totalActions;
   const mutationCount = turn?.mutationCount ?? projection.summary.totalMutations;
@@ -892,6 +916,7 @@ function buildRunningWaveSummary(workers: readonly WaveWorkerSummary[]): string 
 /** 「进行中：…；已完成：…；已取消：…」三段式状态，运行中卡片共用。 */
 function waveStatusParts(workers: readonly WaveWorkerSummary[]): string[] {
   const running: string[] = [];
+  const stalled: string[] = [];
   const done: string[] = [];
   const cancelled: string[] = [];
   for (const worker of workers) {
@@ -902,9 +927,11 @@ function waveStatusParts(workers: readonly WaveWorkerSummary[]): string[] {
     const bucket =
       worker.isRunning || isRunningState(worker.liveState)
         ? running
-        : worker.liveState === 'aborted'
-          ? cancelled
-          : done;
+        : worker.liveState === 'stalled'
+          ? stalled
+          : worker.liveState === 'aborted'
+            ? cancelled
+            : done;
     if (!bucket.includes(label)) {
       bucket.push(label);
     }
@@ -912,6 +939,9 @@ function waveStatusParts(workers: readonly WaveWorkerSummary[]): string[] {
   const parts: string[] = [];
   if (running.length > 0) {
     parts.push(`进行中：${running.join('、')}`);
+  }
+  if (stalled.length > 0) {
+    parts.push(`疑似卡住：${stalled.join('、')}`);
   }
   if (done.length > 0) {
     parts.push(`已完成：${done.join('、')}`);
@@ -1315,7 +1345,7 @@ function buildLiveSteering(input: {
   readonly turn: TurnProjection | undefined;
   readonly timeline: readonly TurnTimelineStep[];
 }): SteeringGuidance | undefined {
-  if (!input.isRunning) {
+  if (!input.isRunning && input.liveState !== 'stalled') {
     return undefined;
   }
   const turn = input.turn;
@@ -1668,7 +1698,7 @@ function mergeCurrentStep(entries: readonly WorkerEntry[]): {
 } {
   let best: { ts: number; label: string; isTool: boolean } | undefined;
   for (const entry of entries) {
-    if (!workerIsRunning(entry)) {
+    if (!workerIsRunning(entry) && entry.worker.liveState !== 'stalled') {
       continue;
     }
     const step = resolveEntryCurrentStep(entry);
@@ -2069,7 +2099,7 @@ export function resolveStalledDetail(entry: WorkerEntry, nowMs?: number): string
   }
   return durationText === undefined
     ? '长时间无响应'
-    : `已静默 ${durationText}（等待模型响应）`;
+    : `已静默 ${durationText}（可能在生成长内容或连接中断）`;
 }
 
 function buildStalledGuardrail(
@@ -2077,15 +2107,38 @@ function buildStalledGuardrail(
   nowMs?: number,
 ): GuardrailAlert | undefined {
   const isChildWorker = entry.worker.role === 'worker';
+  const diagnosis = entry.session.stalledDiagnosis;
   const concreteStep = resolveConcreteStep(entry);
   const errMsg = stalledErrorMessage(entry);
   // 严格边界：没有具体命令诊断、报错或具体卡住步骤的非子任务空壳（会渲染成「当前步骤『当前步骤』」），
   // 绝不弹红框噪音（只有直属子任务卡死或拿到了具体步骤/命令/报错才报警）。
-  if (!isChildWorker && concreteStep === undefined && errMsg === undefined) {
+  if (
+    !isChildWorker &&
+    diagnosis === undefined &&
+    concreteStep === undefined &&
+    errMsg === undefined
+  ) {
     return undefined;
   }
   const workerName = nonEmpty(entry.worker.roleTitle);
   const detail = entry.worker.stalledDetail ?? resolveStalledDetail(entry, nowMs);
+  if (
+    isChildWorker &&
+    diagnosis === undefined &&
+    concreteStep === undefined &&
+    errMsg === undefined
+  ) {
+    const reason =
+      workerName !== undefined ? `子任务「${clip(workerName, 28)}」${detail}` : detail;
+    return {
+      code: 'stalled',
+      severity: 'amber',
+      proactiveBanner: false,
+      reason,
+      steeringPrompt:
+        '刚才任务长时间未返回响应，请确认是否仍在推进或换个更轻量的分步方案继续。',
+    };
+  }
   let reason: string;
   if (isChildWorker && workerName !== undefined) {
     reason = `子任务「${clip(workerName, 28)}」${detail}`;
@@ -2218,10 +2271,11 @@ function resolveWaveGuardrailAndBanner(
 
   if (
     activeGuardrail?.code === 'stalled' &&
+    activeGuardrail.proactiveBanner &&
     activeGuardrail.reason !== '当前步骤「当前步骤」长时间无响应'
   ) {
     activeAlertBanner = activeGuardrail.reason;
-  } else if (activeGuardrail?.code === 'stalled') {
+  } else if (activeGuardrail?.code === 'stalled' && activeGuardrail.proactiveBanner) {
     activeAlertBanner = STALLED_BANNER;
   } else if (states.includes('waiting_user')) {
     activeAlertBanner = WAITING_USER_BANNER;
@@ -2292,7 +2346,7 @@ function resolveWaveHealth(
     return 'healthy';
   }
   if (activeGuardrail?.code === 'stalled') {
-    return 'alert';
+    return activeGuardrail.severity === 'amber' ? 'watch' : 'alert';
   }
   if (deliveryReceipt?.verdict === 'failing_exit') {
     return 'alert';
@@ -2462,11 +2516,13 @@ function buildSingleTurnWave(
     (change) => !isNoiseFilePath(change.path),
   );
   const subagents: readonly SubagentActivity[] = turn?.subagents ?? [];
-  const currentStep = isRunning ? resolveEntryCurrentStep(entry) : {};
+  const currentStep =
+    isRunning || worker.liveState === 'stalled' ? resolveEntryCurrentStep(entry) : {};
   const liveProgressNote = isRunning ? nonEmpty(turn?.liveProgressNote) : undefined;
   const planSteps = pickPlanSteps(turn);
   const deliveryReceipt = turn?.deliveryReceipt;
-  const stopAttribution = isRunning ? undefined : turn?.stopAttribution;
+  const stopAttribution =
+    isRunning || worker.liveState === 'stalled' ? undefined : turn?.stopAttribution;
   const liveTelemetry = turn === undefined ? undefined : buildWaveLiveTelemetry([turn]);
   const { activeGuardrail, activeAlertBanner } = resolveWaveGuardrailAndBanner(
     [entry],
@@ -2991,6 +3047,8 @@ function buildOrchestratedWave(
   const { orchestrator, turn } = window;
   const orchestratorRunning =
     window.isLatestTurn &&
+    orchestrator.liveState !== 'stalled' &&
+    orchestrator.liveState !== 'aborted' &&
     (turn.isRunning ||
       (isOrchestratorAgent(orchestrator.agentType) && isRunningState(orchestrator.liveState)));
   const effectiveTurn = orchestratorRunning && !turn.isRunning ? runningTurnOf(turn) : turn;
@@ -3055,8 +3113,7 @@ function buildOrchestratedWave(
   const entries: readonly WorkerEntry[] = [master, ...children];
   const childWorkers = children.map((entry) => entry.worker);
   const totals = sumWorkers(entries);
-  const hasStalledChild = children.some((entry) => entry.worker.liveState === 'stalled');
-  const isRunning = orchestratorRunning || counts.running > 0 || hasStalledChild;
+  const isRunning = orchestratorRunning || counts.running > 0;
   const startedAt = Math.min(
     master.worker.startedAt,
     ...childWorkers.map((worker) => worker.startedAt),
@@ -3522,6 +3579,32 @@ function lookupByCwd<T>(
   return undefined;
 }
 
+function lookupWaveByCwdWithFallback<T>(
+  map: ReadonlyMap<string, T> | undefined,
+  primaryCwd: string,
+  fallbackCwd: string,
+  workspaceId: string,
+): { readonly value: T; readonly cwd: string } | undefined {
+  const primary = lookupByCwd(map, primaryCwd, workspaceId);
+  if (primary !== undefined) {
+    return { value: primary, cwd: primaryCwd };
+  }
+  if (normalizeCwdKey(fallbackCwd) !== normalizeCwdKey(primaryCwd)) {
+    const fallback = lookupByCwd(map, fallbackCwd, workspaceId);
+    if (fallback !== undefined) {
+      return { value: fallback, cwd: fallbackCwd };
+    }
+  }
+  return undefined;
+}
+
+function isWaveActivelyStalled(wave: WorkWave): boolean {
+  return (
+    wave.activeGuardrail?.code === 'stalled' ||
+    wave.workers.some((worker) => worker.liveState === 'stalled')
+  );
+}
+
 function compareWaves(left: WorkWave, right: WorkWave): number {
   if (left.isRunning !== right.isRunning) {
     return left.isRunning ? -1 : 1;
@@ -3645,6 +3728,120 @@ function settleSupersededSameSessionWaves(waves: readonly WorkWave[]): WorkWave[
   });
 }
 
+const MAX_CHECKPOINT_ROLLBACK_FILES = 50;
+
+function normalizeCheckpointRollbackPath(rawPath: string, cwd?: string): string | undefined {
+  let cleaned = rawPath.replace(/\\/gu, '/').replace(/\/+/gu, '/').trim();
+  if (cleaned.length === 0) {
+    return undefined;
+  }
+  const normCwd = cwd !== undefined ? normalizeCwdKey(cwd) : '';
+  if (normCwd.length > 0) {
+    const prefix = normCwd === '/' ? '/' : `${normCwd}/`;
+    if (cleaned.startsWith(prefix)) {
+      cleaned = cleaned.slice(prefix.length);
+    }
+  }
+  cleaned = cleaned.replace(/^(?:\.\/)+/u, '').replace(/\/+$/u, '');
+  if (cleaned.length === 0 || cleaned === '.') {
+    return undefined;
+  }
+  return cleaned;
+}
+
+/**
+ * Pure domain reconciliation attaching P6 wave rollback checkpoint metadata onto `WorkWave`.
+ */
+export function reconcileWaveWithCheckpoint(
+  wave: WorkWave,
+  input: WorkspaceCheckpointInput | undefined,
+  cwd?: string,
+): WorkWave {
+  if (input === undefined || input.waveId !== wave.id) {
+    return wave;
+  }
+
+  const rawPaths =
+    wave.codeChanges !== undefined && wave.codeChanges.length > 0
+      ? wave.codeChanges.map((change) => change.path)
+      : wave.touchedFiles;
+
+  const waveRollbackFiles: string[] = [];
+  for (const rawPath of rawPaths) {
+    const normalized = normalizeCheckpointRollbackPath(rawPath, cwd);
+    if (normalized !== undefined && !waveRollbackFiles.includes(normalized)) {
+      waveRollbackFiles.push(normalized);
+      if (waveRollbackFiles.length >= MAX_CHECKPOINT_ROLLBACK_FILES) {
+        break;
+      }
+    }
+  }
+
+  let checkpoint: WaveCheckpointInfo;
+  if (input.checkpoint.status === 'ready' || input.checkpoint.status === 'undone') {
+    const mergedFiles =
+      waveRollbackFiles.length > 0
+        ? waveRollbackFiles
+        : input.checkpoint.rollbackFiles.slice(0, MAX_CHECKPOINT_ROLLBACK_FILES);
+    checkpoint = {
+      ...input.checkpoint,
+      rollbackFiles: mergedFiles,
+      rollbackFileCount: mergedFiles.length,
+    };
+  } else {
+    checkpoint = input.checkpoint;
+  }
+
+  return {
+    ...wave,
+    checkpoint,
+  };
+}
+
+const NETWORK_CONGESTION_RECENT_WINDOW_MS = 30 * 60 * 1000;
+
+function isLightweightSessionWithSlowLatency(
+  session: WorkWaveSessionInput,
+  referenceNowMs: number | undefined,
+): boolean {
+  const telemetry = session.projection.hygieneTelemetry;
+  if (telemetry === undefined) {
+    return false;
+  }
+  const isActiveOrRecent =
+    isRunningState(session.liveState) ||
+    referenceNowMs === undefined ||
+    !Number.isFinite(session.lastActivityAt) ||
+    Math.abs(referenceNowMs - session.lastActivityAt) <= NETWORK_CONGESTION_RECENT_WINDOW_MS;
+  if (!isActiveOrRecent) {
+    return false;
+  }
+  const isLightweight =
+    (telemetry.latestContextTokens ?? 0) < 80_000 &&
+    (telemetry.activeWindowImageCount ?? 0) < 4 &&
+    (telemetry.recentCacheHitRatio ?? 1) >= 0.60;
+  if (!isLightweight) {
+    return false;
+  }
+  return (
+    telemetry.latencySampleCount >= 4 &&
+    (telemetry.recentMedianLatencyMs ?? 0) >= 8_000 &&
+    (telemetry.latencyDegradationRatio ?? 0) >= 2.0
+  );
+}
+
+function detectGlobalNetworkCongestion(
+  allSessions: readonly WorkWaveSessionInput[],
+  targetSessionId: string,
+  referenceNowMs: number | undefined,
+): boolean {
+  return allSessions.some(
+    (session) =>
+      session.sessionId !== targetSessionId &&
+      isLightweightSessionWithSlowLatency(session, referenceNowMs),
+  );
+}
+
 function buildWorkspaceSummary(
   workspaceId: string,
   sessions: readonly WorkWaveSessionInput[],
@@ -3654,6 +3851,11 @@ function buildWorkspaceSummary(
   policyEvaluationByCwd?: ReadonlyMap<string, WorkspacePolicyEvaluation>,
   historicalTrapByCwd?: ReadonlyMap<string, WorkspaceHistoricalTrapInput>,
   nowMs?: number,
+  sessionFootprintBySessionId?: ReadonlyMap<string, SessionDiskFootprint>,
+  silentRiskInputByCwd?: ReadonlyMap<string, WorkspaceSilentRiskInput>,
+  checkpointInputByCwd?: ReadonlyMap<string, WorkspaceCheckpointInput>,
+  pendingSteeringByCwd?: ReadonlyMap<string, PendingHeadlessSteeringSummary>,
+  allSessions: readonly WorkWaveSessionInput[] = sessions,
 ): WorkspaceSummary {
   const isMulticaGroup =
     workspaceId.startsWith('multica:') ||
@@ -3812,23 +4014,88 @@ function buildWorkspaceSummary(
       }
       reconciledCwds.add(normWaveCwd);
       let nextWave = wave;
-      const waveGitInput = lookupByCwd(gitTruthByCwd, waveCwd, workspaceId);
-      if (waveGitInput !== undefined) {
-        nextWave = reconcileWaveWithGitTruth(nextWave, waveGitInput, waveCwd);
+      const waveGitMatch = lookupWaveByCwdWithFallback(
+        gitTruthByCwd,
+        waveCwd,
+        workspaceOwner.cwd,
+        workspaceId,
+      );
+      if (waveGitMatch !== undefined) {
+        nextWave = reconcileWaveWithGitTruth(nextWave, waveGitMatch.value, waveGitMatch.cwd);
       }
-      const wavePolicyEval = lookupByCwd(policyEvaluationByCwd, waveCwd, workspaceId);
-      if (wavePolicyEval !== undefined) {
-        nextWave = reconcileWaveWithPolicy(nextWave, wavePolicyEval);
+      const wavePolicyMatch = lookupWaveByCwdWithFallback(
+        policyEvaluationByCwd,
+        waveCwd,
+        workspaceOwner.cwd,
+        workspaceId,
+      );
+      if (wavePolicyMatch !== undefined) {
+        nextWave = reconcileWaveWithPolicy(nextWave, wavePolicyMatch.value);
       }
+      const waveSilentRiskMatch = lookupWaveByCwdWithFallback(
+        silentRiskInputByCwd,
+        waveCwd,
+        workspaceOwner.cwd,
+        workspaceId,
+      );
+      nextWave = reconcileWaveWithSilentRisk(nextWave, waveSilentRiskMatch?.value);
+      const waveCheckpointMatch = lookupWaveByCwdWithFallback(
+        checkpointInputByCwd,
+        waveCwd,
+        workspaceOwner.cwd,
+        workspaceId,
+      );
+      nextWave = reconcileWaveWithCheckpoint(
+        nextWave,
+        waveCheckpointMatch?.value,
+        waveCheckpointMatch?.cwd ?? waveCwd,
+      );
       enrichedWaves[i] = nextWave;
     }
   } else {
-    if (gitInput !== undefined && enrichedWaves.length > 0) {
-      enrichedWaves[0] = reconcileWaveWithGitTruth(enrichedWaves[0]!, gitInput, workspaceOwner.cwd);
-    }
-    const policyEval = lookupByCwd(policyEvaluationByCwd, workspaceOwner.cwd, workspaceId);
-    if (policyEval !== undefined && enrichedWaves.length > 0) {
-      enrichedWaves[0] = reconcileWaveWithPolicy(enrichedWaves[0]!, policyEval);
+    if (enrichedWaves.length > 0) {
+      const headWaveCwd =
+        sessionCwdById.get(enrichedWaves[0]!.primarySessionId) ?? workspaceOwner.cwd;
+      const gitMatch = lookupWaveByCwdWithFallback(
+        gitTruthByCwd,
+        workspaceOwner.cwd,
+        headWaveCwd,
+        workspaceId,
+      );
+      if (gitMatch !== undefined) {
+        enrichedWaves[0] = reconcileWaveWithGitTruth(
+          enrichedWaves[0]!,
+          gitMatch.value,
+          gitMatch.cwd,
+        );
+      }
+      const policyMatch = lookupWaveByCwdWithFallback(
+        policyEvaluationByCwd,
+        workspaceOwner.cwd,
+        headWaveCwd,
+        workspaceId,
+      );
+      if (policyMatch !== undefined) {
+        enrichedWaves[0] = reconcileWaveWithPolicy(enrichedWaves[0]!, policyMatch.value);
+      }
+      const silentRiskMatch = lookupWaveByCwdWithFallback(
+        silentRiskInputByCwd,
+        workspaceOwner.cwd,
+        headWaveCwd,
+        workspaceId,
+      );
+      enrichedWaves[0] = reconcileWaveWithSilentRisk(enrichedWaves[0]!, silentRiskMatch?.value);
+      const checkpointMatch = lookupWaveByCwdWithFallback(
+        checkpointInputByCwd,
+        workspaceOwner.cwd,
+        headWaveCwd,
+        workspaceId,
+      );
+      enrichedWaves[0] = reconcileWaveWithCheckpoint(
+        enrichedWaves[0]!,
+        checkpointMatch?.value,
+        checkpointMatch?.cwd ?? workspaceOwner.cwd,
+      );
     }
   }
   const trapInput = lookupByCwd(historicalTrapByCwd, workspaceOwner.cwd, workspaceId);
@@ -3846,9 +4113,93 @@ function buildWorkspaceSummary(
       };
     }
   }
+  if (enrichedWaves.length > 0) {
+    const headWave = enrichedWaves[0]!;
+    const sessionById = new Map<string, WorkWaveSessionInput>(
+      sessions.map((session) => [session.sessionId, session]),
+    );
+    const orchestratorWorker = headWave.workers.find((worker) => worker.role === 'orchestrator');
+    const latestWorker =
+      headWave.workers.length > 0
+        ? headWave.workers[headWave.workers.length - 1]
+        : undefined;
+    const hygieneSessionId =
+      (orchestratorWorker !== undefined && sessionById.has(orchestratorWorker.sessionId)
+        ? orchestratorWorker.sessionId
+        : undefined) ??
+      (nonEmpty(headWave.primarySessionId) !== undefined &&
+      sessionById.has(headWave.primarySessionId)
+        ? headWave.primarySessionId
+        : undefined) ??
+      (latestWorker !== undefined && sessionById.has(latestWorker.sessionId)
+        ? latestWorker.sessionId
+        : undefined) ??
+      primary.sessionId;
+    const hygieneSession = sessionById.get(hygieneSessionId);
+    const hygieneTelemetry = hygieneSession?.projection.hygieneTelemetry;
+    const footprint = sessionFootprintBySessionId?.get(hygieneSessionId);
+    if (hygieneTelemetry !== undefined || footprint !== undefined) {
+      const congestionRefNowMs =
+        nowMs ??
+        (hygieneSession !== undefined && Number.isFinite(hygieneSession.lastActivityAt)
+          ? hygieneSession.lastActivityAt
+          : undefined);
+      const globalNetworkCongestionDetected = detectGlobalNetworkCongestion(
+        allSessions,
+        hygieneSessionId,
+        congestionRefNowMs,
+      );
+      const sessionHygiene = evaluateSessionHygiene({
+        sessionId: hygieneSessionId,
+        telemetry: hygieneTelemetry,
+        footprint,
+        globalNetworkCongestionDetected,
+      });
+      if (
+        sessionHygiene.level !== 'healthy' ||
+        (sessionHygiene.trashablePaths?.length ?? 0) > 0
+      ) {
+        enrichedWaves[0] = {
+          ...headWave,
+          sessionHygiene,
+        };
+      }
+    }
+  }
+  const attachedSteeringCwds = new Set<string>();
+  for (let i = 0; i < enrichedWaves.length; i += 1) {
+    const wave = enrichedWaves[i]!;
+    const waveCwd = sessionCwdById.get(wave.primarySessionId) ?? workspaceOwner.cwd;
+    const surface = detectExecutionSurface({
+      cwd: waveCwd,
+      hasMulticaIssue: wave.multicaIssue !== undefined,
+    });
+    if (surface !== 'headless_orchestrated') {
+      continue;
+    }
+    const normWaveCwd = normalizeCwdKey(waveCwd) || workspaceId;
+    let pendingHeadlessSteering: PendingHeadlessSteeringSummary | undefined;
+    if (wave.isRunning && !attachedSteeringCwds.has(normWaveCwd)) {
+      pendingHeadlessSteering = lookupWaveByCwdWithFallback(
+        pendingSteeringByCwd,
+        waveCwd,
+        workspaceOwner.cwd,
+        workspaceId,
+      )?.value;
+      if (pendingHeadlessSteering !== undefined) {
+        attachedSteeringCwds.add(normWaveCwd);
+      }
+    }
+    enrichedWaves[i] = {
+      ...wave,
+      executionSurface: 'headless_orchestrated',
+      ...(pendingHeadlessSteering === undefined ? {} : { pendingHeadlessSteering }),
+    };
+  }
   const gitSummary = buildWorkspaceGitSummary(gitInput?.latest);
 
   const runningWaves = enrichedWaves.filter((wave) => wave.isRunning);
+  const stalledWaves = enrichedWaves.filter((wave) => isWaveActivelyStalled(wave));
   const activeWorkerCount = countActiveWorkers(runningWaves);
   const isBusy = runningWaves.length > 0;
   const agentTypes: string[] = [];
@@ -3878,7 +4229,9 @@ function buildWorkspaceSummary(
   const latestWave = enrichedWaves[0];
   let health: HealthLevel;
   if (isBusy) {
-    health = worstHealth(runningWaves.map((wave) => wave.health));
+    health = worstHealth([...runningWaves, ...stalledWaves].map((wave) => wave.health));
+  } else if (stalledWaves.length > 0) {
+    health = worstHealth(stalledWaves.map((wave) => wave.health));
   } else {
     // 已结束的任务全部收口成 healthy：历史告警不得让工作区常亮黄/红。
     health = 'healthy';
@@ -3890,11 +4243,11 @@ function buildWorkspaceSummary(
     (latestWave?.hasAiNarrative === true ? nonEmpty(latestWave.title) : undefined) ??
     nonEmpty(latestWave?.summary) ??
     safePrimaryHeadline;
-  // 已结束工作区不挂纠偏卡片 / 不挂告警横幅（它们只绑定当前运行中的波次）。
-  const steeringGuidance = isBusy
-    ? runningWaves.map((wave) => wave.steeringGuidance).find((value) => value !== undefined)
-    : undefined;
-  const activeAlertBanner = pickWorkspaceBanner(runningWaves);
+  // 已结束工作区不挂纠偏卡片 / 不挂告警横幅；但活跃 stalled 停滞态必须保留告警与纠偏引导。
+  const attentionWaves = isBusy ? runningWaves : stalledWaves;
+  const steeringGuidance =
+    attentionWaves.map((wave) => wave.steeringGuidance).find((value) => value !== undefined);
+  const activeAlertBanner = pickWorkspaceBanner(attentionWaves);
   const rawMulticaRequirement = pickBestMulticaContext(
     sessions.map((session) => session.multicaIssue),
   );
@@ -4182,6 +4535,11 @@ export function buildWorkspaceSummaries(
         options?.policyEvaluationByCwd,
         options?.historicalTrapByCwd,
         nowMs,
+        options?.sessionFootprintBySessionId,
+        options?.silentRiskInputByCwd,
+        options?.checkpointInputByCwd,
+        options?.pendingSteeringByCwd,
+        enrichedSessions,
       ),
     );
   }
@@ -4222,6 +4580,7 @@ export function buildNotchPillState(workspaces: readonly WorkspaceSummary[]): No
         workspace.waves[0]?.deliveryReceipt?.verdict === 'failing_exit' ||
         workspace.waves[0]?.stopAttribution?.severity === 'red',
     ) ??
+    workspaces.find((workspace) => workspace.health === 'watch') ??
     workspaces[0];
 
   const busyWorkspaces = workspaces.filter((workspace) => workspace.isBusy);
@@ -4249,7 +4608,8 @@ export function buildNotchPillState(workspaces: readonly WorkspaceSummary[]): No
   } else if (
     !isBouncing &&
     (focusLatestVerdict === 'failing_exit' ||
-      focusLatestWave?.activeGuardrail?.code === 'stalled' ||
+      (focusLatestWave?.activeGuardrail?.code === 'stalled' &&
+        focusLatestWave.activeGuardrail.severity !== 'amber') ||
       focusStopAttribution?.severity === 'red')
   ) {
     dotTone = 'alert';
@@ -4258,6 +4618,8 @@ export function buildNotchPillState(workspaces: readonly WorkspaceSummary[]): No
   } else if (
     !isBouncing &&
     (focusLatestVerdict === 'unverified_mutation' ||
+      (focusLatestWave?.activeGuardrail?.code === 'stalled' &&
+        focusLatestWave.activeGuardrail.severity === 'amber') ||
       (focusStopAttribution?.blame === 'llm' && focusStopAttribution.severity === 'amber'))
   ) {
     dotTone = 'watch';

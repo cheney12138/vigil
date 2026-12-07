@@ -293,7 +293,7 @@ describe('3 层策略合并（Global → Private Project → Repo）', () => {
     expect(firstEval?.codeViolations).toHaveLength(1);
     expect(firstEval?.codeViolations[0]?.ruleId).toBe('private-no-log');
 
-    // 更新 mtime 后缓存刷新（Repo 层禁用该规则）
+    // 更新 mtime 后缓存刷新：Repo 层无法禁用私密 red 红线，但可新增自己的规则
     const repoRulesPath = path.join(repoDir, '.agentpulse', 'rules.json');
     await mkdir(path.dirname(repoRulesPath), { recursive: true });
     await writeFile(
@@ -307,6 +307,13 @@ describe('3 层策略合并（Global → Private Project → Repo）', () => {
             reason: 'disabled in repo',
             enabled: false,
           },
+          {
+            id: 'repo-no-eval',
+            files: ['src/**'],
+            forbidPattern: '\\beval\\(',
+            severity: 'amber',
+            reason: 'repo amber rule',
+          },
         ],
       }),
       'utf8',
@@ -315,7 +322,8 @@ describe('3 层策略合并（Global → Private Project → Repo）', () => {
     await utimes(repoRulesPath, future, future);
 
     const secondPolicy = await evaluator.loadMergedPolicy(repoDir);
-    expect(secondPolicy.codeRules).toHaveLength(0);
+    expect(secondPolicy.codeRules.map((r) => r.id)).toEqual(['private-no-log', 'repo-no-eval']);
+    expect(secondPolicy.codeRules[0]?.severity).toBe('red');
   });
 
   it('Pi Beacon 同步支持 3 层 commandGuards 合并与首轮私密手册轻量提示', async () => {

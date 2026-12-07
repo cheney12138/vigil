@@ -4,33 +4,103 @@
 // ============================================================================
 
 export function normalizePolicyPath(rawPath: string): string {
-  return rawPath
+  const replaced = rawPath
     .trim()
     .replace(/\\/gu, '/')
-    .replace(/\/+/gu, '/')
-    .replace(/^(?:\.\/)+/u, '')
-    .replace(/\/+$/u, '');
+    .replace(/\/+/gu, '/');
+  if (replaced.length === 0) {
+    return '';
+  }
+
+  const hasLeadingSlash = replaced.startsWith('/');
+  const stack: string[] = [];
+  for (const segment of replaced.split('/')) {
+    if (segment === '' || segment === '.') {
+      continue;
+    }
+    if (segment === '..') {
+      if (stack.length > 0 && stack[stack.length - 1] !== '..') {
+        stack.pop();
+      } else if (!hasLeadingSlash) {
+        stack.push('..');
+      }
+      continue;
+    }
+    stack.push(segment);
+  }
+
+  if (hasLeadingSlash) {
+    return stack.length === 0 ? '' : `/${stack.join('/')}`;
+  }
+  return stack.join('/');
 }
+
+export const MAX_GLOB_BRACE_EXPANSIONS = 64;
+export const MAX_GLOB_BRACE_DEPTH = 6;
+const MAX_GLOB_PATTERN_LENGTH = 512;
+const GLOB_CACHE_MAX_ENTRIES = 512;
+
+const compiledGlobCache = new Map<string, readonly RegExp[]>();
 
 function escapeRegexChar(ch: string): string {
   return ch.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
 }
 
 function expandBraces(pattern: string): string[] {
-  const open = pattern.indexOf('{');
-  if (open < 0) return [pattern];
-  const close = pattern.indexOf('}', open + 1);
-  if (close < 0) return [pattern];
-  const prefix = pattern.slice(0, open);
-  const suffix = pattern.slice(close + 1);
-  const options = pattern.slice(open + 1, close).split(',');
-  const results: string[] = [];
-  for (const opt of options) {
-    for (const expanded of expandBraces(`${prefix}${opt}${suffix}`)) {
-      results.push(expanded);
-    }
+  if (pattern.length > MAX_GLOB_PATTERN_LENGTH) {
+    return [];
   }
-  return results;
+
+  let current: string[] = [pattern];
+  let depth = 0;
+
+  while (true) {
+    let anyBrace = false;
+    const next: string[] = [];
+
+    for (const item of current) {
+      const open = item.indexOf('{');
+      if (open < 0) {
+        next.push(item);
+        if (next.length > MAX_GLOB_BRACE_EXPANSIONS) {
+          return [];
+        }
+        continue;
+      }
+      const close = item.indexOf('}', open + 1);
+      if (close < 0) {
+        next.push(item);
+        if (next.length > MAX_GLOB_BRACE_EXPANSIONS) {
+          return [];
+        }
+        continue;
+      }
+
+      anyBrace = true;
+      const prefix = item.slice(0, open);
+      const suffix = item.slice(close + 1);
+      const options = item.slice(open + 1, close).split(',');
+      if (next.length + options.length > MAX_GLOB_BRACE_EXPANSIONS) {
+        return [];
+      }
+      for (const opt of options) {
+        next.push(`${prefix}${opt}${suffix}`);
+        if (next.length > MAX_GLOB_BRACE_EXPANSIONS) {
+          return [];
+        }
+      }
+    }
+
+    if (!anyBrace) {
+      return next;
+    }
+
+    depth += 1;
+    if (depth > MAX_GLOB_BRACE_DEPTH) {
+      return [];
+    }
+    current = next;
+  }
 }
 
 function compileSingleGlob(glob: string): RegExp {
@@ -67,13 +137,40 @@ function compileSingleGlob(glob: string): RegExp {
   return new RegExp(regex, 'u');
 }
 
+function compileGlobVariants(globPattern: string): readonly RegExp[] {
+  if (globPattern.length > MAX_GLOB_PATTERN_LENGTH) {
+    return [];
+  }
+  const cached = compiledGlobCache.get(globPattern);
+  if (cached !== undefined) {
+    compiledGlobCache.delete(globPattern);
+    compiledGlobCache.set(globPattern, cached);
+    return cached;
+  }
+
+  const expanded = expandBraces(globPattern);
+  if (expanded.length === 0) {
+    return [];
+  }
+
+  const compiled = expanded.map(compileSingleGlob);
+  if (compiledGlobCache.size >= GLOB_CACHE_MAX_ENTRIES) {
+    const oldestKey = compiledGlobCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      compiledGlobCache.delete(oldestKey);
+    }
+  }
+  compiledGlobCache.set(globPattern, compiled);
+  return compiled;
+}
+
 export function matchGlob(filePath: string, globPattern: string): boolean {
   const target = normalizePolicyPath(filePath);
   if (target.length === 0 || globPattern.trim().length === 0) {
     return false;
   }
-  for (const variant of expandBraces(globPattern)) {
-    if (compileSingleGlob(variant).test(target)) {
+  for (const regex of compileGlobVariants(globPattern)) {
+    if (regex.test(target)) {
       return true;
     }
   }

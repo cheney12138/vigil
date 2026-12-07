@@ -320,7 +320,100 @@ struct WaveTimelineSection: View {
     }
 }
 
-/// 0-Token 代码级改动汇总（过滤噪音后；焦点卡默认展开前 3 个文件，支持点击展开本地只读 Git Diff）。
+/// 纯确定性 20/80 重点复核分桶器：把触达高危静默风险的文件置顶，其余常规文件折叠沉淀。
+public enum SilentRiskReviewBucketer {
+    public struct PartitionedChanges: Equatable {
+        public let focusFiles: [FileChangeSummary]
+        public let routineFiles: [FileChangeSummary]
+        public let findingsByPath: [String: [SilentRiskFinding]]
+    }
+
+    public static func normalizePath(_ path: String) -> String {
+        var normalized = path
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\\", with: "/")
+        while normalized.hasPrefix("./") {
+            normalized.removeFirst(2)
+        }
+        return normalized
+    }
+
+    public static func partition(
+        changes: [FileChangeSummary],
+        report: SilentRiskReport?
+    ) -> PartitionedChanges {
+        guard let report else {
+            return PartitionedChanges(
+                focusFiles: [],
+                routineFiles: changes,
+                findingsByPath: [:]
+            )
+        }
+
+        var groupedFindings: [String: [SilentRiskFinding]] = [:]
+        for finding in report.findings {
+            let norm = normalizePath(finding.filePath)
+            guard !norm.isEmpty else { continue }
+            groupedFindings[norm, default: []].append(finding)
+        }
+        for (path, items) in groupedFindings {
+            groupedFindings[path] = items.sorted { $0.isHigh && !$1.isHigh }
+        }
+
+        var focusOrderIndex: [String: Int] = [:]
+        for (index, rawPath) in report.focusReviewFiles.enumerated() {
+            let norm = normalizePath(rawPath)
+            guard !norm.isEmpty, focusOrderIndex[norm] == nil else { continue }
+            focusOrderIndex[norm] = index
+        }
+
+        struct IndexedFocusEntry {
+            let change: FileChangeSummary
+            let order: Int
+            let hasHigh: Bool
+            let originalIndex: Int
+        }
+
+        var focusEntries: [IndexedFocusEntry] = []
+        var routineFiles: [FileChangeSummary] = []
+
+        for (index, change) in changes.enumerated() {
+            let norm = normalizePath(change.path)
+            let fileFindings = groupedFindings[norm] ?? []
+            let focusIndex = focusOrderIndex[norm]
+            if focusIndex != nil || !fileFindings.isEmpty {
+                focusEntries.append(
+                    IndexedFocusEntry(
+                        change: change,
+                        order: focusIndex ?? Int.max,
+                        hasHigh: fileFindings.contains(where: \.isHigh),
+                        originalIndex: index
+                    )
+                )
+            } else {
+                routineFiles.append(change)
+            }
+        }
+
+        focusEntries.sort { lhs, rhs in
+            if lhs.order != rhs.order {
+                return lhs.order < rhs.order
+            }
+            if lhs.hasHigh != rhs.hasHigh {
+                return lhs.hasHigh && !rhs.hasHigh
+            }
+            return lhs.originalIndex < rhs.originalIndex
+        }
+
+        return PartitionedChanges(
+            focusFiles: focusEntries.map(\.change),
+            routineFiles: routineFiles,
+            findingsByPath: groupedFindings
+        )
+    }
+}
+
+/// 0-Token 代码级改动汇总（过滤噪音后；焦点卡默认展开前 3 个文件，支持 20/80 静默风险分桶与内联 Git Diff）。
 struct WaveCodeChangesSection: View {
     let sourceChanges: [FileChangeSummary]
     let isFocusCard: Bool
@@ -330,6 +423,8 @@ struct WaveCodeChangesSection: View {
     var workspaceCwd: String = ""
     var selectedDiffPath: Binding<String?>? = nil
     var preferredAgentType: String? = nil
+    var silentRisk: SilentRiskReport? = nil
+    var isVerifiedDelivery: Bool = true
     var onOpenFile: ((URL) -> Void)? = nil
     var onFileOpened: ((String, String) -> Void)? = nil
 
@@ -337,6 +432,8 @@ struct WaveCodeChangesSection: View {
     @State private var diffCache: [String: FileDiffPreview] = [:]
     @State private var loadingDiffPath: String? = nil
     @State private var hoveredPath: String? = nil
+    @State private var routineBucketExpanded: Bool = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let maxCodeChangeRows = 8
     private static let maxDiffLines = 80
@@ -366,8 +463,14 @@ struct WaveCodeChangesSection: View {
     private var totalAddedLines: Int { sourceChanges.reduce(0) { $0 + max(0, $1.addedLines) } }
     private var totalRemovedLines: Int { sourceChanges.reduce(0) { $0 + max(0, $1.removedLines) } }
 
-    /// 代码改动是否展开：运行中默认收起为 1 行摘要，结束后焦点卡默认展开，历史卡默认收起。
-    private var isExpanded: Bool { overrideExpanded ?? (isFocusCard && !isWaveRunning) }
+    /// 代码改动是否展开：运行中默认收起，结束后焦点卡或存在静默风险的已结束卡默认展开。
+    private var isExpanded: Bool {
+        overrideExpanded ?? ((isFocusCard && !isWaveRunning) || (!isWaveRunning && (silentRisk?.hasFindings == true)))
+    }
+
+    private var partitionedChanges: SilentRiskReviewBucketer.PartitionedChanges {
+        SilentRiskReviewBucketer.partition(changes: sourceChanges, report: silentRisk)
+    }
 
     /// 焦点卡默认只亮前 3 个文件；点过「展开其余」后最多 8 个；历史卡一次最多 8 行。
     private var visibleCodeChanges: [FileChangeSummary] {
@@ -384,11 +487,28 @@ struct WaveCodeChangesSection: View {
             && sourceChanges.count > Self.focusCodeChangePreview
     }
 
+    private func runAnimatedChange(_ updates: () -> Void) {
+        if reduceMotion {
+            updates()
+        } else {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                updates()
+            }
+        }
+    }
+
+    private func findings(for change: FileChangeSummary, in partitioned: SilentRiskReviewBucketer.PartitionedChanges) -> [SilentRiskFinding] {
+        partitioned.findingsByPath[SilentRiskReviewBucketer.normalizePath(change.path)] ?? []
+    }
+
     var body: some View {
         if !sourceChanges.isEmpty {
+            let partitioned = partitionedChanges
+            let hasFocusSplit = (silentRisk?.hasFindings == true) && !partitioned.focusFiles.isEmpty
+
             VStack(alignment: .leading, spacing: 3) {
                 Button {
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) {
+                    runAnimatedChange {
                         overrideExpanded = !isExpanded
                     }
                 } label: {
@@ -408,6 +528,9 @@ struct WaveCodeChangesSection: View {
                                 .font(.system(size: 8.5, weight: .bold, design: .monospaced))
                                 .foregroundStyle(PulsePalette.coral)
                         }
+                        if let risk = silentRisk, risk.hasFindings {
+                            silentRiskHeaderBadge(risk, fallbackFocusCount: partitioned.focusFiles.count)
+                        }
                         Spacer(minLength: 0)
                     }
                     .foregroundStyle(PulsePalette.secondaryText)
@@ -418,20 +541,24 @@ struct WaveCodeChangesSection: View {
 
                 if isExpanded {
                     VStack(alignment: .leading, spacing: 4) {
-                        ForEach(visibleCodeChanges) { change in
-                            VStack(alignment: .leading, spacing: 4) {
-                                codeChangeRow(change)
-                                if canInspectDiff && activeDiffPath == change.path {
-                                    inlineDiffPanel(for: change)
+                        if hasFocusSplit {
+                            focusReviewBucketsView(partitioned)
+                        } else {
+                            ForEach(visibleCodeChanges) { change in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    codeChangeRow(change)
+                                    if canInspectDiff && activeDiffPath == change.path {
+                                        inlineDiffPanel(for: change)
+                                    }
                                 }
                             }
-                        }
-                        if canExpandRemainingChanges {
-                            expandRemainingChangesButton(sourceChanges.count - Self.focusCodeChangePreview)
-                        } else if sourceChanges.count > Self.maxCodeChangeRows {
-                            Text("另有 \(sourceChanges.count - Self.maxCodeChangeRows) 个文件未展开")
-                                .font(.system(size: 8))
-                                .foregroundStyle(PulsePalette.tertiaryText)
+                            if canExpandRemainingChanges {
+                                expandRemainingChangesButton(sourceChanges.count - Self.focusCodeChangePreview)
+                            } else if sourceChanges.count > Self.maxCodeChangeRows {
+                                Text("另有 \(sourceChanges.count - Self.maxCodeChangeRows) 个文件未展开")
+                                    .font(.system(size: 8))
+                                    .foregroundStyle(PulsePalette.tertiaryText)
+                            }
                         }
                     }
                     .padding(.leading, 12)
@@ -460,10 +587,119 @@ struct WaveCodeChangesSection: View {
         }
     }
 
+    private func silentRiskHeaderBadge(_ risk: SilentRiskReport, fallbackFocusCount: Int) -> some View {
+        let tint = risk.hasHighRisk ? PulsePalette.coral : PulsePalette.warn
+        let focusCount = risk.focusReviewFiles.isEmpty ? fallbackFocusCount : risk.focusReviewFiles.count
+        let helpSummary = risk.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return HStack(spacing: 3) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 7.5, weight: .bold))
+            Text("\(focusCount) 重点复核")
+                .font(.system(size: 8, weight: .semibold))
+                .monospacedDigit()
+        }
+        .foregroundStyle(tint)
+        .padding(.horizontal, 5)
+        .padding(.vertical, 1.5)
+        .background(
+            Capsule(style: .continuous)
+                .fill(tint.opacity(0.14))
+        )
+        .overlay(
+            Capsule(style: .continuous)
+                .stroke(tint.opacity(0.32), lineWidth: 0.75)
+        )
+        .fixedSize()
+        .help(helpSummary.isEmpty ? "存在静默风险，建议重点复核" : helpSummary)
+    }
+
+    @ViewBuilder
+    private func focusReviewBucketsView(_ partitioned: SilentRiskReviewBucketer.PartitionedChanges) -> some View {
+        let hasAnyHigh = partitioned.focusFiles.contains { change in
+            findings(for: change, in: partitioned).contains(where: \.isHigh)
+        }
+        let subheaderTint = (silentRisk?.hasHighRisk == true || hasAnyHigh) ? PulsePalette.coral : PulsePalette.warn
+        let visibleFocusFiles = Array(partitioned.focusFiles.prefix(Self.maxCodeChangeRows))
+
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(subheaderTint)
+                    .frame(width: 5, height: 5)
+                Text("重点复核 · \(partitioned.focusFiles.count)")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(subheaderTint)
+                Spacer(minLength: 0)
+            }
+            .padding(.top, 1)
+
+            ForEach(visibleFocusFiles) { change in
+                let fileFindings = findings(for: change, in: partitioned)
+                VStack(alignment: .leading, spacing: 4) {
+                    codeChangeRow(change, findings: fileFindings)
+                    if canInspectDiff && activeDiffPath == change.path {
+                        inlineDiffPanel(for: change, findings: fileFindings)
+                    }
+                }
+            }
+
+            if partitioned.focusFiles.count > Self.maxCodeChangeRows {
+                Text("另有 \(partitioned.focusFiles.count - Self.maxCodeChangeRows) 个重点文件未展开")
+                    .font(.system(size: 8))
+                    .foregroundStyle(PulsePalette.tertiaryText)
+            }
+
+            if !partitioned.routineFiles.isEmpty {
+                let routineLabel = isVerifiedDelivery
+                    ? "常规已验证 · \(partitioned.routineFiles.count) 个文件（已通过测试，点击展开）"
+                    : "常规改动 · \(partitioned.routineFiles.count) 个文件"
+
+                Button {
+                    runAnimatedChange {
+                        routineBucketExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: routineBucketExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 6.5, weight: .bold))
+                        Text(routineLabel)
+                            .font(.system(size: 8, weight: .medium))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 0)
+                    }
+                    .foregroundStyle(PulsePalette.tertiaryText)
+                    .padding(.top, 2)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if routineBucketExpanded {
+                    let visibleRoutineFiles = Array(partitioned.routineFiles.prefix(Self.maxCodeChangeRows))
+                    ForEach(visibleRoutineFiles) { change in
+                        VStack(alignment: .leading, spacing: 4) {
+                            codeChangeRow(change)
+                            if canInspectDiff && activeDiffPath == change.path {
+                                inlineDiffPanel(for: change)
+                            }
+                        }
+                    }
+                    if partitioned.routineFiles.count > Self.maxCodeChangeRows {
+                        Text("另有 \(partitioned.routineFiles.count - Self.maxCodeChangeRows) 个常规文件未展开")
+                            .font(.system(size: 8))
+                            .foregroundStyle(PulsePalette.tertiaryText)
+                    }
+                }
+            }
+        }
+    }
+
     /// 焦点卡下方那行「展开其余 M 个文件」（最多放到 8 个）。
     private func expandRemainingChangesButton(_ remaining: Int) -> some View {
         Button {
-            withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) {
+            runAnimatedChange {
                 showAll = true
             }
         } label: {
@@ -480,17 +716,38 @@ struct WaveCodeChangesSection: View {
         .buttonStyle(.plain)
     }
 
-    private func codeChangeRow(_ change: FileChangeSummary) -> some View {
+    private func compactRiskTags(for findings: [SilentRiskFinding]) -> [SilentRiskFinding] {
+        var seenLabels: Set<String> = []
+        var result: [SilentRiskFinding] = []
+        for finding in findings {
+            let trimmed = finding.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !seenLabels.contains(trimmed) else { continue }
+            seenLabels.insert(trimmed)
+            result.append(finding)
+            if result.count >= 2 { break }
+        }
+        return result
+    }
+
+    private func riskHelpText(for findings: [SilentRiskFinding]) -> String {
+        findings.map { finding in
+            let linePrefix = finding.line.map { "L\($0) " } ?? ""
+            return "[\(finding.label)] \(linePrefix)\(finding.detail)"
+        }.joined(separator: "\n")
+    }
+
+    private func codeChangeRow(_ change: FileChangeSummary, findings: [SilentRiskFinding] = []) -> some View {
         let isRowExpanded = canInspectDiff && activeDiffPath == change.path
         let safeURL = existingFileURL(for: change.path)
         let isHovered = hoveredPath == change.path
         let showOpenButton = safeURL != nil && (isHovered || isRowExpanded)
+        let riskTags = compactRiskTags(for: findings)
 
         return HStack(alignment: .center, spacing: 5) {
             Button {
                 guard canInspectDiff else { return }
                 let nextPath = isRowExpanded ? nil : change.path
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                runAnimatedChange {
                     setActiveDiffPath(nextPath)
                 }
             } label: {
@@ -519,6 +776,19 @@ struct WaveCodeChangesSection: View {
                             .font(.system(size: 8, weight: .semibold, design: .monospaced))
                             .foregroundStyle(PulsePalette.coral)
                     }
+                    ForEach(riskTags) { tag in
+                        let tagTint = tag.isHigh ? PulsePalette.coral : PulsePalette.warn
+                        Text(tag.label)
+                            .font(.system(size: 7.5, weight: .semibold))
+                            .foregroundStyle(tagTint)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(tagTint.opacity(0.14))
+                            )
+                            .fixedSize()
+                    }
                     if !change.symbols.isEmpty {
                         Text(change.symbols.prefix(4).joined(separator: ", "))
                             .font(.system(size: 8))
@@ -531,6 +801,7 @@ struct WaveCodeChangesSection: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .help(findings.isEmpty ? change.path : riskHelpText(for: findings))
 
             if let url = safeURL {
                 Button {
@@ -545,7 +816,7 @@ struct WaveCodeChangesSection: View {
                 .buttonStyle(.plain)
                 .opacity(showOpenButton ? 0.92 : 0.0)
                 .allowsHitTesting(showOpenButton)
-                .animation(.easeOut(duration: 0.14), value: showOpenButton)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: showOpenButton)
                 .help("在编辑器中打开完整文件")
             }
         }
@@ -556,7 +827,7 @@ struct WaveCodeChangesSection: View {
                 .fill(isRowExpanded ? Color.white.opacity(0.065) : (isHovered ? Color.white.opacity(0.04) : Color.clear))
         )
         .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-        .animation(.easeOut(duration: 0.12), value: isHovered)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isHovered)
         .onHover { hovering in
             if hovering {
                 hoveredPath = change.path
@@ -567,11 +838,15 @@ struct WaveCodeChangesSection: View {
     }
 
     @ViewBuilder
-    private func inlineDiffPanel(for change: FileChangeSummary) -> some View {
+    private func inlineDiffPanel(for change: FileChangeSummary, findings: [SilentRiskFinding] = []) -> some View {
         let preview = diffCache[change.path]
         let isLoading = loadingDiffPath == change.path || preview == nil
 
         VStack(alignment: .leading, spacing: 5) {
+            if !findings.isEmpty {
+                findingCalloutStrip(findings)
+            }
+
             if isLoading {
                 Text("正在读取 Git Diff…")
                     .font(.system(size: 9.5, weight: .medium))
@@ -618,6 +893,48 @@ struct WaveCodeChangesSection: View {
             RoundedRectangle(cornerRadius: 7, style: .continuous)
                 .stroke(Color.white.opacity(0.09), lineWidth: 1)
         )
+    }
+
+    private func findingCalloutStrip(_ findings: [SilentRiskFinding]) -> some View {
+        let hasHigh = findings.contains(where: \.isHigh)
+        let accentTint = hasHigh ? PulsePalette.coral : PulsePalette.warn
+
+        return VStack(alignment: .leading, spacing: 3) {
+            ForEach(findings) { finding in
+                let rowTint = finding.isHigh ? PulsePalette.coral : PulsePalette.warn
+                HStack(alignment: .top, spacing: 4) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 7.5, weight: .bold))
+                        .foregroundStyle(rowTint)
+                        .padding(.top, 1.5)
+
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Text("\(finding.label) · \(finding.detail)")
+                            .font(.system(size: 8.5, weight: .medium))
+                            .foregroundStyle(PulsePalette.primaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        if let line = finding.line, line > 0 {
+                            Text("L\(line)")
+                                .font(.system(size: 8, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(rowTint)
+                                .fixedSize()
+                        }
+                    }
+
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(accentTint.opacity(0.09))
+        .overlay(alignment: .leading) {
+            Rectangle()
+                .fill(accentTint)
+                .frame(width: 2)
+        }
     }
 
     private func diffToolbar(

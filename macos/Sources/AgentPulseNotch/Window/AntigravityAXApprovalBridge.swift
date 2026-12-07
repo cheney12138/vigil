@@ -22,9 +22,7 @@ final class AntigravityAXApprovalBridge {
     private struct ExtractedApprovalCard: @unchecked Sendable {
         let headline: String
         let codePreview: String?
-        let radioButtons: [(title: String, element: AXUIElement)]
-        let submitButton: AXUIElement
-        let skipButton: AXUIElement?
+        let radioTitles: [String]
         let webAreaURLs: [String]
     }
 
@@ -59,12 +57,7 @@ final class AntigravityAXApprovalBridge {
         var baselineActivityAt: Double = 0
     }
 
-    private struct LiveApprovalHandle: @unchecked Sendable {
-        let headline: String
-        let codePreview: String?
-        let radioButtons: [(title: String, element: AXUIElement)]
-        let submitButton: AXUIElement?
-        let skipButton: AXUIElement?
+    private struct LiveApprovalHandle: Sendable {
         let sessionIds: [String]
         let projectName: String
         let cwd: String
@@ -85,47 +78,77 @@ final class AntigravityAXApprovalBridge {
     private nonisolated static let retryBackoffSeconds: [TimeInterval] = [2.5, 8.0, 18.0]
     private static let healthyResetSeconds: TimeInterval = 20.0
     private static let inFlightCooldownSeconds: TimeInterval = 10.0
-    private static let physicalCardCooldownSeconds: TimeInterval = 2.5
-    private static let backgroundSynthesizedCooldownSeconds: TimeInterval = 8.0
 
     private weak var store: PulseStore?
     private var pollTask: Task<Void, Never>?
+    private(set) var pollGeneration: UInt64 = 0
+    var isRunning: Bool { pollTask != nil }
     private var liveHandles: [String: LiveApprovalHandle] = [:]
     private var firstSeenAtMs: [String: Double] = [:]
     private var inFlightCooldowns: [String: Date] = [:]
-    private var physicalCardCooldowns: [String: Date] = [:]
-    private var recentlyResolvedUntil: [String: Date] = [:]
+    private var backgroundCandidateFirstSeen: [String: Date] = [:]
     private var retryStreaks: [String: RetryStreakState] = [:]
     private var retryClickCooldowns: [String: Date] = [:]
     private var backgroundSwitchCooldowns: [String: Date] = [:]
     private var configuredManualAXPids = Set<pid_t>()
     private var isScanning = false
     private var needsRescan = false
-    private var activeUserChoiceCount = 0
+    struct MockApprovalCardForTesting: @unchecked Sendable {
+        let headline: String
+        let codePreview: String?
+        let radioTitles: [String]
+        let webAreaURLs: [String]
+    }
+
+    private var hasMountedPhysicalApprovalCard = false
+    internal var backgroundSynthesisDwellSeconds: TimeInterval = 2.0
     var skipLiveAXTreeScanForTesting = false
+    var mockAccessibilityTrustedForTesting: Bool?
+    var mockAntigravityFrontmostForTesting: Bool?
     var mockScanObservationForTesting: (mountedConversationIds: Set<String>, isTurboModeDetected: Bool)?
+    var mockApprovalCardsForTesting: [MockApprovalCardForTesting]?
+    var onAsyncScanSuspensionForTesting: (@MainActor () async -> Void)?
+    var retryFirstBackoffOverrideForTesting: TimeInterval?
+    var backgroundRetrySwitchHandlerForTesting: (@MainActor (String) -> Bool)?
     nonisolated(unsafe) private var workspaceActivationObserver: NSObjectProtocol?
 
     init(store: PulseStore) {
         self.store = store
+        ensureWorkspaceActivationObserver()
+    }
+
+    deinit {
+        if let workspaceActivationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(workspaceActivationObserver)
+        }
+    }
+
+    private func ensureWorkspaceActivationObserver() {
+        guard workspaceActivationObserver == nil else { return }
         workspaceActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, let store = self.store else { return }
-                self.syncPollingState(isStoreRunning: store.isRunning)
-                if store.isRunning, self.shouldPoll() {
-                    self.triggerImmediateScan()
-                }
+                self?.handleWorkspaceApplicationActivation()
             }
         }
     }
 
-    deinit {
+    private func removeWorkspaceActivationObserver() {
         if let workspaceActivationObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(workspaceActivationObserver)
+            self.workspaceActivationObserver = nil
+        }
+    }
+
+    func handleWorkspaceApplicationActivation() {
+        guard let store else { return }
+        let wasPolling = (pollTask != nil)
+        syncPollingState(isStoreRunning: store.isRunning)
+        if wasPolling, store.isRunning, shouldPoll() {
+            triggerImmediateScan()
         }
     }
 
@@ -142,38 +165,63 @@ final class AntigravityAXApprovalBridge {
     // MARK: - 按需低耗轮询控制
 
     func syncPollingState(isStoreRunning: Bool) {
-        guard isStoreRunning, shouldPoll() else {
+        guard isStoreRunning else {
+            removeWorkspaceActivationObserver()
+            stopPolling()
+            return
+        }
+        ensureWorkspaceActivationObserver()
+        guard shouldPoll() else {
             stopPolling()
             return
         }
         guard pollTask == nil else { return }
 
+        pollGeneration &+= 1
+        let startedGeneration = pollGeneration
         pollTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                guard let self else { return }
-                await self.scanAndSync()
+                guard let self, self.pollGeneration == startedGeneration else { return }
+                await self.scanAndSync(requireActivePolling: true)
+                guard !Task.isCancelled, self.pollGeneration == startedGeneration else { return }
                 try? await Task.sleep(nanoseconds: Self.pollIntervalNs)
             }
         }
     }
 
     func stopPolling() {
+        pollGeneration &+= 1
         pollTask?.cancel()
         pollTask = nil
+        needsRescan = false
+        hasMountedPhysicalApprovalCard = false
         liveHandles.removeAll()
+        backgroundCandidateFirstSeen.removeAll()
         store?.syncNativeAxInteractions([])
     }
 
     func triggerImmediateScan() {
         guard let store, store.isRunning, shouldPoll() else { return }
         syncPollingState(isStoreRunning: true)
+        let capturedGeneration = pollGeneration
         Task { @MainActor [weak self] in
-            await self?.scanAndSync()
+            guard let self, self.isRunning, self.pollGeneration == capturedGeneration else { return }
+            await self.scanAndSync(requireActivePolling: true)
         }
+    }
+
+    func performSingleScanForTesting() async {
+        await performSingleScan(requireActivePolling: false)
     }
 
     private func shouldPoll() -> Bool {
         guard let store, store.isConnected else { return false }
+        if hasMountedPhysicalApprovalCard {
+            return true
+        }
+        if !backgroundCandidateFirstSeen.isEmpty {
+            return true
+        }
         if isAntigravityFrontmost() {
             return true
         }
@@ -199,41 +247,70 @@ final class AntigravityAXApprovalBridge {
     }
 
     private func isAntigravityFrontmost() -> Bool {
+        if let mockAntigravityFrontmostForTesting {
+            return mockAntigravityFrontmostForTesting
+        }
         guard let frontmost = NSWorkspace.shared.frontmostApplication else { return false }
         let bundleId = frontmost.bundleIdentifier?.lowercased() ?? ""
         let name = frontmost.localizedName?.lowercased() ?? ""
         return bundleId.contains("antigravity") || name.contains("antigravity")
     }
 
+    /// 彻底关闭普通命令的启发式「AGY 后台待确认」瞎猜合成（避免 `mcak dev` 等普通沙箱命令误报假警报）。
+    nonisolated static let enableHeuristicBackgroundSynthesis = false
+
+    /// 显式提权/越界授权（`requiresApprovalHint == true`，如 `BypassSandbox: true` 或工作区外文件访问）
+    /// 且 Daemon OS 进程探针已确认进程未启动（`liveState == .waitingUser`）时的精准回窗口提醒：
+    /// 解决子代理 Tab 未挂载 DOM、或切出 AGY 时非 Radio 弹窗导致 AX 扫描未命中的漏报问题。
+    nonisolated static let enableExplicitApprovalUnmountedReminder = true
+
+    /// 方式 A（前台免打扰）：仅当 Antigravity 不在前台时才在灵动岛推送已挂载的原生审批提醒。
+    nonisolated static func shouldPresentMountedHostCard(isAntigravityFrontmost: Bool) -> Bool {
+        !isAntigravityFrontmost
+    }
+
+    /// 方式 A（统一收敛）：Antigravity 原生审批统一收敛为 `.openHostOnly`（「去原窗口确认」），
+    /// 不再在非激活 Electron 窗口上模拟点击易失效的代理按钮。
+    nonisolated static func resolvedNativePresentationMode() -> InteractionPresentationMode {
+        .openHostOnly
+    }
+
     // MARK: - 扫描与交互同步
 
-    private func scanAndSync() async {
-        if activeUserChoiceCount > 0 {
-            needsRescan = true
-            return
-        }
+    private func scanAndSync(requireActivePolling: Bool = false) async {
         if isScanning {
             needsRescan = true
             return
         }
+        let startedGeneration = pollGeneration
         isScanning = true
         defer { isScanning = false }
 
         repeat {
-            if activeUserChoiceCount > 0 {
-                needsRescan = true
+            if Task.isCancelled || pollGeneration != startedGeneration {
+                break
+            }
+            if requireActivePolling && !isRunning {
                 break
             }
             needsRescan = false
-            await performSingleScan()
-        } while needsRescan && !Task.isCancelled
+            await performSingleScan(requireActivePolling: requireActivePolling)
+        } while needsRescan && !Task.isCancelled && pollGeneration == startedGeneration && (!requireActivePolling || isRunning)
     }
 
-    private func performSingleScan() async {
+    private func performSingleScan(requireActivePolling: Bool = false) async {
         guard let store else { return }
+        let generation = pollGeneration
+        if requireActivePolling && (!isRunning || !store.isRunning) {
+            return
+        }
+
+        let isAccessibilityTrusted: Bool = skipLiveAXTreeScanForTesting
+            ? (mockAccessibilityTrustedForTesting ?? true)
+            : AXIsProcessTrusted()
 
         let scanned: ScannedAntigravityCards
-        if !skipLiveAXTreeScanForTesting, AXIsProcessTrusted(), let antigravityApp = resolveRunningAntigravityApp() {
+        if !skipLiveAXTreeScanForTesting, isAccessibilityTrusted, let antigravityApp = resolveRunningAntigravityApp() {
             let pid = antigravityApp.processIdentifier
             let shouldEnableManualAX = configuredManualAXPids.insert(pid).inserted
             if configuredManualAXPids.count > 1 {
@@ -248,19 +325,44 @@ final class AntigravityAXApprovalBridge {
             }
         } else {
             configuredManualAXPids.removeAll()
+            let mockCards: [ExtractedApprovalCard] = (mockApprovalCardsForTesting ?? []).map { card in
+                ExtractedApprovalCard(
+                    headline: card.headline,
+                    codePreview: card.codePreview,
+                    radioTitles: card.radioTitles,
+                    webAreaURLs: card.webAreaURLs
+                )
+            }
             if let mock = mockScanObservationForTesting {
                 scanned = ScannedAntigravityCards(
-                    approvalCards: [],
+                    approvalCards: mockCards,
                     retryCards: [],
                     mountedConversationIds: mock.mountedConversationIds,
                     isTurboModeDetected: mock.isTurboModeDetected
                 )
+            } else if !mockCards.isEmpty {
+                scanned = ScannedAntigravityCards(
+                    approvalCards: mockCards,
+                    retryCards: [],
+                    mountedConversationIds: [],
+                    isTurboModeDetected: false
+                )
             } else {
                 scanned = .empty
             }
+            if let suspension = onAsyncScanSuspensionForTesting {
+                await suspension()
+            }
+        }
+        guard !Task.isCancelled,
+              self.pollGeneration == generation,
+              (!requireActivePolling || (self.isRunning && store.isRunning)) else {
+            return
         }
         let cards = scanned.approvalCards
         let retryCards = scanned.retryCards
+        let antigravityFrontmost = isAntigravityFrontmost()
+        hasMountedPhysicalApprovalCard = !cards.isEmpty
 
         let now = Date()
         let nowMs = now.timeIntervalSince1970 * 1000
@@ -282,14 +384,14 @@ final class AntigravityAXApprovalBridge {
             }
             let matchedSessionId = matchedSession?.sessionId ?? ""
             let displayCommand = Self.resolveDisplayCommand(for: card, matchedSession: matchedSession)
-            let rawPreview = displayCommand ?? card.codePreview ?? card.radioButtons.map(\.title).joined(separator: "|")
+            let rawPreview = displayCommand ?? card.codePreview ?? card.radioTitles.joined(separator: "|")
             let requestId = Self.makeStableRequestId(
                 matchedSession: matchedSession,
                 headline: card.headline,
                 rawPreview: rawPreview
             )
 
-            // 防止重名卡在同一帧重复写入；超过 2.5s 后物理卡一律放行展示。
+            // 防止重名卡在同一帧重复写入；冷却期内保留 handle 但不重复弹窗。
             guard activeIds.insert(requestId).inserted else { continue }
             if let inFlightUntil = inFlightCooldowns[requestId], inFlightUntil > now {
                 if let existing = liveHandles[requestId] {
@@ -297,14 +399,18 @@ final class AntigravityAXApprovalBridge {
                 }
                 continue
             }
-            if let physicalGateUntil = physicalCardCooldowns[requestId], physicalGateUntil > now {
+
+            // 方式 A（前台免打扰）：Antigravity 在前台且审批卡已挂载于当前可见窗口 DOM 中时，
+            // 用户就在眼前直接点击，灵动岛不再弹出冗余审批大卡；
+            // 上方 coveredSessionIds 已标记该会话，避免回落成后台合成假卡。
+            guard Self.shouldPresentMountedHostCard(isAntigravityFrontmost: antigravityFrontmost) else {
                 continue
             }
 
             let createdAt = firstSeenAtMs[requestId] ?? nowMs
             firstSeenAtMs[requestId] = createdAt
 
-            let radioTitles = card.radioButtons.map(\.title)
+            let radioTitles = card.radioTitles
             var sessionIds: [String] = []
             if let matchedSession {
                 sessionIds.append(matchedSession.sessionId)
@@ -320,11 +426,6 @@ final class AntigravityAXApprovalBridge {
             let resolvedCwd = matchedSession?.cwd ?? ""
 
             nextHandles[requestId] = LiveApprovalHandle(
-                headline: card.headline,
-                codePreview: card.codePreview,
-                radioButtons: card.radioButtons,
-                submitButton: card.submitButton,
-                skipButton: card.skipButton,
                 sessionIds: sessionIds,
                 projectName: resolvedProjectName,
                 cwd: resolvedCwd,
@@ -356,131 +457,176 @@ final class AntigravityAXApprovalBridge {
                         toolName: card.headline,
                         reason: nil,
                         cwd: resolvedCwd
-                    )
+                    ),
+                    origin: .hostNativePrompt,
+                    transport: .axMirror,
+                    presentationMode: Self.resolvedNativePresentationMode()
                 )
             )
         }
 
-        // 后台面板（未在 AXWebArea 挂载 DOM）的 Antigravity waitingUser 会话兜底合成确认卡。
-        for session in latestSessions {
-            guard session.isActive,
-                  session.agentType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "antigravity",
-                  session.liveState == .waitingUser,
-                  !coveredSessionIds.contains(session.sessionId) else {
-                continue
-            }
+        var activeBackgroundCandidateIds = Set<String>()
+        if Self.enableHeuristicBackgroundSynthesis || Self.enableExplicitApprovalUnmountedReminder {
+            // 后台面板 / 子代理（未在当前 AXWebArea 挂载 DOM）或切出 AGY 时的显式提权确认提醒。
+            // 仅当 `enableExplicitApprovalUnmountedReminder` 开启时，严格限定为 `requiresApprovalHint == true`
+            // （如 `BypassSandbox: true` / 工作区外文件授权）且 OS 探针已确认 `waitingUser`，绝不误报普通沙箱命令。
+            let explicitOnlyMode = !Self.enableHeuristicBackgroundSynthesis
 
-            // Rule 1 (Foreground Mounted Ground-Truth):
-            // 会话已在某个 Antigravity 窗口挂载 DOM 且 AX 扫描未见任何授权弹窗 → 100% 为假阳性，立即跳过。
-            if scanned.mountedConversationIds.contains(session.sessionId) {
-                continue
-            }
-
-            // Rule 2 (No Subagent Synthesis):
-            // Subagent 永远不拥有独立侧栏会话 Tab，禁止后台合成或尝试切面板。
-            if let parent = session.parentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !parent.isEmpty {
-                continue
-            }
-
-            let toolName = session.activeTool?.toolName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let lowerTool = toolName.lowercased()
-            let trimmedPrompt = session.waitingPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if lowerTool.contains("ask_question") || lowerTool.contains("ask_user") || trimmedPrompt == "等待你回答问题" {
-                continue
-            }
-
-            // Rule 3 (Turbo Mode Filter):
-            // Turbo / Always Proceed 模式下，普通沙箱命令不会弹窗；仅在明确需要审批（如工作区外文件访问）时才合成。
-            if scanned.isTurboModeDetected {
-                let requiresApproval = session.activeTool?.requiresApprovalHint == true
-                let isFilePrompt = trimmedPrompt.contains("文件")
-                guard requiresApproval || isFilePrompt else {
+            for session in latestSessions {
+                guard session.isActive,
+                      session.agentType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "antigravity",
+                      session.liveState == .waitingUser else {
                     continue
                 }
-            }
 
-            let headline = Self.formatSynthesizedHeadline(for: session)
-            let displayCommand = Self.resolveBackgroundDisplayCommand(for: session)
-            let requestId = Self.makeStableRequestId(
-                matchedSession: session,
-                headline: headline,
-                rawPreview: displayCommand ?? headline
-            )
+                let parentSessionId = session.parentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let isSubagent = (parentSessionId?.isEmpty == false)
+                let panelConversationId = isSubagent ? parentSessionId! : session.sessionId
+                let requiresApproval = session.activeTool?.requiresApprovalHint == true
 
-            guard activeIds.insert(requestId).inserted else { continue }
-            if let inFlightUntil = inFlightCooldowns[requestId], inFlightUntil > now {
-                if let existing = liveHandles[requestId] {
-                    nextHandles[requestId] = existing
+                if explicitOnlyMode {
+                    guard requiresApproval else {
+                        continue
+                    }
+                    if coveredSessionIds.contains(session.sessionId) {
+                        continue
+                    }
+                    // 仅当 AX 已读出当前挂载的会话面板（证明辅助功能正常且窗口在线），
+                    // 且该显式提权会话本身并未挂载在当前可见 DOM 中（例如后台 Tab 或子代理面板）时，
+                    // 才推送 `.openHostOnly`「去原窗口确认」提醒；已挂载的会话一律以真实 AX 物理卡为真源。
+                    let hasKnownMountedTabs = !scanned.mountedConversationIds.isEmpty
+                    guard isAccessibilityTrusted,
+                          hasKnownMountedTabs,
+                          !scanned.mountedConversationIds.contains(session.sessionId) else {
+                        continue
+                    }
+                    if !isSubagent, coveredSessionIds.contains(panelConversationId) {
+                        continue
+                    }
+                } else {
+                    if coveredSessionIds.contains(panelConversationId) || coveredSessionIds.contains(session.sessionId) {
+                        continue
+                    }
+                    if scanned.mountedConversationIds.contains(panelConversationId)
+                        || scanned.mountedConversationIds.contains(session.sessionId) {
+                        continue
+                    }
                 }
-                continue
-            }
-            if let cooldownUntil = recentlyResolvedUntil[requestId], cooldownUntil > now {
-                continue
-            }
 
-            let createdAt = firstSeenAtMs[requestId] ?? nowMs
-            firstSeenAtMs[requestId] = createdAt
+                let toolName = session.activeTool?.toolName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let lowerTool = toolName.lowercased()
+                let trimmedPrompt = session.waitingPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if lowerTool.contains("ask_question") || lowerTool.contains("ask_user") || trimmedPrompt == "等待你回答问题" {
+                    continue
+                }
 
-            var sessionIds = [session.sessionId]
-            if let parent = session.parentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !parent.isEmpty,
-               !sessionIds.contains(parent) {
-                sessionIds.append(parent)
-            }
+                if !explicitOnlyMode && isSubagent {
+                    let isExplicitApprovalPrompt = trimmedPrompt.contains("文件") || trimmedPrompt.contains("命令授权")
+                    guard requiresApproval || isExplicitApprovalPrompt else {
+                        continue
+                    }
+                }
 
-            let projectName = session.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
-            let resolvedProjectName = projectName.isEmpty ? "Antigravity" : projectName
-            let resolvedCwd = session.cwd
+                if !explicitOnlyMode && scanned.isTurboModeDetected {
+                    let isFilePrompt = trimmedPrompt.contains("文件")
+                    guard requiresApproval || isFilePrompt else {
+                        continue
+                    }
+                }
 
-            nextHandles[requestId] = LiveApprovalHandle(
-                headline: headline,
-                codePreview: displayCommand,
-                radioButtons: [],
-                submitButton: nil,
-                skipButton: nil,
-                sessionIds: sessionIds,
-                projectName: resolvedProjectName,
-                cwd: resolvedCwd,
-                agentType: "antigravity"
-            )
+                let headline = Self.formatSynthesizedHeadline(for: session)
+                let displayCommand = Self.resolveBackgroundDisplayCommand(for: session)
+                let requestId = Self.makeStableRequestId(
+                    matchedSession: session,
+                    headline: headline,
+                    rawPreview: displayCommand ?? headline
+                )
 
-            activeRequests.append(
-                InteractionRequest(
-                    requestId: requestId,
-                    kind: .permission,
-                    agentType: "antigravity",
-                    sessionId: session.sessionId,
-                    cwd: resolvedCwd,
+                guard activeIds.insert(requestId).inserted else { continue }
+                if let inFlightUntil = inFlightCooldowns[requestId], inFlightUntil > now {
+                    if let existing = liveHandles[requestId] {
+                        nextHandles[requestId] = existing
+                    }
+                    continue
+                }
+
+                activeBackgroundCandidateIds.insert(requestId)
+                let firstCandidateSeen = backgroundCandidateFirstSeen[requestId] ?? now
+                backgroundCandidateFirstSeen[requestId] = firstCandidateSeen
+                if backgroundSynthesisDwellSeconds > 0,
+                   now.timeIntervalSince(firstCandidateSeen) < backgroundSynthesisDwellSeconds {
+                    continue
+                }
+
+                let createdAt = firstSeenAtMs[requestId] ?? nowMs
+                firstSeenAtMs[requestId] = createdAt
+
+                var sessionIds: [String] = []
+                if isSubagent {
+                    sessionIds.append(panelConversationId)
+                    if !sessionIds.contains(session.sessionId) {
+                        sessionIds.append(session.sessionId)
+                    }
+                } else {
+                    sessionIds.append(session.sessionId)
+                    if let parent = parentSessionId, !parent.isEmpty, !sessionIds.contains(parent) {
+                        sessionIds.append(parent)
+                    }
+                }
+
+                let projectName = session.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolvedProjectName = projectName.isEmpty ? "Antigravity" : projectName
+                let resolvedCwd = session.cwd
+
+                nextHandles[requestId] = LiveApprovalHandle(
+                    sessionIds: sessionIds,
                     projectName: resolvedProjectName,
-                    toolName: headline,
-                    createdAt: createdAt,
-                    expiresAt: 0,
-                    command: displayCommand,
-                    reason: nil,
-                    questions: [
-                        InteractionQuestionItem(
-                            question: headline,
-                            options: ["1 Yes, allow this time", "3 Yes, and always allow", "4 No"],
-                            isMultiSelect: false
-                        )
-                    ],
-                    brief: LocalApprovalBriefAnalyzer.analyze(
-                        command: displayCommand,
+                    cwd: resolvedCwd,
+                    agentType: "antigravity"
+                )
+
+                activeRequests.append(
+                    InteractionRequest(
+                        requestId: requestId,
+                        kind: .permission,
+                        agentType: "antigravity",
+                        sessionId: session.sessionId,
+                        cwd: resolvedCwd,
+                        projectName: resolvedProjectName,
                         toolName: headline,
+                        createdAt: createdAt,
+                        expiresAt: 0,
+                        command: displayCommand,
                         reason: nil,
-                        cwd: resolvedCwd
+                        questions: [
+                            InteractionQuestionItem(
+                                question: headline,
+                                options: ["1 Yes, allow this time", "3 Yes, and always allow", "4 No"],
+                                isMultiSelect: false
+                            )
+                        ],
+                        brief: LocalApprovalBriefAnalyzer.analyze(
+                            command: displayCommand,
+                            toolName: headline,
+                            reason: nil,
+                            cwd: resolvedCwd
+                        ),
+                        origin: .hostNativePrompt,
+                        transport: .backgroundHint,
+                        presentationMode: Self.resolvedNativePresentationMode()
                     )
                 )
-            )
+            }
+        }
+
+        backgroundCandidateFirstSeen = backgroundCandidateFirstSeen.filter {
+            activeBackgroundCandidateIds.contains($0.key)
         }
 
         // 清理已消失且不在冷却期内的时间戳缓存。
         firstSeenAtMs = firstSeenAtMs.filter { key, _ in
             activeIds.contains(key)
                 || (inFlightCooldowns[key].map { $0 > now } ?? false)
-                || (physicalCardCooldowns[key].map { $0 > now } ?? false)
-                || (recentlyResolvedUntil[key].map { $0 > now } ?? false)
         }
         liveHandles = nextHandles
         let mountedCleanSessionIds = scanned.mountedConversationIds.subtracting(coveredSessionIds)
@@ -489,21 +635,24 @@ final class AntigravityAXApprovalBridge {
             allMountedSessionIds: scanned.mountedConversationIds,
             isTurboMode: scanned.isTurboModeDetected
         )
-        store.syncNativeAxInteractions(activeRequests)
+        store.syncNativeAxInteractions(
+            activeRequests,
+            suppressedByForeground: antigravityFrontmost && activeRequests.isEmpty
+        )
 
         await processAutoRetries(
             retryCards: retryCards,
             latestSessions: latestSessions,
             workspaces: store.workspaces,
             now: now,
-            nowMs: nowMs
+            nowMs: nowMs,
+            expectedGeneration: generation,
+            requireActivePolling: requireActivePolling
         )
     }
 
     private func pruneExpiredCooldowns(now: Date) {
         inFlightCooldowns = inFlightCooldowns.filter { $0.value > now }
-        physicalCardCooldowns = physicalCardCooldowns.filter { $0.value > now }
-        recentlyResolvedUntil = recentlyResolvedUntil.filter { $0.value > now }
         retryClickCooldowns = retryClickCooldowns.filter { $0.value > now }
         backgroundSwitchCooldowns = backgroundSwitchCooldowns.filter { $0.value > now }
     }
@@ -523,14 +672,34 @@ final class AntigravityAXApprovalBridge {
         let activityMs: Double
     }
 
+    nonisolated static func shouldExecuteBackgroundRetryTabSwitch(
+        autoRetryEnabled: Bool,
+        allowBackgroundTabSwitchApproval: Bool
+    ) -> Bool {
+        autoRetryEnabled && allowBackgroundTabSwitchApproval
+    }
+
     private func processAutoRetries(
         retryCards: [ExtractedRetryCard],
         latestSessions: [LiveSessionSnapshot],
         workspaces: [WorkspaceSummary],
         now: Date,
-        nowMs: Double
+        nowMs: Double,
+        expectedGeneration: UInt64,
+        requireActivePolling: Bool
     ) async {
         guard let store else { return }
+        let isScanStillValid: () -> Bool = { [weak self] in
+            guard let self else { return false }
+            if Task.isCancelled || self.pollGeneration != expectedGeneration {
+                return false
+            }
+            if requireActivePolling && (!self.isRunning || !(self.store?.isRunning ?? false)) {
+                return false
+            }
+            return true
+        }
+        guard isScanStillValid() else { return }
 
         var activeErrorKeys = Set<String>()
         var coveredRetrySessionIds = Set<String>()
@@ -577,7 +746,10 @@ final class AntigravityAXApprovalBridge {
             )
         }
 
-        let backgroundCandidates = store.autoRetryEnabled
+        let backgroundCandidates = Self.shouldExecuteBackgroundRetryTabSwitch(
+            autoRetryEnabled: store.autoRetryEnabled,
+            allowBackgroundTabSwitchApproval: store.allowBackgroundTabSwitchApproval
+        )
             ? Self.collectBackgroundRetryCandidates(
                 latestSessions: latestSessions,
                 workspaces: workspaces,
@@ -687,7 +859,21 @@ final class AntigravityAXApprovalBridge {
         }
 
         // 路径 B：后台会话未挂载 DOM，静默切过去挂载后立即 AXPress（绝不抢焦点）
+        // 必须显式允许后台切 Tab（allowBackgroundTabSwitchApproval），禁止绕过用户开关在后台乱切会话。
+        guard Self.shouldExecuteBackgroundRetryTabSwitch(
+            autoRetryEnabled: store.autoRetryEnabled,
+            allowBackgroundTabSwitchApproval: store.allowBackgroundTabSwitchApproval
+        ) else {
+            return
+        }
         for candidate in backgroundCandidates {
+            guard isScanStillValid(),
+                  Self.shouldExecuteBackgroundRetryTabSwitch(
+                    autoRetryEnabled: store.autoRetryEnabled,
+                    allowBackgroundTabSwitchApproval: store.allowBackgroundTabSwitchApproval
+                  ) else {
+                return
+            }
             let streakKey = candidate.sessionId
             guard var state = retryStreaks[streakKey] else { continue }
 
@@ -716,7 +902,11 @@ final class AntigravityAXApprovalBridge {
             if let clickCooldown = retryClickCooldowns[streakKey], clickCooldown > now {
                 continue
             }
-            guard Self.isBackoffElapsed(state: state, now: now) else {
+            guard isRetryBackoffElapsed(state: state, now: now) else {
+                continue
+            }
+            if let testSwitchHandler = backgroundRetrySwitchHandlerForTesting {
+                _ = testSwitchHandler(candidate.sessionId)
                 continue
             }
             guard AXIsProcessTrusted(), let antigravityApp = resolveRunningAntigravityApp() else {
@@ -730,6 +920,7 @@ final class AntigravityAXApprovalBridge {
                 backgroundSwitchCooldowns[streakKey] = Date().addingTimeInterval(10.0)
                 continue
             }
+            guard isScanStillValid() else { return }
 
             let pid = antigravityApp.processIdentifier
             let shouldReturn = await performBackgroundRetryAfterSwitch(
@@ -900,6 +1091,13 @@ final class AntigravityAXApprovalBridge {
             ) != nil
         }
         return stillPresent ? .stillPresent : .succeeded
+    }
+
+    private func isRetryBackoffElapsed(state: RetryStreakState, now: Date) -> Bool {
+        if state.attemptCount == 0, let firstOverride = retryFirstBackoffOverrideForTesting {
+            return now.timeIntervalSince(state.firstDetectedAt) >= firstOverride
+        }
+        return Self.isBackoffElapsed(state: state, now: now)
     }
 
     private nonisolated static func backoffInterval(forAttemptIndex attemptCount: Int) -> TimeInterval {
@@ -1097,360 +1295,35 @@ final class AntigravityAXApprovalBridge {
 
     // MARK: - 执行用户点击驱动
 
-    private struct PerformChoiceResult {
-        let switchReceipt: HostWindowNavigator.AntigravityRouteSwitchReceipt?
-        let shouldRescan: Bool
+    func recordOpenHostCooldown(
+        for requestId: String,
+        ttl: TimeInterval? = nil
+    ) {
+        guard !requestId.isEmpty else { return }
+        let until = Date().addingTimeInterval(max(0, ttl ?? Self.inFlightCooldownSeconds))
+        if let existing = inFlightCooldowns[requestId], existing > until {
+            return
+        }
+        inFlightCooldowns[requestId] = until
     }
 
     func performChoice(_ choice: NativeAxApprovalChoice, for requestId: String) async {
         guard let handle = liveHandles[requestId] else {
             return
         }
-
-        // 只有用户主动点击「去原窗口」才执行窗口激活跳转；
-        // 点击「允许本次 / 始终允许 / 拒绝」全程纯后台静默 AXPress，绝不切走用户当前窗口。
-        if choice == .openPanel {
-            inFlightCooldowns[requestId] = Date().addingTimeInterval(Self.inFlightCooldownSeconds)
-            activateFallbackPanel(for: handle)
-            return
-        }
-
-        guard AXIsProcessTrusted() else {
-            clearCooldowns(for: requestId)
-            store?.rearmInteraction(requestId)
-            store?.showToast("请先在系统设置中开启 Vigil 辅助功能权限")
-            return
-        }
-
-        guard let antigravityApp = resolveRunningAntigravityApp() else {
-            clearCooldowns(for: requestId)
-            store?.rearmInteraction(requestId)
-            return
-        }
-
-        activeUserChoiceCount += 1
-        inFlightCooldowns[requestId] = Date().addingTimeInterval(Self.inFlightCooldownSeconds)
-
-        let result = await executeChoiceWithTemporarySwitch(
-            choice,
-            for: requestId,
-            handle: handle,
-            pid: antigravityApp.processIdentifier
-        )
-
-        if let receipt = result.switchReceipt,
-           receipt.didSwitchConversation,
-           store?.restorePanelAfterBackgroundApproval != false {
-            let currentSessions = store?.sessions ?? []
-            let prevProject = receipt.previousConversationId.flatMap { prevId in
-                currentSessions.first(where: { $0.sessionId == prevId || $0.parentSessionId == prevId })?.projectName
-            } ?? ""
-            await HostWindowNavigator.restoreAntigravityConversationSilently(
-                receipt,
-                previousProjectName: prevProject,
-                shouldRestoreComposerFocus: isAntigravityFrontmost()
-            )
-        }
-
-        activeUserChoiceCount = max(0, activeUserChoiceCount - 1)
-        if activeUserChoiceCount == 0 && (result.shouldRescan || needsRescan) {
-            needsRescan = false
-            await scanAndSync()
-        }
+        // Way A（.openHostOnly）：Antigravity 原生审批统一路由至「去原窗口确认」，
+        // 不再在后台对 Electron AXRadioButton 执行临时切页或模拟点击。
+        _ = choice
+        recordOpenHostCooldown(for: requestId)
+        activateFallbackPanel(for: handle)
     }
 
-    private func executeChoiceWithTemporarySwitch(
-        _ choice: NativeAxApprovalChoice,
-        for requestId: String,
-        handle: LiveApprovalHandle,
-        pid: pid_t
-    ) async -> PerformChoiceResult {
-        let shouldEnableManualAX = configuredManualAXPids.insert(pid).inserted
-        if configuredManualAXPids.count > 1 {
-            configuredManualAXPids = [pid]
-        }
-
-        let wasBackgroundSynthesized = handle.submitButton == nil || handle.radioButtons.isEmpty
-        let initialSessions = store?.sessions ?? []
-
-        // 无论是前台卡还是后台静默挂载卡，点击时一律先在 sharedAXQueue 实时重扫一次拿到 0ms 新鲜卡片。
-        var freshCard = await rescanMatchingCard(
-            pid: pid,
-            enableManualAX: shouldEnableManualAX,
-            handle: handle,
-            sessionsSnapshot: initialSessions
-        )
-
-        var switchReceipt: HostWindowNavigator.AntigravityRouteSwitchReceipt?
-        var resolvedExternally = false
-
-        if freshCard == nil && wasBackgroundSynthesized {
-            switchReceipt = await HostWindowNavigator.switchAntigravityConversationTemporarily(
-                sessionIds: handle.sessionIds,
-                projectName: handle.projectName
-            )
-
-            try? await Task.sleep(nanoseconds: 60_000_000)
-
-            for attempt in 0..<24 {
-                if attempt > 0 {
-                    try? await Task.sleep(nanoseconds: 95_000_000)
-                }
-                let currentSessions = store?.sessions ?? initialSessions
-                if let mounted = await rescanMatchingCard(
-                    pid: pid,
-                    enableManualAX: false,
-                    handle: handle,
-                    sessionsSnapshot: currentSessions
-                ) {
-                    freshCard = mounted
-                    break
-                }
-                if attempt >= 6,
-                   let primarySessionId = handle.sessionIds.first,
-                   let currentSession = currentSessions.first(where: { $0.sessionId == primarySessionId }),
-                   currentSession.liveState != .waitingUser {
-                    resolvedExternally = true
-                    break
-                }
-            }
-        }
-
-        guard let targetCard = freshCard else {
-            inFlightCooldowns.removeValue(forKey: requestId)
-            if resolvedExternally {
-                recentlyResolvedUntil[requestId] = Date().addingTimeInterval(Self.backgroundSynthesizedCooldownSeconds)
-                return PerformChoiceResult(switchReceipt: switchReceipt, shouldRescan: true)
-            }
-            if wasBackgroundSynthesized {
-                store?.rearmInteraction(requestId)
-                store?.showToast("确认框尚未就绪，请再点一次或点「去原窗口」")
-                return PerformChoiceResult(switchReceipt: switchReceipt, shouldRescan: true)
-            } else {
-                let cooldown = Date().addingTimeInterval(Self.physicalCardCooldownSeconds)
-                physicalCardCooldowns[requestId] = cooldown
-                recentlyResolvedUntil[requestId] = cooldown
-                return PerformChoiceResult(switchReceipt: switchReceipt, shouldRescan: false)
-            }
-        }
-
-        let didTrigger = await executeFreshClick(
-            choice,
-            card: targetCard,
-            pid: pid,
-            handle: handle,
-            forceSelectRadio: false,
-            radioWaitNs: 75_000_000
-        )
-        guard didTrigger else {
-            clearCooldowns(for: requestId)
-            store?.rearmInteraction(requestId)
-            store?.showToast("未能触发宿主确认按钮，请再试一次")
-            return PerformChoiceResult(switchReceipt: switchReceipt, shouldRescan: true)
-        }
-
-        // 提交后等待 140ms 做 DOM 消失核验
-        try? await Task.sleep(nanoseconds: 140_000_000)
-        var stillPresentCard = await findSameCardOnAXQueue(
-            headline: targetCard.headline,
-            codePreview: targetCard.codePreview,
-            pid: pid
-        )
-
-        if let retryTarget = stillPresentCard {
-            // 确认卡仍在前台 DOM 中：执行一次兜底重试（显式 AXPress radio -> 等 110ms -> 重扫 submitButton -> AXPress -> 等 160ms）
-            _ = await executeFreshClick(
-                choice,
-                card: retryTarget,
-                pid: pid,
-                handle: handle,
-                forceSelectRadio: true,
-                radioWaitNs: 110_000_000
-            )
-            try? await Task.sleep(nanoseconds: 160_000_000)
-            stillPresentCard = await findSameCardOnAXQueue(
-                headline: targetCard.headline,
-                codePreview: targetCard.codePreview,
-                pid: pid
-            )
-        }
-
-        inFlightCooldowns.removeValue(forKey: requestId)
-
-        if stillPresentCard == nil {
-            let physicalUntil = Date().addingTimeInterval(Self.physicalCardCooldownSeconds)
-            let backgroundUntil = Date().addingTimeInterval(
-                wasBackgroundSynthesized
-                    ? Self.backgroundSynthesizedCooldownSeconds
-                    : Self.physicalCardCooldownSeconds
-            )
-            physicalCardCooldowns[requestId] = physicalUntil
-            recentlyResolvedUntil[requestId] = backgroundUntil
-            return PerformChoiceResult(switchReceipt: switchReceipt, shouldRescan: false)
-        } else {
-            // 两次尝试后卡片依然挂在前台 DOM 上未消失：立刻清除冷却并恢复弹卡提示用户
-            clearCooldowns(for: requestId)
-            store?.rearmInteraction(requestId)
-            store?.showToast("宿主未响应提交，请再点一次或点「去原窗口」")
-            return PerformChoiceResult(switchReceipt: switchReceipt, shouldRescan: true)
-        }
-    }
-
-    private func clearCooldowns(for requestId: String) {
-        inFlightCooldowns.removeValue(forKey: requestId)
-        physicalCardCooldowns.removeValue(forKey: requestId)
-        recentlyResolvedUntil.removeValue(forKey: requestId)
-    }
-
-    private func rescanMatchingCard(
-        pid: pid_t,
-        enableManualAX: Bool,
-        handle: LiveApprovalHandle,
-        sessionsSnapshot: [LiveSessionSnapshot]
-    ) async -> ExtractedApprovalCard? {
-        let cards = await runOnAXQueue {
-            let appElem = AXUIElementCreateApplication(pid)
-            if enableManualAX {
-                _ = AXUIElementSetAttributeValue(appElem, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-            }
-            return Self.scanAntigravityApprovalCards(appElem: appElem)
-        }
-        return Self.selectMatchingCard(from: cards, for: handle, sessions: sessionsSnapshot)
-    }
-
-    private func findSameCardOnAXQueue(
-        headline: String,
-        codePreview: String?,
-        pid: pid_t
-    ) async -> ExtractedApprovalCard? {
-        await runOnAXQueue {
-            let appElem = AXUIElementCreateApplication(pid)
-            let cards = Self.scanAntigravityApprovalCards(appElem: appElem)
-            return cards.first { $0.headline == headline && $0.codePreview == codePreview }
-        }
-    }
-
-    private func executeFreshClick(
-        _ choice: NativeAxApprovalChoice,
-        card: ExtractedApprovalCard,
-        pid: pid_t,
-        handle: LiveApprovalHandle,
-        forceSelectRadio: Bool,
-        radioWaitNs: UInt64
-    ) async -> Bool {
-        if choice == .openPanel {
-            activateFallbackPanel(for: handle)
-            return true
-        }
-
-        if choice == .deny, !forceSelectRadio, let skipButton = card.skipButton {
-            let skipBox = AXElementBox(element: skipButton)
-            await runOnAXQueue {
-                _ = AXUIElementPerformAction(skipBox.element, kAXPressAction as CFString)
-            }
-            return true
-        }
-
-        let targetRadio: (title: String, element: AXUIElement)?
-        switch choice {
-        case .openPanel:
-            return true
-        case .allowOnce:
-            targetRadio = Self.selectAllowOnceRadio(in: card.radioButtons)
-        case .allowAlways:
-            targetRadio = Self.selectAllowAlwaysRadio(in: card.radioButtons)
-        case .deny:
-            targetRadio = Self.selectDenyRadio(in: card.radioButtons)
-        }
-
-        guard let targetRadio else {
-            if choice == .deny, let skipButton = card.skipButton {
-                let skipBox = AXElementBox(element: skipButton)
-                await runOnAXQueue {
-                    _ = AXUIElementPerformAction(skipBox.element, kAXPressAction as CFString)
-                }
-                return true
-            }
-            return false
-        }
-
-        enum RadioClickStep: Sendable {
-            case submitDirectly
-            case pressedRadio
-            case radioFailed
-        }
-
-        let radioBox = AXElementBox(element: targetRadio.element)
-        let submitBox = AXElementBox(element: card.submitButton)
-        let step = await runOnAXQueue { () -> RadioClickStep in
-            if !forceSelectRadio && Self.isRadioSelected(radioBox.element) {
-                _ = AXUIElementPerformAction(submitBox.element, kAXPressAction as CFString)
-                return .submitDirectly
-            }
-            let err = AXUIElementPerformAction(radioBox.element, kAXPressAction as CFString)
-            return err == .success ? .pressedRadio : .radioFailed
-        }
-
-        switch step {
-        case .submitDirectly:
-            return true
-        case .radioFailed:
-            return false
-        case .pressedRadio:
-            try? await Task.sleep(nanoseconds: radioWaitNs)
-            let sessionsSnapshot = store?.sessions ?? []
-            let refreshedCard = await rescanMatchingCard(
-                pid: pid,
-                enableManualAX: false,
-                handle: handle,
-                sessionsSnapshot: sessionsSnapshot
-            )
-            let freshSubmitBox = AXElementBox(element: refreshedCard?.submitButton ?? card.submitButton)
-            await runOnAXQueue {
-                // 注意：点击 Submit ↵ 会在前端同步卸载确认卡片，Electron AX 常返回 .invalidUIElement / .cannotComplete。
-                _ = AXUIElementPerformAction(freshSubmitBox.element, kAXPressAction as CFString)
-            }
-            return true
-        }
-    }
-
-    private nonisolated static func selectMatchingCard(
-        from cards: [ExtractedApprovalCard],
-        for handle: LiveApprovalHandle,
-        sessions: [LiveSessionSnapshot]
-    ) -> ExtractedApprovalCard? {
-        guard !cards.isEmpty else { return nil }
-        if handle.submitButton != nil,
-           let exact = cards.first(where: { $0.headline == handle.headline && $0.codePreview == handle.codePreview }) {
-            return exact
-        }
-        let isBackgroundSynthesized = handle.submitButton == nil || handle.radioButtons.isEmpty
-        if !handle.sessionIds.isEmpty {
-            if let urlMatched = cards.first(where: { card in
-                handle.sessionIds.contains { sessionId in
-                    !sessionId.isEmpty && card.webAreaURLs.contains { $0.contains("/c/\(sessionId)") }
-                }
-            }) {
-                return urlMatched
-            }
-            if let sessionMatched = cards.first(where: { card in
-                guard let matched = matchBestSession(for: card, in: sessions) else {
-                    return false
-                }
-                return handle.sessionIds.contains(matched.sessionId)
-            }) {
-                return sessionMatched
-            }
-            if !isBackgroundSynthesized,
-               let unowned = cards.first(where: { card in
-                   matchBestSession(for: card, in: sessions) == nil
-                       && !card.webAreaURLs.contains(where: { $0.contains("/c/") })
-               }) {
-                return unowned
-            }
-            return nil
-        }
-        return isBackgroundSynthesized ? nil : cards.first
+    nonisolated static func shouldDismissStaleSynthesizedCard(
+        wasBackgroundSynthesized: Bool,
+        resolvedExternally: Bool,
+        targetConversationMounted: Bool
+    ) -> Bool {
+        resolvedExternally || (wasBackgroundSynthesized && targetConversationMounted)
     }
 
     private func activateFallbackPanel(for handle: LiveApprovalHandle) {
@@ -1462,42 +1335,36 @@ final class AntigravityAXApprovalBridge {
         )
     }
 
-    private nonisolated static func selectAllowOnceRadio(
-        in radios: [(title: String, element: AXUIElement)]
-    ) -> (title: String, element: AXUIElement)? {
-        if let exact = radios.first(where: {
-            $0.title.hasPrefix("1 ") || $0.title.localizedCaseInsensitiveContains("allow this time")
-        }) {
-            return exact
+    internal nonisolated static func selectRadioIndex(
+        for choice: NativeAxApprovalChoice,
+        in titles: [String]
+    ) -> Int? {
+        switch choice {
+        case .openPanel:
+            return nil
+        case .allowOnce:
+            if let exact = titles.firstIndex(where: {
+                $0.hasPrefix("1 ") || $0.localizedCaseInsensitiveContains("allow this time")
+            }) {
+                return exact
+            }
+            return titles.indices.first
+        case .allowAlways:
+            let alwaysIndices = titles.indices.filter {
+                titles[$0].localizedCaseInsensitiveContains("always allow")
+            }
+            if let globalIndex = alwaysIndices.first(where: { titles[$0].hasPrefix("3 ") }) {
+                return globalIndex
+            }
+            return alwaysIndices.last
+        case .deny:
+            return titles.firstIndex(where: {
+                $0.hasPrefix("4 ") || $0.localizedCaseInsensitiveContains("no (")
+            })
         }
-        return radios.first
-    }
-
-    private nonisolated static func selectAllowAlwaysRadio(
-        in radios: [(title: String, element: AXUIElement)]
-    ) -> (title: String, element: AXUIElement)? {
-        let alwaysOptions = radios.filter {
-            $0.title.localizedCaseInsensitiveContains("always allow")
-        }
-        if let globalOption = alwaysOptions.first(where: { $0.title.hasPrefix("3 ") }) {
-            return globalOption
-        }
-        return alwaysOptions.last
-    }
-
-    private nonisolated static func selectDenyRadio(
-        in radios: [(title: String, element: AXUIElement)]
-    ) -> (title: String, element: AXUIElement)? {
-        radios.first(where: {
-            $0.title.hasPrefix("4 ") || $0.title.localizedCaseInsensitiveContains("no (")
-        })
     }
 
     // MARK: - AX 树遍历与卡片提取
-
-    private nonisolated static func scanAntigravityApprovalCards(appElem: AXUIElement) -> [ExtractedApprovalCard] {
-        scanAntigravityCards(appElem: appElem).approvalCards
-    }
 
     private nonisolated static func scanAntigravityCards(appElem: AXUIElement) -> ScannedAntigravityCards {
         var visitedNodes = 0
@@ -1584,11 +1451,10 @@ final class AntigravityAXApprovalBridge {
         if role == "AXButton" {
             if isSubmitButton(element) {
                 if let card = extractApprovalCard(
-                    submitButton: element,
                     ancestors: ancestors,
                     webAreaURLs: webAreaURLs
                 ) {
-                    let dedupKey = "\(card.headline)|\(card.radioButtons.map(\.title).joined(separator: "\n"))"
+                    let dedupKey = "\(card.headline)|\(card.radioTitles.joined(separator: "\n"))"
                     if seenCardKeys.insert(dedupKey).inserted {
                         cards.append(card)
                     }
@@ -1662,7 +1528,6 @@ final class AntigravityAXApprovalBridge {
     }
 
     private nonisolated static func extractApprovalCard(
-        submitButton: AXUIElement,
         ancestors: [AXUIElement],
         webAreaURLs: [String]
     ) -> ExtractedApprovalCard? {
@@ -1675,7 +1540,6 @@ final class AntigravityAXApprovalBridge {
             }
             guard let inspected = inspectCardContainer(
                 ancestor,
-                submitButton: submitButton,
                 webAreaURLs: webAreaURLs
             ) else {
                 continue
@@ -1698,12 +1562,10 @@ final class AntigravityAXApprovalBridge {
 
     private nonisolated static func inspectCardContainer(
         _ container: AXUIElement,
-        submitButton: AXUIElement,
         webAreaURLs: [String]
     ) -> InspectedContainer? {
         var inspectedNodes = 0
-        var radioButtons: [(title: String, element: AXUIElement)] = []
-        var skipButton: AXUIElement?
+        var radioTitles: [String] = []
         var headline: String?
         var hasAllowHeadline = false
         var fallbackHeadline: String?
@@ -1721,18 +1583,12 @@ final class AntigravityAXApprovalBridge {
             if role == "AXRadioButton" {
                 foundFirstRadio = true
                 if let title = radioButtonTitle(element), !title.isEmpty {
-                    radioButtons.append((title: title, element: element))
+                    radioTitles.append(title)
                 }
                 return
             }
 
             if role == "AXButton" {
-                if skipButton == nil,
-                   let title = axStringAttribute(element, kAXTitleAttribute as CFString)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines),
-                   title == "Skip" {
-                    skipButton = element
-                }
                 // 不把按钮内部文字（如 Copy / Skip / Submit）混入命令行预览。
                 return
             }
@@ -1764,7 +1620,7 @@ final class AntigravityAXApprovalBridge {
         walkContainer(container, depth: 0, insideButton: false)
 
         // 防误报铁律：同一容器内必须同时包含 Submit 按钮（调用方已确认其为祖先）与 >= 2 个 AXRadioButton。
-        guard radioButtons.count >= 2 else { return nil }
+        guard radioTitles.count >= 2 else { return nil }
 
         let resolvedHeadline = headline ?? fallbackHeadline ?? "Allow tool execution?"
         let codePreview = normalizeCodePreview(previewTokens)
@@ -1773,9 +1629,7 @@ final class AntigravityAXApprovalBridge {
             card: ExtractedApprovalCard(
                 headline: resolvedHeadline,
                 codePreview: codePreview,
-                radioButtons: radioButtons,
-                submitButton: submitButton,
-                skipButton: skipButton,
+                radioTitles: radioTitles,
                 webAreaURLs: webAreaURLs
             ),
             hasAllowHeadline: hasAllowHeadline
@@ -2030,12 +1884,8 @@ final class AntigravityAXApprovalBridge {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private nonisolated static func isRadioSelected(_ element: AXUIElement) -> Bool {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &value) == .success,
-              let value else {
-            return false
-        }
+    internal nonisolated static func interpretAXBool(_ value: Any?) -> Bool? {
+        guard let value else { return nil }
         if let boolVal = value as? Bool {
             return boolVal
         }
@@ -2044,9 +1894,19 @@ final class AntigravityAXApprovalBridge {
         }
         if let strVal = value as? String {
             let trimmed = strVal.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            return trimmed == "1" || trimmed == "true"
+            if trimmed == "1" || trimmed == "true" {
+                return true
+            }
+            if trimmed == "0" || trimmed == "false" {
+                return false
+            }
+            return nil
         }
-        return false
+        return nil
+    }
+
+    internal nonisolated static func isPressLikelyUnmounted(_ error: AXError) -> Bool {
+        error == .success || error == .invalidUIElement || error == .cannotComplete
     }
 
     // MARK: - 会话归属匹配与命令展示
@@ -2060,7 +1920,7 @@ final class AntigravityAXApprovalBridge {
         }
         guard !candidates.isEmpty else { return nil }
 
-        let radioTitles = card.radioButtons.map(\.title)
+        let radioTitles = card.radioTitles
         let quotedCommands = extractQuotedCommands(from: radioTitles)
         let normalizedPreview = card.codePreview.map(normalizeToolIdentifier)
 
@@ -2167,7 +2027,7 @@ final class AntigravityAXApprovalBridge {
            tool.toolName == "run_command",
            let detail = tool.detail?.trimmingCharacters(in: .whitespacesAndNewlines),
            !detail.isEmpty {
-            let quotedCommands = extractQuotedCommands(from: card.radioButtons.map(\.title))
+            let quotedCommands = extractQuotedCommands(from: card.radioTitles)
             let matchesPreview: Bool
             if let nonEmptyPreview {
                 matchesPreview = detail.localizedCaseInsensitiveContains(nonEmptyPreview)

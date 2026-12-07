@@ -47,7 +47,6 @@ struct CostAuditView: View {
     var showPageHeader: Bool = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @AppStorage(VigilPreferenceKeys.labsEnabled) private var labsEnabled: Bool = false
     @State private var selectedDays: Int = 7
     @State private var selectedAgentFilter: String? = nil
     @State private var sortMode: CostAuditSortMode = .wasteFirst
@@ -595,9 +594,9 @@ struct CostAuditView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
-                    if (labsEnabled && linkedPlaybook != nil) || extraClue != nil {
+                    if linkedPlaybook != nil || extraClue != nil {
                         HStack(spacing: 8) {
-                            if labsEnabled, let linked = linkedPlaybook {
+                            if let linked = linkedPlaybook {
                                 Text("关联策略：\(linked.playbookTitle)")
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(PulsePalette.sky.opacity(0.88))
@@ -668,28 +667,17 @@ struct CostAuditView: View {
 
     @ViewBuilder
     private func playbookActionControl(playbookId: String?) -> some View {
-        if labsEnabled {
-            if let resolved = resolvePlaybookAction(playbookId: playbookId) {
-                if resolved.alreadyEnabledAll {
-                    HStack(spacing: 6) {
-                        VigilStatusBadge(title: "策略已开启", tint: PulsePalette.emerald)
-                        VigilActionButton(
-                            title: "去查看",
-                            icon: "arrow.right",
-                            tone: .neutral
-                        ) {
-                            navigation.focusPlaybook(playbookId)
-                        }
-                    }
-                } else {
+        if let resolved = resolvePlaybookAction(playbookId: playbookId) {
+            if resolved.alreadyEnabledAll {
+                HStack(spacing: 6) {
+                    VigilStatusBadge(title: "策略已开启", tint: PulsePalette.emerald)
                     VigilActionButton(
-                        title: "去配置策略",
-                        icon: "slider.horizontal.3",
+                        title: "去查看",
+                        icon: "arrow.right",
                         tone: .neutral
                     ) {
                         navigation.focusPlaybook(playbookId)
                     }
-                    .help("跳转并展开「\(resolved.playbookTitle)」，查看说明后自行选择要挂载的 Agent")
                 }
             } else {
                 VigilActionButton(
@@ -699,6 +687,15 @@ struct CostAuditView: View {
                 ) {
                     navigation.focusPlaybook(playbookId)
                 }
+                .help("跳转并展开「\(resolved.playbookTitle)」，查看说明后自行选择要挂载的 Agent")
+            }
+        } else {
+            VigilActionButton(
+                title: "去配置策略",
+                icon: "slider.horizontal.3",
+                tone: .neutral
+            ) {
+                navigation.focusPlaybook(playbookId)
             }
         }
     }
@@ -707,22 +704,14 @@ struct CostAuditView: View {
     private func insightActionButton(for insight: BehaviorInsightCard) -> some View {
         switch insight.actionKind {
         case "enable_playbook":
-            if labsEnabled {
-                playbookActionControl(playbookId: insight.recommendedPlaybookId)
-            } else {
-                viewTypicalTasksButton(for: insight)
-            }
+            playbookActionControl(playbookId: insight.recommendedPlaybookId)
         case "distill_asset":
-            if labsEnabled {
-                VigilActionButton(
-                    title: "去经验沉淀",
-                    icon: "sparkles",
-                    tone: .neutral
-                ) {
-                    navigation.openExperienceDistill()
-                }
-            } else {
-                viewTypicalTasksButton(for: insight)
+            VigilActionButton(
+                title: "去经验沉淀",
+                icon: "sparkles",
+                tone: .neutral
+            ) {
+                navigation.openExperienceDistill()
             }
         default:
             viewTypicalTasksButton(for: insight)
@@ -830,9 +819,11 @@ struct CostAuditView: View {
                     .padding(.horizontal, 16)
                     .padding(.vertical, 16)
                 } else {
-                    ForEach(tasks) { task in
-                        VigilSettingsDivider()
-                        taskRow(task)
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(tasks) { task in
+                            VigilSettingsDivider()
+                            taskRow(task)
+                        }
                     }
                 }
             }
@@ -1175,17 +1166,15 @@ struct CostAuditView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            if labsEnabled {
-                if finding.actionKind == "enable_playbook" {
-                    playbookActionControl(playbookId: finding.recommendedPlaybookId)
-                } else if finding.actionKind == "distill_asset" {
-                    VigilActionButton(
-                        title: "去经验沉淀",
-                        icon: "sparkles",
-                        tone: .neutral
-                    ) {
-                        navigation.openExperienceDistill()
-                    }
+            if finding.actionKind == "enable_playbook" {
+                playbookActionControl(playbookId: finding.recommendedPlaybookId)
+            } else if finding.actionKind == "distill_asset" {
+                VigilActionButton(
+                    title: "去经验沉淀",
+                    icon: "sparkles",
+                    tone: .neutral
+                ) {
+                    navigation.openExperienceDistill()
                 }
             }
         }

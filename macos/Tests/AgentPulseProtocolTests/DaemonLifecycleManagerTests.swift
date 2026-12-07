@@ -183,6 +183,131 @@ final class DaemonLifecycleManagerTests: XCTestCase {
         XCTAssertEqual(resolved, latestNode.standardizedFileURL.path)
     }
 
+    func testResolveCliPathUsesBundledDaemonForStandaloneAppBundle() throws {
+        let appBundle = tempRoot.appendingPathComponent("Applications/Vigil.app", isDirectory: true)
+        let bundledCliURL = appBundle.appendingPathComponent(
+            DaemonPathResolver.bundledDaemonCliRelativePath,
+            isDirectory: false
+        )
+        try createRegularFile(at: bundledCliURL)
+
+        let staleCliURL = tempRoot.appendingPathComponent("stale-repo/dist/app/cli.js", isDirectory: false)
+        try createRegularFile(at: staleCliURL)
+        let defaults = makeIsolatedDefaults()
+        defaults.set(staleCliURL.path, forKey: DaemonPathResolver.lastKnownCliPathDefaultsKey)
+
+        let missingPlist = tempRoot.appendingPathComponent("nonexistent.plist").path
+        let resolved = DaemonPathResolver.resolveCliPath(
+            bundleURL: appBundle,
+            env: [:],
+            plistPath: missingPlist,
+            userDefaults: defaults,
+            fileManager: .default
+        )
+
+        XCTAssertEqual(resolved, bundledCliURL.standardizedFileURL.path)
+        XCTAssertEqual(
+            DaemonPathResolver.workingDirectory(forCliPath: resolved),
+            appBundle.appendingPathComponent("Contents/Resources/daemon", isDirectory: true).standardizedFileURL.path
+        )
+    }
+
+    func testResolveCliPathPrefersDevRepoParentOverBundledDaemon() throws {
+        let repoRoot = tempRoot.appendingPathComponent("dev-repo", isDirectory: true)
+        let devCliURL = repoRoot.appendingPathComponent("dist/app/cli.js", isDirectory: false)
+        try createRegularFile(at: devCliURL)
+
+        let devAppBundle = repoRoot.appendingPathComponent("macos/.build/Vigil.app", isDirectory: true)
+        let bundledCliURL = devAppBundle.appendingPathComponent(
+            DaemonPathResolver.bundledDaemonCliRelativePath,
+            isDirectory: false
+        )
+        try createRegularFile(at: bundledCliURL)
+
+        let missingPlist = tempRoot.appendingPathComponent("nonexistent.plist").path
+        let resolved = DaemonPathResolver.resolveCliPath(
+            bundleURL: devAppBundle,
+            env: [:],
+            plistPath: missingPlist,
+            userDefaults: makeIsolatedDefaults(),
+            fileManager: .default
+        )
+
+        XCTAssertEqual(resolved, devCliURL.standardizedFileURL.path)
+        XCTAssertEqual(
+            DaemonPathResolver.workingDirectory(forCliPath: resolved),
+            repoRoot.standardizedFileURL.path
+        )
+    }
+
+    func testResolveNodePathDiscoversFnmAndMiseVersionsDescending() throws {
+        let missingPlist = tempRoot.appendingPathComponent("nonexistent.plist").path
+
+        // 1) fnm XDG (~/.local/share/fnm/node-versions/*/installation/bin/node)
+        let fnmHome = tempRoot.appendingPathComponent("fnm-home", isDirectory: true)
+        let fnmOld = fnmHome.appendingPathComponent(".local/share/fnm/node-versions/v20.18.0/installation/bin/node")
+        let fnmLatest = fnmHome.appendingPathComponent(".local/share/fnm/node-versions/v22.12.0/installation/bin/node")
+        try createRegularFile(at: fnmOld, contents: "#!/bin/sh\n", executable: true)
+        try createRegularFile(at: fnmLatest, contents: "#!/bin/sh\n", executable: true)
+
+        let resolvedFnm = DaemonPathResolver.resolveNodePath(
+            env: ["PATH": "", "HOME": fnmHome.path],
+            plistPath: missingPlist,
+            commonPaths: [],
+            homeDir: fnmHome.path,
+            fileManager: .default
+        )
+        XCTAssertEqual(resolvedFnm, fnmLatest.standardizedFileURL.path)
+
+        // 2) fnm macOS Application Support (~/Library/Application Support/fnm/node-versions/*/installation/bin/node)
+        let fnmMacHome = tempRoot.appendingPathComponent("fnm-mac-home", isDirectory: true)
+        let fnmMacOld = fnmMacHome.appendingPathComponent("Library/Application Support/fnm/node-versions/v20.11.0/installation/bin/node")
+        let fnmMacLatest = fnmMacHome.appendingPathComponent("Library/Application Support/fnm/node-versions/v22.5.0/installation/bin/node")
+        try createRegularFile(at: fnmMacOld, contents: "#!/bin/sh\n", executable: true)
+        try createRegularFile(at: fnmMacLatest, contents: "#!/bin/sh\n", executable: true)
+
+        let resolvedFnmMac = DaemonPathResolver.resolveNodePath(
+            env: ["PATH": "", "HOME": fnmMacHome.path],
+            plistPath: missingPlist,
+            commonPaths: [],
+            homeDir: fnmMacHome.path,
+            fileManager: .default
+        )
+        XCTAssertEqual(resolvedFnmMac, fnmMacLatest.standardizedFileURL.path)
+
+        // 3) mise (~/.local/share/mise/installs/node/*/bin/node)
+        let miseHome = tempRoot.appendingPathComponent("mise-home", isDirectory: true)
+        let miseOld = miseHome.appendingPathComponent(".local/share/mise/installs/node/20.18.0/bin/node")
+        let miseLatest = miseHome.appendingPathComponent(".local/share/mise/installs/node/22.11.0/bin/node")
+        try createRegularFile(at: miseOld, contents: "#!/bin/sh\n", executable: true)
+        try createRegularFile(at: miseLatest, contents: "#!/bin/sh\n", executable: true)
+
+        let resolvedMise = DaemonPathResolver.resolveNodePath(
+            env: ["PATH": "", "HOME": miseHome.path],
+            plistPath: missingPlist,
+            commonPaths: [],
+            homeDir: miseHome.path,
+            fileManager: .default
+        )
+        XCTAssertEqual(resolvedMise, miseLatest.standardizedFileURL.path)
+
+        // 4) asdf installs (~/.asdf/installs/nodejs/*/bin/node)
+        let asdfHome = tempRoot.appendingPathComponent("asdf-home", isDirectory: true)
+        let asdfOld = asdfHome.appendingPathComponent(".asdf/installs/nodejs/20.18.0/bin/node")
+        let asdfLatest = asdfHome.appendingPathComponent(".asdf/installs/nodejs/22.9.0/bin/node")
+        try createRegularFile(at: asdfOld, contents: "#!/bin/sh\n", executable: true)
+        try createRegularFile(at: asdfLatest, contents: "#!/bin/sh\n", executable: true)
+
+        let resolvedAsdf = DaemonPathResolver.resolveNodePath(
+            env: ["PATH": "", "HOME": asdfHome.path],
+            plistPath: missingPlist,
+            commonPaths: [],
+            homeDir: asdfHome.path,
+            fileManager: .default
+        )
+        XCTAssertEqual(resolvedAsdf, asdfLatest.standardizedFileURL.path)
+    }
+
     // MARK: - 5. PulseStore.installMissingAgentHooks
 
     private final class SentMessageRecorder: @unchecked Sendable {
@@ -407,5 +532,132 @@ final class DaemonLifecycleManagerTests: XCTestCase {
         drawerHost.frame = NSRect(x: 0, y: 0, width: 610, height: 420)
         drawerHost.layoutSubtreeIfNeeded()
         XCTAssertEqual(drawerHost.frame.width, 610)
+    }
+
+    // MARK: - 7. Cold-Start Auto-Start Daemon
+
+    @MainActor
+    func testColdStartAutoStartsDaemonOnceWhenDisconnectedAndManageable() async {
+        let defaults = makeIsolatedDefaults()
+        let client = PulseSocketClient(socketPath: "/tmp/agent-pulse-autostart-\(UUID().uuidString).sock")
+        let store = PulseStore(
+            socketPath: client.socketPath,
+            client: client,
+            userDefaults: defaults
+        )
+        store.start()
+        defer { store.stop() }
+
+        let probe = DaemonInstallationProbe(
+            nodePath: "/opt/homebrew/bin/node",
+            cliPath: "/Applications/Vigil.app/Contents/Resources/daemon/dist/app/cli.js",
+            workingDirectory: "/Applications/Vigil.app/Contents/Resources/daemon",
+            launchAgentPlistPath: "/tmp/nonexistent-vigil.plist",
+            launchAgentInstalled: false,
+            launchAgentLoaded: false
+        )
+
+        var startCount = 0
+        let starterCalled = expectation(description: "starter invoked once")
+
+        store.scheduleColdStartDaemonAutoStart(
+            delayNanoseconds: 10_000_000,
+            probeProvider: { probe },
+            starter: {
+                startCount += 1
+                starterCalled.fulfill()
+            }
+        )
+
+        await fulfillment(of: [starterCalled], timeout: 2.0)
+        XCTAssertEqual(startCount, 1)
+        XCTAssertEqual(store.daemonProbe, probe)
+
+        // Calling again must not re-trigger auto-start
+        store.scheduleColdStartDaemonAutoStart(
+            delayNanoseconds: 10_000_000,
+            probeProvider: { probe },
+            starter: {
+                startCount += 1
+            }
+        )
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(startCount, 1)
+    }
+
+    @MainActor
+    func testColdStartSkipsAutoStartWhenAlreadyConnected() async {
+        let defaults = makeIsolatedDefaults()
+        let client = PulseSocketClient(socketPath: "/tmp/agent-pulse-autostart-connected-\(UUID().uuidString).sock")
+        let store = PulseStore(
+            socketPath: client.socketPath,
+            client: client,
+            userDefaults: defaults
+        )
+        store.start()
+        defer { store.stop() }
+
+        let probe = DaemonInstallationProbe(
+            nodePath: "/opt/homebrew/bin/node",
+            cliPath: "/Applications/Vigil.app/Contents/Resources/daemon/dist/app/cli.js",
+            workingDirectory: "/Applications/Vigil.app/Contents/Resources/daemon",
+            launchAgentPlistPath: "/tmp/nonexistent-vigil.plist",
+            launchAgentInstalled: false,
+            launchAgentLoaded: false
+        )
+
+        var startCount = 0
+        store.scheduleColdStartDaemonAutoStart(
+            delayNanoseconds: 50_000_000,
+            probeProvider: { probe },
+            starter: {
+                startCount += 1
+            }
+        )
+        store.handleConnectionStatusChanged(true)
+
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(startCount, 0)
+    }
+
+    @MainActor
+    func testColdStartSkipsAutoStartWhenPrerequisitesMissing() async {
+        let defaults = makeIsolatedDefaults()
+        let client = PulseSocketClient(socketPath: "/tmp/agent-pulse-autostart-missing-\(UUID().uuidString).sock")
+        let store = PulseStore(
+            socketPath: client.socketPath,
+            client: client,
+            userDefaults: defaults
+        )
+        store.start()
+        defer { store.stop() }
+
+        let missingProbe = DaemonInstallationProbe(
+            nodePath: nil,
+            cliPath: "/Applications/Vigil.app/Contents/Resources/daemon/dist/app/cli.js",
+            workingDirectory: "/Applications/Vigil.app/Contents/Resources/daemon",
+            launchAgentPlistPath: "/tmp/nonexistent-vigil.plist",
+            launchAgentInstalled: false,
+            launchAgentLoaded: false
+        )
+
+        let probeCalled = expectation(description: "probe executed")
+        var startCount = 0
+
+        store.scheduleColdStartDaemonAutoStart(
+            delayNanoseconds: 10_000_000,
+            probeProvider: {
+                probeCalled.fulfill()
+                return missingProbe
+            },
+            starter: {
+                startCount += 1
+            }
+        )
+
+        await fulfillment(of: [probeCalled], timeout: 2.0)
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(startCount, 0)
+        XCTAssertEqual(store.daemonProbe, missingProbe)
     }
 }

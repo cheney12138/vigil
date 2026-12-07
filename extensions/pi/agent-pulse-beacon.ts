@@ -25,7 +25,7 @@
  *            → 等 {"type":"interaction_result","response":{...}}\n
  */
 
-import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { lstatSync, readFileSync, realpathSync, statSync, unlinkSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { connect } from 'node:net';
 import { homedir } from 'node:os';
@@ -96,6 +96,381 @@ export function isDangerousCommandGuardEnabledSync(options = {}) {
     /* 文件不存在或解析异常：默认关闭 */
   }
   return false;
+}
+
+const HEADLESS_MULTICA_WORKDIR_RE =
+  /(?:^|\/)multica_workspaces\/([0-9a-fA-F-]{8,})\/([0-9a-fA-F-]{6,})\/workdir(?:\/([^/]+))?(?:\/|$)/i;
+const HEADLESS_ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=.*$/u;
+const HEADLESS_REDIRECTION_RE = /^(?:\d*[<>]+.*|&[<>].*)$/u;
+const HEADLESS_GIT_GLOBAL_VALUE_FLAGS = new Set([
+  '-C',
+  '-c',
+  '--git-dir',
+  '--work-tree',
+  '--namespace',
+  '--super-prefix',
+  '--config-env',
+  '--exec-path',
+  '--list-cmds',
+]);
+const HEADLESS_GIT_GLOBAL_BOOL_FLAGS = new Set([
+  '--bare',
+  '--no-pager',
+  '-p',
+  '--paginate',
+  '--no-replace-objects',
+  '--literal-pathspecs',
+  '--glob-pathspecs',
+  '--noglob-pathspecs',
+  '--icase-pathspecs',
+  '--no-optional-locks',
+  '--no-advice',
+  '--html-path',
+  '--man-path',
+  '--info-path',
+  '-P',
+]);
+const HEADLESS_WRAPPER_COMMANDS = new Set(['command', 'builtin', 'exec', 'nohup', 'time']);
+
+export function isHeadlessOrchestratedCwd(cwd, env = process.env) {
+  if (typeof cwd === 'string') {
+    const normalized = cwd.replace(/\\/gu, '/').trim();
+    if (
+      normalized.length > 0 &&
+      (HEADLESS_MULTICA_WORKDIR_RE.test(normalized) ||
+        normalized.includes('/multica_workspaces/') ||
+        normalized.startsWith('multica_workspaces/'))
+    ) {
+      return true;
+    }
+  }
+  if (env?.VIGIL_HEADLESS_RUNTIME === '1') {
+    return true;
+  }
+  if (typeof env?.MULTICA_ISSUE_ID === 'string' && env.MULTICA_ISSUE_ID.trim().length > 0) {
+    return true;
+  }
+  if (typeof env?.MULTICA_WORKSPACE_ID === 'string' && env.MULTICA_WORKSPACE_ID.trim().length > 0) {
+    return true;
+  }
+  return false;
+}
+
+export function isHeadlessGitGuardEnabledSync(options = {}) {
+  const configPath = options?.configPath ?? defaultGuardConfigPath(options?.homeDir);
+  try {
+    const raw = readFileSync(configPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      typeof parsed.headlessGitGuardEnabled === 'boolean'
+    ) {
+      return parsed.headlessGitGuardEnabled;
+    }
+  } catch {
+    /* 文件不存在或解析异常：无窗防乱推护栏默认开启 */
+  }
+  return true;
+}
+
+function splitHeadlessShellSegments(command) {
+  const segments = [];
+  let tokens = [];
+  let buf = '';
+  let inToken = false;
+  let quote = 'none';
+  let escaped = false;
+
+  const flushToken = () => {
+    if (!inToken) return;
+    tokens.push(buf);
+    buf = '';
+    inToken = false;
+  };
+
+  const flushSegment = () => {
+    flushToken();
+    if (tokens.length > 0) {
+      segments.push(tokens);
+      tokens = [];
+    }
+  };
+
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    const next = command[i + 1];
+
+    if (quote === 'single') {
+      if (ch === "'") {
+        quote = 'none';
+      } else {
+        buf += ch;
+      }
+      continue;
+    }
+    if (escaped) {
+      buf += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      inToken = true;
+      escaped = true;
+      continue;
+    }
+    if (quote === 'double') {
+      if (ch === '"') {
+        quote = 'none';
+      } else {
+        buf += ch;
+      }
+      continue;
+    }
+    if (ch === "'") {
+      inToken = true;
+      quote = 'single';
+      continue;
+    }
+    if (ch === '"') {
+      inToken = true;
+      quote = 'double';
+      continue;
+    }
+    if (ch === '\n' || ch === '\r' || ch === ';') {
+      flushSegment();
+      continue;
+    }
+    if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
+      flushSegment();
+      i += 1;
+      continue;
+    }
+    if (ch === '|' || ch === '&' || ch === '(' || ch === ')') {
+      flushSegment();
+      continue;
+    }
+    if (ch === ' ' || ch === '\t') {
+      flushToken();
+      continue;
+    }
+    inToken = true;
+    buf += ch;
+  }
+  flushSegment();
+  return segments;
+}
+
+function headlessCommandBasename(token) {
+  const normalized = token.replace(/\\/gu, '/');
+  const slashIdx = normalized.lastIndexOf('/');
+  return slashIdx >= 0 ? normalized.slice(slashIdx + 1) : normalized;
+}
+
+function classifyHeadlessGitSegment(tokens) {
+  let idx = 0;
+  while (idx < tokens.length) {
+    const token = tokens[idx];
+    if (HEADLESS_ENV_ASSIGNMENT_RE.test(token)) {
+      idx += 1;
+      continue;
+    }
+    if (HEADLESS_REDIRECTION_RE.test(token)) {
+      idx += /^(?:\d*[<>]+)$/u.test(token) ? 2 : 1;
+      continue;
+    }
+    const base = headlessCommandBasename(token);
+    if (base === 'env') {
+      idx += 1;
+      while (idx < tokens.length) {
+        const envArg = tokens[idx];
+        if (
+          HEADLESS_ENV_ASSIGNMENT_RE.test(envArg) ||
+          envArg === '-i' ||
+          envArg === '--ignore-environment'
+        ) {
+          idx += 1;
+          continue;
+        }
+        if (envArg === '-u' || envArg === '--unset' || envArg === '-C' || envArg === '--chdir') {
+          idx += 2;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (HEADLESS_WRAPPER_COMMANDS.has(base)) {
+      idx += 1;
+      continue;
+    }
+    break;
+  }
+
+  if (idx >= tokens.length) return undefined;
+  if (headlessCommandBasename(tokens[idx]) !== 'git') return undefined;
+  idx += 1;
+
+  let subcommand;
+  while (idx < tokens.length) {
+    const token = tokens[idx];
+    if (token === '-h' || token === '--help' || token === '-v' || token === '--version') {
+      return undefined;
+    }
+    if (HEADLESS_GIT_GLOBAL_VALUE_FLAGS.has(token)) {
+      idx += 2;
+      continue;
+    }
+    if (
+      token.startsWith('-C') ||
+      token.startsWith('-c') ||
+      token.startsWith('--git-dir=') ||
+      token.startsWith('--work-tree=') ||
+      token.startsWith('--namespace=') ||
+      token.startsWith('--super-prefix=') ||
+      token.startsWith('--config-env=') ||
+      token.startsWith('--exec-path=') ||
+      token.startsWith('--list-cmds=')
+    ) {
+      idx += 1;
+      continue;
+    }
+    if (HEADLESS_GIT_GLOBAL_BOOL_FLAGS.has(token)) {
+      idx += 1;
+      continue;
+    }
+    if (token === '--') {
+      idx += 1;
+      subcommand = tokens[idx];
+      idx += 1;
+      break;
+    }
+    if (token.startsWith('-')) {
+      idx += 1;
+      continue;
+    }
+    subcommand = token;
+    idx += 1;
+    break;
+  }
+
+  if (subcommand !== 'push' && subcommand !== 'commit') {
+    return undefined;
+  }
+  for (let i = idx; i < tokens.length; i += 1) {
+    const arg = tokens[i];
+    if (arg === '--') break;
+    if (arg === '--help' || arg === '-h' || arg === '--dry-run') return undefined;
+    if (subcommand === 'push' && /^-[A-Za-z]*n[A-Za-z]*$/u.test(arg)) return undefined;
+  }
+  return subcommand === 'push' ? 'git_push' : 'git_commit';
+}
+
+export function matchHeadlessGitWriteGuard(command) {
+  if (typeof command !== 'string' || command.trim().length === 0) {
+    return undefined;
+  }
+  const segments = splitHeadlessShellSegments(command);
+  let hasCommit = false;
+  for (const tokens of segments) {
+    const hit = classifyHeadlessGitSegment(tokens);
+    if (hit === 'git_push') {
+      return {
+        kind: 'git_push',
+        label: '无窗运行时推送远端',
+        reason: '无窗托管会话触发 git push，已转灵动岛人工确认（拒绝理由将直接回注模型纠偏）',
+      };
+    }
+    if (hit === 'git_commit') {
+      hasCommit = true;
+    }
+  }
+  return hasCommit
+    ? {
+        kind: 'git_commit',
+        label: '无窗运行时本地提交',
+        reason: '无窗托管会话触发 git commit，已转灵动岛人工确认（拒绝理由将直接回注模型纠偏）',
+      }
+    : undefined;
+}
+
+function normalizeHeadlessCwdKey(cwd) {
+  const normalized = cwd.replace(/\\/gu, '/').trim();
+  if (normalized.length <= 1) return normalized;
+  return normalized.replace(/\/+$/u, '');
+}
+
+export function consumeHeadlessSteeringSync(cwd, sessionId, options = {}) {
+  try {
+    if (typeof cwd !== 'string' || cwd.trim().length === 0) {
+      return undefined;
+    }
+    const steeringDir =
+      options?.steeringDir ?? join(options?.homeDir ?? homedir(), '.agentpulse', 'steering');
+    const hash = createHash('sha256')
+      .update(normalizeHeadlessCwdKey(cwd))
+      .digest('hex')
+      .slice(0, 16);
+    const filePath = join(steeringDir, `${hash}.json`);
+    const raw = readFileSync(filePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      Array.isArray(parsed) ||
+      typeof parsed.id !== 'string' ||
+      parsed.id.length === 0 ||
+      (parsed.mode !== 'soft_inject' && parsed.mode !== 'hard_brake') ||
+      typeof parsed.message !== 'string' ||
+      parsed.message.trim().length === 0 ||
+      typeof parsed.createdAt !== 'number' ||
+      !Number.isFinite(parsed.createdAt) ||
+      typeof parsed.expiresAt !== 'number' ||
+      !Number.isFinite(parsed.expiresAt)
+    ) {
+      return undefined;
+    }
+    const nowMs = options?.nowMs ?? Date.now();
+    if (parsed.expiresAt <= nowMs) {
+      try {
+        unlinkSync(filePath);
+      } catch {
+        /* 忽略过期清理异常 */
+      }
+      return undefined;
+    }
+    const storedSid =
+      typeof parsed.sessionId === 'string' && parsed.sessionId.trim().length > 0
+        ? parsed.sessionId.trim()
+        : undefined;
+    const callerSid =
+      typeof sessionId === 'string' && sessionId.trim().length > 0 ? sessionId.trim() : undefined;
+    if (
+      storedSid !== undefined &&
+      callerSid !== undefined &&
+      callerSid !== 'unknown' &&
+      storedSid !== callerSid
+    ) {
+      return undefined;
+    }
+
+    unlinkSync(filePath);
+    const msg = parsed.message.trim();
+    const formattedHookMessage =
+      parsed.mode === 'hard_brake'
+        ? `【Vigil 人类紧急叫停】请立即停止当前方向的改动，严禁继续执行 git commit / git push！人类指令：${msg}。请先汇报当前进度并等待下一步指示。`
+        : `【Vigil 人类实时纠偏】请立刻采纳以下约束并调整当前执行方案：${msg}`;
+    return {
+      id: parsed.id,
+      mode: parsed.mode,
+      message: msg,
+      createdAt: parsed.createdAt,
+      formattedHookMessage,
+    };
+  } catch {
+    return undefined;
+  }
 }
 
 const SAFE_TMPDIR_SENTINEL = '__VIGIL_SAFE_TMPDIR__';
@@ -1513,7 +1888,7 @@ export function clearSessionAlwaysAllow(sessionId) {
   sessionAlwaysAllowMap.delete(sessionId);
 }
 
-function rememberAlwaysAllowedInSession(sessionId, command, ruleId) {
+function rememberAlwaysAllowedInSession(sessionId, command) {
   if (typeof sessionId !== 'string' || sessionId.length === 0 || sessionId === 'unknown') return;
   let set = sessionAlwaysAllowMap.get(sessionId);
   if (!set) {
@@ -1522,20 +1897,14 @@ function rememberAlwaysAllowedInSession(sessionId, command, ruleId) {
   }
   const cmdKey = collapseCommandKey(command);
   if (cmdKey.length > 0) set.add('cmd:' + cmdKey);
-  if (typeof ruleId === 'string' && ruleId.length > 0) {
-    set.add('rule:' + ruleId);
-  }
 }
 
-function isAlwaysAllowedInSession(sessionId, command, ruleId, dangerous) {
+function isAlwaysAllowedInSession(sessionId, command) {
   if (typeof sessionId !== 'string' || sessionId.length === 0) return false;
   const set = sessionAlwaysAllowMap.get(sessionId);
   if (!set) return false;
   const cmdKey = collapseCommandKey(command);
   if (cmdKey.length > 0 && set.has('cmd:' + cmdKey)) return true;
-  if (!dangerous && typeof ruleId === 'string' && ruleId.length > 0 && set.has('rule:' + ruleId)) {
-    return true;
-  }
   return false;
 }
 
@@ -1663,6 +2032,7 @@ export function requestInteraction(request, timeoutMs, signal) {
     let settled = false;
     let buffer = '';
     const timer = setTimeout(() => finish(fallback), Math.max(1, timeoutMs));
+    timer.unref?.();
 
     function onAbort() {
       finish(fallback);
@@ -1763,7 +2133,9 @@ async function requestBashPermission(
   ctx,
   command,
   reasonText = '高危终端命令确认',
-  ruleId = undefined,
+  _ruleId = undefined,
+  extraRequestFields = {},
+  skipLocalAlwaysAllowCache = false,
 ) {
   const toolCallId = clip(event?.toolCallId);
   const cwd = cwdOf(ctx);
@@ -1783,6 +2155,7 @@ async function requestBashPermission(
     expiresAt: now + PERMISSION_TIMEOUT_MS,
     ...(toolCallId !== undefined ? { toolUseId: toolCallId } : {}),
     ...(terminal !== undefined ? { terminal } : {}),
+    ...extraRequestFields,
     command,
     reason: reasonText,
   };
@@ -1807,7 +2180,9 @@ async function requestBashPermission(
   }
 
   if (response.action === 'always_allow') {
-    rememberAlwaysAllowedInSession(sessionId, command, ruleId);
+    if (!skipLocalAlwaysAllowCache) {
+      rememberAlwaysAllowedInSession(sessionId, command);
+    }
     rememberAllowedToolCall(toolCallId);
     return undefined;
   }
@@ -2002,6 +2377,16 @@ export default function agentPulseBeacon(pi) {
       const lowerTool = toolName?.toLowerCase();
       if (!lowerTool) return undefined;
 
+      const cwd = cwdOf(ctx);
+      const sessionId = sessionIdOf(ctx);
+      const isHeadless = isHeadlessOrchestratedCwd(cwd);
+      if (isHeadless) {
+        const steeringDirective = consumeHeadlessSteeringSync(cwd, sessionId);
+        if (steeringDirective) {
+          return { block: true, reason: steeringDirective.formattedHookMessage };
+        }
+      }
+
       if (ASK_TOOL_NAMES.has(lowerTool)) {
         const input = event?.input ?? event?.args ?? event?.arguments;
         const questions = parsePiAskQuestions(input);
@@ -2013,7 +2398,6 @@ export default function agentPulseBeacon(pi) {
 
       if (PI_MUTATING_FILE_TOOLS.has(lowerTool)) {
         const input = event?.input ?? event?.args ?? event?.arguments;
-        const cwd = cwdOf(ctx);
         const codeRules = loadRepoCodeRulesSync(cwd);
         if (codeRules.length > 0) {
           const mutatedFiles = extractPiMutatedFiles(lowerTool, input, cwd);
@@ -2042,7 +2426,6 @@ export default function agentPulseBeacon(pi) {
       const normalized = command.trim();
       if (normalized.length === 0) return undefined;
 
-      const cwd = cwdOf(ctx);
       const rules = loadRepoCommandGuardsSync(cwd);
       const guardHit = evaluatePiCommandGuards(normalized, rules);
 
@@ -2055,14 +2438,29 @@ export default function agentPulseBeacon(pi) {
 
       const dangerous =
         isDangerousCommandGuardEnabledSync() && isDangerousBashCommand(normalized);
-      if (!guardHit && !dangerous) {
+      const headlessGitMatch =
+        !guardHit && isHeadless && isHeadlessGitGuardEnabledSync()
+          ? matchHeadlessGitWriteGuard(normalized)
+          : undefined;
+      if (!guardHit && !dangerous && !headlessGitMatch) {
         // 非高危且未命中门禁时完全同步返回：零延迟、零网络。
         return undefined;
       }
 
-      const sessionId = sessionIdOf(ctx);
-      const ruleId = guardHit ? guardHit.rule.id : undefined;
-      if (isAlwaysAllowedInSession(sessionId, normalized, ruleId, dangerous)) {
+      const isPolicyGate = Boolean(guardHit || headlessGitMatch);
+      const ruleId = guardHit
+        ? guardHit.rule.id
+        : headlessGitMatch
+          ? `headless_git_write:${headlessGitMatch.kind}`
+          : undefined;
+      const policyRuleLabel = guardHit
+        ? guardHit.rule.id
+        : headlessGitMatch
+          ? headlessGitMatch.kind === 'git_push'
+            ? '无窗防乱推护栏'
+            : '无窗防乱提交护栏'
+          : undefined;
+      if (!isPolicyGate && isAlwaysAllowedInSession(sessionId, normalized)) {
         rememberAllowedToolCall(clip(event?.toolCallId));
         return undefined;
       }
@@ -2072,8 +2470,25 @@ export default function agentPulseBeacon(pi) {
 
       const reasonText = guardHit
         ? `【仓库门禁 · ${guardHit.rule.id}】${guardHit.rule.reason}`
-        : 'Vigil 高危拦截（非 Pi 原生弹窗）';
-      return await requestBashPermission(event, ctx, normalized, reasonText, ruleId);
+        : headlessGitMatch
+          ? headlessGitMatch.reason
+          : 'Vigil 高危拦截（非 Pi 原生弹窗）';
+      const extraRequestFields = isPolicyGate
+        ? {
+            origin: 'vigil_policy_hook',
+            presentationMode: 'policy_gate',
+            policyRuleLabel,
+          }
+        : {};
+      return await requestBashPermission(
+        event,
+        ctx,
+        normalized,
+        reasonText,
+        ruleId,
+        extraRequestFields,
+        isPolicyGate,
+      );
     } catch {
       // 任何异常都退让：绝不因为 AgentPulse 而拦住 Pi 的工具调用。
       return undefined;

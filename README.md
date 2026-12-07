@@ -27,7 +27,32 @@ Strictly hexagonal 3-layer isolation:
 - **Layer 2 (`src/domain/**`, `packages/policy/src/**`, `packages/smartflow-core/domain/**`)** — 100% deterministic, zero Node I/O, zero LLM dependencies (enforced by `npm run check:purity`).
 - **Layer 3 (`SemanticAnnotation`)** — Optional on-demand / alerts-only LLM narrative overlay verified against Layer 1 facts.
 
-## Quick Start
+## Supported Coding Agents
+
+| Agent | Integration Mode | Capabilities |
+| :--- | :--- | :--- |
+| **Claude Code** | Native Hook (`PreToolUse` / `PostToolUse` / `Stop`) | Live timeline, policy enforcement, slow watchdog, QA receipt |
+| **Codex (CLI & Desktop)** | Native Hook / Session Watcher | Real-time command & file-diff telemetry, QA receipt |
+| **Pi** | Native Extension (`extensions/pi/agent-pulse-beacon.ts`) | Live tool/turn beacon, policy guard, conflict radar |
+| **GitHub Copilot** | Native Hook | Tool lifecycle tracking, policy guard, QA receipt |
+| **WorkBuddy** | Native Hook | Tool lifecycle tracking, policy guard, QA receipt |
+| **DSH** | Native Hook | Tool lifecycle tracking, policy guard, QA receipt |
+| **Antigravity** | Local Trace + Native Host Jump | Session monitoring, approval surface, host-window jump (optional macOS Accessibility permission) |
+
+## Beta Install (`0.1.0` macOS 14+)
+
+Vigil `0.1.0` beta bundles the standalone Node daemon directly inside `Vigil.app` (`Contents/Resources/daemon/`).
+
+1. **Prerequisite**: Install `Node.js >= 22.5` (required for built-in `node:sqlite` with zero native C++ build dependencies; supports Homebrew, `nvm`, `fnm`, `mise`, `volta`, and `asdf`).
+2. **Download**: Grab `Vigil-0.1.0.dmg` from [GitHub Releases](https://github.com/cheney12138/vigil/releases) and drag `Vigil.app` into `/Applications`.
+3. **First Launch (Unsigned / Dev-Signed Beta)**: If macOS Gatekeeper blocks the first launch, clear the quarantine attribute:
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/Vigil.app
+   ```
+   On first launch, Vigil automatically starts its bundled daemon and runs an initial background scan of your local agent sessions to build `~/.smartflow/trace.db` for experience rules and analytics. Future updates can be installed in-app via Sparkle (**检查更新…**).
+4. **Feedback & Issues**: Report bugs or feature requests at [github.com/cheney12138/vigil/issues](https://github.com/cheney12138/vigil/issues).
+
+## Developer Quick Start
 
 ```bash
 # Install & build TypeScript monorepo (daemon + policy + smartflow)
@@ -38,9 +63,11 @@ npm run build
 npm run check:purity
 npm test
 
-# Build & test macOS Notch App (macOS 14+ / Swift 6)
+# Build, stage bundled daemon & run local Vigil.app (macOS 14+ / XcodeGen + mcak)
+cd macos && mcak dev
+
+# Run Swift unit tests
 swift test --package-path macos
-./macos/scripts/build-app.sh release
 
 # Inspect blackbox trace timeline
 npm run replay -- trace --last 30m

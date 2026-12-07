@@ -36,6 +36,7 @@ const MODEL_SPEC_DEEPSEEK: ModelSpec = { inputPerM: 0.55, outputPerM: 2.19, cont
 const MODEL_SPEC_CHINA_OPEN: ModelSpec = { inputPerM: 0.5, outputPerM: 2.0, contextWindow: 128_000 };
 
 const O3_WORD_PATTERN = /(?:^|[^a-z0-9])o3(?:$|[^a-z0-9])/u;
+const ONE_M_WINDOW_PATTERN = /\[1m\]|(?:^|[-_\s/])1m(?:$|[-_\s/])/i;
 
 function nonEmptyText(value: string | undefined): string | undefined {
   if (value === undefined) {
@@ -52,19 +53,7 @@ function toNonNegativeInt(value: number | undefined): number {
   return Math.round(value);
 }
 
-/**
- * Case-insensitive substring lookup for model pricing (USD per 1M tokens) and
- * default context window size. Specific/mini variants are matched before
- * broader family patterns. Returns `undefined` for unknown models so we never
- * fabricate cost estimates.
- */
-export function lookupModelSpec(model: string | undefined): ModelSpec | undefined {
-  const cleaned = nonEmptyText(model);
-  if (cleaned === undefined) {
-    return undefined;
-  }
-  const normalized = cleaned.toLowerCase();
-
+function matchBaseModelSpec(normalized: string): ModelSpec | undefined {
   // Anthropic Claude
   if (normalized.includes('opus')) {
     return MODEL_SPEC_CLAUDE_OPUS;
@@ -123,7 +112,8 @@ export function lookupModelSpec(model: string | undefined): ModelSpec | undefine
   }
   if (
     (normalized.includes('gemini') && normalized.includes('pro')) ||
-    normalized.includes('carbon')
+    normalized.includes('carbon') ||
+    normalized.includes('neon')
   ) {
     return MODEL_SPEC_GEMINI_PRO;
   }
@@ -144,6 +134,30 @@ export function lookupModelSpec(model: string | undefined): ModelSpec | undefine
   }
 
   return undefined;
+}
+
+/**
+ * Case-insensitive substring lookup for model pricing (USD per 1M tokens) and
+ * default context window size. Specific/mini variants are matched before
+ * broader family patterns. Recognizes explicit `[1m]` / `1m` context variants
+ * and returns `undefined` for unknown models so we never fabricate cost estimates.
+ */
+export function lookupModelSpec(model: string | undefined): ModelSpec | undefined {
+  const cleaned = nonEmptyText(model);
+  if (cleaned === undefined) {
+    return undefined;
+  }
+  const spec = matchBaseModelSpec(cleaned.toLowerCase());
+  if (spec === undefined) {
+    return undefined;
+  }
+  if (spec.contextWindow < 1_000_000 && ONE_M_WINDOW_PATTERN.test(cleaned)) {
+    return {
+      ...spec,
+      contextWindow: 1_000_000,
+    };
+  }
+  return spec;
 }
 
 /**
@@ -206,7 +220,6 @@ export function aggregateTurnTelemetry(facts: readonly FactEvent[]): TurnTelemet
 
 function evaluateWaveBudgetAlert(
   contextFillRatio: number | undefined,
-  estimatedCostUsd: number | undefined,
 ): WaveBudgetAlert | undefined {
   if (contextFillRatio !== undefined && contextFillRatio >= 0.85) {
     const pct = Math.round(contextFillRatio * 100);
@@ -216,26 +229,12 @@ function evaluateWaveBudgetAlert(
       suggestion: '继续对话易失忆或触发频繁压缩，建议复制止损交接包切新会话',
     };
   }
-  if (estimatedCostUsd !== undefined && estimatedCostUsd >= 2.5) {
-    return {
-      severity: 'red',
-      reason: `本波估算消耗已达 $${estimatedCostUsd.toFixed(2)}`,
-      suggestion: '开销较高，建议检查方向或复制交接包收敛范围',
-    };
-  }
   if (contextFillRatio !== undefined && contextFillRatio >= 0.72) {
     const pct = Math.round(contextFillRatio * 100);
     return {
       severity: 'amber',
       reason: `上下文水位已达 ${pct}%`,
       suggestion: '接近压缩阈值，任务收尾前可提前备好交接包',
-    };
-  }
-  if (estimatedCostUsd !== undefined && estimatedCostUsd >= 1.0) {
-    return {
-      severity: 'amber',
-      reason: `本波估算消耗约 $${estimatedCostUsd.toFixed(2)}`,
-      suggestion: '可留意迭代步数，避免隐性空转',
     };
   }
   return undefined;
@@ -253,8 +252,8 @@ export function buildWaveLiveTelemetry(
   let outputTokens = 0;
   let totalTokens = 0;
   let llmCalls = 0;
-  let latestContextTokens: number | undefined;
-  let model: string | undefined;
+  let maxRawContextTokens: number | undefined;
+  let latestModel: string | undefined;
   let latestModelSortKey = Number.NEGATIVE_INFINITY;
 
   for (const turn of turns) {
@@ -269,9 +268,9 @@ export function buildWaveLiveTelemetry(
 
     if (
       telemetry.latestContextTokens !== undefined &&
-      (latestContextTokens === undefined || telemetry.latestContextTokens > latestContextTokens)
+      (maxRawContextTokens === undefined || telemetry.latestContextTokens > maxRawContextTokens)
     ) {
-      latestContextTokens = telemetry.latestContextTokens;
+      maxRawContextTokens = telemetry.latestContextTokens;
     }
 
     const turnModel = nonEmptyText(telemetry.latestModel);
@@ -279,7 +278,7 @@ export function buildWaveLiveTelemetry(
       const sortKey = turn.endedAt ?? turn.startedAt;
       if (sortKey >= latestModelSortKey) {
         latestModelSortKey = sortKey;
-        model = turnModel;
+        latestModel = turnModel;
       }
     }
   }
@@ -288,23 +287,71 @@ export function buildWaveLiveTelemetry(
     return undefined;
   }
 
-  const spec = model === undefined ? undefined : lookupModelSpec(model);
-  const estimatedCostUsd =
-    spec === undefined
-      ? undefined
-      : Number(
-          ((inputTokens * spec.inputPerM + outputTokens * spec.outputPerM) / 1_000_000).toFixed(4),
-        );
-  const contextWindowTokens = spec?.contextWindow;
-  const contextFillRatio =
-    latestContextTokens !== undefined &&
-    latestContextTokens > 0 &&
-    contextWindowTokens !== undefined &&
-    contextWindowTokens > 0
-      ? Math.min(1, Number((latestContextTokens / contextWindowTokens).toFixed(4)))
-      : undefined;
+  const latestSpec = latestModel === undefined ? undefined : lookupModelSpec(latestModel);
+  let costSum = 0;
+  let hasKnownCost = false;
+  let bottleneck:
+    | {
+        readonly contextTokens: number;
+        readonly windowTokens: number;
+        readonly model: string;
+        readonly rawRatio: number;
+        readonly sortKey: number;
+      }
+    | undefined;
 
-  const budgetAlert = evaluateWaveBudgetAlert(contextFillRatio, estimatedCostUsd);
+  for (const turn of turns) {
+    const telemetry = turn.telemetry;
+    if (telemetry === undefined) {
+      continue;
+    }
+    const turnModel = nonEmptyText(telemetry.latestModel) ?? latestModel;
+    const turnSpec = (turnModel === undefined ? undefined : lookupModelSpec(turnModel)) ?? latestSpec;
+    if (turnSpec !== undefined) {
+      costSum +=
+        (telemetry.inputTokens * turnSpec.inputPerM + telemetry.outputTokens * turnSpec.outputPerM) /
+        1_000_000;
+      hasKnownCost = true;
+    }
+
+    const ctxTokens = telemetry.latestContextTokens;
+    if (
+      ctxTokens !== undefined &&
+      ctxTokens > 0 &&
+      turnModel !== undefined &&
+      turnSpec !== undefined &&
+      turnSpec.contextWindow > 0
+    ) {
+      const rawRatio = ctxTokens / turnSpec.contextWindow;
+      const sortKey = turn.endedAt ?? turn.startedAt;
+      const isHigherRatio =
+        bottleneck === undefined ||
+        rawRatio > bottleneck.rawRatio ||
+        (rawRatio === bottleneck.rawRatio &&
+          (ctxTokens > bottleneck.contextTokens ||
+            (ctxTokens === bottleneck.contextTokens && sortKey >= bottleneck.sortKey)));
+      if (isHigherRatio) {
+        bottleneck = {
+          contextTokens: ctxTokens,
+          windowTokens: turnSpec.contextWindow,
+          model: turnModel,
+          rawRatio,
+          sortKey,
+        };
+      }
+    }
+  }
+
+  const estimatedCostUsd = hasKnownCost ? Number(costSum.toFixed(4)) : undefined;
+  const latestContextTokens = bottleneck?.contextTokens ?? maxRawContextTokens;
+  const contextWindowTokens = bottleneck?.windowTokens ?? latestSpec?.contextWindow;
+  const contextFillRatio =
+    bottleneck !== undefined
+      ? Math.min(1, Number(bottleneck.rawRatio.toFixed(4)))
+      : undefined;
+  const model = bottleneck?.model ?? latestModel;
+
+  const budgetAlert = evaluateWaveBudgetAlert(contextFillRatio);
 
   return {
     inputTokens,

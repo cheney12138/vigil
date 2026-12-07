@@ -49,7 +49,6 @@ struct LlmSettingsView: View {
     var showPageHeader: Bool = true
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @AppStorage(VigilPreferenceKeys.labsEnabled) private var labsEnabled: Bool = false
 
     // 场景模型分配草稿态
     @State private var draftDiagnosisProfileId: String = ""
@@ -95,9 +94,7 @@ struct LlmSettingsView: View {
             if showPageHeader {
                 SettingsPageHeader(
                     title: "模型接入",
-                    subtitle: labsEnabled
-                        ? "自动发现本机已登录模型渠道，为「手办解读」与「经验复核」独立指定模型，或按厂商预设接入外部与本地模型，修改后实时热生效。"
-                        : "自动发现本机已登录模型渠道，为灵动岛「手办解读」指定模型，或按厂商预设接入外部与本地模型，修改后实时热生效。"
+                    subtitle: "自动发现本机已登录模型渠道，为「手办解读」与「经验复核」独立指定模型，或按厂商预设接入外部与本地模型，修改后实时热生效。"
                 )
             }
 
@@ -147,12 +144,8 @@ struct LlmSettingsView: View {
             profile: assetProfile
         )
 
-        let masterTitle = labsEnabled
-            ? "启用外部模型（手办解读与 AI 复核）"
-            : "启用外部模型（灵动岛手办解读 · 可选）"
-        let masterDescription = labsEnabled
-            ? "开启后将按下方场景分配自动调用外部或本地模型；关闭时仅运行本地 0-Token 规则引擎。"
-            : "可选：为灵动岛手办解读接入本地或外部模型，不配置也可 100% 使用全部监护、审批与耗能透视能力"
+        let masterTitle = "启用外部模型（手办解读与 AI 复核）"
+        let masterDescription = "开启后将按下方场景分配自动调用外部或本地模型；关闭时仅运行本地 0-Token 规则引擎。"
 
         return VigilSettingsSection("外部模型与场景分配", isFirst: true) {
             // Row 1：总控行（右侧仅保留开关）
@@ -207,45 +200,43 @@ struct LlmSettingsView: View {
                 fallbackActive: snapshot?.activeDiagnosis
             )
 
-            if labsEnabled {
-                VigilSettingsDivider()
+            VigilSettingsDivider()
 
-                // Row 3：经验沉淀 · AI 复核与改写
-                VigilSettingsRow(
-                    title: "经验沉淀 · AI 复核与改写",
-                    description: shareAssetReviewWithDiagnosis
-                        ? "与手办解读共用：当前沿用 \(sharedDiagnosisSummary(diagnosisProfile: diagnosisProfile))"
-                        : "独立指定用于单卡 AI 复核与改写的推理模型"
-                ) {
-                    VigilAnimatedToggle(
-                        isOn: shareAssetReviewWithDiagnosis,
-                        accessibilityTitle: "与手办解读共用同一模型"
-                    ) { nextValue in
-                        shareAssetReviewWithDiagnosis = nextValue
-                        if !nextValue && draftAssetReviewProfileId.isEmpty {
-                            if let first = profile(forId: draftDiagnosisProfileId) ?? profiles.first {
-                                draftAssetReviewProfileId = first.id
-                                draftAssetReviewModel = first.defaultModel
-                                draftAssetReviewApiFormat = first.apiFormat
-                            }
+            // Row 3：经验沉淀 · AI 复核与改写
+            VigilSettingsRow(
+                title: "经验沉淀 · AI 复核与改写",
+                description: shareAssetReviewWithDiagnosis
+                    ? "与手办解读共用：当前沿用 \(sharedDiagnosisSummary(diagnosisProfile: diagnosisProfile))"
+                    : "独立指定用于单卡 AI 复核与改写的推理模型"
+            ) {
+                VigilAnimatedToggle(
+                    isOn: shareAssetReviewWithDiagnosis,
+                    accessibilityTitle: "与手办解读共用同一模型"
+                ) { nextValue in
+                    shareAssetReviewWithDiagnosis = nextValue
+                    if !nextValue && draftAssetReviewProfileId.isEmpty {
+                        if let first = profile(forId: draftDiagnosisProfileId) ?? profiles.first {
+                            draftAssetReviewProfileId = first.id
+                            draftAssetReviewModel = first.defaultModel
+                            draftAssetReviewApiFormat = first.apiFormat
                         }
                     }
                 }
+            }
 
-                if !shareAssetReviewWithDiagnosis {
-                    VigilSettingsDivider()
-                    roleAssignmentBlock(
-                        title: "独立指定 AI 复核模型",
-                        description: "仅影响经验沉淀卡片的「AI 复核」与「追问改写」，可独立切换为强推理模型。",
-                        testTargetKey: "asset_review",
-                        profileId: $draftAssetReviewProfileId,
-                        modelId: $draftAssetReviewModel,
-                        apiFormat: $draftAssetReviewApiFormat,
-                        resolvedFormat: assetResolvedFormat,
-                        selectedProfile: assetProfile,
-                        fallbackActive: snapshot?.activeAssetReview
-                    )
-                }
+            if !shareAssetReviewWithDiagnosis {
+                VigilSettingsDivider()
+                roleAssignmentBlock(
+                    title: "独立指定 AI 复核模型",
+                    description: "仅影响经验沉淀卡片的「AI 复核」与「追问改写」，可独立切换为强推理模型。",
+                    testTargetKey: "asset_review",
+                    profileId: $draftAssetReviewProfileId,
+                    modelId: $draftAssetReviewModel,
+                    apiFormat: $draftAssetReviewApiFormat,
+                    resolvedFormat: assetResolvedFormat,
+                    selectedProfile: assetProfile,
+                    fallbackActive: snapshot?.activeAssetReview
+                )
             }
 
             if hasAssignmentChanges {

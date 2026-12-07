@@ -151,5 +151,58 @@ export interface AssetWorkbenchPort {
   }): number;
 }
 
+export interface WaveCheckpointCaptureResult {
+  readonly checkpointId: string;
+  readonly waveId: string;
+  readonly cwd: string;
+  readonly repoRoot: string;
+  readonly treeSha: string;
+  readonly headCommit?: string;
+  readonly capturedAt: number;
+}
+
+export interface WaveCheckpointRollbackRequest {
+  readonly checkpointId: string;
+  readonly cwd: string;
+  readonly filePaths: readonly string[];
+}
+
+export interface WaveCheckpointRollbackResult {
+  readonly ok: boolean;
+  readonly checkpointId: string;
+  readonly restoredFiles: readonly string[];
+  readonly removedNewFiles: readonly string[];
+  readonly safetyCheckpointId?: string;
+  readonly summary: string;
+  readonly error?: string;
+}
+
+export interface WaveCheckpointPort {
+  capture(cwd: string, waveId: string): Promise<WaveCheckpointCaptureResult | null>;
+  rollback(request: WaveCheckpointRollbackRequest): Promise<WaveCheckpointRollbackResult>;
+  undoRollback(checkpointId: string, cwd: string): Promise<WaveCheckpointRollbackResult>;
+}
+
+export interface OrchestratorCommentRequest {
+  readonly provider: string;
+  readonly issueId: string;
+  readonly content: string;
+  readonly cwd?: string;
+}
+
+export interface OrchestratorCommentResult {
+  readonly ok: boolean;
+  readonly provider: string;
+  readonly issueId: string;
+  readonly summary: string;
+  readonly error?: string;
+}
+
+export interface OrchestratorBridgePort {
+  readonly provider: string;
+  canHandle(input: { readonly cwd?: string; readonly issueId?: string }): boolean;
+  postFollowUpComment(request: OrchestratorCommentRequest): Promise<OrchestratorCommentResult>;
+}
+
 export * from './live.js';
 export * from './managed-artifacts.js';

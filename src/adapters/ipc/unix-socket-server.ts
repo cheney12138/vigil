@@ -37,6 +37,7 @@ import type {
   IpcServerHandlers,
   IpcServerMessage,
   IpcServerPort,
+  LiveCorrectionKind,
   LlmConfigSaveRequest,
   LlmConfigTestRequest,
   ManagedAgentSourceId,
@@ -60,6 +61,15 @@ const ASSET_DECISION_ACTIONS: ReadonlySet<string> = new Set([
   'promote',
   'dismiss',
   'archive_covered',
+]);
+const POLICY_RULE_SCOPES: ReadonlySet<string> = new Set(['global', 'private_project']);
+const POLICY_RULE_ACTIONS: ReadonlySet<string> = new Set(['deny', 'confirm', 'allow']);
+const LIVE_CORRECTION_KINDS: ReadonlySet<string> = new Set<LiveCorrectionKind>([
+  'approval_deny',
+  'approval_deny_rule',
+  'wave_rollback',
+  'manual_interrupt',
+  'copy_steering',
 ]);
 const ASSET_DISMISS_REASONS: ReadonlySet<string> = new Set([
   'one_off',
@@ -165,7 +175,10 @@ export interface UnixSocketServerOptions {
     readonly maxWorkspaces?: number;
   }) => void;
   readonly onClearCompletedWorkspaces?: () => void;
-  readonly onRuntimeGuardrailConfig?: (enabled: boolean) => void;
+  readonly onRuntimeGuardrailConfig?: (
+    enabled: boolean,
+    extra?: { readonly headlessGitGuardEnabled?: boolean; readonly skipRuntimeHintsUpdate?: boolean },
+  ) => void;
   readonly onDangerousCommandGuardConfig?: (enabled: boolean) => void;
 }
 
@@ -527,7 +540,12 @@ export class UnixSocketServer implements IpcServerPort {
     | ((config: { readonly idleRetentionMinutes?: number; readonly maxWorkspaces?: number }) => void)
     | undefined;
   private readonly onClearCompletedWorkspacesOption: (() => void) | undefined;
-  private readonly onRuntimeGuardrailConfigOption: ((enabled: boolean) => void) | undefined;
+  private readonly onRuntimeGuardrailConfigOption:
+    | ((
+        enabled: boolean,
+        extra?: { readonly headlessGitGuardEnabled?: boolean; readonly skipRuntimeHintsUpdate?: boolean },
+      ) => void)
+    | undefined;
   private readonly onDangerousCommandGuardConfigOption: ((enabled: boolean) => void) | undefined;
   private readonly clients = new Set<ClientState>();
   /** requestId → 发起该交互请求的连接与唯一令牌（等待期间断开或被覆盖时精确清理）。 */
@@ -936,6 +954,30 @@ export class UnixSocketServer implements IpcServerPort {
       case 'revoke_always_allow_rule':
         this.handleRevokeAlwaysAllowRule(state, message);
         return;
+      case 'rollback_wave_checkpoint':
+        this.handleRollbackWaveCheckpoint(state, message);
+        return;
+      case 'undo_wave_rollback':
+        this.handleUndoWaveRollback(state, message);
+        return;
+      case 'policy_rule_upsert':
+        this.handlePolicyRuleUpsert(state, message);
+        return;
+      case 'policy_rule_delete':
+        this.handlePolicyRuleDelete(state, message);
+        return;
+      case 'record_live_correction':
+        this.handleRecordLiveCorrection(state, message);
+        return;
+      case 'headless_steer_enqueue':
+        this.handleHeadlessSteerEnqueue(state, message);
+        return;
+      case 'headless_steer_clear':
+        this.handleHeadlessSteerClear(state, message);
+        return;
+      case 'orchestrator_post_comment':
+        this.handleOrchestratorPostComment(state, message);
+        return;
       default:
         this.write(state, {
           type: 'error',
@@ -1199,8 +1241,31 @@ export class UnixSocketServer implements IpcServerPort {
 
     const hasSubscribers = this.hasSubscriberOtherThan(state);
     this.interactionRequesters.set(request.requestId, { token, state });
+    const isRequesterAlive = (): boolean => {
+      if (this.stopping || state.closed || state.socket.destroyed || !state.socket.writable) {
+        return false;
+      }
+      const current = this.interactionRequesters.get(request.requestId);
+      return current !== undefined && current.token === token;
+    };
+    const requestContext: {
+      readonly hasSubscribers: boolean;
+      readonly isRequesterAlive?: () => boolean;
+    } = {
+      hasSubscribers,
+      isRequesterAlive,
+    };
     void Promise.resolve()
-      .then(() => handler(request, { hasSubscribers }))
+      .then(() => {
+        if (!isRequesterAlive()) {
+          return {
+            requestId: request.requestId,
+            action: 'fallback_native' as const,
+            reason: 'requester_disconnected',
+          };
+        }
+        return handler(request, requestContext);
+      })
       .then(
         (response) => settle(response),
         (error: unknown) =>
@@ -1690,6 +1755,8 @@ export class UnixSocketServer implements IpcServerPort {
     const rawEnabled = (message as { enabled?: unknown }).enabled;
     const rawDangerous = (message as { dangerousCommandGuardEnabled?: unknown })
       .dangerousCommandGuardEnabled;
+    const rawHeadlessGitGuard = (message as { headlessGitGuardEnabled?: unknown })
+      .headlessGitGuardEnabled;
 
     if (rawEnabled !== undefined && typeof rawEnabled !== 'boolean') {
       this.write(state, {
@@ -1707,7 +1774,19 @@ export class UnixSocketServer implements IpcServerPort {
       });
       return;
     }
-    if (rawEnabled === undefined && rawDangerous === undefined) {
+    if (rawHeadlessGitGuard !== undefined && typeof rawHeadlessGitGuard !== 'boolean') {
+      this.write(state, {
+        type: 'error',
+        message: 'runtime_guardrail_config 的 headlessGitGuardEnabled 必须为布尔值',
+        ts: Date.now(),
+      });
+      return;
+    }
+    if (
+      rawEnabled === undefined &&
+      rawDangerous === undefined &&
+      rawHeadlessGitGuard === undefined
+    ) {
       this.write(state, {
         type: 'error',
         message: 'runtime_guardrail_config 缺少布尔型 enabled 字段',
@@ -1721,7 +1800,7 @@ export class UnixSocketServer implements IpcServerPort {
     const dangerousHandler =
       this.handlers?.onDangerousCommandGuardConfig ?? this.onDangerousCommandGuardConfigOption;
 
-    if (rawEnabled !== undefined && runtimeHandler === undefined) {
+    if ((rawEnabled !== undefined || rawHeadlessGitGuard !== undefined) && runtimeHandler === undefined) {
       this.write(state, {
         type: 'ack',
         requestType: 'runtime_guardrail_config',
@@ -1744,7 +1823,17 @@ export class UnixSocketServer implements IpcServerPort {
 
     try {
       if (rawEnabled !== undefined) {
-        runtimeHandler?.(rawEnabled);
+        runtimeHandler?.(
+          rawEnabled,
+          rawHeadlessGitGuard === undefined
+            ? undefined
+            : { headlessGitGuardEnabled: rawHeadlessGitGuard },
+        );
+      } else if (rawHeadlessGitGuard !== undefined) {
+        runtimeHandler?.(false, {
+          headlessGitGuardEnabled: rawHeadlessGitGuard,
+          skipRuntimeHintsUpdate: true,
+        });
       }
       if (rawDangerous !== undefined) {
         dangerousHandler?.(rawDangerous);
@@ -2173,6 +2262,655 @@ export class UnixSocketServer implements IpcServerPort {
           requestType: 'revoke_always_allow_rule',
           ok: false,
           detail: error instanceof Error ? error.message : String(error),
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleRollbackWaveCheckpoint(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'rollback_wave_checkpoint' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const requestId = nonEmptyString(raw.requestId);
+    if (requestId === undefined) {
+      this.write(state, {
+        type: 'error',
+        message: 'rollback_wave_checkpoint 缺少必要字段（requestId）',
+        ts: Date.now(),
+      });
+      return;
+    }
+    const cwd = nonEmptyString(raw.cwd);
+    const waveId = nonEmptyString(raw.waveId);
+    if (cwd === undefined || waveId === undefined) {
+      this.write(state, {
+        type: 'wave_checkpoint_result',
+        requestId,
+        action: 'rollback',
+        cwd: cwd ?? '',
+        waveId: waveId ?? '',
+        ok: false,
+        summary: 'rollback_wave_checkpoint 缺少 cwd 或 waveId',
+        error: 'INVALID_REQUEST',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const handler = this.handlers?.onRollbackWaveCheckpoint;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'wave_checkpoint_result',
+        requestId,
+        action: 'rollback',
+        cwd,
+        waveId,
+        ok: false,
+        summary: '波次快照回退服务未启用',
+        error: 'NOT_ENABLED',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const checkpointId = nonEmptyString(raw.checkpointId);
+    const filePaths = Array.isArray(raw.filePaths)
+      ? raw.filePaths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+      : undefined;
+
+    void Promise.resolve()
+      .then(() =>
+        handler({
+          requestId,
+          cwd,
+          waveId,
+          ...(checkpointId === undefined ? {} : { checkpointId }),
+          ...(filePaths === undefined ? {} : { filePaths }),
+        }),
+      )
+      .then((result) => {
+        const ts = Date.now();
+        this.write(state, {
+          type: 'wave_checkpoint_result',
+          requestId,
+          action: 'rollback',
+          cwd,
+          waveId,
+          ok: result.ok,
+          summary: result.summary,
+          ...(result.restoredCount === undefined ? {} : { restoredCount: result.restoredCount }),
+          ...(result.removedCount === undefined ? {} : { removedCount: result.removedCount }),
+          ...(result.error === undefined ? {} : { error: result.error }),
+          ts,
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'wave_checkpoint_result',
+          requestId,
+          action: 'rollback',
+          cwd,
+          waveId,
+          ok: false,
+          summary: error instanceof Error ? error.message : String(error),
+          error: 'HANDLER_FAILED',
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleUndoWaveRollback(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'undo_wave_rollback' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const requestId = nonEmptyString(raw.requestId);
+    if (requestId === undefined) {
+      this.write(state, {
+        type: 'error',
+        message: 'undo_wave_rollback 缺少必要字段（requestId）',
+        ts: Date.now(),
+      });
+      return;
+    }
+    const cwd = nonEmptyString(raw.cwd);
+    const waveId = nonEmptyString(raw.waveId);
+    if (cwd === undefined || waveId === undefined) {
+      this.write(state, {
+        type: 'wave_checkpoint_result',
+        requestId,
+        action: 'undo',
+        cwd: cwd ?? '',
+        waveId: waveId ?? '',
+        ok: false,
+        summary: 'undo_wave_rollback 缺少 cwd 或 waveId',
+        error: 'INVALID_REQUEST',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const handler = this.handlers?.onUndoWaveRollback;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'wave_checkpoint_result',
+        requestId,
+        action: 'undo',
+        cwd,
+        waveId,
+        ok: false,
+        summary: '波次撤销回退服务未启用',
+        error: 'NOT_ENABLED',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const checkpointId = nonEmptyString(raw.checkpointId);
+    void Promise.resolve()
+      .then(() =>
+        handler({
+          requestId,
+          cwd,
+          waveId,
+          ...(checkpointId === undefined ? {} : { checkpointId }),
+        }),
+      )
+      .then((result) => {
+        const ts = Date.now();
+        this.write(state, {
+          type: 'wave_checkpoint_result',
+          requestId,
+          action: 'undo',
+          cwd,
+          waveId,
+          ok: result.ok,
+          summary: result.summary,
+          ...(result.restoredCount === undefined ? {} : { restoredCount: result.restoredCount }),
+          ...(result.removedCount === undefined ? {} : { removedCount: result.removedCount }),
+          ...(result.error === undefined ? {} : { error: result.error }),
+          ts,
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'wave_checkpoint_result',
+          requestId,
+          action: 'undo',
+          cwd,
+          waveId,
+          ok: false,
+          summary: error instanceof Error ? error.message : String(error),
+          error: 'HANDLER_FAILED',
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handlePolicyRuleUpsert(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'policy_rule_upsert' }>,
+  ): void {
+    const handler = this.handlers?.onPolicyRuleUpsert;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'policy_rule_upsert',
+        ok: false,
+        detail: '策略规则管理服务未启用',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const raw = message as unknown as Record<string, unknown>;
+    const scopeRaw = nonEmptyString(raw.scope);
+    const pattern = nonEmptyString(raw.pattern);
+    const actionRaw = nonEmptyString(raw.action);
+    const reason = nonEmptyString(raw.reason) ?? '';
+    if (
+      scopeRaw === undefined ||
+      !POLICY_RULE_SCOPES.has(scopeRaw) ||
+      pattern === undefined ||
+      actionRaw === undefined ||
+      !POLICY_RULE_ACTIONS.has(actionRaw)
+    ) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'policy_rule_upsert',
+        ok: false,
+        detail: 'policy_rule_upsert 参数无效（缺少 scope/pattern/action）',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const cwd = nonEmptyString(raw.cwd);
+    const ruleId = nonEmptyString(raw.ruleId);
+    const enabled = typeof raw.enabled === 'boolean' ? raw.enabled : undefined;
+
+    void Promise.resolve()
+      .then(() =>
+        handler({
+          scope: scopeRaw as 'global' | 'private_project',
+          ...(cwd === undefined ? {} : { cwd }),
+          ...(ruleId === undefined ? {} : { ruleId }),
+          pattern,
+          action: actionRaw as 'deny' | 'confirm' | 'allow',
+          reason,
+          ...(enabled === undefined ? {} : { enabled }),
+        }),
+      )
+      .then((result) => {
+        const ts = Date.now();
+        this.write(state, {
+          type: 'ack',
+          requestType: 'policy_rule_upsert',
+          ok: result.ok,
+          ...(result.ok
+            ? result.notice === undefined
+              ? {}
+              : { detail: result.notice }
+            : { detail: result.error ?? result.notice ?? '策略规则保存失败' }),
+          ts,
+        });
+        if (result.ok && result.audit !== undefined) {
+          this.broadcast({
+            type: 'approval_audit_update',
+            audit: result.audit,
+            ...(result.notice === undefined ? {} : { lastRuleNotice: result.notice }),
+            ts,
+          });
+        }
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'policy_rule_upsert',
+          ok: false,
+          detail: error instanceof Error ? error.message : String(error),
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handlePolicyRuleDelete(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'policy_rule_delete' }>,
+  ): void {
+    const handler = this.handlers?.onPolicyRuleDelete;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'policy_rule_delete',
+        ok: false,
+        detail: '策略规则管理服务未启用',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const raw = message as unknown as Record<string, unknown>;
+    const filePath = nonEmptyString(raw.filePath);
+    const ruleId = nonEmptyString(raw.ruleId);
+    if (filePath === undefined || ruleId === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'policy_rule_delete',
+        ok: false,
+        detail: 'policy_rule_delete 缺少 filePath 或 ruleId',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler({ filePath, ruleId }))
+      .then((result) => {
+        const ts = Date.now();
+        this.write(state, {
+          type: 'ack',
+          requestType: 'policy_rule_delete',
+          ok: result.ok,
+          ...(result.ok
+            ? result.notice === undefined
+              ? {}
+              : { detail: result.notice }
+            : { detail: result.error ?? result.notice ?? '策略规则删除失败' }),
+          ts,
+        });
+        if (result.ok && result.audit !== undefined) {
+          this.broadcast({
+            type: 'approval_audit_update',
+            audit: result.audit,
+            ...(result.notice === undefined ? {} : { lastRuleNotice: result.notice }),
+            ts,
+          });
+        }
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'policy_rule_delete',
+          ok: false,
+          detail: error instanceof Error ? error.message : String(error),
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleRecordLiveCorrection(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'record_live_correction' }>,
+  ): void {
+    const handler = this.handlers?.onRecordLiveCorrection;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'record_live_correction',
+        ok: false,
+        detail: '实时纠偏采集服务未启用',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const raw = message as unknown as Record<string, unknown>;
+    const kindRaw = nonEmptyString(raw.kind);
+    const agent = nonEmptyString(raw.agent);
+    const title = nonEmptyString(raw.title);
+    if (
+      kindRaw === undefined ||
+      !LIVE_CORRECTION_KINDS.has(kindRaw) ||
+      agent === undefined ||
+      title === undefined
+    ) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'record_live_correction',
+        ok: false,
+        detail: 'record_live_correction 参数无效（缺少 kind/agent/title）',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const cwd = nonEmptyString(raw.cwd);
+    const projectName = nonEmptyString(raw.projectName);
+    const detail = nonEmptyString(raw.detail);
+    const command = nonEmptyString(raw.command);
+    const reason = nonEmptyString(raw.reason);
+    const sessionId = nonEmptyString(raw.sessionId);
+
+    void Promise.resolve()
+      .then(() =>
+        handler({
+          kind: kindRaw as LiveCorrectionKind,
+          agent,
+          ...(cwd === undefined ? {} : { cwd }),
+          ...(projectName === undefined ? {} : { projectName }),
+          title,
+          ...(detail === undefined ? {} : { detail }),
+          ...(command === undefined ? {} : { command }),
+          ...(reason === undefined ? {} : { reason }),
+          ...(sessionId === undefined ? {} : { sessionId }),
+        }),
+      )
+      .then(() => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'record_live_correction',
+          ok: true,
+          ts: Date.now(),
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'record_live_correction',
+          ok: false,
+          detail: error instanceof Error ? error.message : String(error),
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleHeadlessSteerEnqueue(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'headless_steer_enqueue' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const requestId = nonEmptyString(raw.requestId);
+    if (requestId === undefined) {
+      this.write(state, {
+        type: 'error',
+        message: 'headless_steer_enqueue 缺少必要字段（requestId）',
+        ts: Date.now(),
+      });
+      return;
+    }
+    const cwd = nonEmptyString(raw.cwd);
+    const modeRaw = nonEmptyString(raw.mode);
+    const mode =
+      modeRaw === 'soft_inject' || modeRaw === 'hard_brake' ? modeRaw : undefined;
+    const steerMessage = nonEmptyString(raw.message);
+    if (cwd === undefined || mode === undefined || steerMessage === undefined) {
+      this.write(state, {
+        type: 'headless_control_result',
+        requestId,
+        action: 'steer_enqueue',
+        cwd: cwd ?? '',
+        ok: false,
+        summary: 'headless_steer_enqueue 参数无效（缺少 cwd/mode/message）',
+        error: 'INVALID_REQUEST',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const handler = this.handlers?.onHeadlessSteerEnqueue;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'headless_control_result',
+        requestId,
+        action: 'steer_enqueue',
+        cwd,
+        ok: false,
+        summary: '无窗实时纠偏服务未启用',
+        error: 'NOT_ENABLED',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const sessionId = nonEmptyString(raw.sessionId);
+    void Promise.resolve()
+      .then(() =>
+        handler({
+          requestId,
+          cwd,
+          ...(sessionId === undefined ? {} : { sessionId }),
+          mode,
+          message: steerMessage,
+        }),
+      )
+      .then((result) => {
+        this.write(state, {
+          type: 'headless_control_result',
+          requestId,
+          action: 'steer_enqueue',
+          cwd,
+          ok: result.ok,
+          summary: result.summary,
+          ...(result.error === undefined ? {} : { error: result.error }),
+          ts: Date.now(),
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'headless_control_result',
+          requestId,
+          action: 'steer_enqueue',
+          cwd,
+          ok: false,
+          summary: error instanceof Error ? error.message : String(error),
+          error: 'HANDLER_FAILED',
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleHeadlessSteerClear(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'headless_steer_clear' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const requestId = nonEmptyString(raw.requestId);
+    if (requestId === undefined) {
+      this.write(state, {
+        type: 'error',
+        message: 'headless_steer_clear 缺少必要字段（requestId）',
+        ts: Date.now(),
+      });
+      return;
+    }
+    const cwd = nonEmptyString(raw.cwd);
+    if (cwd === undefined) {
+      this.write(state, {
+        type: 'headless_control_result',
+        requestId,
+        action: 'steer_clear',
+        cwd: '',
+        ok: false,
+        summary: 'headless_steer_clear 缺少 cwd',
+        error: 'INVALID_REQUEST',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const handler = this.handlers?.onHeadlessSteerClear;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'headless_control_result',
+        requestId,
+        action: 'steer_clear',
+        cwd,
+        ok: false,
+        summary: '无窗实时纠偏清理服务未启用',
+        error: 'NOT_ENABLED',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler({ requestId, cwd }))
+      .then((result) => {
+        this.write(state, {
+          type: 'headless_control_result',
+          requestId,
+          action: 'steer_clear',
+          cwd,
+          ok: result.ok,
+          summary: result.summary,
+          ...(result.error === undefined ? {} : { error: result.error }),
+          ts: Date.now(),
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'headless_control_result',
+          requestId,
+          action: 'steer_clear',
+          cwd,
+          ok: false,
+          summary: error instanceof Error ? error.message : String(error),
+          error: 'HANDLER_FAILED',
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleOrchestratorPostComment(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'orchestrator_post_comment' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const requestId = nonEmptyString(raw.requestId);
+    if (requestId === undefined) {
+      this.write(state, {
+        type: 'error',
+        message: 'orchestrator_post_comment 缺少必要字段（requestId）',
+        ts: Date.now(),
+      });
+      return;
+    }
+    const provider = nonEmptyString(raw.provider);
+    const issueId = nonEmptyString(raw.issueId);
+    const content = nonEmptyString(raw.content);
+    const cwd = nonEmptyString(raw.cwd);
+    if (provider === undefined || issueId === undefined || content === undefined) {
+      this.write(state, {
+        type: 'headless_control_result',
+        requestId,
+        action: 'post_comment',
+        cwd: cwd ?? '',
+        ok: false,
+        summary: 'orchestrator_post_comment 参数无效（缺少 provider/issueId/content）',
+        error: 'INVALID_REQUEST',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const handler = this.handlers?.onOrchestratorPostComment;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'headless_control_result',
+        requestId,
+        action: 'post_comment',
+        cwd: cwd ?? '',
+        ok: false,
+        summary: '编排平台追评服务未启用',
+        error: 'NOT_ENABLED',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() =>
+        handler({
+          requestId,
+          provider,
+          issueId,
+          ...(cwd === undefined ? {} : { cwd }),
+          content,
+        }),
+      )
+      .then((result) => {
+        this.write(state, {
+          type: 'headless_control_result',
+          requestId,
+          action: 'post_comment',
+          cwd: cwd ?? '',
+          ok: result.ok,
+          summary: result.summary,
+          ...(result.error === undefined ? {} : { error: result.error }),
+          ts: Date.now(),
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'headless_control_result',
+          requestId,
+          action: 'post_comment',
+          cwd: cwd ?? '',
+          ok: false,
+          summary: error instanceof Error ? error.message : String(error),
+          error: 'HANDLER_FAILED',
           ts: Date.now(),
         });
       });

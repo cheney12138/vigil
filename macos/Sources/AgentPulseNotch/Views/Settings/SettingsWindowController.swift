@@ -13,6 +13,13 @@ import SwiftUI
 final class AccessibilityTrustMonitor {
     var isTrusted: Bool = AXIsProcessTrusted()
 
+    var isPolling: Bool {
+        if let pollTask {
+            return !pollTask.isCancelled
+        }
+        return false
+    }
+
     @ObservationIgnored private var pollTask: Task<Void, Never>?
 
     func refresh() {
@@ -28,12 +35,15 @@ final class AccessibilityTrustMonitor {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
+        PermissionDragOverlay.shared.show(resetUserDismiss: true)
         refresh()
     }
 
     func startPolling() {
         refresh()
-        guard pollTask == nil else { return }
+        if let pollTask, !pollTask.isCancelled {
+            return
+        }
         pollTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -43,9 +53,49 @@ final class AccessibilityTrustMonitor {
         }
     }
 
+    func resumePolling() {
+        startPolling()
+    }
+
+    func restartPolling() {
+        stopPolling()
+        startPolling()
+    }
+
     func stopPolling() {
         pollTask?.cancel()
         pollTask = nil
+    }
+}
+
+@MainActor
+@Observable
+final class SettingsWindowVisibilityModel {
+    var isVisible: Bool
+
+    init(isVisible: Bool = false) {
+        self.isVisible = isVisible
+    }
+}
+
+private struct VigilSettingsWindowVisibleKey: EnvironmentKey {
+    static let defaultValue: Bool = true
+}
+
+extension EnvironmentValues {
+    var vigilSettingsWindowVisible: Bool {
+        get { self[VigilSettingsWindowVisibleKey.self] }
+        set { self[VigilSettingsWindowVisibleKey.self] = newValue }
+    }
+}
+
+private struct SettingsWindowVisibilityHost<Content: View>: View {
+    let visibilityModel: SettingsWindowVisibilityModel
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        content()
+            .environment(\.vigilSettingsWindowVisible, visibilityModel.isVisible)
     }
 }
 
@@ -142,17 +192,54 @@ final class SettingsPanelWindow: NSWindow {
 
 @MainActor
 final class SettingsWindowController: NSObject, NSWindowDelegate {
+    @MainActor
+    private static weak var activeController: SettingsWindowController?
+    @MainActor
+    private static var fallbackControllers: [ObjectIdentifier: SettingsWindowController] = [:]
+
     private let store: PulseStore
-    private let accessibilityMonitor = AccessibilityTrustMonitor()
+    let accessibilityMonitor = AccessibilityTrustMonitor()
     private let loginItemModel = LoginItemStatusModel()
     private let navigation = SettingsNavigationModel()
+    let visibilityModel = SettingsWindowVisibilityModel()
 
     private var window: SettingsPanelWindow?
     private var appBecomeActiveObserver: NSObjectProtocol?
 
+    static func shouldPollAccessibility(for tab: SettingsTab) -> Bool {
+        tab == .about || tab == .rulesAndAudit
+    }
+
+    var isWindowVisible: Bool {
+        visibilityModel.isVisible
+    }
+
+    var isAccessibilityPollingActive: Bool {
+        accessibilityMonitor.isPolling
+    }
+
     init(store: PulseStore) {
         self.store = store
         super.init()
+        let key = ObjectIdentifier(store)
+        if let existingFallback = Self.fallbackControllers.removeValue(forKey: key) {
+            navigation.selectedTab = existingFallback.navigation.selectedTab
+            navigation.workshopSubtab = existingFallback.navigation.workshopSubtab
+            existingFallback.window?.close()
+        }
+        Self.activeController = self
+    }
+
+    @MainActor
+    static func open(tab: SettingsTab, store: PulseStore) {
+        if let activeController {
+            activeController.showWindow(tab: tab)
+            return
+        }
+        let key = ObjectIdentifier(store)
+        let controller = fallbackControllers[key] ?? SettingsWindowController(store: store)
+        fallbackControllers[key] = controller
+        controller.showWindow(tab: tab)
     }
 
     deinit {
@@ -166,6 +253,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     func showWindow(tab: SettingsTab? = nil, workshopSubtab: HarnessWorkshopSubtab? = nil) {
+        Self.activeController = self
         if let tab {
             navigation.selectedTab = tab
         }
@@ -173,13 +261,19 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             navigation.workshopSubtab = workshopSubtab
         }
         let targetWindow = ensureWindow()
-        accessibilityMonitor.refresh()
+        visibilityModel.isVisible = true
+        if Self.shouldPollAccessibility(for: navigation.selectedTab) {
+            accessibilityMonitor.resumePolling()
+        } else {
+            accessibilityMonitor.stopPolling()
+            accessibilityMonitor.refresh()
+        }
         loginItemModel.refresh()
 
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp?.activate(ignoringOtherApps: true)
         targetWindow.makeKeyAndOrderFront(nil)
         targetWindow.orderFrontRegardless()
-        targetWindow.makeFirstResponder(nil)
+        _ = targetWindow.makeFirstResponder(nil)
     }
 
     static func openLogsDirectory() {
@@ -192,12 +286,17 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     // MARK: - NSWindowDelegate
 
     func windowDidBecomeKey(_ notification: Notification) {
-        window?.makeFirstResponder(nil)
-        accessibilityMonitor.refresh()
+        _ = window?.makeFirstResponder(nil)
+        if visibilityModel.isVisible && Self.shouldPollAccessibility(for: navigation.selectedTab) {
+            accessibilityMonitor.resumePolling()
+        } else {
+            accessibilityMonitor.refresh()
+        }
         loginItemModel.refresh()
     }
 
     func windowWillClose(_ notification: Notification) {
+        visibilityModel.isVisible = false
         accessibilityMonitor.stopPolling()
     }
 
@@ -208,19 +307,19 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             return existing
         }
 
-        let defaultSize = NSSize(width: 820, height: 580)
+        let defaultSize = clampedDefaultSize()
         let newWindow = SettingsPanelWindow(
             contentRect: NSRect(origin: .zero, size: defaultSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
-        newWindow.minSize = NSSize(width: 760, height: 520)
+        newWindow.minSize = NSSize(width: 840, height: 580)
         newWindow.title = "Vigil 设置"
         newWindow.appearance = NSAppearance(named: .darkAqua)
         newWindow.titleVisibility = .hidden
         newWindow.titlebarAppearsTransparent = true
-        newWindow.isMovableByWindowBackground = true
+        newWindow.isMovableByWindowBackground = false
         newWindow.isReleasedWhenClosed = false
         newWindow.autorecalculatesKeyViewLoop = false
         newWindow.initialFirstResponder = nil
@@ -232,12 +331,15 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         )
         newWindow.delegate = self
 
-        let rootView = SettingsView(
+        let settingsView = SettingsView(
             store: store,
             accessibilityMonitor: accessibilityMonitor,
             loginItemModel: loginItemModel,
             navigation: navigation
         )
+        let rootView = SettingsWindowVisibilityHost(visibilityModel: visibilityModel) {
+            settingsView
+        }
         let hostingController = NSHostingController(rootView: rootView)
         hostingController.title = "Vigil 设置"
         hostingController.view.focusRingType = .none
@@ -279,5 +381,17 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             max(visible.minY + 24, visible.maxY - size.height - 24)
         )
         window.setFrame(NSRect(x: x, y: clampedY, width: size.width, height: size.height), display: false)
+    }
+
+    private func clampedDefaultSize() -> NSSize {
+        let targetScreen = NSScreen.main
+            ?? NotchGeometry.preferredScreen(mode: store.screenPlacementMode)
+            ?? NSScreen.screens.first
+        guard let visible = targetScreen?.visibleFrame else {
+            return NSSize(width: 1040, height: 720)
+        }
+        let width = min(1040, max(840, visible.width - 64))
+        let height = min(720, max(580, visible.height - 64))
+        return NSSize(width: width, height: height)
     }
 }

@@ -1,0 +1,253 @@
+import { describe, expect, it } from 'vitest';
+
+import { isBenignPluginPreToolHookBlock } from '../../src/domain/anomaly-engine.js';
+import { AnomalyEngine, EpisodeProjector } from '../../src/domain/index.js';
+import type { ActionCategory, Episode, FactEvent } from '../../src/domain/index.js';
+
+class SessionBuilder {
+  readonly facts: FactEvent[] = [];
+  private t = 1_000;
+  private n = 0;
+  private callSeq = 0;
+
+  private nextId(): string {
+    this.n += 1;
+    return `f${this.n}`;
+  }
+
+  private nextTs(): number {
+    this.t += 1_000;
+    return this.t;
+  }
+
+  prompt(text: string): this {
+    const ts = this.nextTs();
+    this.facts.push({ id: this.nextId(), parentId: null, ts, kind: 'user_prompt', text });
+    return this;
+  }
+
+  action(
+    options: {
+      tool: string;
+      category: ActionCategory;
+      targetPath?: string;
+      command?: string;
+      errorSummary?: string;
+      errorFingerprint?: string;
+    },
+    isError = false,
+  ): this {
+    this.callSeq += 1;
+    const callId = `call-${this.callSeq}`;
+    const startTs = this.nextTs();
+    this.facts.push({
+      id: this.nextId(),
+      parentId: null,
+      ts: startTs,
+      kind: 'action_started',
+      callId,
+      tool: options.tool,
+      category: options.category,
+      ...(options.targetPath === undefined ? {} : { targetPath: options.targetPath }),
+      ...(options.command === undefined ? {} : { command: options.command }),
+    });
+    const finishTs = this.nextTs();
+    this.facts.push({
+      id: this.nextId(),
+      parentId: null,
+      ts: finishTs,
+      kind: 'action_finished',
+      callId,
+      tool: options.tool,
+      isError,
+      ...(options.errorSummary === undefined ? {} : { errorSummary: options.errorSummary }),
+      ...(options.errorFingerprint === undefined ? {} : { errorFingerprint: options.errorFingerprint }),
+    });
+    return this;
+  }
+}
+
+function evaluateErrorLoops(facts: readonly FactEvent[], userPrompt = 'investigate') {
+  const projector = new EpisodeProjector();
+  for (const fact of facts) {
+    projector.apply(fact);
+  }
+  const episodes: Episode[] = [...projector.getEpisodes()];
+  const current = projector.getCurrentEpisode();
+  if (current !== undefined) {
+    episodes.push(current);
+  }
+  return new AnomalyEngine().evaluate({
+    sessionId: 'sess-plugin-hooks',
+    userPrompt,
+    facts,
+    episodes,
+  });
+}
+
+describe('isBenignPluginPreToolHookBlock', () => {
+  it('recognizes Billion-Context Read Quota Guard soft blocks and soft confirmation prompts', () => {
+    expect(
+      isBenignPluginPreToolHookBlock(
+        'Encountered error in tool execution: tool call denied by pre-tool hook: [Billion-Context Read Quota Guard (host-45k)] Full file exceeds quota; use this outline or re-call read_file once more if full read is strictly required.',
+      ),
+    ).toBe(true);
+    expect(
+      isBenignPluginPreToolHookBlock(
+        'blocked by pre-tool hook: [Custom Plugin] please read targeted line ranges instead',
+      ),
+    ).toBe(true);
+    expect(
+      isBenignPluginPreToolHookBlock(
+        'tool call denied by pre-tool hook: soft confirmation required for read tool',
+        'read',
+      ),
+    ).toBe(true);
+  });
+
+  it('does not exempt hard security denials on dangerous shell commands', () => {
+    expect(
+      isBenignPluginPreToolHookBlock(
+        'Encountered error in tool execution: tool call denied by pre-tool hook: dangerous command rm -rf / is forbidden',
+        'mutate',
+        'bash',
+      ),
+    ).toBe(false);
+    expect(
+      isBenignPluginPreToolHookBlock(
+        'blocked by pre-tool hook: git push --force to main is denied by safety policy',
+        'mutate',
+        'run_command',
+      ),
+    ).toBe(false);
+  });
+});
+
+describe('AnomalyEngine error_loop plugin hook & non-shell reset behavior', () => {
+  it('ignores 3 consecutive Billion-Context Read Quota Guard pre-tool hook blocks across different files', () => {
+    const b = new SessionBuilder().prompt('inspect images');
+    const files = ['assets/a.png', 'assets/b.png', 'assets/c.png'];
+    for (const targetPath of files) {
+      b.action(
+        {
+          tool: 'read_file',
+          category: 'inspect',
+          targetPath,
+          errorSummary:
+            'Encountered error in tool execution: tool call denied by pre-tool hook: [Billion-Context Read Quota Guard (host-45k)] File preview blocked; use this outline or re-call read_file once more if full read is strictly required',
+        },
+        true,
+      );
+    }
+
+    const result = evaluateErrorLoops(b.facts, 'inspect images');
+    expect(result.alerts.filter((alert) => alert.code === 'error_loop')).toEqual([]);
+  });
+
+  it('resets error_loop when the same non-shell tool succeeds after an error', () => {
+    const b = new SessionBuilder().prompt('read and call mcp');
+    for (let index = 0; index < 3; index += 1) {
+      b.action(
+        {
+          tool: 'mcp_custom_lookup',
+          category: 'other',
+          errorSummary: 'E_RATE_LIMIT: retry after 100ms',
+        },
+        true,
+      );
+      if (index < 2) {
+        b.action({ tool: 'mcp_custom_lookup', category: 'other' }, false);
+      }
+    }
+
+    const readBuilder = new SessionBuilder().prompt('read files');
+    for (let index = 0; index < 3; index += 1) {
+      readBuilder.action(
+        {
+          tool: 'read_file',
+          category: 'inspect',
+          targetPath: `src/file-${index}.ts`,
+          errorSummary: 'ENOENT: file not found',
+        },
+        true,
+      );
+      if (index < 2) {
+        readBuilder.action(
+          {
+            tool: 'read_file',
+            category: 'inspect',
+            targetPath: `src/existing-${index}.ts`,
+          },
+          false,
+        );
+      }
+    }
+
+    expect(evaluateErrorLoops(b.facts).alerts.filter((alert) => alert.code === 'error_loop')).toEqual([]);
+    expect(evaluateErrorLoops(readBuilder.facts).alerts.filter((alert) => alert.code === 'error_loop')).toEqual([]);
+  });
+
+  it('still fires error_loop for 3 repeated shell/verify compile failures interleaved with read_file and edit_file successes', () => {
+    const b = new SessionBuilder().prompt('fix build');
+    for (let index = 0; index < 3; index += 1) {
+      b.action({ tool: 'read_file', category: 'inspect', targetPath: 'src/a.ts' }, false);
+      b.action({ tool: 'edit_file', category: 'mutate', targetPath: 'src/a.ts' }, false);
+      b.action(
+        {
+          tool: 'bash',
+          category: 'verify',
+          command: 'npm run typecheck',
+          errorSummary: 'src/a.ts(12,4): error TS2304: Cannot find name Foo.',
+        },
+        true,
+      );
+    }
+
+    const result = evaluateErrorLoops(b.facts, 'fix build');
+    const alert = result.alerts.find((candidate) => candidate.code === 'error_loop');
+    expect(alert).toBeDefined();
+    expect(alert?.severity).toBe('alert');
+    expect(alert?.metricValue).toBe(3);
+  });
+
+  it('still fires error_loop when the same non-shell tool fails 3 times consecutively without any intervening success', () => {
+    const b = new SessionBuilder().prompt('edit file');
+    for (let index = 0; index < 3; index += 1) {
+      b.action(
+        {
+          tool: 'edit_file',
+          category: 'mutate',
+          targetPath: 'src/a.ts',
+          errorSummary: 'Target string not found in src/a.ts',
+        },
+        true,
+      );
+    }
+
+    const result = evaluateErrorLoops(b.facts, 'edit file');
+    const alert = result.alerts.find((candidate) => candidate.code === 'error_loop');
+    expect(alert).toBeDefined();
+    expect(alert?.severity).toBe('alert');
+    expect(alert?.metricValue).toBe(3);
+  });
+
+  it('still fires error_loop when a hard pre-tool security hook repeatedly denies rm -rf', () => {
+    const b = new SessionBuilder().prompt('cleanup');
+    for (let index = 0; index < 3; index += 1) {
+      b.action(
+        {
+          tool: 'bash',
+          category: 'mutate',
+          command: 'rm -rf /tmp/prod',
+          errorSummary: 'tool call denied by pre-tool hook: [Safety Guard] rm -rf is forbidden',
+        },
+        true,
+      );
+    }
+
+    const result = evaluateErrorLoops(b.facts, 'cleanup');
+    const alert = result.alerts.find((candidate) => candidate.code === 'error_loop');
+    expect(alert).toBeDefined();
+    expect(alert?.metricValue).toBe(3);
+  });
+});

@@ -15,7 +15,8 @@ public enum LocalApprovalBriefAnalyzer {
         command: String?,
         toolName: String? = nil,
         reason: String? = nil,
-        cwd: String? = nil
+        cwd: String? = nil,
+        hasActiveWaveCheckpoint: Bool = false
     ) -> ApprovalDecisionBrief {
         let trimmedCommand = command?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let rawTool = toolName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -28,7 +29,9 @@ public enum LocalApprovalBriefAnalyzer {
                 headline: "确认执行规划方案",
                 factors: ["规划确认"],
                 targets: [],
-                riskHighlights: []
+                riskHighlights: [],
+                reversibility: .readOnly,
+                reversibilityReason: "纯只读，无副作用"
             )
         }
 
@@ -38,12 +41,15 @@ public enum LocalApprovalBriefAnalyzer {
                 headline: "读取或检索项目文件",
                 factors: ["纯只读"],
                 targets: extractNonShellTargets(trimmedCommand),
-                riskHighlights: []
+                riskHighlights: [],
+                reversibility: .readOnly,
+                reversibilityReason: "纯只读，无副作用"
             )
         }
 
         if writeToolNames.contains(normalizedTool) || isAllowWriteTemplate(normalizedTool) {
             let isSensitive = isSensitivePathText(trimmedCommand)
+            let isOutside = !trimmedCommand.isEmpty && isOutsideCwdPath(unquotePath(trimmedCommand), cwd: cwd)
             let targets = extractNonShellTargets(trimmedCommand)
             let highlights = trimmedCommand.isEmpty ? [] : [exactHighlight(trimmedCommand)]
             if isSensitive {
@@ -52,7 +58,20 @@ public enum LocalApprovalBriefAnalyzer {
                     headline: "修改敏感配置或系统文件",
                     factors: ["敏感路径", "写入文件"],
                     targets: targets,
-                    riskHighlights: highlights
+                    riskHighlights: highlights,
+                    reversibility: .localStateChange,
+                    reversibilityReason: "修改工作区外或敏感文件"
+                )
+            }
+            if isOutside {
+                return ApprovalDecisionBrief(
+                    riskLevel: .medium,
+                    headline: "修改项目代码文件",
+                    factors: ["修改工作区"],
+                    targets: targets,
+                    riskHighlights: highlights,
+                    reversibility: .localStateChange,
+                    reversibilityReason: "修改工作区外或敏感文件"
                 )
             }
             return ApprovalDecisionBrief(
@@ -60,8 +79,10 @@ public enum LocalApprovalBriefAnalyzer {
                 headline: "修改项目代码文件",
                 factors: ["修改工作区"],
                 targets: targets,
-                riskHighlights: highlights
-            )
+                riskHighlights: highlights,
+                reversibility: .reversibleLocal,
+                reversibilityReason: "仅改本地工作区，可 Git 撤回"
+            ).upgradedForActiveWaveCheckpoint(hasActiveWaveCheckpoint)
         }
 
         if webReadToolNames.contains(normalizedTool) {
@@ -70,7 +91,9 @@ public enum LocalApprovalBriefAnalyzer {
                 headline: "访问外部网页检索信息",
                 factors: ["外网只读"],
                 targets: extractNonShellTargets(trimmedCommand),
-                riskHighlights: []
+                riskHighlights: [],
+                reversibility: .readOnly,
+                reversibilityReason: "纯只读，无副作用"
             )
         }
 
@@ -80,7 +103,9 @@ public enum LocalApprovalBriefAnalyzer {
                 headline: "调用 MCP 扩展工具",
                 factors: ["工具调用"],
                 targets: extractNonShellTargets(trimmedCommand),
-                riskHighlights: []
+                riskHighlights: [],
+                reversibility: .localStateChange,
+                reversibilityReason: "调用扩展工具，可能变更外部或本地状态"
             )
         }
 
@@ -90,7 +115,11 @@ public enum LocalApprovalBriefAnalyzer {
         }
 
         // 3. 命令行解析（支持 `&&` / `||` / `;` / `|` 复合命令分段取最高风险）
-        return analyzeShellCommand(trimmedCommand, initialCwd: cwd)
+        return analyzeShellCommand(
+            trimmedCommand,
+            initialCwd: cwd,
+            hasActiveWaveCheckpoint: hasActiveWaveCheckpoint
+        )
     }
 
     // MARK: - Tool Classification Sets
@@ -207,7 +236,9 @@ public enum LocalApprovalBriefAnalyzer {
             headline: headline,
             factors: ["待确认"],
             targets: [],
-            riskHighlights: []
+            riskHighlights: [],
+            reversibility: .localStateChange,
+            reversibilityReason: "未知操作，无法确认可回退"
         )
     }
 
@@ -250,6 +281,25 @@ public enum LocalApprovalBriefAnalyzer {
         let isGitAdd: Bool
         let isGitAddAll: Bool
         let isGitCommit: Bool
+        let reversibility: ApprovalReversibility
+        let reversibilityReason: String
+    }
+
+    private static func reversibilityRank(_ value: ApprovalReversibility) -> Int {
+        switch value {
+        case .readOnly: return 0
+        case .reversibleSnapshot: return 1
+        case .reversibleLocal: return 2
+        case .localStateChange: return 3
+        case .irreversibleExternal: return 4
+        }
+    }
+
+    private static func maxReversibility(
+        _ lhs: (ApprovalReversibility, String),
+        _ rhs: (ApprovalReversibility, String)
+    ) -> (ApprovalReversibility, String) {
+        reversibilityRank(rhs.0) > reversibilityRank(lhs.0) ? rhs : lhs
     }
 
     private static func riskRank(_ level: ApprovalRiskLevel) -> Int {
@@ -571,9 +621,15 @@ public enum LocalApprovalBriefAnalyzer {
 
     // MARK: - Compound Shell Analysis
 
-    private static func analyzeShellCommand(_ command: String, initialCwd: String?) -> ApprovalDecisionBrief {
+    private static func analyzeShellCommand(
+        _ command: String,
+        initialCwd: String?,
+        hasActiveWaveCheckpoint: Bool
+    ) -> ApprovalDecisionBrief {
         let statements = splitStatements(command)
         var overallRisk: ApprovalRiskLevel = .low
+        var overallReversibility: (ApprovalReversibility, String) = (.readOnly, "纯只读，无副作用")
+        var effectiveCwd = initialCwd
         var evals: [SegmentEval] = []
 
         var highFactors: [String] = []
@@ -598,6 +654,10 @@ public enum LocalApprovalBriefAnalyzer {
             if pipeSegments.count >= 2, let pipeExecEval = detectPipeRemoteExecution(stmt: stmt, pipeSegments: pipeSegments) {
                 evals.append(pipeExecEval)
                 overallRisk = maxRisk(overallRisk, pipeExecEval.risk)
+                overallReversibility = maxReversibility(
+                    overallReversibility,
+                    (pipeExecEval.reversibility, pipeExecEval.reversibilityReason)
+                )
                 highFactors.append(contentsOf: pipeExecEval.factors)
                 if let h = pipeExecEval.highlight { highHighlights.append(h) }
                 targets.append(contentsOf: pipeExecEval.targets)
@@ -612,7 +672,18 @@ public enum LocalApprovalBriefAnalyzer {
                 if tokens.isEmpty { continue }
 
                 let firstBin = cmdBasename(tokens[0].text)
-                if firstBin == "cd" || firstBin == "pushd" || firstBin == "popd" || firstBin == "export" || firstBin == "unset" {
+                if firstBin == "cd" {
+                    if tokens.count >= 2 {
+                        let nextDir = tokens[1].text
+                        if nextDir == "-" {
+                            effectiveCwd = initialCwd
+                        } else {
+                            effectiveCwd = normalizeLexicalPath(resolveTargetPath(nextDir, currentCwd: effectiveCwd))
+                        }
+                    }
+                    continue
+                }
+                if firstBin == "pushd" || firstBin == "popd" || firstBin == "export" || firstBin == "unset" {
                     continue
                 }
 
@@ -620,10 +691,16 @@ public enum LocalApprovalBriefAnalyzer {
                     rawSegment: seg,
                     tokens: tokens,
                     hasWriteRedir: hasNonNullWriteRedir,
-                    writeTargets: writeTargets
+                    writeTargets: writeTargets,
+                    currentCwd: effectiveCwd,
+                    workspaceCwd: initialCwd
                 )
                 evals.append(eval)
                 overallRisk = maxRisk(overallRisk, eval.risk)
+                overallReversibility = maxReversibility(
+                    overallReversibility,
+                    (eval.reversibility, eval.reversibilityReason)
+                )
 
                 switch eval.risk {
                 case .high:
@@ -653,7 +730,9 @@ public enum LocalApprovalBriefAnalyzer {
                 headline: "执行终端命令",
                 factors: ["终端执行"],
                 targets: [],
-                riskHighlights: []
+                riskHighlights: [],
+                reversibility: .localStateChange,
+                reversibilityReason: "执行终端命令，可能变更本地状态"
             )
         }
 
@@ -726,8 +805,10 @@ public enum LocalApprovalBriefAnalyzer {
             headline: headline,
             factors: orderedFactors,
             targets: dedupTargets,
-            riskHighlights: riskHighlights
-        )
+            riskHighlights: riskHighlights,
+            reversibility: overallReversibility.0,
+            reversibilityReason: overallReversibility.1
+        ).upgradedForActiveWaveCheckpoint(hasActiveWaveCheckpoint)
     }
 
     private static func detectPipeRemoteExecution(stmt: String, pipeSegments: [String]) -> SegmentEval? {
@@ -739,7 +820,7 @@ public enum LocalApprovalBriefAnalyzer {
             let tokens = stripHarmlessPrefixes(tokenizeSegment(seg))
             guard let first = tokens.first else { continue }
             let bin = cmdBasename(first.text)
-            if index < pipeSegments.count - 1 && (bin == "curl" || bin == "wget") {
+            if index < pipeSegments.count - 1 && (bin == "curl" || bin == "wget" || bin == "mtcurl") {
                 hasRemoteFetch = true
                 urlTarget = urlTarget ?? extractUrlTarget(Array(tokens.dropFirst()))
             }
@@ -761,7 +842,9 @@ public enum LocalApprovalBriefAnalyzer {
             isGitRead: false,
             isGitAdd: false,
             isGitAddAll: false,
-            isGitCommit: false
+            isGitCommit: false,
+            reversibility: .irreversibleExternal,
+            reversibilityReason: "下载并执行远程脚本，不可本地回退"
         )
     }
 
@@ -771,7 +854,9 @@ public enum LocalApprovalBriefAnalyzer {
         rawSegment: String,
         tokens: [RawToken],
         hasWriteRedir: Bool,
-        writeTargets: [String]
+        writeTargets: [String],
+        currentCwd: String? = nil,
+        workspaceCwd: String? = nil
     ) -> SegmentEval {
         let bin = cmdBasename(tokens[0].text)
         let args = Array(tokens.dropFirst())
@@ -783,6 +868,7 @@ public enum LocalApprovalBriefAnalyzer {
         var targets: [String] = []
         var headlineHint: String?
         var highlight: String?
+        var rev: (ApprovalReversibility, String) = (.readOnly, "纯只读，无副作用")
 
         // 横切检查：破坏性 SQL & 敏感路径 & 写重定向
         if isDestructiveSQL(rawSegment) {
@@ -791,6 +877,7 @@ public enum LocalApprovalBriefAnalyzer {
             factors.append("破坏性SQL")
             headlineHint = "执行破坏性数据库操作"
             highlight = exactHighlight(rawSegment)
+            rev = maxReversibility(rev, (.irreversibleExternal, "执行破坏性数据库操作，不可本地撤回"))
         }
 
         if isSensitivePathText(rawSegment) {
@@ -812,6 +899,15 @@ public enum LocalApprovalBriefAnalyzer {
             }
             highlight = highlight ?? exactHighlight(rawSegment)
             targets.append(contentsOf: writeTargets.map(formatDisplayTarget))
+            rev = maxReversibility(
+                rev,
+                localWriteReversibility(
+                    targets: writeTargets,
+                    currentCwd: currentCwd,
+                    workspaceCwd: workspaceCwd,
+                    rawSegment: rawSegment
+                )
+            )
         }
 
         // 1. 提权命令 (`sudo` / `doas` / `su`)
@@ -827,15 +923,19 @@ public enum LocalApprovalBriefAnalyzer {
             var mergedFactors = ["系统提权"] + factors
             var resolvedHeadline = "以管理员权限执行系统命令"
             var resolvedTargets = targets
+            var mergedRev = maxReversibility(rev, (.localStateChange, "变更系统、权限或进程状态"))
             if innerIdx < tokens.count {
                 let inner = evaluateSingleCommand(
                     rawSegment: rawSegment,
                     tokens: Array(tokens.dropFirst(innerIdx)),
                     hasWriteRedir: false,
-                    writeTargets: []
+                    writeTargets: [],
+                    currentCwd: currentCwd,
+                    workspaceCwd: workspaceCwd
                 )
                 mergedFactors.append(contentsOf: inner.factors)
                 resolvedTargets.append(contentsOf: inner.targets)
+                mergedRev = maxReversibility(mergedRev, (inner.reversibility, inner.reversibilityReason))
                 if inner.factors.contains("强制删除") {
                     resolvedHeadline = "提权并递归强制删除文件或目录"
                 }
@@ -852,7 +952,9 @@ public enum LocalApprovalBriefAnalyzer {
                 isGitRead: false,
                 isGitAdd: false,
                 isGitAddAll: false,
-                isGitCommit: false
+                isGitCommit: false,
+                reversibility: mergedRev.0,
+                reversibilityReason: mergedRev.1
             )
         }
 
@@ -862,6 +964,16 @@ public enum LocalApprovalBriefAnalyzer {
             targets.append(contentsOf: rmTargets.map(formatDisplayTarget))
             let touchesSystem = rmTargets.contains { isSystemPath($0) }
             if (recursive && force) || recursive || touchesSystem {
+                let isCacheOnly = !rmTargets.isEmpty
+                    && !touchesSystem
+                    && rmTargets.allSatisfy {
+                        isCacheDirectoryTarget($0)
+                            && !isOutsideWorkspace($0, currentCwd: currentCwd, workspaceCwd: workspaceCwd)
+                    }
+                let rmRev: (ApprovalReversibility, String) = isCacheOnly
+                    ? (.localStateChange, "删除构建缓存，可在本地重建")
+                    : (.irreversibleExternal, "递归强删文件，无法直接撤回")
+                let mergedRev = maxReversibility(rev, rmRev)
                 return SegmentEval(
                     risk: .high,
                     priority: 96,
@@ -874,9 +986,20 @@ public enum LocalApprovalBriefAnalyzer {
                     isGitRead: false,
                     isGitAdd: false,
                     isGitAddAll: false,
-                    isGitCommit: false
+                    isGitCommit: false,
+                    reversibility: mergedRev.0,
+                    reversibilityReason: mergedRev.1
                 )
             }
+            let rmRev = maxReversibility(
+                rev,
+                localWriteReversibility(
+                    targets: rmTargets,
+                    currentCwd: currentCwd,
+                    workspaceCwd: workspaceCwd,
+                    rawSegment: rawSegment
+                )
+            )
             return SegmentEval(
                 risk: maxRisk(risk, .medium),
                 priority: max(priority, 55),
@@ -889,7 +1012,9 @@ public enum LocalApprovalBriefAnalyzer {
                 isGitRead: false,
                 isGitAdd: false,
                 isGitAddAll: false,
-                isGitCommit: false
+                isGitCommit: false,
+                reversibility: rmRev.0,
+                reversibilityReason: rmRev.1
             )
         }
 
@@ -899,6 +1024,7 @@ public enum LocalApprovalBriefAnalyzer {
                 arg == "777" || arg == "0777" || arg.hasSuffix(",777") || arg.hasSuffix(",0777") || arg == "a+rwx" || arg == "+s"
             }
             targets.append(contentsOf: extractNonFlagArgs(args).map(formatDisplayTarget))
+            let permRev = maxReversibility(rev, (.localStateChange, "变更系统、权限或进程状态"))
             if is777 {
                 return SegmentEval(
                     risk: .high,
@@ -912,7 +1038,9 @@ public enum LocalApprovalBriefAnalyzer {
                     isGitRead: false,
                     isGitAdd: false,
                     isGitAddAll: false,
-                    isGitCommit: false
+                    isGitCommit: false,
+                    reversibility: permRev.0,
+                    reversibilityReason: permRev.1
                 )
             }
             return SegmentEval(
@@ -927,12 +1055,15 @@ public enum LocalApprovalBriefAnalyzer {
                 isGitRead: false,
                 isGitAdd: false,
                 isGitAddAll: false,
-                isGitCommit: false
+                isGitCommit: false,
+                reversibility: permRev.0,
+                reversibilityReason: permRev.1
             )
         }
 
         if bin == "chown" {
             targets.append(contentsOf: extractNonFlagArgs(args).map(formatDisplayTarget))
+            let permRev = maxReversibility(rev, (.localStateChange, "变更系统、权限或进程状态"))
             return SegmentEval(
                 risk: .high,
                 priority: 90,
@@ -945,14 +1076,17 @@ public enum LocalApprovalBriefAnalyzer {
                 isGitRead: false,
                 isGitAdd: false,
                 isGitAddAll: false,
-                isGitCommit: false
+                isGitCommit: false,
+                reversibility: permRev.0,
+                reversibilityReason: permRev.1
             )
         }
 
-        // 4. `kill` / `pkill` / `killall` / `launchctl` / `open`
+        // 4. `kill` / `pkill` / `killall` / `launchctl` / `systemctl` / `open` / 系统安全工具
         if bin == "kill" || bin == "pkill" || bin == "killall" {
             let isSigKill = hasSigKillFlag(argTexts)
             targets.append(contentsOf: extractNonFlagArgsSkippingValues(args, valueFlags: ["-s", "-u", "-t", "-U", "-g"]))
+            let procRev = maxReversibility(rev, (.localStateChange, "变更系统、权限或进程状态"))
             if isSigKill {
                 return SegmentEval(
                     risk: .high,
@@ -966,7 +1100,9 @@ public enum LocalApprovalBriefAnalyzer {
                     isGitRead: false,
                     isGitAdd: false,
                     isGitAddAll: false,
-                    isGitCommit: false
+                    isGitCommit: false,
+                    reversibility: procRev.0,
+                    reversibilityReason: procRev.1
                 )
             }
             return SegmentEval(
@@ -981,25 +1117,172 @@ public enum LocalApprovalBriefAnalyzer {
                 isGitRead: false,
                 isGitAdd: false,
                 isGitAddAll: false,
-                isGitCommit: false
+                isGitCommit: false,
+                reversibility: procRev.0,
+                reversibilityReason: procRev.1
             )
         }
 
-        if bin == "launchctl" || bin == "open" {
+        if bin == "launchctl" || bin == "systemctl" || bin == "open" || bin == "tccutil" {
             targets.append(contentsOf: extractNonFlagArgs(args).map(formatDisplayTarget))
+            let procRev = maxReversibility(rev, (.localStateChange, "变更系统、权限或进程状态"))
             return SegmentEval(
                 risk: maxRisk(risk, .medium),
                 priority: max(priority, 46),
                 factors: ["进程管理"] + factors,
                 targets: targets,
                 highlight: exactHighlight(rawSegment),
-                headlineHint: headlineHint ?? "管理本地服务或进程",
+                headlineHint: headlineHint ?? "管理本地服务或系统状态",
                 isTestSuite: false,
                 isBuildCheck: false,
                 isGitRead: false,
                 isGitAdd: false,
                 isGitAddAll: false,
-                isGitCommit: false
+                isGitCommit: false,
+                reversibility: procRev.0,
+                reversibilityReason: procRev.1
+            )
+        }
+
+        if bin == "defaults" {
+            let sub = argTexts.first?.lowercased() ?? ""
+            targets.append(contentsOf: extractNonFlagArgs(Array(args.dropFirst())).map(formatDisplayTarget))
+            if sub == "read" || sub == "read-type" || sub == "domains" || sub == "find" {
+                return SegmentEval(
+                    risk: risk,
+                    priority: max(priority, 12),
+                    factors: factors + ["纯只读"],
+                    targets: targets,
+                    highlight: highlight,
+                    headlineHint: headlineHint,
+                    isTestSuite: false,
+                    isBuildCheck: false,
+                    isGitRead: false,
+                    isGitAdd: false,
+                    isGitAddAll: false,
+                    isGitCommit: false,
+                    reversibility: rev.0,
+                    reversibilityReason: rev.1
+                )
+            }
+            let sysRev = maxReversibility(rev, (.localStateChange, "变更系统、权限或进程状态"))
+            return SegmentEval(
+                risk: maxRisk(risk, .medium),
+                priority: max(priority, 52),
+                factors: ["系统配置"] + factors,
+                targets: targets,
+                highlight: exactHighlight(rawSegment),
+                headlineHint: headlineHint ?? "修改系统或应用偏好配置",
+                isTestSuite: false,
+                isBuildCheck: false,
+                isGitRead: false,
+                isGitAdd: false,
+                isGitAddAll: false,
+                isGitCommit: false,
+                reversibility: sysRev.0,
+                reversibilityReason: sysRev.1
+            )
+        }
+
+        if bin == "codesign" || bin == "security" {
+            let sub = argTexts.first?.lowercased() ?? ""
+            let isVerifyOrRead = (bin == "codesign" && (argTexts.contains("--verify") || argTexts.contains("-v")) && !argTexts.contains("--sign") && !argTexts.contains("-s"))
+                || (bin == "security" && (sub.hasPrefix("find-") || sub.hasPrefix("list-") || sub.hasPrefix("show-") || sub.hasPrefix("dump-")))
+            targets.append(contentsOf: extractNonFlagArgs(args).map(formatDisplayTarget))
+            if isVerifyOrRead {
+                return SegmentEval(
+                    risk: risk,
+                    priority: max(priority, 14),
+                    factors: factors + ["纯只读"],
+                    targets: targets,
+                    highlight: highlight,
+                    headlineHint: headlineHint,
+                    isTestSuite: false,
+                    isBuildCheck: false,
+                    isGitRead: false,
+                    isGitAdd: false,
+                    isGitAddAll: false,
+                    isGitCommit: false,
+                    reversibility: rev.0,
+                    reversibilityReason: rev.1
+                )
+            }
+            let sysRev = maxReversibility(rev, (.localStateChange, "变更系统、权限或进程状态"))
+            return SegmentEval(
+                risk: maxRisk(risk, .medium),
+                priority: max(priority, 55),
+                factors: ["签名与安全"] + factors,
+                targets: targets,
+                highlight: exactHighlight(rawSegment),
+                headlineHint: headlineHint ?? "变更代码签名或系统安全配置",
+                isTestSuite: false,
+                isBuildCheck: false,
+                isGitRead: false,
+                isGitAdd: false,
+                isGitAddAll: false,
+                isGitCommit: false,
+                reversibility: sysRev.0,
+                reversibilityReason: sysRev.1
+            )
+        }
+
+        if bin == "mcak" {
+            let sub = argTexts.first?.lowercased() ?? ""
+            let sub2 = argTexts.dropFirst().first?.lowercased() ?? ""
+            targets.append(contentsOf: extractNonFlagArgs(Array(args.dropFirst())).map(formatDisplayTarget))
+            if sub == "release" {
+                let relRev = maxReversibility(rev, (.irreversibleExternal, "打包并发布正式版本，涉及外部发布物"))
+                return SegmentEval(
+                    risk: .high,
+                    priority: 91,
+                    factors: ["发布制品"] + factors,
+                    targets: targets,
+                    highlight: exactHighlight(rawSegment),
+                    headlineHint: "打包并发布 macOS 正式版本",
+                    isTestSuite: false,
+                    isBuildCheck: false,
+                    isGitRead: false,
+                    isGitAdd: false,
+                    isGitAddAll: false,
+                    isGitCommit: false,
+                    reversibility: relRev.0,
+                    reversibilityReason: relRev.1
+                )
+            }
+            if sub == "doctor" || (sub == "update" && sub2 == "status") {
+                return SegmentEval(
+                    risk: risk,
+                    priority: max(priority, 14),
+                    factors: factors + ["纯只读"],
+                    targets: targets,
+                    highlight: highlight,
+                    headlineHint: headlineHint,
+                    isTestSuite: false,
+                    isBuildCheck: false,
+                    isGitRead: false,
+                    isGitAdd: false,
+                    isGitAddAll: false,
+                    isGitCommit: false,
+                    reversibility: rev.0,
+                    reversibilityReason: rev.1
+                )
+            }
+            let mcakRev = maxReversibility(rev, (.localStateChange, "变更本地签名、构建或应用进程状态"))
+            return SegmentEval(
+                risk: maxRisk(risk, .medium),
+                priority: max(priority, 52),
+                factors: ["本地构建与签名"] + factors,
+                targets: targets,
+                highlight: exactHighlight(rawSegment),
+                headlineHint: headlineHint ?? "构建并签名本地 macOS 应用",
+                isTestSuite: false,
+                isBuildCheck: false,
+                isGitRead: false,
+                isGitAdd: false,
+                isGitAddAll: false,
+                isGitCommit: false,
+                reversibility: mcakRev.0,
+                reversibilityReason: mcakRev.1
             )
         }
 
@@ -1013,16 +1296,18 @@ public enum LocalApprovalBriefAnalyzer {
                 baseFactors: factors,
                 baseTargets: targets,
                 baseHighlight: highlight,
-                baseHeadlineHint: headlineHint
+                baseHeadlineHint: headlineHint,
+                baseReversibility: rev
             )
         }
 
-        // 6. `curl` / `wget` / `ssh` / `scp` / `sftp` / `gh`
-        if bin == "curl" || bin == "wget" {
+        // 6. `curl` / `wget` / `mtcurl` / `ssh` / `scp` / `sftp` / `gh`
+        if bin == "curl" || bin == "wget" || bin == "mtcurl" {
             if let url = extractUrlTarget(args) {
                 targets.append(url)
             }
             if hasOutboundNetworkFlag(argTexts) {
+                let netRev = maxReversibility(rev, (.irreversibleExternal, "向外部服务发送变更请求"))
                 return SegmentEval(
                     risk: .high,
                     priority: 88,
@@ -1035,8 +1320,25 @@ public enum LocalApprovalBriefAnalyzer {
                     isGitRead: false,
                     isGitAdd: false,
                     isGitAddAll: false,
-                    isGitCommit: false
+                    isGitCommit: false,
+                    reversibility: netRev.0,
+                    reversibilityReason: netRev.1
                 )
+            }
+            let outputTargets = extractCurlOutputTargets(args)
+            let netRev: (ApprovalReversibility, String)
+            if !outputTargets.isEmpty {
+                netRev = maxReversibility(
+                    rev,
+                    localWriteReversibility(
+                        targets: outputTargets,
+                        currentCwd: currentCwd,
+                        workspaceCwd: workspaceCwd,
+                        rawSegment: rawSegment
+                    )
+                )
+            } else {
+                netRev = rev
             }
             return SegmentEval(
                 risk: maxRisk(risk, .medium),
@@ -1050,12 +1352,67 @@ public enum LocalApprovalBriefAnalyzer {
                 isGitRead: false,
                 isGitAdd: false,
                 isGitAddAll: false,
-                isGitCommit: false
+                isGitCommit: false,
+                reversibility: netRev.0,
+                reversibilityReason: netRev.1
             )
         }
 
-        if bin == "ssh" || bin == "scp" || bin == "sftp" || bin == "gh" {
+        if bin == "gh" {
             targets.append(contentsOf: extractNonFlagArgs(args).map(formatDisplayTarget))
+            let nonFlags = extractNonFlagArgs(args).map { $0.lowercased() }
+            let sub = nonFlags.first ?? ""
+            let action = nonFlags.dropFirst().first ?? ""
+            let ghReadActions: Set<String> = ["view", "list", "status", "diff", "checks"]
+            let isRead = ((sub == "pr" || sub == "release" || sub == "issue" || sub == "repo") && ghReadActions.contains(action))
+                || (sub == "auth" && action == "status")
+                || (sub == "api" && !hasOutboundNetworkFlag(argTexts) && !argTexts.contains(where: { $0 == "-f" || $0 == "-F" || $0 == "--field" || $0 == "--raw-field" }))
+            if isRead {
+                return SegmentEval(
+                    risk: maxRisk(risk, .medium),
+                    priority: max(priority, 44),
+                    factors: ["访问网络"] + factors,
+                    targets: targets,
+                    highlight: exactHighlight(rawSegment),
+                    headlineHint: headlineHint ?? "查看远端 GitHub 仓库信息",
+                    isTestSuite: false,
+                    isBuildCheck: false,
+                    isGitRead: false,
+                    isGitAdd: false,
+                    isGitAddAll: false,
+                    isGitCommit: false,
+                    reversibility: rev.0,
+                    reversibilityReason: rev.1
+                )
+            }
+            let isIrreversibleGh = sub == "pr" || sub == "release" || sub == "issue" || sub == "api"
+            let ghRev = maxReversibility(
+                rev,
+                isIrreversibleGh
+                    ? (.irreversibleExternal, "向远端代码托管平台提交不可逆操作")
+                    : (.localStateChange, "变更 GitHub 认证或本地配置状态")
+            )
+            return SegmentEval(
+                risk: maxRisk(risk, isIrreversibleGh ? .high : .medium),
+                priority: max(priority, isIrreversibleGh ? 86 : 48),
+                factors: [isIrreversibleGh ? "远端写入" : "访问网络"] + factors,
+                targets: targets,
+                highlight: exactHighlight(rawSegment),
+                headlineHint: headlineHint ?? "访问或变更远端 GitHub 资源",
+                isTestSuite: false,
+                isBuildCheck: false,
+                isGitRead: false,
+                isGitAdd: false,
+                isGitAddAll: false,
+                isGitCommit: false,
+                reversibility: ghRev.0,
+                reversibilityReason: ghRev.1
+            )
+        }
+
+        if bin == "ssh" || bin == "scp" || bin == "sftp" {
+            targets.append(contentsOf: extractNonFlagArgs(args).map(formatDisplayTarget))
+            let remoteRev = maxReversibility(rev, (.localStateChange, "连接远端主机，可能产生远端或本地变更"))
             return SegmentEval(
                 risk: maxRisk(risk, .medium),
                 priority: max(priority, 44),
@@ -1068,14 +1425,36 @@ public enum LocalApprovalBriefAnalyzer {
                 isGitRead: false,
                 isGitAdd: false,
                 isGitAddAll: false,
-                isGitCommit: false
+                isGitCommit: false,
+                reversibility: remoteRev.0,
+                reversibilityReason: remoteRev.1
             )
+        }
+
+        // 6b. 部署 / 基础设施 / 云资源 / 数据库客户端
+        if let infraEval = evaluateCloudInfraOrDbCommand(
+            bin: bin,
+            rawSegment: rawSegment,
+            args: args,
+            argTexts: argTexts,
+            baseRisk: risk,
+            basePriority: priority,
+            baseFactors: factors,
+            baseTargets: targets,
+            baseHighlight: highlight,
+            baseHeadlineHint: headlineHint,
+            baseReversibility: rev,
+            currentCwd: currentCwd,
+            workspaceCwd: workspaceCwd
+        ) {
+            return infraEval
         }
 
         // 7. 包管理 / 构建 / 测试运行器
         if bin == "npm" || bin == "pnpm" || bin == "yarn" || bin == "bun" {
             let sub = argTexts.first ?? ""
             if sub == "publish" {
+                let pubRev = maxReversibility(rev, (.irreversibleExternal, "发布包到公共仓库，无法本地撤回"))
                 return SegmentEval(
                     risk: .high,
                     priority: 91,
@@ -1088,10 +1467,13 @@ public enum LocalApprovalBriefAnalyzer {
                     isGitRead: false,
                     isGitAdd: false,
                     isGitAddAll: false,
-                    isGitCommit: false
+                    isGitCommit: false,
+                    reversibility: pubRev.0,
+                    reversibilityReason: pubRev.1
                 )
             }
             if ["install", "i", "add", "uninstall", "remove", "rm", "update", "upgrade", "ci"].contains(sub) {
+                let pkgRev = maxReversibility(rev, (.localStateChange, "变更依赖与包状态，非纯源码修改"))
                 return SegmentEval(
                     risk: maxRisk(risk, .medium),
                     priority: max(priority, 62),
@@ -1104,7 +1486,9 @@ public enum LocalApprovalBriefAnalyzer {
                     isGitRead: false,
                     isGitAdd: false,
                     isGitAddAll: false,
-                    isGitCommit: false
+                    isGitCommit: false,
+                    reversibility: pkgRev.0,
+                    reversibilityReason: pkgRev.1
                 )
             }
             if sub == "test" || sub == "t" {
@@ -1120,7 +1504,9 @@ public enum LocalApprovalBriefAnalyzer {
                     isGitRead: false,
                     isGitAdd: false,
                     isGitAddAll: false,
-                    isGitCommit: false
+                    isGitCommit: false,
+                    reversibility: rev.0,
+                    reversibilityReason: rev.1
                 )
             }
             if sub == "run", argTexts.count >= 2 {
@@ -1139,10 +1525,16 @@ public enum LocalApprovalBriefAnalyzer {
                         isGitRead: false,
                         isGitAdd: false,
                         isGitAddAll: false,
-                        isGitCommit: false
+                        isGitCommit: false,
+                        reversibility: rev.0,
+                        reversibilityReason: rev.1
                     )
                 }
                 if isBuildCheckScriptName(lowerScript) {
+                    let isGeneratorBuild = lowerScript == "build" || lowerScript.hasPrefix("build:")
+                    let checkRev = isGeneratorBuild
+                        ? maxReversibility(rev, (.reversibleLocal, "仅改本地工作区，可 Git 撤回"))
+                        : rev
                     return SegmentEval(
                         risk: risk,
                         priority: max(priority, 18),
@@ -1155,9 +1547,31 @@ public enum LocalApprovalBriefAnalyzer {
                         isGitRead: false,
                         isGitAdd: false,
                         isGitAddAll: false,
-                        isGitCommit: false
+                        isGitCommit: false,
+                        reversibility: checkRev.0,
+                        reversibilityReason: checkRev.1
                     )
                 }
+                if lowerScript == "format" || lowerScript == "fmt" || lowerScript.hasPrefix("format:") {
+                    let fmtRev = maxReversibility(rev, (.reversibleLocal, "仅改本地工作区，可 Git 撤回"))
+                    return SegmentEval(
+                        risk: maxRisk(risk, .medium),
+                        priority: max(priority, 40),
+                        factors: factors + ["终端执行"],
+                        targets: targets + [script],
+                        highlight: highlight ?? exactHighlight(rawSegment),
+                        headlineHint: headlineHint ?? "执行 \(script) 脚本",
+                        isTestSuite: false,
+                        isBuildCheck: false,
+                        isGitRead: false,
+                        isGitAdd: false,
+                        isGitAddAll: false,
+                        isGitCommit: false,
+                        reversibility: fmtRev.0,
+                        reversibilityReason: fmtRev.1
+                    )
+                }
+                let scriptRev = maxReversibility(rev, (.localStateChange, "执行自定义脚本，可能变更本地状态"))
                 return SegmentEval(
                     risk: maxRisk(risk, .medium),
                     priority: max(priority, 40),
@@ -1170,9 +1584,12 @@ public enum LocalApprovalBriefAnalyzer {
                     isGitRead: false,
                     isGitAdd: false,
                     isGitAddAll: false,
-                    isGitCommit: false
+                    isGitCommit: false,
+                    reversibility: scriptRev.0,
+                    reversibilityReason: scriptRev.1
                 )
             }
+            let npmFallbackRev = maxReversibility(rev, (.localStateChange, "执行包管理器命令，可能变更本地状态"))
             return SegmentEval(
                 risk: maxRisk(risk, .medium),
                 priority: max(priority, 40),
@@ -1185,43 +1602,88 @@ public enum LocalApprovalBriefAnalyzer {
                 isGitRead: false,
                 isGitAdd: false,
                 isGitAddAll: false,
-                isGitCommit: false
+                isGitCommit: false,
+                reversibility: npmFallbackRev.0,
+                reversibilityReason: npmFallbackRev.1
             )
         }
 
         if bin == "npx" || bin == "bunx" {
-            let tool = cmdBasename(argTexts.first ?? "")
-            let lowerTool = tool.lowercased()
-            if ["vitest", "jest", "pytest"].contains(lowerTool) {
-                return SegmentEval(
-                    risk: risk,
-                    priority: max(priority, 20),
-                    factors: factors + ["测试与校验"],
-                    targets: targets,
-                    highlight: highlight,
-                    headlineHint: headlineHint,
-                    isTestSuite: risk == .low,
-                    isBuildCheck: false,
-                    isGitRead: false,
-                    isGitAdd: false,
-                    isGitAddAll: false,
-                    isGitCommit: false
-                )
+            var toolIdx = 0
+            while toolIdx < args.count {
+                let arg = args[toolIdx].text
+                if arg == "-p" || arg == "--package" || arg == "-c" || arg == "--call" {
+                    toolIdx += 2
+                    continue
+                }
+                if arg.hasPrefix("-") {
+                    toolIdx += 1
+                    continue
+                }
+                break
             }
-            if ["tsc", "eslint", "prettier", "oxlint", "biome"].contains(lowerTool) {
-                return SegmentEval(
-                    risk: risk,
-                    priority: max(priority, 18),
-                    factors: factors + ["编译与校验"],
-                    targets: targets,
-                    highlight: highlight,
-                    headlineHint: headlineHint,
-                    isTestSuite: false,
-                    isBuildCheck: risk == .low,
-                    isGitRead: false,
-                    isGitAdd: false,
-                    isGitAddAll: false,
-                    isGitCommit: false
+            if toolIdx < args.count {
+                let innerTokens = Array(args.dropFirst(toolIdx))
+                let innerTool = cmdBasename(innerTokens[0].text).lowercased()
+                let innerArgs = innerTokens.dropFirst().map(\.text)
+                if ["vitest", "jest", "pytest"].contains(innerTool) {
+                    return SegmentEval(
+                        risk: risk,
+                        priority: max(priority, 20),
+                        factors: factors + ["测试与校验"],
+                        targets: targets,
+                        highlight: highlight,
+                        headlineHint: headlineHint,
+                        isTestSuite: risk == .low,
+                        isBuildCheck: false,
+                        isGitRead: false,
+                        isGitAdd: false,
+                        isGitAddAll: false,
+                        isGitCommit: false,
+                        reversibility: rev.0,
+                        reversibilityReason: rev.1
+                    )
+                }
+                if ["tsc", "eslint", "prettier", "oxlint", "biome"].contains(innerTool) {
+                    let isWriteMode = (innerTool == "tsc" && !innerArgs.contains("--noEmit") && !innerArgs.contains("--version"))
+                        || ((innerTool == "eslint" || innerTool == "oxlint") && innerArgs.contains("--fix"))
+                        || (innerTool == "prettier" && (innerArgs.contains("--write") || innerArgs.contains("-w")))
+                        || (innerTool == "biome" && (innerArgs.contains("--write") || innerArgs.contains("--apply")))
+                    let toolRev = isWriteMode
+                        ? maxReversibility(
+                            rev,
+                            localWriteReversibility(
+                                targets: extractNonFlagArgs(Array(innerTokens.dropFirst())),
+                                currentCwd: currentCwd,
+                                workspaceCwd: workspaceCwd,
+                                rawSegment: rawSegment
+                            )
+                        )
+                        : rev
+                    return SegmentEval(
+                        risk: risk,
+                        priority: max(priority, 18),
+                        factors: factors + ["编译与校验"],
+                        targets: targets,
+                        highlight: highlight,
+                        headlineHint: headlineHint,
+                        isTestSuite: false,
+                        isBuildCheck: risk == .low,
+                        isGitRead: false,
+                        isGitAdd: false,
+                        isGitAddAll: false,
+                        isGitCommit: false,
+                        reversibility: toolRev.0,
+                        reversibilityReason: toolRev.1
+                    )
+                }
+                return evaluateSingleCommand(
+                    rawSegment: rawSegment,
+                    tokens: innerTokens,
+                    hasWriteRedir: hasWriteRedir,
+                    writeTargets: writeTargets,
+                    currentCwd: currentCwd,
+                    workspaceCwd: workspaceCwd
                 )
             }
         }
@@ -1245,10 +1707,15 @@ public enum LocalApprovalBriefAnalyzer {
                     isGitRead: false,
                     isGitAdd: false,
                     isGitAddAll: false,
-                    isGitCommit: false
+                    isGitCommit: false,
+                    reversibility: rev.0,
+                    reversibilityReason: rev.1
                 )
             }
             if sub == "build" || sub == "check" || sub == "clippy" || sub == "vet" {
+                let buildRev = sub == "build"
+                    ? maxReversibility(rev, (.reversibleLocal, "仅改本地工作区，可 Git 撤回"))
+                    : rev
                 return SegmentEval(
                     risk: risk,
                     priority: max(priority, 18),
@@ -1261,10 +1728,13 @@ public enum LocalApprovalBriefAnalyzer {
                     isGitRead: false,
                     isGitAdd: false,
                     isGitAddAll: false,
-                    isGitCommit: false
+                    isGitCommit: false,
+                    reversibility: buildRev.0,
+                    reversibilityReason: buildRev.1
                 )
             }
             if bin == "cargo" && sub == "publish" {
+                let pubRev = maxReversibility(rev, (.irreversibleExternal, "发布包到公共仓库，无法本地撤回"))
                 return SegmentEval(
                     risk: .high,
                     priority: 91,
@@ -1277,10 +1747,13 @@ public enum LocalApprovalBriefAnalyzer {
                     isGitRead: false,
                     isGitAdd: false,
                     isGitAddAll: false,
-                    isGitCommit: false
+                    isGitCommit: false,
+                    reversibility: pubRev.0,
+                    reversibilityReason: pubRev.1
                 )
             }
             if bin == "cargo" && ["add", "remove", "update"].contains(sub) {
+                let pkgRev = maxReversibility(rev, (.localStateChange, "变更依赖与包状态，非纯源码修改"))
                 return SegmentEval(
                     risk: maxRisk(risk, .medium),
                     priority: max(priority, 62),
@@ -1293,14 +1766,17 @@ public enum LocalApprovalBriefAnalyzer {
                     isGitRead: false,
                     isGitAdd: false,
                     isGitAddAll: false,
-                    isGitCommit: false
+                    isGitCommit: false,
+                    reversibility: pkgRev.0,
+                    reversibilityReason: pkgRev.1
                 )
             }
         }
 
         if bin == "pip" || bin == "pip3" || bin == "brew" || bin == "uv" || bin == "poetry" {
             let sub = argTexts.first ?? ""
-            if ["install", "add", "uninstall", "upgrade", "reinstall"].contains(sub) {
+            if ["install", "add", "uninstall", "remove", "upgrade", "reinstall", "update"].contains(sub) {
+                let pkgRev = maxReversibility(rev, (.localStateChange, "变更依赖与包状态，非纯源码修改"))
                 return SegmentEval(
                     risk: maxRisk(risk, .medium),
                     priority: max(priority, 62),
@@ -1313,7 +1789,9 @@ public enum LocalApprovalBriefAnalyzer {
                     isGitRead: false,
                     isGitAdd: false,
                     isGitAddAll: false,
-                    isGitCommit: false
+                    isGitCommit: false,
+                    reversibility: pkgRev.0,
+                    reversibilityReason: pkgRev.1
                 )
             }
             if ["list", "show", "info", "search", "freeze"].contains(sub) {
@@ -1329,7 +1807,9 @@ public enum LocalApprovalBriefAnalyzer {
                     isGitRead: false,
                     isGitAdd: false,
                     isGitAddAll: false,
-                    isGitCommit: false
+                    isGitCommit: false,
+                    reversibility: rev.0,
+                    reversibilityReason: rev.1
                 )
             }
         }
@@ -1347,11 +1827,29 @@ public enum LocalApprovalBriefAnalyzer {
                 isGitRead: false,
                 isGitAdd: false,
                 isGitAddAll: false,
-                isGitCommit: false
+                isGitCommit: false,
+                reversibility: rev.0,
+                reversibilityReason: rev.1
             )
         }
 
         if ["tsc", "eslint", "prettier", "swiftlint", "oxlint", "biome"].contains(bin) {
+            let isWriteMode = (bin == "tsc" && !argTexts.contains("--noEmit") && !argTexts.contains("--version"))
+                || ((bin == "eslint" || bin == "oxlint") && argTexts.contains("--fix"))
+                || (bin == "swiftlint" && (argTexts.contains("--fix") || argTexts.contains("--autocorrect")))
+                || (bin == "prettier" && (argTexts.contains("--write") || argTexts.contains("-w")))
+                || (bin == "biome" && (argTexts.contains("--write") || argTexts.contains("--apply")))
+            let toolRev = isWriteMode
+                ? maxReversibility(
+                    rev,
+                    localWriteReversibility(
+                        targets: extractNonFlagArgs(args),
+                        currentCwd: currentCwd,
+                        workspaceCwd: workspaceCwd,
+                        rawSegment: rawSegment
+                    )
+                )
+                : rev
             return SegmentEval(
                 risk: risk,
                 priority: max(priority, 18),
@@ -1364,13 +1862,60 @@ public enum LocalApprovalBriefAnalyzer {
                 isGitRead: false,
                 isGitAdd: false,
                 isGitAddAll: false,
-                isGitCommit: false
+                isGitCommit: false,
+                reversibility: toolRev.0,
+                reversibilityReason: toolRev.1
+            )
+        }
+
+        if ["swiftformat", "rustfmt", "gofmt", "black", "xcodegen"].contains(bin) {
+            let isCheckOnly = argTexts.contains("--lint")
+                || argTexts.contains("--check")
+                || argTexts.contains("--dryrun")
+                || (bin == "gofmt" && !argTexts.contains("-w"))
+            let fileTargets = extractNonFlagArgs(args)
+            let toolRev = isCheckOnly
+                ? rev
+                : maxReversibility(
+                    rev,
+                    localWriteReversibility(
+                        targets: fileTargets,
+                        currentCwd: currentCwd,
+                        workspaceCwd: workspaceCwd,
+                        rawSegment: rawSegment
+                    )
+                )
+            return SegmentEval(
+                risk: isCheckOnly ? risk : maxRisk(risk, .medium),
+                priority: max(priority, isCheckOnly ? 18 : 48),
+                factors: factors + [isCheckOnly ? "编译与校验" : "修改工作区"],
+                targets: targets + fileTargets.map(formatDisplayTarget),
+                highlight: isCheckOnly ? highlight : (highlight ?? exactHighlight(rawSegment)),
+                headlineHint: isCheckOnly ? headlineHint : (headlineHint ?? "格式化或生成本地项目文件"),
+                isTestSuite: false,
+                isBuildCheck: isCheckOnly && risk == .low,
+                isGitRead: false,
+                isGitAdd: false,
+                isGitAddAll: false,
+                isGitCommit: false,
+                reversibility: toolRev.0,
+                reversibilityReason: toolRev.1
             )
         }
 
         // 8. 本地文件变更命令 (`mv` / `cp` / `mkdir` / `touch` / `sed -i` / `ln` / `tee` / `patch`)
         if ["mv", "cp", "mkdir", "touch", "ln", "tee", "patch"].contains(bin) {
-            targets.append(contentsOf: extractNonFlagArgs(args).map(formatDisplayTarget))
+            let fileTargets = extractNonFlagArgs(args)
+            targets.append(contentsOf: fileTargets.map(formatDisplayTarget))
+            let writeRev = maxReversibility(
+                rev,
+                localWriteReversibility(
+                    targets: fileTargets,
+                    currentCwd: currentCwd,
+                    workspaceCwd: workspaceCwd,
+                    rawSegment: rawSegment
+                )
+            )
             return SegmentEval(
                 risk: maxRisk(risk, .medium),
                 priority: max(priority, 52),
@@ -1383,7 +1928,9 @@ public enum LocalApprovalBriefAnalyzer {
                 isGitRead: false,
                 isGitAdd: false,
                 isGitAddAll: false,
-                isGitCommit: false
+                isGitCommit: false,
+                reversibility: writeRev.0,
+                reversibilityReason: writeRev.1
             )
         }
 
@@ -1392,6 +1939,15 @@ public enum LocalApprovalBriefAnalyzer {
             if isInPlace {
                 let fileArgs = Array(extractNonFlagArgsSkippingValues(args, valueFlags: ["-e", "-f"]).dropFirst())
                 targets.append(contentsOf: fileArgs.map(formatDisplayTarget))
+                let writeRev = maxReversibility(
+                    rev,
+                    localWriteReversibility(
+                        targets: fileArgs,
+                        currentCwd: currentCwd,
+                        workspaceCwd: workspaceCwd,
+                        rawSegment: rawSegment
+                    )
+                )
                 return SegmentEval(
                     risk: maxRisk(risk, .medium),
                     priority: max(priority, 52),
@@ -1404,7 +1960,9 @@ public enum LocalApprovalBriefAnalyzer {
                     isGitRead: false,
                     isGitAdd: false,
                     isGitAddAll: false,
-                    isGitCommit: false
+                    isGitCommit: false,
+                    reversibility: writeRev.0,
+                    reversibilityReason: writeRev.1
                 )
             }
             return SegmentEval(
@@ -1419,7 +1977,9 @@ public enum LocalApprovalBriefAnalyzer {
                 isGitRead: false,
                 isGitAdd: false,
                 isGitAddAll: false,
-                isGitCommit: false
+                isGitCommit: false,
+                reversibility: rev.0,
+                reversibilityReason: rev.1
             )
         }
 
@@ -1430,6 +1990,7 @@ public enum LocalApprovalBriefAnalyzer {
             let searchPaths = extractNonFlagArgs(args).filter { $0 != "(" && $0 != "!" }
             targets.append(contentsOf: searchPaths.map(formatDisplayTarget))
             if hasDelete {
+                let delRev = maxReversibility(rev, (.irreversibleExternal, "查找并直接删除文件，无法撤回"))
                 return SegmentEval(
                     risk: .high,
                     priority: 95,
@@ -1442,10 +2003,13 @@ public enum LocalApprovalBriefAnalyzer {
                     isGitRead: false,
                     isGitAdd: false,
                     isGitAddAll: false,
-                    isGitCommit: false
+                    isGitCommit: false,
+                    reversibility: delRev.0,
+                    reversibilityReason: delRev.1
                 )
             }
             if hasExec {
+                let execRev = maxReversibility(rev, (.localStateChange, "批量执行查找命令，可能变更本地状态"))
                 return SegmentEval(
                     risk: maxRisk(risk, .medium),
                     priority: max(priority, 50),
@@ -1458,7 +2022,9 @@ public enum LocalApprovalBriefAnalyzer {
                     isGitRead: false,
                     isGitAdd: false,
                     isGitAddAll: false,
-                    isGitCommit: false
+                    isGitCommit: false,
+                    reversibility: execRev.0,
+                    reversibilityReason: execRev.1
                 )
             }
             return SegmentEval(
@@ -1473,7 +2039,9 @@ public enum LocalApprovalBriefAnalyzer {
                 isGitRead: false,
                 isGitAdd: false,
                 isGitAddAll: false,
-                isGitCommit: false
+                isGitCommit: false,
+                reversibility: rev.0,
+                reversibilityReason: rev.1
             )
         }
 
@@ -1493,7 +2061,9 @@ public enum LocalApprovalBriefAnalyzer {
                 isGitRead: false,
                 isGitAdd: false,
                 isGitAddAll: false,
-                isGitCommit: false
+                isGitCommit: false,
+                reversibility: rev.0,
+                reversibilityReason: rev.1
             )
         }
 
@@ -1507,6 +2077,7 @@ public enum LocalApprovalBriefAnalyzer {
             fallbackHeadline = "执行终端命令"
         }
 
+        let fallbackRev = maxReversibility(rev, (.localStateChange, "执行未知终端命令，可能变更本地状态"))
         return SegmentEval(
             risk: maxRisk(risk, .medium),
             priority: max(priority, 35),
@@ -1519,8 +2090,364 @@ public enum LocalApprovalBriefAnalyzer {
             isGitRead: false,
             isGitAdd: false,
             isGitAddAll: false,
-            isGitCommit: false
+            isGitCommit: false,
+            reversibility: fallbackRev.0,
+            reversibilityReason: fallbackRev.1
         )
+    }
+
+    // MARK: - Cloud / Infra / Database Command Evaluation
+
+    private static func evaluateCloudInfraOrDbCommand(
+        bin: String,
+        rawSegment: String,
+        args: [RawToken],
+        argTexts: [String],
+        baseRisk: ApprovalRiskLevel,
+        basePriority: Int,
+        baseFactors: [String],
+        baseTargets: [String],
+        baseHighlight: String?,
+        baseHeadlineHint: String?,
+        baseReversibility: (ApprovalReversibility, String),
+        currentCwd: String?,
+        workspaceCwd: String?
+    ) -> SegmentEval? {
+        let lowerBin = bin.lowercased()
+        let nonFlags = extractNonFlagArgs(args)
+        let lowerNonFlags = nonFlags.map { $0.lowercased() }
+        let sub = lowerNonFlags.first ?? ""
+        let targets = baseTargets + nonFlags.map(formatDisplayTarget)
+
+        if lowerBin == "vercel" {
+            if argTexts.contains("--prod") {
+                let rev = maxReversibility(baseReversibility, (.irreversibleExternal, "部署到远端线上环境，无法本地撤回"))
+                return SegmentEval(
+                    risk: .high,
+                    priority: 90,
+                    factors: ["线上部署"] + baseFactors,
+                    targets: targets,
+                    highlight: exactHighlight(rawSegment),
+                    headlineHint: "部署到远端线上环境",
+                    isTestSuite: false, isBuildCheck: false, isGitRead: false, isGitAdd: false, isGitAddAll: false, isGitCommit: false,
+                    reversibility: rev.0, reversibilityReason: rev.1
+                )
+            }
+            let rev = maxReversibility(baseReversibility, (.localStateChange, "执行部署预览或远端状态查询"))
+            return SegmentEval(
+                risk: maxRisk(baseRisk, .medium),
+                priority: max(basePriority, 52),
+                factors: ["访问网络"] + baseFactors,
+                targets: targets,
+                highlight: exactHighlight(rawSegment),
+                headlineHint: baseHeadlineHint ?? "执行 Vercel 命令",
+                isTestSuite: false, isBuildCheck: false, isGitRead: false, isGitAdd: false, isGitAddAll: false, isGitCommit: false,
+                reversibility: rev.0, reversibilityReason: rev.1
+            )
+        }
+
+        if ["netlify", "fly", "flyctl", "wrangler", "firebase"].contains(lowerBin) {
+            let isDeploy = sub == "deploy" || sub == "release"
+            let rev = maxReversibility(
+                baseReversibility,
+                isDeploy
+                    ? (.irreversibleExternal, "部署到远端线上环境，无法本地撤回")
+                    : (.localStateChange, "变更云服务配置或状态")
+            )
+            return SegmentEval(
+                risk: maxRisk(baseRisk, isDeploy ? .high : .medium),
+                priority: max(basePriority, isDeploy ? 90 : 52),
+                factors: [isDeploy ? "线上部署" : "访问网络"] + baseFactors,
+                targets: targets,
+                highlight: exactHighlight(rawSegment),
+                headlineHint: baseHeadlineHint ?? (isDeploy ? "部署到远端线上环境" : "执行 \(bin) 命令"),
+                isTestSuite: false, isBuildCheck: false, isGitRead: false, isGitAdd: false, isGitAddAll: false, isGitCommit: false,
+                reversibility: rev.0, reversibilityReason: rev.1
+            )
+        }
+
+        if lowerBin == "kubectl" {
+            let readSubs: Set<String> = ["get", "describe", "logs", "top", "explain", "version", "api-resources", "api-versions", "cluster-info"]
+            let mutatingSubs: Set<String> = ["apply", "delete", "patch", "scale", "rollout", "create", "replace", "edit", "drain", "cordon", "taint", "exec", "cp"]
+            if readSubs.contains(sub) {
+                return SegmentEval(
+                    risk: baseRisk,
+                    priority: max(basePriority, 14),
+                    factors: baseFactors + ["纯只读"],
+                    targets: targets,
+                    highlight: baseHighlight,
+                    headlineHint: baseHeadlineHint,
+                    isTestSuite: false, isBuildCheck: false, isGitRead: false, isGitAdd: false, isGitAddAll: false, isGitCommit: false,
+                    reversibility: baseReversibility.0, reversibilityReason: baseReversibility.1
+                )
+            }
+            if mutatingSubs.contains(sub) {
+                let rev = maxReversibility(baseReversibility, (.irreversibleExternal, "变更远端 Kubernetes 集群状态"))
+                return SegmentEval(
+                    risk: .high,
+                    priority: 90,
+                    factors: ["远端集群变更"] + baseFactors,
+                    targets: targets,
+                    highlight: exactHighlight(rawSegment),
+                    headlineHint: "变更 Kubernetes 集群资源",
+                    isTestSuite: false, isBuildCheck: false, isGitRead: false, isGitAdd: false, isGitAddAll: false, isGitCommit: false,
+                    reversibility: rev.0, reversibilityReason: rev.1
+                )
+            }
+        }
+
+        if lowerBin == "helm" {
+            let readSubs: Set<String> = ["list", "ls", "status", "get", "show", "search", "version", "template", "lint"]
+            let mutatingSubs: Set<String> = ["install", "upgrade", "uninstall", "delete", "rollback"]
+            if readSubs.contains(sub) {
+                return SegmentEval(
+                    risk: baseRisk,
+                    priority: max(basePriority, 14),
+                    factors: baseFactors + ["纯只读"],
+                    targets: targets,
+                    highlight: baseHighlight,
+                    headlineHint: baseHeadlineHint,
+                    isTestSuite: false, isBuildCheck: false, isGitRead: false, isGitAdd: false, isGitAddAll: false, isGitCommit: false,
+                    reversibility: baseReversibility.0, reversibilityReason: baseReversibility.1
+                )
+            }
+            if mutatingSubs.contains(sub) {
+                let rev = maxReversibility(baseReversibility, (.irreversibleExternal, "变更远端 Helm 发布状态"))
+                return SegmentEval(
+                    risk: .high,
+                    priority: 90,
+                    factors: ["远端集群变更"] + baseFactors,
+                    targets: targets,
+                    highlight: exactHighlight(rawSegment),
+                    headlineHint: "变更 Helm 发布状态",
+                    isTestSuite: false, isBuildCheck: false, isGitRead: false, isGitAdd: false, isGitAddAll: false, isGitCommit: false,
+                    reversibility: rev.0, reversibilityReason: rev.1
+                )
+            }
+        }
+
+        if lowerBin == "terraform" || lowerBin == "tofu" {
+            let readSubs: Set<String> = ["plan", "show", "validate", "output", "version", "providers"]
+            let mutatingSubs: Set<String> = ["apply", "destroy", "import", "taint", "untaint", "state"]
+            if readSubs.contains(sub) {
+                return SegmentEval(
+                    risk: baseRisk,
+                    priority: max(basePriority, 14),
+                    factors: baseFactors + ["纯只读"],
+                    targets: targets,
+                    highlight: baseHighlight,
+                    headlineHint: baseHeadlineHint,
+                    isTestSuite: false, isBuildCheck: false, isGitRead: false, isGitAdd: false, isGitAddAll: false, isGitCommit: false,
+                    reversibility: baseReversibility.0, reversibilityReason: baseReversibility.1
+                )
+            }
+            if mutatingSubs.contains(sub) {
+                let rev = maxReversibility(baseReversibility, (.irreversibleExternal, "变更基础设施状态，影响远端云资源"))
+                return SegmentEval(
+                    risk: .high,
+                    priority: 91,
+                    factors: ["云基础设施变更"] + baseFactors,
+                    targets: targets,
+                    highlight: exactHighlight(rawSegment),
+                    headlineHint: "变更云基础设施资源",
+                    isTestSuite: false, isBuildCheck: false, isGitRead: false, isGitAdd: false, isGitAddAll: false, isGitCommit: false,
+                    reversibility: rev.0, reversibilityReason: rev.1
+                )
+            }
+        }
+
+        if lowerBin == "docker" {
+            if sub == "push" {
+                let rev = maxReversibility(baseReversibility, (.irreversibleExternal, "推送镜像到远端仓库，无法本地撤回"))
+                return SegmentEval(
+                    risk: .high,
+                    priority: 89,
+                    factors: ["发布制品"] + baseFactors,
+                    targets: targets,
+                    highlight: exactHighlight(rawSegment),
+                    headlineHint: "推送 Docker 镜像到远端仓库",
+                    isTestSuite: false, isBuildCheck: false, isGitRead: false, isGitAdd: false, isGitAddAll: false, isGitCommit: false,
+                    reversibility: rev.0, reversibilityReason: rev.1
+                )
+            }
+            let readSubs: Set<String> = ["ps", "images", "logs", "inspect", "stats", "info", "version"]
+            if readSubs.contains(sub) {
+                return SegmentEval(
+                    risk: baseRisk,
+                    priority: max(basePriority, 14),
+                    factors: baseFactors + ["纯只读"],
+                    targets: targets,
+                    highlight: baseHighlight,
+                    headlineHint: baseHeadlineHint,
+                    isTestSuite: false, isBuildCheck: false, isGitRead: false, isGitAdd: false, isGitAddAll: false, isGitCommit: false,
+                    reversibility: baseReversibility.0, reversibilityReason: baseReversibility.1
+                )
+            }
+            let rev = maxReversibility(baseReversibility, (.localStateChange, "变更本地容器或镜像状态"))
+            return SegmentEval(
+                risk: maxRisk(baseRisk, .medium),
+                priority: max(basePriority, 52),
+                factors: ["容器管理"] + baseFactors,
+                targets: targets,
+                highlight: exactHighlight(rawSegment),
+                headlineHint: baseHeadlineHint ?? "执行 Docker 容器操作",
+                isTestSuite: false, isBuildCheck: false, isGitRead: false, isGitAdd: false, isGitAddAll: false, isGitCommit: false,
+                reversibility: rev.0, reversibilityReason: rev.1
+            )
+        }
+
+        if lowerBin == "aws" {
+            let op = lowerNonFlags.dropFirst().first ?? ""
+            let isRead = (sub == "s3" && (op == "ls" || op == "presign"))
+                || op.hasPrefix("describe")
+                || op.hasPrefix("list")
+                || op.hasPrefix("get")
+                || op.hasPrefix("head")
+                || op == "wait"
+            if isRead {
+                return SegmentEval(
+                    risk: maxRisk(baseRisk, .medium),
+                    priority: max(basePriority, 42),
+                    factors: ["访问网络"] + baseFactors,
+                    targets: targets,
+                    highlight: baseHighlight,
+                    headlineHint: baseHeadlineHint ?? "查询 AWS 云端资源状态",
+                    isTestSuite: false, isBuildCheck: false, isGitRead: false, isGitAdd: false, isGitAddAll: false, isGitCommit: false,
+                    reversibility: baseReversibility.0, reversibilityReason: baseReversibility.1
+                )
+            }
+            let rev = maxReversibility(baseReversibility, (.irreversibleExternal, "变更 AWS 云端资源，无法本地撤回"))
+            return SegmentEval(
+                risk: .high,
+                priority: 89,
+                factors: ["云资源变更"] + baseFactors,
+                targets: targets,
+                highlight: exactHighlight(rawSegment),
+                headlineHint: "变更 AWS 云端资源",
+                isTestSuite: false, isBuildCheck: false, isGitRead: false, isGitAdd: false, isGitAddAll: false, isGitCommit: false,
+                reversibility: rev.0, reversibilityReason: rev.1
+            )
+        }
+
+        if lowerBin == "gcloud" {
+            let isRead = lowerNonFlags.contains { token in
+                token == "list" || token == "describe" || token == "info" || token == "version" || token.hasPrefix("get-")
+            }
+            if isRead {
+                return SegmentEval(
+                    risk: maxRisk(baseRisk, .medium),
+                    priority: max(basePriority, 42),
+                    factors: ["访问网络"] + baseFactors,
+                    targets: targets,
+                    highlight: baseHighlight,
+                    headlineHint: baseHeadlineHint ?? "查询 GCP 云端资源状态",
+                    isTestSuite: false, isBuildCheck: false, isGitRead: false, isGitAdd: false, isGitAddAll: false, isGitCommit: false,
+                    reversibility: baseReversibility.0, reversibilityReason: baseReversibility.1
+                )
+            }
+            let rev = maxReversibility(baseReversibility, (.irreversibleExternal, "变更 GCP 云端资源，无法本地撤回"))
+            return SegmentEval(
+                risk: .high,
+                priority: 89,
+                factors: ["云资源变更"] + baseFactors,
+                targets: targets,
+                highlight: exactHighlight(rawSegment),
+                headlineHint: "变更 GCP 云端资源",
+                isTestSuite: false, isBuildCheck: false, isGitRead: false, isGitAdd: false, isGitAddAll: false, isGitCommit: false,
+                reversibility: rev.0, reversibilityReason: rev.1
+            )
+        }
+
+        if ["psql", "mysql", "sqlite3", "mongosh", "mongo", "redis-cli"].contains(lowerBin) {
+            if isDatabaseMutation(bin: lowerBin, rawSegment: rawSegment) {
+                let rev = maxReversibility(baseReversibility, (.irreversibleExternal, "直接修改数据库结构或数据"))
+                return SegmentEval(
+                    risk: .high,
+                    priority: 92,
+                    factors: ["数据库变更"] + baseFactors,
+                    targets: targets,
+                    highlight: exactHighlight(rawSegment),
+                    headlineHint: "直接修改数据库结构或数据",
+                    isTestSuite: false, isBuildCheck: false, isGitRead: false, isGitAdd: false, isGitAddAll: false, isGitCommit: false,
+                    reversibility: rev.0, reversibilityReason: rev.1
+                )
+            }
+            if isDatabaseReadQuery(bin: lowerBin, rawSegment: rawSegment) {
+                return SegmentEval(
+                    risk: baseRisk,
+                    priority: max(basePriority, 15),
+                    factors: baseFactors + ["纯只读"],
+                    targets: targets,
+                    highlight: baseHighlight,
+                    headlineHint: baseHeadlineHint ?? "查询数据库只读信息",
+                    isTestSuite: false, isBuildCheck: false, isGitRead: false, isGitAdd: false, isGitAddAll: false, isGitCommit: false,
+                    reversibility: baseReversibility.0, reversibilityReason: baseReversibility.1
+                )
+            }
+            let rev = maxReversibility(baseReversibility, (.localStateChange, "连接数据库会话，可能产生状态变更"))
+            return SegmentEval(
+                risk: maxRisk(baseRisk, .medium),
+                priority: max(basePriority, 52),
+                factors: ["数据库操作"] + baseFactors,
+                targets: targets,
+                highlight: exactHighlight(rawSegment),
+                headlineHint: baseHeadlineHint ?? "执行数据库命令行操作",
+                isTestSuite: false, isBuildCheck: false, isGitRead: false, isGitAdd: false, isGitAddAll: false, isGitCommit: false,
+                reversibility: rev.0, reversibilityReason: rev.1
+            )
+        }
+
+        if lowerBin == "prisma" {
+            let sub2 = lowerNonFlags.dropFirst().first ?? ""
+            if (sub == "migrate" && sub2 == "deploy") || (sub == "db" && sub2 == "push") {
+                let rev = maxReversibility(baseReversibility, (.irreversibleExternal, "推送或迁移数据库结构，无法本地撤回"))
+                return SegmentEval(
+                    risk: .high,
+                    priority: 91,
+                    factors: ["数据库变更"] + baseFactors,
+                    targets: targets,
+                    highlight: exactHighlight(rawSegment),
+                    headlineHint: "执行 Prisma 数据库结构迁移",
+                    isTestSuite: false, isBuildCheck: false, isGitRead: false, isGitAdd: false, isGitAddAll: false, isGitCommit: false,
+                    reversibility: rev.0, reversibilityReason: rev.1
+                )
+            }
+            if sub == "generate" || sub == "format" {
+                let rev = maxReversibility(
+                    baseReversibility,
+                    localWriteReversibility(
+                        targets: [],
+                        currentCwd: currentCwd,
+                        workspaceCwd: workspaceCwd,
+                        rawSegment: rawSegment
+                    )
+                )
+                return SegmentEval(
+                    risk: maxRisk(baseRisk, .medium),
+                    priority: max(basePriority, 46),
+                    factors: ["修改工作区"] + baseFactors,
+                    targets: targets,
+                    highlight: exactHighlight(rawSegment),
+                    headlineHint: baseHeadlineHint ?? "生成或格式化 Prisma 代码",
+                    isTestSuite: false, isBuildCheck: false, isGitRead: false, isGitAdd: false, isGitAddAll: false, isGitCommit: false,
+                    reversibility: rev.0, reversibilityReason: rev.1
+                )
+            }
+            if (sub == "migrate" && sub2 == "status") || sub == "validate" {
+                return SegmentEval(
+                    risk: baseRisk,
+                    priority: max(basePriority, 15),
+                    factors: baseFactors + ["纯只读"],
+                    targets: targets,
+                    highlight: baseHighlight,
+                    headlineHint: baseHeadlineHint,
+                    isTestSuite: false, isBuildCheck: false, isGitRead: false, isGitAdd: false, isGitAddAll: false, isGitCommit: false,
+                    reversibility: baseReversibility.0, reversibilityReason: baseReversibility.1
+                )
+            }
+        }
+
+        return nil
     }
 
     // MARK: - Git Subcommand Evaluation
@@ -1533,7 +2460,8 @@ public enum LocalApprovalBriefAnalyzer {
         baseFactors: [String],
         baseTargets: [String],
         baseHighlight: String?,
-        baseHeadlineHint: String?
+        baseHeadlineHint: String?,
+        baseReversibility: (ApprovalReversibility, String)
     ) -> SegmentEval {
         var subIdx = 1
         while subIdx < tokens.count && tokens[subIdx].text.hasPrefix("-") {
@@ -1555,6 +2483,7 @@ public enum LocalApprovalBriefAnalyzer {
         var targets = baseTargets
         var highlight = baseHighlight
         var headlineHint = baseHeadlineHint
+        var rev = baseReversibility
         var isGitRead = false
         var isGitAdd = false
         var isGitAddAll = false
@@ -1570,6 +2499,7 @@ public enum LocalApprovalBriefAnalyzer {
                     || (arg.hasPrefix("+") && arg.count > 1)
             }
             targets.append(contentsOf: extractNonFlagArgs(subArgs).map(formatDisplayTarget))
+            rev = maxReversibility(rev, (.irreversibleExternal, "推送到远端仓库，无法本地一键回退"))
             if isForce {
                 risk = .high
                 priority = max(priority, 97)
@@ -1586,6 +2516,7 @@ public enum LocalApprovalBriefAnalyzer {
 
         case "reset":
             targets.append(contentsOf: extractNonFlagArgs(subArgs).map(formatDisplayTarget))
+            rev = maxReversibility(rev, (.localStateChange, "变更 Git 历史、分支或暂存区"))
             if subArgTexts.contains("--hard") || subArgTexts.contains("--merge") {
                 risk = .high
                 priority = max(priority, 95)
@@ -1604,6 +2535,7 @@ public enum LocalApprovalBriefAnalyzer {
             let isForceClean = subArgTexts.contains { arg in
                 arg == "--force" || (arg.hasPrefix("-") && !arg.hasPrefix("--") && arg.contains("f"))
             }
+            rev = maxReversibility(rev, (.localStateChange, "变更 Git 历史、分支或暂存区"))
             if isForceClean {
                 risk = .high
                 priority = max(priority, 95)
@@ -1621,6 +2553,7 @@ public enum LocalApprovalBriefAnalyzer {
         case "checkout":
             let discardsWorktree = subArgTexts.contains("--") || subArgTexts.contains(".")
             targets.append(contentsOf: extractNonFlagArgs(subArgs).map(formatDisplayTarget))
+            rev = maxReversibility(rev, (.localStateChange, "变更 Git 历史、分支或暂存区"))
             if discardsWorktree {
                 risk = .high
                 priority = max(priority, 94)
@@ -1638,6 +2571,7 @@ public enum LocalApprovalBriefAnalyzer {
         case "restore":
             let discardsWorktree = !subArgTexts.contains("--staged") || subArgTexts.contains("--worktree") || subArgTexts.contains(".")
             targets.append(contentsOf: extractNonFlagArgs(subArgs).map(formatDisplayTarget))
+            rev = maxReversibility(rev, (.localStateChange, "变更 Git 历史、分支或暂存区"))
             if discardsWorktree {
                 risk = .high
                 priority = max(priority, 94)
@@ -1659,6 +2593,7 @@ public enum LocalApprovalBriefAnalyzer {
             factors.append("写入本地仓库")
             headlineHint = headlineHint ?? "提交 Git 变更"
             highlight = highlight ?? "git commit"
+            rev = maxReversibility(rev, (.localStateChange, "变更 Git 历史、分支或暂存区"))
             let commitPaths = extractNonFlagArgsSkippingValues(
                 subArgs,
                 valueFlags: ["-m", "--message", "-F", "--file", "-C", "--reuse-message", "-c", "--reedit-message", "--author", "--date", "-t", "--template", "-S", "--gpg-sign"]
@@ -1673,6 +2608,7 @@ public enum LocalApprovalBriefAnalyzer {
             factors.append(isGitAddAll ? "暂存全部变更" : "修改暂存区")
             headlineHint = headlineHint ?? "暂存工作区变更到 Git"
             highlight = highlight ?? exactHighlight(rawSegment)
+            rev = maxReversibility(rev, (.localStateChange, "变更 Git 历史、分支或暂存区"))
             targets.append(contentsOf: extractNonFlagArgs(subArgs).filter { $0 != "." }.map(formatDisplayTarget))
 
         case "switch":
@@ -1681,6 +2617,7 @@ public enum LocalApprovalBriefAnalyzer {
             factors.append("Git 变更")
             headlineHint = headlineHint ?? "切换 Git 分支"
             highlight = highlight ?? exactHighlight(rawSegment)
+            rev = maxReversibility(rev, (.localStateChange, "变更 Git 历史、分支或暂存区"))
             targets.append(contentsOf: extractNonFlagArgs(subArgs).map(formatDisplayTarget))
 
         case "merge", "rebase", "cherry-pick":
@@ -1689,6 +2626,7 @@ public enum LocalApprovalBriefAnalyzer {
             factors.append("Git 变更")
             headlineHint = headlineHint ?? "合并或变基 Git 分支"
             highlight = highlight ?? exactHighlight(rawSegment)
+            rev = maxReversibility(rev, (.localStateChange, "变更 Git 历史、分支或暂存区"))
             targets.append(contentsOf: extractNonFlagArgs(subArgs).map(formatDisplayTarget))
 
         case "stash":
@@ -1697,6 +2635,7 @@ public enum LocalApprovalBriefAnalyzer {
             factors.append("Git 变更")
             headlineHint = headlineHint ?? "暂存或恢复 Git 工作区"
             highlight = highlight ?? exactHighlight(rawSegment)
+            rev = maxReversibility(rev, (.localStateChange, "变更 Git 历史、分支或暂存区"))
             targets.append(contentsOf: extractNonFlagArgsSkippingValues(subArgs, valueFlags: ["-m", "--message"]).map(formatDisplayTarget))
 
         case "branch":
@@ -1710,6 +2649,23 @@ public enum LocalApprovalBriefAnalyzer {
                 factors.append("Git 变更")
                 headlineHint = headlineHint ?? "修改或删除 Git 分支"
                 highlight = highlight ?? exactHighlight(rawSegment)
+                rev = maxReversibility(rev, (.localStateChange, "变更 Git 历史、分支或暂存区"))
+            } else {
+                factors.append("纯只读")
+                isGitRead = risk == .low
+                priority = max(priority, 15)
+            }
+
+        case "remote":
+            let remoteAction = extractNonFlagArgs(subArgs).first?.lowercased() ?? ""
+            targets.append(contentsOf: extractNonFlagArgs(subArgs).map(formatDisplayTarget))
+            if ["add", "remove", "rm", "rename", "set-url", "prune"].contains(remoteAction) {
+                risk = maxRisk(risk, .medium)
+                priority = max(priority, 55)
+                factors.append("Git 变更")
+                headlineHint = headlineHint ?? "修改 Git 远程仓库配置"
+                highlight = highlight ?? exactHighlight(rawSegment)
+                rev = maxReversibility(rev, (.localStateChange, "变更 Git 历史、分支或暂存区"))
             } else {
                 factors.append("纯只读")
                 isGitRead = risk == .low
@@ -1732,6 +2688,7 @@ public enum LocalApprovalBriefAnalyzer {
                 factors.append("Git 变更")
                 headlineHint = headlineHint ?? "执行 Git 仓库变更操作"
                 highlight = highlight ?? exactHighlight(rawSegment)
+                rev = maxReversibility(rev, (.localStateChange, "变更 Git 历史、分支或暂存区"))
                 targets.append(contentsOf: extractNonFlagArgs(subArgs).map(formatDisplayTarget))
             } else {
                 factors.append("纯只读")
@@ -1751,7 +2708,9 @@ public enum LocalApprovalBriefAnalyzer {
             isGitRead: isGitRead,
             isGitAdd: isGitAdd,
             isGitAddAll: isGitAddAll,
-            isGitCommit: isGitCommit
+            isGitCommit: isGitCommit,
+            reversibility: rev.0,
+            reversibilityReason: rev.1
         )
     }
 
@@ -1962,6 +2921,159 @@ public enum LocalApprovalBriefAnalyzer {
     private static func isDestructiveSQL(_ raw: String) -> Bool {
         let pattern = #"\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA|INDEX)|TRUNCATE(?:\s+TABLE)?|DELETE\s+FROM)\b"#
         return raw.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    private static let cacheDirNames: Set<String> = [
+        "dist", ".build", "node_modules", ".next", "coverage", ".cache",
+        ".turbo", "__pycache__", ".pytest_cache", ".swiftpm",
+    ]
+
+    private static func unquotePath(_ raw: String) -> String {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count >= 2,
+           (trimmed.hasPrefix("\"") && trimmed.hasSuffix("\""))
+           || (trimmed.hasPrefix("'") && trimmed.hasSuffix("'")) {
+            trimmed = String(trimmed.dropFirst().dropLast())
+        }
+        return trimmed
+    }
+
+    private static func normalizeLexicalPath(_ path: String) -> String {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return "" }
+        let isAbsolute = trimmed.hasPrefix("/")
+        var parts: [String] = []
+        for component in trimmed.split(separator: "/", omittingEmptySubsequences: true) {
+            if component == "." { continue }
+            if component == ".." {
+                if !parts.isEmpty && parts.last != ".." {
+                    parts.removeLast()
+                } else if !isAbsolute {
+                    parts.append("..")
+                }
+                continue
+            }
+            parts.append(String(component))
+        }
+        if isAbsolute {
+            return "/" + parts.joined(separator: "/")
+        }
+        return parts.joined(separator: "/")
+    }
+
+    private static func resolveTargetPath(_ target: String, currentCwd: String?) -> String {
+        let clean = unquotePath(target)
+        if clean.isEmpty || clean.hasPrefix("/") || clean == "~" || clean.hasPrefix("~/")
+            || clean.hasPrefix("$HOME") || clean.hasPrefix("${HOME}") {
+            return clean
+        }
+        if let currentCwd, !currentCwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return currentCwd.trimmingCharacters(in: .whitespacesAndNewlines) + "/" + clean
+        }
+        return clean
+    }
+
+    private static func isOutsideCwdPath(_ target: String, cwd: String?) -> Bool {
+        let clean = unquotePath(target)
+        guard !clean.isEmpty else { return false }
+        if clean == "~" || clean.hasPrefix("~/") || clean.hasPrefix("$HOME") || clean.hasPrefix("${HOME}") {
+            return true
+        }
+        if clean.hasPrefix("/") {
+            let normTarget = normalizeLexicalPath(clean)
+            if let cwd, !cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let normCwd = normalizeLexicalPath(cwd)
+                if normTarget == normCwd { return false }
+                let prefix = normCwd == "/" ? "/" : normCwd + "/"
+                return !normTarget.hasPrefix(prefix)
+            }
+            return true
+        }
+        let normRel = normalizeLexicalPath(clean)
+        return normRel == ".." || normRel.hasPrefix("../")
+    }
+
+    private static func isOutsideWorkspace(_ target: String, currentCwd: String?, workspaceCwd: String?) -> Bool {
+        let resolved = resolveTargetPath(target, currentCwd: currentCwd)
+        return isOutsideCwdPath(resolved, cwd: workspaceCwd)
+    }
+
+    private static func localWriteReversibility(
+        targets: [String],
+        currentCwd: String?,
+        workspaceCwd: String?,
+        rawSegment: String
+    ) -> (ApprovalReversibility, String) {
+        if isSensitivePathText(rawSegment)
+            || targets.contains(where: { isOutsideWorkspace($0, currentCwd: currentCwd, workspaceCwd: workspaceCwd) }) {
+            return (.localStateChange, "修改工作区外或敏感文件")
+        }
+        return (.reversibleLocal, "仅改本地工作区，可 Git 撤回")
+    }
+
+    private static func isCacheDirectoryTarget(_ rawTarget: String) -> Bool {
+        var clean = unquotePath(rawTarget)
+        while clean.hasSuffix("/") && clean.count > 1 {
+            clean.removeLast()
+        }
+        let normalized = normalizeLexicalPath(clean)
+        guard !normalized.isEmpty, normalized != ".", normalized != "..", !normalized.hasPrefix("../") else {
+            return false
+        }
+        let lastComponent = normalized.split(separator: "/").last.map(String.init)?.lowercased() ?? ""
+        return cacheDirNames.contains(lastComponent)
+    }
+
+    private static func extractCurlOutputTargets(_ args: [RawToken]) -> [String] {
+        var out: [String] = []
+        var i = 0
+        while i < args.count {
+            let t = args[i].text
+            if (t == "-o" || t == "--output") && i + 1 < args.count {
+                let target = args[i + 1].text
+                if target != "/dev/null" && target != "-" {
+                    out.append(target)
+                }
+                i += 2
+                continue
+            }
+            if t.hasPrefix("--output=") {
+                let target = String(t.dropFirst("--output=".count))
+                if target != "/dev/null" && target != "-" {
+                    out.append(target)
+                }
+            } else if t == "-O" || t == "--remote-name" {
+                out.append("downloaded_file")
+            }
+            i += 1
+        }
+        return out
+    }
+
+    private static func isDatabaseMutation(bin: String, rawSegment: String) -> Bool {
+        if bin == "redis-cli" {
+            let redisPattern = #"\b(?:SET|MSET|DEL|UNLINK|FLUSHALL|FLUSHDB|HSET|HDEL|LPUSH|RPUSH|SADD|ZADD|EXPIRE|RENAME)\b"#
+            return rawSegment.range(of: redisPattern, options: [.regularExpression, .caseInsensitive]) != nil
+        }
+        if bin == "mongosh" || bin == "mongo" {
+            let mongoPattern = #"\.(?:insert|insertOne|insertMany|update|updateOne|updateMany|delete|deleteOne|deleteMany|drop|remove|replaceOne|findOneAndUpdate|findOneAndDelete)\b"#
+            return rawSegment.range(of: mongoPattern, options: [.regularExpression, .caseInsensitive]) != nil
+        }
+        let sqlPattern = #"\b(?:DROP|DELETE|TRUNCATE|UPDATE|INSERT|ALTER|REPLACE|CREATE)\b"#
+        return rawSegment.range(of: sqlPattern, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    private static func isDatabaseReadQuery(bin: String, rawSegment: String) -> Bool {
+        if bin == "redis-cli" {
+            let redisReadPattern = #"\b(?:GET|MGET|HGET|HGETALL|LRANGE|SMEMBERS|ZRANGE|KEYS|SCAN|INFO|PING|TTL|EXISTS|DBSIZE)\b"#
+            return rawSegment.range(of: redisReadPattern, options: [.regularExpression, .caseInsensitive]) != nil
+        }
+        if bin == "mongosh" || bin == "mongo" {
+            let mongoReadPattern = #"\.(?:find|findOne|count|countDocuments|aggregate|stats|getCollectionNames)\b"#
+            return rawSegment.range(of: mongoReadPattern, options: [.regularExpression, .caseInsensitive]) != nil
+        }
+        let sqlReadPattern = #"\b(?:SELECT|SHOW|EXPLAIN|DESCRIBE|PRAGMA)\b"#
+        return rawSegment.range(of: sqlReadPattern, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
     private static func isTestScriptName(_ lowerScript: String) -> Bool {

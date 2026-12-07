@@ -392,6 +392,34 @@ final class NotchPanelController {
         isApplyingProgrammaticFrame = false
     }
 
+    // MARK: Pure Guard Helpers
+
+    nonisolated static func shouldExecuteDeferredPanelUpdate(
+        isControllerVisible: Bool,
+        isPanelVisible: Bool,
+        isStoreRunning: Bool
+    ) -> Bool {
+        isControllerVisible && isPanelVisible && isStoreRunning
+    }
+
+    nonisolated static func shouldCollapseOnOutsideClick(
+        clickedInsidePanel: Bool,
+        isExpanded: Bool,
+        isPinned: Bool,
+        isWithinAutoExpandGracePeriod: Bool
+    ) -> Bool {
+        !clickedInsidePanel && isExpanded && !isPinned && !isWithinAutoExpandGracePeriod
+    }
+
+    nonisolated static func shouldSnapPanelFrameOnMove(
+        isVisible: Bool,
+        isHiddenForFullscreen: Bool,
+        isApplyingProgrammaticFrame: Bool,
+        isCollapseAnimationInFlight: Bool
+    ) -> Bool {
+        isVisible && !isHiddenForFullscreen && !isApplyingProgrammaticFrame && !isCollapseAnimationInFlight
+    }
+
     /// 两阶段「水滴下拉 / 完成微展 / 回弹收起」编排。
     private func handlePresentationChange(from previous: PresentationState?, to next: PresentationState) {
         hoverExpandTask?.cancel()
@@ -399,6 +427,7 @@ final class NotchPanelController {
         hoverCollapseTask?.cancel()
         hoverCollapseTask = nil
         syncKeyWindowEligibility()
+        guard isVisible, store.isRunning else { return }
 
         switch next {
         case .expanded:
@@ -410,7 +439,13 @@ final class NotchPanelController {
 
             let settledItem = DispatchWorkItem { [weak self] in
                 MainActor.assumeIsolated {
-                    guard let self, self.animationGeneration == gen else { return }
+                    guard let self,
+                          self.animationGeneration == gen,
+                          Self.shouldExecuteDeferredPanelUpdate(
+                              isControllerVisible: self.isVisible,
+                              isPanelVisible: self.panel.isVisible,
+                              isStoreRunning: self.store.isRunning
+                          ) else { return }
                     self.store.isAnimatingExpansion = false
                     self.animationSettledWorkItem = nil
                 }
@@ -429,7 +464,13 @@ final class NotchPanelController {
             // 下一帧再开动画：先让窗口尺寸落地，避免 resize 与弹簧在同一帧内互相抢帧。
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
-                    guard let self, self.store.isExpanded else { return }
+                    guard let self,
+                          Self.shouldExecuteDeferredPanelUpdate(
+                              isControllerVisible: self.isVisible,
+                              isPanelVisible: self.panel.isVisible,
+                              isStoreRunning: self.store.isRunning
+                          ),
+                          self.store.isExpanded else { return }
                     self.store.visualExpanded = true
                 }
             }
@@ -448,6 +489,11 @@ final class NotchPanelController {
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
                     guard let self,
+                          Self.shouldExecuteDeferredPanelUpdate(
+                              isControllerVisible: self.isVisible,
+                              isPanelVisible: self.panel.isVisible,
+                              isStoreRunning: self.store.isRunning
+                          ),
                           !self.store.isExpanded,
                           self.store.completionPeek != nil else { return }
                     self.store.visualPeek = true
@@ -459,6 +505,7 @@ final class NotchPanelController {
             removeOutsideClickMonitors()
             store.visualExpanded = false
             store.visualPeek = false
+            guard panel.isVisible else { return }
 
             if wasExpanded {
                 animationSettledWorkItem?.cancel()
@@ -469,7 +516,13 @@ final class NotchPanelController {
 
                 let settledItem = DispatchWorkItem { [weak self] in
                     MainActor.assumeIsolated {
-                        guard let self, self.animationGeneration == gen else { return }
+                        guard let self,
+                              self.animationGeneration == gen,
+                              Self.shouldExecuteDeferredPanelUpdate(
+                                  isControllerVisible: self.isVisible,
+                                  isPanelVisible: self.panel.isVisible,
+                                  isStoreRunning: self.store.isRunning
+                              ) else { return }
                         self.store.isAnimatingExpansion = false
                         self.animationSettledWorkItem = nil
                     }
@@ -491,7 +544,12 @@ final class NotchPanelController {
             collapseWindowTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: shrinkDelayNs)
                 guard !Task.isCancelled, let self else { return }
-                guard !self.store.isExpanded,
+                guard Self.shouldExecuteDeferredPanelUpdate(
+                          isControllerVisible: self.isVisible,
+                          isPanelVisible: self.panel.isVisible,
+                          isStoreRunning: self.store.isRunning
+                      ),
+                      !self.store.isExpanded,
                       !self.store.visualExpanded,
                       self.store.completionPeek == nil,
                       !self.store.visualPeek else { return }
@@ -529,10 +587,18 @@ final class NotchPanelController {
     /// 仅在展开态且存在需要键盘输入的交互请求时允许面板获取 key 焦点；
     /// 其余所有场景禁止抢焦点，若此前曾获取则立刻释放，把键盘焦点还给终端/IDE。
     private func syncKeyWindowEligibility() {
-        let shouldAllowKey = store.isExpanded && !store.pendingInteractions.isEmpty
+        let shouldAllowKey = store.isExpanded
+            && (!store.pendingInteractions.isEmpty || store.isInlineInputActive)
         panel.allowsKeyWindow = shouldAllowKey
-        if !shouldAllowKey && panel.isKeyWindow {
-            panel.resignKey()
+        if shouldAllowKey && store.isInlineInputActive && !panel.isKeyWindow {
+            panel.makeKey()
+        } else if !shouldAllowKey && panel.isKeyWindow {
+            panel.makeFirstResponder(nil)
+            let shouldStayOrderedIn = isVisible && !isHiddenForFullscreen && panel.isVisible
+            panel.orderOut(nil)
+            if shouldStayOrderedIn {
+                panel.orderFrontRegardless()
+            }
         }
     }
 
@@ -544,6 +610,7 @@ final class NotchPanelController {
             _ = self.store.isExpanded
             _ = self.store.completionPeek != nil
             _ = self.store.pendingInteractions.isEmpty
+            _ = self.store.isInlineInputActive
         } onChange: { [weak self] in
             Task { @MainActor in
                 guard let self, self.isWatchingExpansion else { return }
@@ -588,7 +655,12 @@ final class NotchPanelController {
             guard let self else { return event }
             MainActor.assumeIsolated {
                 let clickedInsidePanel = event.window === self.panel
-                if !clickedInsidePanel && self.store.isExpanded && !self.store.isPinned {
+                if Self.shouldCollapseOnOutsideClick(
+                    clickedInsidePanel: clickedInsidePanel,
+                    isExpanded: self.store.isExpanded,
+                    isPinned: self.store.isPinned,
+                    isWithinAutoExpandGracePeriod: self.store.isWithinAutoExpandGracePeriod
+                ) {
                     self.store.setExpanded(false)
                 }
             }
@@ -675,6 +747,7 @@ final class NotchPanelController {
     private func shouldHoldExpanded() -> Bool {
         if store.isPinned { return true }
         if !store.pendingInteractions.isEmpty { return true }
+        if store.isInlineInputActive { return true }
         if store.shouldHoldForAutoExpandedAttention { return true }
         if NSEvent.pressedMouseButtons != 0 { return true }
         if panel.isKeyWindow && panel.firstResponder is NSTextView { return true }
@@ -933,9 +1006,17 @@ final class NotchPanelController {
     }
 
     /// 非程序主动 `setFrame` 期间若窗口顶边偏离目标 `maxY` 超过 1.5pt，立即拉回刘海顶边。
+    /// 收起弹簧动画进行中（320ms 内）不中途强行 snap 回折叠 frame，避免打断收起动画。
     private func handlePanelDidMove() {
-        guard isVisible, !isHiddenForFullscreen, !isApplyingProgrammaticFrame else { return }
         let presentation = currentPresentation
+        let isCollapseAnimationInFlight = (collapseWindowTask != nil)
+            || (presentation == .collapsed && store.isAnimatingExpansion)
+        guard Self.shouldSnapPanelFrameOnMove(
+            isVisible: isVisible,
+            isHiddenForFullscreen: isHiddenForFullscreen,
+            isApplyingProgrammaticFrame: isApplyingProgrammaticFrame,
+            isCollapseAnimationInFlight: isCollapseAnimationInFlight
+        ) else { return }
         let expectedFrame = targetPanelFrame(for: presentation)
         guard abs(panel.frame.maxY - expectedFrame.maxY) > 1.5 else { return }
         isApplyingProgrammaticFrame = true

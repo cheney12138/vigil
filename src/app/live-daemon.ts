@@ -33,22 +33,45 @@ import type {
   ManagedArtifactItem,
   ManagedArtifactsSnapshot,
   NotchPillState,
+  PendingHeadlessSteeringSummary,
   PlanUpdatedFact,
   ProcessProbeResult,
   SemanticAnnotation,
   SessionProjection,
+  WorkWave,
   WorkspaceSummary,
 } from '../domain/types.js';
 import { buildStalledCommandDiagnosis, evaluateCommandSlo } from '../domain/command-slo.js';
+import { isNoiseFilePath } from '../domain/code-change-analyzer.js';
 import { deriveMulticaContextFromFacts, parseMulticaWorkdirPath } from '../domain/multica.js';
 import { buildNotchPillState, buildWorkspaceSummaries } from '../domain/work-wave.js';
+import { createDefaultSessionFootprintProbe } from '../adapters/session-footprint/index.js';
+import { GitWaveCheckpointAdapter } from '../adapters/git-ground-truth/wave-checkpoint.js';
+import { GitWaveDiffFetcher } from '../adapters/git-ground-truth/wave-diff-fetcher.js';
 import type { FsPolicyEvaluator } from '../adapters/policy/fs-policy-loader.js';
-import { persistDenyCommandRuleSync } from '../adapters/policy/fs-policy-writer.js';
+import {
+  deleteCommandGuardRuleSync,
+  listPersistedPolicyRulesSync,
+  persistDenyCommandRuleSync,
+  upsertCommandGuardRuleSync,
+} from '../adapters/policy/fs-policy-writer.js';
+import {
+  readPolicyHitCountsBestEffort,
+  recordLiveCorrectionBestEffort,
+} from '../adapters/smartflow/correction-recorder.js';
 import { FsArtifactRegistry } from '../adapters/managed-artifacts/fs-artifact-registry.js';
 import { FsHandbookStore } from '../adapters/managed-artifacts/fs-handbook-store.js';
 import type { TrapMemoryPort } from '../adapters/smartflow/trap-memory.js';
 import type { CostWorkshopService } from '../adapters/smartflow/cost-workshop.js';
 import { createArtifactEffectivenessEnricher } from '../adapters/smartflow/artifact-effectiveness-evaluator.js';
+import {
+  clearHeadlessSteeringSync,
+  defaultSteeringDir,
+  enqueueHeadlessSteeringSync,
+  peekHeadlessSteeringSync,
+  persistGuardConfigFieldsSync,
+} from '../adapters/headless-steering/fs-steering-store.js';
+import { MulticaOrchestratorBridge } from '../adapters/orchestrator/multica-bridge.js';
 import type {
   AgentSourceStatus,
   AgentSourceUsage,
@@ -76,18 +99,21 @@ import type {
   ManagedAgentSourceId,
   ManagedArtifactRegistryPort,
   MulticaIssueResolverPort,
+  OrchestratorBridgePort,
   ProcessProbePort,
   RuntimeGuardrailHint,
   SemanticDiagnoserPort,
   SessionEnginePort,
+  SessionFootprintProbePort,
   SourceControlAction,
   SourceControlResult,
   TerminalRoutingHint,
   TraceRecorderPort,
   UsageLedgerPort,
+  WaveCheckpointPort,
+  WaveDiffFetcherPort,
 } from '../ports/index.js';
 import { installAgyHook, isDangerousCommand } from './agy-hook.js';
-import { setDangerousCommandGuardEnabledSync } from './guard-config.js';
 import { installClaudeHook } from './claude-hook.js';
 import { installCodexHook } from './codex-hook.js';
 import { installDshHook } from './dsh-hook.js';
@@ -106,9 +132,12 @@ import {
   type PaneFocusProber,
 } from './daemon/foreground-deferral.js';
 import { GitWorkspaceTracker } from './daemon/git-tracker.js';
+import { SessionFootprintTracker } from './daemon/footprint-tracker.js';
 import { InteractionBroker } from './daemon/interaction-broker.js';
 import { L2Coordinator, type L2AutoMode } from './daemon/l2-coordinator.js';
 import { PolicyWorkspaceTracker } from './daemon/policy-tracker.js';
+import { SilentRiskTracker } from './daemon/silent-risk-tracker.js';
+import { WaveCheckpointTracker } from './daemon/checkpoint-tracker.js';
 import {
   RuntimeStateStore,
   type PersistedRuntimeSessionEntry,
@@ -127,6 +156,7 @@ import {
   DEFAULT_MAX_L2_PER_SESSION,
   DEFAULT_MAX_TURNS_AUTO_DIAGNOSE,
   DEFAULT_STALL_TIMEOUT_MS,
+  DEFAULT_THINKING_STALL_TIMEOUT_MS,
   deriveActiveToolFromFacts,
   DETERMINISTIC_SETTLE_GRACE_MS,
   EMPTY_SHELL_PRUNE_AFTER_MS,
@@ -164,6 +194,8 @@ const COMMAND_TOOL_NAMES: ReadonlySet<string> = new Set([
 
 const PROBE_RECHECK_INTERVAL_MS = 20_000;
 const BYPASS_SANDBOX_PROBE_DELAY_MS = 2_500;
+const BYPASS_SANDBOX_RECHECK_INTERVAL_MS = 6_000;
+const BYPASS_SANDBOX_MAX_RECHECK_WINDOW_MS = 180_000;
 const FILE_DEFAULT_APPROVAL_DELAY_MS = 3_600;
 const COMMAND_DEFAULT_FIRST_PROBE_DELAY_MS = 2_800;
 const COMMAND_CONFIRM_SECOND_PROBE_DELAY_MS = 1_500;
@@ -187,6 +219,10 @@ const SYNC_FILE_WRITE_TOOLS: ReadonlySet<string> = new Set([
 const SUBAGENT_TOOL_NAMES: ReadonlySet<string> = new Set([
   'subagent',
   'invoke_subagent',
+  'task',
+  'agent',
+  'dispatch_subagent',
+  'swarm',
   'run_workflow',
 ]);
 const MUTATING_FILE_TOOL_NAMES: ReadonlySet<string> = new Set([
@@ -201,6 +237,8 @@ const MUTATING_FILE_TOOL_NAMES: ReadonlySet<string> = new Set([
 const FILE_CONFLICT_WINDOW_MS = 120_000;
 const ERROR_STREAK_WINDOW_MS = 300_000;
 const TRAP_RECALL_COOLDOWN_MS = 300_000;
+const HINT_COOLDOWN_TTL_MS = TRAP_RECALL_COOLDOWN_MS * 2;
+const HINT_COOLDOWN_PRUNE_THRESHOLD = 256;
 const MAX_RUNTIME_HINT_CHARS = 200;
 const HOOK_VERIFY_INTERVAL_MS = 5 * 60 * 1000;
 const CLIENT_FOCUS_MAX_AGE_MS = 10 * 60 * 1000;
@@ -361,6 +399,16 @@ function isSyncFileApprovalTool(toolName: string): 'read' | 'write' | undefined 
   return undefined;
 }
 
+function hasConcurrentSubagent(record: SessionRecord): boolean {
+  for (const fact of record.pendingToolCalls.values()) {
+    const lower = fact.tool.trim().toLowerCase();
+    if (SUBAGENT_TOOL_NAMES.has(lower)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function hasConcurrentCommandOrSubagent(record: SessionRecord): boolean {
   for (const fact of record.pendingToolCalls.values()) {
     const lower = fact.tool.trim().toLowerCase();
@@ -369,6 +417,47 @@ function hasConcurrentCommandOrSubagent(record: SessionRecord): boolean {
     }
   }
   return false;
+}
+
+interface PendingExternalFileApproval {
+  readonly fileKind: 'read' | 'write';
+  readonly targetPath: string;
+  readonly requiresApprovalHint: boolean;
+}
+
+function resolvePendingExternalFileApproval(
+  record: SessionRecord,
+): PendingExternalFileApproval | undefined {
+  const activeTool = record.activeTool;
+  if (activeTool !== undefined) {
+    const fileKind = isSyncFileApprovalTool(activeTool.toolName);
+    if (fileKind !== undefined) {
+      const targetPath = resolvePendingTargetPath(record);
+      if (targetPath !== undefined && isExternalApprovalTargetPath(targetPath, record.cwd)) {
+        return {
+          fileKind,
+          targetPath,
+          requiresApprovalHint: activeTool.requiresApprovalHint === true,
+        };
+      }
+    }
+  }
+  // 并行批次里即使 activeTool 落在普通命令上，只要同批次挂着显式越界文件审批，宿主也会卡住等待授权。
+  for (const pending of record.pendingToolCalls.values()) {
+    const fileKind = isSyncFileApprovalTool(pending.tool);
+    if (fileKind === undefined || pending.requiresApprovalHint !== true) {
+      continue;
+    }
+    const targetPath = nonEmpty(pending.targetPath);
+    if (targetPath !== undefined && isExternalApprovalTargetPath(targetPath, record.cwd)) {
+      return {
+        fileKind,
+        targetPath,
+        requiresApprovalHint: true,
+      };
+    }
+  }
+  return undefined;
 }
 
 function terminalHintsEqual(
@@ -427,8 +516,14 @@ export interface LiveDaemonOptions {
   readonly groundTruth?: GroundTruthPort;
   /** Optional declarative repository policy evaluator (.agentpulse/rules.json). */
   readonly policyEvaluator?: FsPolicyEvaluator;
+  /** Optional wave-scoped read-only diff fetcher (`false` disables; defaults to `GitWaveDiffFetcher`). */
+  readonly waveDiffFetcher?: WaveDiffFetcherPort | false;
+  /** Optional wave semantic Git checkpoint port (`false` disables; defaults to `GitWaveCheckpointAdapter` when `groundTruth` is set). */
+  readonly waveCheckpoint?: WaveCheckpointPort | false;
   /** Optional read-only historical trap memory adapter (SmartFlow trace.db). */
   readonly trapMemory?: TrapMemoryPort;
+  /** Optional read-only session disk footprint probe (defaults to createDefaultSessionFootprintProbe). */
+  readonly footprintProbe?: SessionFootprintProbePort;
   /** Optional SmartFlow asset workbench adapter for surfacing & promoting cold-start assets. */
   readonly assetWorkbench?: AssetWorkbenchPort;
   /** Optional on-demand Layer 3 AI reviewer & refiner for asset candidates. */
@@ -451,8 +546,10 @@ export interface LiveDaemonOptions {
    *  - `'all_turns'`: legacy eager auto-narrative for the latest N turns.
    */
   readonly l2AutoMode?: L2AutoMode;
-  /** No new activity for this long while thinking/running a tool => `stalled`. */
+  /** No new activity for this long while executing a non-command tool => `stalled`. */
   readonly stallTimeoutMs?: number;
+  /** No new activity for this long while `thinking` (streaming / large generation) => `stalled`. */
+  readonly thinkingStallTimeoutMs?: number;
   /** Optional historical command duration baselines for dynamic SLO thresholds. */
   readonly commandBaselines?: ReadonlyMap<string, CommandBaselineStats>;
   /** Optional on-demand OS process probe invoked only when a command crosses its SLO. */
@@ -503,6 +600,8 @@ export interface LiveDaemonOptions {
   readonly agyHooksJsonPath?: string;
   readonly piBeaconTargetPath?: string;
   readonly guardConfigPath?: string;
+  readonly steeringDir?: string;
+  readonly orchestratorBridges?: readonly OrchestratorBridgePort[];
   readonly handbookStore?: HandbookStorePort;
   readonly artifactRegistry?: ManagedArtifactRegistryPort;
   readonly onSyncHarnessWorkshopFromDisk?: () => void;
@@ -800,6 +899,7 @@ export class LiveDaemon {
   private readonly bySessionId = new Map<string, string>();
   private readonly bySourcePath = new Map<string, string>();
   private readonly stallTimeoutMs: number;
+  private readonly thinkingStallTimeoutMs: number;
   private readonly useCommandSlo: boolean;
   private readonly interactions: InteractionBroker;
   private activeDiagnoser: SemanticDiagnoserPort;
@@ -807,7 +907,10 @@ export class LiveDaemon {
   private readonly l2: L2Coordinator;
   private readonly gitTracker: GitWorkspaceTracker | undefined;
   private readonly policyTracker: PolicyWorkspaceTracker | undefined;
+  private readonly silentRiskTracker: SilentRiskTracker | undefined;
+  private readonly checkpointTracker: WaveCheckpointTracker | undefined;
   private readonly trapTracker: TrapLookupTracker | undefined;
+  private readonly footprintTracker: SessionFootprintTracker;
   private readonly runtimeStateStore: RuntimeStateStore | undefined;
   private readonly restoredRuntimeSessions = new Map<string, PersistedRuntimeSessionEntry>();
   private readonly codexDesktopThreadsByKey = new Map<string, CodexDesktopThreadRecord>();
@@ -825,6 +928,16 @@ export class LiveDaemon {
   private hookVerifyTimer: ReturnType<typeof setInterval> | undefined;
   private costWorkshopUnsubscribe: (() => void) | undefined;
   private readonly bypassProbeTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly probeSeqByKey = new Map<string, number>();
+  private readonly probeMetaByKey = new Map<
+    string,
+    {
+      readonly callKey: string;
+      readonly command: string;
+      readonly requiresApprovalHint: boolean;
+      readonly seq: number;
+    }
+  >();
   private started = false;
   private readonly recordedVerdicts = new Set<string>();
   private readonly recordedStopAttributions = new Set<string>();
@@ -841,6 +954,8 @@ export class LiveDaemon {
   private readonly hintCooldowns = new Map<string, number>();
   private readonly recordedSubagentKills = new Map<string, number>();
   private readonly recordedKillAllByParent = new Map<string, number>();
+  private readonly orchestratorBridges: readonly OrchestratorBridgePort[];
+  private readonly pendingSteeringByCwd = new Map<string, PendingHeadlessSteeringSummary>();
   private static readonly MAX_RECORDED_VERDICTS = 256;
   private static readonly MIN_IDLE_RETENTION_MINUTES = 5;
   private static readonly MAX_IDLE_RETENTION_MINUTES = 720;
@@ -849,10 +964,18 @@ export class LiveDaemon {
 
   constructor(options: LiveDaemonOptions) {
     this.options = options;
+    this.orchestratorBridges = options.orchestratorBridges ?? [new MulticaOrchestratorBridge()];
     this.commandBaselines = options.commandBaselines;
     const stall = options.stallTimeoutMs;
     this.stallTimeoutMs =
       stall === undefined || !Number.isFinite(stall) ? DEFAULT_STALL_TIMEOUT_MS : Math.max(1, stall);
+    const thinkingStall = options.thinkingStallTimeoutMs;
+    this.thinkingStallTimeoutMs =
+      thinkingStall !== undefined && Number.isFinite(thinkingStall)
+        ? Math.max(1, thinkingStall)
+        : stall !== undefined && Number.isFinite(stall)
+          ? Math.max(1, stall)
+          : DEFAULT_THINKING_STALL_TIMEOUT_MS;
     this.useCommandSlo = options.enableCommandSlo ?? options.stallTimeoutMs === undefined;
     const budget = options.maxL2PerSession;
     const maxL2PerSession =
@@ -919,7 +1042,12 @@ export class LiveDaemon {
           ts: this.now(),
         });
       },
+      onLiveCorrection: (input) => {
+        recordLiveCorrectionBestEffort(input, this.resolveSmartFlowTraceDbPath());
+        this.scheduleAsyncAssetCandidatesRefresh();
+      },
       getActivePeerMutations: (request) => this.collectActivePeerMutations(request),
+      hasActiveWaveCheckpoint: (cwd) => this.checkpointTracker?.hasActiveCheckpoint(cwd) ?? false,
       now: () => this.now(),
       log: (message) => this.log(message),
     });
@@ -975,6 +1103,35 @@ export class LiveDaemon {
             onLog: (message) => this.log(message),
           });
 
+    const waveDiffFetcher =
+      options.waveDiffFetcher === false
+        ? undefined
+        : (options.waveDiffFetcher ?? new GitWaveDiffFetcher());
+    this.silentRiskTracker =
+      waveDiffFetcher === undefined
+        ? undefined
+        : new SilentRiskTracker({
+            fetcher: waveDiffFetcher,
+            onUpdated: (cwdKey) => this.handleSilentRiskUpdated(cwdKey),
+            now: () => this.now(),
+            onLog: (message) => this.log(message),
+          });
+
+    const checkpointPort =
+      options.waveCheckpoint === false
+        ? undefined
+        : (options.waveCheckpoint ??
+          (this.gitTracker !== undefined ? new GitWaveCheckpointAdapter() : undefined));
+    this.checkpointTracker =
+      checkpointPort === undefined
+        ? undefined
+        : new WaveCheckpointTracker({
+            checkpointPort,
+            onUpdated: (cwdKey) => this.handleCheckpointUpdated(cwdKey),
+            now: () => this.now(),
+            onLog: (message) => this.log(message),
+          });
+
     this.trapTracker =
       options.trapMemory === undefined
         ? undefined
@@ -982,6 +1139,17 @@ export class LiveDaemon {
             memory: options.trapMemory,
             onLog: (message) => this.log(message),
           });
+
+    this.footprintTracker = new SessionFootprintTracker({
+      probe:
+        options.footprintProbe ??
+        createDefaultSessionFootprintProbe(
+          options.homeDir === undefined ? undefined : { homeDir: options.homeDir },
+        ),
+      onUpdated: (sessionId) => this.handleFootprintUpdated(sessionId),
+      now: () => this.now(),
+      onLog: (message) => this.log(message),
+    });
 
     if (options.runtimeStateStore === null) {
       this.runtimeStateStore = undefined;
@@ -1122,8 +1290,13 @@ export class LiveDaemon {
       onClearCompletedWorkspaces: () => {
         this.clearCompletedWorkspaces();
       },
-      onRuntimeGuardrailConfig: (enabled) => {
-        this.setRuntimeGuardrailHintsEnabled(enabled);
+      onRuntimeGuardrailConfig: (enabled, extra) => {
+        if (extra?.skipRuntimeHintsUpdate !== true) {
+          this.setRuntimeGuardrailHintsEnabled(enabled);
+        }
+        if (extra?.headlessGitGuardEnabled !== undefined) {
+          this.setHeadlessGitGuardEnabled(extra.headlessGitGuardEnabled);
+        }
       },
       onDangerousCommandGuardConfig: (enabled) => {
         this.setDangerousCommandGuardEnabled(enabled);
@@ -1139,6 +1312,201 @@ export class LiveDaemon {
       onRevokeAlwaysAllowRule: (payload) => {
         this.interactions.revokeAlwaysAllowRule(payload, { silent: true });
         return this.buildApprovalAuditSnapshot();
+      },
+      onRollbackWaveCheckpoint: async (req) => {
+        if (this.checkpointTracker === undefined) {
+          return {
+            ok: false,
+            summary: '波次快照服务未启用',
+            error: 'NOT_ENABLED',
+          };
+        }
+        const result = await this.checkpointTracker.rollbackWave(req);
+        if (result.ok) {
+          this.refreshAfterCheckpointMutation(req.cwd);
+          const cwdKey = normalizeCwdKey(req.cwd);
+          const best = cwdKey.length > 0 ? this.findBestRecordForCwd(cwdKey) : undefined;
+          recordLiveCorrectionBestEffort(
+            {
+              kind: 'wave_rollback',
+              agent: best?.agentType ?? 'unknown',
+              cwd: req.cwd,
+              projectName: projectNameOf(req.cwd),
+              title: '波次变更回退',
+              detail: result.summary,
+              ...(best?.sessionId === undefined ? {} : { sessionId: best.sessionId }),
+            },
+            this.resolveSmartFlowTraceDbPath(),
+          );
+          this.scheduleAsyncAssetCandidatesRefresh();
+        }
+        return {
+          ok: result.ok,
+          summary: result.summary,
+          restoredCount: result.restoredFiles.length,
+          removedCount: result.removedNewFiles.length,
+          ...(result.error === undefined ? {} : { error: result.error }),
+        };
+      },
+      onUndoWaveRollback: async (req) => {
+        if (this.checkpointTracker === undefined) {
+          return {
+            ok: false,
+            summary: '波次快照服务未启用',
+            error: 'NOT_ENABLED',
+          };
+        }
+        const result = await this.checkpointTracker.undoWaveRollback(req);
+        if (result.ok) {
+          this.refreshAfterCheckpointMutation(req.cwd);
+        }
+        return {
+          ok: result.ok,
+          summary: result.summary,
+          restoredCount: result.restoredFiles.length,
+          removedCount: result.removedNewFiles.length,
+          ...(result.error === undefined ? {} : { error: result.error }),
+        };
+      },
+      onPolicyRuleUpsert: (payload) => {
+        const result = upsertCommandGuardRuleSync({
+          ...payload,
+          ...(this.options.homeDir === undefined ? {} : { homeDir: this.options.homeDir }),
+          ...(this.options.vigilRoot === undefined ? {} : { vigilRoot: this.options.vigilRoot }),
+        });
+        if (!result.ok) {
+          return { ok: false, error: result.error ?? result.notice };
+        }
+        this.log(`命令策略规则已保存（${result.ruleId}）：${result.filePath}`);
+        const targetCwd = nonEmpty(payload.cwd);
+        if (targetCwd !== undefined) {
+          const cwdKey = normalizeCwdKey(targetCwd);
+          const best = cwdKey.length > 0 ? this.findBestRecordForCwd(cwdKey) : undefined;
+          if (best !== undefined) {
+            this.observePolicyForRecord(best, false, true);
+          }
+        }
+        return {
+          ok: true,
+          audit: this.buildApprovalAuditSnapshot(),
+          notice: result.notice,
+        };
+      },
+      onPolicyRuleDelete: (payload) => {
+        const result = deleteCommandGuardRuleSync({
+          ...payload,
+          ...(this.options.homeDir === undefined ? {} : { homeDir: this.options.homeDir }),
+          ...(this.options.vigilRoot === undefined ? {} : { vigilRoot: this.options.vigilRoot }),
+        });
+        if (!result.ok) {
+          return { ok: false, error: result.error ?? result.notice };
+        }
+        this.log(`命令策略规则已删除（${payload.ruleId}）：${result.filePath}`);
+        return {
+          ok: true,
+          audit: this.buildApprovalAuditSnapshot(),
+          notice: result.notice,
+        };
+      },
+      onRecordLiveCorrection: (payload) => {
+        recordLiveCorrectionBestEffort(payload, this.resolveSmartFlowTraceDbPath());
+        this.scheduleAsyncAssetCandidatesRefresh();
+      },
+      onHeadlessSteerEnqueue: (req) => {
+        const steeringDir = this.resolveSteeringDir();
+        const summary = enqueueHeadlessSteeringSync({
+          cwd: req.cwd,
+          ...(req.sessionId === undefined ? {} : { sessionId: req.sessionId }),
+          mode: req.mode,
+          message: req.message,
+          nowMs: this.now(),
+          steeringDir,
+        });
+        const cwdKey = normalizeCwdKey(req.cwd) || req.cwd;
+        this.pendingSteeringByCwd.set(cwdKey, summary);
+        const best = cwdKey.length > 0 ? this.findBestRecordForCwd(cwdKey) : undefined;
+        recordLiveCorrectionBestEffort(
+          {
+            kind: 'manual_interrupt',
+            agent: best?.agentType ?? 'headless',
+            cwd: req.cwd,
+            projectName: projectNameOf(req.cwd),
+            title: req.mode === 'hard_brake' ? '无窗紧急叫停' : '无窗实时纠偏',
+            reason: req.message,
+            ...(req.sessionId !== undefined
+              ? { sessionId: req.sessionId }
+              : best?.sessionId !== undefined
+                ? { sessionId: best.sessionId }
+                : {}),
+          },
+          this.resolveSmartFlowTraceDbPath(),
+        );
+        this.scheduleAsyncAssetCandidatesRefresh();
+        this.broadcastSnapshot();
+        return {
+          ok: true,
+          summary:
+            req.mode === 'hard_brake'
+              ? '已下发急停指令，将在下次工具调用拦截生效'
+              : '已排队实时纠偏，将在下次工具调用注入模型',
+        };
+      },
+      onHeadlessSteerClear: (req) => {
+        const steeringDir = this.resolveSteeringDir();
+        const removed = clearHeadlessSteeringSync(req.cwd, { steeringDir });
+        const cwdKey = normalizeCwdKey(req.cwd) || req.cwd;
+        this.pendingSteeringByCwd.delete(cwdKey);
+        this.broadcastSnapshot();
+        return {
+          ok: true,
+          summary: removed ? '已撤销待发送纠偏指令' : '当前无待发送纠偏指令',
+        };
+      },
+      onOrchestratorPostComment: async (req) => {
+        const bridge =
+          this.orchestratorBridges.find(
+            (candidate) =>
+              candidate.provider === req.provider &&
+              candidate.canHandle({
+                ...(req.cwd === undefined ? {} : { cwd: req.cwd }),
+                issueId: req.issueId,
+              }),
+          ) ?? this.orchestratorBridges.find((candidate) => candidate.provider === req.provider);
+        if (bridge === undefined) {
+          return {
+            ok: false,
+            summary: `未找到编排器适配器：${req.provider}`,
+            error: 'UNSUPPORTED_PROVIDER',
+          };
+        }
+        const result = await bridge.postFollowUpComment({
+          provider: req.provider,
+          issueId: req.issueId,
+          content: req.content,
+          ...(req.cwd === undefined ? {} : { cwd: req.cwd }),
+        });
+        if (result.ok) {
+          const cwdKey = req.cwd !== undefined ? normalizeCwdKey(req.cwd) : '';
+          const best = cwdKey.length > 0 ? this.findBestRecordForCwd(cwdKey) : undefined;
+          recordLiveCorrectionBestEffort(
+            {
+              kind: 'copy_steering',
+              agent: best?.agentType ?? req.provider,
+              ...(req.cwd === undefined ? {} : { cwd: req.cwd, projectName: projectNameOf(req.cwd) }),
+              title: '无窗编排平台追评纠偏',
+              detail: req.issueId,
+              reason: req.content,
+              ...(best?.sessionId === undefined ? {} : { sessionId: best.sessionId }),
+            },
+            this.resolveSmartFlowTraceDbPath(),
+          );
+          this.scheduleAsyncAssetCandidatesRefresh();
+        }
+        return {
+          ok: result.ok,
+          summary: result.summary,
+          ...(result.error === undefined ? {} : { error: result.error }),
+        };
       },
     });
     await this.options.ingestion.start((batch) => this.handleBatch(batch));
@@ -1330,7 +1698,10 @@ export class LiveDaemon {
     this.interactions.clearAll('daemon_stopped');
     this.gitTracker?.stop();
     this.policyTracker?.stop();
+    this.silentRiskTracker?.stop();
+    this.checkpointTracker?.stop();
     this.trapTracker?.close();
+    this.footprintTracker.stop();
     this.costWorkshopUnsubscribe?.();
     this.costWorkshopUnsubscribe = undefined;
     if (this.stallTimer !== undefined) {
@@ -1385,6 +1756,25 @@ export class LiveDaemon {
       type: 'asset_candidates_update',
       assetCandidates: this.assetCandidatesCache,
       ts: this.now(),
+    });
+  }
+
+  private resolveSmartFlowTraceDbPath(): string | undefined {
+    const explicitHome = nonEmpty(this.options.homeDir);
+    if (explicitHome === undefined) {
+      return undefined;
+    }
+    return join(explicitHome, '.smartflow', 'trace.db');
+  }
+
+  private scheduleAsyncAssetCandidatesRefresh(): void {
+    if (this.options.assetWorkbench === undefined || !this.started) {
+      return;
+    }
+    queueMicrotask(() => {
+      if (this.started) {
+        this.refreshAssetCandidates();
+      }
     });
   }
 
@@ -1710,9 +2100,17 @@ export class LiveDaemon {
       ...(this.policyTracker === undefined
         ? {}
         : { policyEvaluationByCwd: this.policyTracker.getPolicyEvaluationMap() }),
+      ...(this.silentRiskTracker === undefined
+        ? {}
+        : { silentRiskInputByCwd: this.silentRiskTracker.getSilentRiskInputMap() }),
+      ...(this.checkpointTracker === undefined
+        ? {}
+        : { checkpointInputByCwd: this.checkpointTracker.getCheckpointInputMap() }),
       ...(this.trapTracker === undefined
         ? {}
         : { historicalTrapByCwd: this.trapTracker.getHistoricalTrapMap() }),
+      sessionFootprintBySessionId: this.footprintTracker.getFootprintMap(),
+      pendingSteeringByCwd: this.getEffectivePendingSteeringMap(),
     });
 
     if (this.dismissedCompletedWorkspaces.size === 0) {
@@ -1764,7 +2162,22 @@ export class LiveDaemon {
   }
 
   buildApprovalAuditSnapshot(): ApprovalAuditSnapshot {
-    return this.interactions.getApprovalAuditSnapshot(this.readRecentPolicyHitAuditRecords());
+    const base = this.interactions.getApprovalAuditSnapshot(this.readRecentPolicyHitAuditRecords());
+    const workspaces = this.collectKnownProjectDirs().map((cwd) => ({
+      cwd,
+      projectName: projectNameOf(cwd),
+    }));
+    const hitCountByRuleId = readPolicyHitCountsBestEffort(this.resolveSmartFlowTraceDbPath());
+    const persisted = listPersistedPolicyRulesSync(workspaces, {
+      ...(this.options.homeDir === undefined ? {} : { homeDir: this.options.homeDir }),
+      ...(this.options.vigilRoot === undefined ? {} : { vigilRoot: this.options.vigilRoot }),
+      hitCountByRuleId,
+    });
+    return {
+      ...base,
+      persistedRules: persisted.rules,
+      globalPolicyPath: persisted.globalPolicyPath,
+    };
   }
 
   private readRecentPolicyHitAuditRecords(): readonly ApprovalAuditRecord[] {
@@ -1852,7 +2265,10 @@ export class LiveDaemon {
 
   handleInteractionRequest(
     request: InteractionRequest,
-    context: { readonly hasSubscribers: boolean },
+    context: {
+      readonly hasSubscribers: boolean;
+      readonly isRequesterAlive?: () => boolean;
+    },
   ): Promise<InteractionResponse> {
     const record = this.findSessionForInteraction(request);
     if (record !== undefined) {
@@ -2033,7 +2449,13 @@ export class LiveDaemon {
       record.nativeConfirmProbeCallId = undefined;
       record.activeToolObservedAt = undefined;
       record.pendingConfirmFirstNotFoundCallKey = undefined;
+      this.bumpProbeSeq(record.key);
+      this.probeMetaByKey.delete(record.key);
     }
+    const prevActiveCallKey = activeToolCallKey(record.activeTool);
+    const prevCommandDetail = resolveFullCommandDetail(record);
+    const prevRequiresApprovalHint = record.activeTool?.requiresApprovalHint === true;
+    const hasPendingInteraction = this.interactions.hasPendingForSession(record);
     record.facts = [...record.facts, ...batch.events];
     if (batch.events.length > 0) {
       record.hasSeenRealActivity = true;
@@ -2062,15 +2484,19 @@ export class LiveDaemon {
     // Without a beacon the deterministic FSM is the best liveness signal available.
     // Also honor terminal transitions (`idle`/`aborted`) from JSONL so a finished
     // turn never stays stuck in `thinking`/`executing_tool` if a beacon was missed.
+    // Pending interactive approvals/questions in InteractionBroker lock `waiting_user`
+    // against non-completion background events.
+    const isProjectionCompletion =
+      projection.lifecycleState === 'idle' || projection.lifecycleState === 'aborted';
     if (
-      !record.beaconDriven ||
-      record.liveState === 'idle' ||
-      record.liveState === 'stalled' ||
-      projection.lifecycleState === 'idle' ||
-      projection.lifecycleState === 'aborted'
+      (!hasPendingInteraction || isProjectionCompletion) &&
+      (!record.beaconDriven ||
+        record.liveState === 'idle' ||
+        record.liveState === 'stalled' ||
+        isProjectionCompletion)
     ) {
       record.liveState = projection.lifecycleState;
-      if (projection.lifecycleState === 'idle' || projection.lifecycleState === 'aborted') {
+      if (isProjectionCompletion) {
         record.activeTool = undefined;
         record.activeToolObservedAt = undefined;
         record.activeToolFromFacts = false;
@@ -2083,20 +2509,24 @@ export class LiveDaemon {
     // 否则 AGY 在 `hc wait` 等长命令期间会被误判为 idle/停滞。
     const lifecycle = lastLifecycleFact(batch.events);
     if (lifecycle !== undefined) {
-      record.liveState = lifecycle.state;
       if (Number.isFinite(lifecycle.ts) && lifecycle.ts > 0) {
         record.lastActivityAt = Math.max(record.lastActivityAt, lifecycle.ts);
       }
-      if (lifecycle.state === 'idle' || lifecycle.state === 'aborted') {
-        record.activeTool = undefined;
-        record.activeToolObservedAt = undefined;
-        record.activeToolFromFacts = false;
-        record.pendingToolCalls.clear();
-        record.waitingPrompt = undefined;
-      } else {
-        record.isActive = true;
-        if (lifecycle.state !== 'waiting_user') {
+      const isLifecycleCompletion =
+        lifecycle.state === 'idle' || lifecycle.state === 'aborted';
+      if (!hasPendingInteraction || isLifecycleCompletion) {
+        record.liveState = lifecycle.state;
+        if (isLifecycleCompletion) {
+          record.activeTool = undefined;
+          record.activeToolObservedAt = undefined;
+          record.activeToolFromFacts = false;
+          record.pendingToolCalls.clear();
           record.waitingPrompt = undefined;
+        } else {
+          record.isActive = true;
+          if (lifecycle.state !== 'waiting_user') {
+            record.waitingPrompt = undefined;
+          }
         }
       }
     }
@@ -2108,6 +2538,24 @@ export class LiveDaemon {
       record.stalledDiagnosis = undefined;
     }
     clearStaleProbeState(record);
+    const nextActiveCallKey = activeToolCallKey(record.activeTool);
+    const nextCommandDetail = resolveFullCommandDetail(record);
+    const nextRequiresApprovalHint = record.activeTool?.requiresApprovalHint === true;
+    if (
+      nextActiveCallKey !== prevActiveCallKey ||
+      nextCommandDetail !== prevCommandDetail ||
+      nextRequiresApprovalHint !== prevRequiresApprovalHint
+    ) {
+      this.bumpProbeSeq(record.key);
+      record.probeInFlight = false;
+      this.probeMetaByKey.delete(record.key);
+      if (nextActiveCallKey === prevActiveCallKey) {
+        record.probeResult = undefined;
+        record.probeCallId = undefined;
+        record.lastProbeAt = undefined;
+        record.pendingConfirmFirstNotFoundCallKey = undefined;
+      }
+    }
     if (record.liveState !== 'waiting_user') {
       record.nativeConfirmProbeCallId = undefined;
     }
@@ -2138,13 +2586,19 @@ export class LiveDaemon {
     ) {
       this.applySyntheticSubagentKill(record, matchingKillTs);
     }
+    const observerWorkspaces = this.buildObserverWorkspacesForRecord(record, true);
     this.scheduleApprovalGateCheck(record);
     this.syncMulticaContext(record);
-    this.observeTrapForRecord(record);
+    this.observeTrapForRecord(record, observerWorkspaces);
     this.broadcastUpdate(record);
     this.l2.schedule(record);
     this.observeGitForRecord(record, wasBusy);
-    this.observePolicyForRecord(record, wasBusy);
+    this.observePolicyForRecord(record, wasBusy, false, observerWorkspaces);
+    this.observeCheckpointForRecord(record, observerWorkspaces);
+    this.refreshSilentRiskForRecord(record, false, observerWorkspaces);
+    if (!wasBusy || isBusyState(record.liveState)) {
+      this.observeFootprintForRecord(record, false);
+    }
     this.observeMulticaForRecord(record);
     this.notifySessionSettled(wasBusy, record);
     for (const event of batch.events) {
@@ -2278,14 +2732,48 @@ export class LiveDaemon {
   }
 
   setDangerousCommandGuardEnabled(enabled: boolean): void {
-    const configOptions =
-      this.options.guardConfigPath !== undefined
-        ? { configPath: this.options.guardConfigPath }
-        : this.options.homeDir !== undefined
-          ? { homeDir: this.options.homeDir }
-          : undefined;
-    setDangerousCommandGuardEnabledSync(enabled, configOptions);
+    persistGuardConfigFieldsSync(
+      { dangerousCommandGuardEnabled: enabled },
+      this.options.homeDir,
+      this.options.guardConfigPath,
+    );
     this.log(`Vigil 高危终端命令拦截已${enabled ? '开启' : '关闭'}（已落盘 guard-config.json）`);
+  }
+
+  setHeadlessGitGuardEnabled(enabled: boolean): void {
+    persistGuardConfigFieldsSync(
+      { headlessGitGuardEnabled: enabled },
+      this.options.homeDir,
+      this.options.guardConfigPath,
+    );
+    this.log(`Vigil 无窗防乱推护栏已${enabled ? '开启' : '关闭'}（已落盘 guard-config.json）`);
+  }
+
+  private resolveSteeringDir(): string {
+    if (this.options.steeringDir !== undefined) {
+      return this.options.steeringDir;
+    }
+    if (this.options.homeDir !== undefined) {
+      return join(this.options.homeDir, '.agentpulse', 'steering');
+    }
+    return defaultSteeringDir();
+  }
+
+  private getEffectivePendingSteeringMap(): ReadonlyMap<string, PendingHeadlessSteeringSummary> {
+    if (this.pendingSteeringByCwd.size === 0) {
+      return this.pendingSteeringByCwd;
+    }
+    const steeringDir = this.resolveSteeringDir();
+    const nowMs = this.now();
+    for (const [cwdKey] of this.pendingSteeringByCwd) {
+      const latest = peekHeadlessSteeringSync(cwdKey, { nowMs, steeringDir });
+      if (latest === undefined) {
+        this.pendingSteeringByCwd.delete(cwdKey);
+      } else {
+        this.pendingSteeringByCwd.set(cwdKey, latest);
+      }
+    }
+    return this.pendingSteeringByCwd;
   }
 
   isRuntimeGuardrailHintsEnabled(): boolean {
@@ -2426,7 +2914,10 @@ export class LiveDaemon {
     this.syncMulticaContext(record);
     this.broadcastUpdate(record);
     this.observeGitForRecord(record, wasBusy);
-    this.observePolicyForRecord(record, wasBusy);
+    const observerWorkspaces = this.buildObserverWorkspacesForRecord(record, false);
+    this.observePolicyForRecord(record, wasBusy, false, observerWorkspaces);
+    this.observeCheckpointForRecord(record, observerWorkspaces);
+    this.refreshSilentRiskForRecord(record, false, observerWorkspaces);
     this.observeMulticaForRecord(record);
     this.notifySessionSettled(wasBusy, record);
     return this.trackAndEvaluateRuntimeGuardrailHint(record, event);
@@ -2478,7 +2969,7 @@ export class LiveDaemon {
       if (lastHintTs !== undefined && now - lastHintTs < FILE_CONFLICT_WINDOW_MS) {
         return undefined;
       }
-      this.hintCooldowns.set(cooldownKey, now);
+      this.setHintCooldown(cooldownKey, now);
       const fileBase = basename(normTargetPath) || normTargetPath;
       return {
         kind: 'file_conflict',
@@ -2512,7 +3003,7 @@ export class LiveDaemon {
       if (lastHintTs !== undefined && now - lastHintTs < TRAP_RECALL_COOLDOWN_MS) {
         return undefined;
       }
-      this.hintCooldowns.set(cooldownKey, now);
+      this.setHintCooldown(cooldownKey, now);
       let message = `[Vigil 历史避坑召回] 本项目曾遇同类报错，历史验证修复思路：${collapse(fixText)}`;
       const editedFiles = (trap.editedFiles ?? [])
         .map((file) => file.trim())
@@ -2530,6 +3021,24 @@ export class LiveDaemon {
     }
 
     return undefined;
+  }
+
+  private pruneHintCooldowns(now: number): void {
+    if (this.hintCooldowns.size === 0) {
+      return;
+    }
+    for (const [key, ts] of this.hintCooldowns) {
+      if (now - ts > HINT_COOLDOWN_TTL_MS) {
+        this.hintCooldowns.delete(key);
+      }
+    }
+  }
+
+  private setHintCooldown(key: string, now: number): void {
+    if (this.hintCooldowns.size > HINT_COOLDOWN_PRUNE_THRESHOLD) {
+      this.pruneHintCooldowns(now);
+    }
+    this.hintCooldowns.set(key, now);
   }
 
   private recordFileTouch(
@@ -2608,6 +3117,8 @@ export class LiveDaemon {
 
   private applyBeaconState(record: SessionRecord, event: BeaconEvent): void {
     record.stalledDiagnosis = undefined;
+    const prevActiveCallKey = activeToolCallKey(record.activeTool);
+    const prevCommandDetail = resolveFullCommandDetail(record);
     switch (event.kind) {
       case 'session_start': {
         record.isActive = true;
@@ -2691,6 +3202,13 @@ export class LiveDaemon {
       }
     }
     clearStaleProbeState(record);
+    const nextActiveCallKey = activeToolCallKey(record.activeTool);
+    const nextCommandDetail = resolveFullCommandDetail(record);
+    if (nextActiveCallKey !== prevActiveCallKey || nextCommandDetail !== prevCommandDetail) {
+      this.bumpProbeSeq(record.key);
+      record.probeInFlight = false;
+      this.probeMetaByKey.delete(record.key);
+    }
     if (record.liveState !== 'waiting_user') {
       record.nativeConfirmProbeCallId = undefined;
     }
@@ -2712,6 +3230,7 @@ export class LiveDaemon {
 
   checkStalled(): void {
     const now = this.now();
+    this.pruneHintCooldowns(now);
     this.getEffectiveClientFocusState();
     for (const record of [...this.records.values()]) {
       // 1) Prune ephemeral empty shells (e.g. short-lived `--no-session` beacons with 0 facts).
@@ -2767,7 +3286,8 @@ export class LiveDaemon {
       }
 
       // 2b) Heal zombie waiting_user states that have no pending interaction in broker
-      // and stayed silent past WAITING_USER_ZOMBIE_TIMEOUT_MS without a waiting projection.
+      // and stayed silent past WAITING_USER_ZOMBIE_TIMEOUT_MS without a waiting projection
+      // or an active native approval.
       if (
         record.liveState === 'waiting_user' &&
         !hasPendingInteraction &&
@@ -2775,8 +3295,13 @@ export class LiveDaemon {
       ) {
         const projection = record.engine.getProjection();
         const isProjectionWaiting = projection.lifecycleState === 'waiting_user';
+        const hasActiveNativeApproval =
+          record.agentType === 'antigravity' &&
+          record.activeTool !== undefined &&
+          (record.nativeConfirmProbeCallId !== undefined ||
+            resolvePendingExternalFileApproval(record) !== undefined);
         const isStalledBeyondIdle = now - record.lastActivityAt > IDLE_INACTIVE_AFTER_MS;
-        if (!isProjectionWaiting || isStalledBeyondIdle) {
+        if ((!isProjectionWaiting && !hasActiveNativeApproval) || isStalledBeyondIdle) {
           const wasBusy = isBusyState(record.liveState);
           const nextState =
             projection.lifecycleState === 'idle' || projection.lifecycleState === 'aborted'
@@ -2830,12 +3355,11 @@ export class LiveDaemon {
       if (!record.isActive) {
         continue;
       }
-      // 4a) 自愈：顶层 AGY 主控若此前被误标 stalled，但直属子任务/同目录 worker 正在干活，立刻恢复 thinking。
+      // 4a) 自愈：任意顶层主控若此前被误标 stalled，但直属子任务/同目录 worker 正在干活，立刻恢复 thinking。
       if (
         record.liveState === 'stalled' &&
-        record.agentType === 'antigravity' &&
         nonEmpty(record.parentSessionId) === undefined &&
-        hasBusySibling(record, this.records.values(), now, this.stallTimeoutMs)
+        hasBusySibling(record, this.records.values(), now, this.thinkingStallTimeoutMs)
       ) {
         record.liveState = 'thinking';
         record.stalledDiagnosis = undefined;
@@ -2878,7 +3402,9 @@ export class LiveDaemon {
         continue;
       }
 
-      if (now - record.lastActivityAt <= this.stallTimeoutMs) {
+      const effectiveTimeoutMs =
+        record.liveState === 'thinking' ? this.thinkingStallTimeoutMs : this.stallTimeoutMs;
+      if (now - record.lastActivityAt <= effectiveTimeoutMs) {
         continue;
       }
       if (this.isExemptOrSettledForStall(record, now)) {
@@ -2893,7 +3419,7 @@ export class LiveDaemon {
         project: record.projectName,
         agentType: record.agentType,
         elapsedMs: now - record.lastActivityAt,
-        effectiveTimeoutMs: this.stallTimeoutMs,
+        effectiveTimeoutMs,
         reason: 'generic_timeout',
       });
       this.broadcastUpdate(record);
@@ -2912,14 +3438,22 @@ export class LiveDaemon {
   }
 
   private isExemptOrSettledForStall(record: SessionRecord, now: number): boolean {
-    // 5) 顶层 AGY 主控的「等待」通常不是卡住：它在等子任务回执，transcript 自然不出新行。
+    // 5) 任意顶层主控的「等待」通常不是卡住：它在等子任务回执，transcript 自然不出新行。
     //    但子任务本身（parentSessionId !== undefined）绝不能被豁免——子任务卡死必须立即标红 stalled！
     if (
-      record.agentType === 'antigravity' &&
       nonEmpty(record.parentSessionId) === undefined &&
-      hasBusySibling(record, this.records.values(), now, this.stallTimeoutMs)
+      hasBusySibling(record, this.records.values(), now, this.thinkingStallTimeoutMs)
     ) {
       return true;
+    }
+    if (record.liveState === 'executing_tool') {
+      const activeToolName = record.activeTool?.toolName.trim().toLowerCase();
+      if (
+        (activeToolName !== undefined && SUBAGENT_TOOL_NAMES.has(activeToolName)) ||
+        hasConcurrentSubagent(record)
+      ) {
+        return true;
+      }
     }
     return isDeterministicallySettled(record);
   }
@@ -2975,14 +3509,16 @@ export class LiveDaemon {
       }
       probe = record.probeCallId === callKey ? record.probeResult : undefined;
       if (
-        probe?.verdict === 'active_build_tree' &&
-        slo.tier === 'T3_build_test' &&
-        elapsedMs < slo.effectiveTimeoutMs * 2
+        (probe?.verdict === 'active_build_tree' || probe?.verdict === 'running') &&
+        elapsedMs < slo.effectiveTimeoutMs * 3
       ) {
         return;
       }
+      const isSubagent =
+        record.parentSessionId !== undefined && record.parentSessionId.trim().length > 0;
       if (
         record.agentType === 'antigravity' &&
+        (!isSubagent || activeTool.requiresApprovalHint === true) &&
         probe?.verdict === 'not_found' &&
         slo.antiPatterns.length === 0
       ) {
@@ -3020,6 +3556,44 @@ export class LiveDaemon {
     this.broadcastUpdate(record);
   }
 
+  private currentProbeSeq(recordKey: string): number {
+    return this.probeSeqByKey.get(recordKey) ?? 0;
+  }
+
+  private bumpProbeSeq(recordKey: string): number {
+    const next = (this.probeSeqByKey.get(recordKey) ?? 0) + 1;
+    this.probeSeqByKey.set(recordKey, next);
+    return next;
+  }
+
+  private hasFreshValidProbeCache(
+    record: SessionRecord,
+    callKey: string,
+    command: string,
+    requiresApprovalHint: boolean,
+    now: number,
+  ): boolean {
+    if (record.probeCallId !== callKey || record.probeResult === undefined) {
+      return false;
+    }
+    const meta = this.probeMetaByKey.get(record.key);
+    if (
+      meta === undefined ||
+      meta.callKey !== callKey ||
+      meta.command !== command ||
+      meta.requiresApprovalHint !== requiresApprovalHint
+    ) {
+      return false;
+    }
+    if (record.lastProbeAt === undefined) {
+      return false;
+    }
+    const ttlMs = requiresApprovalHint
+      ? BYPASS_SANDBOX_RECHECK_INTERVAL_MS
+      : PROBE_RECHECK_INTERVAL_MS;
+    return now - record.lastProbeAt < ttlMs;
+  }
+
   private triggerCommandProbe(
     processProbe: ProcessProbePort,
     record: SessionRecord,
@@ -3030,6 +3604,8 @@ export class LiveDaemon {
       readonly onSettled: (result: ProcessProbeResult, matchesCallKey: boolean) => void;
     },
   ): void {
+    const seq = this.bumpProbeSeq(record.key);
+    const requiresApprovalHint = record.activeTool?.requiresApprovalHint === true;
     record.probeInFlight = true;
     void processProbe
       .probeCommand({
@@ -3038,15 +3614,29 @@ export class LiveDaemon {
         cwd: record.cwd,
       })
       .then((result) => {
+        if (this.currentProbeSeq(record.key) !== seq) {
+          return;
+        }
         record.probeInFlight = false;
         if (this.records.get(record.key) !== record || !record.isActive) {
           return;
         }
         const matchesCallKey = activeToolCallKey(record.activeTool) === params.callKey;
+        if (!matchesCallKey) {
+          return;
+        }
+        this.probeMetaByKey.set(record.key, {
+          callKey: params.callKey,
+          command: params.command,
+          requiresApprovalHint,
+          seq,
+        });
         params.onSettled(result, matchesCallKey);
       })
       .catch((error: unknown) => {
-        record.probeInFlight = false;
+        if (this.currentProbeSeq(record.key) === seq) {
+          record.probeInFlight = false;
+        }
         this.log(`process probe failed for ${record.sessionId}: ${errorMessage(error)}`);
       });
   }
@@ -3182,11 +3772,11 @@ export class LiveDaemon {
       !this.started ||
       record.agentType !== 'antigravity' ||
       record.liveState !== 'executing_tool' ||
-      record.activeTool === undefined ||
-      (record.parentSessionId !== undefined && record.parentSessionId.trim().length > 0)
+      record.activeTool === undefined
     ) {
       return;
     }
+    const isSubagent = record.parentSessionId !== undefined && record.parentSessionId.trim().length > 0;
     const now = this.now();
     const activeTool = record.activeTool;
     const observedAt = record.activeToolObservedAt ?? activeTool.startedAt;
@@ -3195,26 +3785,27 @@ export class LiveDaemon {
     const toolLower = activeTool.toolName.trim().toLowerCase();
 
     // A. 本地同步文件类工具（仅对工作区外路径触发，工作区内/brain 目录不误报）
-    const fileKind = isSyncFileApprovalTool(toolLower);
-    if (fileKind !== undefined) {
-      if (hasConcurrentCommandOrSubagent(record)) {
+    const externalFile = resolvePendingExternalFileApproval(record);
+    if (externalFile !== undefined) {
+      if (
+        hasConcurrentSubagent(record) ||
+        (!externalFile.requiresApprovalHint && hasConcurrentCommandOrSubagent(record))
+      ) {
         return;
       }
-      const targetPath = resolvePendingTargetPath(record);
-      if (!isExternalApprovalTargetPath(targetPath, record.cwd)) {
-        return;
-      }
-      const threshold =
-        activeTool.requiresApprovalHint === true
-          ? BYPASS_SANDBOX_PROBE_DELAY_MS
-          : FILE_DEFAULT_APPROVAL_DELAY_MS;
+      const threshold = externalFile.requiresApprovalHint
+        ? BYPASS_SANDBOX_PROBE_DELAY_MS
+        : FILE_DEFAULT_APPROVAL_DELAY_MS;
       const delay = Math.max(50, threshold - Math.min(observedElapsedMs, silenceMs));
       this.scheduleApprovalTimer(record, delay);
       return;
     }
 
-    // B. 终端命令工具（仅显式提权或高危命令触发，普通沙盒命令绝不误报）
+    // B. 终端命令工具（仅显式提权或高危命令触发，普通沙盒命令绝不误报；子代理仅放行显式 BypassSandbox 提权）
     if (toolLower === 'run_command' || toolLower === 'run_shell_command') {
+      if (isSubagent && activeTool.requiresApprovalHint !== true) {
+        return;
+      }
       const command = resolveFullCommandDetail(record);
       if (command === undefined || this.options.processProbe === undefined) {
         return;
@@ -3223,18 +3814,21 @@ export class LiveDaemon {
         return;
       }
       const callKey = activeToolCallKey(activeTool) ?? `${activeTool.toolName}:${activeTool.startedAt}`;
-      if (activeTool.requiresApprovalHint === true) {
-        const delay = Math.max(50, BYPASS_SANDBOX_PROBE_DELAY_MS - observedElapsedMs);
-        this.scheduleApprovalTimer(record, delay);
-        return;
-      }
       if (record.pendingConfirmFirstNotFoundCallKey === callKey) {
         const elapsedSinceProbe = Math.max(0, now - (record.lastProbeAt ?? 0));
         const delay = Math.max(50, COMMAND_CONFIRM_SECOND_PROBE_DELAY_MS - elapsedSinceProbe);
         this.scheduleApprovalTimer(record, delay);
         return;
       }
-      if (record.probeCallId === callKey && record.probeResult !== undefined) {
+      if (activeTool.requiresApprovalHint === true) {
+        const delay = Math.max(50, BYPASS_SANDBOX_PROBE_DELAY_MS - observedElapsedMs);
+        this.scheduleApprovalTimer(record, delay);
+        return;
+      }
+      if (
+        this.hasFreshValidProbeCache(record, callKey, command, false, now) &&
+        record.probeResult?.verdict !== 'not_found'
+      ) {
         return;
       }
       const delay = Math.max(50, COMMAND_DEFAULT_FIRST_PROBE_DELAY_MS - observedElapsedMs);
@@ -3248,11 +3842,11 @@ export class LiveDaemon {
       this.records.get(record.key) !== record ||
       !record.isActive ||
       record.agentType !== 'antigravity' ||
-      record.liveState !== 'executing_tool' ||
-      (record.parentSessionId !== undefined && record.parentSessionId.trim().length > 0)
+      record.liveState !== 'executing_tool'
     ) {
       return;
     }
+    const isSubagent = record.parentSessionId !== undefined && record.parentSessionId.trim().length > 0;
     const activeTool = record.activeTool;
     if (activeTool === undefined) {
       return;
@@ -3263,19 +3857,17 @@ export class LiveDaemon {
     const toolLower = activeTool.toolName.trim().toLowerCase();
 
     // A. 本地同步文件类工具（仅对工作区外路径触发）
-    const fileKind = isSyncFileApprovalTool(toolLower);
-    if (fileKind !== undefined) {
-      if (hasConcurrentCommandOrSubagent(record)) {
+    const externalFile = resolvePendingExternalFileApproval(record);
+    if (externalFile !== undefined) {
+      if (
+        hasConcurrentSubagent(record) ||
+        (!externalFile.requiresApprovalHint && hasConcurrentCommandOrSubagent(record))
+      ) {
         return;
       }
-      const targetPath = resolvePendingTargetPath(record);
-      if (!isExternalApprovalTargetPath(targetPath, record.cwd)) {
-        return;
-      }
-      const threshold =
-        activeTool.requiresApprovalHint === true
-          ? BYPASS_SANDBOX_PROBE_DELAY_MS
-          : FILE_DEFAULT_APPROVAL_DELAY_MS;
+      const threshold = externalFile.requiresApprovalHint
+        ? BYPASS_SANDBOX_PROBE_DELAY_MS
+        : FILE_DEFAULT_APPROVAL_DELAY_MS;
       if (observedElapsedMs < threshold || silenceMs < threshold) {
         this.scheduleApprovalTimer(record, threshold - Math.min(observedElapsedMs, silenceMs));
         return;
@@ -3287,15 +3879,18 @@ export class LiveDaemon {
       record.nativeConfirmProbeCallId = undefined;
       record.liveState = 'waiting_user';
       record.waitingPrompt =
-        fileKind === 'read'
+        externalFile.fileKind === 'read'
           ? '等待你在宿主窗口确认文件读取授权'
           : '等待你在宿主窗口确认文件写入授权';
       this.broadcastUpdate(record);
       return;
     }
 
-    // B. 终端命令工具（仅显式提权或高危命令触发）
+    // B. 终端命令工具（仅显式提权或高危命令触发；子代理仅放行显式 BypassSandbox 提权）
     if (toolLower === 'run_command' || toolLower === 'run_shell_command') {
+      if (isSubagent && activeTool.requiresApprovalHint !== true) {
+        return;
+      }
       const command = resolveFullCommandDetail(record);
       const processProbe = this.options.processProbe;
       if (command === undefined || processProbe === undefined) {
@@ -3316,12 +3911,52 @@ export class LiveDaemon {
           this.scheduleApprovalTimer(record, BYPASS_SANDBOX_PROBE_DELAY_MS - observedElapsedMs);
           return;
         }
-        if (record.probeCallId === callKey && record.probeResult !== undefined) {
-          if (record.probeResult.verdict === 'not_found') {
+        if (record.pendingConfirmFirstNotFoundCallKey === callKey) {
+          const elapsedSinceFirstProbe = Math.max(0, now - (record.lastProbeAt ?? 0));
+          if (elapsedSinceFirstProbe < COMMAND_CONFIRM_SECOND_PROBE_DELAY_MS) {
+            this.scheduleApprovalTimer(
+              record,
+              COMMAND_CONFIRM_SECOND_PROBE_DELAY_MS - elapsedSinceFirstProbe,
+            );
+            return;
+          }
+          const commandKey = evaluateCommandSlo(command, record.cwd, this.commandBaselines).commandKey;
+          this.triggerCommandProbe(processProbe, record, {
+            command,
+            commandKey,
+            callKey,
+            onSettled: (result, matchesCallKey) => {
+              if (!matchesCallKey || record.liveState !== 'executing_tool') {
+                return;
+              }
+              const settledNow = this.now();
+              record.probeResult = result;
+              record.probeCallId = callKey;
+              record.lastProbeAt = settledNow;
+              record.pendingConfirmFirstNotFoundCallKey = undefined;
+              if (result.verdict === 'not_found') {
+                this.enterCommandWaitingUser(record, callKey);
+              } else if (settledNow - observedAt < BYPASS_SANDBOX_MAX_RECHECK_WINDOW_MS) {
+                this.scheduleApprovalTimer(record, BYPASS_SANDBOX_RECHECK_INTERVAL_MS);
+              }
+            },
+          });
+          return;
+        }
+        if (this.hasFreshValidProbeCache(record, callKey, command, true, now)) {
+          if (record.probeResult?.verdict === 'not_found') {
             this.enterCommandWaitingUser(record, callKey);
+          } else if (observedElapsedMs < BYPASS_SANDBOX_MAX_RECHECK_WINDOW_MS) {
+            const elapsedSinceProbe = Math.max(0, now - (record.lastProbeAt ?? now));
+            const recheckDelay = Math.max(50, BYPASS_SANDBOX_RECHECK_INTERVAL_MS - elapsedSinceProbe);
+            this.scheduleApprovalTimer(record, recheckDelay);
           }
           return;
         }
+        const wasAlreadyObservedRunning =
+          record.probeCallId === callKey &&
+          record.probeResult !== undefined &&
+          record.probeResult.verdict !== 'not_found';
         const commandKey = evaluateCommandSlo(command, record.cwd, this.commandBaselines).commandKey;
         this.triggerCommandProbe(processProbe, record, {
           command,
@@ -3331,11 +3966,23 @@ export class LiveDaemon {
             if (!matchesCallKey || record.liveState !== 'executing_tool') {
               return;
             }
+            const settledNow = this.now();
             record.probeResult = result;
             record.probeCallId = callKey;
-            record.lastProbeAt = this.now();
+            record.lastProbeAt = settledNow;
             if (result.verdict === 'not_found') {
-              this.enterCommandWaitingUser(record, callKey);
+              if (wasAlreadyObservedRunning) {
+                record.pendingConfirmFirstNotFoundCallKey = callKey;
+                this.scheduleApprovalTimer(record, COMMAND_CONFIRM_SECOND_PROBE_DELAY_MS);
+              } else {
+                record.pendingConfirmFirstNotFoundCallKey = undefined;
+                this.enterCommandWaitingUser(record, callKey);
+              }
+            } else {
+              record.pendingConfirmFirstNotFoundCallKey = undefined;
+              if (settledNow - observedAt < BYPASS_SANDBOX_MAX_RECHECK_WINDOW_MS) {
+                this.scheduleApprovalTimer(record, BYPASS_SANDBOX_RECHECK_INTERVAL_MS);
+              }
             }
           },
         });
@@ -3373,7 +4020,10 @@ export class LiveDaemon {
         return;
       }
 
-      if (record.probeCallId === callKey && record.probeResult !== undefined) {
+      if (
+        this.hasFreshValidProbeCache(record, callKey, command, false, now) &&
+        record.probeResult?.verdict !== 'not_found'
+      ) {
         return;
       }
 
@@ -3542,6 +4192,8 @@ export class LiveDaemon {
       clearTimeout(bypassTimer);
       this.bypassProbeTimers.delete(record.key);
     }
+    this.probeSeqByKey.delete(record.key);
+    this.probeMetaByKey.delete(record.key);
     this.interactions.clearSessionAlwaysAllowed(record.sessionId);
     for (const alias of record.aliases) {
       this.interactions.clearSessionAlwaysAllowed(alias);
@@ -3555,6 +4207,9 @@ export class LiveDaemon {
     if (record.sourcePath !== undefined && this.bySourcePath.get(record.sourcePath) === record.key) {
       this.bySourcePath.delete(record.sourcePath);
     }
+    this.footprintTracker.prune(
+      new Set([...this.records.values()].map((entry) => entry.sessionId)),
+    );
     const workspaces = this.getWorkspaces();
     const notch = buildNotchPillState(workspaces);
     this.options.ipc.broadcast({
@@ -3757,10 +4412,65 @@ export class LiveDaemon {
     return best;
   }
 
+  private buildObserverWorkspaceSummaries(): readonly WorkspaceSummary[] {
+    return buildWorkspaceSummaries(this.getSnapshots(), {
+      filterUnknownWorkspaces: true,
+      ...(this.gitTracker === undefined
+        ? {}
+        : { gitTruthByCwd: this.gitTracker.getGitTruthMap() }),
+      ...(this.policyTracker === undefined
+        ? {}
+        : { policyEvaluationByCwd: this.policyTracker.getPolicyEvaluationMap() }),
+      ...(this.silentRiskTracker === undefined
+        ? {}
+        : { silentRiskInputByCwd: this.silentRiskTracker.getSilentRiskInputMap() }),
+      ...(this.checkpointTracker === undefined
+        ? {}
+        : { checkpointInputByCwd: this.checkpointTracker.getCheckpointInputMap() }),
+      sessionFootprintBySessionId: this.footprintTracker.getFootprintMap(),
+    });
+  }
+
+  private buildObserverWorkspacesForRecord(
+    record: SessionRecord,
+    includeTrapTracker: boolean,
+  ): readonly WorkspaceSummary[] | undefined {
+    const hasObserver =
+      this.policyTracker !== undefined ||
+      this.checkpointTracker !== undefined ||
+      this.silentRiskTracker !== undefined ||
+      (includeTrapTracker && this.trapTracker !== undefined);
+    if (!hasObserver || normalizeCwdKey(record.cwd).length === 0) {
+      return undefined;
+    }
+    return this.buildObserverWorkspaceSummaries();
+  }
+
+  private findWorkspaceLatestWave(
+    record: SessionRecord,
+    cwdKey: string,
+    precomputedWorkspaces?: readonly WorkspaceSummary[],
+  ): { readonly workspace: WorkspaceSummary; readonly latestWave: WorkWave } | undefined {
+    const workspaces = precomputedWorkspaces ?? this.buildObserverWorkspaceSummaries();
+    const workspace =
+      workspaces.find((ws) => normalizeCwdKey(ws.cwd) === cwdKey) ??
+      workspaces.find((ws) =>
+        ws.waves.some((wave) =>
+          wave.workers.some((worker) => worker.sessionId === record.sessionId),
+        ),
+      );
+    const latestWave = workspace?.waves[0];
+    if (workspace === undefined || latestWave === undefined) {
+      return undefined;
+    }
+    return { workspace, latestWave };
+  }
+
   private observePolicyForRecord(
     record: SessionRecord,
     wasBusy: boolean,
     force = false,
+    precomputedWorkspaces?: readonly WorkspaceSummary[],
   ): void {
     if (this.policyTracker === undefined) {
       return;
@@ -3769,29 +4479,60 @@ export class LiveDaemon {
     if (cwdKey.length === 0) {
       return;
     }
-    const workspaces = buildWorkspaceSummaries(this.getSnapshots(), {
-      filterUnknownWorkspaces: true,
-      ...(this.gitTracker === undefined
-        ? {}
-        : { gitTruthByCwd: this.gitTracker.getGitTruthMap() }),
-    });
-    const workspace =
-      workspaces.find((ws) => normalizeCwdKey(ws.cwd) === cwdKey) ??
-      workspaces.find((ws) =>
-        ws.waves.some((wave) =>
-          wave.workers.some((worker) => worker.sessionId === record.sessionId),
-        ),
-      );
-    const latestWave = workspace?.waves[0];
-    if (workspace === undefined || latestWave === undefined) {
+    const resolved = this.findWorkspaceLatestWave(record, cwdKey, precomputedWorkspaces);
+    if (resolved === undefined) {
       return;
     }
     const isBusy = isBusyState(record.liveState);
     const forceRefresh = force || (wasBusy && !isBusy);
-    this.policyTracker.observeWorkspaceWave(workspace.cwd, latestWave, forceRefresh);
+    this.policyTracker.observeWorkspaceWave(resolved.workspace.cwd, resolved.latestWave, forceRefresh);
   }
 
-  private observeTrapForRecord(record: SessionRecord): void {
+  private observeCheckpointForRecord(
+    record: SessionRecord,
+    precomputedWorkspaces?: readonly WorkspaceSummary[],
+  ): void {
+    if (this.checkpointTracker === undefined) {
+      return;
+    }
+    const cwdKey = normalizeCwdKey(record.cwd);
+    if (cwdKey.length === 0) {
+      return;
+    }
+    const resolved = this.findWorkspaceLatestWave(record, cwdKey, precomputedWorkspaces);
+    if (resolved === undefined) {
+      return;
+    }
+    this.checkpointTracker.observeWorkspaceWave(resolved.workspace.cwd, resolved.latestWave);
+  }
+
+  private refreshSilentRiskForRecord(
+    record: SessionRecord,
+    forceRefresh = false,
+    precomputedWorkspaces?: readonly WorkspaceSummary[],
+  ): void {
+    if (this.silentRiskTracker === undefined) {
+      return;
+    }
+    const cwdKey = normalizeCwdKey(record.cwd);
+    if (cwdKey.length === 0) {
+      return;
+    }
+    const resolved = this.findWorkspaceLatestWave(record, cwdKey, precomputedWorkspaces);
+    if (resolved === undefined) {
+      return;
+    }
+    this.silentRiskTracker.observeWorkspaceWave(
+      resolved.workspace.cwd,
+      resolved.latestWave,
+      forceRefresh,
+    );
+  }
+
+  private observeTrapForRecord(
+    record: SessionRecord,
+    precomputedWorkspaces?: readonly WorkspaceSummary[],
+  ): void {
     if (this.trapTracker === undefined) {
       return;
     }
@@ -3799,26 +4540,11 @@ export class LiveDaemon {
     if (cwdKey.length === 0) {
       return;
     }
-    const workspaces = buildWorkspaceSummaries(this.getSnapshots(), {
-      filterUnknownWorkspaces: true,
-      ...(this.gitTracker === undefined
-        ? {}
-        : { gitTruthByCwd: this.gitTracker.getGitTruthMap() }),
-      ...(this.policyTracker === undefined
-        ? {}
-        : { policyEvaluationByCwd: this.policyTracker.getPolicyEvaluationMap() }),
-    });
-    const workspace =
-      workspaces.find((ws) => normalizeCwdKey(ws.cwd) === cwdKey) ??
-      workspaces.find((ws) =>
-        ws.waves.some((wave) =>
-          wave.workers.some((worker) => worker.sessionId === record.sessionId),
-        ),
-      );
-    const latestWave = workspace?.waves[0];
-    if (workspace === undefined || latestWave === undefined) {
+    const resolved = this.findWorkspaceLatestWave(record, cwdKey, precomputedWorkspaces);
+    if (resolved === undefined) {
       return;
     }
+    const { workspace, latestWave } = resolved;
     const waveSessionIds = new Set(latestWave.workers.map((worker) => worker.sessionId));
     const waveFacts = this.collectLatestTurnFactsForWave(waveSessionIds, record);
     const verdict = latestWave.deliveryReceipt?.verdict;
@@ -3874,7 +4600,9 @@ export class LiveDaemon {
     const best = this.findBestRecordForCwd(cwdKey);
     if (best !== undefined) {
       this.broadcastUpdate(best);
-      this.observePolicyForRecord(best, false, true);
+      const observerWorkspaces = this.buildObserverWorkspacesForRecord(best, false);
+      this.observePolicyForRecord(best, false, true, observerWorkspaces);
+      this.refreshSilentRiskForRecord(best, true, observerWorkspaces);
     }
   }
 
@@ -3883,6 +4611,74 @@ export class LiveDaemon {
     if (best !== undefined) {
       this.broadcastUpdate(best);
     }
+  }
+
+  private handleSilentRiskUpdated(cwdKey: string): void {
+    const best = this.findBestRecordForCwd(cwdKey);
+    if (best !== undefined) {
+      this.broadcastUpdate(best);
+      return;
+    }
+    this.broadcastSnapshot();
+  }
+
+  private handleCheckpointUpdated(cwdKey: string): void {
+    const best = this.findBestRecordForCwd(cwdKey);
+    if (best !== undefined) {
+      this.broadcastUpdate(best);
+      return;
+    }
+    this.broadcastSnapshot();
+  }
+
+  private refreshAfterCheckpointMutation(cwd: string): void {
+    this.gitTracker?.observeWorkspace(cwd, {
+      isBusy: false,
+      forceRefresh: true,
+    });
+    const cwdKey = normalizeCwdKey(cwd);
+    const best = cwdKey.length > 0 ? this.findBestRecordForCwd(cwdKey) : undefined;
+    if (best !== undefined) {
+      this.refreshSilentRiskForRecord(best, true);
+    }
+    this.broadcastSnapshot();
+  }
+
+  private observeFootprintForRecord(record: SessionRecord, forceRefresh: boolean): void {
+    const observedTempPaths: string[] = [];
+    const seenPaths = new Set<string>();
+    for (let index = record.facts.length - 1; index >= 0 && observedTempPaths.length < 30; index -= 1) {
+      const fact = record.facts[index];
+      if (fact === undefined || fact.kind !== 'action_started') {
+        continue;
+      }
+      const targetPath = nonEmpty(fact.targetPath);
+      if (targetPath === undefined || !isNoiseFilePath(targetPath) || seenPaths.has(targetPath)) {
+        continue;
+      }
+      seenPaths.add(targetPath);
+      observedTempPaths.push(targetPath);
+    }
+
+    this.footprintTracker.observeSession(
+      {
+        sessionId: record.sessionId,
+        agentType: record.agentType,
+        cwd: record.cwd,
+        ...(record.sourcePath === undefined ? {} : { sourcePath: record.sourcePath }),
+        ...(observedTempPaths.length === 0 ? {} : { observedTempPaths }),
+      },
+      { forceRefresh },
+    );
+  }
+
+  private handleFootprintUpdated(sessionId: string): void {
+    const record = this.findBySessionId(sessionId);
+    if (record !== undefined) {
+      this.broadcastUpdate(record);
+      return;
+    }
+    this.broadcastSnapshot();
   }
 
   private syncMulticaContext(record: SessionRecord): void {
@@ -4268,6 +5064,8 @@ export class LiveDaemon {
     if (!wasBusy || isBusyState(record.liveState)) {
       return;
     }
+    this.observeFootprintForRecord(record, true);
+    this.refreshSilentRiskForRecord(record, true);
     try {
       this.options.onSessionSettled?.();
     } catch (error) {

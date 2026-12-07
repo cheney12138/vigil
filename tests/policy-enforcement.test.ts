@@ -112,11 +112,18 @@ describe('declarative policy enforcement', () => {
     );
 
     expect(globalPolicy.commandGuards.map((r) => r.id)).toEqual(['deny-rm', 'confirm-deploy']);
+    // 默认（allowDowngrade: false）阻止仓库覆写降级或禁用全局 deny 规则，但允许禁用 confirm 规则
     const merged = mergePolicies(globalPolicy, repoPolicy);
     expect(merged.commandGuards).toHaveLength(1);
-    expect(merged.commandGuards[0]?.action).toBe('confirm');
-    expect(merged.commandGuards[0]?.reason).toBe('仓库降级为确认');
+    expect(merged.commandGuards[0]?.action).toBe('deny');
+    expect(merged.commandGuards[0]?.reason).toBe('禁止强制删除');
     expect(merged.codeRules).toHaveLength(1);
+
+    // 显式 allowDowngrade: true（如本机私密项目覆写）允许降级/禁用
+    const trustedMerged = mergePolicies(globalPolicy, repoPolicy, { allowDowngrade: true });
+    expect(trustedMerged.commandGuards).toHaveLength(1);
+    expect(trustedMerged.commandGuards[0]?.action).toBe('confirm');
+    expect(trustedMerged.commandGuards[0]?.reason).toBe('仓库降级为确认');
   });
 
   it('evaluateCodeRules 精确命中 file:line 并跳过注释行', () => {

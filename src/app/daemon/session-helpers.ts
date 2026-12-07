@@ -16,6 +16,7 @@ import type {
 } from '../../ports/index.js';
 
 export const DEFAULT_STALL_TIMEOUT_MS = 150_000;
+export const DEFAULT_THINKING_STALL_TIMEOUT_MS = 10 * 60 * 1000;
 export const DEFAULT_MAX_L2_PER_SESSION = 12;
 export const DEFAULT_MAX_TURNS_AUTO_DIAGNOSE = 4;
 export const STALL_CHECK_INTERVAL_MS = 10_000;
@@ -434,6 +435,18 @@ export function trackPendingToolCalls(
     }
     if (event.kind === 'action_finished') {
       pendingToolCalls.delete(event.callId);
+      continue;
+    }
+    if (event.kind === 'lifecycle') {
+      if (event.approvedCallIds !== undefined && event.approvedCallIds.length > 0) {
+        for (const callId of event.approvedCallIds) {
+          const existing = pendingToolCalls.get(callId);
+          if (existing !== undefined && existing.requiresApprovalHint === true) {
+            const { requiresApprovalHint: _cleared, ...rest } = existing;
+            pendingToolCalls.set(callId, rest);
+          }
+        }
+      }
     }
   }
 }

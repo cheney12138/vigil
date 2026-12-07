@@ -172,6 +172,11 @@ public final class PulseStore {
     public var completionPeekDurationPreset: PeekDurationPreset
     public var alertBannerEnabled: Bool
     public var alertBannerDurationPreset: AlertDurationPreset
+    /// 允许后台未挂载的 Antigravity 原生弹窗自动切窗代点（默认关闭，避免未点原窗口却闪切 Tab）。
+    /// 当前处于展开编辑态的内联文本输入源 ID（如无窗单句纠偏/评论重跑），用于临时允许非激活灵动岛接键盘输入。
+    public private(set) var activeInlineInputIds: Set<String> = []
+    public var isInlineInputActive: Bool { !activeInlineInputIds.isEmpty }
+    public var allowBackgroundTabSwitchApproval: Bool
     public var restorePanelAfterBackgroundApproval: Bool
     /// 网络中断（EOF / 超时等可重试报错）自动静默重试开关（默认开启）。
     public var autoRetryEnabled: Bool
@@ -183,11 +188,15 @@ public final class PulseStore {
     public var runtimeGuardrailHintsEnabled: Bool
     /// 高危终端命令二次确认开关（默认关闭）。
     public var dangerousCommandGuardEnabled: Bool
+    /// Phase 5 (P7): 无窗托管会话专属 Git commit/push 防乱推门禁开关（默认开启）。
+    public var headlessGitGuardEnabled: Bool
+    /// 任务卡片状态栏是否显示会话累计 Token 与估算费用（默认关闭）。
+    public var showSessionTokenUsage: Bool
     @ObservationIgnored public var onScreenPlacementChanged: (() -> Void)?
     @ObservationIgnored public var onWindowPreferencesChanged: (() -> Void)?
     /// 展开态内容自适应高度：由 `ExpandedDrawerView` 实测内容自然高度后回调，
-    /// 面板与岛体据此伸缩底边（顶边永远贴死屏幕顶部）。
-    public var desiredExpandedHeight: CGFloat = NotchGeometry.expandedSize.height
+    /// 面板与岛体据此伸缩底边（顶边永远贴死屏幕顶部）。初始取紧凑下限，避免短内容先撑高再回缩。
+    public var desiredExpandedHeight: CGFloat = NotchGeometry.minExpandedHeight
     public var toastMessage: String?
     public var socketPath: String
     /// 守护进程侧的 LLM 用量与缓存审计（旧版 daemon 不发送时为 nil）。
@@ -322,6 +331,11 @@ public final class PulseStore {
     public private(set) var approvalAudit: ApprovalAuditSnapshot = .empty
     public private(set) var lastApprovalRuleNotice: String?
 
+    /// Phase 3 (P5): 正在执行快照回退 / 撤销回退的波次 ID 集合。
+    public private(set) var checkpointBusyWaveIds: Set<String> = []
+    /// Phase 5 (S4): 正在执行无窗实时纠偏或平台评论操作的工作区 cwd 集合。
+    public private(set) var headlessControlBusyCwds: Set<String> = []
+
     /// 本地 Daemon 生命周期探测与批量 Hook 安装状态。
     public private(set) var daemonProbe: DaemonInstallationProbe = DaemonInstallationProbe(
         nodePath: nil,
@@ -335,6 +349,11 @@ public final class PulseStore {
     public private(set) var lastDaemonActionNotice: String? = nil
     public private(set) var isBatchHookInstallInFlight: Bool = false
 
+    /// Session Hygiene 换窗体检交互状态（内存级轻量去重/延迟提醒）。
+    public var snoozedHygieneUntilTurn: [String: Int] = [:]
+    public var cleanedHygieneSessionIds: Set<String> = []
+    @ObservationIgnored private var cleanedHygienePathsBySessionId: [String: Set<String>] = [:]
+
     // MARK: - Private wiring
 
     @ObservationIgnored private let client: PulseSocketClient
@@ -346,11 +365,16 @@ public final class PulseStore {
     @ObservationIgnored private var inFlightHarnessPackTimeoutTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var inFlightPlaybookTimeoutTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var assetReviewTimeoutTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var checkpointTimeoutTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var headlessControlTimeoutTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var headlessControlBusyKeyByRequestId: [String: String] = [:]
     @ObservationIgnored private var managedArtifactsActionTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var managedArtifactsRefreshTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var pendingBatchHookInstallSourceIds: Set<String> = []
     @ObservationIgnored private var batchHookInstallTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var daemonProbeTask: Task<Void, Never>?
+    @ObservationIgnored private var hasAttemptedAutoStartDaemon = false
+    @ObservationIgnored private var autoStartDaemonTask: Task<Void, Never>?
     @ObservationIgnored private var activeLlmSaveRequestId: String?
     @ObservationIgnored private var activeLlmTestRequestId: String?
     @ObservationIgnored private var llmSaveTimeoutTask: Task<Void, Never>?
@@ -372,6 +396,10 @@ public final class PulseStore {
     @ObservationIgnored private var autoExpandedForInteraction = false
     /// 已经触发过自动展开逻辑的交互请求 ID，防止快照重发同一请求时强行抢回展开态。
     @ObservationIgnored private var seenInteractionIds: Set<String> = []
+    /// 用户已在灵动岛上明确响应过的交互请求 ID，避免后续从队列移除时误弹「外部已处理」提示。
+    @ObservationIgnored private var userRespondedInteractionIds: Set<String> = []
+    /// Antigravity 切到前台时被静默隐藏的原生 AX 请求 ID，切回后台时用于保持 seen 状态免重复响铃。
+    @ObservationIgnored private var foregroundSuppressedNativeAxIds: Set<String> = []
     /// 是否由宿主原生「等待用户确认」自动展开（仅自动展开且未钉住时，恢复运行/结束后自动收起）。
     @ObservationIgnored private var autoExpandedForWaitingUser = false
     /// 已经触发过自动展开的原生等待指纹，防止用户手动收起后在同一次等待中被反复强弹。
@@ -487,6 +515,11 @@ public final class PulseStore {
             forKey: VigilPreferenceKeys.alertBannerDurationPreset,
             defaultValue: .standard
         )
+        self.allowBackgroundTabSwitchApproval = Self.readBool(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.allowBackgroundTabSwitchApproval,
+            defaultValue: false
+        )
         self.restorePanelAfterBackgroundApproval = Self.readBool(
             from: userDefaults,
             forKey: VigilPreferenceKeys.restorePanelAfterBackgroundApproval,
@@ -525,6 +558,16 @@ public final class PulseStore {
         self.dangerousCommandGuardEnabled = Self.readBool(
             from: userDefaults,
             forKey: VigilPreferenceKeys.dangerousCommandGuardEnabled,
+            defaultValue: false
+        )
+        self.headlessGitGuardEnabled = Self.readBool(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.headlessGitGuardEnabled,
+            defaultValue: true
+        )
+        self.showSessionTokenUsage = Self.readBool(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.showSessionTokenUsage,
             defaultValue: false
         )
         self.axApprovalBridge = AntigravityAXApprovalBridge(store: self)
@@ -588,12 +631,15 @@ public final class PulseStore {
         syncAxApprovalBridgePolling()
         if !Self.isRunningUnderXCTest {
             refreshDaemonLifecycle()
+            scheduleColdStartDaemonAutoStart()
         }
     }
 
     internal func handleConnectionStatusChanged(_ connected: Bool) {
         isConnected = connected
         if connected {
+            autoStartDaemonTask?.cancel()
+            autoStartDaemonTask = nil
             pushClientFocusState(force: true)
             pushWorkspaceDisplayConfig(force: true)
             pushRuntimeGuardrailConfig(force: true)
@@ -617,6 +663,10 @@ public final class PulseStore {
     public func stop() {
         guard isRunning else { return }
         isRunning = false
+        if !activeInlineInputIds.isEmpty {
+            activeInlineInputIds.removeAll()
+        }
+        foregroundSuppressedNativeAxIds.removeAll()
         if let frontmostAppObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(frontmostAppObserver)
             self.frontmostAppObserver = nil
@@ -638,6 +688,8 @@ public final class PulseStore {
         syncAxApprovalBridgePolling()
         daemonProbeTask?.cancel()
         daemonProbeTask = nil
+        autoStartDaemonTask?.cancel()
+        autoStartDaemonTask = nil
     }
 
     /// Re-requests a full snapshot from the daemon (cheap reconciliation path).
@@ -678,6 +730,9 @@ public final class PulseStore {
             dismissTransientAlertBanner()
             dismissCompletionPeek()
         } else {
+            if !activeInlineInputIds.isEmpty {
+                activeInlineInputIds.removeAll()
+            }
             lastAutoExpandAt = nil
             autoExpandedForInteraction = false
             autoExpandedForWaitingUser = false
@@ -822,6 +877,12 @@ public final class PulseStore {
                 }
                 return
             }
+            if target.resolvedPipeline.mode == .openHostOnly {
+                if target.requestId.hasPrefix(Self.nativeAxRequestPrefix) {
+                    respondToNativeAxInteraction(requestId: target.requestId, choice: .openPanel)
+                }
+                return
+            }
             if target.requestId.hasPrefix(Self.nativeAxRequestPrefix) {
                 respondToNativeAxInteraction(requestId: target.requestId, choice: .allowOnce)
             } else {
@@ -835,6 +896,9 @@ public final class PulseStore {
                 if let workspace = workspaces.first(where: { Self.interaction(target, belongsTo: $0) }) {
                     focusWorkspaceForInteraction(workspace.id)
                 }
+                return
+            }
+            if target.resolvedPipeline.mode == .openHostOnly {
                 return
             }
             if target.requestId.hasPrefix(Self.nativeAxRequestPrefix) {
@@ -1056,6 +1120,25 @@ public final class PulseStore {
         userDefaults.set(preset.rawValue, forKey: VigilPreferenceKeys.alertBannerDurationPreset)
     }
 
+    public func setInlineInputActive(id: String, active: Bool) {
+        if active {
+            activeInlineInputIds.insert(id)
+        } else {
+            activeInlineInputIds.remove(id)
+        }
+    }
+
+    public func setAllowBackgroundTabSwitchApproval(_ enabled: Bool) {
+        guard allowBackgroundTabSwitchApproval != enabled else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "set_allow_background_tab_switch_approval", "enabled": enabled ? "true" : "false"]
+        )
+        allowBackgroundTabSwitchApproval = enabled
+        userDefaults.set(enabled, forKey: VigilPreferenceKeys.allowBackgroundTabSwitchApproval)
+        axApprovalBridge?.triggerImmediateScan()
+    }
+
     public func setRestorePanelAfterBackgroundApproval(_ enabled: Bool) {
         guard restorePanelAfterBackgroundApproval != enabled else { return }
         AppTraceRecorder.shared.record(
@@ -1150,6 +1233,27 @@ public final class PulseStore {
         pushRuntimeGuardrailConfig(force: true)
     }
 
+    public func setHeadlessGitGuardEnabled(_ enabled: Bool) {
+        guard headlessGitGuardEnabled != enabled else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "toggle_headless_git_guard", "enabled": enabled ? "true" : "false"]
+        )
+        headlessGitGuardEnabled = enabled
+        userDefaults.set(enabled, forKey: VigilPreferenceKeys.headlessGitGuardEnabled)
+        pushRuntimeGuardrailConfig(force: true)
+    }
+
+    public func setShowSessionTokenUsage(_ enabled: Bool) {
+        guard showSessionTokenUsage != enabled else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "toggle_show_session_token_usage", "enabled": enabled ? "true" : "false"]
+        )
+        showSessionTokenUsage = enabled
+        userDefaults.set(enabled, forKey: VigilPreferenceKeys.showSessionTokenUsage)
+    }
+
     public var clearableCompletedWorkspaceCount: Int {
         workspaces.filter { !$0.isBusy }.count
     }
@@ -1201,6 +1305,7 @@ public final class PulseStore {
         completionPeekDurationPreset = .standard
         alertBannerEnabled = true
         alertBannerDurationPreset = .standard
+        allowBackgroundTabSwitchApproval = false
         restorePanelAfterBackgroundApproval = true
         autoRetryEnabled = true
         autoRetryLimitPreset = .three
@@ -1209,6 +1314,8 @@ public final class PulseStore {
         maxWorkspaceTabsPreset = .four
         runtimeGuardrailHintsEnabled = false
         dangerousCommandGuardEnabled = false
+        headlessGitGuardEnabled = true
+        showSessionTokenUsage = false
 
         userDefaults.set(ScreenPlacementMode.followMouse.rawValue, forKey: VigilPreferenceKeys.screenPlacement)
         userDefaults.set(true, forKey: VigilPreferenceKeys.hoverToExpandEnabled)
@@ -1219,6 +1326,7 @@ public final class PulseStore {
         userDefaults.set(PeekDurationPreset.standard.rawValue, forKey: VigilPreferenceKeys.completionPeekDurationPreset)
         userDefaults.set(true, forKey: VigilPreferenceKeys.alertBannerEnabled)
         userDefaults.set(AlertDurationPreset.standard.rawValue, forKey: VigilPreferenceKeys.alertBannerDurationPreset)
+        userDefaults.set(false, forKey: VigilPreferenceKeys.allowBackgroundTabSwitchApproval)
         userDefaults.set(true, forKey: VigilPreferenceKeys.restorePanelAfterBackgroundApproval)
         userDefaults.set(true, forKey: VigilPreferenceKeys.autoRetryEnabled)
         userDefaults.set(AutoRetryLimitPreset.three.rawValue, forKey: VigilPreferenceKeys.autoRetryLimitPreset)
@@ -1233,7 +1341,8 @@ public final class PulseStore {
         )
         userDefaults.set(false, forKey: VigilPreferenceKeys.runtimeGuardrailHintsEnabled)
         userDefaults.set(false, forKey: VigilPreferenceKeys.dangerousCommandGuardEnabled)
-        userDefaults.set(false, forKey: VigilPreferenceKeys.labsEnabled)
+        userDefaults.set(true, forKey: VigilPreferenceKeys.headlessGitGuardEnabled)
+        userDefaults.set(false, forKey: VigilPreferenceKeys.showSessionTokenUsage)
         writeGuardConfigFile(dangerousCommandGuardEnabled: false)
 
         pushClientFocusState()
@@ -1305,6 +1414,46 @@ public final class PulseStore {
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
         showToast(toast)
+    }
+
+    // MARK: - Session Hygiene
+
+    public func snoozeSessionHygiene(sessionId: String, currentTurnCount: Int, turns: Int = 3) {
+        let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        snoozedHygieneUntilTurn[trimmed] = currentTurnCount + max(1, turns)
+    }
+
+    public func isSessionHygieneSnoozed(sessionId: String, currentTurnCount: Int) -> Bool {
+        let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let untilTurn = snoozedHygieneUntilTurn[trimmed] else {
+            return false
+        }
+        return currentTurnCount < untilTurn
+    }
+
+    public func trashSessionTempFiles(sessionId: String, paths: [String], workspaceCwd: String?) {
+        let result = SessionHygieneCleaner.trashTempItems(paths, workspaceCwd: workspaceCwd)
+        if result.trashedCount > 0 {
+            let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                cleanedHygieneSessionIds.insert(trimmed)
+                cleanedHygienePathsBySessionId[trimmed, default: []].formUnion(paths)
+            }
+            let sizeLabel = SessionHygieneCleaner.formatBytes(result.freedBytes)
+            showToast("已移入废纸篓 \(result.trashedCount) 项（释放 \(sizeLabel)，可在废纸篓还原）")
+        } else {
+            showToast("没有可安全清理的临时文件")
+        }
+    }
+
+    @discardableResult
+    public func revealSessionFootprintInFinder(path: String) -> Bool {
+        let ok = SessionHygieneCleaner.revealInFinder(path: path)
+        if !ok {
+            showToast("目录或文件已不存在")
+        }
+        return ok
     }
 
     /// 精准切回宿主会话面板（Antigravity 直达目标对话 / 多窗口 IDE 前置对应项目窗口），
@@ -1803,6 +1952,49 @@ public final class PulseStore {
             }.value
             guard !Task.isCancelled, let self else { return }
             self.daemonProbe = probed
+        }
+    }
+
+    internal func scheduleColdStartDaemonAutoStart(
+        delayNanoseconds: UInt64 = 1_200_000_000,
+        probeProvider: @escaping @Sendable () -> DaemonInstallationProbe = { DaemonLifecycleManager.probe() },
+        starter: (@MainActor () -> Void)? = nil
+    ) {
+        autoStartDaemonTask?.cancel()
+        autoStartDaemonTask = nil
+        guard !hasAttemptedAutoStartDaemon, !isConnected else { return }
+
+        autoStartDaemonTask = Task { @MainActor [weak self] in
+            if delayNanoseconds > 0 {
+                try? await Task.sleep(nanoseconds: delayNanoseconds)
+            }
+            guard !Task.isCancelled,
+                  let self,
+                  self.isRunning,
+                  !self.isConnected,
+                  !self.hasAttemptedAutoStartDaemon,
+                  !self.isDaemonActionInFlight else {
+                return
+            }
+
+            self.hasAttemptedAutoStartDaemon = true
+            let probed = await Task.detached(priority: .utility) {
+                probeProvider()
+            }.value
+
+            guard !Task.isCancelled, self.isRunning, !self.isConnected else {
+                return
+            }
+
+            self.daemonProbe = probed
+            self.autoStartDaemonTask = nil
+            if probed.canManageLocally {
+                if let starter {
+                    starter()
+                } else {
+                    self.startLocalDaemon()
+                }
+            }
         }
     }
 
@@ -2388,7 +2580,8 @@ public final class PulseStore {
         guard isConnected else { return }
         let hintsEnabled = runtimeGuardrailHintsEnabled
         let dangerousGuardEnabled = dangerousCommandGuardEnabled
-        let signature = "\(hintsEnabled)|\(dangerousGuardEnabled)"
+        let headlessGuardEnabled = headlessGitGuardEnabled
+        let signature = "\(hintsEnabled)|\(dangerousGuardEnabled)|\(headlessGuardEnabled)"
         if !force, lastSentRuntimeGuardrailConfigSignature == signature {
             return
         }
@@ -2396,7 +2589,8 @@ public final class PulseStore {
         client.send(
             .runtimeGuardrailConfig(
                 enabled: hintsEnabled,
-                dangerousCommandGuardEnabled: dangerousGuardEnabled
+                dangerousCommandGuardEnabled: dangerousGuardEnabled,
+                headlessGitGuardEnabled: headlessGuardEnabled
             )
         )
     }
@@ -2507,6 +2701,316 @@ public final class PulseStore {
         client.sendRevokeAlwaysAllowRule(sessionId: sessionId, ruleKey: ruleKey, clearAll: false)
     }
 
+    public func upsertPolicyRule(
+        scope: PolicyRuleScope,
+        cwd: String? = nil,
+        ruleId: String? = nil,
+        pattern: String,
+        action: String,
+        reason: String,
+        enabled: Bool = true
+    ) {
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "upsert_policy_rule",
+                "scope": scope.rawValue,
+                "ruleAction": action,
+            ]
+        )
+        client.send(
+            .policyRuleUpsert(
+                scope: scope.rawValue,
+                cwd: cwd,
+                ruleId: ruleId,
+                pattern: pattern,
+                action: action,
+                reason: reason,
+                enabled: enabled
+            )
+        )
+    }
+
+    public func deletePolicyRule(filePath: String, ruleId: String) {
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "delete_policy_rule",
+                "ruleId": ruleId,
+            ]
+        )
+        client.send(.policyRuleDelete(filePath: filePath, ruleId: ruleId))
+    }
+
+    public func recordLiveCorrection(
+        kind: String,
+        agent: String,
+        cwd: String?,
+        projectName: String?,
+        title: String,
+        detail: String? = nil,
+        command: String? = nil,
+        reason: String? = nil,
+        sessionId: String? = nil
+    ) {
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "record_live_correction",
+                "kind": kind,
+                "agent": agent,
+            ]
+        )
+        client.send(
+            .recordLiveCorrection(
+                kind: kind,
+                agent: agent,
+                cwd: cwd,
+                projectName: projectName,
+                title: title,
+                detail: detail,
+                command: command,
+                reason: reason,
+                sessionId: sessionId
+            )
+        )
+    }
+
+    // MARK: - Phase 3 (P5): Wave Checkpoint Rollback & Undo
+
+    private static func normalizedCheckpointCwd(_ raw: String?) -> String {
+        guard let raw else { return "" }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        return URL(fileURLWithPath: trimmed).standardized.path
+    }
+
+    public func hasActiveWaveCheckpoint(forCwd cwd: String?) -> Bool {
+        let target = Self.normalizedCheckpointCwd(cwd)
+        guard !target.isEmpty else { return false }
+        guard let workspace = workspaces.first(where: { Self.normalizedCheckpointCwd($0.cwd) == target }) else {
+            return false
+        }
+        if let runningWave = workspace.waves.first(where: \.isRunning),
+           let checkpoint = runningWave.checkpoint {
+            return checkpoint.status == .ready || checkpoint.status == .undone
+        }
+        return workspace.waves.contains { wave in
+            guard let checkpoint = wave.checkpoint else { return false }
+            return checkpoint.status == .ready || checkpoint.status == .undone
+        }
+    }
+
+    public func rollbackWaveCheckpoint(
+        cwd: String,
+        waveId: String,
+        checkpointId: String?,
+        filePaths: [String]?
+    ) {
+        let trimmedWaveId = waveId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedWaveId.isEmpty, !trimmedCwd.isEmpty else { return }
+        guard !checkpointBusyWaveIds.contains(trimmedWaveId) else { return }
+
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "rollback_wave_checkpoint",
+                "cwd": trimmedCwd,
+                "waveId": trimmedWaveId,
+                "checkpointId": checkpointId ?? "",
+            ]
+        )
+
+        checkpointBusyWaveIds.insert(trimmedWaveId)
+        scheduleCheckpointTimeout(for: trimmedWaveId, timeoutMessage: "回退操作超时，请稍后重试")
+        let requestId = UUID().uuidString
+        client.send(
+            .rollbackWaveCheckpoint(
+                requestId: requestId,
+                cwd: trimmedCwd,
+                waveId: trimmedWaveId,
+                checkpointId: checkpointId,
+                filePaths: filePaths
+            )
+        )
+    }
+
+    public func undoWaveRollback(
+        cwd: String,
+        waveId: String,
+        checkpointId: String?
+    ) {
+        let trimmedWaveId = waveId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedWaveId.isEmpty, !trimmedCwd.isEmpty else { return }
+        guard !checkpointBusyWaveIds.contains(trimmedWaveId) else { return }
+
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "undo_wave_rollback",
+                "cwd": trimmedCwd,
+                "waveId": trimmedWaveId,
+                "checkpointId": checkpointId ?? "",
+            ]
+        )
+
+        checkpointBusyWaveIds.insert(trimmedWaveId)
+        scheduleCheckpointTimeout(for: trimmedWaveId, timeoutMessage: "撤销回滚超时，请稍后重试")
+        let requestId = UUID().uuidString
+        client.send(
+            .undoWaveRollback(
+                requestId: requestId,
+                cwd: trimmedCwd,
+                waveId: trimmedWaveId,
+                checkpointId: checkpointId
+            )
+        )
+    }
+
+    private func scheduleCheckpointTimeout(for waveId: String, timeoutMessage: String) {
+        checkpointTimeoutTasks[waveId]?.cancel()
+        checkpointTimeoutTasks[waveId] = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 12_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            if self.checkpointBusyWaveIds.remove(waveId) != nil {
+                self.showToast(timeoutMessage)
+            }
+            self.checkpointTimeoutTasks.removeValue(forKey: waveId)
+        }
+    }
+
+    // MARK: - Phase 5 (S4): Headless In-Flight Steering & Orchestrator Follow-Up Comment
+
+    public func enqueueHeadlessSteering(
+        cwd: String,
+        sessionId: String?,
+        mode: HeadlessSteeringMode,
+        message: String
+    ) {
+        let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedMessage = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedCwd.isEmpty, !trimmedMessage.isEmpty else { return }
+        guard !headlessControlBusyCwds.contains(trimmedCwd) else { return }
+
+        let trimmedSessionId = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedSessionId = (trimmedSessionId?.isEmpty == false) ? trimmedSessionId : nil
+        let requestId = UUID().uuidString
+
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "headless_steer_enqueue",
+                "cwd": trimmedCwd,
+                "mode": mode.rawValue,
+            ]
+        )
+
+        headlessControlBusyCwds.insert(trimmedCwd)
+        headlessControlBusyKeyByRequestId[requestId] = trimmedCwd
+        scheduleHeadlessControlTimeout(
+            for: trimmedCwd,
+            requestId: requestId,
+            timeoutMessage: "无窗纠偏请求超时，请稍后重试"
+        )
+        client.send(
+            .headlessSteerEnqueue(
+                requestId: requestId,
+                cwd: trimmedCwd,
+                sessionId: resolvedSessionId,
+                mode: mode,
+                message: trimmedMessage
+            )
+        )
+    }
+
+    public func clearHeadlessSteering(cwd: String) {
+        let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedCwd.isEmpty else { return }
+        guard !headlessControlBusyCwds.contains(trimmedCwd) else { return }
+
+        let requestId = UUID().uuidString
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "headless_steer_clear",
+                "cwd": trimmedCwd,
+            ]
+        )
+
+        headlessControlBusyCwds.insert(trimmedCwd)
+        headlessControlBusyKeyByRequestId[requestId] = trimmedCwd
+        scheduleHeadlessControlTimeout(
+            for: trimmedCwd,
+            requestId: requestId,
+            timeoutMessage: "撤回纠偏超时，请稍后重试"
+        )
+        client.send(.headlessSteerClear(requestId: requestId, cwd: trimmedCwd))
+    }
+
+    public func postOrchestratorComment(
+        provider: String = "multica",
+        issueId: String,
+        cwd: String?,
+        content: String
+    ) {
+        let trimmedProvider = provider.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedProvider = trimmedProvider.isEmpty ? "multica" : trimmedProvider
+        let trimmedIssueId = issueId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCwd = cwd?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedCwd = (trimmedCwd?.isEmpty == false) ? trimmedCwd : nil
+        guard !trimmedIssueId.isEmpty, !trimmedContent.isEmpty else { return }
+
+        let busyKey = resolvedCwd ?? trimmedIssueId
+        guard !headlessControlBusyCwds.contains(busyKey) else { return }
+
+        let requestId = UUID().uuidString
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "orchestrator_post_comment",
+                "provider": resolvedProvider,
+                "issueId": trimmedIssueId,
+            ]
+        )
+
+        headlessControlBusyCwds.insert(busyKey)
+        headlessControlBusyKeyByRequestId[requestId] = busyKey
+        scheduleHeadlessControlTimeout(
+            for: busyKey,
+            requestId: requestId,
+            timeoutMessage: "回写平台评论超时，请稍后重试"
+        )
+        client.send(
+            .orchestratorPostComment(
+                requestId: requestId,
+                provider: resolvedProvider,
+                issueId: trimmedIssueId,
+                cwd: resolvedCwd,
+                content: trimmedContent
+            )
+        )
+    }
+
+    private func scheduleHeadlessControlTimeout(
+        for key: String,
+        requestId: String,
+        timeoutMessage: String
+    ) {
+        headlessControlTimeoutTasks[key]?.cancel()
+        headlessControlTimeoutTasks[key] = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 12_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.headlessControlBusyKeyByRequestId.removeValue(forKey: requestId)
+            if self.headlessControlBusyCwds.remove(key) != nil {
+                self.showToast(timeoutMessage)
+            }
+            self.headlessControlTimeoutTasks.removeValue(forKey: key)
+        }
+    }
+
     // MARK: - v0.9 交互请求（权限确认 / 单选多选问答）
 
     /// 把用户在灵动岛上的裁决回给 daemon，并乐观地把卡片从队列里摘掉。
@@ -2521,8 +3025,12 @@ public final class PulseStore {
             ]
         )
         client.send(.interactionResponse(response))
+        recordUserRespondedInteraction(response.requestId)
         if response.action == .fallbackNative {
             workspaceIdBeforeInteractionAutoFocus = nil
+            if response.requestId.hasPrefix(Self.nativeAxRequestPrefix) {
+                axApprovalBridge?.recordOpenHostCooldown(for: response.requestId)
+            }
         }
         pendingInteractions.removeAll { $0.requestId == response.requestId }
         if focusedInteractionRequestId == response.requestId { focusedInteractionRequestId = nil }
@@ -2542,6 +3050,19 @@ public final class PulseStore {
 
     func rearmInteraction(_ requestId: String) {
         seenInteractionIds.remove(requestId)
+        userRespondedInteractionIds.remove(requestId)
+    }
+
+    private func recordUserRespondedInteraction(_ requestId: String) {
+        guard !requestId.isEmpty else { return }
+        if userRespondedInteractionIds.count >= 200 {
+            let activeIds = Set(pendingInteractions.map(\.requestId))
+            userRespondedInteractionIds = userRespondedInteractionIds.intersection(activeIds)
+            if userRespondedInteractionIds.count >= 200 {
+                userRespondedInteractionIds.removeAll()
+            }
+        }
+        userRespondedInteractionIds.insert(requestId)
     }
 
     func updateAntigravityMountObservation(
@@ -2573,24 +3094,80 @@ public final class PulseStore {
         axApprovalBridge?.mockScanObservationForTesting = (mountedConversationIds, isTurboModeDetected)
     }
 
+    func setMockAccessibilityTrustedForTesting(_ trusted: Bool?) {
+        axApprovalBridge?.mockAccessibilityTrustedForTesting = trusted
+    }
+
+    var axApprovalBridgeForTesting: AntigravityAXApprovalBridge? {
+        axApprovalBridge
+    }
+
+    func isInteractionSeenForTesting(_ requestId: String) -> Bool {
+        seenInteractionIds.contains(requestId)
+    }
+
     func triggerAntigravityScanNowForTesting() {
         axApprovalBridge?.triggerImmediateScan()
     }
 
+    func setBackgroundSynthesisDwellSecondsForTesting(_ seconds: TimeInterval) {
+        axApprovalBridge?.backgroundSynthesisDwellSeconds = seconds
+    }
+
+    func backgroundSynthesisDwellSecondsForTesting() -> TimeInterval {
+        axApprovalBridge?.backgroundSynthesisDwellSeconds ?? 0
+    }
+
     /// 同步 Antigravity 原生 AX 授权确认卡：只更新 `"agy-ax:"` 前缀项，完整保留 Daemon/Hook 请求。
-    func syncNativeAxInteractions(_ activeAxRequests: [InteractionRequest]) {
+    func syncNativeAxInteractions(
+        _ activeAxRequests: [InteractionRequest],
+        suppressedByForeground: Bool = false
+    ) {
         let currentAx = pendingInteractions.filter {
             $0.requestId.hasPrefix(Self.nativeAxRequestPrefix)
         }
-        guard currentAx != activeAxRequests else { return }
+        let activeAxIds = Set(activeAxRequests.map(\.requestId))
+        if !suppressedByForeground {
+            let staleSuppressed = foregroundSuppressedNativeAxIds.subtracting(activeAxIds)
+            if !staleSuppressed.isEmpty {
+                seenInteractionIds.subtract(staleSuppressed)
+                userRespondedInteractionIds.subtract(staleSuppressed)
+            }
+            foregroundSuppressedNativeAxIds.removeAll()
+        }
+
+        guard currentAx != activeAxRequests else {
+            if !suppressedByForeground {
+                userRespondedInteractionIds = userRespondedInteractionIds.filter {
+                    !$0.hasPrefix(Self.nativeAxRequestPrefix) || activeAxIds.contains($0)
+                }
+            }
+            return
+        }
 
         let nonAx = pendingInteractions.filter {
             !$0.requestId.hasPrefix(Self.nativeAxRequestPrefix)
         }
         let previousAxIds = Set(currentAx.map(\.requestId))
-        let activeAxIds = Set(activeAxRequests.map(\.requestId))
-        for resolvedId in previousAxIds where !activeAxIds.contains(resolvedId) {
-            seenInteractionIds.remove(resolvedId)
+        let vanishedExternally = !suppressedByForeground && currentAx.contains { request in
+            !activeAxIds.contains(request.requestId)
+                && !request.isExpired()
+                && seenInteractionIds.contains(request.requestId)
+                && !userRespondedInteractionIds.contains(request.requestId)
+        }
+        let shouldShowExternalDismissToast = vanishedExternally && (isExpanded || autoExpandedForInteraction)
+
+        if suppressedByForeground {
+            let suppressedIds = previousAxIds.subtracting(activeAxIds)
+            foregroundSuppressedNativeAxIds.formUnion(suppressedIds)
+        } else {
+            for resolvedId in previousAxIds where !activeAxIds.contains(resolvedId) {
+                seenInteractionIds.remove(resolvedId)
+                userRespondedInteractionIds.remove(resolvedId)
+            }
+            if userRespondedInteractionIds.count > 200 {
+                userRespondedInteractionIds = userRespondedInteractionIds.intersection(activeAxIds)
+            }
         }
         let newlyAdded = activeAxRequests.filter { !previousAxIds.contains($0.requestId) }
 
@@ -2614,6 +3191,9 @@ public final class PulseStore {
         autoCollapseIfInteractionsCleared()
         restoreWorkspaceAfterInteractionsIfNeeded()
         syncInteractionBanner()
+        if shouldShowExternalDismissToast {
+            showToast("原操作已自行完成或已在原窗口处理，无需再确认")
+        }
     }
 
     /// 用户在灵动岛卡片上点击原生 AX 授权按钮后，乐观移除卡片并异步驱动宿主 AX 元素（或直达原面板）。
@@ -2634,6 +3214,7 @@ public final class PulseStore {
         if choice == .openPanel {
             workspaceIdBeforeInteractionAutoFocus = nil
         }
+        recordUserRespondedInteraction(requestId)
         pendingInteractions.removeAll { $0.requestId == requestId }
         seenInteractionIds.remove(requestId)
         if focusedInteractionRequestId == requestId { focusedInteractionRequestId = nil }
@@ -2648,6 +3229,7 @@ public final class PulseStore {
         syncInteractionBanner()
 
         if choice == .openPanel {
+            axApprovalBridge?.recordOpenHostCooldown(for: requestId)
             let candidateIds: [String]
             if let req = existingRequest, !req.sessionId.isEmpty {
                 candidateIds = [req.sessionId]
@@ -3128,6 +3710,50 @@ public final class PulseStore {
             self.approvalAudit = audit
             self.lastApprovalRuleNotice = lastRuleNotice
 
+        case let .waveCheckpointResult(result):
+            checkpointTimeoutTasks.removeValue(forKey: result.waveId)?.cancel()
+            checkpointBusyWaveIds.remove(result.waveId)
+            if result.ok {
+                let summary = result.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+                let fallback = result.action == "undo" ? "已撤销回滚" : "已回退本轮改动"
+                showToast(summary.isEmpty ? fallback : summary)
+            } else {
+                let detail = (result.error ?? result.summary).trimmingCharacters(in: .whitespacesAndNewlines)
+                let prefix = result.action == "undo" ? "撤销回滚失败" : "回退失败"
+                if detail.isEmpty {
+                    showToast(prefix)
+                } else if detail.hasPrefix(prefix) {
+                    showToast(detail)
+                } else {
+                    showToast("\(prefix)：\(detail)")
+                }
+            }
+            refreshSnapshot()
+
+        case let .headlessControlResult(result):
+            if let trackedKey = headlessControlBusyKeyByRequestId.removeValue(forKey: result.requestId) {
+                headlessControlTimeoutTasks.removeValue(forKey: trackedKey)?.cancel()
+                headlessControlBusyCwds.remove(trackedKey)
+            }
+            let trimmedCwd = result.cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedCwd.isEmpty {
+                headlessControlTimeoutTasks.removeValue(forKey: trimmedCwd)?.cancel()
+                headlessControlBusyCwds.remove(trimmedCwd)
+                let normalizedCwd = Self.normalizedCheckpointCwd(trimmedCwd)
+                if !normalizedCwd.isEmpty, normalizedCwd != trimmedCwd {
+                    headlessControlTimeoutTasks.removeValue(forKey: normalizedCwd)?.cancel()
+                    headlessControlBusyCwds.remove(normalizedCwd)
+                }
+            }
+            if result.ok {
+                let summary = result.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+                showToast(summary.isEmpty ? "操作已生效" : summary)
+            } else {
+                let detail = (result.error ?? result.summary).trimmingCharacters(in: .whitespacesAndNewlines)
+                showToast("操作失败：\(detail.isEmpty ? "未知错误" : detail)")
+            }
+            refreshSnapshot()
+
         case .ack, .pong:
             break
         }
@@ -3179,7 +3805,7 @@ public final class PulseStore {
             if pendingInteractions != nextPending {
                 pendingInteractions = nextPending
             }
-            seenInteractionIds = seenInteractionIds.intersection(nextIds)
+            seenInteractionIds = seenInteractionIds.intersection(nextIds.union(foregroundSuppressedNativeAxIds))
             if let focused = focusedInteractionRequestId, !nextIds.contains(focused) {
                 focusedInteractionRequestId = nil
             }
@@ -3219,7 +3845,7 @@ public final class PulseStore {
             pendingInteractions = remainingNativeAx
         }
         let remainingIds = Set(remainingNativeAx.map(\.requestId))
-        seenInteractionIds = seenInteractionIds.intersection(remainingIds)
+        seenInteractionIds = seenInteractionIds.intersection(remainingIds.union(foregroundSuppressedNativeAxIds))
         if let focused = focusedInteractionRequestId, !remainingIds.contains(focused) {
             focusedInteractionRequestId = nil
         }
@@ -3286,6 +3912,15 @@ public final class PulseStore {
             var anyWaitingRemainingInRunningWave = false
 
             let nextWaves = workspace.waves.map { wave -> WorkWave in
+                if let hygiene = wave.sessionHygiene,
+                   cleanedHygieneSessionIds.contains(hygiene.sessionId),
+                   let incomingPaths = hygiene.trashablePaths,
+                   !incomingPaths.isEmpty {
+                    let previouslyCleaned = cleanedHygienePathsBySessionId[hygiene.sessionId] ?? []
+                    if incomingPaths.contains(where: { !previouslyCleaned.contains($0) }) {
+                        cleanedHygieneSessionIds.remove(hygiene.sessionId)
+                    }
+                }
                 guard wave.isRunning else { return wave }
                 var waveWorkersChanged = false
                 let nextWorkers = wave.workers.map { worker -> WaveWorkerSummary in

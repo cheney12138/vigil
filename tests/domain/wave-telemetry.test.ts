@@ -162,6 +162,49 @@ describe('lookupModelSpec', () => {
     expect(lookupModelSpec('   ')).toBeUndefined();
     expect(lookupModelSpec('llama-3.3-70b-instruct')).toBeUndefined();
     expect(lookupModelSpec('custom-local-proto3')).toBeUndefined();
+    expect(lookupModelSpec('llama-3.3-70b[1m]')).toBeUndefined();
+  });
+
+  it('detects [1m] and 1m context window variants without changing base model specs', () => {
+    expect(lookupModelSpec('claude-opus-4-6[1m]')).toEqual({
+      inputPerM: 15,
+      outputPerM: 75,
+      contextWindow: 1_000_000,
+    });
+    expect(lookupModelSpec('claude-sonnet-4-6[1m]')).toEqual({
+      inputPerM: 3,
+      outputPerM: 15,
+      contextWindow: 1_000_000,
+    });
+    expect(lookupModelSpec('opus-4.6-1m')).toEqual({
+      inputPerM: 15,
+      outputPerM: 75,
+      contextWindow: 1_000_000,
+    });
+    expect(lookupModelSpec('anthropic/claude-sonnet-4-6 1m')).toEqual({
+      inputPerM: 3,
+      outputPerM: 15,
+      contextWindow: 1_000_000,
+    });
+
+    // Base models remain at 200_000
+    expect(lookupModelSpec('claude-sonnet-4-6')).toEqual({
+      inputPerM: 3,
+      outputPerM: 15,
+      contextWindow: 200_000,
+    });
+    expect(lookupModelSpec('claude-opus-4-6')).toEqual({
+      inputPerM: 15,
+      outputPerM: 75,
+      contextWindow: 200_000,
+    });
+
+    // Already-1M models preserve 1_000_000
+    expect(lookupModelSpec('neon')).toEqual({
+      inputPerM: 1.25,
+      outputPerM: 10,
+      contextWindow: 1_000_000,
+    });
   });
 });
 
@@ -395,9 +438,9 @@ describe('buildWaveLiveTelemetry', () => {
       suggestion: '继续对话易失忆或触发频繁压缩，建议复制止损交接包切新会话',
     });
 
-    // 3. Cost amber at >= $1.00 (with context < 72%)
+    // 3. High estimated cost alone NEVER triggers a warning alert (estimates vary by plan/cache)
     // Gemini 2.5 Pro ($1.25 / $10, 1M ctx): 400_000 in ($0.50) + 50_000 out ($0.50) = $1.00
-    const costAmber = buildWaveLiveTelemetry([
+    const costOnly = buildWaveLiveTelemetry([
       makeTurn({
         telemetry: {
           inputTokens: 400_000,
@@ -409,16 +452,12 @@ describe('buildWaveLiveTelemetry', () => {
         },
       }),
     ]);
-    expect(costAmber?.estimatedCostUsd).toBe(1);
-    expect(costAmber?.budgetAlert).toEqual({
-      severity: 'amber',
-      reason: '本波估算消耗约 $1.00',
-      suggestion: '可留意迭代步数，避免隐性空转',
-    });
+    expect(costOnly?.estimatedCostUsd).toBe(1);
+    expect(costOnly?.budgetAlert).toBeUndefined();
 
-    // 4. Priority: Cost red (>= $2.50) overrides Context amber (75% = 150_000 / 200_000)
+    // 4. High estimated cost ($3.00) does NOT escalate Context amber (75% = 150_000 / 200_000) to red
     // Claude Opus 4 ($15 / $75, 200k ctx): 150_000 in ($2.25) + 10_000 out ($0.75) = $3.00
-    const redCostOverAmberCtx = buildWaveLiveTelemetry([
+    const amberCtxWithHighCost = buildWaveLiveTelemetry([
       makeTurn({
         telemetry: {
           inputTokens: 150_000,
@@ -430,12 +469,12 @@ describe('buildWaveLiveTelemetry', () => {
         },
       }),
     ]);
-    expect(redCostOverAmberCtx?.contextFillRatio).toBe(0.75);
-    expect(redCostOverAmberCtx?.estimatedCostUsd).toBe(3);
-    expect(redCostOverAmberCtx?.budgetAlert).toEqual({
-      severity: 'red',
-      reason: '本波估算消耗已达 $3.00',
-      suggestion: '开销较高，建议检查方向或复制交接包收敛范围',
+    expect(amberCtxWithHighCost?.contextFillRatio).toBe(0.75);
+    expect(amberCtxWithHighCost?.estimatedCostUsd).toBe(3);
+    expect(amberCtxWithHighCost?.budgetAlert).toEqual({
+      severity: 'amber',
+      reason: '上下文水位已达 75%',
+      suggestion: '接近压缩阈值，任务收尾前可提前备好交接包',
     });
 
     // 5. Caps contextFillRatio at 1 when context exceeds nominal window

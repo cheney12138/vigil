@@ -258,7 +258,6 @@ private struct VigilToggleButtonStyle: ButtonStyle {
             Capsule(style: .continuous)
                 .fill(Color.white.opacity(isDisabled ? 0.68 : 0.98))
                 .frame(width: thumbWidth, height: thumbBaseDiameter)
-                .shadow(color: .black.opacity(0.35), radius: 2, x: 0, y: 1)
                 .padding(.horizontal, 3)
         }
         .opacity(isDisabled ? 0.55 : 1.0)
@@ -317,7 +316,6 @@ struct VigilSegmentedPicker<Option: Hashable>: View {
                                         RoundedRectangle(cornerRadius: 6, style: .continuous)
                                             .stroke(Color.white.opacity(0.18), lineWidth: 1)
                                     )
-                                    .shadow(color: .black.opacity(0.28), radius: 2, x: 0, y: 1)
                             } else if isHovered {
                                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                                     .fill(Color.white.opacity(0.05))

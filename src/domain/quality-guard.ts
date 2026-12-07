@@ -293,8 +293,11 @@ function isCompoundVerifyPassedDespiteTrailingExit(
   if (command === undefined || output === undefined) {
     return false;
   }
-  const hasCompoundChain = command.includes('&&') || /\|\s*grep\b/u.test(command);
-  if (!hasCompoundChain) {
+  const hasTrailingGrepPipe =
+    /\|\s*(?:grep|egrep|fgrep|rg)(?:\s+(?:"[^"]*"|'[^']*'|[^|;&\n"'])+)*(?:\s*\|\s*(?:head|tail|wc|cat)\b(?:\s+(?:"[^"]*"|'[^']*'|[^|;&\n"'])+)*)?\s*$/iu.test(
+      command.trim(),
+    );
+  if (!hasTrailingGrepPipe) {
     return false;
   }
   const hasPassProof =
@@ -305,9 +308,12 @@ function isCompoundVerifyPassedDespiteTrailingExit(
     return false;
   }
   const hasFailureMarker =
-    /\b(?:FAIL|FAILED|error TS\d+|SyntaxError|ReferenceError|TypeError|Build failed|compilation failed|Cannot find module)\b/u.test(
+    /\b(?:FAIL|FAILED|AssertionError|error TS\d+|SyntaxError|ReferenceError|TypeError|RangeError|Build failed|compilation failed|Cannot find module|ELIFECYCLE|npm ERR!|npm error)\b/u.test(
       output,
-    );
+    ) ||
+    /\b(?:Tests?|Test Files?)\s*:?\s*[^\n]*\b[1-9]\d*\s+failed\b/iu.test(output) ||
+    /\b[1-9]\d*\s+failed\b/iu.test(output) ||
+    /\bexit(?:ed)?(?:\s+with)?\s+code\s+[1-9]\d*\b/iu.test(output);
   return !hasFailureMarker;
 }
 
@@ -555,11 +561,12 @@ export function buildCrossStackUncoveredReceipt(
  */
 export function evaluateDeliveryReceipt(input: DeliveryReceiptInput): DeliveryReceipt {
   const facts = sortFactsChronologically(input.facts);
-  const callMap = new Map<string, ActionStartedFact>();
+  const callMap = new Map<string, { readonly fact: ActionStartedFact; readonly order: number }>();
   const mutatedSourceFiles: string[] = [];
   let mutationsAfterLastPass: string[] = [];
 
   const lastMutatedOrderByStack = new Map<TechStack, number>();
+  const lastMutatedTsByStack = new Map<TechStack, number>();
   const mutatedFilesByStack = new Map<TechStack, string[]>();
   const lastVerifyPassOrderByStack = new Map<TechStack, number>();
   let lastAllVerifyPassOrder = -1;
@@ -574,10 +581,20 @@ export function evaluateDeliveryReceipt(input: DeliveryReceiptInput): DeliveryRe
   let lastVerifyFailTs = 0;
   let lastVerifyFailOrder = -1;
   let lastVerifyFailSummary: string | undefined;
+  let lastErrorTs = 0;
   let lastErrorOrder = -1;
   let lastRecoveryOrder = -1;
   let lastFinishedIsError = false;
   let lastFinishedErrorSummary: string | undefined;
+
+  const isStartedAtOrAfter = (
+    startedEntry: { readonly fact: ActionStartedFact; readonly order: number },
+    thresholdTs: number,
+    thresholdOrder: number,
+  ): boolean =>
+    thresholdOrder < 0 ||
+    startedEntry.fact.ts > thresholdTs ||
+    (startedEntry.fact.ts === thresholdTs && startedEntry.order >= thresholdOrder);
 
   for (let order = 0; order < facts.length; order += 1) {
     const fact = facts[order];
@@ -585,7 +602,7 @@ export function evaluateDeliveryReceipt(input: DeliveryReceiptInput): DeliveryRe
       continue;
     }
     if (fact.kind === 'action_started') {
-      callMap.set(fact.callId, fact);
+      callMap.set(fact.callId, { fact, order });
       if (fact.category === 'mutate' && fact.targetPath !== undefined && !isExemptDocOrConfigPath(fact.targetPath)) {
         const relPath = toProjectRelativePath(fact.targetPath, input.cwd);
         if (!mutatedSourceFiles.includes(relPath)) {
@@ -598,6 +615,7 @@ export function evaluateDeliveryReceipt(input: DeliveryReceiptInput): DeliveryRe
         const stack = detectFileTechStack(relPath);
         if (stack !== undefined) {
           lastMutatedOrderByStack.set(stack, order);
+          lastMutatedTsByStack.set(stack, fact.ts);
           const list = mutatedFilesByStack.get(stack);
           if (list === undefined) {
             mutatedFilesByStack.set(stack, [relPath]);
@@ -615,15 +633,18 @@ export function evaluateDeliveryReceipt(input: DeliveryReceiptInput): DeliveryRe
     }
 
     if (fact.kind === 'action_finished') {
-      const started = callMap.get(fact.callId);
+      const startedEntry = callMap.get(fact.callId);
+      const started = startedEntry?.fact;
       lastFinishedIsError = fact.isError;
       if (fact.isError) {
+        lastErrorTs = fact.ts;
         lastErrorOrder = order;
         lastFinishedErrorSummary = firstCleanErrorLine(fact.errorSummary ?? fact.outputSummary);
       } else if (
-        started?.category === 'verify' ||
         started?.category === 'mutate' ||
-        started?.category === 'probe'
+        (startedEntry !== undefined &&
+          (started?.category === 'verify' || started?.category === 'probe') &&
+          isStartedAtOrAfter(startedEntry, lastErrorTs, lastErrorOrder))
       ) {
         lastRecoveryOrder = order;
       }
@@ -632,7 +653,7 @@ export function evaluateDeliveryReceipt(input: DeliveryReceiptInput): DeliveryRe
         started?.category === 'verify' ||
         (started?.category === 'probe' &&
           isVerificationOutputFeature(fact.outputSummary ?? fact.errorSummary));
-      if (!isVerify || started === undefined) {
+      if (!isVerify || started === undefined || startedEntry === undefined) {
         continue;
       }
       const verifyEffectivelyPassed =
@@ -642,32 +663,47 @@ export function evaluateDeliveryReceipt(input: DeliveryReceiptInput): DeliveryRe
           fact.errorSummary ?? fact.outputSummary,
         );
       if (verifyEffectivelyPassed) {
-        lastVerifyPassTs = fact.ts;
-        lastVerifyPassOrder = order;
-        lastVerifyPassSummary = formatVerifyPassSummary(started, fact.outputSummary);
-        mutationsAfterLastPass = [];
-
-        const trimmedCmd = started.command?.trim();
-        if (
-          trimmedCmd !== undefined &&
-          trimmedCmd.length > 0 &&
-          !passedVerifyCommandsAfterLastMutation.includes(trimmedCmd)
-        ) {
-          passedVerifyCommandsAfterLastMutation.push(trimmedCmd);
-        }
-
+        const isFreshAfterAllMutations = isStartedAtOrAfter(
+          startedEntry,
+          lastSourceMutationTs,
+          lastSourceMutationOrder,
+        );
         const cmdStacks = detectVerifyCommandStacks(started.command);
-        if (cmdStacks === 'all') {
-          lastAllVerifyPassOrder = order;
-          verifiedStacksAfterLastMutation = ['all'];
-        } else {
+        if (isFreshAfterAllMutations) {
+          lastVerifyPassTs = fact.ts;
+          lastVerifyPassOrder = order;
+          lastVerifyPassSummary = formatVerifyPassSummary(started, fact.outputSummary);
+          mutationsAfterLastPass = [];
+
+          const trimmedCmd = started.command?.trim();
+          if (
+            trimmedCmd !== undefined &&
+            trimmedCmd.length > 0 &&
+            !passedVerifyCommandsAfterLastMutation.includes(trimmedCmd)
+          ) {
+            passedVerifyCommandsAfterLastMutation.push(trimmedCmd);
+          }
+
+          if (cmdStacks === 'all') {
+            lastAllVerifyPassOrder = order;
+            verifiedStacksAfterLastMutation = ['all'];
+          } else {
+            for (const stack of cmdStacks) {
+              lastVerifyPassOrderByStack.set(stack, order);
+              if (
+                !verifiedStacksAfterLastMutation.includes('all') &&
+                !verifiedStacksAfterLastMutation.includes(stack)
+              ) {
+                verifiedStacksAfterLastMutation.push(stack);
+              }
+            }
+          }
+        } else if (cmdStacks !== 'all') {
           for (const stack of cmdStacks) {
-            lastVerifyPassOrderByStack.set(stack, order);
-            if (
-              !verifiedStacksAfterLastMutation.includes('all') &&
-              !verifiedStacksAfterLastMutation.includes(stack)
-            ) {
-              verifiedStacksAfterLastMutation.push(stack);
+            const stackMutOrder = lastMutatedOrderByStack.get(stack) ?? -1;
+            const stackMutTs = lastMutatedTsByStack.get(stack) ?? 0;
+            if (isStartedAtOrAfter(startedEntry, stackMutTs, stackMutOrder)) {
+              lastVerifyPassOrderByStack.set(stack, order);
             }
           }
         }
@@ -997,19 +1033,27 @@ export function evaluateRuntimeGuardrails(
 
   // Chronological scan for churn_while_failing and unverified_burst
   const facts = sortFactsChronologically(input.facts);
-  const callMap = new Map<string, ActionStartedFact>();
+  const callMap = new Map<string, { readonly fact: ActionStartedFact; readonly order: number }>();
 
   const sinceLastPass = new Map<string, number>();
   let sawVerifyFailSinceLastPass = false;
   let lastFailSnippet: string | undefined;
+  let lastSourceMutationTs = 0;
+  let lastSourceMutationOrder = -1;
 
   let unverifiedBurstFiles: string[] = [];
 
-  for (const fact of facts) {
+  for (let order = 0; order < facts.length; order += 1) {
+    const fact = facts[order];
+    if (fact === undefined) {
+      continue;
+    }
     if (fact.kind === 'action_started') {
-      callMap.set(fact.callId, fact);
+      callMap.set(fact.callId, { fact, order });
       if (fact.category === 'mutate' && fact.targetPath !== undefined && !isExemptDocOrConfigPath(fact.targetPath)) {
         const normPath = toProjectRelativePath(fact.targetPath, input.cwd);
+        lastSourceMutationTs = fact.ts;
+        lastSourceMutationOrder = order;
         sinceLastPass.set(normPath, (sinceLastPass.get(normPath) ?? 0) + 1);
         if (!unverifiedBurstFiles.includes(normPath)) {
           unverifiedBurstFiles.push(normPath);
@@ -1019,11 +1063,19 @@ export function evaluateRuntimeGuardrails(
     }
 
     if (fact.kind === 'action_finished') {
-      const started = callMap.get(fact.callId);
-      if (started?.category !== 'verify') {
+      const startedEntry = callMap.get(fact.callId);
+      if (startedEntry === undefined || startedEntry.fact.category !== 'verify') {
         continue;
       }
-      // Any verify run (pass or fail) resets blind burst editing
+      const isFreshAfterMutations =
+        lastSourceMutationOrder < 0 ||
+        startedEntry.fact.ts > lastSourceMutationTs ||
+        (startedEntry.fact.ts === lastSourceMutationTs &&
+          startedEntry.order >= lastSourceMutationOrder);
+      if (!isFreshAfterMutations) {
+        continue;
+      }
+      // Any fresh verify run (pass or fail) resets blind burst editing
       unverifiedBurstFiles = [];
       if (!fact.isError) {
         sinceLastPass.clear();

@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { basename } from 'node:path';
 
 import type { ProcessProbeResult } from '../../domain/types.js';
@@ -70,6 +71,13 @@ const BUILD_OR_TEST_BINS = new Set([
   'clang++',
   'ld',
   'xcodebuild',
+  'xcodegen',
+  'swift',
+  'codesign',
+  'hdiutil',
+  'make',
+  'cmake',
+  'ninja',
   'tsc',
   'esbuild',
   'vitest',
@@ -87,7 +95,96 @@ const BUILD_OR_TEST_BINS = new Set([
   'sbt',
   'bazel',
   'go',
+  'mcak',
 ]);
+
+const DIRECT_BUILD_TEST_LINT_DEV_BINS = new Set([
+  ...BUILD_OR_TEST_BINS,
+  'gcc',
+  'g++',
+  'meson',
+  'buck2',
+  'ant',
+  'webpack',
+  'vite',
+  'rollup',
+  'parcel',
+  'turbopack',
+  'swc',
+  'babel',
+  'mocha',
+  'ava',
+  'tap',
+  'playwright',
+  'cypress',
+  'unittest',
+  'nosetests',
+  'rspec',
+  'phpunit',
+  'eslint',
+  'oxlint',
+  'biome',
+  'prettier',
+  'stylelint',
+  'tslint',
+  'ruff',
+  'flake8',
+  'pylint',
+  'mypy',
+  'pyright',
+  'rubocop',
+  'golangci-lint',
+  'shellcheck',
+  'hadolint',
+]);
+
+const DISALLOWED_FALLBACK_BINS = new Set([
+  'rm',
+  'rmdir',
+  'mv',
+  'cp',
+  'chmod',
+  'chown',
+  'chgrp',
+  'ln',
+  'dd',
+  'truncate',
+  'git',
+  'gh',
+  'curl',
+  'wget',
+  'ssh',
+  'scp',
+  'sftp',
+  'ftp',
+  'nc',
+  'ncat',
+  'socat',
+  'telnet',
+  'sudo',
+  'su',
+  'doas',
+  'kill',
+  'pkill',
+  'killall',
+  'docker',
+  'podman',
+  'kubectl',
+  'helm',
+  'terraform',
+  'ansible',
+]);
+
+const PACKAGE_MANAGER_BINS = new Set(['npm', 'pnpm', 'yarn', 'bun']);
+const PACKAGE_EXEC_BINS = new Set(['npx', 'pnpx', 'bunx']);
+const BUILD_SCRIPT_NAME_RE =
+  /^(?:build|test|t|tst|lint|typecheck|type[-_]?check|check|dev|serve|preview|watch|compile|verify|format|e2e|unit|integration|ci)(?:$|[:_-])/iu;
+const BUILD_SHELL_SCRIPT_RE =
+  /(?:^|\/)(?:build|test|dev|check|lint|compile|typecheck|verify)(?:[-_][A-Za-z0-9]+)*\.sh$/iu;
+
+const SHELL_SCRIPT_EXEC_RE =
+  /(?:^|\/)(?:bash|sh|zsh|dash)\s+(?:-[A-Za-z]+\s+)*([^\s-][^\s]*\.sh)(?:\s|$)/u;
+const MAX_LSOF_CWD_CANDIDATE_PIDS = 40;
 
 const WAITING_STATE_PREFIX_RE = /^[SITU]/u;
 const PS_LINE_RE = /^\s*(\d+)\s+(\d+)\s+(\d+(?:[.,]\d+)?)\s+(\S+)\s+(.+?)\s*$/u;
@@ -150,10 +247,13 @@ export function parsePsOutput(output: string): PsProcessEntry[] {
   return entries;
 }
 
+const PS_BIN = existsSync('/bin/ps') ? '/bin/ps' : 'ps';
+const LSOF_BIN = existsSync('/usr/sbin/lsof') ? '/usr/sbin/lsof' : 'lsof';
+
 function runPsSnapshot(): Promise<string | undefined> {
   return new Promise<string | undefined>((resolve) => {
     execFile(
-      'ps',
+      PS_BIN,
       ['-axo', 'pid=,ppid=,pcpu=,state=,command='],
       {
         timeout: PS_TIMEOUT_MS,
@@ -402,6 +502,36 @@ function isAttachedRedirection(token: string): boolean {
   return /^(?:\d*>>?|\d*<&|\d*>&|&>>?)\S+/u.test(token);
 }
 
+const GENERIC_PATH_SEGMENTS = new Set([
+  'users',
+  'home',
+  'library',
+  'applications',
+  'system',
+  'private',
+  'volumes',
+  'file:',
+  'http:',
+  'https:',
+]);
+
+function addPathFeatures(
+  rawPath: string,
+  targetPath: Set<string>,
+  targetArg: Set<string>,
+): void {
+  const normalizedPath = rawPath.replace(/\/+$/u, '');
+  if (normalizedPath.length < 4 || normalizedPath === '/dev/null') {
+    return;
+  }
+  targetPath.add(normalizedPath);
+  for (const seg of normalizedPath.split('/')) {
+    if (seg.length >= 4 && !GENERIC_PATH_SEGMENTS.has(seg.toLowerCase())) {
+      targetArg.add(seg);
+    }
+  }
+}
+
 function buildQuerySignature(
   command: string,
   commandKey: string,
@@ -412,29 +542,11 @@ function buildQuerySignature(
   const pathTokens = new Set<string>();
   const argTokens = new Set<string>();
 
-  const keyTokens = commandKey
-    .trim()
-    .split(/\s+/u)
-    .filter((t) => t.length > 0);
   const segments = splitShellSegments(command);
   const fallbackBins: string[] = [];
-
-  const keyBin = keyTokens[0];
-  if (keyBin !== undefined && keyBin.toLowerCase() !== 'shell') {
-    const normalizedKeyBin = normalizeBinName(keyBin);
-    if (normalizedKeyBin.length > 0) {
-      if (SETUP_OR_SINK_BINS.has(normalizedKeyBin)) {
-        fallbackBins.push(normalizedKeyBin);
-      } else {
-        bins.add(normalizedKeyBin);
-      }
-    }
-  }
-  for (const sub of keyTokens.slice(1)) {
-    if (sub.length >= 4 && !sub.startsWith('-')) {
-      argTokens.add(sub);
-    }
-  }
+  const fallbackQuotedTokens = new Set<string>();
+  const fallbackPathTokens = new Set<string>();
+  const fallbackArgTokens = new Set<string>();
 
   for (const segment of segments) {
     if (segment.startsWith('#')) {
@@ -479,41 +591,82 @@ function buildQuerySignature(
     }
 
     const head = cleaned[idx];
+    let isSetupOrSinkSegment = false;
     if (head !== undefined) {
       const bin = normalizeBinName(head.text);
       if (bin.length > 0) {
         if (SETUP_OR_SINK_BINS.has(bin)) {
           fallbackBins.push(bin);
+          isSetupOrSinkSegment = true;
         } else {
           bins.add(bin);
         }
       }
     }
 
-    for (let i = idx; i < cleaned.length; i += 1) {
+    const targetQuoted = isSetupOrSinkSegment ? fallbackQuotedTokens : quotedTokens;
+    const targetPath = isSetupOrSinkSegment ? fallbackPathTokens : pathTokens;
+    const targetArg = isSetupOrSinkSegment ? fallbackArgTokens : argTokens;
+
+    for (let i = idx + 1; i < cleaned.length; i += 1) {
       const tok = cleaned[i]!;
       const text = tok.text.trim();
       if (text.length < 4) {
         continue;
       }
-      if (!tok.quoted && text.startsWith('-')) {
+      if (tok.quoted) {
+        targetQuoted.add(text);
+      }
+      if (text.startsWith('-')) {
+        const eqIdx = text.indexOf('=');
+        if (eqIdx > 0) {
+          const val = text.slice(eqIdx + 1).trim();
+          if (val.includes('/')) {
+            addPathFeatures(val, targetPath, targetArg);
+          } else if (val.length >= 3) {
+            targetArg.add(text);
+          }
+        } else if (!tok.quoted && text.startsWith('--') && text.length >= 6) {
+          targetArg.add(text);
+        }
         continue;
       }
-      if (tok.quoted) {
-        quotedTokens.add(text);
-      }
       if (text.includes('/')) {
-        const normalizedPath = text.replace(/\/+$/u, '');
-        if (normalizedPath.length >= 4 && normalizedPath !== '/dev/null') {
-          pathTokens.add(normalizedPath);
-          for (const seg of normalizedPath.split('/')) {
-            if (seg.length >= 4) {
-              argTokens.add(seg);
-            }
-          }
+        addPathFeatures(text, targetPath, targetArg);
+      } else {
+        targetArg.add(text);
+      }
+    }
+  }
+
+  const normalizedFullKey = commandKey.trim().toLowerCase();
+  if (
+    normalizedFullKey.length > 0 &&
+    normalizedFullKey !== 'shell' &&
+    !bins.has(normalizedFullKey) &&
+    !fallbackBins.includes(normalizedFullKey)
+  ) {
+    const keyTokens = commandKey
+      .trim()
+      .split(/\s+/u)
+      .filter((t) => t.length > 0);
+    let keyBinIsSetupOrSink = false;
+    const keyBin = keyTokens[0];
+    if (keyBin !== undefined) {
+      const normalizedKeyBin = normalizeBinName(keyBin);
+      if (normalizedKeyBin.length > 0) {
+        if (SETUP_OR_SINK_BINS.has(normalizedKeyBin)) {
+          fallbackBins.push(normalizedKeyBin);
+          keyBinIsSetupOrSink = true;
+        } else {
+          bins.add(normalizedKeyBin);
         }
-      } else if (i > idx || tok.quoted) {
-        argTokens.add(text);
+      }
+    }
+    const keyTargetArgs = keyBinIsSetupOrSink ? fallbackArgTokens : argTokens;
+    for (const sub of keyTokens.slice(1)) {
+      if (sub.length >= 4 && !sub.startsWith('-')) {
+        keyTargetArgs.add(sub);
       }
     }
   }
@@ -521,6 +674,15 @@ function buildQuerySignature(
   if (bins.size === 0) {
     for (const fb of fallbackBins) {
       bins.add(fb);
+    }
+    for (const fq of fallbackQuotedTokens) {
+      quotedTokens.add(fq);
+    }
+    for (const fp of fallbackPathTokens) {
+      pathTokens.add(fp);
+    }
+    for (const fa of fallbackArgTokens) {
+      argTokens.add(fa);
     }
   }
 
@@ -572,6 +734,7 @@ function scoreProcessEntry(
       !entry.command.slice(0, macOsMarkerIdx).includes(' /') &&
       !entry.command.slice(0, macOsMarkerIdx).includes(' -'));
 
+  let macOsAppBinMatch = false;
   if (isMacOsAppProcess && entryBin !== 'python' && entryBin !== 'python3') {
     const afterMacOs =
       macOsMarkerIdx >= 0
@@ -585,6 +748,7 @@ function scoreProcessEntry(
     if (!directlyMatchesSigBin) {
       return undefined;
     }
+    macOsAppBinMatch = true;
   }
 
   let score = 0;
@@ -596,7 +760,7 @@ function scoreProcessEntry(
   const javaDerivedBin =
     entryBin === 'java' ? detectJavaBuildOrTestBin(lowerCommand) : undefined;
 
-  if (sig.bins.some((b) => binsMatch(entryBin, b))) {
+  if (sig.bins.some((b) => binsMatch(entryBin, b)) || macOsAppBinMatch) {
     score += 60;
     directBinMatch = true;
     matchedBin = true;
@@ -656,7 +820,7 @@ function scoreProcessEntry(
     sig.quotedTokens.length > 0 || sig.pathTokens.length > 0 || sig.argTokens.length > 0;
   const matchedCwd = sig.cwd !== undefined && entry.command.includes(sig.cwd);
   if (
-    SHELL_OR_RUNNER_BINS.has(entryBin) &&
+    (SHELL_OR_RUNNER_BINS.has(entryBin) || isMacOsAppProcess) &&
     hasDistinguishingArgs &&
     !matchedHighToken &&
     !matchedArgToken &&
@@ -774,13 +938,25 @@ function detectBuildOrTestBin(command: string): string | undefined {
   if (execBin === 'java') {
     return detectJavaBuildOrTestBin(command.toLowerCase());
   }
-  if (execBin === 'node' || execBin === 'python' || execBin === 'python3' || execBin === 'tsx') {
+  if (
+    execBin === 'node' ||
+    execBin === 'python' ||
+    execBin === 'python3' ||
+    execBin === 'tsx' ||
+    execBin === 'sh' ||
+    execBin === 'bash' ||
+    execBin === 'zsh' ||
+    execBin === 'dash'
+  ) {
     for (let i = 1; i < Math.min(tokens.length, 4); i += 1) {
       const tok = tokens[i]!;
+      if (tok === '-c' || tok === '-lc') {
+        break;
+      }
       if (tok.startsWith('-')) {
         continue;
       }
-      const scriptBin = normalizeBinName(tok).replace(/\.(?:m?js|cjs|py)$/u, '');
+      const scriptBin = normalizeBinName(tok).replace(/\.(?:sh|m?js|cjs|py)$/u, '');
       if (BUILD_OR_TEST_BINS.has(scriptBin)) {
         return scriptBin;
       }
@@ -862,7 +1038,370 @@ function evaluateSubtree(
     };
   }
 
-  return { verdict: 'not_found' };
+  return {
+    verdict: 'running',
+    pid: hottest.pid,
+    cpuPercent: hottest.cpuPercent,
+    state: hottest.state,
+    detail: `运行中 · CPU ${hottest.cpuPercent.toFixed(1)}% · pid ${hottest.pid} (${formatProcessBin(hottest.command)})`,
+  };
+}
+
+function isShellScriptExecution(command: string): boolean {
+  return SHELL_SCRIPT_EXEC_RE.test(command.trim());
+}
+
+function normalizePosixDir(dir: string): string {
+  const trimmed = dir.trim().replace(/\/+$/u, '');
+  return trimmed.length === 0 ? '/' : trimmed;
+}
+
+function cwdMatchesWorkspace(processCwd: string, workspaceCwd: string): boolean {
+  const procNorm = normalizePosixDir(processCwd);
+  const wsNorm = normalizePosixDir(workspaceCwd);
+  if (wsNorm.length < 6) {
+    return false;
+  }
+  return procNorm === wsNorm || procNorm.startsWith(`${wsNorm}/`);
+}
+
+/**
+ * Pure parser for `lsof -a -d cwd -Fn -p <pids>` output.
+ */
+export function parseLsofCwdOutput(output: string): ReadonlyMap<number, string> {
+  const map = new Map<number, string>();
+  let currentPid: number | undefined;
+  for (const rawLine of output.split(/\r?\n/u)) {
+    if (rawLine.length < 2) {
+      continue;
+    }
+    const prefix = rawLine[0];
+    const value = rawLine.slice(1).trim();
+    if (prefix === 'p') {
+      const parsed = Number.parseInt(value, 10);
+      currentPid = Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+    } else if (prefix === 'n' && currentPid !== undefined && value.startsWith('/')) {
+      map.set(currentPid, value);
+    }
+  }
+  return map;
+}
+
+function collectWorkspaceFallbackCandidatePids(entries: readonly PsProcessEntry[]): number[] {
+  const candidates: PsProcessEntry[] = [];
+  for (const entry of entries) {
+    if (entry.pid === process.pid || isSelfPsProcess(entry)) {
+      continue;
+    }
+    if (detectBuildOrTestBin(entry.command) !== undefined || isShellScriptExecution(entry.command)) {
+      candidates.push(entry);
+    }
+  }
+  candidates.sort((a, b) => b.cpuPercent - a.cpuPercent || b.pid - a.pid);
+  return candidates.slice(0, MAX_LSOF_CWD_CANDIDATE_PIDS).map((entry) => entry.pid);
+}
+
+function resolveProcessCwds(pids: readonly number[]): Promise<ReadonlyMap<number, string>> {
+  if (pids.length === 0) {
+    return Promise.resolve(new Map());
+  }
+  return new Promise((resolve) => {
+    execFile(
+      LSOF_BIN,
+      ['-a', '-d', 'cwd', '-Fn', '-p', pids.join(',')],
+      {
+        timeout: PS_TIMEOUT_MS,
+        maxBuffer: PS_MAX_BUFFER_BYTES,
+      },
+      (error, stdout) => {
+        if (error !== null && (!stdout || stdout.trim().length === 0)) {
+          resolve(new Map());
+          return;
+        }
+        resolve(parseLsofCwdOutput(stdout));
+      },
+    );
+  });
+}
+
+function isBuildScriptToken(token: string): boolean {
+  return BUILD_SCRIPT_NAME_RE.test(token.trim());
+}
+
+function isBuildSegmentTokens(tokens: readonly string[], depth = 0): boolean {
+  let idx = 0;
+  while (idx < tokens.length) {
+    const raw = tokens[idx]!;
+    if (isEnvAssignment(raw)) {
+      idx += 1;
+      continue;
+    }
+    const lower = normalizeBinName(raw);
+    if (lower === 'sudo') {
+      return false;
+    }
+    if (WRAPPER_BINS.has(lower)) {
+      idx += 1;
+      while (idx < tokens.length && tokens[idx]!.startsWith('-')) {
+        idx += 1;
+      }
+      if ((lower === 'timeout' || lower === 'gtimeout') && idx < tokens.length) {
+        if (/^\d+(?:\.\d+)?[smhd]?$/iu.test(tokens[idx]!)) {
+          idx += 1;
+        }
+      }
+      continue;
+    }
+    break;
+  }
+
+  const headRaw = tokens[idx];
+  if (headRaw === undefined) {
+    return false;
+  }
+  const head = normalizeBinName(headRaw);
+  const rest = tokens.slice(idx + 1);
+  if (DISALLOWED_FALLBACK_BINS.has(head)) {
+    return false;
+  }
+
+  if (head === 'swift') {
+    const sub = rest.find((tok) => !tok.startsWith('-'))?.toLowerCase();
+    return sub === 'build' || sub === 'test' || sub === 'package';
+  }
+  if (head === 'cargo') {
+    const sub = rest.find((tok) => !tok.startsWith('-'))?.toLowerCase();
+    return (
+      sub === 'build' ||
+      sub === 'test' ||
+      sub === 'check' ||
+      sub === 'clippy' ||
+      sub === 'fmt' ||
+      sub === 'doc' ||
+      sub === 'bench'
+    );
+  }
+  if (head === 'go') {
+    const sub = rest.find((tok) => !tok.startsWith('-'))?.toLowerCase();
+    return sub === 'test' || sub === 'build' || sub === 'vet' || sub === 'generate' || sub === 'fmt';
+  }
+  if (DIRECT_BUILD_TEST_LINT_DEV_BINS.has(head)) {
+    return true;
+  }
+  if (head === 'mcak') {
+    const sub = rest.find((tok) => !tok.startsWith('-'))?.toLowerCase();
+    return sub === 'dev' || sub === 'build' || sub === 'test' || sub === 'release';
+  }
+  if (head === 'next' || head === 'nuxt' || head === 'astro' || head === 'remix' || head === 'svelte-kit') {
+    const sub = rest.find((tok) => !tok.startsWith('-'))?.toLowerCase();
+    return (
+      sub === undefined ||
+      sub === 'build' ||
+      sub === 'dev' ||
+      sub === 'lint' ||
+      sub === 'typecheck' ||
+      sub === 'check' ||
+      sub === 'start' ||
+      sub === 'preview'
+    );
+  }
+  if (head === 'dotnet') {
+    const sub = rest.find((tok) => !tok.startsWith('-'))?.toLowerCase();
+    return sub === 'build' || sub === 'test' || sub === 'publish' || sub === 'pack' || sub === 'format';
+  }
+  if (head === 'mix') {
+    const sub = rest.find((tok) => !tok.startsWith('-'))?.toLowerCase();
+    return sub === 'compile' || sub === 'test' || sub === 'format' || sub === 'credo' || sub === 'dialyzer';
+  }
+  if (isPythonBin(head)) {
+    const mIdx = rest.indexOf('-m');
+    if (mIdx >= 0 && mIdx + 1 < rest.length) {
+      const mod = normalizeBinName(rest[mIdx + 1]!);
+      return (
+        mod === 'pytest' ||
+        mod === 'unittest' ||
+        mod === 'mypy' ||
+        mod === 'ruff' ||
+        mod === 'flake8' ||
+        mod === 'pylint' ||
+        mod === 'black' ||
+        mod === 'compileall' ||
+        mod === 'py_compile'
+      );
+    }
+    return false;
+  }
+  if (PACKAGE_EXEC_BINS.has(head)) {
+    const execArgs = rest.filter((tok) => !tok.startsWith('-'));
+    return execArgs.length > 0 && isBuildSegmentTokens(execArgs, depth + 1);
+  }
+  if (PACKAGE_MANAGER_BINS.has(head)) {
+    const nonFlagIdx = rest.findIndex((tok) => !tok.startsWith('-'));
+    if (nonFlagIdx < 0) {
+      return false;
+    }
+    const sub = rest[nonFlagIdx]!.toLowerCase();
+    if (sub === 'exec' || sub === 'dlx') {
+      return isBuildSegmentTokens(rest.slice(nonFlagIdx + 1), depth + 1);
+    }
+    if (sub === 'run' || sub === 'run-script') {
+      const script = rest.slice(nonFlagIdx + 1).find((tok) => !tok.startsWith('-'));
+      return script !== undefined && isBuildScriptToken(script);
+    }
+    return isBuildScriptToken(sub);
+  }
+  if (head === 'node' || head === 'tsx' || head === 'ts-node') {
+    const script = rest.find((tok) => !tok.startsWith('-'));
+    if (script === undefined) {
+      return false;
+    }
+    const base = normalizeBinName(script).replace(/\.(?:m?js|cjs|ts|mts)$/u, '');
+    return DIRECT_BUILD_TEST_LINT_DEV_BINS.has(base);
+  }
+  if (head === 'sh' || head === 'bash' || head === 'zsh' || head === 'dash') {
+    if (depth === 0) {
+      const cIdx = rest.findIndex((tok) => tok === '-c' || tok === '-lc');
+      if (cIdx >= 0 && cIdx + 1 < rest.length) {
+        return isWorkspaceBuildFallbackAllowed(rest[cIdx + 1]!, '', depth + 1);
+      }
+    }
+    const script = rest.find((tok) => !tok.startsWith('-'));
+    return script !== undefined && BUILD_SHELL_SCRIPT_RE.test(script);
+  }
+  return false;
+}
+
+function segmentContainsDisallowedBin(tokens: readonly string[]): boolean {
+  for (const raw of tokens) {
+    if (isEnvAssignment(raw)) continue;
+    const bin = normalizeBinName(raw);
+    if (DISALLOWED_FALLBACK_BINS.has(bin)) {
+      return true;
+    }
+    if (!WRAPPER_BINS.has(bin) && !SETUP_OR_SINK_BINS.has(bin)) {
+      return false;
+    }
+  }
+  return false;
+}
+
+/**
+ * Only permit workspace-wide active build fallback when the pending command itself
+ * is a build/test/lint/typecheck/dev-server command (and contains no file-mutation,
+ * git, network, or privileged segments).
+ */
+export function isWorkspaceBuildFallbackAllowed(
+  command: string,
+  commandKey = '',
+  depth = 0,
+): boolean {
+  if (depth > 1) {
+    return false;
+  }
+  const source = command.trim().length > 0 ? command : commandKey;
+  const segments = splitShellSegments(source);
+  if (segments.length === 0) {
+    return false;
+  }
+
+  let hasBuildSegment = false;
+  for (const segment of segments) {
+    if (segment.startsWith('#')) {
+      continue;
+    }
+    const rawTokens = tokenizePreservingQuotes(segment);
+    const tokens: string[] = [];
+    for (let i = 0; i < rawTokens.length; i += 1) {
+      const tok = rawTokens[i]!;
+      if (!tok.quoted && isRedirectionOperator(tok.text)) {
+        i += 1;
+        continue;
+      }
+      if (!tok.quoted && isAttachedRedirection(tok.text)) {
+        continue;
+      }
+      tokens.push(tok.text);
+    }
+    if (tokens.length === 0) {
+      continue;
+    }
+    if (segmentContainsDisallowedBin(tokens)) {
+      return false;
+    }
+    if (isBuildSegmentTokens(tokens, depth)) {
+      hasBuildSegment = true;
+      continue;
+    }
+    const firstNonEnv = tokens.find((t) => !isEnvAssignment(t));
+    if (firstNonEnv !== undefined && SETUP_OR_SINK_BINS.has(normalizeBinName(firstNonEnv))) {
+      continue;
+    }
+    return false;
+  }
+
+  return hasBuildSegment;
+}
+
+const TEST_FILE_SPEC_RE = /\b[^\s'"]+\.(?:test|spec)\.[a-z0-9]+\b/giu;
+
+function extractConcreteTestFileTokens(text: string): string[] {
+  const matches = text.match(TEST_FILE_SPEC_RE) ?? [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of matches) {
+    const base = raw.split('/').pop()?.toLowerCase() ?? raw.toLowerCase();
+    if (base.length >= 6 && !seen.has(base)) {
+      seen.add(base);
+      out.push(base);
+    }
+  }
+  return out;
+}
+
+function findWorkspaceActiveBuildFallback(
+  entries: readonly PsProcessEntry[],
+  cwd: string | undefined,
+  cwdByPid?: ReadonlyMap<number, string>,
+  queryCommand = '',
+): PsProcessEntry | undefined {
+  if (cwd === undefined || cwd.length < 6) {
+    return undefined;
+  }
+  const queryTestFiles = extractConcreteTestFileTokens(queryCommand);
+  let best: PsProcessEntry | undefined;
+  for (const entry of entries) {
+    if (entry.pid === process.pid || isSelfPsProcess(entry)) {
+      continue;
+    }
+    const isBuildBin = detectBuildOrTestBin(entry.command) !== undefined;
+    const isScript = !isBuildBin && isShellScriptExecution(entry.command);
+    if (!isBuildBin && !isScript) {
+      continue;
+    }
+    if (queryTestFiles.length > 0) {
+      const candidateTestFiles = extractConcreteTestFileTokens(entry.command);
+      if (
+        candidateTestFiles.length > 0 &&
+        !queryTestFiles.some((file) => candidateTestFiles.includes(file))
+      ) {
+        continue;
+      }
+    }
+    const matchedByArgv = isBuildBin && entry.command.includes(cwd);
+    const procCwd = cwdByPid?.get(entry.pid);
+    const matchedByOsCwd = procCwd !== undefined && cwdMatchesWorkspace(procCwd, cwd);
+    if (!matchedByArgv && !matchedByOsCwd) {
+      continue;
+    }
+    if (
+      best === undefined ||
+      entry.cpuPercent > best.cpuPercent ||
+      (entry.cpuPercent === best.cpuPercent && entry.pid > best.pid)
+    ) {
+      best = entry;
+    }
+  }
+  return best;
 }
 
 export function probeEntriesForCommand(
@@ -871,6 +1410,7 @@ export function probeEntriesForCommand(
     readonly command: string;
     readonly commandKey: string;
     readonly cwd?: string;
+    readonly cwdByPid?: ReadonlyMap<number, string>;
   },
 ): ProcessProbeResult {
   const command = typeof input.command === 'string' ? input.command : '';
@@ -890,7 +1430,11 @@ export function probeEntriesForCommand(
   ) {
     return { verdict: 'not_found' };
   }
-  const matched = findBestMatch(entries, signature);
+  const matched =
+    findBestMatch(entries, signature) ??
+    (isWorkspaceBuildFallbackAllowed(command, commandKey)
+      ? findWorkspaceActiveBuildFallback(entries, signature.cwd, input.cwdByPid, command)
+      : undefined);
   if (matched === undefined) {
     return { verdict: 'not_found' };
   }
@@ -922,7 +1466,30 @@ export class MacOsProcessProbeAdapter implements ProcessProbePort {
       }
 
       const entries = parsePsOutput(rawPs);
-      return probeEntriesForCommand(entries, input);
+      const initial = probeEntriesForCommand(entries, input);
+      if (initial.verdict !== 'not_found') {
+        return initial;
+      }
+
+      const trimmedCwd = typeof input.cwd === 'string' ? input.cwd.trim() : '';
+      if (trimmedCwd.length < 6 || !isWorkspaceBuildFallbackAllowed(command, commandKey)) {
+        return initial;
+      }
+
+      const candidatePids = collectWorkspaceFallbackCandidatePids(entries);
+      if (candidatePids.length === 0) {
+        return initial;
+      }
+
+      const cwdByPid = await resolveProcessCwds(candidatePids);
+      if (cwdByPid.size === 0) {
+        return initial;
+      }
+
+      return probeEntriesForCommand(entries, {
+        ...input,
+        cwdByPid,
+      });
     } catch {
       return { verdict: 'not_found' };
     }

@@ -68,6 +68,9 @@ interface PendingTokenUsage {
   readonly outputTokens?: number;
   readonly totalTokens?: number;
   readonly reasoningTokens?: number;
+  readonly uncachedInputTokens?: number;
+  readonly cacheReadTokens?: number;
+  readonly modelContextWindow?: number;
 }
 
 function asObject(value: unknown): JsonObject | undefined {
@@ -201,6 +204,21 @@ function extractContentText(content: unknown): string {
     }
   }
   return chunks.join('\n');
+}
+
+function countCodexImageBlocks(content: unknown): number {
+  const arr = asArray(content);
+  if (arr === undefined) return 0;
+  let count = 0;
+  for (const item of arr) {
+    const obj = asObject(item);
+    if (obj === undefined) continue;
+    const type = asString(obj['type']);
+    if (type === 'input_image' || type === 'image') {
+      count += 1;
+    }
+  }
+  return count;
 }
 
 function extractParentFromMetaPayload(payload: JsonObject): string | undefined {
@@ -512,6 +530,15 @@ export class CodexRolloutParser {
             : {}),
           ...(usage.outputTokens !== undefined ? { outputTokens: usage.outputTokens } : {}),
           ...(usage.totalTokens !== undefined ? { totalTokens: usage.totalTokens } : {}),
+          ...(usage.uncachedInputTokens !== undefined
+            ? { uncachedInputTokens: usage.uncachedInputTokens }
+            : {}),
+          ...(usage.cacheReadTokens !== undefined
+            ? { cacheReadTokens: usage.cacheReadTokens }
+            : {}),
+          ...(usage.modelContextWindow !== undefined
+            ? { modelContextWindow: usage.modelContextWindow }
+            : {}),
         };
         events[i] = updated;
         return true;
@@ -624,7 +651,12 @@ export class CodexRolloutParser {
           const rawMsg =
             asString(payload['message']) ?? extractContentText(payload['content']);
           const cleaned = cleanCodexUserText(rawMsg);
-          if (cleaned.length === 0) continue;
+          const contentImages = countCodexImageBlocks(payload['content']);
+          const arrayImages =
+            (asArray(payload['images'])?.length ?? 0) +
+            (asArray(payload['local_images'])?.length ?? 0);
+          const imageCount = contentImages > 0 ? contentImages : arrayImages;
+          if (cleaned.length === 0 && imageCount === 0) continue;
 
           ensureMetaBeforeFact(ts);
           this.seenEventUserMsgs += 1;
@@ -635,7 +667,8 @@ export class CodexRolloutParser {
             id: this.uniqueId(`${this.sessionId}:l${lineNo}:prompt`),
             parentId: this.previousFactId,
             ts,
-            text: cleaned,
+            text: cleaned.length > 0 ? cleaned : '[图片]',
+            ...(imageCount > 0 ? { imageCount } : {}),
           };
           pushFact(prompt);
           continue;
@@ -664,20 +697,41 @@ export class CodexRolloutParser {
         if (pType === 'token_count') {
           const info = asObject(payload['info']);
           const lastUsage = asObject(info?.['last_token_usage']);
+          const rawWindow = asNumber(info?.['model_context_window']);
+          const modelContextWindow =
+            rawWindow !== undefined && Number.isInteger(rawWindow) && rawWindow > 0
+              ? rawWindow
+              : undefined;
           if (lastUsage !== undefined) {
             const outputTokens = asNumber(lastUsage['output_tokens']);
             const reasoningTokens = asNumber(lastUsage['reasoning_output_tokens']);
+            const inputTokens = asNumber(lastUsage['input_tokens']);
+            const cachedInputTokens = asNumber(lastUsage['cached_input_tokens']);
             let totalTokens = asNumber(lastUsage['total_tokens']);
             if (totalTokens === undefined) {
-              const inputTokens = asNumber(lastUsage['input_tokens']);
               if (inputTokens !== undefined || outputTokens !== undefined) {
                 totalTokens = (inputTokens ?? 0) + (outputTokens ?? 0);
               }
+            }
+            let cacheReadTokens: number | undefined;
+            let uncachedInputTokens: number | undefined;
+            if (inputTokens !== undefined) {
+              const nonNegInput = Math.max(0, Math.round(inputTokens));
+              const rawCached =
+                cachedInputTokens !== undefined ? Math.max(0, Math.round(cachedInputTokens)) : 0;
+              cacheReadTokens = Math.min(rawCached, nonNegInput);
+              uncachedInputTokens = Math.max(0, nonNegInput - cacheReadTokens);
+            } else if (cachedInputTokens !== undefined) {
+              cacheReadTokens = Math.max(0, Math.round(cachedInputTokens));
+              uncachedInputTokens = 0;
             }
             const usage: PendingTokenUsage = {
               ...(outputTokens !== undefined ? { outputTokens } : {}),
               ...(totalTokens !== undefined ? { totalTokens } : {}),
               ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+              ...(uncachedInputTokens !== undefined ? { uncachedInputTokens } : {}),
+              ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+              ...(modelContextWindow !== undefined ? { modelContextWindow } : {}),
             };
             if (!attachTokensToLatestNote(usage)) {
               this.pendingTokenUsage = usage;
@@ -796,9 +850,29 @@ export class CodexRolloutParser {
 
           const text = extractContentText(payload['content']);
           if (role === 'user') {
-            if (this.seenEventUserMsgs > 0) continue;
+            const imageCount = countCodexImageBlocks(payload['content']);
+            if (this.seenEventUserMsgs > 0) {
+              if (imageCount > 0) {
+                for (let i = events.length - 1; i >= 0; i -= 1) {
+                  const candidate = events[i];
+                  if (candidate?.kind === 'user_prompt') {
+                    if (candidate.imageCount === undefined) {
+                      events[i] = { ...candidate, imageCount };
+                    }
+                    break;
+                  }
+                  if (
+                    candidate?.kind === 'assistant_note' ||
+                    candidate?.kind === 'action_started'
+                  ) {
+                    break;
+                  }
+                }
+              }
+              continue;
+            }
             const cleaned = cleanCodexUserText(text);
-            if (cleaned.length === 0) continue;
+            if (cleaned.length === 0 && imageCount === 0) continue;
             ensureMetaBeforeFact(ts);
             this.resetTurnCounters();
             const prompt: UserPromptFact = {
@@ -806,7 +880,8 @@ export class CodexRolloutParser {
               id: this.uniqueId(`${this.sessionId}:l${lineNo}:prompt`),
               parentId: this.previousFactId,
               ts,
-              text: cleaned,
+              text: cleaned.length > 0 ? cleaned : '[图片]',
+              ...(imageCount > 0 ? { imageCount } : {}),
             };
             pushFact(prompt);
             continue;
@@ -1069,6 +1144,15 @@ export class CodexRolloutParser {
       ...(toolCallCount > 0 ? { toolCallCount } : {}),
       ...(usage?.outputTokens !== undefined ? { outputTokens: usage.outputTokens } : {}),
       ...(usage?.totalTokens !== undefined ? { totalTokens: usage.totalTokens } : {}),
+      ...(usage?.uncachedInputTokens !== undefined
+        ? { uncachedInputTokens: usage.uncachedInputTokens }
+        : {}),
+      ...(usage?.cacheReadTokens !== undefined
+        ? { cacheReadTokens: usage.cacheReadTokens }
+        : {}),
+      ...(usage?.modelContextWindow !== undefined
+        ? { modelContextWindow: usage.modelContextWindow }
+        : {}),
     };
   }
 

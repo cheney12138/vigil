@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 
 extension Notification.Name {
     static let vigilOpenExperienceWorkshop = Notification.Name("vigil.openExperienceWorkshop")
@@ -18,6 +19,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var statusMenu: NSMenu?
     private var openExperienceWorkshopObserver: NSObjectProtocol?
+    private var sigtermSource: DispatchSourceSignal?
+    private var isHandlingSigterm = false
     /// 菜单项引用，用于每次打开菜单时按实时状态刷新文案。
     private var statusHealthItem: NSMenuItem?
     private var clearCompletedItem: NSMenuItem?
@@ -42,26 +45,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         setUpMainMenu()
         setUpStatusItem()
+        VigilUpdater.shared.startIfNeeded()
         store.onWindowPreferencesChanged = { [weak self] in
             MainActor.assumeIsolated {
                 self?.panelController.refreshWindowPreferences()
             }
         }
         VigilSoundManager.shared.startMonitoring()
-        let hotKeys = GlobalHotKeyManager.shared
-        hotKeys.onAction = { [weak self] action in
-            MainActor.assumeIsolated {
-                self?.store.handleHotKeyAction(action)
-            }
-        }
-        let hotKeysEnabled = VigilHotKeyDefaults.isEnabled()
-        if hotKeys.isEnabled != hotKeysEnabled {
-            hotKeys.isEnabled = hotKeysEnabled
-        } else if hotKeysEnabled {
-            hotKeys.registerCurrentBindings()
-        }
         panelController.show()
         store.start()
+        installSigtermHandler()
+
+        PermissionDragOverlay.shared.startMonitoringSystemSettings { [weak self] in
+            self?.store.showToast("Vigil 辅助功能权限已开启")
+        }
 
         openExperienceWorkshopObserver = NotificationCenter.default.addObserver(
             forName: .vigilOpenExperienceWorkshop,
@@ -70,7 +67,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.settingsWindowController.show(
-                    tab: .labs,
+                    tab: .assets,
                     workshopSubtab: .experience
                 )
             }
@@ -78,12 +75,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        sigtermSource?.cancel()
+        sigtermSource = nil
+        PermissionDragOverlay.shared.stopMonitoring()
         if let openExperienceWorkshopObserver {
             NotificationCenter.default.removeObserver(openExperienceWorkshopObserver)
             self.openExperienceWorkshopObserver = nil
         }
         AppTraceRecorder.shared.record("app_terminate")
-        GlobalHotKeyManager.shared.unregisterAll()
         VigilSoundManager.shared.stopMonitoring()
         store.stop()
         panelController.hide()
@@ -91,6 +90,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    func installSigtermHandler(
+        onTerminate: @escaping @MainActor @Sendable () -> Void = { NSApp.terminate(nil) }
+    ) {
+        sigtermSource?.cancel()
+        sigtermSource = nil
+        isHandlingSigterm = false
+
+        signal(SIGTERM, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        source.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, !self.isHandlingSigterm else { return }
+                self.isHandlingSigterm = true
+                self.sigtermSource?.cancel()
+                self.sigtermSource = nil
+                onTerminate()
+            }
+        }
+        sigtermSource = source
+        source.resume()
+    }
+
+    func cancelSigtermHandlerForTesting() {
+        sigtermSource?.cancel()
+        sigtermSource = nil
+        isHandlingSigterm = false
     }
 
     // MARK: Main Menu
@@ -109,6 +136,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         settingsMenuItem.target = self
         appMenu.addItem(settingsMenuItem)
+        let checkForUpdatesMenuItem = NSMenuItem(
+            title: "检查更新…",
+            action: #selector(checkForUpdatesAction(_:)),
+            keyEquivalent: ""
+        )
+        checkForUpdatesMenuItem.target = self
+        appMenu.addItem(checkForUpdatesMenuItem)
         appMenu.addItem(.separator())
         let quitMenuItem = NSMenuItem(
             title: "退出 Vigil",
@@ -212,6 +246,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settingsItem.target = self
         settingsItem.image = Self.makeMenuSymbol("gearshape")
         menu.addItem(settingsItem)
+
+        let checkForUpdatesItem = NSMenuItem(
+            title: "检查更新…",
+            action: #selector(checkForUpdatesAction(_:)),
+            keyEquivalent: ""
+        )
+        checkForUpdatesItem.target = self
+        checkForUpdatesItem.image = Self.makeMenuSymbol("arrow.down.circle")
+        menu.addItem(checkForUpdatesItem)
 
         menu.addItem(.separator())
 
@@ -507,6 +550,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func openSettingsAction(_ sender: Any?) {
         settingsWindowController.showWindow()
+    }
+
+    @objc private func checkForUpdatesAction(_ sender: Any?) {
+        VigilUpdater.shared.checkForUpdates()
     }
 
     @objc private func closeWindowAction(_ sender: Any?) {

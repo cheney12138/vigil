@@ -15,6 +15,7 @@ import type {
   InteractionRequest,
   InteractionResponse,
   IpcServerMessage,
+  LiveCorrectionEventInput,
 } from '../../ports/index.js';
 import type { ForegroundDeferralDecision } from './foreground-deferral.js';
 import { collapse, nonEmpty, type SessionRecord } from './session-helpers.js';
@@ -80,9 +81,19 @@ interface PendingInteractionEntry {
   timer?: ReturnType<typeof setTimeout>;
   /** 该请求临时把哪个会话置成了 `waiting_user`（处理完要恢复现场）。 */
   readonly sessionKey?: string;
-  readonly previousLiveState?: LifecycleState;
-  readonly previousWaitingPrompt?: string;
-  readonly previousIsActive?: boolean;
+  previousLiveState?: LifecycleState;
+  previousWaitingPrompt?: string;
+  previousIsActive?: boolean;
+}
+
+interface InFlightDeferralEntry {
+  readonly token: symbol;
+  readonly sessionId: string;
+  readonly agentId?: string;
+  readonly toolUseId?: string;
+  readonly toolName?: string;
+  readonly kind: InteractionRequest['kind'];
+  cancelledReason?: string;
 }
 
 /** 交互请求转成一句话「在等什么」，既是 headline 也是 waitingPrompt。 */
@@ -123,9 +134,11 @@ export interface InteractionBrokerOptions {
     snapshot: ApprovalAuditSnapshot,
     lastRuleNotice?: string,
   ) => void;
+  readonly onLiveCorrection?: (input: LiveCorrectionEventInput) => void;
   readonly getActivePeerMutations?: (
     request: InteractionRequest,
   ) => readonly ActivePeerMutation[];
+  readonly hasActiveWaveCheckpoint?: (cwd: string) => boolean;
 }
 
 /**
@@ -135,6 +148,7 @@ export interface InteractionBrokerOptions {
  */
 export class InteractionBroker {
   private readonly pendingInteractions = new Map<string, PendingInteractionEntry>();
+  private readonly inFlightDeferrals = new Map<string, InFlightDeferralEntry>();
   /** sessionId → (ruleKey → 结构化始终允许规则)。 */
   private readonly sessionAlwaysAllowed = new Map<string, Map<string, SessionAlwaysAllowEntry>>();
   private readonly auditRecords: ApprovalAuditRecord[] = [];
@@ -311,9 +325,20 @@ export class InteractionBroker {
    */
   async handleRequest(
     request: InteractionRequest,
-    context: { readonly hasSubscribers: boolean },
+    context: {
+      readonly hasSubscribers: boolean;
+      readonly isRequesterAlive?: () => boolean;
+    },
   ): Promise<InteractionResponse> {
+    const isRequesterAlive = context.isRequesterAlive;
     const enriched = this.enrichRequestWithBrief(request);
+    if (isRequesterAlive !== undefined && !isRequesterAlive()) {
+      return {
+        requestId: enriched.requestId,
+        action: 'fallback_native',
+        reason: 'requester_disconnected',
+      };
+    }
     const matchedRule = this.matchesSessionAlwaysAllowed(enriched);
     if (matchedRule !== undefined) {
       this.options.log(
@@ -338,11 +363,47 @@ export class InteractionBroker {
       };
     }
     if (this.options.shouldDeferToForeground !== undefined) {
+      const previousDeferral = this.inFlightDeferrals.get(enriched.requestId);
+      if (previousDeferral !== undefined && previousDeferral.cancelledReason === undefined) {
+        previousDeferral.cancelledReason = 'superseded';
+      }
+      const token = Symbol(enriched.requestId);
+      const deferralEntry: InFlightDeferralEntry = {
+        token,
+        sessionId: enriched.sessionId,
+        ...(nonEmpty(enriched.agentId) === undefined ? {} : { agentId: nonEmpty(enriched.agentId) }),
+        ...(nonEmpty(enriched.toolUseId) === undefined
+          ? {}
+          : { toolUseId: nonEmpty(enriched.toolUseId) }),
+        ...(nonEmpty(enriched.toolName) === undefined
+          ? {}
+          : { toolName: nonEmpty(enriched.toolName) }),
+        kind: enriched.kind,
+      };
+      this.inFlightDeferrals.set(enriched.requestId, deferralEntry);
       let decision: ForegroundDeferralDecision | undefined;
       try {
         decision = await this.options.shouldDeferToForeground(enriched);
       } catch {
         decision = undefined;
+      } finally {
+        if (this.inFlightDeferrals.get(enriched.requestId)?.token === token) {
+          this.inFlightDeferrals.delete(enriched.requestId);
+        }
+      }
+      if (deferralEntry.cancelledReason !== undefined) {
+        return {
+          requestId: enriched.requestId,
+          action: 'fallback_native',
+          reason: deferralEntry.cancelledReason,
+        };
+      }
+      if (isRequesterAlive !== undefined && !isRequesterAlive()) {
+        return {
+          requestId: enriched.requestId,
+          action: 'fallback_native',
+          reason: 'requester_disconnected',
+        };
       }
       if (decision?.defer === true) {
         this.options.log(
@@ -355,24 +416,34 @@ export class InteractionBroker {
         };
       }
     }
-    return this.enqueue(enriched);
+    return this.enqueue(
+      enriched,
+      isRequesterAlive === undefined ? undefined : { isRequesterAlive },
+    );
   }
 
   /** 入队挂起请求，设置超时定时器，同步会话 `waiting_user` 并广播 `interaction_prompt`。 */
-  enqueue(request: InteractionRequest): Promise<InteractionResponse> {
+  enqueue(
+    request: InteractionRequest,
+    options?: { readonly isRequesterAlive?: () => boolean },
+  ): Promise<InteractionResponse> {
     const enriched = this.enrichRequestWithBrief(request);
     const fallback = (reason: string): InteractionResponse => ({
       requestId: enriched.requestId,
       action: 'fallback_native',
       reason,
     });
+    if (options?.isRequesterAlive !== undefined && !options.isRequesterAlive()) {
+      return Promise.resolve(fallback('requester_disconnected'));
+    }
 
     // 同一 requestId 重复上报（hook 重试）：先把旧的收口，绝不遗留悬挂 Promise。
     if (this.pendingInteractions.has(enriched.requestId)) {
       this.settle(enriched.requestId, fallback('superseded'));
     }
 
-    // 重放去重：同 session / kind / toolName 且 (toolUseId 匹配 或 command 相同) 的挂起项先收口。
+    // 重放去重：同 session / kind / toolName 且 (toolUseId 匹配，或双方均无 toolUseId 且 command 相同) 的挂起项先收口。
+    // 带不同非空 toolUseId 的并发工具调用必须允许共存，不能仅凭 command 相同互相覆盖。
     const incomingToolUseId = nonEmpty(enriched.toolUseId);
     const incomingCommand = nonEmpty(enriched.command);
     for (const [existingId, existingEntry] of [...this.pendingInteractions.entries()]) {
@@ -384,10 +455,14 @@ export class InteractionBroker {
       ) {
         continue;
       }
+      const prevToolUseId = nonEmpty(prev.toolUseId);
       const toolUseMatches =
-        incomingToolUseId !== undefined && nonEmpty(prev.toolUseId) === incomingToolUseId;
+        incomingToolUseId !== undefined && prevToolUseId === incomingToolUseId;
       const commandMatches =
-        incomingCommand !== undefined && nonEmpty(prev.command) === incomingCommand;
+        incomingToolUseId === undefined &&
+        prevToolUseId === undefined &&
+        incomingCommand !== undefined &&
+        nonEmpty(prev.command) === incomingCommand;
       if (toolUseMatches || commandMatches) {
         this.settle(existingId, {
           requestId: existingId,
@@ -444,6 +519,11 @@ export class InteractionBroker {
   /** UI 回执（或 IPC 层代报的 requester_disconnected 清理）。 */
   handleResponse(response: InteractionResponse): void {
     if (!this.pendingInteractions.has(response.requestId)) {
+      const inFlight = this.inFlightDeferrals.get(response.requestId);
+      if (inFlight !== undefined && inFlight.cancelledReason === undefined) {
+        inFlight.cancelledReason = nonEmpty(response.reason) ?? 'requester_disconnected';
+        return;
+      }
       this.options.log(`交互回执找不到挂起项（${response.requestId}），已忽略`);
       return;
     }
@@ -453,6 +533,12 @@ export class InteractionBroker {
   /** 按会话或客户端标识取消其名下所有挂起请求（断连清理时使用）。 */
   cancelForClient(clientSessionId: string, reason = 'client_disconnected'): number {
     let cancelled = 0;
+    for (const entry of this.inFlightDeferrals.values()) {
+      if (entry.sessionId === clientSessionId && entry.cancelledReason === undefined) {
+        entry.cancelledReason = reason;
+        cancelled += 1;
+      }
+    }
     for (const [requestId, entry] of [...this.pendingInteractions.entries()]) {
       if (entry.request.sessionId !== clientSessionId && entry.sessionKey !== clientSessionId) {
         continue;
@@ -469,6 +555,11 @@ export class InteractionBroker {
 
   /** 按外部事件（如 Codex Desktop serverRequest/resolved）消解单条挂起请求；不存在则幂等无操作。 */
   cancelExternalRequest(requestId: string, reason = 'resolved_externally'): boolean {
+    const inFlight = this.inFlightDeferrals.get(requestId);
+    if (inFlight !== undefined && inFlight.cancelledReason === undefined) {
+      inFlight.cancelledReason = reason;
+      return true;
+    }
     if (!this.pendingInteractions.has(requestId)) {
       return false;
     }
@@ -500,6 +591,35 @@ export class InteractionBroker {
     const isBoundaryEvent = TURN_OR_SESSION_BOUNDARY_KINDS.has(input.eventKind);
     let settled = 0;
 
+    for (const entry of this.inFlightDeferrals.values()) {
+      if (entry.cancelledReason !== undefined) continue;
+      if (entry.sessionId !== input.sessionId) continue;
+      if ((entry.agentId ?? '') !== incomingAgentId) continue;
+      const matchedByToolUseId =
+        incomingToolUseId !== undefined &&
+        entry.toolUseId !== undefined &&
+        entry.toolUseId === incomingToolUseId;
+      if (entry.kind === 'question') {
+        if (!isBoundaryEvent && !matchedByToolUseId) continue;
+      } else if (entry.kind === 'permission') {
+        if (
+          incomingToolUseId !== undefined &&
+          entry.toolUseId !== undefined &&
+          entry.toolUseId !== incomingToolUseId
+        ) {
+          continue;
+        }
+        if (!matchedByToolUseId && incomingToolName !== undefined) {
+          const entryToolName = entry.toolName?.toLowerCase();
+          if (entryToolName !== undefined && entryToolName !== incomingToolName) continue;
+        }
+      } else {
+        continue;
+      }
+      entry.cancelledReason = 'resolved_in_terminal';
+      settled += 1;
+    }
+
     for (const [requestId, entry] of [...this.pendingInteractions.entries()]) {
       if (entry.request.sessionId !== input.sessionId) continue;
       const entryAgentId = nonEmpty(entry.request.agentId) ?? '';
@@ -507,7 +627,11 @@ export class InteractionBroker {
 
       const entryToolUseId = nonEmpty(entry.request.toolUseId);
       if (entry.request.kind === 'question') {
-        if (!isBoundaryEvent || entryToolUseId !== undefined) {
+        const matchedByToolUseId =
+          incomingToolUseId !== undefined &&
+          entryToolUseId !== undefined &&
+          entryToolUseId === incomingToolUseId;
+        if (!isBoundaryEvent && !matchedByToolUseId) {
           continue;
         }
       } else if (entry.request.kind === 'permission') {
@@ -547,6 +671,11 @@ export class InteractionBroker {
 
   /** 停机：所有挂起交互统一 resolve 为 fallback_native，绝不留悬挂 Promise。 */
   clearAll(reason = 'daemon_stopped'): void {
+    for (const entry of this.inFlightDeferrals.values()) {
+      if (entry.cancelledReason === undefined) {
+        entry.cancelledReason = reason;
+      }
+    }
     for (const requestId of [...this.pendingInteractions.keys()]) {
       this.settle(requestId, {
         requestId,
@@ -606,6 +735,7 @@ export class InteractionBroker {
         });
         shouldEmitAudit = true;
       } else if (response.action === 'deny') {
+        let recordedDenyRule = false;
         if (response.persistDenyRule === true && this.options.onPersistDenyRule !== undefined) {
           let persistResult: PersistDenyRuleCallbackResult | undefined;
           try {
@@ -622,6 +752,7 @@ export class InteractionBroker {
           const denyReason =
             nonEmpty(response.reason) ?? nonEmpty(brief.denyRuleSuggestion?.reason);
           if (persistResult?.ok === true) {
+            recordedDenyRule = true;
             const label =
               nonEmpty(brief.denyRuleSuggestion?.displayLabel) ??
               matchedPattern ??
@@ -649,6 +780,30 @@ export class InteractionBroker {
           this.recordDecisionAudit(entry.request, 'deny', {
             reason: nonEmpty(response.reason),
           });
+        }
+        if (this.options.onLiveCorrection !== undefined) {
+          const command = nonEmpty(entry.request.command);
+          const reason =
+            nonEmpty(response.reason) ??
+            (recordedDenyRule ? nonEmpty(brief.denyRuleSuggestion?.reason) : undefined);
+          const title = nonEmpty(brief.headline) ?? entry.request.toolName;
+          const cwd = nonEmpty(entry.request.cwd);
+          const projectName = nonEmpty(entry.request.projectName);
+          const sessionId = nonEmpty(entry.request.sessionId);
+          try {
+            this.options.onLiveCorrection({
+              kind: recordedDenyRule ? 'approval_deny_rule' : 'approval_deny',
+              agent: entry.request.agentType,
+              ...(cwd === undefined ? {} : { cwd }),
+              ...(projectName === undefined ? {} : { projectName }),
+              title,
+              ...(command === undefined ? {} : { command }),
+              ...(reason === undefined ? {} : { reason }),
+              ...(sessionId === undefined ? {} : { sessionId }),
+            });
+          } catch {
+            // Fail-open: never block approval settle on correction logging
+          }
         }
         shouldEmitAudit = true;
       } else if (response.action === 'fallback_native') {
@@ -837,6 +992,10 @@ export class InteractionBroker {
 
   private analyzeBriefForRequest(request: InteractionRequest): ApprovalDecisionBrief {
     const activePeerMutations = this.options.getActivePeerMutations?.(request);
+    const hasActiveWaveCheckpoint =
+      request.cwd.trim().length > 0
+        ? this.options.hasActiveWaveCheckpoint?.(request.cwd)
+        : undefined;
     return analyzeApprovalRequest({
       toolName: request.toolName,
       command: request.command,
@@ -844,6 +1003,7 @@ export class InteractionBroker {
       cwd: request.cwd,
       requestSessionId: request.sessionId,
       ...(activePeerMutations === undefined ? {} : { activePeerMutations }),
+      ...(hasActiveWaveCheckpoint === undefined ? {} : { hasActiveWaveCheckpoint }),
     });
   }
 
@@ -853,6 +1013,10 @@ export class InteractionBroker {
     }
     const activePeerMutations = this.options.getActivePeerMutations?.(request);
     if (request.brief === undefined) {
+      const hasActiveWaveCheckpoint =
+        request.cwd.trim().length > 0
+          ? this.options.hasActiveWaveCheckpoint?.(request.cwd)
+          : undefined;
       const brief = analyzeApprovalRequest({
         toolName: request.toolName,
         command: request.command,
@@ -860,6 +1024,7 @@ export class InteractionBroker {
         cwd: request.cwd,
         requestSessionId: request.sessionId,
         ...(activePeerMutations === undefined ? {} : { activePeerMutations }),
+        ...(hasActiveWaveCheckpoint === undefined ? {} : { hasActiveWaveCheckpoint }),
       });
       return { ...request, brief };
     }
@@ -897,7 +1062,32 @@ export class InteractionBroker {
     this.options.onSessionUpdated(record);
   }
 
-  /** 只恢复「还停在我们置的 waiting_user」的会话，别把后续新状态抹掉。 */
+  /** 查找同一会话下尚未过期的其他挂起交互（优先按 createdAt 最早项续期 waitingPrompt）。 */
+  private findRemainingPendingForRecord(
+    record: Pick<SessionRecord, 'key' | 'sessionId' | 'aliases'>,
+  ): PendingInteractionEntry | undefined {
+    const now = this.options.now();
+    let best: PendingInteractionEntry | undefined;
+    for (const entry of this.pendingInteractions.values()) {
+      if (entry.deadlineAt <= now) continue;
+      const matches =
+        entry.sessionKey === record.key ||
+        entry.request.sessionId === record.sessionId ||
+        record.aliases.has(entry.request.sessionId);
+      if (!matches) continue;
+      if (
+        best === undefined ||
+        entry.request.createdAt < best.request.createdAt ||
+        (entry.request.createdAt === best.request.createdAt &&
+          entry.request.requestId.localeCompare(best.request.requestId) < 0)
+      ) {
+        best = entry;
+      }
+    }
+    return best;
+  }
+
+  /** 只恢复「还停在我们置的 waiting_user」的会话，别把后续新状态抹掉；若仍有挂起项则保持 waiting_user。 */
   private restoreSessionAfterInteraction(entry: PendingInteractionEntry): void {
     const key = entry.sessionKey;
     if (key === undefined) {
@@ -905,6 +1095,22 @@ export class InteractionBroker {
     }
     const record = this.options.getSessionByKey(key);
     if (record === undefined || record.liveState !== 'waiting_user') {
+      return;
+    }
+    const remaining = this.findRemainingPendingForRecord(record);
+    if (remaining !== undefined) {
+      if (
+        remaining.previousLiveState === 'waiting_user' &&
+        entry.previousLiveState !== undefined &&
+        entry.previousLiveState !== 'waiting_user'
+      ) {
+        remaining.previousLiveState = entry.previousLiveState;
+        remaining.previousWaitingPrompt = entry.previousWaitingPrompt;
+        remaining.previousIsActive = entry.previousIsActive;
+      }
+      record.liveState = 'waiting_user';
+      record.waitingPrompt = interactionPromptOf(remaining.request);
+      this.options.onSessionUpdated(record);
       return;
     }
     const hadPreExistingWait = entry.previousLiveState === 'waiting_user';

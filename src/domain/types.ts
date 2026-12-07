@@ -2,6 +2,19 @@
 // Layer 1: Immutable Atomic Facts (Append-only, 100% deterministic)
 // ============================================================================
 
+import type {
+  ExecutionSurface,
+  HeadlessSteeringMode,
+  PendingHeadlessSteeringSummary,
+} from './headless-control.js';
+
+export type {
+  ExecutionSurface,
+  HeadlessGitGuardMatch,
+  HeadlessSteeringMode,
+  PendingHeadlessSteeringSummary,
+} from './headless-control.js';
+
 export type ActionCategory = 'inspect' | 'probe' | 'mutate' | 'verify' | 'other';
 
 export type LifecycleState =
@@ -31,6 +44,8 @@ export interface SessionMetaFact extends FactBase {
 export interface UserPromptFact extends FactBase {
   readonly kind: 'user_prompt';
   readonly text: string;
+  /** Number of image attachments carried directly on this user prompt. */
+  readonly imageCount?: number;
 }
 
 export interface AssistantNoteFact extends FactBase {
@@ -45,6 +60,14 @@ export interface AssistantNoteFact extends FactBase {
   readonly toolCallCount?: number;
   readonly outputTokens?: number;
   readonly totalTokens?: number;
+  /** Uncached prompt tokens processed by the model for this step (`input_tokens + cache_creation_tokens`). */
+  readonly uncachedInputTokens?: number;
+  /** Prompt tokens served from provider KV/prompt cache (`cache_read_tokens` / `cached_input_tokens`). */
+  readonly cacheReadTokens?: number;
+  /** Prompt tokens written into provider KV/prompt cache (`cache_creation_input_tokens` / `cacheWrite`). */
+  readonly cacheWriteTokens?: number;
+  /** Explicit model context window reported by the host (e.g. Codex `model_context_window`). */
+  readonly modelContextWindow?: number;
 }
 
 export interface ActionStartedFact extends FactBase {
@@ -110,6 +133,8 @@ export interface LifecycleFact extends FactBase {
   readonly kind: 'lifecycle';
   readonly state: LifecycleState;
   readonly detail?: string;
+  /** Call IDs whose host approval gate is confirmed passed (e.g. AGY `GENERIC status=RUNNING` background task). */
+  readonly approvedCallIds?: readonly string[];
 }
 
 export type FactEvent =
@@ -385,6 +410,161 @@ export interface WaveLiveTelemetry {
   readonly budgetAlert?: WaveBudgetAlert;
 }
 
+export type SessionHygieneLevel = 'healthy' | 'watch' | 'rollover_recommended';
+
+export type SessionHygieneReasonCode =
+  | 'compaction_floor_high'
+  | 'compaction_count_high'
+  | 'context_fill_high'
+  | 'cache_thrashing'
+  | 'multimodal_bloat'
+  | 'disk_footprint_bloat'
+  | 'latency_degraded'
+  | 'memory_drift_compounded';
+
+export interface SessionHygieneReason {
+  readonly code: SessionHygieneReasonCode;
+  readonly severity: 'watch' | 'alert';
+  readonly label: string;
+  readonly detail: string;
+}
+
+/** Pure data snapshot produced by a read-only SessionFootprintProbePort adapter. */
+export interface SessionDiskFootprint {
+  /** Primary session transcript/DB file size in bytes (0 if unknown). */
+  readonly sessionFileBytes: number;
+  /** Associated session artifact/brain/subagent directory size in bytes. */
+  readonly artifactDirBytes: number;
+  /** Number of safe-to-trash ephemeral temp/scratch files belonging to this session. */
+  readonly tempFileCount: number;
+  /** Total bytes of those safe-to-trash ephemeral temp/scratch files. */
+  readonly tempFileBytes: number;
+  /** Total disk footprint in bytes. */
+  readonly totalBytes: number;
+  /** Primary directory or file path to reveal in Finder when inspecting session bloat. */
+  readonly inspectPath?: string;
+  /** Strictly allowlisted ephemeral temp/scratch paths safe for macOS Trash (never source code or active transcript). */
+  readonly trashablePaths: readonly string[];
+  /** Timestamp (ms) when this footprint was sampled. */
+  readonly measuredAt: number;
+}
+
+/** Pure session-level longevity & bloat metrics derived from FactEvent[] (zero Node I/O). */
+export interface SessionHygieneTelemetry {
+  readonly compactionCount: number;
+  readonly latestContextTokens?: number;
+  readonly contextWindowTokens?: number;
+  readonly contextFillRatio?: number;
+  readonly postCompactionFloorTokens?: number;
+  readonly postCompactionFloorRatio?: number;
+  /** Median prompt-cache hit ratio over recent active-window steps (`cacheRead / (uncached + cacheRead)`). */
+  readonly recentCacheHitRatio?: number;
+  /** Cumulative uncached prefill tokens over recent consecutive active-window steps (excluding cold post-compaction / post-idle steps). */
+  readonly recentUncachedTokens?: number;
+  /** Number of recent consecutive active-window steps with low cache hit ratio (`< 0.35`) and `contextTokens >= 80_000`. */
+  readonly cacheMissStreak?: number;
+  /** Number of active-window images attached in prompts/reads since the latest real compaction. */
+  readonly activeWindowImageCount?: number;
+  readonly sessionAgeHours: number;
+  readonly turnCount: number;
+  readonly earlyMedianLatencyMs?: number;
+  readonly recentMedianLatencyMs?: number;
+  readonly latencyDegradationRatio?: number;
+  readonly latencySampleCount: number;
+  readonly hasMemoryDriftAlert: boolean;
+  readonly model?: string;
+}
+
+/** Deterministic 0-token Session Longevity & Bloat Hygiene report attached to WorkWave. */
+export interface SessionHygieneReport {
+  readonly sessionId: string;
+  readonly level: SessionHygieneLevel;
+  readonly headline: string;
+  readonly summary: string;
+  readonly reasons: readonly SessionHygieneReason[];
+  readonly compactionCount: number;
+  readonly latestContextTokens?: number;
+  readonly contextWindowTokens?: number;
+  readonly contextFillRatio?: number;
+  readonly postCompactionFloorRatio?: number;
+  readonly postCompactionFloorTokens?: number;
+  readonly recentCacheHitRatio?: number;
+  readonly recentUncachedTokens?: number;
+  readonly activeWindowImageCount?: number;
+  readonly sessionAgeHours: number;
+  readonly turnCount: number;
+  readonly latencyDegradationRatio?: number;
+  readonly recentMedianLatencyMs?: number;
+  readonly totalFootprintBytes?: number;
+  readonly tempFileCount?: number;
+  readonly tempFileBytes?: number;
+  readonly inspectPath?: string;
+  readonly trashablePaths?: readonly string[];
+}
+
+export type SilentRiskCode =
+  | 'public_contract_change'
+  | 'test_assertion_weakened'
+  | 'error_or_check_suppressed'
+  | 'config_or_guard_modified'
+  | 'unverified_source_mutation';
+
+export type SilentRiskSeverity = 'high' | 'medium';
+
+export interface SilentRiskFinding {
+  readonly code: SilentRiskCode;
+  readonly severity: SilentRiskSeverity;
+  readonly filePath: string;
+  readonly line?: number;
+  readonly label: string;
+  readonly detail: string;
+  readonly snippet?: string;
+}
+
+/** Pure read-only unified diff payload for a single file mutated in the current wave. */
+export interface WaveFileDiffInput {
+  readonly filePath: string;
+  readonly unifiedDiff: string;
+}
+
+/** Pure data snapshot injected by the read-only diff adapter for a workspace's latest wave. */
+export interface WorkspaceSilentRiskInput {
+  readonly waveId: string;
+  readonly fileDiffs: readonly WaveFileDiffInput[];
+}
+
+/** Deterministic 0-token silent risk & 20/80 focus-review classification report. */
+export interface SilentRiskReport {
+  readonly findings: readonly SilentRiskFinding[];
+  readonly highCount: number;
+  readonly mediumCount: number;
+  readonly focusReviewFiles: readonly string[];
+  readonly summary: string;
+}
+
+export type WaveCheckpointStatus =
+  | 'ready'
+  | 'rolled_back'
+  | 'undone'
+  | 'unavailable';
+
+export interface WaveCheckpointInfo {
+  readonly checkpointId: string;
+  readonly waveId: string;
+  readonly status: WaveCheckpointStatus;
+  readonly capturedAt: number;
+  readonly rollbackFileCount: number;
+  readonly rollbackFiles: readonly string[];
+  readonly canUndoRollback: boolean;
+  readonly lastActionAt?: number;
+  readonly lastActionSummary?: string;
+}
+
+export interface WorkspaceCheckpointInput {
+  readonly waveId: string;
+  readonly checkpoint: WaveCheckpointInfo;
+}
+
 export interface TurnProjection {
   readonly id: string;
   readonly turnIndex: number;
@@ -573,6 +753,7 @@ export interface SessionProjection {
   readonly steeringGuidance?: SteeringGuidance;
   readonly annotations: readonly SemanticAnnotation[];
   readonly summary: SessionSummary;
+  readonly hygieneTelemetry?: SessionHygieneTelemetry;
   readonly pendingL2Triggers: readonly L2DiagnosisRequest[];
 }
 
@@ -688,7 +869,14 @@ export interface WorkWave {
   readonly stopAttribution?: StopAttribution;
   /** Pure 0-token live cost, token, context fill ratio, and budget guardrail telemetry. */
   readonly liveTelemetry?: WaveLiveTelemetry;
+  /** Pure 0-token session longevity, compaction floor, disk bloat & latency hygiene report. */
+  readonly sessionHygiene?: SessionHygieneReport;
+  /** Pure 0-token silent diff risk radar & 20/80 focus-review bucket report. */
+  readonly silentRisk?: SilentRiskReport;
+  readonly checkpoint?: WaveCheckpointInfo;
   readonly multicaIssue?: MulticaIssueContext;
+  readonly executionSurface?: ExecutionSurface;
+  readonly pendingHeadlessSteering?: PendingHeadlessSteeringSummary;
 }
 
 export type MulticaTriggerKind = 'ownership' | 'comment' | 'wakeup' | 'run';
@@ -814,6 +1002,7 @@ export type ProcessProbeVerdict =
   | 'waiting_io_or_input'
   | 'cpu_spin_runaway'
   | 'active_build_tree'
+  | 'running'
   | 'not_found';
 
 export interface ProcessProbeResult {
@@ -858,7 +1047,7 @@ export type AssetCandidateTier = 'repo_rule' | 'feature_brief' | 'global_stage';
 
 export type AssetExportKind = 'l1_rule' | 'feature_brief' | 'l2_skill' | 'l3_hook';
 
-export type AssetCandidateSource = 'verdict_cluster' | 'mined_signal';
+export type AssetCandidateSource = 'verdict_cluster' | 'mined_signal' | 'live_correction';
 
 export type AssetWriteMode = 'append' | 'create';
 
@@ -1021,6 +1210,9 @@ export type {
   ApprovalDecisionBrief,
   ApprovalDenyRuleSuggestion,
   ApprovalFileConflictHint,
+  ApprovalReversibility,
   ApprovalRiskLevel,
+  PersistedCommandGuardSummary,
+  PolicyRuleScope,
   SessionAlwaysAllowRuleSummary,
 } from './approval-brief.js';

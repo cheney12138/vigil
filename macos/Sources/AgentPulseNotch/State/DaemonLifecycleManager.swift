@@ -48,6 +48,7 @@ public struct DaemonActionResult: Equatable, Sendable {
 
 public enum DaemonPathResolver {
     public static let lastKnownCliPathDefaultsKey = "vigil.lastKnownCliPath"
+    public static let bundledDaemonCliRelativePath = "Contents/Resources/daemon/dist/app/cli.js"
     public static let defaultCommonNodePaths: [String] = [
         "/opt/homebrew/bin/node",
         "/usr/local/bin/node",
@@ -57,9 +58,10 @@ public enum DaemonPathResolver {
     /// 按优先级定位 `dist/app/cli.js`：
     /// 1. 环境变量 `VIGIL_CLI_PATH`
     /// 2. 环境变量 `VIGIL_REPO_DIR` 或 `AGENT_PULSE_REPO_DIR` + `/dist/app/cli.js`
-    /// 3. `UserDefaults` 持久化键 `"vigil.lastKnownCliPath"`
-    /// 4. 从 `bundleURL` 向上最多爬 6 层父目录查找 `<dir>/dist/app/cli.js`
-    /// 5. 已安装的 LaunchAgent plist 中 `ProgramArguments` 里以 `cli.js` 结尾的参数
+    /// 3. 从 `bundleURL` 向上最多爬 6 层父目录查找 `<dir>/dist/app/cli.js`（本地开发优先命中实时工作区）
+    /// 4. `.app` 内嵌随包 Daemon：`Contents/Resources/daemon/dist/app/cli.js`
+    /// 5. `UserDefaults` 持久化键 `"vigil.lastKnownCliPath"`
+    /// 6. 已安装的 LaunchAgent plist 中 `ProgramArguments` 里以 `cli.js` 结尾的参数
     public static func resolveCliPath(
         bundleURL: URL = Bundle.main.bundleURL,
         env: [String: String] = ProcessInfo.processInfo.environment,
@@ -88,14 +90,7 @@ public enum DaemonPathResolver {
             }
         }
 
-        // 3. UserDefaults 持久化键 "vigil.lastKnownCliPath"
-        if let savedCliPath = nonEmptyTrimmed(userDefaults?.string(forKey: lastKnownCliPathDefaultsKey)) {
-            if isReadableRegularFile(savedCliPath, fileManager: fileManager) {
-                return standardizedPath(savedCliPath)
-            }
-        }
-
-        // 4. 从 bundleURL 向上最多爬 6 层父目录
+        // 3. 从 bundleURL 向上最多爬 6 层父目录（确保本地开发 .build/Vigil.app 优先使用工作区源码产物）
         var currentDir = bundleURL.standardizedFileURL
         for _ in 0...6 {
             let candidate = currentDir
@@ -111,7 +106,22 @@ public enum DaemonPathResolver {
             currentDir = parent
         }
 
-        // 5. 从已安装的 LaunchAgent plist 解析 ProgramArguments
+        // 4. .app 内嵌随包 Daemon（确保独立版 /Applications/Vigil.app 优先使用自身随包版本，覆盖旧 UserDefaults）
+        let bundledCandidate = bundleURL.standardizedFileURL
+            .appendingPathComponent(bundledDaemonCliRelativePath, isDirectory: false)
+            .path
+        if isReadableRegularFile(bundledCandidate, fileManager: fileManager) {
+            return standardizedPath(bundledCandidate)
+        }
+
+        // 5. UserDefaults 持久化键 "vigil.lastKnownCliPath"
+        if let savedCliPath = nonEmptyTrimmed(userDefaults?.string(forKey: lastKnownCliPathDefaultsKey)) {
+            if isReadableRegularFile(savedCliPath, fileManager: fileManager) {
+                return standardizedPath(savedCliPath)
+            }
+        }
+
+        // 6. 从已安装的 LaunchAgent plist 解析 ProgramArguments
         if isReadableRegularFile(plistPath, fileManager: fileManager),
            let plistData = fileManager.contents(atPath: plistPath),
            let args = parsePlistProgramArguments(plistData: plistData) {
@@ -132,7 +142,7 @@ public enum DaemonPathResolver {
     /// 2. plist 中 `ProgramArguments[0]`
     /// 3. 常见路径列表 `["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"]`
     /// 4. 扫描 `env["PATH"]` 下的各目录拼 `/node`
-    /// 5. 扫描 `~/.nvm/versions/node/*/bin/node`（版本倒序）与 `~/.volta/bin/node`、`~/.asdf/shims/node`
+    /// 5. 扫描版本管理器（nvm / fnm / mise / asdf installs，按 semver 倒序）及 `~/.volta/bin/node`、`~/.asdf/shims/node`
     public static func resolveNodePath(
         env: [String: String] = ProcessInfo.processInfo.environment,
         plistPath: String = DaemonLifecycleManager.defaultLaunchAgentPlistPath(),
@@ -180,30 +190,40 @@ public enum DaemonPathResolver {
             }
         }
 
-        // 5. nvm / volta / asdf
+        // 5. 版本管理器（nvm / fnm / mise / asdf installs / volta / asdf shims）
         let effectiveHome = nonEmptyTrimmed(env["HOME"]) ?? homeDir
-        let nvmVersionsDir = URL(fileURLWithPath: effectiveHome, isDirectory: true)
-            .appendingPathComponent(".nvm/versions/node", isDirectory: true)
-        if let versionEntries = try? fileManager.contentsOfDirectory(
-            at: nvmVersionsDir,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ) {
-            let sortedVersions = versionEntries.sorted { lhs, rhs in
-                compareSemverDescending(lhs.lastPathComponent, rhs.lastPathComponent)
-            }
-            for versionDir in sortedVersions {
-                let candidate = versionDir
-                    .appendingPathComponent("bin/node", isDirectory: false)
-                    .path
-                if isExecutableRegularFile(candidate, fileManager: fileManager) {
-                    return standardizedPath(candidate)
+        let homeURL = URL(fileURLWithPath: effectiveHome, isDirectory: true)
+        let versionedManagers: [(versionsDir: String, nodeSubpath: String)] = [
+            (".nvm/versions/node", "bin/node"),
+            (".local/share/fnm/node-versions", "installation/bin/node"),
+            ("Library/Application Support/fnm/node-versions", "installation/bin/node"),
+            (".local/share/mise/installs/node", "bin/node"),
+            (".asdf/installs/nodejs", "bin/node"),
+        ]
+
+        for manager in versionedManagers {
+            let versionsDirURL = homeURL.appendingPathComponent(manager.versionsDir, isDirectory: true)
+            if let versionEntries = try? fileManager.contentsOfDirectory(
+                at: versionsDirURL,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            ) {
+                let sortedVersions = versionEntries.sorted { lhs, rhs in
+                    compareSemverDescending(lhs.lastPathComponent, rhs.lastPathComponent)
+                }
+                for versionDir in sortedVersions {
+                    let candidate = versionDir
+                        .appendingPathComponent(manager.nodeSubpath, isDirectory: false)
+                        .path
+                    if isExecutableRegularFile(candidate, fileManager: fileManager) {
+                        return standardizedPath(candidate)
+                    }
                 }
             }
         }
 
         for relativeCandidate in [".volta/bin/node", ".asdf/shims/node"] {
-            let candidate = URL(fileURLWithPath: effectiveHome, isDirectory: true)
+            let candidate = homeURL
                 .appendingPathComponent(relativeCandidate, isDirectory: false)
                 .path
             if isExecutableRegularFile(candidate, fileManager: fileManager) {
@@ -541,9 +561,9 @@ public enum DaemonLifecycleManager {
     private static func missingPrerequisitesMessage(for probe: DaemonInstallationProbe) -> String {
         switch (probe.nodePath, probe.cliPath) {
         case (nil, nil):
-            return "未找到 Node.js 与 Vigil Daemon（dist/app/cli.js），请先构建项目或安装 LaunchAgent。"
+            return "未找到 Node.js (>= 22.5，用于内置 node:sqlite) 与 Vigil Daemon（dist/app/cli.js）。请先安装 Node.js >= 22.5（如 brew install node / nvm / fnm / mise），并构建项目或使用完整版 Vigil.app。"
         case (nil, _):
-            return "未找到可用的 Node.js 运行时，请安装 Node.js 或设置 VIGIL_NODE_PATH。"
+            return "未找到可用的 Node.js (>= 22.5，用于内置 node:sqlite) 运行时，请安装 Node.js >= 22.5（如 brew install node 或通过 nvm / fnm / mise 安装），或设置 VIGIL_NODE_PATH。"
         case (_, nil):
             return "未找到 Vigil Daemon 入口（dist/app/cli.js），请先执行 npm run build 或设置 VIGIL_REPO_DIR。"
         case (.some, .some):

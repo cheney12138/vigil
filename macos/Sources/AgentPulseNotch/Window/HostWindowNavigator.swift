@@ -24,6 +24,10 @@ public enum HostWindowNavigator {
     }
 
     nonisolated static let sharedAXQueue = DispatchQueue(label: "com.agentpulse.ax-serial", qos: .userInitiated)
+    nonisolated static let navigationQueue = DispatchQueue(
+        label: "com.agentpulse.notch.host-navigator",
+        qos: .userInteractive
+    )
     private nonisolated static let maxSearchDepth = 42
     private nonisolated static let maxVisitedNodes = 18_000
     private static let initialTreeBuildDelayNs: UInt64 = 150_000_000
@@ -72,6 +76,32 @@ public enum HostWindowNavigator {
                 continuation.resume(returning: work())
             }
         }
+    }
+
+    nonisolated private static func runOnNavigationQueue<T: Sendable>(
+        _ work: @escaping @Sendable () -> T
+    ) async -> T {
+        await withCheckedContinuation { continuation in
+            navigationQueue.async {
+                continuation.resume(returning: work())
+            }
+        }
+    }
+
+    nonisolated static func runNavigationActionForTesting<T: Sendable>(
+        _ work: @escaping @Sendable () -> T
+    ) async -> T {
+        await runOnNavigationQueue(work)
+    }
+
+    nonisolated private static func runAXWork<T: Sendable>(
+        interactive: Bool,
+        _ work: @escaping @Sendable () -> T
+    ) async -> T {
+        if interactive {
+            return await runOnNavigationQueue(work)
+        }
+        return await runOnAXQueue(work)
     }
 
     nonisolated private static func ensureManualAccessibility(appElem: AXUIElement, pid: pid_t) {
@@ -130,12 +160,12 @@ public enum HostWindowNavigator {
             guard AXIsProcessTrusted() else {
                 let opts = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
                 _ = AXIsProcessTrustedWithOptions(opts)
-                activateApp(antigravityApp)
+                await activateApp(antigravityApp)
                 return .needsAccessibilityPermission
             }
 
             let pid = antigravityApp.processIdentifier
-            activateApp(antigravityApp)
+            await activateApp(antigravityApp)
 
             if await findAndPressAntigravityConversation(
                 pid: pid,
@@ -145,14 +175,16 @@ public enum HostWindowNavigator {
                 return .switchedPanel
             }
 
-            let matchedWindow = await runOnAXQueue {
+            let targetWindow = await runOnNavigationQueue {
                 let appElem = AXUIElementCreateApplication(pid)
-                return findMatchingWindow(appElem: appElem, projectName: trimmedProject, cwd: cwd)
-                    .map(AXElementBox.init)
+                let matched = findMatchingWindow(appElem: appElem, projectName: trimmedProject, cwd: cwd)
+                let fallback = matched ?? axWindows(of: appElem).first
+                return fallback.map(AXElementBox.init)
             }
-            if let matchedWindow {
-                raiseAndFocusWindow(matchedWindow.element)
+            if let targetWindow {
+                await raiseAndFocusWindow(targetWindow.element)
             }
+            await activateApp(antigravityApp)
             return .activatedWindow
         }
 
@@ -218,14 +250,14 @@ public enum HostWindowNavigator {
                 )
             }.value
 
-            let matchedWindow = await runOnAXQueue {
+            let matchedWindow = await runOnNavigationQueue {
                 let appElem = AXUIElementCreateApplication(pid)
                 let windows = axWindows(of: appElem)
                 return findMatchingWindow(in: windows, projectName: trimmedProject, cwd: cwd)
                     .map(AXElementBox.init)
             }
             if let matchedWindow {
-                raiseAndFocusWindow(matchedWindow.element)
+                await raiseAndFocusWindow(matchedWindow.element)
                 await activateAppSafely(hintedTerminalApp, projectName: trimmedProject, cwd: cwd, terminal: terminal)
                 return .switchedPanel
             }
@@ -236,7 +268,7 @@ public enum HostWindowNavigator {
         // 1) WorkBuddy 桌面客户端（未走终端 CLI 时）：匹配项目窗口并前置。
         if isWorkBuddyLike, !workbuddyApps.isEmpty {
             let workbuddyPids = workbuddyApps.map(\.processIdentifier)
-            let matchedWorkBuddy: (pid: pid_t, window: AXElementBox)? = await runOnAXQueue {
+            let matchedWorkBuddy: (pid: pid_t, window: AXElementBox)? = await runOnNavigationQueue {
                 for pid in workbuddyPids {
                     let appElem = AXUIElementCreateApplication(pid)
                     if let window = findMatchingWindow(appElem: appElem, projectName: trimmedProject, cwd: cwd) {
@@ -247,7 +279,7 @@ public enum HostWindowNavigator {
             }
             if let matchedWorkBuddy,
                let workbuddyApp = workbuddyApps.first(where: { $0.processIdentifier == matchedWorkBuddy.pid }) {
-                raiseAndFocusWindow(matchedWorkBuddy.window.element)
+                await raiseAndFocusWindow(matchedWorkBuddy.window.element)
                 await activateAppSafely(workbuddyApp, projectName: trimmedProject, cwd: cwd, terminal: terminal)
                 return .switchedPanel
             }
@@ -260,7 +292,7 @@ public enum HostWindowNavigator {
         // 1b) Codex Desktop 桌面客户端（无显式终端上下文时，优先直切回 Codex.app，避免被同目录 IDE 抢跳）。
         if isCodexLike, !hasCliTerminalHint, !codexApps.isEmpty {
             let codexPids = codexApps.map(\.processIdentifier)
-            let matchedCodex: (pid: pid_t, window: AXElementBox)? = await runOnAXQueue {
+            let matchedCodex: (pid: pid_t, window: AXElementBox)? = await runOnNavigationQueue {
                 for pid in codexPids {
                     let appElem = AXUIElementCreateApplication(pid)
                     if let window = findMatchingWindow(appElem: appElem, projectName: trimmedProject, cwd: cwd) {
@@ -271,7 +303,7 @@ public enum HostWindowNavigator {
             }
             if let matchedCodex,
                let codexApp = codexApps.first(where: { $0.processIdentifier == matchedCodex.pid }) {
-                raiseAndFocusWindow(matchedCodex.window.element)
+                await raiseAndFocusWindow(matchedCodex.window.element)
                 await activateAppSafely(codexApp, projectName: trimmedProject, cwd: cwd, terminal: terminal)
                 return .switchedPanel
             }
@@ -285,7 +317,7 @@ public enum HostWindowNavigator {
         //    （涵盖 Ghostty / iTerm2 / Warp / WezTerm / Kitty / cmux / Terminal / Zed / Cursor / Trae / Qoder / OpenCode / VS Code 等）。
         if !terminalApps.isEmpty {
             let terminalPids = terminalApps.map(\.processIdentifier)
-            let matchedTerminal: (pid: pid_t, window: AXElementBox)? = await runOnAXQueue {
+            let matchedTerminal: (pid: pid_t, window: AXElementBox)? = await runOnNavigationQueue {
                 for pid in terminalPids {
                     let appElem = AXUIElementCreateApplication(pid)
                     if let window = findMatchingWindow(appElem: appElem, projectName: trimmedProject, cwd: cwd) {
@@ -307,7 +339,7 @@ public enum HostWindowNavigator {
                         projectName: trimmedProject
                     )
                 }.value
-                raiseAndFocusWindow(matchedTerminal.window.element)
+                await raiseAndFocusWindow(matchedTerminal.window.element)
                 await activateAppSafely(matchedApp, projectName: trimmedProject, cwd: cwd, terminal: terminal)
                 return .switchedPanel
             }
@@ -316,7 +348,7 @@ public enum HostWindowNavigator {
         // 3) Codex 会话若无显式匹配的终端窗口，则定位独立 Codex.app 或 ChatGPT 内嵌 Codex（com.openai.codex）。
         if isCodexLike, !codexApps.isEmpty {
             let codexPids = codexApps.map(\.processIdentifier)
-            let matchedCodex: (pid: pid_t, window: AXElementBox)? = await runOnAXQueue {
+            let matchedCodex: (pid: pid_t, window: AXElementBox)? = await runOnNavigationQueue {
                 for pid in codexPids {
                     let appElem = AXUIElementCreateApplication(pid)
                     if let window = findMatchingWindow(appElem: appElem, projectName: trimmedProject, cwd: cwd) {
@@ -327,7 +359,7 @@ public enum HostWindowNavigator {
             }
             if let matchedCodex,
                let codexApp = codexApps.first(where: { $0.processIdentifier == matchedCodex.pid }) {
-                raiseAndFocusWindow(matchedCodex.window.element)
+                await raiseAndFocusWindow(matchedCodex.window.element)
                 await activateAppSafely(codexApp, projectName: trimmedProject, cwd: cwd, terminal: terminal)
                 return .switchedPanel
             }
@@ -342,13 +374,13 @@ public enum HostWindowNavigator {
         }
 
         let targetPid = targetApp.processIdentifier
-        let matchedWindow = await runOnAXQueue {
+        let matchedWindow = await runOnNavigationQueue {
             let appElem = AXUIElementCreateApplication(targetPid)
             return findMatchingWindow(appElem: appElem, projectName: trimmedProject, cwd: cwd)
                 .map(AXElementBox.init)
         }
         if let matchedWindow {
-            raiseAndFocusWindow(matchedWindow.element)
+            await raiseAndFocusWindow(matchedWindow.element)
         }
         await activateAppSafely(targetApp, projectName: trimmedProject, cwd: cwd, terminal: terminal)
         return (matchedWindow != nil || didActivateMultiplexer) ? .switchedPanel : .activatedWindow
@@ -394,7 +426,7 @@ public enum HostWindowNavigator {
             if AXIsProcessTrusted() {
                 let targetPid = targetApp.processIdentifier
                 let windowHint = result.windowHint
-                let matchedWindow = await runOnAXQueue { () -> AXElementBox? in
+                let matchedWindow = await runOnNavigationQueue { () -> AXElementBox? in
                     let appElem = AXUIElementCreateApplication(targetPid)
                     let windows = axWindows(of: appElem)
                     guard windows.count > 1 else { return nil }
@@ -408,7 +440,7 @@ public enum HostWindowNavigator {
                     return windows.first.map(AXElementBox.init)
                 }
                 if let matchedWindow {
-                    raiseAndFocusWindow(matchedWindow.element)
+                    await raiseAndFocusWindow(matchedWindow.element)
                 }
             }
         }
@@ -727,7 +759,7 @@ public enum HostWindowNavigator {
         projectName: String,
         raiseWindow: Bool = true
     ) async -> Bool {
-        var snapshot = await runOnAXQueue {
+        var snapshot = await runAXWork(interactive: raiseWindow) {
             let appElem = AXUIElementCreateApplication(pid)
             ensureManualAccessibility(appElem: appElem, pid: pid)
             return scanAntigravityTree(
@@ -740,7 +772,7 @@ public enum HostWindowNavigator {
         // 首次开启 AXManualAccessibility 时 Electron 需要异步构建 DOM AX 树
         if snapshot.effectiveMatchedLink == nil && snapshot.links.isEmpty {
             try? await Task.sleep(nanoseconds: initialTreeBuildDelayNs)
-            snapshot = await runOnAXQueue {
+            snapshot = await runAXWork(interactive: raiseWindow) {
                 let appElem = AXUIElementCreateApplication(pid)
                 return scanAntigravityTree(
                     appElem: appElem,
@@ -766,15 +798,15 @@ public enum HostWindowNavigator {
         // 第 2 优先级兜底：若目标会话所在项目分组处于折叠态，点击项目标题按钮展开后重试一次
         if !sessionIds.isEmpty, let projectButton = snapshot.projectButton {
             if raiseWindow {
-                raiseAndFocusWindow(projectButton.window)
+                await raiseAndFocusWindow(projectButton.window)
             }
             let buttonBox = AXElementBox(element: projectButton.element)
-            await runOnAXQueue {
+            await runAXWork(interactive: raiseWindow) {
                 _ = AXUIElementPerformAction(buttonBox.element, kAXPressAction as CFString)
             }
             try? await Task.sleep(nanoseconds: projectExpandDelayNs)
 
-            let expandedSnapshot = await runOnAXQueue {
+            let expandedSnapshot = await runAXWork(interactive: raiseWindow) {
                 let appElem = AXUIElementCreateApplication(pid)
                 return scanAntigravityTree(
                     appElem: appElem,
@@ -797,9 +829,9 @@ public enum HostWindowNavigator {
 
     private static func pressLinkAsync(_ hit: AntigravityLinkHit, raiseWindow: Bool = true) async -> Bool {
         if raiseWindow {
-            raiseAndFocusWindow(hit.window)
+            await raiseAndFocusWindow(hit.window)
         }
-        return await runOnAXQueue {
+        return await runAXWork(interactive: raiseWindow) {
             AXUIElementPerformAction(hit.element, kAXPressAction as CFString) == .success
         }
     }
@@ -964,9 +996,13 @@ public enum HostWindowNavigator {
         return false
     }
 
-    private static func raiseAndFocusWindow(_ window: AXUIElement) {
-        _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
-        _ = AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
+    private static func raiseAndFocusWindow(_ window: AXUIElement) async {
+        let windowBox = AXElementBox(element: window)
+        await runOnNavigationQueue {
+            _ = AXUIElementSetAttributeValue(windowBox.element, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            _ = AXUIElementPerformAction(windowBox.element, kAXRaiseAction as CFString)
+            _ = AXUIElementSetAttributeValue(windowBox.element, kAXMainAttribute as CFString, kCFBooleanTrue)
+        }
     }
 
     // MARK: - 宿主 App 解析与激活
@@ -1210,7 +1246,7 @@ public enum HostWindowNavigator {
         if app.isHidden {
             app.unhide()
         }
-        activateApp(app)
+        await activateApp(app)
     }
 
     private static func activateGhosttySafely(
@@ -1224,7 +1260,7 @@ public enum HostWindowNavigator {
         }
 
         let pid = app.processIdentifier
-        let axResult: (hasNormalWindow: Bool, targetWindow: AXElementBox?) = await runOnAXQueue {
+        let axResult: (hasNormalWindow: Bool, targetWindow: AXElementBox?) = await runOnNavigationQueue {
             guard AXIsProcessTrusted() else { return (false, nil) }
             let appElem = AXUIElementCreateApplication(pid)
             let allWindows = axWindows(of: appElem)
@@ -1251,7 +1287,7 @@ public enum HostWindowNavigator {
         }
         let hasNormalWindow = axResult.hasNormalWindow
         if let targetWindowBox = axResult.targetWindow {
-            raiseAndFocusWindow(targetWindowBox.element)
+            await raiseAndFocusWindow(targetWindowBox.element)
         }
 
         _ = await Task.detached(priority: .userInitiated) {
@@ -1273,19 +1309,29 @@ public enum HostWindowNavigator {
 
         // 仅在实在无任何普通窗口且无法通过 openApplication 唤起时才温和激活
         if !hasNormalWindow {
-            activateApp(app)
+            await activateApp(app)
         }
     }
 
-    private static func activateApp(_ app: NSRunningApplication) {
+    private static func activateApp(_ app: NSRunningApplication) async {
         guard !isRunningUnderXCTest else { return }
         if app.isHidden {
             app.unhide()
         }
-        if #available(macOS 14.0, *) {
-            app.activate()
-        } else {
-            app.activate(options: [.activateIgnoringOtherApps])
+        if #available(macOS 14.0, *), NSApp.isActive {
+            NSApp.yieldActivation(to: app)
+        }
+        let activated = app.activate(options: [.activateIgnoringOtherApps])
+        let pid = app.processIdentifier
+        await runOnNavigationQueue {
+            guard AXIsProcessTrusted() else { return }
+            let appElem = AXUIElementCreateApplication(pid)
+            _ = AXUIElementSetAttributeValue(appElem, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        }
+        if !activated, let bundleURL = app.bundleURL {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            _ = try? await NSWorkspace.shared.openApplication(at: bundleURL, configuration: config)
         }
     }
 

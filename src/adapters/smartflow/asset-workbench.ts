@@ -59,6 +59,10 @@ import {
   writeTextFilePreservingSymlinkSync,
 } from '../managed-artifacts/fs-handbook-store.js';
 import {
+  listLiveCorrectionClusters,
+  type LiveCorrectionCluster,
+} from './correction-recorder.js';
+import {
   computeVigilProjectSlug,
   formatDisplayPath,
   vigilHandbookProjectsDir,
@@ -706,7 +710,12 @@ function candidateScore(candidate: AssetCandidate): number {
     candidate.violatedAssetId !== undefined
       ? 10_000 + Math.max(1, candidate.violationCount ?? 1) * 100
       : 0;
-  const sourceBonus = candidate.source === 'verdict_cluster' ? 65 : 0;
+  const sourceBonus =
+    candidate.source === 'verdict_cluster'
+      ? 65
+      : candidate.source === 'live_correction'
+        ? 45
+        : 0;
   const exportKindBonus =
     candidate.exportKind === 'l3_hook'
       ? 140
@@ -2384,6 +2393,30 @@ export class SqliteAssetWorkbenchAdapter implements AssetWorkbenchPort {
         ),
       );
 
+      try {
+        const handledAssetIds = this.loadHandledAssetIds(db);
+        const existingIds = new Set(candidates.map((item) => item.id));
+        const existingFingerprints = new Set(candidates.map((item) => item.fingerprint));
+        const correctionCandidates = this.buildLiveCorrectionCandidates(
+          projectMap,
+          effectiveHandled,
+          handledAssetIds,
+        );
+        for (const candidate of correctionCandidates) {
+          if (
+            existingIds.has(candidate.id) ||
+            existingFingerprints.has(candidate.fingerprint)
+          ) {
+            continue;
+          }
+          existingIds.add(candidate.id);
+          existingFingerprints.add(candidate.fingerprint);
+          candidates.push(candidate);
+        }
+      } catch {
+        // Fail-open: never break existing candidates if live_correction_events is absent or malformed
+      }
+
       const filteredCandidates = candidates.filter(
         (candidate) =>
           !(
@@ -3491,6 +3524,36 @@ export class SqliteAssetWorkbenchAdapter implements AssetWorkbenchPort {
         HANDLED_ASSET_STATUSES.has(status)
       ) {
         handled.add(fingerprint);
+      }
+    }
+    return handled;
+  }
+
+  private loadHandledAssetIds(db: DatabaseSync): Set<string> {
+    const handled = new Set<string>();
+    if (!tableExists(db, 'assets')) {
+      return handled;
+    }
+
+    const cols = getTableColumns(db, 'assets');
+    const selectDismissReason = cols.has('dismiss_reason') ? ', dismiss_reason' : '';
+    const rows = db
+      .prepare(`SELECT asset_id, status${selectDismissReason} FROM assets`)
+      .all() as readonly RawAssetRow[];
+
+    for (const row of rows) {
+      const assetId = asNonEmptyString(row.asset_id);
+      const status = asNonEmptyString(row.status);
+      const dismissReason = asNonEmptyString(row.dismiss_reason);
+      if (status === 'archived' && dismissReason === 'uninstalled') {
+        continue;
+      }
+      if (
+        assetId !== undefined &&
+        status !== undefined &&
+        HANDLED_ASSET_STATUSES.has(status)
+      ) {
+        handled.add(assetId);
       }
     }
     return handled;
@@ -5683,6 +5746,247 @@ export class SqliteAssetWorkbenchAdapter implements AssetWorkbenchPort {
     };
   }
 
+  private buildLiveCorrectionCandidates(
+    projectMap: ReadonlyMap<string, ResolvedProject>,
+    handledFingerprints: ReadonlySet<string>,
+    handledAssetIds: ReadonlySet<string>,
+  ): AssetCandidate[] {
+    const clusters = listLiveCorrectionClusters({
+      dbPath: this.dbPath,
+      minCount: 2,
+    });
+    if (clusters.length === 0) {
+      return [];
+    }
+
+    const out: AssetCandidate[] = [];
+    for (const cluster of clusters) {
+      const candidate = this.buildSingleLiveCorrectionCandidate(
+        cluster,
+        projectMap,
+        handledFingerprints,
+        handledAssetIds,
+      );
+      if (candidate !== undefined) {
+        out.push(candidate);
+      }
+    }
+    return out;
+  }
+
+  private buildSingleLiveCorrectionCandidate(
+    cluster: LiveCorrectionCluster,
+    projectMap: ReadonlyMap<string, ResolvedProject>,
+    handledFingerprints: ReadonlySet<string>,
+    handledAssetIds: ReadonlySet<string>,
+  ): AssetCandidate | undefined {
+    const shortHash = createHash('sha256')
+      .update(`${cluster.fingerprint}\0${cluster.projectKey ?? ''}`)
+      .digest('hex')
+      .slice(0, 12);
+    const id = `sf_corr_${shortHash}`;
+    const fingerprint = `live_corr:${cluster.fingerprint}:${cluster.projectKey ?? 'global'}`;
+    if (handledAssetIds.has(id) || handledFingerprints.has(fingerprint)) {
+      return undefined;
+    }
+
+    const rawCwd = asNonEmptyString(cluster.cwd) ?? asNonEmptyString(cluster.projectKey);
+    const resolvedFromMap = this.resolveProject(rawCwd, projectMap);
+    const effectiveCwd = resolvedFromMap.projectCwd ?? rawCwd;
+    const scope: 'project' | 'global' = effectiveCwd !== undefined ? 'project' : 'global';
+    const projectName =
+      resolvedFromMap.projectCwd !== undefined
+        ? resolvedFromMap.projectName
+        : (asNonEmptyString(cluster.projectName) ??
+          (effectiveCwd !== undefined ? basename(effectiveCwd) || effectiveCwd : '全局'));
+
+    const kindLabelMap: Readonly<Record<LiveCorrectionCluster['kind'], string>> = {
+      approval_deny: '审批拒绝',
+      approval_deny_rule: '拦截底线',
+      wave_rollback: '波次回退',
+      manual_interrupt: '人工打断',
+      copy_steering: '纠偏指令',
+    };
+    const titlePrefixMap: Readonly<Record<LiveCorrectionCluster['kind'], string>> = {
+      approval_deny: '高频人工拦截',
+      approval_deny_rule: '高频底线拦截',
+      wave_rollback: '高频波次纠偏',
+      manual_interrupt: '高频人工打断',
+      copy_steering: '高频纠偏指令',
+    };
+    const kindLabel = kindLabelMap[cluster.kind];
+    const cleanBaseTitle = clipText(cleanRuleTitle(cluster.title), 48) || kindLabel;
+    const title = `${titlePrefixMap[cluster.kind]}：${cleanBaseTitle}`;
+
+    const cmd = asNonEmptyString(cluster.command);
+    const isCommandGuardCandidate =
+      cmd !== undefined &&
+      (cluster.kind === 'approval_deny' || cluster.kind === 'approval_deny_rule');
+    const reasonSuffix = cluster.reason ? `（原因：${clipText(cluster.reason, 80)}）` : '';
+    const cmdSuffix = cmd !== undefined ? `，涉及命令 \`${clipText(cmd, 80)}\`` : '';
+    const summaryText = `已触发 ${cluster.count} 次（${kindLabel}）${cmdSuffix}${reasonSuffix}。建议沉淀为显式规则或门禁，避免同类问题重复出现。`;
+
+    let targetOptions: AssetTargetOption[] = [];
+    if (isCommandGuardCandidate && cmd !== undefined) {
+      const tokens = cmd.replace(/\s+/gu, ' ').trim().split(' ').slice(0, 2);
+      const rawPattern = `\\b${tokens.map((t) => escapeRegExp(t)).join('\\s+')}\\b`;
+      let pattern = rawPattern;
+      try {
+        new RegExp(pattern, 'u');
+      } catch {
+        pattern = escapeRegExp(tokens[0] ?? cmd.slice(0, 24));
+      }
+      const guardRule: CommandGuardRule = {
+        id: `corr-${shortHash}`,
+        pattern,
+        action: cluster.kind === 'approval_deny_rule' ? 'deny' : 'confirm',
+        reason: clipText(
+          cluster.reason ?? `高频人工拦截（已触发 ${cluster.count} 次）：${cleanBaseTitle}`,
+          120,
+        ),
+        enabled: true,
+        assetId: id,
+        source: 'smartflow',
+      };
+      const policyDraft = JSON.stringify(
+        {
+          kind: 'commandGuard',
+          rule: guardRule,
+          examples: {
+            blocked: cmd,
+            allowed: '# 确认安全参数或改用替代命令后执行',
+          },
+        },
+        null,
+        2,
+      );
+      const policyPreview = `+ 已触发 ${cluster.count} 次（${kindLabel}）\n${buildPreviewDiff(policyDraft)}`;
+      const policyPath =
+        scope === 'project' && effectiveCwd !== undefined
+          ? vigilProjectPolicyPath(effectiveCwd, this.pathOpts)
+          : join(this.homeDir, '.agentpulse', 'rules.json');
+      const policyOption: AssetTargetOption = {
+        id: scope === 'project' ? 'vigil:policy:project' : 'global:policy',
+        label:
+          scope === 'project'
+            ? 'Vigil 私密硬门禁（不脏 Git · 自动生效）'
+            : '硬门禁 · rules.json',
+        exportKind: 'l3_hook',
+        targetPath: policyPath,
+        displayTargetPath: formatDisplayPath(policyPath, this.homeDir),
+        writeMode: 'append',
+        draftContent: policyDraft,
+        previewDiff: policyPreview,
+        canWrite: true,
+      };
+      const handbookPath =
+        scope === 'project' && effectiveCwd !== undefined
+          ? vigilProjectHandbookPath(effectiveCwd, this.pathOpts)
+          : join(vigilHandbookRulesDir(this.pathOpts), 'boundary.md');
+      const handbookDraft = `### ${cleanRuleTitle(title)}\n- ${summaryText}`;
+      const handbookOption: AssetTargetOption = {
+        id: scope === 'project' ? 'vigil:handbook:project' : 'vigil:handbook:global',
+        label:
+          scope === 'project'
+            ? 'Vigil 托管手册（项目私密 · 不脏 Git · 可卸载）'
+            : 'Vigil 托管手册（全局渐进披露 · 可卸载）',
+        exportKind: 'l1_rule',
+        targetPath: handbookPath,
+        displayTargetPath: formatDisplayPath(handbookPath, this.homeDir),
+        writeMode: 'append',
+        draftContent: handbookDraft,
+        previewDiff: buildPreviewDiff(handbookDraft),
+        canWrite: true,
+      };
+      targetOptions = [policyOption, handbookOption];
+    } else {
+      const handbookPath =
+        scope === 'project' && effectiveCwd !== undefined
+          ? vigilProjectHandbookPath(effectiveCwd, this.pathOpts)
+          : join(vigilHandbookRulesDir(this.pathOpts), 'boundary.md');
+      const handbookDraft = `### ${cleanRuleTitle(title)}\n- ${summaryText}`;
+      const handbookOption: AssetTargetOption = {
+        id: scope === 'project' && effectiveCwd !== undefined ? 'vigil:handbook:project' : 'vigil:handbook:global',
+        label:
+          scope === 'project' && effectiveCwd !== undefined
+            ? 'Vigil 托管手册（项目私密 · 不脏 Git · 可卸载）'
+            : 'Vigil 托管手册（全局渐进披露 · 可卸载）',
+        exportKind: 'l1_rule',
+        targetPath: handbookPath,
+        displayTargetPath: formatDisplayPath(handbookPath, this.homeDir),
+        writeMode: 'append',
+        draftContent: handbookDraft,
+        previewDiff: buildPreviewDiff(handbookDraft),
+        canWrite: true,
+      };
+      targetOptions = [handbookOption];
+      if (scope === 'project' && effectiveCwd !== undefined && existsSync(effectiveCwd)) {
+        const agentsDraft = `<!-- smartflow-asset: ${id} -->\n- **${cleanRuleTitle(title)}**：${summaryText}`;
+        targetOptions.push({
+          id: 'repo:agents',
+          label: '团队仓库 AGENTS.md（团队共享 · 写入 Git）',
+          exportKind: 'l1_rule',
+          targetPath: join(effectiveCwd, 'AGENTS.md'),
+          displayTargetPath: `${projectName}/AGENTS.md`,
+          writeMode: 'append',
+          draftContent: agentsDraft,
+          previewDiff: buildPreviewDiff(agentsDraft),
+          canWrite: true,
+        });
+      }
+    }
+
+    const primaryOption = targetOptions[0];
+    if (primaryOption === undefined) {
+      return undefined;
+    }
+
+    const evidences: AssetEvidenceSnippet[] = cluster.sampleEvents.map((ev) => ({
+      id: ev.eventId,
+      timestamp: ev.timestamp,
+      quote: clipText(ev.command ?? ev.detail ?? ev.title, 200),
+      contextNote: `${projectName} · ${kindLabel}${ev.reason ? ` · ${clipText(ev.reason, 48)}` : ''}`,
+    }));
+    const sourceDigest = computeCandidateSourceDigest(
+      title,
+      primaryOption.draftContent,
+      evidences,
+    );
+
+    return {
+      id,
+      fingerprint,
+      source: 'live_correction',
+      tier: scope === 'project' ? 'repo_rule' : 'global_stage',
+      exportKind: isCommandGuardCandidate ? 'l3_hook' : 'l1_rule',
+      scope,
+      projectName,
+      ...(cluster.projectKey !== undefined || effectiveCwd !== undefined
+        ? { projectKey: cluster.projectKey ?? effectiveCwd }
+        : {}),
+      ...(effectiveCwd === undefined ? {} : { projectCwd: effectiveCwd }),
+      categoryLabel:
+        isCommandGuardCandidate || cluster.kind === 'wave_rollback'
+          ? (CATEGORY_LABELS.boundary ?? '协作红线')
+          : (CATEGORY_LABELS.trap ?? '历史避坑'),
+      title,
+      draftContent: primaryOption.draftContent,
+      targetPath: primaryOption.targetPath,
+      displayTargetPath: primaryOption.displayTargetPath,
+      writeMode: primaryOption.writeMode,
+      previewDiff: primaryOption.previewDiff,
+      canWrite: primaryOption.canWrite,
+      targetOptions,
+      hitCount: cluster.count,
+      distinctSessionCount: Math.max(1, cluster.distinctSessionCount),
+      totalFollowupTokens: 0,
+      confidence: Math.min(0.95, 0.65 + cluster.count * 0.08),
+      latestAt: cluster.latestTs,
+      evidences,
+      sourceDigest,
+    };
+  }
+
   private rankAndCapCandidates(candidates: readonly AssetCandidate[]): AssetCandidate[] {
     const sorted = [...candidates].sort(
       (a, b) =>
@@ -5837,6 +6141,7 @@ export class SqliteAssetWorkbenchAdapter implements AssetWorkbenchPort {
       const sampleMatches: string[] = [...failureSamples];
       const isKnownReworkSignal =
         candidate.source === 'verdict_cluster' ||
+        candidate.source === 'live_correction' ||
         candidate.violatedAssetId !== undefined ||
         candidate.fingerprint.startsWith('signal:trap:') ||
         candidate.fingerprint.startsWith('signal:correction:') ||

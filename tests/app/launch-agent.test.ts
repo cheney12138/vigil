@@ -73,7 +73,7 @@ describe('renderLaunchAgentPlist', () => {
     );
     expect(xml).toContain('<key>HOME</key>\n      <string>/Users/tester</string>');
     expect(xml).toContain(
-      '/opt/homebrew/opt/node/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
+      '/opt/homebrew/opt/node/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin',
     );
   });
 

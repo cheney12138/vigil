@@ -59,7 +59,10 @@ import {
 import { GitGroundTruthAdapter } from '../adapters/git-ground-truth/index.js';
 import { FsPolicyEvaluator } from '../adapters/policy/fs-policy-loader.js';
 import { SqliteTrapMemoryAdapter } from '../adapters/smartflow/trap-memory.js';
-import { SqliteCommandBaselinesAdapter } from '../adapters/smartflow/command-baselines.js';
+import {
+  SqliteCommandBaselinesAdapter,
+  defaultSmartFlowTraceDbPath,
+} from '../adapters/smartflow/command-baselines.js';
 import { SqliteAssetWorkbenchAdapter } from '../adapters/smartflow/asset-workbench.js';
 import { SqliteHarnessAdoptionRecorder } from '../adapters/smartflow/harness-adoption-recorder.js';
 import { createArtifactEffectivenessEnricher } from '../adapters/smartflow/artifact-effectiveness-evaluator.js';
@@ -107,6 +110,17 @@ import {
 import { renderLiveWatchFrame } from './live-watch-renderer.js';
 import { ReplayService } from './replay-service.js';
 import { formatReplayReport, formatSessionList } from './report-formatter.js';
+
+/**
+ * Determines whether daemon cold-start should trigger a one-shot SmartFlow
+ * sync+mine pass to bootstrap `~/.smartflow/trace.db` on a fresh machine.
+ */
+export function shouldTriggerColdStartSmartFlowSync(
+  dbPath: string,
+  fileExists: (path: string) => boolean = existsSync,
+): boolean {
+  return !fileExists(dbPath);
+}
 
 /**
  * Composition root: the only place in the codebase that is allowed to know both
@@ -1474,6 +1488,20 @@ async function runDaemon(options: CliOptions): Promise<number> {
     },
   });
   // 停用 15 分钟周期性后台 sync+mine，保留 smartflowSyncer.runOrWait() 供用户主动刷新耗能透视/工坊时按需执行
+  let coldStartSyncTimer: ReturnType<typeof setTimeout> | undefined;
+  const smartflowDbPath = defaultSmartFlowTraceDbPath();
+  if (shouldTriggerColdStartSmartFlowSync(smartflowDbPath)) {
+    coldStartSyncTimer = setTimeout(() => {
+      coldStartSyncTimer = undefined;
+      process.stderr.write(
+        `[vigil] 首次冷启动未检测到 ${smartflowDbPath}，自动触发一次性历史会话扫描与规则挖掘…\n`,
+      );
+      void smartflowSyncer?.runOnce();
+    }, 2_500);
+    if (typeof coldStartSyncTimer.unref === 'function') {
+      coldStartSyncTimer.unref();
+    }
+  }
   traceRecorder.record('daemon_boot', {
     socket: socketPath,
     baselineCount: commandBaselines.size,
@@ -1570,6 +1598,10 @@ async function runDaemon(options: CliOptions): Promise<number> {
     }
     await Promise.race([
       Promise.resolve().then(() => {
+        if (coldStartSyncTimer !== undefined) {
+          clearTimeout(coldStartSyncTimer);
+          coldStartSyncTimer = undefined;
+        }
         smartflowSyncer?.stop();
         return daemon.stop().then(() => removeSocketFile(socketPath));
       }),
@@ -1584,6 +1616,10 @@ async function runDaemon(options: CliOptions): Promise<number> {
     process.stdout.write('Vigil Daemon 已停止，socket 已清理。\n');
     return 0;
   } finally {
+    if (coldStartSyncTimer !== undefined) {
+      clearTimeout(coldStartSyncTimer);
+      coldStartSyncTimer = undefined;
+    }
     smartflowSyncer?.stop();
     process.off('SIGHUP', onSighup);
     process.off('unhandledRejection', onUnhandledRejection);

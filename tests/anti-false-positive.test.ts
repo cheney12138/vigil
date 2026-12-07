@@ -357,7 +357,7 @@ describe('codex parity & config.toml', () => {
 // ============================================================================
 
 describe('claude & workbuddy parity', () => {
-  it('always_allow 生成 updatedPermissions（mcp__* 省略 ruleContent），AGY 也兼容 always_allow', async () => {
+  it('always_allow 对 Bash 绝不下发 * 通配 updatedPermissions，mcp__* 保持工具级放行，AGY 也兼容 always_allow', async () => {
     const bashAlways = await handleClaudeHook(
       {
         hook_event_name: 'PermissionRequest',
@@ -380,14 +380,6 @@ describe('claude & workbuddy parity', () => {
         hookEventName: 'PermissionRequest',
         decision: {
           behavior: 'allow',
-          updatedPermissions: [
-            {
-              type: 'addRules',
-              rules: [{ toolName: 'Bash', ruleContent: '*' }],
-              behavior: 'allow',
-              destination: 'session',
-            },
-          ],
         },
       },
     });
@@ -922,7 +914,7 @@ describe('LiveDaemon Antigravity anti-false-positive gate', () => {
       now: () => now,
     });
 
-    // 1) 子代理会话即便是外部 read_file + rm -rf 也跳过审批门禁
+    // 1) 子代理普通命令（无显式提权标记）跳过审批门禁（显式越界文件/提权审批仍会放行）
     daemon.handleBatch(
       agyBatch('agy-sub', [
         {
@@ -941,10 +933,9 @@ describe('LiveDaemon Antigravity anti-false-positive gate', () => {
           ts: TS,
           kind: 'action_started',
           callId: 'c-sub',
-          tool: 'read_file',
-          category: 'inspect',
-          targetPath: '/Users/demo/Downloads/secret.txt',
-          requiresApprovalHint: true,
+          tool: 'run_command',
+          category: 'verify',
+          command: 'npm test',
         },
         { id: 'lc-sub', parentId: 'a-sub', ts: TS, kind: 'lifecycle', state: 'executing_tool' },
       ], { cwd: `${CWD}-sub` }),
@@ -1152,5 +1143,201 @@ describe('LiveDaemon Antigravity anti-false-positive gate', () => {
     expect(daemon.getSnapshots().find((s) => s.sessionId === 'agy-danger-cmd')?.liveState).toBe(
       'waiting_user',
     );
+  });
+
+  it('2-Origin × Explicit Mode 契约精确标注 origin, transport, presentationMode 与 policyRuleLabel', async () => {
+    const captured: InteractionRequest[] = [];
+    const policy = {
+      version: 1 as const,
+      commandGuards: [
+        {
+          id: 'confirm-rm',
+          pattern: '\\brm\\s+-rf\\b',
+          action: 'confirm' as const,
+          reason: '测试策略门禁',
+        },
+      ],
+      codeRules: [],
+      deliveryContracts: [],
+    };
+    const capture = async (req: InteractionRequest): Promise<InteractionResponse> => {
+      captured.push(req);
+      return { requestId: req.requestId, action: 'allow' };
+    };
+
+    // 1. Claude PreToolUse policy gate
+    await handleClaudeHook(
+      {
+        hook_event_name: 'PreToolUse',
+        session_id: 'cl-meta',
+        cwd: CWD,
+        tool_name: 'Bash',
+        tool_input: { command: 'rm -rf /tmp/test' },
+      },
+      { policy, sendBeacon: () => undefined, requestInteraction: capture },
+    );
+
+    // 2. Codex PreToolUse policy gate
+    await handleCodexHook(
+      {
+        hook_event_name: 'PreToolUse',
+        session_id: 'cx-meta',
+        cwd: CWD,
+        tool_name: 'Bash',
+        tool_input: { command: 'rm -rf /tmp/test' },
+      },
+      {
+        configTomlPath: path.join(await makeTempDir('cx-meta-'), 'missing.toml'),
+        policy,
+        sendBeacon: () => undefined,
+        requestInteraction: capture,
+      },
+    );
+
+    // 3. Claude PermissionRequest: host_permission, plan_review, single_select, multi_select
+    await handleClaudeHook(
+      {
+        hook_event_name: 'PermissionRequest',
+        session_id: 'cl-meta',
+        cwd: CWD,
+        tool_name: 'Bash',
+        tool_input: { command: 'npm test' },
+      },
+      { sendBeacon: () => undefined, requestInteraction: capture },
+    );
+    await handleClaudeHook(
+      {
+        hook_event_name: 'PermissionRequest',
+        session_id: 'cl-meta',
+        cwd: CWD,
+        tool_name: 'ExitPlanMode',
+        tool_input: { plan: 'Step 1' },
+      },
+      { sendBeacon: () => undefined, requestInteraction: capture },
+    );
+    await handleClaudeHook(
+      {
+        hook_event_name: 'PermissionRequest',
+        session_id: 'cl-meta',
+        cwd: CWD,
+        tool_name: 'AskUserQuestion',
+        tool_input: {
+          questions: [{ question: 'Pick one', options: [{ label: 'A' }, { label: 'B' }] }],
+        },
+      },
+      { sendBeacon: () => undefined, requestInteraction: capture },
+    );
+    await handleClaudeHook(
+      {
+        hook_event_name: 'PermissionRequest',
+        session_id: 'cl-meta',
+        cwd: CWD,
+        tool_name: 'AskUserQuestion',
+        tool_input: {
+          questions: [
+            { question: 'Pick many', multiSelect: true, options: [{ label: 'X' }, { label: 'Y' }] },
+          ],
+        },
+      },
+      { sendBeacon: () => undefined, requestInteraction: capture },
+    );
+
+    // 4. Codex PermissionRequest: host_permission & single_select
+    const cxCfgDir = await makeTempDir('cx-perm-');
+    await handleCodexHook(
+      {
+        hook_event_name: 'PermissionRequest',
+        session_id: 'cx-meta',
+        cwd: CWD,
+        tool_name: 'Bash',
+        tool_input: { command: 'npm test' },
+      },
+      {
+        configTomlPath: path.join(cxCfgDir, 'missing.toml'),
+        sendBeacon: () => undefined,
+        requestInteraction: capture,
+      },
+    );
+    await handleCodexHook(
+      {
+        hook_event_name: 'PermissionRequest',
+        session_id: 'cx-meta',
+        cwd: CWD,
+        tool_name: 'request_user_input',
+        tool_input: {
+          questions: [{ question: 'Mode?', options: [{ label: 'Fast' }, { label: 'Safe' }] }],
+        },
+      },
+      {
+        configTomlPath: path.join(cxCfgDir, 'missing.toml'),
+        sendBeacon: () => undefined,
+        requestInteraction: capture,
+      },
+    );
+
+    expect(captured.map((r) => ({
+      agentType: r.agentType,
+      origin: r.origin,
+      transport: r.transport,
+      presentationMode: r.presentationMode,
+      policyRuleLabel: r.policyRuleLabel,
+    }))).toEqual([
+      {
+        agentType: 'claude-code',
+        origin: 'vigil_policy_hook',
+        transport: 'protocol_hook',
+        presentationMode: 'policy_gate',
+        policyRuleLabel: 'confirm-rm',
+      },
+      {
+        agentType: 'codex',
+        origin: 'vigil_policy_hook',
+        transport: 'protocol_hook',
+        presentationMode: 'policy_gate',
+        policyRuleLabel: 'confirm-rm',
+      },
+      {
+        agentType: 'claude-code',
+        origin: 'host_native_prompt',
+        transport: 'protocol_hook',
+        presentationMode: 'host_permission',
+        policyRuleLabel: undefined,
+      },
+      {
+        agentType: 'claude-code',
+        origin: 'host_native_prompt',
+        transport: 'protocol_hook',
+        presentationMode: 'plan_review',
+        policyRuleLabel: undefined,
+      },
+      {
+        agentType: 'claude-code',
+        origin: 'host_native_prompt',
+        transport: 'protocol_hook',
+        presentationMode: 'single_select',
+        policyRuleLabel: undefined,
+      },
+      {
+        agentType: 'claude-code',
+        origin: 'host_native_prompt',
+        transport: 'protocol_hook',
+        presentationMode: 'multi_select',
+        policyRuleLabel: undefined,
+      },
+      {
+        agentType: 'codex',
+        origin: 'host_native_prompt',
+        transport: 'protocol_hook',
+        presentationMode: 'host_permission',
+        policyRuleLabel: undefined,
+      },
+      {
+        agentType: 'codex',
+        origin: 'host_native_prompt',
+        transport: 'protocol_hook',
+        presentationMode: 'single_select',
+        policyRuleLabel: undefined,
+      },
+    ]);
   });
 });

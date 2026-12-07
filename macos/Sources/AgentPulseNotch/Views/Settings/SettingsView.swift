@@ -70,7 +70,7 @@ final class SettingsNavigationModel {
     }
 
     func focusPlaybook(_ playbookId: String?) {
-        selectedTab = .labs
+        selectedTab = .assets
         workshopSubtab = .strategies
         focusedPlaybookId = playbookId
         focusedPlaybookNonce &+= 1
@@ -82,7 +82,7 @@ final class SettingsNavigationModel {
     }
 
     func openExperienceDistill() {
-        selectedTab = .labs
+        selectedTab = .assets
         focusedPlaybookId = nil
         workshopSubtab = .experience
         requestScroll(to: "settingsTopAnchor")
@@ -91,14 +91,17 @@ final class SettingsNavigationModel {
 
 enum SettingsTab: String, CaseIterable, Identifiable {
     case islandScreen
+    case rulesAndAudit
+    case assets
     case automation
     case dataSources
     case costAudit
-    case labs
     case about
 
     static let primaryTabs: [SettingsTab] = [
         .islandScreen,
+        .rulesAndAudit,
+        .assets,
         .automation,
         .dataSources,
         .costAudit,
@@ -109,10 +112,11 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .islandScreen: return "灵动岛与提醒"
-        case .automation: return "守护与安全底线"
+        case .rulesAndAudit: return "审批与门禁"
+        case .assets: return "经验资产库"
+        case .automation: return "运行与守护"
         case .dataSources: return "Agent 接入"
         case .costAudit: return "耗能透视"
-        case .labs: return "实验室"
         case .about: return "关于与卸载"
         }
     }
@@ -120,10 +124,11 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .islandScreen: return "macwindow.on.rectangle"
+        case .rulesAndAudit: return "checkmark.shield"
+        case .assets: return "sparkles.rectangle.stack"
         case .automation: return "bolt.shield"
         case .dataSources: return "cable.connector"
         case .costAudit: return "flame"
-        case .labs: return "flask"
         case .about: return "info.circle"
         }
     }
@@ -148,7 +153,6 @@ struct SettingsView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.vigilEmbedInScrollView) private var embedInScrollView
-    @AppStorage(VigilPreferenceKeys.labsEnabled) private var labsEnabled: Bool = false
     @Namespace private var sidebarNavNamespace
 
     @State private var hoveredTab: SettingsTab?
@@ -201,16 +205,6 @@ struct SettingsView: View {
         .background(VigilSettingsTheme.contentBackground)
         .preferredColorScheme(.dark)
         .focusEffectDisabled()
-        .onAppear {
-            if !labsEnabled && navigation.selectedTab == .labs {
-                navigation.selectedTab = .about
-            }
-        }
-        .onChange(of: labsEnabled) { _, enabled in
-            if !enabled && navigation.selectedTab == .labs {
-                navigation.selectedTab = .about
-            }
-        }
     }
 
     // MARK: - 左侧导航栏
@@ -228,10 +222,6 @@ struct SettingsView: View {
                     sidebarButton(for: tab)
                 }
 
-                if labsEnabled {
-                    sidebarButton(for: .labs)
-                }
-
                 Rectangle()
                     .fill(Color.white.opacity(0.07))
                     .frame(height: 1)
@@ -244,7 +234,7 @@ struct SettingsView: View {
 
             Spacer(minLength: 16)
 
-            sidebarFooter
+            VigilSidebarFooterView(store: store, reduceMotion: reduceMotion)
                 .padding(.horizontal, 16)
                 .padding(.bottom, 16)
         }
@@ -317,35 +307,6 @@ struct SettingsView: View {
         .animation(.easeOut(duration: 0.12), value: isHovered)
     }
 
-    private var sidebarFooter: some View {
-        let shortVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"
-
-        return VStack(alignment: .leading, spacing: 8) {
-            Rectangle()
-                .fill(Color.white.opacity(0.07))
-                .frame(height: 1)
-                .padding(.bottom, 2)
-
-            HStack(spacing: 8) {
-                BreathingDot(
-                    color: store.isConnected ? PulsePalette.emerald : PulsePalette.amber,
-                    diameter: 6.5,
-                    animated: !reduceMotion
-                )
-
-                Text(store.isConnected ? "Daemon 已连通" : "Daemon 重连中")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.76))
-
-                Spacer(minLength: 0)
-            }
-
-            Text("v\(shortVersion)")
-                .font(.system(size: 11, weight: .regular, design: .monospaced))
-                .foregroundStyle(Color.white.opacity(0.42))
-        }
-    }
-
     // MARK: - 右侧内容区
 
     private var paneTransition: AnyTransition {
@@ -356,18 +317,28 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var contentPane: some View {
-        let paneContent = VStack(alignment: .leading, spacing: 0) {
+        let paneContent = LazyVStack(alignment: .leading, spacing: 0) {
             switch navigation.selectedTab {
             case .islandScreen:
                 IslandScreenSettingsTab(store: store)
+            case .rulesAndAudit:
+                RulesAndAuditView(
+                    store: store,
+                    navigation: navigation,
+                    accessibilityMonitor: accessibilityMonitor
+                )
+            case .assets:
+                HarnessWorkshopView(store: store, navigation: navigation)
             case .automation:
-                AutomationSettingsTab(store: store, loginItemModel: loginItemModel)
+                AutomationSettingsTab(
+                    store: store,
+                    loginItemModel: loginItemModel,
+                    navigation: navigation
+                )
             case .dataSources:
                 DataSourcesSettingsTab(store: store, navigation: navigation)
             case .costAudit:
                 CostAuditView(store: store, navigation: navigation, showPageHeader: true)
-            case .labs:
-                HarnessWorkshopView(store: store, navigation: navigation)
             case .about:
                 AboutSettingsTab(
                     store: store,
@@ -384,7 +355,7 @@ struct SettingsView: View {
             if embedInScrollView {
                 ScrollViewReader { proxy in
                     ScrollView(.vertical, showsIndicators: true) {
-                        VStack(alignment: .leading, spacing: 0) {
+                        LazyVStack(alignment: .leading, spacing: 0) {
                             Color.clear
                                 .frame(height: 0)
                                 .id("settingsTopAnchor")
@@ -418,6 +389,68 @@ struct SettingsView: View {
             }
         }
         .background(VigilSettingsTheme.contentBackground)
+    }
+}
+
+private struct VigilSidebarFooterView: View {
+    let store: PulseStore
+    let reduceMotion: Bool
+    @State private var isHoveringIssue = false
+
+    private static let githubIssueURL = URL(string: "https://github.com/cheney12138/vigil/issues/new")!
+
+    var body: some View {
+        let shortVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"
+
+        VStack(alignment: .leading, spacing: 8) {
+            Rectangle()
+                .fill(Color.white.opacity(0.07))
+                .frame(height: 1)
+                .padding(.bottom, 2)
+
+            HStack(spacing: 8) {
+                BreathingDot(
+                    color: store.isConnected ? PulsePalette.emerald : PulsePalette.amber,
+                    diameter: 6.5,
+                    animated: !reduceMotion
+                )
+
+                Text(store.isConnected ? "Daemon 已连通" : "Daemon 重连中")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.76))
+
+                Spacer(minLength: 0)
+            }
+
+            HStack(spacing: 6) {
+                Text("v\(shortVersion)")
+                    .font(.system(size: 11, weight: .regular, design: .monospaced))
+                    .foregroundStyle(Color.white.opacity(0.42))
+
+                Spacer(minLength: 4)
+
+                Button {
+                    NSWorkspace.shared.open(Self.githubIssueURL)
+                } label: {
+                    HStack(spacing: 2.5) {
+                        Text("提 Issue")
+                            .font(.system(size: 11, weight: .medium))
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 8.5, weight: .semibold))
+                    }
+                    .foregroundStyle(isHoveringIssue ? PulsePalette.sky : Color.white.opacity(0.48))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .focusEffectDisabled()
+                .onHover { hovering in
+                    isHoveringIssue = hovering
+                }
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isHoveringIssue)
+                .help("前往 GitHub 提交问题或建议（cheney12138/vigil）")
+            }
+        }
     }
 }
 
@@ -493,8 +526,6 @@ private struct IslandScreenSettingsTab: View {
     private var hideInFullscreen: Bool = false
     @AppStorage(VigilWindowPreferenceKeys.menuBarIconAvoidance)
     private var menuBarIconAvoidance: Bool = true
-    @AppStorage(VigilHotKeyPreferenceKeys.enabled)
-    private var hotKeysEnabled: Bool = true
     @AppStorage(VigilSoundPreferenceKeys.enabled)
     private var soundEnabled: Bool = VigilSoundDefaults.enabled
     @AppStorage(VigilSoundPreferenceKeys.volume)
@@ -513,7 +544,7 @@ private struct IslandScreenSettingsTab: View {
     var body: some View {
         SettingsPageHeader(
             title: "灵动岛与提醒",
-            subtitle: "控制灵动岛的多屏停靠、悬停展开、全局快捷键，以及完成微展、异常告警与提示音。"
+            subtitle: "控制灵动岛的多屏停靠、悬停展开，以及完成微展、异常告警与提示音。"
         ) {
             IslandScreenSchematicBanner(
                 placementMode: store.screenPlacementMode,
@@ -620,63 +651,19 @@ private struct IslandScreenSettingsTab: View {
                     store.setPinned(pinned, showFeedbackToast: false)
                 }
             }
-        }
 
-        VigilSettingsSection("全局快捷键") {
+            VigilSettingsDivider()
+
             VigilSettingsRow(
-                title: "启用全局快捷键",
-                description: "无需辅助功能权限，在任意宿主窗口前台时均可快速操控灵动岛。"
+                title: "卡片显示会话 Token 消耗",
+                description: "在灵动岛任务卡片状态栏展示当前会话的累计 Token 与估算费用；默认关闭以保持界面简洁。"
             ) {
                 VigilAnimatedToggle(
-                    isOn: hotKeysEnabled,
-                    accessibilityTitle: "启用全局快捷键"
+                    isOn: store.showSessionTokenUsage,
+                    accessibilityTitle: "卡片显示会话 Token 消耗"
                 ) { enabled in
-                    hotKeysEnabled = enabled
-                    GlobalHotKeyManager.shared.isEnabled = enabled
+                    store.setShowSessionTokenUsage(enabled)
                 }
-            }
-
-            VigilCollapsibleSubRow(isVisible: hotKeysEnabled) {
-                VStack(alignment: .leading, spacing: 10) {
-                    LazyVGrid(
-                        columns: [
-                            GridItem(.flexible(), spacing: 16),
-                            GridItem(.flexible(), spacing: 16),
-                        ],
-                        spacing: 8
-                    ) {
-                        hotKeyBindingItem(
-                            title: "展开 / 收起",
-                            shortcut: VigilHotKeyDefaults.displayLabel(for: .togglePanel)
-                        )
-                        hotKeyBindingItem(
-                            title: "批准当前审批",
-                            shortcut: VigilHotKeyDefaults.displayLabel(for: .approve)
-                        )
-                        hotKeyBindingItem(
-                            title: "拒绝当前审批",
-                            shortcut: VigilHotKeyDefaults.displayLabel(for: .deny)
-                        )
-                        hotKeyBindingItem(
-                            title: "跳回宿主窗口",
-                            shortcut: VigilHotKeyDefaults.displayLabel(for: .jumpToHost)
-                        )
-                    }
-
-                    HStack(spacing: 6) {
-                        Image(systemName: "info.circle")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(PulsePalette.sky.opacity(0.85))
-                        Text("防误批保护：收起态按审批键先展开聚焦，再次按下才生效。")
-                            .font(.system(size: 12, weight: .regular))
-                            .foregroundStyle(Color.white.opacity(0.66))
-                            .lineSpacing(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(.top, 2)
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 13)
             }
         }
 
@@ -970,29 +957,6 @@ private struct IslandScreenSettingsTab: View {
             }
         }
     }
-
-    private func hotKeyBindingItem(title: String, shortcut: String) -> some View {
-        HStack(spacing: 8) {
-            Text(title)
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(VigilSettingsTheme.rowTitle)
-                .lineLimit(1)
-            Spacer(minLength: 4)
-            Text(shortcut)
-                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                .foregroundStyle(Color.white.opacity(0.88))
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .fill(Color.white.opacity(0.08))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .stroke(Color.white.opacity(0.14), lineWidth: 1)
-                        )
-                )
-        }
-    }
 }
 
 private struct VigilSoundPreviewButton: View {
@@ -1028,39 +992,20 @@ private struct VigilSoundPreviewButton: View {
     }
 }
 
-// MARK: - Tab 2: 守护与安全底线
+// MARK: - Tab 2: 运行与守护
 
 private struct AutomationSettingsTab: View {
     let store: PulseStore
     let loginItemModel: LoginItemStatusModel
+    let navigation: SettingsNavigationModel
 
     var body: some View {
         SettingsPageHeader(
-            title: "守护与安全底线",
-            subtitle: "管理跨 Agent 高危终端拦截与仓库红线门禁，以及后台授权无感回切、断网自愈与自启行为。"
-        ) {
-            AutomationCircuitSchematicBanner(
-                restorePanelAfterBackgroundApproval: store.restorePanelAfterBackgroundApproval,
-                autoRetryEnabled: store.autoRetryEnabled,
-                autoRetryLimitPreset: store.autoRetryLimitPreset
-            )
-        }
+            title: "运行与守护",
+            subtitle: "管理跨 Agent 协作软提醒、网络闪断自愈、开机自启与后台 Daemon 托管。"
+        )
 
-        VigilSettingsSection("安全底线（跨 Agent）", isFirst: true) {
-            VigilSettingsRow(
-                title: "高危终端命令二次确认（默认关闭）",
-                description: "开启后，Vigil 会主动拦截 Pi / Antigravity 的 rm -rf（自动豁免 /tmp 临时清理）、git push -f、git reset --hard、sudo 并弹出明确标注『Vigil 高危拦截』的确认卡；关闭时仅转发宿主原生弹窗与你自配的仓库规则。"
-            ) {
-                VigilAnimatedToggle(
-                    isOn: store.dangerousCommandGuardEnabled,
-                    accessibilityTitle: "高危终端命令二次确认"
-                ) { enabled in
-                    store.setDangerousCommandGuardEnabled(enabled)
-                }
-            }
-
-            VigilSettingsDivider()
-
+        VigilSettingsSection("运行时协作提醒", isFirst: true) {
             VigilSettingsRow(
                 title: "跨 Agent 文件撞车与交付质检提醒",
                 description: "默认关闭。开启后仅在检测到同项目并发修改同一文件，或重复触发本地历史已解报错时，通过 Hook 静默递送一条单行提醒；常规对话零注入、不破坏模型缓存。"
@@ -1076,60 +1021,16 @@ private struct AutomationSettingsTab: View {
             VigilSettingsDivider()
 
             VigilSettingsRow(
-                title: "自定义仓库红线（~/.agentpulse/rules.json）",
-                description: "在 JSON 中自定义跨 Agent 硬门禁规则，让成熟工作流直接护航全部已接入宿主。"
+                title: "审批规则、原生转发与审计账本已统一收口至「审批与门禁」",
+                description: "集中管理 Vigil 前置拦截、GUI / TUI 原生弹窗转发策略与审批拦截审计记录。"
             ) {
                 VigilActionButton(
-                    title: "打开规则文件",
-                    icon: "doc.text",
-                    tone: .neutral
+                    title: "前往管理",
+                    icon: "checkmark.shield",
+                    tone: .accent
                 ) {
-                    openRulesFile()
+                    navigation.selectedTab = .rulesAndAudit
                 }
-            }
-        }
-
-        ApprovalAuditSettingsSection(store: store)
-
-        VigilSettingsSection("后台授权体验") {
-            VigilSettingsRow(
-                title: "后台放行后无感切回原面板",
-                description: "在灵动岛点击允许/拒绝放行其它后台会话时，提交完成后立即将 Antigravity 切回你原本正在浏览的对话并恢复输入框焦点（点击『去原窗口』除外）。"
-            ) {
-                VigilAnimatedToggle(
-                    isOn: store.restorePanelAfterBackgroundApproval,
-                    accessibilityTitle: "后台放行后无感切回原面板"
-                ) { enabled in
-                    store.setRestorePanelAfterBackgroundApproval(enabled)
-                }
-            }
-
-            VigilSettingsDivider()
-
-            VigilSettingsRow(
-                title: "前台宿主交互退让",
-                description: "正停留在发起请求的 GUI 面板或 TUI 焦点窗口时，0ms 退让给宿主原生弹窗；在其他面板或后台窗口工作时才由灵动岛接管，绝不漏弹窗。"
-            ) {
-                VigilSegmentedPicker(
-                    options: ForegroundDeferralMode.allCases,
-                    selection: store.foregroundDeferralMode,
-                    titleForOption: \.title,
-                    expands: false
-                ) { mode in
-                    store.setForegroundDeferralMode(mode)
-                }
-            } footer: {
-                HStack(spacing: 6) {
-                    Image(systemName: "info.circle")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(PulsePalette.sky.opacity(0.85))
-                    Text(store.foregroundDeferralMode.summary)
-                        .font(.system(size: 11.5, weight: .regular))
-                        .foregroundStyle(Color.white.opacity(0.62))
-                        .lineSpacing(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.top, 2)
             }
         }
 
@@ -1211,20 +1112,8 @@ private struct AutomationSettingsTab: View {
         }
 
         DaemonLifecycleSettingsSection(store: store)
-    }
 
-    private func openRulesFile() {
-        let fm = FileManager.default
-        let fileURL = fm.homeDirectoryForCurrentUser
-            .appendingPathComponent(".agentpulse/rules.json", isDirectory: false)
-        if !fm.fileExists(atPath: fileURL.path) {
-            let dirURL = fileURL.deletingLastPathComponent()
-            try? fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
-            if let data = "{}\n".data(using: .utf8) {
-                try? data.write(to: fileURL, options: .atomic)
-            }
-        }
-        AgentInstructionFileResolver.openFileURL(fileURL)
+        SoftwareUpdateSettingsSection()
     }
 }
 
@@ -1323,225 +1212,140 @@ struct DaemonLifecycleSettingsSection: View {
     }
 }
 
-private struct ApprovalAuditSettingsSection: View {
-    let store: PulseStore
+private struct SoftwareUpdateSettingsSection: View {
+    @State private var automaticallyChecksForUpdates: Bool = VigilUpdater.shared.automaticallyChecksForUpdates
+    @State private var lastCheckDescription: String? = VigilUpdater.shared.lastCheckDescription
+
+    private var shortVersion: String {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        if let version, !version.isEmpty {
+            return version
+        }
+        return "0.1.0"
+    }
 
     var body: some View {
-        let audit = store.approvalAudit
-        let recentRecords = Array(audit.records.prefix(15))
-
-        VigilSettingsSection("审批决策与审计") {
-            if let notice = store.lastApprovalRuleNotice?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !notice.isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: "checkmark.circle")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(PulsePalette.emerald)
-                    Text(notice)
-                        .font(.system(size: 12, weight: .regular))
-                        .foregroundStyle(Color.white.opacity(0.84))
-                        .fixedSize(horizontal: false, vertical: true)
+        VigilSettingsSection("应用版本与自动更新") {
+            VigilSettingsRow(
+                title: "自动检查更新",
+                description: "在后台定期检查 Vigil 新版本发布，并在发现更新时温和提醒。"
+            ) {
+                VigilAnimatedToggle(
+                    isOn: automaticallyChecksForUpdates,
+                    accessibilityTitle: "自动检查更新"
+                ) { enabled in
+                    automaticallyChecksForUpdates = enabled
+                    VigilUpdater.shared.automaticallyChecksForUpdates = enabled
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 11)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                VigilSettingsDivider()
             }
 
-            if !audit.activeRules.isEmpty {
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack(spacing: 8) {
-                        Text("本会话已记住的同类放行")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(VigilSettingsTheme.sectionTitle)
-                        Spacer(minLength: 8)
-                        Button {
-                            store.clearAllAlwaysAllowRules()
-                        } label: {
-                            Text("全部清空")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(PulsePalette.coral.opacity(0.92))
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .focusable(false)
-                        .focusEffectDisabled()
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 12)
-                    .padding(.bottom, 8)
+            VigilSettingsDivider()
 
-                    ForEach(Array(audit.activeRules.enumerated()), id: \.element.id) { index, rule in
-                        if index > 0 {
-                            VigilSettingsDivider()
-                        }
-                        HStack(spacing: 8) {
-                            Text(rule.displayLabel)
-                                .font(.system(size: 12, weight: .medium, design: .monospaced))
-                                .foregroundStyle(VigilSettingsTheme.rowTitle)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-
-                            Text("· \(rule.projectName) · 自动放行 \(rule.hitCount) 次")
-                                .font(.system(size: 11.5, weight: .regular))
-                                .foregroundStyle(VigilSettingsTheme.rowDescription)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-
-                            Spacer(minLength: 8)
-
-                            Button {
-                                store.revokeAlwaysAllowRule(sessionId: rule.sessionId, ruleKey: rule.ruleKey)
-                            } label: {
-                                Text("撤销")
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(PulsePalette.sky.opacity(0.92))
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .focusable(false)
-                            .focusEffectDisabled()
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 9)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-
-                VigilSettingsDivider()
-            }
-
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 8) {
-                    Text("近期审批与拦截记录")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(VigilSettingsTheme.sectionTitle)
-                    Spacer(minLength: 8)
-                    Button {
-                        store.refreshApprovalAudit()
-                    } label: {
-                        Text("刷新")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(Color.white.opacity(0.68))
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .focusable(false)
-                    .focusEffectDisabled()
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 12)
-                .padding(.bottom, 8)
-
-                if recentRecords.isEmpty {
-                    Text("暂无近期审批或拦截记录。后台触发权限确认或命中规则后会实时显示在这里。")
-                        .font(.system(size: 12, weight: .regular))
-                        .foregroundStyle(Color.white.opacity(0.50))
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 13)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                } else {
-                    ForEach(Array(recentRecords.enumerated()), id: \.element.id) { index, record in
-                        if index > 0 {
-                            VigilSettingsDivider()
-                        }
-                        VStack(alignment: .leading, spacing: 3.5) {
-                            HStack(spacing: 7) {
-                                Circle()
-                                    .fill(Self.outcomeColor(record.outcome))
-                                    .frame(width: 6, height: 6)
-
-                                Text(record.headline.isEmpty ? record.toolName : record.headline)
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundStyle(VigilSettingsTheme.rowTitle)
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-
-                                Spacer(minLength: 8)
-
-                                Text(Self.relativeTimeLabel(for: record.ts))
-                                    .font(.system(size: 11, weight: .regular))
-                                    .monospacedDigit()
-                                    .foregroundStyle(Color.white.opacity(0.46))
-                                    .lineLimit(1)
-                            }
-
-                            Text(Self.auditDetailLine(for: record))
-                                .font(.system(size: 10.5, weight: .regular, design: .monospaced))
-                                .foregroundStyle(Color.white.opacity(0.54))
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
+            VigilSettingsRow(
+                title: "当前版本 v\(shortVersion)",
+                description: lastCheckDescription ?? (
+                    VigilUpdater.shared.isSparkleAvailable
+                        ? "支持通过 Sparkle 校验签名并原地安装新版本。"
+                        : "当前为离线开发构建；正式安装包启用自动更新。"
+                )
+            ) {
+                VigilActionButton(
+                    title: "检查更新…",
+                    icon: "arrow.down.circle",
+                    tone: .neutral
+                ) {
+                    VigilUpdater.shared.checkForUpdates()
+                    lastCheckDescription = VigilUpdater.shared.lastCheckDescription
                 }
             }
         }
         .onAppear {
-            store.refreshApprovalAudit()
+            automaticallyChecksForUpdates = VigilUpdater.shared.automaticallyChecksForUpdates
+            lastCheckDescription = VigilUpdater.shared.lastCheckDescription
         }
-    }
-
-    private static func outcomeColor(_ outcome: ApprovalAuditOutcome) -> Color {
-        switch outcome {
-        case .allow:
-            return PulsePalette.emerald
-        case .alwaysAllow, .autoAllow:
-            return PulsePalette.sky
-        case .deny, .denyAndRule, .policyBlock:
-            return PulsePalette.coral
-        case .policyConfirm:
-            return PulsePalette.amber
-        case .fallbackNative, .timeout:
-            return Color.white.opacity(0.38)
-        }
-    }
-
-    private static func auditDetailLine(for record: ApprovalAuditRecord) -> String {
-        var parts = [record.outcome.label]
-        let project = record.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !project.isEmpty {
-            parts.append(project)
-        }
-        if let matched = record.matchedPattern?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !matched.isEmpty {
-            parts.append(matched)
-        } else if let rawCommand = record.command?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !rawCommand.isEmpty {
-            let singleLine = rawCommand
-                .components(separatedBy: .whitespacesAndNewlines)
-                .filter { !$0.isEmpty }
-                .joined(separator: " ")
-            let clipped = singleLine.count > 60 ? String(singleLine.prefix(60)) + "…" : singleLine
-            parts.append(clipped)
-        }
-        return parts.joined(separator: " · ")
-    }
-
-    private static func relativeTimeLabel(for rawTs: Double, now: Date = Date()) -> String {
-        guard rawTs > 0, rawTs.isFinite else { return "" }
-        let tsMs = rawTs < 100_000_000_000 ? rawTs * 1000 : rawTs
-        let deltaSeconds = max(0, Int((now.timeIntervalSince1970 * 1000 - tsMs) / 1000))
-        if deltaSeconds < 60 { return "刚刚" }
-        if deltaSeconds < 3600 { return "\(deltaSeconds / 60) 分钟前" }
-        if deltaSeconds < 86400 { return "\(deltaSeconds / 3600) 小时前" }
-        return "\(deltaSeconds / 86400) 天前"
     }
 }
 
+
+
 // MARK: - Tab 3: Agent 接入
+
+enum DataSourcesSessionGrouping {
+    struct GroupedBrandUsage: Equatable, Sendable {
+        var sessionCount: Int = 0
+        var totalTurns: Int = 0
+        var totalActions: Int = 0
+        var totalTokens: Int = 0
+        var outputTokens: Int = 0
+        var lastActivityAt: Double?
+        var latestModel: String?
+        private var latestModelActivityAt: Double = -.infinity
+
+        mutating func merge(_ session: LiveSessionSnapshot) {
+            sessionCount += 1
+            totalTurns += session.projection.summary.totalTurns
+            totalActions += session.projection.summary.totalActions
+            for turn in session.projection.turns {
+                if let tokens = turn.stopAttribution?.totalTokens {
+                    totalTokens += tokens
+                }
+                if let outTokens = turn.stopAttribution?.outputTokens {
+                    outputTokens += outTokens
+                }
+            }
+            if session.lastActivityAt > 0 {
+                if let currentMax = lastActivityAt {
+                    if session.lastActivityAt > currentMax {
+                        lastActivityAt = session.lastActivityAt
+                    }
+                } else {
+                    lastActivityAt = session.lastActivityAt
+                }
+            }
+            if let rawModel = session.projection.turns.last?.stopAttribution?.model?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawModel.isEmpty,
+               session.lastActivityAt > latestModelActivityAt {
+                latestModelActivityAt = session.lastActivityAt
+                latestModel = rawModel
+            }
+        }
+    }
+
+    static func normalizedBrandKey(for agentType: String) -> String {
+        switch AgentBrand(agentType: agentType) {
+        case .pi: return "pi"
+        case .gemini: return "gemini"
+        case .claude: return "claude"
+        case .codex: return "codex"
+        case .workbuddy: return "workbuddy"
+        case .dsh: return "dsh"
+        case .copilot: return "copilot"
+        }
+    }
+
+    static func groupedUsage(from sessions: [LiveSessionSnapshot]) -> [String: GroupedBrandUsage] {
+        var grouped: [String: GroupedBrandUsage] = [:]
+        for session in sessions {
+            let key = normalizedBrandKey(for: session.agentType)
+            grouped[key, default: GroupedBrandUsage()].merge(session)
+        }
+        return grouped
+    }
+
+    static func groupedSessionCounts(from sessions: [LiveSessionSnapshot]) -> [String: Int] {
+        var counts: [String: Int] = [:]
+        for session in sessions {
+            let key = normalizedBrandKey(for: session.agentType)
+            counts[key, default: 0] += 1
+        }
+        return counts
+    }
+}
 
 private struct DataSourcesSettingsTab: View {
     let store: PulseStore
     let navigation: SettingsNavigationModel
-
-    @AppStorage(VigilPreferenceKeys.labsEnabled)
-    private var labsEnabled: Bool = false
 
     @AppStorage(VigilPreferenceKeys.claudeMascotVariant)
     private var claudeVariantRaw: String = ClaudeMascotVariant.auto.rawValue
@@ -1573,9 +1377,7 @@ private struct DataSourcesSettingsTab: View {
         case .agents:
             return "统一管理 \(orderedAgentSources.count) 类 Coding Agent 的实时会话监听、审批 Hook 与全局规范文件入口。"
         case .models:
-            return labsEnabled
-                ? "自动发现本机已登录模型渠道，为「手办解读」与「经验复核」指定模型或接入外部 API，修改后实时热生效。"
-                : "自动发现本机已登录模型渠道，为灵动岛「手办解读」指定模型或接入外部 API，修改后实时热生效。"
+            return "自动发现本机已登录模型渠道，为「手办解读」与「经验复核」指定模型或接入外部 API，修改后实时热生效。"
         }
     }
 
@@ -1598,8 +1400,14 @@ private struct DataSourcesSettingsTab: View {
         switch navigation.dataSourcesSubtab {
         case .agents:
             let sources = orderedAgentSources
+            let groupedUsageByBrand = DataSourcesSessionGrouping.groupedUsage(from: store.sessions)
+            let resolvedUsageBySourceId = Dictionary(
+                uniqueKeysWithValues: sources.map { source in
+                    (source.id, resolvedUsage(for: source, groupedUsageByBrand: groupedUsageByBrand))
+                }
+            )
 
-            fleetSummaryBar(sources: sources)
+            fleetSummaryBar(sources: sources, usageBySourceId: resolvedUsageBySourceId)
                 .padding(.top, 18)
 
             Text("Agent 数据源与交互 Hook")
@@ -1618,7 +1426,9 @@ private struct DataSourcesSettingsTab: View {
                 spacing: 12
             ) {
                 ForEach(sources, id: \.id) { source in
-                    gridAgentSourceCard(source)
+                    let usage = resolvedUsageBySourceId[source.id]
+                        ?? resolvedUsage(for: source, groupedUsageByBrand: groupedUsageByBrand)
+                    gridAgentSourceCard(source, usage: usage)
                 }
             }
 
@@ -1786,35 +1596,24 @@ private struct DataSourcesSettingsTab: View {
         let valueColor: Color
     }
 
-    private func resolvedUsage(for source: AgentSourceStatus) -> ResolvedAgentUsage {
-        let brand = AgentBrand(agentType: source.id)
-        let matchingSessions = store.sessions.filter { AgentBrand(agentType: $0.agentType) == brand }
+    private func resolvedUsage(
+        for source: AgentSourceStatus,
+        groupedUsageByBrand: [String: DataSourcesSessionGrouping.GroupedBrandUsage]
+    ) -> ResolvedAgentUsage {
+        let brandKey = DataSourcesSessionGrouping.normalizedBrandKey(for: source.id)
+        let sessionMetrics = groupedUsageByBrand[brandKey]
         let backend = source.usage
 
-        let sessionTurns = matchingSessions.reduce(0) { $0 + $1.projection.summary.totalTurns }
-        let sessionActions = matchingSessions.reduce(0) { $0 + $1.projection.summary.totalActions }
-        let sessionTotalTokens = matchingSessions.reduce(0) { sum, session in
-            sum + session.projection.turns.compactMap(\.stopAttribution?.totalTokens).reduce(0, +)
-        }
-        let sessionOutputTokens = matchingSessions.reduce(0) { sum, session in
-            sum + session.projection.turns.compactMap(\.stopAttribution?.outputTokens).reduce(0, +)
-        }
-        let sessionLastActivity = matchingSessions.map(\.lastActivityAt).filter { $0 > 0 }.max()
-        let sessionLatestModel = matchingSessions
-            .sorted(by: { $0.lastActivityAt > $1.lastActivityAt })
-            .compactMap { $0.projection.turns.last?.stopAttribution?.model?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first(where: { !$0.isEmpty })
-
         let backendModel = backend?.latestModel?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedModel = (backendModel?.isEmpty == false ? backendModel : nil) ?? sessionLatestModel
+        let resolvedModel = (backendModel?.isEmpty == false ? backendModel : nil) ?? sessionMetrics?.latestModel
 
         return ResolvedAgentUsage(
-            trackedSessions: (backend?.trackedSessions ?? 0) > 0 ? backend!.trackedSessions : matchingSessions.count,
-            totalTurns: (backend?.totalTurns ?? 0) > 0 ? backend!.totalTurns : sessionTurns,
-            totalActions: (backend?.totalActions ?? 0) > 0 ? backend!.totalActions : sessionActions,
-            totalTokens: (backend?.totalTokens ?? 0) > 0 ? backend!.totalTokens : sessionTotalTokens,
-            outputTokens: (backend?.outputTokens ?? 0) > 0 ? backend!.outputTokens : sessionOutputTokens,
-            lastActivityAt: backend?.lastActivityAt ?? sessionLastActivity,
+            trackedSessions: (backend?.trackedSessions ?? 0) > 0 ? backend!.trackedSessions : (sessionMetrics?.sessionCount ?? 0),
+            totalTurns: (backend?.totalTurns ?? 0) > 0 ? backend!.totalTurns : (sessionMetrics?.totalTurns ?? 0),
+            totalActions: (backend?.totalActions ?? 0) > 0 ? backend!.totalActions : (sessionMetrics?.totalActions ?? 0),
+            totalTokens: (backend?.totalTokens ?? 0) > 0 ? backend!.totalTokens : (sessionMetrics?.totalTokens ?? 0),
+            outputTokens: (backend?.outputTokens ?? 0) > 0 ? backend!.outputTokens : (sessionMetrics?.outputTokens ?? 0),
+            lastActivityAt: backend?.lastActivityAt ?? sessionMetrics?.lastActivityAt,
             latestModel: resolvedModel
         )
     }
@@ -1889,14 +1688,13 @@ private struct DataSourcesSettingsTab: View {
         )
     }
 
-    private func gridAgentSourceCard(_ source: AgentSourceStatus) -> some View {
+    private func gridAgentSourceCard(_ source: AgentSourceStatus, usage: ResolvedAgentUsage) -> some View {
         let meta = metadata(for: source)
         let badge = sourceStatusBadge(for: source)
         let brand = AgentBrand(agentType: source.id)
         let isProcessing = source.activeSessionCount > 0 && source.monitoringEnabled
         let isHookInFlight = store.inFlightSourceIds.contains(source.id)
         let feedback = store.lastSourceControlResult?.sourceId == source.id ? store.lastSourceControlResult : nil
-        let usage = resolvedUsage(for: source)
         let activity = formattedRelativeTime(usage.lastActivityAt, isActive: source.activeSessionCount > 0)
         let cardShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
 
@@ -2076,8 +1874,21 @@ private struct DataSourcesSettingsTab: View {
         }
     }
 
-    private func fleetSummaryBar(sources: [AgentSourceStatus]) -> some View {
-        let resolvedPairs = sources.map { ($0, resolvedUsage(for: $0)) }
+    private func fleetSummaryBar(
+        sources: [AgentSourceStatus],
+        usageBySourceId: [String: ResolvedAgentUsage]
+    ) -> some View {
+        let resolvedPairs = sources.map { source in
+            (source, usageBySourceId[source.id] ?? ResolvedAgentUsage(
+                trackedSessions: 0,
+                totalTurns: 0,
+                totalActions: 0,
+                totalTokens: 0,
+                outputTokens: 0,
+                lastActivityAt: nil,
+                latestModel: nil
+            ))
+        }
         let readyCount = sources.filter { $0.detectedOnDisk || $0.activeSessionCount > 0 }.count
         let activeTotal = sources.reduce(0) { $0 + $1.activeSessionCount }
         let totalFleetTokens = resolvedPairs.reduce(0) { $0 + $1.1.totalTokens }
@@ -2433,7 +2244,6 @@ private struct AboutSettingsTab: View {
     let accessibilityMonitor: AccessibilityTrustMonitor
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @AppStorage(VigilPreferenceKeys.labsEnabled) private var labsEnabled: Bool = false
     @State private var isRefreshedState = false
     @State private var refreshRotationDegrees: Double = 0
     @State private var refreshResetTask: Task<Void, Never>?
@@ -2448,7 +2258,7 @@ private struct AboutSettingsTab: View {
         VigilSettingsSection("系统权限体检", isFirst: true) {
             VigilSettingsRow(
                 title: "macOS 辅助功能（Accessibility）",
-                description: "用于在灵动岛内直接点击宿主授权确认框、无感回切会话面板及精准跳转终端窗口。"
+                description: "用于感知宿主前台窗口状态、检测待确认提醒，以及一键精准跳转回对应终端 Tab / IDE 会话窗口。"
             ) {
                 HStack(spacing: 10) {
                     VigilStatusBadge(
@@ -2479,7 +2289,7 @@ private struct AboutSettingsTab: View {
                 icon: "sparkles",
                 tint: PulsePalette.sky,
                 title: "戳 3D 手办触发 AI 解读",
-                description: "任务结束后点击手办总结实质改动与关键取舍；右键手办可随时切换右上伴生 / 左侧 Hero 布局。"
+                description: "任务结束后直接点击 3D 手办，按需生成实质改动与关键取舍的中文交付解读。"
             )
 
             VigilSettingsDivider()
@@ -2488,16 +2298,16 @@ private struct AboutSettingsTab: View {
                 icon: "arrow.up.right",
                 tint: PulsePalette.emerald,
                 title: "点击状态行 ↗ 回原窗口",
-                description: "状态耗时右侧轻点 ↗（或按 ⌘⇧J）精准切回对应终端 Tab / IDE 会话。"
+                description: "状态耗时右侧轻点 ↗，精准切回对应终端 Tab / IDE 会话窗口。"
             )
 
             VigilSettingsDivider()
 
             onboardingTutorialRow(
-                icon: "keyboard",
+                icon: "bell.badge",
                 tint: PulsePalette.violet,
-                title: "键盘二段式快捷审批",
-                description: "⌘⇧V 呼出/收起灵动岛，⌘⇧A / D 先展开确认、再按生效，全程不离键盘。"
+                title: "灵动岛直批与跨应用提醒",
+                description: "悬停或点击灵动岛展开控制台；待确认审批或异常卡住时自动弹出提醒，支持直批 Hook 门禁或一键跳回原窗口处理。"
             )
 
             VigilSettingsDivider()
@@ -2612,20 +2422,6 @@ private struct AboutSettingsTab: View {
         if showManagedArtifacts {
             ManagedArtifactsView(store: store)
                 .padding(.top, 16)
-        }
-
-        VigilSettingsSection("实验室（Labs）") {
-            VigilSettingsRow(
-                title: "启用离线效率策略与经验沉淀（实验性）",
-                description: "开启后将在左侧栏显示「实验室」页，用于体验离线轨迹挖掘、效率策略体检与经验沉淀工作台。"
-            ) {
-                VigilAnimatedToggle(
-                    isOn: labsEnabled,
-                    accessibilityTitle: "启用离线效率策略与经验沉淀（实验性）"
-                ) { enabled in
-                    labsEnabled = enabled
-                }
-            }
         }
     }
 

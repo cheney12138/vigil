@@ -166,6 +166,19 @@ function extractTextFromBlocks(content: unknown): string {
   return parts.join('\n');
 }
 
+function countImageBlocks(content: unknown): number {
+  const arr = asArray(content);
+  if (arr === undefined) return 0;
+  let count = 0;
+  for (const item of arr) {
+    const obj = asObject(item);
+    if (obj !== undefined && asString(obj['type']) === 'image') {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 function cleanClaudeUserPrompt(raw: string): string {
   let cleaned = raw;
   for (const pattern of SYNTHETIC_USER_XML_PATTERNS) {
@@ -474,19 +487,8 @@ export class ClaudeCodeSessionParser {
       const ts = toEpochMs(d['timestamp'], this.lastTs);
       this.lastTs = Math.max(this.lastTs, ts);
 
+      // Claude Code `type === 'summary'` nodes are session title / resume metadata, not context compactions.
       if (type === 'summary') {
-        const summaryText = nonEmptyString(asString(d['summary']));
-        if (summaryText !== undefined) {
-          ensureMetaBeforeFact(ts);
-          const compaction: CompactionFact = {
-            kind: 'compaction',
-            id: this.uniqueId(`${this.sessionId}:l${lineNo}:summary`),
-            parentId: this.previousFactId,
-            ts,
-            summarySnippet: summarize(summaryText, ERROR_SUMMARY_LIMIT),
-          };
-          pushFact(compaction);
-        }
         continue;
       }
 
@@ -646,14 +648,16 @@ export class ClaudeCodeSessionParser {
         // 2) Process genuine human prompt text
         const rawUserText = extractTextFromBlocks(content);
         const cleanedPrompt = cleanClaudeUserPrompt(rawUserText);
-        if (cleanedPrompt.length > 0) {
+        const imageCount = countImageBlocks(content);
+        if (cleanedPrompt.length > 0 || imageCount > 0) {
           ensureMetaBeforeFact(ts);
           const prompt: UserPromptFact = {
             kind: 'user_prompt',
             id: this.uniqueId(`${this.sessionId}:l${lineNo}:prompt`),
             parentId: this.previousFactId,
             ts,
-            text: cleanedPrompt,
+            text: cleanedPrompt.length > 0 ? cleanedPrompt : '[图片]',
+            ...(imageCount > 0 ? { imageCount } : {}),
           };
           pushFact(prompt);
 
@@ -676,17 +680,34 @@ export class ClaudeCodeSessionParser {
         const isApiError = d['isApiErrorMessage'] === true;
 
         const outputTokens = asNumber(usage?.['output_tokens']);
-        const inputTokens = asNumber(usage?.['input_tokens']) ?? 0;
-        const cacheReadTokens = asNumber(usage?.['cache_read_input_tokens']) ?? 0;
-        const cacheWriteTokens = asNumber(usage?.['cache_creation_input_tokens']) ?? 0;
+        const inputTokensRaw = asNumber(usage?.['input_tokens']);
+        const cacheReadTokensRaw = asNumber(usage?.['cache_read_input_tokens']);
+        const cacheCreationTokensRaw = asNumber(usage?.['cache_creation_input_tokens']);
+        const inputTokens = inputTokensRaw ?? 0;
+        const cacheReadTokensVal = cacheReadTokensRaw ?? 0;
+        const cacheWriteTokensVal = cacheCreationTokensRaw ?? 0;
         const hasUsage =
           outputTokens !== undefined ||
           inputTokens > 0 ||
-          cacheReadTokens > 0 ||
-          cacheWriteTokens > 0;
+          cacheReadTokensVal > 0 ||
+          cacheWriteTokensVal > 0;
         const totalTokens = hasUsage
-          ? inputTokens + cacheReadTokens + cacheWriteTokens + (outputTokens ?? 0)
+          ? inputTokens + cacheReadTokensVal + cacheWriteTokensVal + (outputTokens ?? 0)
           : undefined;
+        const hasPromptTelemetry =
+          inputTokensRaw !== undefined ||
+          cacheReadTokensRaw !== undefined ||
+          cacheCreationTokensRaw !== undefined;
+        const uncachedInputTokens = hasPromptTelemetry
+          ? Math.max(0, Math.round((inputTokensRaw ?? 0) + (cacheCreationTokensRaw ?? 0)))
+          : undefined;
+        const cacheReadTokens = hasPromptTelemetry
+          ? Math.max(0, Math.round(cacheReadTokensRaw ?? 0))
+          : undefined;
+        const cacheWriteTokens =
+          cacheCreationTokensRaw !== undefined
+            ? Math.max(0, Math.round(cacheCreationTokensRaw))
+            : undefined;
 
         const contentBlocks = asArray(content);
         const textChunks: string[] = [];
@@ -933,6 +954,9 @@ export class ClaudeCodeSessionParser {
           ...(emittedToolCallsInMsg > 0 ? { toolCallCount: emittedToolCallsInMsg } : {}),
           ...(outputTokens !== undefined ? { outputTokens } : {}),
           ...(totalTokens !== undefined ? { totalTokens } : {}),
+          ...(uncachedInputTokens !== undefined ? { uncachedInputTokens } : {}),
+          ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+          ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
         };
         pushFact(note);
       }

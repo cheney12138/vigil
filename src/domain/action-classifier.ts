@@ -513,6 +513,21 @@ const LOG_PREFIX =
 const ERROR_KEYWORDS =
   /(error|exception|fail|fatal|panic|cannot|can't|unable|refused|denied|not found|no such|undefined|unexpected|invalid|timeout|abort|crash|warn|traceback|errno|enoent)/i;
 
+const AGY_SANDBOX_BOILERPLATE =
+  /there were sandbox errors that may or may not be related to the failure\.[\s\S]*?explicit user permission\.?\s*/gi;
+const COMMAND_EXITED_PREFIX = /^\s*command exited with code \d+\.?\s*/i;
+const COMMAND_OUTPUT_PREFIX = /^\s*command output:\s*/i;
+
+function isBoilerplateWrapperLine(line: string): boolean {
+  return (
+    /^command exited with code \d+\.?$/i.test(line) ||
+    /^there were sandbox errors\b/i.test(line) ||
+    /^if you think the failure is because of running in the sandbox\b/i.test(line) ||
+    /^command output:?$/i.test(line) ||
+    /^(?:created|completed) at:/i.test(line)
+  );
+}
+
 /** Last path segment of `a/b/c.ts:12:5` -> `c.ts`. */
 function basenameOf(matchText: string): string {
   const withoutLines = matchText.replace(/(?::\d+)+$/, '');
@@ -532,7 +547,17 @@ export function normalizeErrorFingerprint(text: string): string {
   if (typeof text !== 'string') {
     return '';
   }
-  const cleaned = text.replace(ANSI_ESCAPE, ' ');
+  const ansiStripped = text.replace(ANSI_ESCAPE, ' ');
+  const withoutSandbox = ansiStripped.replace(AGY_SANDBOX_BOILERPLATE, '\n');
+  const afterSandbox = withoutSandbox.trim().length > 0 ? withoutSandbox : ansiStripped;
+  const withoutExitPrefix = afterSandbox
+    .replace(COMMAND_EXITED_PREFIX, '')
+    .replace(COMMAND_OUTPUT_PREFIX, '');
+  const exitPrefixCandidateLines = withoutExitPrefix
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !isBoilerplateWrapperLine(line));
+  const cleaned = exitPrefixCandidateLines.length > 0 ? withoutExitPrefix : afterSandbox;
   const lines = cleaned
     .split(/\r?\n/)
     .map((line) => line.trim())
@@ -541,7 +566,13 @@ export function normalizeErrorFingerprint(text: string): string {
     return '';
   }
 
-  const head = lines.find((line) => ERROR_KEYWORDS.test(line)) ?? lines[0]!;
+  const meaningfulLines = lines.filter((line) => !isBoilerplateWrapperLine(line));
+  const candidateLines =
+    meaningfulLines.length > 0
+      ? meaningfulLines
+      : lines.filter((line) => /^command exited with code \d+/i.test(line));
+  const fallbackLines = candidateLines.length > 0 ? candidateLines : lines;
+  const head = fallbackLines.find((line) => ERROR_KEYWORDS.test(line)) ?? fallbackLines[0]!;
   let value = head.toLowerCase();
 
   value = value.replace(ISO_TIMESTAMP, '<ts>');

@@ -72,6 +72,8 @@ function defaultPathEnv(nodePath: string): string {
     '/usr/local/bin',
     '/usr/bin',
     '/bin',
+    '/usr/sbin',
+    '/sbin',
   ].filter((entry) => entry.length > 0);
   return Array.from(new Set(entries)).join(':');
 }

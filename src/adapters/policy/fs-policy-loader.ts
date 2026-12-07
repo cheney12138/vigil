@@ -8,10 +8,10 @@
 // Fail-safe: missing or malformed files degrade gracefully to EMPTY_POLICY.
 // ============================================================================
 
-import { readFileSync, statSync } from 'node:fs';
-import { readFile, stat } from 'node:fs/promises';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { readFile, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
 import {
   EMPTY_POLICY,
@@ -81,9 +81,9 @@ function mergeThreeLayerPolicies(
   }
   const mergedPrivate =
     privateProjectPolicy !== undefined
-      ? mergePolicies(globalPolicy, privateProjectPolicy)
+      ? mergePolicies(globalPolicy, privateProjectPolicy, { allowDowngrade: true })
       : globalPolicy;
-  return mergePolicies(mergedPrivate, repoPolicy);
+  return mergePolicies(mergedPrivate, repoPolicy, { allowDowngrade: false });
 }
 
 /**
@@ -109,17 +109,53 @@ export function loadMergedPolicySync(
   return mergeThreeLayerPolicies(globalPolicy, privateProjectPolicy, repoPolicy);
 }
 
+function resolveExistingAncestorSync(targetPath: string): string {
+  let current = resolve(targetPath);
+  const tail: string[] = [];
+  while (true) {
+    try {
+      const real = realpathSync(current);
+      return tail.length === 0 ? real : resolve(real, ...tail.reverse());
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) {
+        return resolve(targetPath);
+      }
+      tail.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
 function toRelativeProjectPath(rawPath: string, cwd: string): string {
   const trimmed = rawPath.trim();
   if (trimmed.length === 0) return '';
-  if (isAbsolute(trimmed)) {
-    const rel = relative(cwd, trimmed);
-    if (rel.length === 0 || rel.startsWith('..')) {
-      return '';
-    }
+  const slashInput = trimmed.replace(/\\/gu, '/');
+  const resolvedCwd = resolve(cwd);
+  const resolvedTarget = resolve(resolvedCwd, slashInput);
+  const rel = relative(resolvedCwd, resolvedTarget).replace(/\\/gu, '/');
+  if (rel.length > 0 && rel !== '.' && rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel)) {
     return normalizePolicyPath(rel);
   }
-  return normalizePolicyPath(trimmed);
+  if (isAbsolute(slashInput)) {
+    try {
+      const realCwd = realpathSync(resolvedCwd);
+      const realTarget = resolveExistingAncestorSync(resolvedTarget);
+      const relFromReal = relative(realCwd, realTarget).replace(/\\/gu, '/');
+      if (
+        relFromReal.length > 0 &&
+        relFromReal !== '.' &&
+        relFromReal !== '..' &&
+        !relFromReal.startsWith('../') &&
+        !isAbsolute(relFromReal)
+      ) {
+        return normalizePolicyPath(relFromReal);
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return '';
 }
 
 function extractExecutedVerifies(wave: WorkWave): ExecutedVerifyCommand[] {
@@ -263,12 +299,27 @@ export class FsPolicyEvaluator {
       scannedCount += 1;
       const absPath = resolve(trimmedCwd, relPath);
       try {
-        const info = await stat(absPath);
+        const [realCwd, realTarget] = await Promise.all([
+          realpath(trimmedCwd).catch(() => resolve(trimmedCwd)),
+          realpath(absPath),
+        ]);
+        const realRel = relative(realCwd, realTarget).replace(/\\/gu, '/');
+        if (
+          realRel.length === 0 ||
+          realRel === '.' ||
+          realRel === '..' ||
+          realRel.startsWith('../') ||
+          isAbsolute(realRel)
+        ) {
+          mutatedContents.push({ path: relPath });
+          continue;
+        }
+        const info = await stat(realTarget);
         if (!info.isFile() || info.size > MAX_CODE_SCAN_BYTES) {
           mutatedContents.push({ path: relPath });
           continue;
         }
-        const buf = await readFile(absPath);
+        const buf = await readFile(realTarget);
         const probeLen = Math.min(buf.length, 4096);
         let isBinary = false;
         for (let i = 0; i < probeLen; i += 1) {

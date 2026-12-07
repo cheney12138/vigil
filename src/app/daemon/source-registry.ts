@@ -71,6 +71,7 @@ import {
   readInstalledHarnessPlaybooksSync,
   setHarnessPlaybookEnabled,
 } from '../harness-pack.js';
+import { inspectThirdPartyHooksSync } from './hook-health.js';
 import type {
   HarnessAdoptionRecordInput,
   HarnessAdoptionRecorderPort,
@@ -463,6 +464,11 @@ export class SourceRegistry implements LiveIngestionPort {
       const packTargetPath = this.harnessPackTargetPath(id);
       const packDisplayPath = harnessPackDisplayPath(id);
       const usage = usageBySource.get(id);
+      const hookIssues = inspectThirdPartyHooksSync({
+        sourceId: id,
+        configPath: this.hookConfigActualPath(id),
+        homeDir: this.homeDir,
+      });
       return {
         id,
         monitoringEnabled: this.isMonitoringEnabled(id),
@@ -478,6 +484,7 @@ export class SourceRegistry implements LiveIngestionPort {
             : false,
         ...(packDisplayPath === undefined ? {} : { harnessPackPath: packDisplayPath }),
         ...(usage === undefined ? {} : { usage }),
+        ...(hookIssues.length > 0 ? { hookIssues } : {}),
       };
     });
   }
@@ -893,6 +900,25 @@ export class SourceRegistry implements LiveIngestionPort {
         return '~/.dsh/hooks.json';
       case 'copilot':
         return '~/.copilot/hooks/vigil.json';
+    }
+  }
+
+  private hookConfigActualPath(sourceId: ManagedAgentSourceId): string {
+    switch (sourceId) {
+      case 'pi':
+        return this.piBeaconTargetPath;
+      case 'antigravity':
+        return this.agyHooksJsonPath;
+      case 'claude-code':
+        return this.claudeSettingsPath;
+      case 'codex':
+        return this.codexHooksPath;
+      case 'workbuddy':
+        return this.workBuddySettingsPath;
+      case 'dsh':
+        return this.dshHooksPath;
+      case 'copilot':
+        return this.copilotHookPath;
     }
   }
 

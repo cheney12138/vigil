@@ -55,10 +55,14 @@ public final class PulseSocketClient: @unchecked Sendable {
     }
 
     deinit {
-        readSource?.cancel()
-        if fileDescriptor >= 0 {
-            Darwin.close(fileDescriptor)
-            fileDescriptor = -1
+        let source = readSource
+        readSource = nil
+        let fd = fileDescriptor
+        fileDescriptor = -1
+        if let source {
+            source.cancel()
+        } else if fd >= 0 {
+            Darwin.close(fd)
         }
     }
 
@@ -259,17 +263,23 @@ public final class PulseSocketClient: @unchecked Sendable {
         source.setEventHandler { [weak self] in
             self?.receiveAvailable()
         }
+        source.setCancelHandler {
+            Darwin.close(fd)
+        }
         readSource = source
         source.resume()
     }
 
     private func teardownConnection() {
-        readSource?.cancel()
+        let source = readSource
         readSource = nil
         let fd = fileDescriptor
         fileDescriptor = -1
         receiveBuffer.removeAll(keepingCapacity: true)
-        if fd >= 0 {
+        if let source {
+            // Close `fd` only in `source`'s cancel handler after GCD guarantees no more callbacks.
+            source.cancel()
+        } else if fd >= 0 {
             Darwin.close(fd)
         }
     }

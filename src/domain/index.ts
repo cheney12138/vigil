@@ -22,7 +22,11 @@ export { EpisodeProjector } from './episode-projector.js';
 export { buildTurnProjections, computeTurnContentHash } from './turn-projector.js';
 export type { TurnContentHashInput } from './turn-projector.js';
 export { cleanPromptText, extractWorkerRoleTitle } from './prompt-cleaner.js';
-export { buildWorkspaceSummaries, buildNotchPillState } from './work-wave.js';
+export {
+  buildWorkspaceSummaries,
+  buildNotchPillState,
+  reconcileWaveWithCheckpoint,
+} from './work-wave.js';
 export type { WorkWaveOptions, WorkWaveSessionInput } from './work-wave.js';
 export { buildSteeringGuidance } from './steering-guidance.js';
 export type { SteeringGuidanceInput } from './steering-guidance.js';
@@ -65,4 +69,20 @@ export {
 } from './wave-telemetry.js';
 export type { ModelSpec } from './wave-telemetry.js';
 export * from './approval-brief.js';
+export {
+  DEFAULT_SESSION_HYGIENE_THRESHOLDS,
+  evaluateSessionHygiene,
+  extractSessionHygieneTelemetry,
+  formatCompactBytes,
+} from './session-hygiene.js';
+export type { SessionHygieneThresholds } from './session-hygiene.js';
 export { SessionEngine } from './session-engine.js';
+export {
+  isHighImpactConfigPath,
+  isTestFilePath,
+  parseUnifiedDiffChanges,
+  reconcileWaveWithSilentRisk,
+  scanWaveSilentRisks,
+} from './silent-risk-scanner.js';
+export type { ParsedDiffLine } from './silent-risk-scanner.js';
+export * from './headless-control.js';

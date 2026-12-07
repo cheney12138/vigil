@@ -489,7 +489,7 @@ struct ExperienceDistillView: View {
             } else if visibleCandidates.isEmpty {
                 emptyScopeSection
             } else {
-                VStack(alignment: .leading, spacing: 12) {
+                LazyVStack(alignment: .leading, spacing: 12) {
                     ForEach(visibleCandidates) { candidate in
                         ExperienceCandidateRow(
                             store: store,

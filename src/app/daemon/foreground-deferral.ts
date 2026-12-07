@@ -3,6 +3,7 @@ import { basename } from 'node:path';
 import { homedir } from 'node:os';
 import { promisify } from 'node:util';
 
+import { isHeadlessOrchestratedWorkdir } from '../../domain/headless-control.js';
 import type {
   ClientFocusState,
   InteractionRequest,
@@ -516,10 +517,16 @@ export async function evaluateForegroundDeferral(
   }
 
   if (
-    request.reason !== undefined &&
-    (request.reason.includes('【仓库门禁') || request.reason.includes('【仓库红线'))
+    request.origin === 'vigil_policy_hook' ||
+    request.presentationMode === 'policy_gate' ||
+    (request.reason !== undefined &&
+      (request.reason.includes('【仓库门禁') || request.reason.includes('【仓库红线')))
   ) {
     return { defer: false, reason: 'explicit_policy_guard' };
+  }
+
+  if (isHeadlessOrchestratedWorkdir(request.cwd)) {
+    return { defer: false, reason: 'headless_orchestrated_workdir' };
   }
 
   const frontBundle = nonEmpty(focus.frontmostBundleId)?.toLowerCase() ?? '';

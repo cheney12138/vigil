@@ -1312,6 +1312,57 @@ describe('LiveDaemon · Antigravity 全工具快速授权探测', () => {
     expect(snapshot.waitingPrompt).toBe('等待你在宿主窗口确认文件读取授权');
   });
 
+  it('同批次并行发起工作区外 read_file（requiresApprovalHint）与普通 run_command 时，仍正确进入 waiting_user', () => {
+    let now = TS;
+    const daemon = new LiveDaemon({
+      ingestion: new MockIngestion(),
+      ipc: new MockIpc(),
+      diagnoser: new MockDiagnoser(),
+      createEngine: () => new MockEngine(),
+      now: () => now,
+    });
+
+    daemon.handleBatch(
+      agyBatch([
+        agyMeta(),
+        {
+          id: 'a1',
+          parentId: 'agy-meta',
+          ts: TS,
+          kind: 'action_started',
+          callId: 'call-ext-read',
+          tool: 'read_file',
+          category: 'inspect',
+          targetPath: '/Users/demo/.pi/agent/skills/macos-app-kit/SKILL.md',
+          requiresApprovalHint: true,
+        },
+        {
+          id: 'a2',
+          parentId: 'a1',
+          ts: TS,
+          kind: 'action_started',
+          callId: 'call-parallel-ls',
+          tool: 'run_command',
+          category: 'inspect',
+          command: 'ls -la . macos',
+        },
+        {
+          id: 'lc1',
+          parentId: 'a2',
+          ts: TS,
+          kind: 'lifecycle',
+          state: 'executing_tool',
+        },
+      ]),
+    );
+
+    now = TS + 2_600;
+    daemon.checkStalled();
+    const snapshot = daemon.getSnapshots()[0]!;
+    expect(snapshot.liveState).toBe('waiting_user');
+    expect(snapshot.waitingPrompt).toBe('等待你在宿主窗口确认文件读取授权');
+  });
+
   it('同优先级同时间戳的两个未收尾工具按入队先后（FIFO）保留队首 callId', () => {
     const harness = createHarness();
     harness.daemon.handleBatch(
@@ -1625,5 +1676,338 @@ describe('LiveDaemon · Antigravity 全工具快速授权探测', () => {
     expect(counts.get('antigravity') ?? 0).toBe(0);
     expect(counts.get('pi')).toBe(1);
     expect(daemon.getUsageBySource().get('antigravity')?.trackedSessions).toBe(1);
+  });
+
+  it('Antigravity 子代理（parentSessionId 非空）越界读取文件会在阈值后进入 waiting_user，显式提权命令亦放行', async () => {
+    let now = TS;
+    const daemon = new LiveDaemon({
+      ingestion: new MockIngestion(),
+      ipc: new MockIpc(),
+      diagnoser: new MockDiagnoser(),
+      createEngine: () => new MockEngine(),
+      processProbe: {
+        async probeCommand() {
+          return { verdict: 'not_found' };
+        },
+      },
+      now: () => now,
+    });
+
+    daemon.handleBatch(
+      agyBatch(
+        [
+          agyMeta({ sessionId: 'agy-sub-read', parentSession: 'parent-1' }),
+          {
+            id: 'r-sub',
+            parentId: 'agy-meta',
+            ts: TS,
+            kind: 'action_started',
+            callId: 'call-sub-ext-read',
+            tool: 'read_file',
+            category: 'inspect',
+            targetPath: '/tmp/external-secret.txt',
+          },
+          { id: 'lc-sub', parentId: 'r-sub', ts: TS, kind: 'lifecycle', state: 'executing_tool' },
+        ],
+        { sessionId: 'agy-sub-read', sourcePath: '/tmp/agy-sub-read.jsonl' },
+      ),
+    );
+
+    now = TS + 3_000;
+    daemon.checkStalled();
+    expect(daemon.getSnapshots().find((s) => s.sessionId === 'agy-sub-read')?.liveState).toBe('executing_tool');
+
+    now = TS + 3_600;
+    daemon.checkStalled();
+    const readSnap = daemon.getSnapshots().find((s) => s.sessionId === 'agy-sub-read');
+    expect(readSnap?.liveState).toBe('waiting_user');
+    expect(readSnap?.waitingPrompt).toBe('等待你在宿主窗口确认文件读取授权');
+
+    // 显式提权（requiresApprovalHint: true）的终端命令同样允许探针确认后进入 waiting_user
+    daemon.handleBatch(
+      agyBatch(
+        [
+          agyMeta({ sessionId: 'agy-sub-bypass', parentSession: 'parent-1' }),
+          {
+            id: 'c-sub',
+            parentId: 'agy-meta',
+            ts: now,
+            kind: 'action_started',
+            callId: 'call-sub-bypass',
+            tool: 'run_command',
+            category: 'other',
+            command: 'mcak dev',
+            requiresApprovalHint: true,
+          },
+          { id: 'lc-sub-c', parentId: 'c-sub', ts: now, kind: 'lifecycle', state: 'executing_tool' },
+        ],
+        { sessionId: 'agy-sub-bypass', sourcePath: '/tmp/agy-sub-bypass.jsonl' },
+      ),
+    );
+
+    now += 2_500;
+    daemon.checkStalled();
+    await Promise.resolve();
+    const bypassSnap = daemon.getSnapshots().find((s) => s.sessionId === 'agy-sub-bypass');
+    expect(bypassSnap?.liveState).toBe('waiting_user');
+    expect(bypassSnap?.waitingPrompt).toBe('等待你在宿主窗口确认命令授权');
+  });
+
+  it('Antigravity 子代理调用无 requiresApprovalHint 的高危命令不会走启发式猜测进入 waiting_user', async () => {
+    let now = TS;
+    const probeCalls: number[] = [];
+    const daemon = new LiveDaemon({
+      ingestion: new MockIngestion(),
+      ipc: new MockIpc(),
+      diagnoser: new MockDiagnoser(),
+      createEngine: () => new MockEngine(),
+      processProbe: {
+        async probeCommand() {
+          probeCalls.push(now);
+          return { verdict: 'not_found' };
+        },
+      },
+      now: () => now,
+    });
+
+    daemon.handleBatch(
+      agyBatch(
+        [
+          agyMeta({ sessionId: 'agy-sub-heuristic', parentSession: 'parent-1' }),
+          {
+            id: 'c-sub-heur',
+            parentId: 'agy-meta',
+            ts: TS,
+            kind: 'action_started',
+            callId: 'call-sub-sudo',
+            tool: 'run_command',
+            category: 'other',
+            command: 'sudo node scripts/deploy.js',
+          },
+          { id: 'lc-sub-heur', parentId: 'c-sub-heur', ts: TS, kind: 'lifecycle', state: 'executing_tool' },
+        ],
+        { sessionId: 'agy-sub-heuristic', sourcePath: '/tmp/agy-sub-heuristic.jsonl' },
+      ),
+    );
+
+    now = TS + 2_800;
+    daemon.checkStalled();
+    await Promise.resolve();
+    now = TS + 4_500;
+    daemon.checkStalled();
+    await Promise.resolve();
+
+    expect(probeCalls).toHaveLength(0);
+    expect(daemon.getSnapshots().find((s) => s.sessionId === 'agy-sub-heuristic')?.liveState).toBe(
+      'executing_tool',
+    );
+  });
+});
+
+describe('LiveDaemon · V2 Evidence-Based Stall Pipeline', () => {
+  it('默认生产模式下 thinking 静默 5 分钟保持 thinking，仅超过 10 分钟（600s）才标 stalled', () => {
+    const harness = createHarness();
+    const { daemon, setNow } = harness;
+
+    daemon.handleBatch(
+      batch(
+        [
+          { ...META_FACT, sessionId: 'sess-thinking-5m', agentType: 'claude_code' },
+          { ...PROMPT_FACT, ts: TS },
+        ],
+        {
+          sessionId: 'sess-thinking-5m',
+          agentType: 'claude_code',
+          sourcePath: '/tmp/claude-thinking-5m.jsonl',
+        },
+      ),
+    );
+    expect(daemon.getSnapshots()[0]!.liveState).toBe('thinking');
+
+    // 5 分钟（300s < 600s）：保持 thinking，绝不误判 stalled
+    setNow(TS + 300_000);
+    daemon.checkStalled();
+    expect(daemon.getSnapshots()[0]!.liveState).toBe('thinking');
+
+    // 超过 10 分钟（601s > 600s）：进入 stalled
+    setNow(TS + 601_000);
+    daemon.checkStalled();
+    expect(daemon.getSnapshots()[0]!.liveState).toBe('stalled');
+  });
+
+  it('非 AGY（如 Claude Code）主控等待活跃子任务或 task/invoke_subagent 工具时免于 stalled，且可从 stalled 自愈', () => {
+    let now = TS;
+    const daemon = new LiveDaemon({
+      ingestion: new MockIngestion(),
+      ipc: new MockIpc(),
+      diagnoser: new MockDiagnoser(),
+      createEngine: () => new MockEngine(),
+      thinkingStallTimeoutMs: 10_000,
+      stallTimeoutMs: 5_000,
+      now: () => now,
+    });
+
+    // 1) Claude Code 主控（无子任务时超时变 stalled），随后子任务激活 -> 自愈回 thinking
+    daemon.handleBatch(
+      batch(
+        [
+          {
+            id: 'cc-meta',
+            parentId: null,
+            ts: TS,
+            kind: 'session_meta',
+            sessionId: 'cc-parent',
+            cwd: CWD,
+            agentType: 'claude_code',
+          },
+          { id: 'cc-p1', parentId: 'cc-meta', ts: TS, kind: 'user_prompt', text: 'orchestrate' },
+        ],
+        {
+          sessionId: 'cc-parent',
+          agentType: 'claude_code',
+          sourcePath: '/tmp/cc-parent.jsonl',
+        },
+      ),
+    );
+
+    now = TS + 11_000;
+    daemon.checkStalled();
+    expect(daemon.getSnapshots().find((s) => s.sessionId === 'cc-parent')?.liveState).toBe('stalled');
+
+    // 启动子任务后，主控自愈回 thinking，且持续超过 thinkingStallTimeoutMs 仍豁免
+    daemon.handleBatch(
+      batch(
+        [
+          {
+            id: 'cc-child-meta',
+            parentId: null,
+            ts: now,
+            kind: 'session_meta',
+            sessionId: 'cc-child',
+            cwd: CWD,
+            agentType: 'claude_code',
+            parentSession: 'cc-parent',
+          },
+          {
+            id: 'cc-child-a1',
+            parentId: 'cc-child-meta',
+            ts: now,
+            kind: 'action_started',
+            callId: 'call-child-1',
+            tool: 'read_file',
+            category: 'inspect',
+            targetPath: `${CWD}/src/a.ts`,
+          },
+        ],
+        {
+          sessionId: 'cc-child',
+          agentType: 'claude_code',
+          sourcePath: '/tmp/cc-child.jsonl',
+        },
+      ),
+    );
+
+    now = TS + 30_000;
+    daemon.checkStalled();
+    expect(daemon.getSnapshots().find((s) => s.sessionId === 'cc-parent')?.liveState).toBe('thinking');
+
+    // 2) Claude Code 会话正在 executing_tool 等待 `task` 委派工具时同样豁免 stalled
+    daemon.handleBatch(
+      batch(
+        [
+          {
+            id: 'cc-task-meta',
+            parentId: null,
+            ts: now,
+            kind: 'session_meta',
+            sessionId: 'cc-task-holder',
+            cwd: '/Users/dev/other-repo',
+            agentType: 'claude_code',
+          },
+          {
+            id: 'cc-task-a1',
+            parentId: 'cc-task-meta',
+            ts: now,
+            kind: 'action_started',
+            callId: 'call-task-1',
+            tool: 'task',
+            category: 'other',
+          },
+        ],
+        {
+          sessionId: 'cc-task-holder',
+          agentType: 'claude_code',
+          cwd: '/Users/dev/other-repo',
+          sourcePath: '/tmp/cc-task-holder.jsonl',
+        },
+      ),
+    );
+
+    now = TS + 50_000;
+    daemon.checkStalled();
+    expect(daemon.getSnapshots().find((s) => s.sessionId === 'cc-task-holder')?.liveState).toBe(
+      'executing_tool',
+    );
+  });
+
+  it('shell 命令 processProbe 返回 verdict=running 时在 1x~3x SLO 内保持 executing_tool，超过 3x 才标 stalled', async () => {
+    let now = TS;
+    const probeCalls: number[] = [];
+    const daemon = new LiveDaemon({
+      ingestion: new MockIngestion(),
+      ipc: new MockIpc(),
+      diagnoser: new MockDiagnoser(),
+      createEngine: () => new MockEngine(),
+      processProbe: {
+        async probeCommand() {
+          probeCalls.push(now);
+          return {
+            verdict: 'running',
+            pid: 7788,
+            cpuPercent: 18.5,
+            state: 'R',
+            detail: 'python3 scripts/bench.py · CPU 18.5%',
+          };
+        },
+      },
+      now: () => now,
+    });
+
+    // 普通命令走 T2 60s SLO
+    daemon.handleBatch(
+      batch([
+        META_FACT,
+        PROMPT_FACT,
+        {
+          id: 'f-run-1',
+          parentId: 'f2',
+          ts: TS + 1_000,
+          kind: 'action_started',
+          callId: 'call-run-1',
+          tool: 'bash',
+          category: 'other',
+          command: 'python3 scripts/bench.py',
+        },
+      ]),
+    );
+
+    // 70s (> 1x 60s SLO)：触发探针并因 verdict='running' 放行保持 executing_tool
+    now = TS + 71_000;
+    daemon.checkStalled();
+    await Promise.resolve();
+    expect(probeCalls).toHaveLength(1);
+    expect(daemon.getSnapshots()[0]!.liveState).toBe('executing_tool');
+
+    // 150s (2.5x < 3x 180s SLO)：仍保持 executing_tool
+    now = TS + 151_000;
+    daemon.checkStalled();
+    await Promise.resolve();
+    expect(daemon.getSnapshots()[0]!.liveState).toBe('executing_tool');
+
+    // 185s (>= 3x 180s SLO)：超出 3x 宽限后标 stalled
+    now = TS + 186_000;
+    daemon.checkStalled();
+    await Promise.resolve();
+    expect(daemon.getSnapshots()[0]!.liveState).toBe('stalled');
   });
 });

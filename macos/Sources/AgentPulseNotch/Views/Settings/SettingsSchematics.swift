@@ -50,29 +50,13 @@ struct VigilBrandIconArtwork: View {
                 Image(nsImage: brandIcon)
                     .resizable()
                     .interpolation(.high)
-                    .aspectRatio(contentMode: .fill)
-                    .scaleEffect(1.015)
+                    .aspectRatio(contentMode: .fit)
             } else {
                 shape
                     .fill(PulsePalette.emerald.opacity(0.2))
             }
         }
         .frame(width: size, height: size)
-        .clipShape(shape)
-        .overlay(
-            shape
-                .strokeBorder(
-                    LinearGradient(
-                        colors: [
-                            Color.white.opacity(size >= 80 ? 0.22 : 0.18),
-                            Color.white.opacity(0.05)
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    ),
-                    lineWidth: size >= 80 ? 1.0 : 0.75
-                )
-        )
     }
 }
 
@@ -95,14 +79,108 @@ struct VigilSidebarBrandHeader: View {
 
 // MARK: - 「关于」页顶部 Hero 品牌展台
 
+/// 关于页 Hero 雷达网格上的动态心电示波带（复刻运行中翠绿 QRS 主波 + 青蓝副波样式，
+/// 严格纯 Canvas 几何绘制，零 `.blur` / `.compositingGroup()`，并遵循减弱动态效果）。
+private struct AboutHeroEcgSweepView: View {
+    let reduceMotion: Bool
+
+    @Environment(\.vigilSettingsWindowVisible) private var settingsWindowVisible
+
+    private var isPaused: Bool {
+        !settingsWindowVisible || reduceMotion
+    }
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: isPaused)) { timeline in
+            ecgCanvas(time: isPaused ? 1.4 : timeline.date.timeIntervalSinceReferenceDate)
+        }
+    }
+
+    private func ecgCanvas(time: TimeInterval) -> some View {
+        Canvas { ctx, size in
+            let midY = size.height * 0.56
+            let peakAmp: CGFloat = 13.5
+            let samples = max(140, Int(size.width * 0.9))
+            let cycles = max(3.2, Double(size.width) / 138.0)
+            let scrollSpeed = 0.52
+
+            var primaryPath = Path()
+            var secondaryPath = Path()
+
+            for i in 0...samples {
+                let u = Double(i) / Double(samples)
+                let x = CGFloat(u) * size.width
+
+                let p1 = u * cycles - time * scrollSpeed
+                let v1 = VitalWaveSynth.ecgComplex(p1, seed: 701)
+
+                let p2 = u * cycles - time * scrollSpeed - 0.075
+                let v2 = VitalWaveSynth.ecgComplex(p2, seed: 709) * 0.52
+
+                let pt1 = CGPoint(x: x, y: midY - CGFloat(v1) * peakAmp)
+                let pt2 = CGPoint(x: x, y: midY - CGFloat(v2) * peakAmp)
+
+                if i == 0 {
+                    primaryPath.move(to: pt1)
+                    secondaryPath.move(to: pt2)
+                } else {
+                    primaryPath.addLine(to: pt1)
+                    secondaryPath.addLine(to: pt2)
+                }
+            }
+
+            let secondaryShading = edgeFadedShading(color: PulsePalette.sky, alpha: 0.30, size: size)
+            let primaryShading = edgeFadedShading(color: PulsePalette.emerald, alpha: 0.86, size: size)
+
+            ctx.stroke(
+                secondaryPath,
+                with: secondaryShading,
+                style: StrokeStyle(lineWidth: 1.15, lineCap: .round, lineJoin: .round)
+            )
+            ctx.stroke(
+                primaryPath,
+                with: primaryShading,
+                style: StrokeStyle(lineWidth: 1.65, lineCap: .round, lineJoin: .round)
+            )
+        }
+    }
+
+    private func edgeFadedShading(
+        color: Color,
+        alpha: Double,
+        size: CGSize
+    ) -> GraphicsContext.Shading {
+        .linearGradient(
+            Gradient(stops: [
+                .init(color: color.opacity(0.0), location: 0.0),
+                .init(color: color.opacity(alpha), location: 0.14),
+                .init(color: color.opacity(alpha), location: 0.86),
+                .init(color: color.opacity(0.0), location: 1.0),
+            ]),
+            startPoint: CGPoint(x: 0, y: size.height * 0.5),
+            endPoint: CGPoint(x: size.width, y: size.height * 0.5)
+        )
+    }
+}
+
 struct VigilAboutBrandHeroCard: View {
     let versionText: String
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isIconHovered = false
 
+    /// 品牌图标渲染尺寸与内部心电基线纵坐标比例（对应 app_icon_ui.png 视觉心电横轴 68.3% 处）。
+    private let iconSize: CGFloat = 122
+    private let heroTopPadding: CGFloat = 26
+    private let ecgBandHeight: CGFloat = 46
+
+    private var ecgBandTopOffset: CGFloat {
+        // 让示波基线（band 内部 56% 处）精准对齐 App 图标中的翡翠心电横线
+        heroTopPadding + iconSize * 0.683 - ecgBandHeight * 0.56
+    }
+
     var body: some View {
-        ZStack {
+        ZStack(alignment: .top) {
             // 深邃午夜精密底板 + 居中柔和径向翠绿氛围底光（零 .blur，严格遵守 macOS 26 渲染红线）
             LinearGradient(
                 colors: [
@@ -115,11 +193,11 @@ struct VigilAboutBrandHeroCard: View {
 
             RadialGradient(
                 colors: [
-                    PulsePalette.emerald.opacity(0.18),
-                    PulsePalette.emerald.opacity(0.05),
+                    PulsePalette.emerald.opacity(0.16),
+                    PulsePalette.emerald.opacity(0.045),
                     Color.clear
                 ],
-                center: UnitPoint(x: 0.5, y: 0.44),
+                center: UnitPoint(x: 0.5, y: 0.46),
                 startRadius: 10,
                 endRadius: 190
             )
@@ -142,12 +220,18 @@ struct VigilAboutBrandHeroCard: View {
                 context.stroke(grid, with: .color(Color.white.opacity(0.024)), lineWidth: 0.6)
             }
 
-            VStack(spacing: 14) {
-                VigilBrandIconArtwork(size: 116)
-                    .shadow(color: PulsePalette.emerald.opacity(isIconHovered ? 0.30 : 0.16), radius: isIconHovered ? 20 : 14, x: 0, y: 4)
-                    .shadow(color: .black.opacity(0.58), radius: 16, x: 0, y: 8)
+            // 沿 App 图标心电轴线横穿展台的动态示波动画
+            AboutHeroEcgSweepView(reduceMotion: reduceMotion)
+                .frame(maxWidth: .infinity)
+                .frame(height: ecgBandHeight)
+                .padding(.top, ecgBandTopOffset)
+                .allowsHitTesting(false)
+
+            VStack(spacing: 12) {
+                VigilBrandIconArtwork(size: iconSize)
+                    .shadow(color: PulsePalette.emerald.opacity(isIconHovered ? 0.24 : 0.12), radius: isIconHovered ? 18 : 12, x: 0, y: 3)
                     .scaleEffect(isIconHovered && !reduceMotion ? 1.035 : 1.0)
-                    .animation(.spring(response: 0.28, dampingFraction: 0.72), value: isIconHovered)
+                    .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.72), value: isIconHovered)
                     .onHover { hovering in
                         isIconHovered = hovering
                     }
@@ -163,7 +247,8 @@ struct VigilAboutBrandHeroCard: View {
                 }
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 28)
+            .padding(.top, heroTopPadding)
+            .padding(.bottom, 26)
         }
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
@@ -1170,6 +1255,11 @@ struct TelemetryTopologySchematicBanner: View {
     let activeSessionCount: Int
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.vigilSettingsWindowVisible) private var settingsWindowVisible
+
+    private var isPaused: Bool {
+        !settingsWindowVisible || reduceMotion || (!isConnected && !isAccessibilityTrusted)
+    }
 
     var body: some View {
         VigilSchematicFrame {
@@ -1189,11 +1279,13 @@ struct TelemetryTopologySchematicBanner: View {
                     TimelineView(
                         .animation(
                             minimumInterval: 1.0 / 30.0,
-                            paused: reduceMotion || (!isConnected && !isAccessibilityTrusted)
+                            paused: isPaused
                         )
                     ) { timeline in
-                        let phase = timeline.date.timeIntervalSinceReferenceDate
-                            .truncatingRemainder(dividingBy: 1.6) / 1.6
+                        let phase = isPaused
+                            ? 0.0
+                            : timeline.date.timeIntervalSinceReferenceDate
+                                .truncatingRemainder(dividingBy: 1.6) / 1.6
 
                         Canvas { context, _ in
                             drawLinkSegment(
@@ -1202,7 +1294,8 @@ struct TelemetryTopologySchematicBanner: View {
                                 toX: xs[1] - 22,
                                 y: nodeY,
                                 active: isConnected,
-                                phase: phase
+                                phase: phase,
+                                showPulseDot: !isPaused
                             )
                             drawLinkSegment(
                                 in: &context,
@@ -1210,7 +1303,8 @@ struct TelemetryTopologySchematicBanner: View {
                                 toX: xs[2] - 22,
                                 y: nodeY,
                                 active: isConnected,
-                                phase: (phase + 0.33).truncatingRemainder(dividingBy: 1.0)
+                                phase: (phase + 0.33).truncatingRemainder(dividingBy: 1.0),
+                                showPulseDot: !isPaused
                             )
                             drawLinkSegment(
                                 in: &context,
@@ -1218,7 +1312,8 @@ struct TelemetryTopologySchematicBanner: View {
                                 toX: xs[3] - 22,
                                 y: nodeY,
                                 active: isAccessibilityTrusted,
-                                phase: (phase + 0.66).truncatingRemainder(dividingBy: 1.0)
+                                phase: (phase + 0.66).truncatingRemainder(dividingBy: 1.0),
+                                showPulseDot: !isPaused
                             )
                         }
                     }
@@ -1333,7 +1428,8 @@ struct TelemetryTopologySchematicBanner: View {
         toX: CGFloat,
         y: CGFloat,
         active: Bool,
-        phase: Double
+        phase: Double,
+        showPulseDot: Bool
     ) {
         guard toX > fromX else { return }
         var line = Path()
@@ -1346,7 +1442,7 @@ struct TelemetryTopologySchematicBanner: View {
                 with: .color(PulsePalette.emerald.opacity(0.65)),
                 style: StrokeStyle(lineWidth: 1.6, lineCap: .round)
             )
-            if !reduceMotion {
+            if showPulseDot {
                 let dotX = fromX + (toX - fromX) * CGFloat(phase)
                 let haloRect = CGRect(x: dotX - 4.5, y: y - 4.5, width: 9, height: 9)
                 context.fill(Path(ellipseIn: haloRect), with: .color(PulsePalette.emerald.opacity(0.28)))

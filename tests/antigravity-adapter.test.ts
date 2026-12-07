@@ -347,8 +347,8 @@ describe('命令归类与 GENERIC 配对', () => {
     expect(results).toHaveLength(3);
     expect(results[0]?.isError).toBe(true);
     expect(results[0]?.durationMs).toBe(9000);
-    // 噪音头（Created At / Completed At）不进摘要
-    expect(results[0]?.errorSummary?.startsWith('Command exited with code 1.')).toBe(true);
+    // 噪音头（Created At / Completed At / Command exited with code N）在有真实输出时不进摘要
+    expect(results[0]?.errorSummary).toBe('AssertionError: expected 1 to be 2');
     expect(results[0]?.errorFingerprint).toBe(
       normalizeErrorFingerprint(results[0]?.errorSummary ?? ''),
     );
@@ -1979,6 +1979,45 @@ describe('多轮复用子代理 send_message 唤醒消息解析', () => {
     expect(done[0]?.isError).toBe(false);
   });
 
+  it('run_command(BypassSandbox: true) 后收到 GENERIC RUNNING 后台任务提示时，发出带 approvedCallIds 的 LifecycleFact', () => {
+    const parser = new AntigravityTranscriptParser({
+      sessionId: CONV,
+      cwd: CWD,
+    });
+    const rows: Json[] = [
+      userInput('执行提权后台构建', 'USER_EXPLICIT', 0),
+      planner(
+        1,
+        [
+          {
+            name: 'run_command',
+            args: agyArgs([
+              ['CommandLine', 'cd macos && mcak dev'],
+              ['BypassSandbox', true],
+            ]),
+          },
+        ],
+        { created_at: '2026-01-01T10:00:05Z' },
+      ),
+      generic(2, 'Tool is running as a background task with task id: bg-task-bypass', {
+        status: 'RUNNING',
+        created_at: '2026-01-01T10:00:06Z',
+      }),
+    ];
+
+    const { events } = parser.feed(toJsonl(rows));
+    const startedActions = events.filter(
+      (event): event is ActionStartedFact => event.kind === 'action_started',
+    );
+    expect(startedActions).toHaveLength(1);
+    expect(startedActions[0]?.requiresApprovalHint).toBe(true);
+
+    const lifecycles = events.filter((event) => event.kind === 'lifecycle');
+    expect(lifecycles).toHaveLength(1);
+    expect(lifecycles[0]?.state).toBe('executing_tool');
+    expect(lifecycles[0]?.approvedCallIds).toEqual([startedActions[0]!.callId]);
+  });
+
   it('AntigravityLiveTailer 将 DB 中的 parentConversationId 传给解析器以切分唤醒轮次', async () => {
     const childTemp = await makeTempAgy(CHILD_ID);
     tempRoots.push(childTemp.root);
@@ -2378,5 +2417,188 @@ describe('多轮复用子代理 send_message 唤醒消息解析', () => {
     expect(snap('agy-child-2')?.liveState).toBe('aborted');
     expect(daemon.getWorkspaces()[0]?.isBusy).toBe(false);
     expect(daemon.getWorkspaces()[0]?.activeAlertBanner).toBeUndefined();
+  });
+});
+
+// ============================================================================
+// 19) Carbon 审计修复：readRange、batch_search cwd 误判、静默 tool_calls token 保留
+// ============================================================================
+
+describe('Carbon 审计数据质量修复', () => {
+  it('read_file / view_file 提取 StartLine/EndLine/ByteOffset 到 readRange，read_slices 汇总切片范围并避开 cwd', () => {
+    const { events } = parse([
+      userInput('分段读取大文件'),
+      planner(1, [
+        {
+          name: 'read_file',
+          args: agyArgs([
+            ['Path', `${CWD}/src/big.ts`],
+            ['StartLine', 1],
+            ['EndLine', 200],
+          ]),
+        },
+        {
+          name: 'read_file',
+          args: agyArgs([
+            ['Path', `${CWD}/src/big.ts`],
+            ['StartLine', 201],
+            ['EndLine', 400],
+          ]),
+        },
+        {
+          name: 'view_file',
+          args: agyArgs([
+            ['Path', `${CWD}/src/big.ts`],
+            ['StartLine', 100],
+            ['EndLine', 250],
+            ['ByteOffset', 4096],
+          ]),
+        },
+        {
+          name: 'mcp_agy-fast_fast_read_slices',
+          args: agyArgs([
+            ['cwd', CWD],
+            ['slices', [{ path: 'src/slice.ts', ranges: [[10, 40], [80, 120]] }]],
+          ]),
+        },
+        {
+          name: 'mcp_agy-fast_fast_read_slices',
+          args: agyArgs([
+            ['cwd', CWD],
+            ['lineRanges', ['src/slice.ts:130-180']],
+          ]),
+        },
+      ]),
+    ]);
+
+    const actions = started(events);
+    expect(actions).toHaveLength(5);
+    expect(actions[0]?.targetPath).toBe(`${CWD}/src/big.ts`);
+    expect(actions[0]?.readRange).toBe('1-200');
+    expect(actions[1]?.targetPath).toBe(`${CWD}/src/big.ts`);
+    expect(actions[1]?.readRange).toBe('201-400');
+    expect(actions[2]?.targetPath).toBe(`${CWD}/src/big.ts`);
+    expect(actions[2]?.readRange).toBe('100-250#b4096');
+    expect(actions[3]?.targetPath).toBe(`${CWD}/src/slice.ts`);
+    expect(actions[3]?.readRange).toBe('10-40,80-120');
+    expect(actions[4]?.targetPath).toBe(`${CWD}/src/slice.ts`);
+    expect(actions[4]?.readRange).toBe('130-180');
+  });
+
+  it('batch_search / grep_search / find_by_name 不将工作区 cwd 当作 targetPath，连续多次搜索不误报 duplicate_read', () => {
+    const { events } = parse([
+      userInput('检索代码'),
+      planner(1, [
+        {
+          name: 'mcp_agy-fast_fast_batch_search',
+          args: agyArgs([
+            ['cwd', CWD],
+            ['queries', [{ type: 'text', pattern: 'foo' }]],
+          ]),
+        },
+      ]),
+      generic(2, 'match 1'),
+      planner(3, [
+        {
+          name: 'mcp_agy-fast_fast_batch_search',
+          args: agyArgs([
+            ['cwd', CWD],
+            ['queries', [{ type: 'text', pattern: 'bar' }]],
+          ]),
+        },
+      ]),
+      generic(4, 'match 2'),
+      planner(5, [
+        {
+          name: 'mcp_agy-fast_fast_batch_search',
+          args: agyArgs([
+            ['cwd', CWD],
+            ['queries', [{ type: 'text', pattern: 'baz' }]],
+          ]),
+        },
+      ]),
+      generic(6, 'match 3'),
+      planner(7, [
+        {
+          name: 'grep_search',
+          args: agyArgs([
+            ['path', CWD],
+            ['query', 'qux'],
+          ]),
+        },
+        {
+          name: 'find_by_name',
+          args: agyArgs([
+            ['path', `${CWD}/src/target.ts`],
+          ]),
+        },
+      ]),
+    ]);
+
+    const actions = started(events);
+    expect(actions).toHaveLength(5);
+    expect(actions[0]?.targetPath).toBeUndefined();
+    expect(actions[1]?.targetPath).toBeUndefined();
+    expect(actions[2]?.targetPath).toBeUndefined();
+    expect(actions[3]?.targetPath).toBeUndefined();
+    expect(actions[4]?.targetPath).toBe(`${CWD}/src/target.ts`);
+
+    const engine = new SessionEngine();
+    engine.append({
+      kind: 'session_meta',
+      id: `${CONV}:meta`,
+      parentId: null,
+      ts: Date.parse(TS),
+      sessionId: CONV,
+      cwd: CWD,
+      agentType: 'antigravity',
+    });
+    engine.appendAll(events);
+    const dupAlerts = engine.getProjection().alerts.filter((a) => a.code === 'duplicate_read');
+    expect(dupAlerts).toHaveLength(0);
+  });
+
+  it('静默 tool_calls-only PLANNER_RESPONSE（content 为空）仍保留 model 与 token 用量到 assistant_note', () => {
+    const { events } = parse([
+      userInput('检查文件'),
+      planner(
+        1,
+        [{ name: 'read_file', args: agyArgs([['Path', `${CWD}/src/a.ts`]]) }],
+        {
+          content: '',
+          model: 'gemini-4-neon-high',
+          input_tokens: 1500,
+          cache_read_tokens: 2500,
+          output_tokens: 120,
+        },
+      ),
+      generic(2, 'file body'),
+      planner(3, [], {
+        content: '完成。',
+        model: 'gemini-4-neon-high',
+        input_tokens: 200,
+        cache_read_tokens: 3800,
+        output_tokens: 50,
+      }),
+    ]);
+
+    const notes = events.filter(
+      (event): event is AssistantNoteFact => event.kind === 'assistant_note',
+    );
+    expect(notes).toHaveLength(2);
+    expect(notes[0]).toMatchObject({
+      text: '',
+      stopReason: 'tool_use',
+      model: 'gemini-4-neon-high',
+      outputTokens: 120,
+      totalTokens: 4120,
+    });
+    expect(notes[1]).toMatchObject({
+      text: '完成。',
+      stopReason: 'stop',
+      model: 'gemini-4-neon-high',
+      outputTokens: 50,
+      totalTokens: 4050,
+    });
   });
 });

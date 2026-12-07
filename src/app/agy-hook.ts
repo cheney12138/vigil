@@ -574,7 +574,15 @@ function buildRequest(
   parsed: ParsedToolCall,
   kind: InteractionRequest['kind'],
   timeoutMs: number,
-  extra: { readonly reason?: string; readonly command?: string; readonly questions?: readonly InteractionQuestionItem[] },
+  extra: {
+    readonly reason?: string;
+    readonly command?: string;
+    readonly questions?: readonly InteractionQuestionItem[];
+    readonly origin?: InteractionRequest['origin'];
+    readonly transport?: InteractionRequest['transport'];
+    readonly presentationMode?: InteractionRequest['presentationMode'];
+    readonly policyRuleLabel?: string;
+  },
 ): InteractionRequest {
   const now = (deps.now ?? (() => Date.now()))();
   const cwd = resolveCwd(payload, parsed, deps);
@@ -585,6 +593,10 @@ function buildRequest(
   return {
     requestId: randomUUID(),
     kind,
+    ...(extra.origin === undefined ? {} : { origin: extra.origin }),
+    ...(extra.transport === undefined ? {} : { transport: extra.transport }),
+    ...(extra.presentationMode === undefined ? {} : { presentationMode: extra.presentationMode }),
+    ...(extra.policyRuleLabel === undefined ? {} : { policyRuleLabel: extra.policyRuleLabel }),
     agentType: AGY_AGENT_TYPE,
     sessionId,
     cwd,
@@ -610,7 +622,12 @@ async function handleAskQuestion(
   }
 
   const request = resolveRequestor(deps);
-  const built = buildRequest(payload, deps, parsed, 'question', QUESTION_TIMEOUT_MS, { questions });
+  const built = buildRequest(payload, deps, parsed, 'question', QUESTION_TIMEOUT_MS, {
+    origin: 'host_native_prompt',
+    transport: 'protocol_hook',
+    presentationMode: questions.some((q) => q.isMultiSelect) ? 'multi_select' : 'single_select',
+    questions,
+  });
 
   const response = await request(built, QUESTION_TIMEOUT_MS);
   if (response.action === 'answer') {
@@ -644,9 +661,14 @@ async function handleDangerousCommand(
   command: string,
   deps: AgyHookDeps,
   reason = 'Vigil 高危拦截（非宿主原生弹窗）',
+  policyRuleLabel = '内置高危命令门禁',
 ): Promise<AgyHookDecision> {
   const request = resolveRequestor(deps);
   const built = buildRequest(payload, deps, parsed, 'permission', PERMISSION_TIMEOUT_MS, {
+    origin: 'vigil_policy_hook',
+    transport: 'protocol_hook',
+    presentationMode: 'policy_gate',
+    policyRuleLabel,
     command,
     reason,
   });
@@ -805,6 +827,7 @@ export async function handleAgyPreToolUse(
       command,
       deps,
       `【仓库门禁 · ${guardHit.rule.id}】${guardHit.rule.reason}`,
+      guardHit.rule.id,
     );
     if (result.decision === 'allow') {
       recordPolicyHitBestEffort(

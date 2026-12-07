@@ -1,0 +1,673 @@
+import { isNoiseFilePath } from './code-change-analyzer.js';
+import { detectFileTechStack, isExemptDocOrConfigPath } from './quality-guard.js';
+import type {
+  DeliveryReceipt,
+  SilentRiskCode,
+  SilentRiskFinding,
+  SilentRiskReport,
+  SilentRiskSeverity,
+  WaveFileDiffInput,
+  WorkWave,
+  WorkspaceSilentRiskInput,
+} from './types.js';
+
+// ============================================================================
+// Pure 0-Token Silent Risk Radar & Option-A Delivery Receipt Reconciliation
+//
+// Zero Node I/O, zero clocks, zero LLM calls, 100% deterministic.
+// ============================================================================
+
+const MAX_FINDINGS = 24;
+const MAX_SNIPPET_CHARS = 96;
+
+export interface ParsedDiffLine {
+  readonly kind: 'added' | 'removed';
+  readonly line: number;
+  readonly text: string;
+}
+
+const HUNK_HEADER_RE = /^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/u;
+
+const TEST_DIR_RE = /(?:^|\/)(?:tests?|__tests__)\//iu;
+const TEST_SUFFIX_RE = /\.(?:test|spec)\.[^./]+$/iu;
+const SWIFT_TEST_FILE_RE = /Tests?\.swift$/u;
+
+const TS_JS_EXTS: ReadonlySet<string> = new Set([
+  '.ts',
+  '.tsx',
+  '.js',
+  '.jsx',
+  '.mjs',
+  '.cjs',
+  '.mts',
+  '.cts',
+  '.vue',
+  '.svelte',
+]);
+const JAVA_KT_EXTS: ReadonlySet<string> = new Set(['.java', '.kt', '.kts']);
+const CODE_FILE_EXTS: ReadonlySet<string> = new Set([
+  ...TS_JS_EXTS,
+  '.swift',
+  '.py',
+  '.go',
+  '.rs',
+  ...JAVA_KT_EXTS,
+  '.c',
+  '.cc',
+  '.cpp',
+  '.h',
+  '.hpp',
+  '.cs',
+  '.rb',
+  '.php',
+]);
+
+// Rule 1: Public / exported declaration patterns on removed (-) lines
+const TS_PUBLIC_CONTRACT_RE =
+  /^\s*export\s+(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function|class|interface|type|enum|const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)/u;
+const SWIFT_PUBLIC_CONTRACT_RE =
+  /^\s*(?:@\w+(?:\([^)]*\))?\s+)*(?:public|open)\s+(?:final\s+|static\s+|class\s+|override\s+|nonisolated\s+|mutating\s+)*(?:func|struct|class|enum|protocol|actor|var|let|typealias|init)\b/u;
+const GO_PUBLIC_CONTRACT_RE =
+  /^\s*(?:func\s+(?:\([^)]+\)\s*)?[A-Z][A-Za-z0-9_]*\s*\(|type\s+[A-Z][A-Za-z0-9_]*\s+(?:struct|interface)\b)/u;
+const RUST_PUBLIC_CONTRACT_RE =
+  /^\s*pub(?:\([^)]+\))?\s+(?:async\s+)?(?:fn|struct|enum|trait|type)\s+[A-Za-z_][A-Za-z0-9_]*/u;
+const PYTHON_PUBLIC_CONTRACT_RE =
+  /^(?:async\s+)?def\s+[a-zA-Z][A-Za-z0-9_]*\s*\(|^class\s+[A-Z][A-Za-z0-9_]*/u;
+const JAVA_KT_PUBLIC_CONTRACT_RE =
+  /^\s*public\s+(?:static\s+|final\s+|abstract\s+)*(?:class|interface|enum|record|[\w<>\[\]?]+\s+[A-Za-z_][A-Za-z0-9_]*\s*\()/u;
+
+// Rule 2: Test assertions & skip markers
+const ASSERTION_COUNT_RE =
+  /\b(?:expect|assert|assertEqual|assertTrue|assertFalse|XCTAssert\w*|XCTUnwrap|XCTFail)\s*[.(]|#expect\s*\(/gu;
+const TEST_SKIP_RE =
+  /\b(?:it|test|describe)\.skip\s*\(|\b(?:xit|xtest|xdescribe)\s*\(|\bXCTSkip\s*\(|@pytest\.mark\.skip\b|\bt\.Skip\s*\(/u;
+
+// Rule 3: Suppressed checks & empty catch / silent error swallow
+const CHECK_SUPPRESSION_RE =
+  /@ts-ignore\b|@ts-expect-error\b|@ts-nocheck\b|eslint-disable(?:-next-line|-line)?\b|swiftlint:disable\b|#\s*(?:noqa|type:\s*ignore)\b|#\[allow\(|\/\/\s*nolint\b/iu;
+const SINGLE_LINE_EMPTY_CATCH_RE = /\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}/u;
+const PROMISE_SILENT_SWALLOW_RE =
+  /\.catch\s*\(\s*(?:\([^)]*\)|[A-Za-z_$][\w$]*)?\s*=>\s*(?:\{\s*\}|undefined|null)\s*\)/u;
+const PYTHON_EXCEPT_PASS_RE = /\bexcept\b[^:]*:\s*pass\b/u;
+const MULTILINE_CATCH_OPEN_RE =
+  /\bcatch(?:\s*\([^)]*\)|\s+[A-Za-z_][\w.<>,\s]*)?\s*\{\s*$/u;
+const CLOSING_BRACE_LINE_RE = /^\}\s*;?$/u;
+
+// Rule 4: High-impact config / build / policy / guard paths
+const HIGH_IMPACT_BASENAMES: ReadonlySet<string> = new Set([
+  'package.json',
+  'Package.swift',
+  'Cargo.toml',
+  'go.mod',
+  'pyproject.toml',
+  'Makefile',
+  'Info.plist',
+  '.env',
+  '.env.local',
+  '.env.production',
+]);
+const TSCONFIG_RE = /^tsconfig(?:\.[^/]+)?\.json$/iu;
+const AGENTPULSE_RULES_RE = /\.agentpulse\/rules\.json$/iu;
+const GITHUB_WORKFLOW_RE = /^\.github\/workflows\//iu;
+const DOCKERFILE_RE = /^Dockerfile(?:\..+)?$/iu;
+const DOCKER_COMPOSE_RE = /^docker-compose(?:\.[^/]+)?\.ya?ml$/iu;
+const ENTITLEMENTS_RE = /\.entitlements$/iu;
+const BUILD_APP_SCRIPT_RE = /build-app\.sh$/iu;
+const VITE_CONFIG_RE = /^(?:vite|vitest)\.config\.[^/]+$/iu;
+
+function normalizeRelativePath(filePath: string): string {
+  return filePath
+    .trim()
+    .replace(/\\/gu, '/')
+    .replace(/^\.\//u, '')
+    .replace(/\/+/gu, '/');
+}
+
+function basenameOf(normPath: string): string {
+  const trimmed = normPath.replace(/\/+$/u, '');
+  const idx = trimmed.lastIndexOf('/');
+  return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
+}
+
+function extensionOf(normPath: string): string {
+  const base = basenameOf(normPath);
+  const idx = base.lastIndexOf('.');
+  if (idx <= 0 || idx === base.length - 1) {
+    return '';
+  }
+  return base.slice(idx).toLowerCase();
+}
+
+function isCodeFilePath(normPath: string): boolean {
+  return CODE_FILE_EXTS.has(extensionOf(normPath));
+}
+
+function clipSnippet(text: string): string {
+  const cleaned = text.replace(/\s+/gu, ' ').trim();
+  if (cleaned.length <= MAX_SNIPPET_CHARS) {
+    return cleaned;
+  }
+  return `${cleaned.slice(0, MAX_SNIPPET_CHARS - 1).trimEnd()}…`;
+}
+
+function isPureCommentLine(text: string, allowHashComment: boolean): boolean {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) {
+    return true;
+  }
+  if (
+    trimmed.startsWith('//') ||
+    trimmed.startsWith('/*') ||
+    trimmed.startsWith('*') ||
+    trimmed.startsWith('*/')
+  ) {
+    return true;
+  }
+  if (allowHashComment && trimmed.startsWith('#') && !/^#expect\s*\(/u.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
+
+function matchesPublicContractForExt(lineText: string, ext: string): boolean {
+  if (TS_JS_EXTS.has(ext)) {
+    return TS_PUBLIC_CONTRACT_RE.test(lineText);
+  }
+  if (ext === '.swift') {
+    return SWIFT_PUBLIC_CONTRACT_RE.test(lineText);
+  }
+  if (ext === '.go') {
+    return GO_PUBLIC_CONTRACT_RE.test(lineText);
+  }
+  if (ext === '.rs') {
+    return RUST_PUBLIC_CONTRACT_RE.test(lineText);
+  }
+  if (ext === '.py') {
+    return PYTHON_PUBLIC_CONTRACT_RE.test(lineText);
+  }
+  if (JAVA_KT_EXTS.has(ext)) {
+    return JAVA_KT_PUBLIC_CONTRACT_RE.test(lineText);
+  }
+  return false;
+}
+
+function countAssertionMatches(lineText: string): number {
+  const matches = lineText.match(ASSERTION_COUNT_RE);
+  return matches === null ? 0 : matches.length;
+}
+
+function isEmptyCatchInAddedLines(
+  addedLines: readonly ParsedDiffLine[],
+): ParsedDiffLine | undefined {
+  for (let i = 0; i < addedLines.length; i += 1) {
+    const entry = addedLines[i]!;
+    if (isPureCommentLine(entry.text, true)) {
+      continue;
+    }
+    if (
+      SINGLE_LINE_EMPTY_CATCH_RE.test(entry.text) ||
+      PROMISE_SILENT_SWALLOW_RE.test(entry.text) ||
+      PYTHON_EXCEPT_PASS_RE.test(entry.text)
+    ) {
+      return entry;
+    }
+    if (MULTILINE_CATCH_OPEN_RE.test(entry.text)) {
+      let prevLine = entry.line;
+      for (let j = i + 1; j < addedLines.length; j += 1) {
+        const nextEntry = addedLines[j]!;
+        if (nextEntry.line !== prevLine + 1) {
+          break;
+        }
+        prevLine = nextEntry.line;
+        const trimmed = nextEntry.text.trim();
+        if (trimmed.length === 0) {
+          continue;
+        }
+        if (CLOSING_BRACE_LINE_RE.test(trimmed)) {
+          return entry;
+        }
+        break;
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Returns true if the given path points to a test file across TS/JS, Swift, Python, Go, or Rust.
+ */
+export function isTestFilePath(filePath: string): boolean {
+  const norm = normalizeRelativePath(filePath);
+  if (norm.length === 0) {
+    return false;
+  }
+  return (
+    TEST_DIR_RE.test(norm) ||
+    TEST_SUFFIX_RE.test(norm) ||
+    SWIFT_TEST_FILE_RE.test(norm)
+  );
+}
+
+/**
+ * Returns true for high-impact configuration, build, manifest, workflow, or guard boundary files.
+ */
+export function isHighImpactConfigPath(filePath: string): boolean {
+  const norm = normalizeRelativePath(filePath);
+  if (norm.length === 0) {
+    return false;
+  }
+  const base = basenameOf(norm);
+  return (
+    HIGH_IMPACT_BASENAMES.has(base) ||
+    TSCONFIG_RE.test(base) ||
+    AGENTPULSE_RULES_RE.test(norm) ||
+    GITHUB_WORKFLOW_RE.test(norm) ||
+    DOCKERFILE_RE.test(base) ||
+    DOCKER_COMPOSE_RE.test(base) ||
+    ENTITLEMENTS_RE.test(base) ||
+    BUILD_APP_SCRIPT_RE.test(norm) ||
+    VITE_CONFIG_RE.test(base)
+  );
+}
+
+/**
+ * Deterministically parses unified diff hunks into added/removed lines with 1-based line numbers.
+ */
+export function parseUnifiedDiffChanges(unifiedDiff: string): readonly ParsedDiffLine[] {
+  if (unifiedDiff.length === 0) {
+    return [];
+  }
+  const lines = unifiedDiff.replace(/\r\n?/gu, '\n').split('\n');
+  const result: ParsedDiffLine[] = [];
+  let inHunk = false;
+  let newLine = 1;
+
+  for (const rawLine of lines) {
+    if (rawLine.startsWith('diff --git ')) {
+      inHunk = false;
+      continue;
+    }
+    const hunkMatch = HUNK_HEADER_RE.exec(rawLine);
+    if (hunkMatch !== null) {
+      const parsedNewStart = Number.parseInt(hunkMatch[3] ?? '1', 10);
+      newLine = Number.isFinite(parsedNewStart) ? parsedNewStart : 1;
+      inHunk = true;
+      continue;
+    }
+    if (!inHunk) {
+      // Skip diff metadata headers before the first hunk (index, ---, +++, mode, rename, etc.)
+      continue;
+    }
+    if (rawLine.startsWith('\\ No newline')) {
+      continue;
+    }
+    if (rawLine.startsWith(' ')) {
+      newLine += 1;
+      continue;
+    }
+    if (rawLine.startsWith('+')) {
+      const lineNum = Math.max(1, newLine);
+      result.push({
+        kind: 'added',
+        line: lineNum,
+        text: rawLine.slice(1),
+      });
+      newLine += 1;
+      continue;
+    }
+    if (rawLine.startsWith('-')) {
+      result.push({
+        kind: 'removed',
+        line: Math.max(1, newLine),
+        text: rawLine.slice(1),
+      });
+    }
+  }
+
+  return result;
+}
+
+function scanDiffBasedRulesForFile(
+  normPath: string,
+  parsedLines: readonly ParsedDiffLine[],
+): SilentRiskFinding[] {
+  const findings: SilentRiskFinding[] = [];
+  const isTest = isTestFilePath(normPath);
+  const isCode = isCodeFilePath(normPath);
+  const ext = extensionOf(normPath);
+
+  const removedLines = parsedLines.filter((entry) => entry.kind === 'removed');
+  const addedLines = parsedLines.filter((entry) => entry.kind === 'added');
+
+  // Rule 1: public_contract_change (non-test code files only, removed lines only)
+  if (!isTest && isCode) {
+    for (const entry of removedLines) {
+      if (isPureCommentLine(entry.text, true)) {
+        continue;
+      }
+      if (matchesPublicContractForExt(entry.text, ext)) {
+        const snippet = clipSnippet(entry.text);
+        findings.push({
+          code: 'public_contract_change',
+          severity: 'high',
+          filePath: normPath,
+          line: entry.line,
+          label: '改公共签名',
+          detail: `修改或删除了导出/公共接口声明：${snippet}`,
+          snippet,
+        });
+        break;
+      }
+    }
+  }
+
+  // Rule 2: test_assertion_weakened (test files only)
+  if (isTest) {
+    let firstSkip: ParsedDiffLine | undefined;
+    for (const entry of addedLines) {
+      if (isPureCommentLine(entry.text, true)) {
+        continue;
+      }
+      if (TEST_SKIP_RE.test(entry.text)) {
+        firstSkip = entry;
+        break;
+      }
+    }
+
+    let removedAssertions = 0;
+    let firstRemovedAssertion: ParsedDiffLine | undefined;
+    for (const entry of removedLines) {
+      if (isPureCommentLine(entry.text, true)) {
+        continue;
+      }
+      const count = countAssertionMatches(entry.text);
+      if (count > 0) {
+        removedAssertions += count;
+        if (firstRemovedAssertion === undefined) {
+          firstRemovedAssertion = entry;
+        }
+      }
+    }
+
+    let addedAssertions = 0;
+    for (const entry of addedLines) {
+      if (isPureCommentLine(entry.text, true)) {
+        continue;
+      }
+      addedAssertions += countAssertionMatches(entry.text);
+    }
+
+    if (firstSkip !== undefined) {
+      const snippet = clipSnippet(firstSkip.text);
+      findings.push({
+        code: 'test_assertion_weakened',
+        severity: 'high',
+        filePath: normPath,
+        line: firstSkip.line,
+        label: '跳过测试',
+        detail: '新增跳过测试标记',
+        snippet,
+      });
+    } else if (removedAssertions > addedAssertions && firstRemovedAssertion !== undefined) {
+      const delta = removedAssertions - addedAssertions;
+      const snippet = clipSnippet(firstRemovedAssertion.text);
+      findings.push({
+        code: 'test_assertion_weakened',
+        severity: 'high',
+        filePath: normPath,
+        line: firstRemovedAssertion.line,
+        label: '删减断言',
+        detail: `测试断言净减少 ${delta} 处`,
+        snippet,
+      });
+    }
+  }
+
+  // Rule 3: error_or_check_suppressed (non-test code files only, added lines only)
+  if (!isTest && isCode) {
+    let suppressionEntry: ParsedDiffLine | undefined;
+    for (const entry of addedLines) {
+      if (CHECK_SUPPRESSION_RE.test(entry.text)) {
+        suppressionEntry = entry;
+        break;
+      }
+    }
+    if (suppressionEntry !== undefined) {
+      const snippet = clipSnippet(suppressionEntry.text);
+      findings.push({
+        code: 'error_or_check_suppressed',
+        severity: 'high',
+        filePath: normPath,
+        line: suppressionEntry.line,
+        label: '跳过静态检查',
+        detail: '新增类型或 Lint 检查抑制指令',
+        snippet,
+      });
+    } else {
+      const emptyCatchEntry = isEmptyCatchInAddedLines(addedLines);
+      if (emptyCatchEntry !== undefined) {
+        const snippet = clipSnippet(emptyCatchEntry.text);
+        findings.push({
+          code: 'error_or_check_suppressed',
+          severity: 'high',
+          filePath: normPath,
+          line: emptyCatchEntry.line,
+          label: '静默吞异常',
+          detail: '新增空 catch 或静默吞错逻辑',
+          snippet,
+        });
+      }
+    }
+  }
+
+  return findings;
+}
+
+function severityRank(severity: SilentRiskSeverity): number {
+  return severity === 'high' ? 0 : 1;
+}
+
+function buildReportSummary(highCount: number, mediumCount: number, total: number): string {
+  if (highCount > 0 && mediumCount > 0) {
+    return `含 ${highCount} 处高危静默风险（共 ${total} 处待复核）`;
+  }
+  if (highCount > 0) {
+    return `含 ${highCount} 处高危静默风险待复核`;
+  }
+  return `含 ${mediumCount} 处静默风险待复核`;
+}
+
+/**
+ * Pure 0-token scanner for silent risks inside a single WorkWave's mutated files (`wave.codeChanges`).
+ * Any extra file diffs outside `wave.codeChanges` are strictly ignored.
+ */
+export function scanWaveSilentRisks(input: {
+  readonly wave: WorkWave;
+  readonly fileDiffs?: readonly WaveFileDiffInput[];
+}): SilentRiskReport | undefined {
+  const { wave, fileDiffs } = input;
+  const codeChanges = wave.codeChanges ?? [];
+  if (codeChanges.length === 0) {
+    return undefined;
+  }
+
+  // Strictly scope to files present in wave.codeChanges (skip noise/temp paths)
+  const waveFiles: string[] = [];
+  const originalIndexByPath = new Map<string, number>();
+  for (const change of codeChanges) {
+    const normPath = normalizeRelativePath(change.path);
+    if (normPath.length === 0 || isNoiseFilePath(normPath)) {
+      continue;
+    }
+    if (!originalIndexByPath.has(normPath)) {
+      originalIndexByPath.set(normPath, waveFiles.length);
+      waveFiles.push(normPath);
+    }
+  }
+
+  if (waveFiles.length === 0) {
+    return undefined;
+  }
+
+  // Index diffs ONLY for paths in waveFiles (ignore unrelated files in fileDiffs)
+  const diffByPath = new Map<string, string>();
+  if (fileDiffs !== undefined) {
+    for (const diff of fileDiffs) {
+      const normPath = normalizeRelativePath(diff.filePath);
+      if (!originalIndexByPath.has(normPath) || diffByPath.has(normPath)) {
+        continue;
+      }
+      diffByPath.set(normPath, diff.unifiedDiff);
+    }
+  }
+
+  const rawFindings: SilentRiskFinding[] = [];
+  const receipt = !wave.isRunning ? wave.deliveryReceipt : undefined;
+
+  for (const normPath of waveFiles) {
+    const unifiedDiff = diffByPath.get(normPath);
+    if (unifiedDiff !== undefined && unifiedDiff.length > 0) {
+      const parsedLines = parseUnifiedDiffChanges(unifiedDiff);
+      if (parsedLines.length > 0) {
+        rawFindings.push(...scanDiffBasedRulesForFile(normPath, parsedLines));
+      }
+    }
+
+    // Rule 4: config_or_guard_modified (pure path check, works even without diff)
+    if (isHighImpactConfigPath(normPath)) {
+      rawFindings.push({
+        code: 'config_or_guard_modified',
+        severity: 'medium',
+        filePath: normPath,
+        label: '动配置/门禁',
+        detail: '修改了项目配置、构建或门禁边界文件',
+      });
+    }
+
+    // Rule 5: unverified_source_mutation (finished wave with deliveryReceipt)
+    if (receipt !== undefined && !isExemptDocOrConfigPath(normPath)) {
+      const fileStack = detectFileTechStack(normPath);
+      const isUnverifiedVerdict =
+        receipt.verdict === 'unverified_mutation' || receipt.verdict === 'failing_exit';
+      const isUncoveredStack =
+        receipt.uncoveredStacks !== undefined &&
+        receipt.uncoveredStacks.length > 0 &&
+        fileStack !== undefined &&
+        receipt.uncoveredStacks.includes(fileStack);
+      if (isUnverifiedVerdict || isUncoveredStack) {
+        rawFindings.push({
+          code: 'unverified_source_mutation',
+          severity: 'medium',
+          filePath: normPath,
+          label: '无验证背书',
+          detail: '本轮修改后缺少匹配的编译或测试通过记录',
+        });
+      }
+    }
+  }
+
+  if (rawFindings.length === 0) {
+    return undefined;
+  }
+
+  // Deduplicate by (filePath, code), keeping first occurrence
+  const seenKeys = new Set<string>();
+  const deduped: SilentRiskFinding[] = [];
+  for (const finding of rawFindings) {
+    const key = `${finding.filePath}\0${finding.code}`;
+    if (seenKeys.has(key)) {
+      continue;
+    }
+    seenKeys.add(key);
+    deduped.push(finding);
+  }
+
+  // Sort high severity before medium severity (stable sort preserves wave file order)
+  deduped.sort((left, right) => severityRank(left.severity) - severityRank(right.severity));
+  const findings = deduped.slice(0, MAX_FINDINGS);
+
+  let highCount = 0;
+  let mediumCount = 0;
+  const statsByFile = new Map<
+    string,
+    { hasHigh: boolean; count: number; originalIndex: number }
+  >();
+
+  for (const finding of findings) {
+    if (finding.severity === 'high') {
+      highCount += 1;
+    } else {
+      mediumCount += 1;
+    }
+    const existing = statsByFile.get(finding.filePath);
+    if (existing === undefined) {
+      statsByFile.set(finding.filePath, {
+        hasHigh: finding.severity === 'high',
+        count: 1,
+        originalIndex: originalIndexByPath.get(finding.filePath) ?? Number.MAX_SAFE_INTEGER,
+      });
+    } else {
+      existing.hasHigh = existing.hasHigh || finding.severity === 'high';
+      existing.count += 1;
+    }
+  }
+
+  const focusReviewFiles = [...statsByFile.entries()]
+    .sort(([, left], [, right]) => {
+      if (left.hasHigh !== right.hasHigh) {
+        return left.hasHigh ? -1 : 1;
+      }
+      if (left.count !== right.count) {
+        return right.count - left.count;
+      }
+      return left.originalIndex - right.originalIndex;
+    })
+    .map(([filePath]) => filePath);
+
+  return {
+    findings,
+    highCount,
+    mediumCount,
+    focusReviewFiles,
+    summary: buildReportSummary(highCount, mediumCount, findings.length),
+  };
+}
+
+/**
+ * Option-A reconciliation: attaches `silentRisk` to the wave and appends its concise summary
+ * onto `deliveryReceipt.summary` WITHOUT ever modifying `deliveryReceipt.verdict`.
+ * Path & verification rules still run even when `input` is absent or `input.waveId !== wave.id`.
+ */
+export function reconcileWaveWithSilentRisk(
+  wave: WorkWave,
+  input?: WorkspaceSilentRiskInput,
+): WorkWave {
+  const fileDiffs =
+    input !== undefined && input.waveId === wave.id ? input.fileDiffs : undefined;
+  const report = scanWaveSilentRisks({ wave, fileDiffs });
+  if (report === undefined) {
+    return wave;
+  }
+
+  let updatedReceipt: DeliveryReceipt | undefined;
+  if (wave.deliveryReceipt !== undefined) {
+    const currentSummary = wave.deliveryReceipt.summary;
+    const nextSummary = currentSummary.includes(report.summary)
+      ? currentSummary
+      : currentSummary.length > 0
+        ? `${currentSummary} · ${report.summary}`
+        : report.summary;
+    if (nextSummary !== currentSummary) {
+      updatedReceipt = {
+        ...wave.deliveryReceipt,
+        summary: nextSummary,
+      };
+    }
+  }
+
+  return {
+    ...wave,
+    silentRisk: report,
+    ...(updatedReceipt === undefined ? {} : { deliveryReceipt: updatedReceipt }),
+  };
+}

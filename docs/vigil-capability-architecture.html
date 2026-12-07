@@ -1,0 +1,887 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Vigil 能力架构与拼图路线图</title>
+  <style>
+    :root {
+      --bg: #f6f7f9;
+      --card: #ffffff;
+      --surface: #f1f3f6;
+      --border: #dfe3ea;
+      --border-soft: #e8ebf0;
+      --fg: #14171f;
+      --muted: #5c667a;
+      --primary: #0f766e;
+      --primary-fg: #ffffff;
+      --success: #15803d;
+      --polish: #2563eb;
+      --warning: #b45309;
+      --error: #dc2626;
+      --radius: 12px;
+      --radius-sm: 8px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+      --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    html[data-theme="dark"] {
+      --bg: #0e1116;
+      --card: #161b22;
+      --surface: #1d232d;
+      --border: #2d3644;
+      --border-soft: #252d3a;
+      --fg: #eef2f7;
+      --muted: #9aa5b8;
+      --primary: #2dd4bf;
+      --primary-fg: #091314;
+      --success: #4ade80;
+      --polish: #60a5fa;
+      --warning: #fbbf24;
+      --error: #f87171;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .container {
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 20px 18px 40px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px 18px;
+    }
+
+    .header-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 650;
+      letter-spacing: -0.01em;
+    }
+
+    h2 {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 650;
+    }
+
+    h3 {
+      margin: 0;
+      font-size: 13px;
+      font-weight: 650;
+    }
+
+    .subtitle {
+      margin: 4px 0 0;
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 12px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      background: var(--surface);
+      white-space: nowrap;
+    }
+
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .btn {
+      font-family: inherit;
+      font-size: 12px;
+      padding: 6px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--fg);
+      cursor: pointer;
+      transition: border-color 0.14s ease, background 0.14s ease;
+    }
+    .btn:hover { border-color: var(--primary); }
+    .btn.active {
+      background: var(--primary);
+      color: var(--primary-fg);
+      border-color: var(--primary);
+      font-weight: 600;
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 10px;
+      margin-top: 14px;
+    }
+
+    .kpi-box {
+      background: var(--surface);
+      border: 1px solid var(--border-soft);
+      border-radius: var(--radius-sm);
+      padding: 10px 12px;
+    }
+
+    .kpi-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .kpi-val {
+      font-family: var(--font-mono);
+      font-size: 20px;
+      font-weight: 650;
+      margin-top: 4px;
+    }
+
+    .kpi-sub {
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 999px;
+      display: inline-block;
+      flex-shrink: 0;
+    }
+
+    .tabs {
+      display: flex;
+      gap: 8px;
+      overflow-x: auto;
+      margin-top: 14px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border-soft);
+    }
+
+    .arch-layout {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 360px;
+      gap: 16px;
+      align-items: start;
+    }
+
+    .loop-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px;
+      margin-top: 10px;
+    }
+
+    .loop-step {
+      background: var(--surface);
+      border: 1px solid var(--border-soft);
+      border-radius: var(--radius-sm);
+      padding: 10px;
+      font-size: 12px;
+    }
+
+    .layer-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      margin-top: 12px;
+    }
+
+    .node-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+      margin-top: 10px;
+    }
+
+    .node-btn {
+      font-family: inherit;
+      text-align: left;
+      background: var(--surface);
+      border: 1px solid var(--border-soft);
+      border-radius: var(--radius-sm);
+      padding: 10px;
+      color: var(--fg);
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      transition: transform 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+    }
+
+    .node-btn:hover {
+      transform: translateY(-1px);
+      border-color: var(--primary);
+    }
+
+    .node-btn.selected {
+      border-color: var(--primary);
+      box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 24%, transparent);
+    }
+
+    .node-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 12px;
+    }
+
+    .node-title {
+      font-size: 12.5px;
+      font-weight: 650;
+      line-height: 1.35;
+    }
+
+    .node-desc {
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.45;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+
+    .inspector {
+      position: sticky;
+      top: 16px;
+    }
+
+    .kv-block {
+      margin-top: 12px;
+      font-size: 12.5px;
+    }
+
+    .kv-label {
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+
+    .box-muted {
+      background: var(--surface);
+      border: 1px solid var(--border-soft);
+      border-radius: var(--radius-sm);
+      padding: 10px;
+      margin-top: 10px;
+      font-size: 12px;
+    }
+
+    .code-list {
+      list-style: none;
+      margin: 4px 0 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .code-list li {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border-soft);
+      border-radius: 6px;
+      padding: 5px 8px;
+      word-break: break-all;
+    }
+
+    .two-col {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    .search-input {
+      font-family: inherit;
+      font-size: 12px;
+      padding: 7px 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--fg);
+      width: 280px;
+      max-width: 100%;
+    }
+    .search-input:focus {
+      outline: none;
+      border-color: var(--primary);
+    }
+
+    .hidden { display: none !important; }
+
+    .mono { font-family: var(--font-mono); }
+    .muted { color: var(--muted); }
+    .strike { text-decoration: line-through; color: var(--muted); }
+
+    .toast {
+      position: fixed;
+      right: 18px;
+      bottom: 18px;
+      background: var(--card);
+      border: 1px solid var(--primary);
+      border-radius: var(--radius-sm);
+      padding: 8px 14px;
+      font-size: 12px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+    }
+
+    @media (max-width: 1024px) {
+      .arch-layout { grid-template-columns: 1fr; }
+      .inspector { position: static; }
+      .node-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    }
+
+    @media (max-width: 640px) {
+      .kpi-grid, .loop-grid, .node-grid, .two-col { grid-template-columns: 1fr; }
+      .search-input { width: 100%; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <!-- Header -->
+    <header class="card">
+      <div class="header-top">
+        <div>
+          <div style="display:flex; flex-wrap:wrap; align-items:center; gap:8px;">
+            <h1>Vigil 产品能力架构与拼图路线图</h1>
+            <span class="badge">外环人机控制面 · 六边形三层内核</span>
+          </div>
+          <p class="subtitle">态势感知（异常冒泡） → 语义审批与可逆护栏 → 证据链验收（二八聚焦） → 纠偏自动沉淀为跨工具资产</p>
+        </div>
+        <div class="btn-row">
+          <button id="btn-theme" class="btn">切换深/浅色</button>
+          <button id="btn-export-md" class="btn">复制拼图进度 (Markdown)</button>
+          <button id="btn-reset-checks" class="btn">重置勾选</button>
+        </div>
+      </div>
+
+      <div id="kpi-strip" class="kpi-grid"></div>
+
+      <nav class="tabs">
+        <button class="btn active" data-tab="architecture">1. 全景能力架构图</button>
+        <button class="btn" data-tab="roadmap">2. 分阶段拼图路线 (Phase 1–5)</button>
+        <button class="btn" data-tab="matrix">3. 全量能力清单 & 缺口筛选</button>
+        <button class="btn" data-tab="guardrails">4. 架构红线与产品避坑</button>
+      </nav>
+    </header>
+
+    <!-- View 1: Architecture -->
+    <section id="view-architecture" class="arch-layout">
+      <div>
+        <div class="card">
+          <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px;">
+            <h2>外环控制闭环（点击任意模块查看代码锚点与补强项）</h2>
+            <div style="display:flex; flex-wrap:wrap; gap:12px; font-size:12px; color:var(--muted);">
+              <span><span class="dot" style="background:var(--success)"></span> 已完成</span>
+              <span><span class="dot" style="background:var(--polish)"></span> 待产品收口</span>
+              <span><span class="dot" style="background:var(--warning)"></span> 半成品待补</span>
+              <span><span class="dot" style="background:var(--error)"></span> 关键缺口</span>
+            </div>
+          </div>
+          <div class="loop-grid">
+            <div class="loop-step"><strong>① 态势感知</strong><div class="muted" style="margin-top:2px;">正常静默 · 异常冒泡</div></div>
+            <div class="loop-step"><strong>② 护栏与可逆</strong><div class="muted" style="margin-top:2px;">语义审批 · 快照止损</div></div>
+            <div class="loop-step"><strong>③ 证据链验收</strong><div class="muted" style="margin-top:2px;">Git 对账 · 静默风险</div></div>
+            <div class="loop-step"><strong>④ 纠偏资产飞轮</strong><div class="muted" style="margin-top:2px;">回放验证 · 跨端分发</div></div>
+          </div>
+        </div>
+        <div id="arch-layers" class="layer-stack"></div>
+      </div>
+
+      <aside class="card inspector">
+        <div id="inspector-content"></div>
+      </aside>
+    </section>
+
+    <!-- View 2: Roadmap -->
+    <section id="view-roadmap" class="hidden" style="display:flex; flex-direction:column; gap:14px;">
+      <div class="card" style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px;">
+        <div>
+          <h2>分阶段拼图施工图（按 ROI 与闭环依赖排序）</h2>
+          <p class="subtitle">逐阶段推进，勾选状态持久化到本机 localStorage，随时复制进度同步给下一次协作会话。</p>
+        </div>
+        <span id="roadmap-progress-label" class="badge mono"></span>
+      </div>
+      <div id="roadmap-container" class="two-col"></div>
+    </section>
+
+    <!-- View 3: Matrix -->
+    <section id="view-matrix" class="hidden" style="display:flex; flex-direction:column; gap:14px;">
+      <div class="card" style="display:flex; flex-direction:column; gap:10px;">
+        <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px;">
+          <div id="status-filters" class="btn-row"></div>
+          <input id="search-input" class="search-input" type="search" placeholder="搜索能力、文件名、阶段（如 diff / checkpoint / Phase A）..." />
+        </div>
+        <div id="pillar-filters" class="btn-row"></div>
+      </div>
+      <div id="matrix-list" class="two-col"></div>
+    </section>
+
+    <!-- View 4: Guardrails -->
+    <section id="view-guardrails" class="hidden two-col">
+      <div class="card">
+        <h2>不可逾越的工程架构红线（六边形 + 三层隔离）</h2>
+        <div class="box-muted">
+          <strong>1. 依赖方向严格向内（零 I/O 内核）</strong>
+          <div class="muted" style="margin-top:4px;"><code>src/domain/**</code>、<code>packages/policy/src/**</code>、<code>packages/smartflow-core/domain/**</code> 严禁 import 任何 Node I/O 或 adapters，每次新增确定性规则必须通过 <code>npm run check:purity</code>。</div>
+        </div>
+        <div class="box-muted">
+          <strong>2. 三层数据物理隔离（防模型漂移）</strong>
+          <div class="muted" style="margin-top:4px;">Layer 1 (<code>FactEvent</code> 不可变事实) → Layer 2 (纯确定性状态机/小票/风险雷达) → Layer 3 (<code>SemanticAnnotation</code> 概率批注)。LLM 只能贴批注且必须经 <code>verifyAnnotation</code> 反查，绝不覆写前两层状态。</div>
+        </div>
+        <div class="box-muted">
+          <strong>3. macOS 端渲染与签名纪律</strong>
+          <div class="muted" style="margin-top:4px;">SwiftUI 严禁 <code>.blur(...)</code> 与 <code>.compositingGroup()</code>；构建与重启统一走固定签名证书与原地更新，严禁 ad-hoc 签名破坏 TCC 权限（屏幕录制/辅助功能）。</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>产品定位避坑清单（坚决不做的 4 件事）</h2>
+        <div class="box-muted">
+          <strong style="color:var(--error);">✗ 不再造通用聊天壳 / 全能 Coding Harness</strong>
+          <div class="muted" style="margin-top:4px;">守住“中立第三方外环控制面”生态位。灵动岛里的行进中微调仅做单句约束/目录锁/暂停，绝不做第二个聊天输入框。</div>
+        </div>
+        <div class="box-muted">
+          <strong style="color:var(--error);">✗ 不做无闭环动作的只读 Dashboard</strong>
+          <div class="muted" style="margin-top:4px;">每张成本/耗能/统计卡片都必须绑定动作（预算护栏、Playbook 开关、休眠规则卸载、升格 L3 物理门禁），否则用户三天后就不再打开。</div>
+        </div>
+        <div class="box-muted">
+          <strong style="color:var(--error);">✗ 不硬做跨 7 家私有格式的上下文轨道剪辑器</strong>
+          <div class="muted" style="margin-top:4px;">各家 Harness 内部会话格式高频变动且强绑定 KV-Cache。用“上下文健康仪 + 一键净身交接（Clean Handoff）”以 20% 成本吃掉 80% 价值。</div>
+        </div>
+        <div class="box-muted">
+          <strong style="color:var(--error);">✗ 不做静态拖拽 Multi-Agent DAG 画布</strong>
+          <div class="muted" style="margin-top:4px;">开放式软件工程中静态 DAG 极其脆弱。跨 Agent 协作聚焦“实时写撞车避让 + 跨 Agent 无损交接接力”。</div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script>
+    const STORAGE_KEY = 'vigil_arch_checked_v1';
+    const THEME_KEY = 'vigil_arch_theme_v1';
+
+    const STATUS_META = {
+      done:    { label: '已完成',     color: 'var(--success)', order: 4 },
+      polish:  { label: '待产品收口', color: 'var(--polish)',  order: 3 },
+      partial: { label: '半成品待补', color: 'var(--warning)', order: 2 },
+      missing: { label: '关键缺口',   color: 'var(--error)',   order: 1 },
+    };
+
+    const PILLAR_LABELS = {
+      surface:   '交互触达层',
+      triage:    '支柱1·注意力控制塔',
+      policy:    '支柱2·语义审批与护栏',
+      review:    '支柱3·证据链验收',
+      flywheel:  '支柱4·上下文与资产飞轮',
+      kernel:    '三层确定性内核',
+      adapters:  '跨 Harness 接入总线',
+    };
+
+    const CAPABILITIES = [
+      { id: 'S1', pillar: 'surface', status: 'done', priority: 'P0', phase: null, name: '灵动岛三态渐进 HUD', brief: '折叠状态灯 / 5s 交付微展条 / 展开 Wave 卡，默认静默、异常主动浮出', hciPain: '缺态势感知，多窗口轮询打断注意力', files: ['macos/Sources/AgentPulseNotch/Views/NotchRootView.swift', 'macos/Sources/AgentPulseNotch/Views/WaveCardView.swift', 'macos/Sources/AgentPulseNotch/Views/CollapsedPillView.swift'], nextAction: '已落地，随 Phase A/B 增加风险分组与回滚入口', dod: '常驻无侵入、无 .blur/.compositingGroup 渲染退化' },
+      { id: 'S2', pillar: 'surface', status: 'done', priority: 'P0', phase: null, name: '前台避让与零 CLI 守护生命周期', brief: '用户正聚焦目标窗口时自动避让弹窗；App 托管 Daemon 启动与健康重启', hciPain: '多工具弹窗互抢焦点、配置门槛高', files: ['src/app/daemon/foreground-deferral.ts', 'macos/Sources/AgentPulseNotch/State/DaemonLifecycleManager.swift', 'macos/Sources/AgentPulseNotch/Window/HostWindowNavigator.swift'], nextAction: '维持稳定性，按需补齐多屏窗口跳转', dod: '零手动起停命令，焦点在宿主终端时自动回落原生交互' },
+      { id: 'S3', pillar: 'surface', status: 'done', priority: 'P1', phase: '4', name: '一级「资产库 & 审计台」信息架构升级', brief: '彻底移出实验室隐藏入口，升级为一级主导航「规则与审计」+「经验资产库」，并优化大屏默认窗口与 120Hz 懒加载流畅滚动', hciPain: '核心复利壁垒藏太深，用户误以为只是监控工具', files: ['macos/Sources/AgentPulseNotch/Views/Settings/SettingsView.swift', 'macos/Sources/AgentPulseNotch/Views/Settings/RulesAndAuditView.swift', 'macos/Sources/AgentPulseNotch/Views/Settings/SettingsWindowController.swift', 'macos/Sources/AgentPulseNotch/Views/Settings/ExperienceDistillView.swift'], nextAction: '已落地：一级主导航直达「规则与审计」与「经验资产库」，窗口升至 1040×720 且全列表切换 LazyVStack 去阴影顺滑滚动', dod: '用户 1 次点击即可看到规则拦截战绩、待审候选资产与跨 Agent 同步态' },
+      { id: 'S4', pillar: 'triage', status: 'done', priority: 'P1', phase: '5', name: '行进中微调 & 无窗运行时软纠偏通道', brief: '面向无窗编排型运行时（Multica 等）：通过 PreToolUse Hook 软注入纠偏/硬刹车、通用 OrchestratorBridgePort 评论回写；对现有 GUI/TUI 零侵入', hciPain: '无窗运行时看不见会话窗口，复制话术和切窗均失效，只能眼睁睁看它跑歪', files: ['src/domain/headless-control.ts', 'src/adapters/headless-steering/fs-steering-store.ts', 'src/adapters/orchestrator/multica-bridge.ts', 'src/app/claude-hook.ts', 'src/app/codex-hook.ts', 'extensions/pi/agent-pulse-beacon.ts', 'macos/Sources/AgentPulseNotch/Views/WaveCardView.swift'], nextAction: '已落地：仅限 headless_orchestrated 会话生效；行进中支持单句软纠偏/急停排队并在下次工具调用由 Pi/Claude/Codex Hook 自动消费，停机后支持通用 OrchestratorBridgePort（Multica 首个适配器）安全 stdin 回写评论唤醒重跑', dod: '1) 严格仅作用于无窗运行时，GUI/TUI 0 变更；2) 行进中 1 句纠偏在下次工具调用时 100% 注入；3) 停机后支持通用编排器回写唤醒并自动回流 F6 纠偏信号' },
+
+      { id: 'T1', pillar: 'triage', status: 'done', priority: 'P0', phase: null, name: '三大正交确定性状态机', brief: 'LifecycleFSM × EpisodeWorkFSM × HealthGateFSM，0-Token 实时生命体征投影', hciPain: '刷屏日志无法判断 Agent 在探索、收敛还是空转', files: ['src/domain/lifecycle-fsm.ts', 'src/domain/episode-projector.ts', 'src/domain/anomaly-engine.ts'], nextAction: '核心已稳固，持续用 Golden Fixtures 守住误报率', dod: '5 大硬指标（死循环/无实证连改/震荡/漂移/重复读）100% 确定性触发' },
+      { id: 'T2', pillar: 'triage', status: 'done', priority: 'P0', phase: null, name: '4 层慢/挂死命令看门狗', brief: '5 级 SLO 预算 + 历史 P95 基线 + 反模式检测 + 按需 OS ps 进程树探针', hciPain: '命令挂死静默卡住 10 分钟无人发现', files: ['src/domain/command-slo.ts', 'src/adapters/smartflow/command-baselines.ts', 'src/adapters/process-probe/index.ts'], nextAction: '已落地，可与 Phase B 检查点联动提供异常中止建议', dod: '区分正常慢构建与真挂死进程，精准红灯冒泡' },
+      { id: 'T3', pillar: 'triage', status: 'done', priority: 'P0', phase: null, name: '多 Agent 并发写冲突雷达', brief: '实时探测 2+ 并发会话修改同一源码文件，顶部预警并生成协调指令', hciPain: '多开 Agent 互相覆盖代码，事后排查灾难', files: ['src/domain/conflict-and-handoff.ts', 'macos/Sources/AgentPulseNotch/Views/WaveCardView.swift'], nextAction: '已与审批卡冲突提示联动，后续可结合目录锁强化预防', dod: '跨工作区/跨 Agent 并发改同文件秒级标红并附一键协调 Prompt' },
+      { id: 'T4', pillar: 'triage', status: 'done', priority: 'P1', phase: null, name: 'LLM 异常停机归因与 0-Token 纠偏药方', brief: '识别空停/仅思考停/API 错/上限停/用户打断，输出精准纠偏指令', hciPain: 'Agent 莫名停住不知道该重试、续跑还是换思路', files: ['src/domain/stop-attribution.ts', 'src/domain/steering-guidance.ts'], nextAction: '在 Phase C 中把用户点击“复制纠偏药方”作为显性纠偏信号入库', dod: '区分模型故障 vs 用户打断，可重试错误明确标注' },
+
+      { id: 'P1', pillar: 'policy', status: 'done', priority: 'P0', phase: null, name: '0-Token 语义审批简报', brief: '把原始命令解析为低/中/高三档风险、中文一句话影响面、涉事目标与高亮片段', hciPain: '命令语法弹窗晦涩难懂，审批疲劳导致全开 YOLO', files: ['src/domain/approval-brief.ts', 'macos/Sources/AgentPulseNotch/State/LocalApprovalBriefAnalyzer.swift', 'macos/Sources/AgentPulseNotch/Views/InteractionPromptCard.swift'], nextAction: '在 Phase B 补充“可逆/不可逆外部副作用”徽标', dod: '双端（Daemon + Swift 本地 AX 桥接）均实现 0-Token 中文风险简报' },
+      { id: 'P2', pillar: 'policy', status: 'done', priority: 'P0', phase: null, name: '三级审批放行演进（含永久规则落盘）', brief: '放行本次 / 防绕过会话安全白名单 / 拒绝并一键写入 .agentpulse/rules.json', hciPain: '同类安全命令反复弹、危险操作拦一次下次还来', files: ['src/app/daemon/interaction-broker.ts', 'src/adapters/policy/fs-policy-writer.ts'], nextAction: '在 Phase C 将每次 deny 与 rule 持久化同步喂给 SmartFlow 信号表', dod: 'allowPattern 防链式命令绕过，deny_and_rule 自动生效并进审计账本' },
+      { id: 'P3', pillar: 'policy', status: 'done', priority: 'P0', phase: null, name: '<5ms PreToolUse 同步物理门禁', brief: '写盘/执行前硬拦截 commandGuards 与 codeRules（protectPath + forbidPattern）', hciPain: 'Prompt 红线靠模型自觉，关键时刻必定失守', files: ['src/app/policy-pretool-guard.ts', 'packages/policy/src/evaluator.ts', 'packages/policy/src/types.ts'], nextAction: '持续扩展更多 Agent Hook 的统一门禁覆盖', dod: '同步执行 <5ms、fail-safe、命中记录自动回写成效评估库' },
+      { id: 'P4', pillar: 'policy', status: 'done', priority: 'P1', phase: '4', name: '审批决策审计与会话白名单管理面板', brief: '可视化增删改启停全局/项目 Vigil 规则，集中撤销会话白名单，按风险/结果筛选审批审计账本，清晰区分 Vigil 规则 vs 宿主原生权限', hciPain: '规则配置黑盒不透明、自动放行开了什么心里没底，规则误杀无处快速调整', files: ['src/adapters/policy/fs-policy-writer.ts', 'src/app/live-daemon.ts', 'macos/Sources/AgentPulseNotch/Views/Settings/RulesAndAuditView.swift', 'macos/Sources/AgentPulseNotch/Views/InteractionPromptCard.swift'], nextAction: '已落地：三层持久化规则可视化 CRUD（含命中次数与快捷预设）、会话白名单一键撤销、风险/结果筛选审计台与审批卡直达「规则」入口', dod: '支持按风险/结果筛选，1 键撤销会话白名单、可视化增删启停规则，不再手改黑盒 JSON' },
+      { id: 'P5', pillar: 'policy', status: 'done', priority: 'P0', phase: '3', name: 'Wave 语义级 Git 可逆检查点', brief: '每轮 Wave 启动瞬间无侵入建私有树快照，跑歪一键精确回退本轮文件并支持二次撤销', hciPain: 'Agent 改乱工作区后只能手工清理 git working tree', files: ['src/adapters/git-ground-truth/wave-checkpoint.ts', 'src/app/daemon/checkpoint-tracker.ts', 'src/domain/work-wave.ts', 'macos/Sources/AgentPulseNotch/Views/DrawerSharedComponents.swift', 'macos/Sources/AgentPulseNotch/Views/WaveCardView.swift'], nextAction: '已落地：隔离 GIT_INDEX_FILE + refs/vigil/checkpoints 私有快照 + 严格按本轮文件作用域还原 + 回滚前必存保护快照 + 一键撤销回滚', dod: '零污染用户 git log/branch/stash/.git/index；无关脏文件 100% 保护；回滚前自动存保护快照且支持一键无损撤销' },
+      { id: 'P6', pillar: 'policy', status: 'done', priority: 'P1', phase: '3', name: '审批卡“可逆 vs 不可逆副作用”分级标签', brief: '双端 0-Token 明确区分纯只读、已建快照可一键回退、本地环境变更与不可逆外部副作用（push/POST/DB/部署）', hciPain: '人真正在意的不是命令长短，而是“错了能不能一键撤回”', files: ['src/domain/approval-brief.ts', 'src/app/daemon/interaction-broker.ts', 'macos/Sources/AgentPulseNotch/State/LocalApprovalBriefAnalyzer.swift', 'macos/Sources/AgentPulseNotch/Views/InteractionPromptCard.swift'], nextAction: '已落地：5 级确定性副作用分类 + 链式命令取最坏级 + 与 P5 波次快照实时联动升级“已建本轮快照·可一键回退”', dod: 'TS 内核与 Swift 本地 AX 分析双端对齐，不可逆外部操作高亮警示，本地已快照操作清晰标示可一键回退' },
+      { id: 'P7', pillar: 'policy', status: 'done', priority: 'P0', phase: '5', name: '无窗运行时防乱推门禁（Headless Only）', brief: '严格仅对无窗编排型运行时（如 Multica 托管会话）拦截自主 git commit/push 转灵动岛审批，拒绝理由直注模型上下文', hciPain: '编排平台注入工具过多导致模型偏移且默认 YOLO 自动 commit/push，写歪前无处拦停', files: ['src/domain/headless-control.ts', 'src/adapters/headless-steering/fs-steering-store.ts', 'src/app/claude-hook.ts', 'src/app/codex-hook.ts', 'extensions/pi/agent-pulse-beacon.ts', 'macos/Sources/AgentPulseNotch/Views/Settings/RulesAndAuditView.swift'], nextAction: '已落地：Pi/Claude/Codex 全链路统一仅对 headless_orchestrated 拦截 git commit/push 转灵动岛确认（拒绝理由直注模型纠偏），设置台可一键启停，现有 GUI/TUI 0ms 跳过零影响', dod: '严格隔离：现有 GUI/TUI 行为 0 变化；无窗运行时触发 commit/push 必弹灵动岛确认，拒绝理由实时回灌模型纠偏' },
+
+      { id: 'R1', pillar: 'review', status: 'done', priority: 'P0', phase: null, name: '3 秒交付 QA 小票 & 交付契约校验', brief: '判定 verified_pass / unverified_mutation / failing_exit，校验跨栈漏测与 deliveryContracts', hciPain: 'Agent 口头宣称改好，实际未跑编译/测试或漏验另一技术栈', files: ['src/domain/quality-guard.ts', 'src/domain/policy-reconciler.ts'], nextAction: '已落地，Phase A 直接把静默风险发现并入小票摘要', dod: '零 LLM 判定交付真伪，未通过直接给 0-Token 手术级补测指令' },
+      { id: 'R2', pillar: 'review', status: 'done', priority: 'P0', phase: null, name: 'Git 真相对账 & 内联符号 Diff 预览', brief: '用 git diff --numstat 揭穿漏报/幻觉改动，过滤噪音，提取变动符号并卡片内看 Diff', hciPain: '脱离真实工作区对账，盲信模型报告', files: ['src/domain/git-reconciler.ts', 'src/domain/code-change-analyzer.ts', 'macos/Sources/AgentPulseNotch/State/DeliveryHandoffEngine.swift'], nextAction: '在 Phase A 复用 Diff 内容喂给静默风险扫描器', dod: '只读 GIT_OPTIONAL_LOCKS=0 执行，绝不阻塞主线程' },
+      { id: 'R3', pillar: 'review', status: 'done', priority: 'P1', phase: null, name: '证据锚定 L2 语义解读（防幻觉反查）', brief: '按需生成实质改动/关键取舍解读，内核 verifyAnnotation 强校对 citedFactIds', hciPain: '让大模型总结改动经常编造“测试通过”等幻觉', files: ['src/domain/anomaly-engine.ts', 'src/app/daemon/l2-coordinator.ts', 'src/adapters/diagnoser/openai-compatible-diagnoser.ts'], nextAction: 'Phase A 后可把高风险 Diff 块作为重点输入给按需解读', dod: '与 Layer 2 事实矛盾时自动 rejected_hallucination 并降级回 L1' },
+      { id: 'R4', pillar: 'review', status: 'done', priority: 'P0', phase: '2', name: '0-Token 静默风险雷达（Silent Risk Scanner）', brief: '扫描本轮 Diff 自动揪出改公共签名、删减断言、空 catch/忽略注释、动配置权限与无验证背书', hciPain: '生成 1000 行只需 30 秒，人肉逐行 Diff 怕漏暗改要花 30 分钟', files: ['src/domain/silent-risk-scanner.ts', 'src/adapters/git-ground-truth/wave-diff-fetcher.ts', 'src/app/daemon/silent-risk-tracker.ts'], nextAction: '已落地：严格限定本轮 Wave codeChanges 范围，5 类确定性风险规则 + Option A 交付小票无损联动', dod: '0 I/O 0 LLM；单次 Wave Diff 扫描 <10ms；精准定位文件+行号+风险原因' },
+      { id: 'R5', pillar: 'review', status: 'done', priority: 'P0', phase: '2', name: '二八分级验收视图（高风险置顶 / 绿灯折叠）', brief: '按“高静默风险 / 无验证背书”与“绿灯机械改动”分桶，让人只精审 20% 关键代码', hciPain: '按文件字母序看 raw diff 认知负荷极高', files: ['macos/Sources/AgentPulseNotch/Views/WaveSubsections.swift', 'macos/Sources/AgentPulseNotch/Views/WaveCardView.swift', 'macos/Sources/AgentPulseNotch/Models/ProtocolModels.swift'], nextAction: '已落地：重点复核分桶置顶 + 行内风险徽标 + Diff 顶部命中提示条 + 常规已验证文件默认折叠', dod: '10+ 文件改动时一眼定位最该审的 1~3 个高危文件，其余凭绿灯折叠' },
+
+      { id: 'F1', pillar: 'flywheel', status: 'done', priority: 'P0', phase: null, name: '实时上下文填充率 & 成本预算护栏', brief: '按模型规格计算 contextFillRatio 与实时花费，超阈值触发黄/红灯预警', hciPain: '不知道上下文何时变脏或烧钱失控', files: ['src/domain/wave-telemetry.ts', 'macos/Sources/AgentPulseNotch/Views/Settings/CostAuditView.swift'], nextAction: '在 Phase C 与 duplicate_read/error_loop 联动触发“一键净身交接”', dod: '支持主流模型上下文窗口精确映射，未知模型不伪造花费' },
+      { id: 'F2', pillar: 'flywheel', status: 'done', priority: 'P1', phase: '1', name: '一键净身交接 & 临时产物清理', brief: '一键把已验证事实、Git 改动与核心约束浓缩为交接包开新会话/换 Agent，可选将临时产物移入废纸篓', hciPain: '用户不想手动切窗口，重开新会话又要重新讲背景、手工清理临时产物', files: ['macos/Sources/AgentPulseNotch/State/DeliveryHandoffEngine.swift', 'macos/Sources/AgentPulseNotch/State/SessionHygieneCleaner.swift', 'macos/Sources/AgentPulseNotch/State/PulseStore.swift'], nextAction: '已落地：支持 buildCleanRolloverHandoff 净身交接包、Finder 定位与双检白名单废纸篓清理（NSFileManager.trashItem）', dod: '交接包仅含已验证改动 + 当前约束 + 未决项；临时文件清理严禁 rm -rf，仅移入废纸篓且绝不碰源码与活跃会话本体' },
+      { id: 'F7', pillar: 'flywheel', status: 'done', priority: 'P0', phase: '1', name: '会话肥胖度体检与最佳切点主动换窗', brief: '跨 compact 追踪压缩次数与压后底噪、会话/临时目录体积及响应劣化，在任务收口时主动建议切新会话', hciPain: '超长会话就算反复 compact 也有残余负担，产物常膨到 200~300MB，用户凭体感不知道是否已拖慢速度', files: ['src/domain/session-hygiene.ts', 'src/ports/live.ts', 'src/adapters/session-footprint/index.ts', 'src/app/daemon/footprint-tracker.ts', 'macos/Sources/AgentPulseNotch/Views/WaveCardView.swift'], nextAction: '已落地：纯领域 4 维体检 + 可插拔 10+ Agent 注册表探针 + 60s 节流/收口强刷 + 灵动岛非侵入角标与收口换窗条', dod: '零 LLM 零 I/O 纯领域判定；新接 Agent 无需改 domain；只在收口切点提醒不打断干活，一点即触发 F2 无损切窗' },
+      { id: 'F3', pillar: 'flywheel', status: 'done', priority: 'P0', phase: null, name: '<2ms 历史踩坑毫秒召回（Deja-Vu Trap Memory）', brief: 'Agent 撞到历史解过的同指纹报错，毫秒级查 SQLite 递上已验证修法', hciPain: '换个会话或换个工具，同一个坑反复踩十遍', files: ['src/adapters/smartflow/trap-memory.ts', 'src/app/daemon/trap-tracker.ts'], nextAction: '已落地，可在卡片内突出“历史已解 · 直接复用”一键操作', dod: '只读查询 <2ms，精准匹配报错指纹与历史已验证修复命令/文件' },
+      { id: 'F4', pillar: 'flywheel', status: 'done', priority: 'P0', phase: null, name: '经验挖掘 × 事前影子回放 × 事后成绩单', brief: '从历史轨迹挖坑/流程/纠偏；落地前 30 天回放测误伤；落地后追踪复发与破戒升格 L3', hciPain: '写了一堆 rules/skills 不知道有没有用、会不会误伤、过期没人清', files: ['src/domain/artifact-effectiveness.ts', 'src/adapters/smartflow/asset-workbench.ts', 'packages/smartflow-core/domain/distill.ts'], nextAction: '在 Phase C 提拔到一级主导航，并与实时纠偏回流打通', dod: '每条候选规则自带 30 天影子回放数据；生效规则自带复发下降/休眠淘汰诊断' },
+      { id: 'F5', pillar: 'flywheel', status: 'done', priority: 'P0', phase: null, name: '跨 6~7 家 Agent 规则与 Playbook 分发', brief: '一次沉淀工程规范与效率策略，自动反向编译并托管写入各家 Agent 配置', hciPain: '在 A 工具教的规范，换到 B 工具全部作废', files: ['src/domain/harness-playbooks.ts', 'src/domain/managed-artifacts.ts', 'src/adapters/managed-artifacts/fs-handbook-store.ts'], nextAction: '维持各家路径适配同步，支持一键无损清理/迁移', dod: '托管块精确围栏更新（vigil-managed），卸载零残留且自动备份' },
+      { id: 'F6', pillar: 'flywheel', status: 'done', priority: 'P0', phase: '4', name: '实时纠偏事件自动回流 SmartFlow 候选池', brief: '把灵动岛内的审批拒绝、Wave 检查点回滚、手动打断/复制纠偏实时写入 SQLite 纠偏信号表，同类 ≥2 次自动聚类冒出沉淀候选卡', hciPain: '最值钱的人类纠偏信号目前只靠离线事后考古，反馈链路过长', files: ['src/adapters/smartflow/correction-recorder.ts', 'src/adapters/smartflow/asset-workbench.ts', 'src/app/daemon/interaction-broker.ts', 'src/app/live-daemon.ts'], nextAction: '已落地：fail-open 写入 live_correction_events 表 + 30 天指纹聚类（≥2 次自动转 AssetCandidate source=live_correction 入工作台）', dod: '完成“线上拦截/回滚/纠偏 → 自动入池 → 影子回放 → 落盘规则 → 跨端生效”全自动飞轮' },
+
+      { id: 'K1', pillar: 'kernel', status: 'done', priority: 'P0', phase: null, name: 'Layer 1/2/3 三层隔离内核与纯度守卫', brief: 'FactEvent 账本 + 零 I/O 纯领域层 + verifyAnnotation 护栏 + check:purity 自动化校验', hciPain: '监控工具自身被模型幻觉污染，或逻辑与 IO 耦合失控', files: ['src/domain/types.ts', 'src/domain/session-engine.ts', 'docs/ARCHITECTURE.md'], nextAction: '每个新阶段均严守六边形依赖方向', dod: 'npm run check:purity + typecheck + vitest 全绿' },
+      { id: 'K2', pillar: 'kernel', status: 'done', priority: 'P0', phase: null, name: '黑匣子双端轨迹日志 & SQLite FTS5 索引', brief: '旋转 JSONL 黑匣子（replay 时间轴回放）+ ~/.smartflow/trace.db 全文检索与归因底座', hciPain: '跨工具历史命令、报错和消耗散落各处无法回溯', files: ['src/adapters/trace-recorder/index.ts', 'packages/smartflow-adapters/storage/sqlite-store.ts', 'src/app/replay-service.ts'], nextAction: 'Phase B/C 复用其存储检查点元数据与实时纠偏信号', dod: '本地优先、WAL 并发安全、支持 npm run replay 快速排障' },
+      { id: 'A1', pillar: 'adapters', status: 'done', priority: 'P0', phase: null, name: '7-Agent 统一接入总线（Tailer + Hooks + AX）', brief: 'Antigravity / Claude Code / Codex / Pi / WorkBuddy / DSH / Copilot 全量接入', hciPain: '各家 Harness 生态割裂，大厂只管自家围墙内', files: ['src/adapters/composite-ingestion.ts', 'src/app/agy-hook.ts', 'src/app/claude-hook.ts', 'src/app/codex-hook.ts', 'macos/Sources/AgentPulseNotch/Window/AntigravityAXApprovalBridge.swift'], nextAction: '随各家新版本维护协议适配；Phase D 逐步补齐双向控制桥', dod: '任意接入 Agent 均统一产出标准 FactEvent 与 InteractionRequest' }
+    ];
+
+    const PHASES = [
+      { id: '1', title: 'Phase 1 · 会话肥胖度体检与自动换窗（先做 · 自用验证）', subtitle: '在开发后续阶段时立即狗粮自测，终结长会话越压越慢与 200~300MB 产物膨胀痛点', targetGap: '补齐长会话压后底噪、物理体积、响应劣化体检，预留 10+ Agent 可插拔适配层口子，联动一键净身交接与废纸篓清理', items: ['F7', 'F2'], redlines: 'session-hygiene.ts 必须 0 I/O 且不感知具体 Agent；清理仅限白名单临时产物并走废纸篓（严禁 rm -rf）；提醒只在收口切点浮出。', dod: '1) 纯领域 session-hygiene.ts + 单测全绿；2) 可插拔 SessionFootprintProbePort（精配 AGY/Claude/Pi + 通用兜底）；3) 收口态主动提示 + 一键交接包 + Finder 打开/移入废纸篓。' },
+      { id: '2', title: 'Phase 2 · 证据链验收升级（高频验收痛点）', subtitle: '攻克“30 秒生成 vs 30 分钟 Diff”的验收瓶颈，让用户只精审 20% 高危改动', targetGap: '补齐方向 3：从“有没有跑测试”升级为“静默高危变更雷达 + 风险优先验收”', items: ['R4', 'R5'], redlines: '静默风险扫描必须是纯 0-Token 确定性逻辑（放在 src/domain/），严禁引入 LLM 或 Node I/O。', dod: '1) 新增 silent-risk-scanner.ts 及完整单测；2) 10+ 文件 Wave 自动按高危置顶、绿灯折叠；3) npm run check:purity & swift test 全绿。' },
+      { id: '3', title: 'Phase 3 · 语义级可逆检查点（安全闭环）', subtitle: '给语义审批和异常告警装上“一键撤回安全气囊”，彻底终结改乱工作区焦虑', targetGap: '补齐方向 2 后半段：无侵入 Wave 级 Git 快照 + 不可逆外部副作用标注', items: ['P5', 'P6'], redlines: '快照严禁污染用户 git log、分支或 git stash list；执行回滚前必须二次保护当前脏文件。', dod: '1) Wave 首写前自动生成私有树快照；2) 审批卡展示可逆/不可逆徽标；3) 卡片一键回退本轮开始前并可撤销本次回退。' },
+      { id: '4', title: 'Phase 4 · 纠偏实时回流 & 资产库一等公民化', subtitle: '把前面各阶段的拒绝/打断/回滚信号统一回流飞轮，把实验室王牌提拔为主导航', targetGap: '打通方向 5 最后一公里 + 提升资产库与审批审计台的产品显性度', items: ['F6', 'S3', 'P4'], redlines: '每条经验资产必须保留证据锚点与 30 天影子回放数据；绝不做无闭环动作的只读面板。', dod: '1) deny/打断/回滚自动写入 SmartFlow 候选信号；2) 资产库与审批审计升级为设置一级导航并支持一键撤销白名单。' },
+      { id: '5', title: 'Phase 5 · 无窗运行时控制面 & 行进中轻度微调', subtitle: '专治无 GUI/TUI 编排平台（Multica 等）“看不见、拦不住、爱乱推”痛点，同时保持现有 GUI/TUI 零侵入', targetGap: '补齐无窗运行时防乱推门禁、Hook 实时软纠偏通道与通用 OrchestratorBridgePort 抽象', items: ['P7', 'S4'], redlines: '严格限定影响面在 headless_orchestrated（无窗编排型运行时），绝不改变现有 GUI/TUI 交互；绝不把灵动岛做成第二个聊天窗口。', dod: '1) 无窗运行时 commit/push 强转灵动岛确认且支持拒绝附理由纠偏；2) Hook 软注入实现行进中 1 句纠偏/刹车；3) 抽象通用 OrchestratorBridgePort（Multica 为首个适配器）。' }
+    ];
+
+    const LAYERS = [
+      { title: 'L1 · 交互触达层（OS 级低打扰界面）', desc: '灵动岛三态 HUD、就地审批卡、一级资产工作台与行进中微调', ids: ['S1', 'S2', 'S3', 'S4'] },
+      { title: 'L2-1 · 支柱 1：多 Agent 注意力控制塔', desc: '异常冒泡管理、4 层挂死看门狗、跨 Agent 写撞车雷达', ids: ['T1', 'T2', 'T3', 'T4'] },
+      { title: 'L2-2 · 支柱 2：语义审批与运行时护栏', desc: '0-Token 风险简报、三级放行演进、PreToolUse 物理门禁、可逆快照与无窗防乱推', ids: ['P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7'] },
+      { title: 'L2-3 · 支柱 3：证据链验收工作台', desc: 'Git 真相对账、交付契约、静默风险雷达与二八分级审查', ids: ['R1', 'R2', 'R3', 'R4', 'R5'] },
+      { title: 'L2-4 · 支柱 4：上下文健康与跨工具资产飞轮', desc: '长会话肥胖度主动换窗、毫秒踩坑召回、影子回放、成效成绩单与实时纠偏回流', ids: ['F1', 'F7', 'F2', 'F3', 'F4', 'F5', 'F6'] },
+      { title: 'L3 · 六边形三层内核 × 7-Agent 接入总线', desc: 'FactEvent 账本、零 I/O 纯域内核、SQLite FTS5 与多 Harness 适配器', ids: ['K1', 'K2', 'A1'] },
+    ];
+
+    // Theme init
+    (function initTheme() {
+      let theme = null;
+      try { theme = localStorage.getItem(THEME_KEY); } catch {}
+      if (!theme) theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      document.documentElement.setAttribute('data-theme', theme);
+    })();
+
+    let checkedIds = new Set();
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) checkedIds = new Set(JSON.parse(raw));
+    } catch {}
+
+    let state = { tab: 'architecture', selectedId: 'P7', statusFilter: 'all', pillarFilter: 'all', search: '' };
+
+    function saveChecks() {
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify([...checkedIds])); } catch {}
+    }
+
+    function effectiveStatus(cap) {
+      return checkedIds.has(cap.id) ? 'done' : cap.status;
+    }
+
+    function showToast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.classList.remove('hidden');
+      clearTimeout(el._timer);
+      el._timer = setTimeout(() => el.classList.add('hidden'), 2200);
+    }
+
+    function statusBadge(st) {
+      const m = STATUS_META[st];
+      return `<span class="badge" style="color:${m.color}"><span class="dot" style="background:${m.color};width:6px;height:6px;"></span>${m.label}</span>`;
+    }
+
+    function renderKpis() {
+      const counts = { total: CAPABILITIES.length, done: 0, polish: 0, partial: 0, missing: 0 };
+      for (const cap of CAPABILITIES) counts[effectiveStatus(cap)]++;
+      const pct = Math.round((counts.done / counts.total) * 100);
+      const list = [
+        { label: '总能力拼图', value: `${counts.done}/${counts.total}`, sub: `整体完成度 ${pct}%`, color: 'var(--primary)' },
+        { label: '已完成底座', value: counts.done, sub: '0-Token / 核心已落盘', color: 'var(--success)' },
+        { label: '待产品收口', value: counts.polish, sub: '内核已有 · 需提权整合', color: 'var(--polish)' },
+        { label: '半成品待补', value: counts.partial, sub: '联动触发即可成型', color: 'var(--warning)' },
+        { label: '关键待补缺口', value: counts.missing, sub: 'Phase 1–5 核心增量', color: 'var(--error)' },
+      ];
+      document.getElementById('kpi-strip').innerHTML = list.map(c => `
+        <div class="kpi-box">
+          <div class="kpi-top"><span>${c.label}</span><span class="dot" style="background:${c.color}"></span></div>
+          <div class="kpi-val">${c.value}</div>
+          <div class="kpi-sub">${c.sub}</div>
+        </div>
+      `).join('');
+    }
+
+    function renderArchitecture() {
+      const el = document.getElementById('arch-layers');
+      el.innerHTML = LAYERS.map(layer => {
+        const items = layer.ids.map(id => CAPABILITIES.find(c => c.id === id)).filter(Boolean);
+        return `
+          <div class="card">
+            <div style="display:flex; flex-wrap:wrap; align-items:baseline; justify-content:space-between; gap:6px;">
+              <h3>${layer.title}</h3>
+              <span class="muted" style="font-size:12px;">${layer.desc}</span>
+            </div>
+            <div class="node-grid">
+              ${items.map(cap => {
+                const st = effectiveStatus(cap);
+                const m = STATUS_META[st];
+                return `
+                  <button class="node-btn ${state.selectedId === cap.id ? 'selected' : ''}" data-cap-id="${cap.id}">
+                    <div class="node-head">
+                      <span style="display:flex; align-items:center; gap:6px;">
+                        <span class="dot" style="background:${m.color}"></span>
+                        <span class="mono muted">${cap.id}</span>
+                        ${cap.phase ? `<span class="badge" style="padding:0 6px;font-size:11px;">Phase ${cap.phase}</span>` : ''}
+                      </span>
+                      <span style="color:${m.color}; font-weight:600;">${m.label}</span>
+                    </div>
+                    <div class="node-title">${cap.name}</div>
+                    <div class="node-desc">${cap.brief}</div>
+                  </button>
+                `;
+              }).join('')}
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      el.querySelectorAll('[data-cap-id]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          state.selectedId = btn.dataset.capId;
+          renderArchitecture();
+          renderInspector();
+        });
+      });
+    }
+
+    function renderInspector() {
+      const cap = CAPABILITIES.find(c => c.id === state.selectedId) || CAPABILITIES[0];
+      const st = effectiveStatus(cap);
+      const isChecked = checkedIds.has(cap.id);
+      const canToggle = cap.status !== 'done';
+
+      document.getElementById('inspector-content').innerHTML = `
+        <div style="padding-bottom:10px; border-bottom:1px solid var(--border-soft);">
+          <div style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:6px;">
+            <span class="badge mono">${cap.id}</span>
+            ${statusBadge(st)}
+            <span class="badge">${cap.priority}</span>
+            ${cap.phase ? `<span class="badge">Phase ${cap.phase}</span>` : ''}
+          </div>
+          <h2>${cap.name}</h2>
+        </div>
+
+        <div class="kv-block"><div class="kv-label">所属域</div><div><strong>${PILLAR_LABELS[cap.pillar]}</strong></div></div>
+        <div class="kv-block"><div class="kv-label">能力定位</div><div>${cap.brief}</div></div>
+        <div class="kv-block"><div class="kv-label">解决的 HCI 痛点</div><div>${cap.hciPain}</div></div>
+
+        <div class="box-muted"><strong>下一步补强动作</strong><div class="muted" style="margin-top:4px;">${cap.nextAction}</div></div>
+        <div class="box-muted"><strong>验收标准 (DoD)</strong><div class="muted" style="margin-top:4px;">${cap.dod}</div></div>
+
+        <div class="kv-block">
+          <div class="kv-label">现有代码锚点</div>
+          <ul class="code-list">${cap.files.map(f => `<li>${f}</li>`).join('')}</ul>
+        </div>
+
+        ${canToggle ? `
+          <label style="display:flex; align-items:center; gap:8px; margin-top:14px; padding-top:12px; border-top:1px solid var(--border-soft); cursor:pointer; font-size:12.5px;">
+            <input id="inspector-check" type="checkbox" ${isChecked ? 'checked' : ''} style="accent-color:var(--primary); width:15px; height:15px;" />
+            <strong>标记该拼图块已完成（本机保存）</strong>
+          </label>
+        ` : `<div class="muted" style="margin-top:14px; padding-top:10px; border-top:1px solid var(--border-soft); font-size:12px;">该能力已在当前主干代码落地。</div>`}
+      `;
+
+      const cb = document.getElementById('inspector-check');
+      if (cb) {
+        cb.addEventListener('change', () => {
+          if (cb.checked) checkedIds.add(cap.id);
+          else checkedIds.delete(cap.id);
+          saveChecks();
+          renderAll();
+        });
+      }
+    }
+
+    function renderRoadmap() {
+      const gapCaps = CAPABILITIES.filter(c => c.phase !== null);
+      const doneGaps = gapCaps.filter(c => effectiveStatus(c) === 'done').length;
+      document.getElementById('roadmap-progress-label').textContent = `待补强拼图进度：${doneGaps} / ${gapCaps.length}`;
+
+      document.getElementById('roadmap-container').innerHTML = PHASES.map(phase => {
+        const items = phase.items.map(id => CAPABILITIES.find(c => c.id === id)).filter(Boolean);
+        const phaseDone = items.filter(c => effectiveStatus(c) === 'done').length;
+        return `
+          <div class="card" style="display:flex; flex-direction:column; justify-content:space-between; gap:12px;">
+            <div>
+              <div style="display:flex; align-items:flex-start; justify-content:space-between; gap:8px; padding-bottom:10px; border-bottom:1px solid var(--border-soft);">
+                <div>
+                  <h2>${phase.title}</h2>
+                  <p class="subtitle" style="font-size:12px;">${phase.subtitle}</p>
+                </div>
+                <span class="badge mono">${phaseDone}/${items.length}</span>
+              </div>
+              <div class="box-muted"><strong>核心补齐：</strong><span class="muted">${phase.targetGap}</span></div>
+              <div style="display:flex; flex-direction:column; gap:8px; margin-top:10px;">
+                ${items.map(cap => {
+                  const isDone = effectiveStatus(cap) === 'done';
+                  return `
+                    <div class="box-muted" style="margin-top:0;">
+                      <div style="display:flex; align-items:flex-start; justify-content:space-between; gap:8px;">
+                        <label style="display:flex; align-items:flex-start; gap:8px; cursor:pointer;">
+                          <input type="checkbox" data-phase-check="${cap.id}" ${isDone ? 'checked' : ''} style="accent-color:var(--primary); margin-top:2px;" />
+                          <strong class="${isDone ? 'strike' : ''}">${cap.id} · ${cap.name}</strong>
+                        </label>
+                        ${statusBadge(effectiveStatus(cap))}
+                      </div>
+                      <div class="muted" style="margin-top:4px; padding-left:22px;">${cap.nextAction}</div>
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+            </div>
+            <div style="padding-top:10px; border-top:1px solid var(--border-soft); font-size:12px; display:flex; flex-direction:column; gap:4px;">
+              <div><strong style="color:var(--warning);">红线守卫：</strong><span class="muted">${phase.redlines}</span></div>
+              <div><strong style="color:var(--success);">阶段验收：</strong><span class="muted">${phase.dod}</span></div>
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      document.querySelectorAll('[data-phase-check]').forEach(cb => {
+        cb.addEventListener('change', () => {
+          const id = cb.dataset.phaseCheck;
+          if (cb.checked) checkedIds.add(id);
+          else checkedIds.delete(id);
+          saveChecks();
+          renderAll();
+        });
+      });
+    }
+
+    function renderMatrix() {
+      const statusBtns = [
+        { key: 'all', label: '全部状态' },
+        { key: 'missing', label: '关键缺口' },
+        { key: 'partial', label: '半成品待补' },
+        { key: 'polish', label: '待产品收口' },
+        { key: 'done', label: '已完成' },
+      ];
+      document.getElementById('status-filters').innerHTML = statusBtns.map(b =>
+        `<button class="btn ${state.statusFilter === b.key ? 'active' : ''}" data-status-filter="${b.key}">${b.label}</button>`
+      ).join('');
+
+      const pillarBtns = [{ key: 'all', label: '全部模块' }, ...Object.entries(PILLAR_LABELS).map(([k, v]) => ({ key: k, label: v }))];
+      document.getElementById('pillar-filters').innerHTML = pillarBtns.map(b =>
+        `<button class="btn ${state.pillarFilter === b.key ? 'active' : ''}" data-pillar-filter="${b.key}">${b.label}</button>`
+      ).join('');
+
+      const q = state.search.trim().toLowerCase();
+      const filtered = CAPABILITIES.filter(cap => {
+        const st = effectiveStatus(cap);
+        if (state.statusFilter !== 'all' && st !== state.statusFilter) return false;
+        if (state.pillarFilter !== 'all' && cap.pillar !== state.pillarFilter) return false;
+        if (q) {
+          const hay = `${cap.id} ${cap.name} ${cap.brief} ${cap.nextAction} ${cap.files.join(' ')} phase ${cap.phase || ''}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      }).sort((a, b) => STATUS_META[effectiveStatus(a)].order - STATUS_META[effectiveStatus(b)].order);
+
+      const listEl = document.getElementById('matrix-list');
+      listEl.innerHTML = filtered.length === 0
+        ? `<div class="card muted" style="grid-column:1/-1; text-align:center;">没有匹配的拼图项，试试清空筛选条件。</div>`
+        : filtered.map(cap => {
+            const st = effectiveStatus(cap);
+            return `
+              <div class="card" style="display:flex; flex-direction:column; gap:8px;">
+                <div style="display:flex; align-items:flex-start; justify-content:space-between; gap:8px;">
+                  <div><span class="badge mono">${cap.id}</span> <strong style="margin-left:4px;">${cap.name}</strong></div>
+                  ${statusBadge(st)}
+                </div>
+                <div class="muted" style="font-size:12.5px;">${cap.brief}</div>
+                <div style="display:flex; align-items:center; justify-content:space-between; padding-top:8px; border-top:1px solid var(--border-soft); font-size:12px;">
+                  <span class="muted">${PILLAR_LABELS[cap.pillar]}${cap.phase ? ` · Phase ${cap.phase}` : ''}</span>
+                  <button class="btn" style="padding:3px 8px;" data-jump-id="${cap.id}">在架构图中定位 →</button>
+                </div>
+              </div>
+            `;
+          }).join('');
+
+      document.querySelectorAll('[data-status-filter]').forEach(b => b.addEventListener('click', () => { state.statusFilter = b.dataset.statusFilter; renderMatrix(); }));
+      document.querySelectorAll('[data-pillar-filter]').forEach(b => b.addEventListener('click', () => { state.pillarFilter = b.dataset.pillarFilter; renderMatrix(); }));
+      document.querySelectorAll('[data-jump-id]').forEach(b => b.addEventListener('click', () => { state.selectedId = b.dataset.jumpId; switchTab('architecture'); }));
+    }
+
+    function switchTab(tabName) {
+      state.tab = tabName;
+      document.querySelectorAll('[data-tab]').forEach(b => b.classList.toggle('active', b.dataset.tab === tabName));
+      ['architecture', 'roadmap', 'matrix', 'guardrails'].forEach(v => {
+        document.getElementById(`view-${v}`).classList.toggle('hidden', v !== tabName);
+      });
+      renderAll();
+    }
+
+    function renderAll() {
+      renderKpis();
+      renderArchitecture();
+      renderInspector();
+      renderRoadmap();
+      renderMatrix();
+    }
+
+    document.querySelectorAll('[data-tab]').forEach(b => b.addEventListener('click', () => switchTab(b.dataset.tab)));
+    document.getElementById('search-input').addEventListener('input', e => { state.search = e.target.value; renderMatrix(); });
+    document.getElementById('btn-theme').addEventListener('click', () => {
+      const cur = document.documentElement.getAttribute('data-theme');
+      const next = cur === 'dark' ? 'light' : 'dark';
+      document.documentElement.setAttribute('data-theme', next);
+      try { localStorage.setItem(THEME_KEY, next); } catch {}
+    });
+    document.getElementById('btn-reset-checks').addEventListener('click', () => {
+      checkedIds.clear();
+      saveChecks();
+      renderAll();
+      showToast('已重置本地勾选进度');
+    });
+    document.getElementById('btn-export-md').addEventListener('click', async () => {
+      const lines = ['# Vigil 能力拼图进度快照', ''];
+      for (const phase of PHASES) {
+        lines.push(`## ${phase.title}`);
+        for (const id of phase.items) {
+          const cap = CAPABILITIES.find(c => c.id === id);
+          if (!cap) continue;
+          const mark = effectiveStatus(cap) === 'done' ? 'x' : ' ';
+          lines.push(`- [${mark}] **${cap.id} ${cap.name}** (${STATUS_META[effectiveStatus(cap)].label}) — ${cap.nextAction}`);
+        }
+        lines.push('');
+      }
+      try {
+        await navigator.clipboard.writeText(lines.join('\n'));
+        showToast('已复制 Markdown 进度到剪贴板');
+      } catch {
+        showToast('剪贴板受限，请手动查看分阶段路线图');
+      }
+    });
+
+    renderAll();
+  </script>
+</body>
+</html>

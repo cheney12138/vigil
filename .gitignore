@@ -10,6 +10,10 @@ apps/*/dist/
 # Swift / macOS build artifacts
 macos/.build/
 macos/.swiftpm/
+macos/build/
+macos/AgentPulse.xcodeproj/
+macos/Vigil.xcodeproj/
+macos/Info.plist
 *.xcodeproj/xcuserdata/
 *.xcworkspace/xcuserdata/
 

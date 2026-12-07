@@ -4593,4 +4593,87 @@ describe('buildWorkspaceSummaries · Steering 插入新 Turn 与 kill 子任务�
     expect(wave.deliveryReceipt?.verdict).toBe('verified_pass');
     expect(wave.health).toBe('healthy');
   });
+
+  it('纯 thinking 静默（无命令诊断/报错/具体步骤）的 stalled 子任务降级为 amber 温和提示，有具体错误仍保留 red 护栏', () => {
+    const lastActivityAt = TS + 10_000;
+    const nowMs = lastActivityAt + 610_000; // 10m 10s
+
+    const orch = makeSession({
+      sessionId: 'orch-calm',
+      agentType: 'antigravity',
+      liveState: 'thinking',
+      lastActivityAt: nowMs - 2_000,
+      projection: makeProjection({
+        sessionId: 'orch-calm',
+        agentType: 'antigravity',
+        lifecycleState: 'thinking',
+        turns: [makeTurn({ isRunning: true, endedAt: undefined, startedAt: TS, touchedFiles: [] })],
+      }),
+    });
+
+    const quietThinkingChild = makeSession({
+      sessionId: 'child-quiet-thinking',
+      agentType: 'antigravity',
+      parentSessionId: 'orch-calm',
+      subagentType: 'Research Worker',
+      liveState: 'stalled',
+      lastActivityAt,
+      projection: makeProjection({
+        sessionId: 'child-quiet-thinking',
+        agentType: 'antigravity',
+        lifecycleState: 'stalled',
+        turns: [
+          makeTurn({
+            isRunning: true,
+            endedAt: undefined,
+            startedAt: TS + 5_000,
+            currentStepLabel: 'LLM 深度思考中',
+            touchedFiles: [],
+          }),
+        ],
+      }),
+    });
+
+    const calmWave = buildWorkspaceSummaries([orch, quietThinkingChild], { nowMs })[0]!.waves[0]!;
+    expect(calmWave.activeGuardrail?.code).toBe('stalled');
+    expect(calmWave.activeGuardrail?.severity).toBe('amber');
+    expect(calmWave.activeGuardrail?.proactiveBanner).toBe(false);
+    expect(calmWave.activeGuardrail?.reason).toContain('已静默 10m 10s（可能在生成长内容或连接中断）');
+    expect(calmWave.activeGuardrail?.steeringPrompt).toBe(
+      '刚才任务长时间未返回响应，请确认是否仍在推进或换个更轻量的分步方案继续。',
+    );
+    expect(calmWave.activeAlertBanner).toBeUndefined();
+    expect(calmWave.health).toBe('watch');
+
+    // 一旦有具体命令诊断或报错或具体步骤，立即恢复 red 主动横幅护栏
+    const erroredChild = makeSession({
+      sessionId: 'child-concrete-error',
+      agentType: 'antigravity',
+      parentSessionId: 'orch-calm',
+      subagentType: 'Build Worker',
+      liveState: 'stalled',
+      lastActivityAt,
+      projection: makeProjection({
+        sessionId: 'child-concrete-error',
+        agentType: 'antigravity',
+        lifecycleState: 'stalled',
+        turns: [
+          makeTurn({
+            isRunning: true,
+            endedAt: undefined,
+            startedAt: TS + 5_000,
+            currentStepLabel: '正在执行 npm test',
+            touchedFiles: [],
+          }),
+        ],
+      }),
+    });
+
+    const redWave = buildWorkspaceSummaries([orch, erroredChild], { nowMs })[0]!.waves[0]!;
+    expect(redWave.activeGuardrail?.code).toBe('stalled');
+    expect(redWave.activeGuardrail?.severity).toBe('red');
+    expect(redWave.activeGuardrail?.proactiveBanner).toBe(true);
+    expect(redWave.activeAlertBanner).toBe(redWave.activeGuardrail?.reason);
+    expect(redWave.health).toBe('alert');
+  });
 });

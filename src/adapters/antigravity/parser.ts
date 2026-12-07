@@ -92,6 +92,24 @@ const AGY_INSPECT_TOOLS: ReadonlySet<string> = new Set<string>([
   'mcp_agy_fast_fast_acp_status',
 ]);
 
+/** 搜索类工具：不应把工作区根目录 `cwd` 当成 `targetPath`（避免误触发 duplicate_read）。 */
+const SEARCH_TOOL_NAMES: ReadonlySet<string> = new Set<string>([
+  'mcp_agy_fast_fast_batch_search',
+  'batch_search',
+  'mcp_agy_fast_fast_search_context',
+  'search_context',
+  'grep_search',
+  'find_by_name',
+]);
+
+/** 切片/大纲读类工具：优先从 slices/lineRanges/outlines 提取真实文件目标，而非 cwd。 */
+const SLICE_OR_OUTLINE_TOOL_NAMES: ReadonlySet<string> = new Set<string>([
+  'mcp_agy_fast_fast_read_slices',
+  'read_slices',
+  'mcp_agy_fast_fast_quick_outline',
+  'quick_outline',
+]);
+
 const AGY_APPLY_EDITS_TOOLS: ReadonlySet<string> = new Set<string>([
   'mcp_agy_fast_fast_apply_edits',
   'mcp_agy_fast_fast_write_file',
@@ -345,6 +363,52 @@ function extractTerminatedBackgroundTaskId(content: string): string | undefined 
 function isNoisePrompt(text: string): boolean {
   if (text.length === 0) return true;
   return /^\/compact$/u.test(text.trim());
+}
+
+const AGY_IMAGE_URI_PATTERN = /\.(?:png|jpe?g|webp|gif|heic)(?:[?#].*)?$/iu;
+const AGY_NON_IMAGE_URI_PATTERN =
+  /\.(?:pdf|mp4|mov|avi|mkv|webm|mp3|wav|ogg|m4a|txt|md|json|csv|zip|tar|gz)(?:[?#].*)?$/iu;
+
+function countAgyImageMedia(rawMedia: unknown): number {
+  const items = asArray(rawMedia);
+  if (items === undefined || items.length === 0) return 0;
+  let count = 0;
+  for (const item of items) {
+    if (typeof item === 'string') {
+      const trimmed = item.trim();
+      if (trimmed.startsWith('data:image/') || AGY_IMAGE_URI_PATTERN.test(trimmed)) {
+        count += 1;
+      }
+      continue;
+    }
+    const obj = asObject(item);
+    if (obj === undefined) continue;
+    const mimeType = asString(obj['mime_type']) ?? asString(obj['mimeType']);
+    if (mimeType !== undefined) {
+      if (mimeType.trim().toLowerCase().startsWith('image/')) {
+        count += 1;
+      }
+      continue;
+    }
+    const uri =
+      asString(obj['uri']) ??
+      asString(obj['url']) ??
+      asString(obj['path']) ??
+      asString(obj['file_uri']);
+    if (uri !== undefined) {
+      const trimmed = uri.trim();
+      if (trimmed.startsWith('data:image/') || AGY_IMAGE_URI_PATTERN.test(trimmed)) {
+        count += 1;
+      } else if (trimmed.length > 0 && !AGY_NON_IMAGE_URI_PATTERN.test(trimmed)) {
+        count += 1;
+      }
+      continue;
+    }
+    if (obj['inline_data'] !== undefined || obj['data'] !== undefined || obj['image'] !== undefined) {
+      count += 1;
+    }
+  }
+  return count;
 }
 
 /**
@@ -631,8 +695,16 @@ export class AntigravityTranscriptParser {
         }
         if (source !== 'USER_EXPLICIT') return { events, warnings };
         const text = cleanAgyUserContent(content);
-        if (isNoisePrompt(text)) return { events, warnings };
-        this.emitUserPrompt(stepBase, ts, text, events);
+        const imageCount = countAgyImageMedia(entry['media']);
+        if (imageCount === 0 && isNoisePrompt(text)) return { events, warnings };
+        if (imageCount > 0 && /^\/compact$/u.test(text.trim())) return { events, warnings };
+        this.emitUserPrompt(
+          stepBase,
+          ts,
+          text.length > 0 ? text : '[图片]',
+          events,
+          imageCount,
+        );
         return { events, warnings };
       }
 
@@ -672,6 +744,9 @@ export class AntigravityTranscriptParser {
         const model = asString(entry['model']);
         const inputTokensRaw = asFiniteNumber(entry['input_tokens']);
         const cacheReadTokensRaw = asFiniteNumber(entry['cache_read_tokens']);
+        const cacheWriteTokensRaw =
+          asFiniteNumber(entry['cache_creation_input_tokens']) ??
+          asFiniteNumber(entry['cache_write_tokens']);
         const outputTokensRaw = asFiniteNumber(entry['output_tokens']);
         const hasTokenUsage =
           inputTokensRaw !== undefined ||
@@ -685,9 +760,27 @@ export class AntigravityTranscriptParser {
           : undefined;
         const outputTokens =
           outputTokensRaw !== undefined ? Math.max(0, Math.round(outputTokensRaw)) : undefined;
+        const hasPromptTokens =
+          inputTokensRaw !== undefined ||
+          cacheReadTokensRaw !== undefined ||
+          cacheWriteTokensRaw !== undefined;
+        const uncachedInputTokens = hasPromptTokens
+          ? Math.max(0, Math.round((inputTokensRaw ?? 0) + (cacheWriteTokensRaw ?? 0)))
+          : undefined;
+        const cacheReadTokens =
+          cacheReadTokensRaw !== undefined
+            ? Math.max(0, Math.round(cacheReadTokensRaw))
+            : undefined;
+        const cacheWriteTokens =
+          cacheWriteTokensRaw !== undefined
+            ? Math.max(0, Math.round(cacheWriteTokensRaw))
+            : undefined;
         const tokenUsageFields = {
           ...(outputTokens === undefined ? {} : { outputTokens }),
           ...(totalTokens === undefined ? {} : { totalTokens }),
+          ...(uncachedInputTokens === undefined ? {} : { uncachedInputTokens }),
+          ...(cacheReadTokens === undefined ? {} : { cacheReadTokens }),
+          ...(cacheWriteTokens === undefined ? {} : { cacheWriteTokens }),
         };
         if (isKeepaliveAckStep) {
           this.pendingKeepalivePing = false;
@@ -724,13 +817,14 @@ export class AntigravityTranscriptParser {
           return { events, warnings };
         }
         if (toolCalls.length > 0) {
-          if (content.trim().length > 0) {
+          const hasText = content.trim().length > 0;
+          if (hasText || model !== undefined || (totalTokens ?? 0) > 0) {
             const progressNote: AssistantNoteFact = {
               kind: 'assistant_note',
               id: this.uniqueId(`${stepBase}:progress`),
               parentId: this.previousFactId,
               ts,
-              text: summarize(content, NOTE_TEXT_LIMIT),
+              text: hasText ? summarize(content, NOTE_TEXT_LIMIT) : '',
               hasThinking: thinking !== undefined && thinking.trim().length > 0,
               stopReason: 'tool_use',
               ...(model === undefined ? {} : { model }),
@@ -807,6 +901,17 @@ export class AntigravityTranscriptParser {
           const bgTaskId = extractBackgroundTaskId(content);
           if (bgTaskId !== undefined) {
             this.backgroundTasks.set(bgTaskId, pending);
+            const runningFact: LifecycleFact = {
+              kind: 'lifecycle',
+              id: this.uniqueId(`${stepBase}:bg-running`),
+              parentId: this.previousFactId,
+              ts,
+              state: 'executing_tool',
+              detail: `后台任务运行中 (${pending.tool})`,
+              approvedCallIds: [...pending.callIds],
+            };
+            this.register(runningFact);
+            events.push(runningFact);
             return { events, warnings };
           }
         }
@@ -1061,7 +1166,8 @@ export class AntigravityTranscriptParser {
 
     // AGY 专用读类工具：显式 inspect（classifier 不认识 mcp_ 前缀）。
     if (AGY_INSPECT_TOOLS.has(normalized)) {
-      const targetPath = firstAbsolutePath(args);
+      const targetPath = pickInspectTargetPath(normalized, args, this.cwd);
+      const readRange = pickReadRange(normalized, args);
       const inspectTargets = collectInspectTargetPaths(args, this.cwd);
       const hasOutsideInspectTarget =
         isOutsideWorkspaceApprovalTarget(targetPath, this.cwd) ||
@@ -1078,6 +1184,7 @@ export class AntigravityTranscriptParser {
             tool,
             category: 'inspect',
             ...(targetPath === undefined ? {} : { targetPath }),
+            ...(readRange === undefined ? {} : { readRange }),
             ...hintFields,
             ...(hasOutsideInspectTarget ? { requiresApprovalHint: true } : {}),
           }),
@@ -1094,9 +1201,15 @@ export class AntigravityTranscriptParser {
           ? 'manage_subagents kill_all'
           : `manage_subagents kill ${(subagentKill.killedSubagentIds ?? []).join(', ')}`
         : pickCommand(args);
-    const targetPath = pickTargetPath(args);
-    const resolvedTarget =
-      targetPath === undefined ? undefined : absolutize(targetPath, this.cwd) || undefined;
+    const resolvedTarget = SEARCH_TOOL_NAMES.has(normalized)
+      ? pickSearchTargetPath(args, this.cwd)
+      : SLICE_OR_OUTLINE_TOOL_NAMES.has(normalized)
+        ? pickSliceOrOutlineTargetPath(args, this.cwd)
+        : (() => {
+            const targetPath = pickTargetPath(args);
+            return targetPath === undefined ? undefined : absolutize(targetPath, this.cwd) || undefined;
+          })();
+    const readRange = pickReadRange(normalized, args);
     const hasOutsideFileTarget =
       FILE_APPROVAL_TOOLS.has(normalized) &&
       isOutsideWorkspaceApprovalTarget(resolvedTarget, this.cwd);
@@ -1128,6 +1241,7 @@ export class AntigravityTranscriptParser {
           tool,
           category,
           ...(resolvedTarget === undefined ? {} : { targetPath: resolvedTarget }),
+          ...(readRange === undefined ? {} : { readRange }),
           ...(command === undefined ? {} : { command }),
           ...hintFields,
           ...(hasOutsideFileTarget ? { requiresApprovalHint: true } : {}),
@@ -1157,16 +1271,17 @@ export class AntigravityTranscriptParser {
     const durationMs =
       parsedDuration ?? (ts >= pending.startedAt ? ts - pending.startedAt : undefined);
     const errorSource = errorText.length > 0 ? errorText : content;
+    const cleanedErrorSource =
+      errorSource.trim().length > 0 ? stripAgyOutputNoise(errorSource) : '';
+    const effectiveErrorSource =
+      cleanedErrorSource.length > 0 ? cleanedErrorSource : `${pending.tool} 执行失败`;
     const errorSummary = isError
-      ? summarize(
-          errorSource.trim().length > 0 ? stripAgyOutputNoise(errorSource) : `${pending.tool} 执行失败`,
-          ERROR_SUMMARY_LIMIT,
-        )
+      ? summarizeErrorOutput(effectiveErrorSource, ERROR_SUMMARY_LIMIT)
       : undefined;
     const errorFingerprint =
-      errorSummary === undefined || errorSummary.length === 0
+      !isError || effectiveErrorSource.length === 0
         ? undefined
-        : this.normalizeFingerprint(errorSummary);
+        : this.normalizeFingerprint(effectiveErrorSource);
     const killPlan = killSucceeded ? pending.subagentKill : undefined;
     const killOutputSummary =
       killPlan === undefined
@@ -1228,9 +1343,14 @@ export class AntigravityTranscriptParser {
       this.register(verifyStarted);
       events.push(verifyStarted);
 
+      const cleanedVerifyContent = inlineVerify.passed ? '' : stripAgyOutputNoise(content);
       const verifyErrSummary = inlineVerify.passed
         ? undefined
-        : summarize(stripAgyOutputNoise(content), ERROR_SUMMARY_LIMIT);
+        : summarizeErrorOutput(cleanedVerifyContent, ERROR_SUMMARY_LIMIT);
+      const verifyErrFingerprint =
+        inlineVerify.passed || cleanedVerifyContent.length === 0
+          ? undefined
+          : this.normalizeFingerprint(cleanedVerifyContent);
       const verifyFinished: ActionFinishedFact = {
         kind: 'action_finished',
         id: this.uniqueId(`${stepBase}:inline-verify:end`),
@@ -1246,7 +1366,9 @@ export class AntigravityTranscriptParser {
             ? {}
             : {
                 errorSummary: verifyErrSummary,
-                errorFingerprint: this.normalizeFingerprint(verifyErrSummary),
+                ...(verifyErrFingerprint === undefined || verifyErrFingerprint.length === 0
+                  ? {}
+                  : { errorFingerprint: verifyErrFingerprint }),
               }),
       };
       this.register(verifyFinished);
@@ -1321,6 +1443,7 @@ export class AntigravityTranscriptParser {
     tool: string;
     category: ActionCategory;
     targetPath?: string;
+    readRange?: string;
     command?: string;
     addedLines?: number;
     removedLines?: number;
@@ -1337,6 +1460,7 @@ export class AntigravityTranscriptParser {
       tool: seed.tool,
       category: seed.category,
       ...(seed.targetPath === undefined ? {} : { targetPath: seed.targetPath }),
+      ...(seed.readRange === undefined ? {} : { readRange: seed.readRange }),
       ...(seed.command === undefined ? {} : { command: seed.command }),
       ...(seed.addedLines === undefined ? {} : { addedLines: seed.addedLines }),
       ...(seed.removedLines === undefined ? {} : { removedLines: seed.removedLines }),
@@ -1368,6 +1492,7 @@ export class AntigravityTranscriptParser {
     ts: number,
     text: string,
     events: FactEvent[],
+    imageCount = 0,
   ): void {
     this.pendingKeepalivePing = false;
     this.lastKeepaliveAt = 0;
@@ -1377,6 +1502,7 @@ export class AntigravityTranscriptParser {
       parentId: this.previousFactId,
       ts,
       text,
+      ...(imageCount > 0 ? { imageCount } : {}),
     };
     this.register(fact);
     events.push(fact);
@@ -1522,12 +1648,52 @@ function extractSubagentKillPlan(args: JsonObject): SubagentKillPlan | undefined
 // 内部小工具
 // ============================================================================
 
-/** AGY 的工具结果前面总拼着 `Created At / Completed At / Command output:` 噪音，报错摘要里应剔掉。 */
+const ERROR_HEADLINE_PATTERN =
+  /\b(?:TypeError|SyntaxError|ReferenceError|RangeError|AssertionError|Error|Exception|FAIL|FAILED|ENOENT|EACCES|EPERM|panic|fatal)\b|error\s+TS\d+|error:/iu;
+
+/**
+ * AGY 的工具结果前面总拼着 `Created At / Completed At / Command exited with code / sandbox` 噪音，
+ * 报错摘要和指纹提取前应剔掉这些包装头；若剥离 exit code 行后只剩空串，则保留 `Command exited with code N.`。
+ */
 function stripAgyOutputNoise(text: string): string {
-  return text
+  const withoutMeta = text
     .replace(/^\s*(?:Created At|Completed At):.*$/gmu, '')
-    .replace(/^\s*Command output:\s*$/gmu, '')
+    .replace(
+      /^\s*There were sandbox errors that may or may not be related to the failure\.[\s\S]{0,300}?explicit user permission\.?\s*$/gimu,
+      '',
+    )
+    .replace(/^\s*There were sandbox errors that may or may not be related to the failure\.[^\n]*$/gimu, '')
+    .replace(/^\s*If you think the failure is because of running in the sandbox[^\n]*$/gimu, '')
+    .replace(/^\s*Command output:\s*$/gimu, '')
     .trim();
+  const withoutExitLine = withoutMeta.replace(/^\s*Command exited with code \d+\.?\s*$/gmu, '').trim();
+  return withoutExitLine.length > 0 ? withoutExitLine : withoutMeta;
+}
+
+/** 多行报错里若首行只是路径或执行命令提示，优先抽取首个真实错误行（及紧邻下一行）做摘要。 */
+function summarizeErrorOutput(cleaned: string, limit: number): string {
+  const lines = cleaned
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (lines.length <= 1) {
+    return summarize(cleaned, limit);
+  }
+  const firstLine = lines[0]!;
+  if (ERROR_HEADLINE_PATTERN.test(firstLine)) {
+    return summarize(cleaned, limit);
+  }
+  const matchIdx = lines.findIndex((line) => ERROR_HEADLINE_PATTERN.test(line));
+  if (matchIdx <= 0) {
+    return summarize(cleaned, limit);
+  }
+  const matchedLine = lines[matchIdx]!;
+  const nextLine = lines[matchIdx + 1];
+  const focused =
+    nextLine !== undefined && matchedLine.length + nextLine.length + 1 <= limit
+      ? `${matchedLine} ${nextLine}`
+      : matchedLine;
+  return summarize(focused, limit);
 }
 
 function normalizeToolName(tool: string): string {
@@ -1577,6 +1743,129 @@ function pickTargetPath(args: JsonObject): string | undefined {
       if (value !== undefined && value.trim().length > 0) return value;
     }
   }
+  return undefined;
+}
+
+function asLineOrByteNumber(value: unknown): number | undefined {
+  const num = asFiniteNumber(value);
+  if (num !== undefined) return Math.round(num);
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (/^-?\d+$/u.test(trimmed)) {
+      const parsed = Number(trimmed);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+  }
+  return undefined;
+}
+
+function basenameOfPath(filePath: string): string {
+  const trimmed = filePath.trim();
+  const idx = trimmed.lastIndexOf('/');
+  return idx >= 0 && idx < trimmed.length - 1 ? trimmed.slice(idx + 1) : trimmed;
+}
+
+function pickReadRange(normalizedTool: string, args: JsonObject): string | undefined {
+  if (normalizedTool === 'read_file' || normalizedTool === 'view_file') {
+    const startLine = asLineOrByteNumber(
+      args['StartLine'] ?? args['start_line'] ?? args['startLine'],
+    );
+    const endLine = asLineOrByteNumber(args['EndLine'] ?? args['end_line'] ?? args['endLine']);
+    const offset = asLineOrByteNumber(args['offset']);
+    const limit = asLineOrByteNumber(args['limit'] ?? args['max_lines'] ?? args['maxLines']);
+    const byteOffset = asLineOrByteNumber(
+      args['ByteOffset'] ?? args['byte_offset'] ?? args['byteOffset'],
+    );
+
+    let lineRange: string | undefined;
+    if (startLine !== undefined && endLine !== undefined) {
+      lineRange = `${startLine}-${endLine}`;
+    } else if (startLine !== undefined) {
+      lineRange = `${startLine}+`;
+    } else if (endLine !== undefined) {
+      lineRange = `1-${endLine}`;
+    } else if (offset !== undefined && limit !== undefined) {
+      lineRange = `${offset}-${offset + Math.max(limit - 1, 0)}`;
+    } else if (offset !== undefined) {
+      lineRange = `${offset}+`;
+    } else if (limit !== undefined) {
+      lineRange = `1-${limit}`;
+    }
+
+    if (byteOffset !== undefined) {
+      return lineRange !== undefined ? `${lineRange}#b${byteOffset}` : `#b${byteOffset}`;
+    }
+    return lineRange;
+  }
+
+  if (normalizedTool === 'mcp_agy_fast_fast_read_slices' || normalizedTool === 'read_slices') {
+    const parts: string[] = [];
+    const lineRanges = asArray(args['lineRanges']);
+    if (lineRanges !== undefined) {
+      const items = lineRanges
+        .map((item) => asString(item)?.trim())
+        .filter((item): item is string => item !== undefined && item.length > 0);
+      for (const item of items) {
+        const colonIdx = item.lastIndexOf(':');
+        if (colonIdx > 0 && colonIdx < item.length - 1) {
+          const pathPart = item.slice(0, colonIdx);
+          const rangePart = item.slice(colonIdx + 1);
+          parts.push(items.length === 1 ? rangePart : `${basenameOfPath(pathPart)}:${rangePart}`);
+        } else {
+          parts.push(item);
+        }
+      }
+    }
+
+    const slices = asArray(args['slices']);
+    if (slices !== undefined) {
+      const sliceObjects = slices
+        .map((item) => asObject(item))
+        .filter((item): item is JsonObject => item !== undefined);
+      for (const slice of sliceObjects) {
+        const ranges = asArray(slice['ranges']);
+        if (ranges === undefined) continue;
+        const formattedRanges: string[] = [];
+        for (const r of ranges) {
+          const pair = asArray(r);
+          if (pair !== undefined && pair.length >= 2) {
+            const start = asLineOrByteNumber(pair[0]);
+            const end = asLineOrByteNumber(pair[1]);
+            if (start !== undefined && end !== undefined) {
+              formattedRanges.push(`${start}-${end}`);
+            }
+          }
+        }
+        if (formattedRanges.length > 0) {
+          const joined = formattedRanges.join(',');
+          const rawPath = asString(slice['path']);
+          if (sliceObjects.length === 1 && parts.length === 0) {
+            parts.push(joined);
+          } else if (rawPath !== undefined && rawPath.trim().length > 0) {
+            parts.push(`${basenameOfPath(rawPath)}:${joined}`);
+          } else {
+            parts.push(joined);
+          }
+        }
+      }
+    }
+
+    if (parts.length === 0) {
+      const outlines = asArray(args['outlines']);
+      if (outlines !== undefined) {
+        const outlineNames = outlines
+          .map((item) => asString(item)?.trim())
+          .filter((item): item is string => item !== undefined && item.length > 0)
+          .map(basenameOfPath);
+        if (outlineNames.length > 0) {
+          parts.push(`outline:${outlineNames.join(',')}`);
+        }
+      }
+    }
+
+    return parts.length > 0 ? summarize(parts.join(';'), 120) : undefined;
+  }
+
   return undefined;
 }
 
@@ -1908,15 +2197,93 @@ function collectAbsolutePaths(value: unknown, depth = 0): string[] {
   return [];
 }
 
-function firstAbsolutePath(args: JsonObject): string | undefined {
+function stripTrailingSlash(p: string): string {
+  const trimmed = p.trim();
+  return trimmed.length > 1 ? trimmed.replace(/\/+$/u, '') : trimmed;
+}
+
+function resolveInspectBaseCwd(args: JsonObject, fallbackCwd: string): string {
+  const argsCwd = asString(args['cwd']);
+  return argsCwd !== undefined && argsCwd.trim().startsWith('/') ? argsCwd : fallbackCwd;
+}
+
+function pickSearchTargetPath(args: JsonObject, fallbackCwd: string): string | undefined {
   const direct = pickTargetPath(args);
-  if (direct !== undefined) return absolutize(direct, '');
-  for (const value of Object.values(args)) {
-    for (const candidate of collectAbsolutePaths(value)) {
-      if (isUsableCwd(candidate)) return candidate;
+  if (direct === undefined) return undefined;
+  const trimmedDirect = direct.trim();
+  if (trimmedDirect.length === 0 || trimmedDirect.endsWith('/')) return undefined;
+  const baseCwd = resolveInspectBaseCwd(args, fallbackCwd);
+  const resolved = absolutize(trimmedDirect, baseCwd);
+  if (resolved.length === 0) return undefined;
+  const normResolved = stripTrailingSlash(resolved);
+  const argsCwd = asString(args['cwd']);
+  if (
+    (fallbackCwd.trim().length > 0 && normResolved === stripTrailingSlash(fallbackCwd)) ||
+    (argsCwd !== undefined && argsCwd.trim().length > 0 && normResolved === stripTrailingSlash(argsCwd))
+  ) {
+    return undefined;
+  }
+  return resolved;
+}
+
+function pickSliceOrOutlineTargetPath(args: JsonObject, fallbackCwd: string): string | undefined {
+  const baseCwd = resolveInspectBaseCwd(args, fallbackCwd);
+  const direct = pickTargetPath(args);
+  if (direct !== undefined) {
+    const resolved = absolutize(direct, baseCwd);
+    if (resolved.length > 0) return resolved;
+  }
+  const outlines = asArray(args['outlines']);
+  if (outlines !== undefined) {
+    for (const item of outlines) {
+      const text = asString(item);
+      if (text !== undefined && text.trim().length > 0) {
+        const resolved = absolutize(text, baseCwd);
+        if (resolved.length > 0) return resolved;
+      }
+    }
+  }
+  const lineRanges = asArray(args['lineRanges']);
+  if (lineRanges !== undefined) {
+    for (const item of lineRanges) {
+      const text = asString(item);
+      if (text !== undefined && text.trim().length > 0) {
+        const colonIdx = text.lastIndexOf(':');
+        const rawPath = colonIdx > 0 ? text.slice(0, colonIdx) : text;
+        const resolved = absolutize(rawPath, baseCwd);
+        if (resolved.length > 0) return resolved;
+      }
+    }
+  }
+  const slices = asArray(args['slices']);
+  if (slices !== undefined) {
+    for (const item of slices) {
+      const obj = asObject(item);
+      const rawPath = asString(obj?.['path']);
+      if (rawPath !== undefined && rawPath.trim().length > 0) {
+        const resolved = absolutize(rawPath, baseCwd);
+        if (resolved.length > 0) return resolved;
+      }
     }
   }
   return undefined;
+}
+
+function pickInspectTargetPath(
+  normalizedTool: string,
+  args: JsonObject,
+  fallbackCwd: string,
+): string | undefined {
+  if (SEARCH_TOOL_NAMES.has(normalizedTool)) {
+    return pickSearchTargetPath(args, fallbackCwd);
+  }
+  if (SLICE_OR_OUTLINE_TOOL_NAMES.has(normalizedTool)) {
+    return pickSliceOrOutlineTargetPath(args, fallbackCwd);
+  }
+  const direct = pickTargetPath(args);
+  if (direct === undefined) return undefined;
+  const resolved = absolutize(direct, resolveInspectBaseCwd(args, fallbackCwd));
+  return resolved.length > 0 ? resolved : undefined;
 }
 
 /** 收集 AGY inspect 工具参数里的显式路径字段（不扫描搜索 pattern，避免 `/api/v1` 误判）。 */

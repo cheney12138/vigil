@@ -7,7 +7,7 @@
 // ============================================================================
 
 import { realpathSync } from 'node:fs';
-import { basename, isAbsolute, relative } from 'node:path';
+import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
 
 import {
   evaluateCodeRules,
@@ -129,29 +129,61 @@ function pickRawString(
   return undefined;
 }
 
+function resolveExistingAncestorSync(targetPath: string): string {
+  let current = resolve(targetPath);
+  const tail: string[] = [];
+  while (true) {
+    try {
+      const real = realpathSync(current);
+      return tail.length === 0 ? real : resolve(real, ...tail.reverse());
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) {
+        return resolve(targetPath);
+      }
+      tail.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
 function toProjectRelativePolicyPath(rawPath: string, cwd: string | undefined): string {
   const trimmed = rawPath.trim();
   if (trimmed.length === 0) return '';
+  const slashInput = trimmed.replace(/\\/gu, '/');
   const cleanCwd = typeof cwd === 'string' ? cwd.trim() : '';
-  if (cleanCwd.length > 0 && isAbsolute(trimmed)) {
-    const rel = relative(cleanCwd, trimmed);
-    if (rel.length > 0 && !rel.startsWith('..') && !isAbsolute(rel)) {
+  if (cleanCwd.length > 0) {
+    const resolvedCwd = resolve(cleanCwd);
+    const resolvedTarget = resolve(resolvedCwd, slashInput);
+    const rel = relative(resolvedCwd, resolvedTarget).replace(/\\/gu, '/');
+    if (rel === '' || rel === '.') {
+      return '';
+    }
+    if (rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel)) {
       return normalizePolicyPath(rel);
     }
     // Handle macOS /var vs /private/var symlink mismatch when paths originate differently.
-    try {
-      const realCwd = realpathSync(cleanCwd);
-      if (realCwd !== cleanCwd) {
-        const relFromReal = relative(realCwd, trimmed);
-        if (relFromReal.length > 0 && !relFromReal.startsWith('..') && !isAbsolute(relFromReal)) {
+    if (isAbsolute(slashInput)) {
+      try {
+        const realCwd = realpathSync(resolvedCwd);
+        const realTarget = resolveExistingAncestorSync(resolvedTarget);
+        const relFromReal = relative(realCwd, realTarget).replace(/\\/gu, '/');
+        if (
+          relFromReal.length > 0 &&
+          relFromReal !== '.' &&
+          relFromReal !== '..' &&
+          !relFromReal.startsWith('../') &&
+          !isAbsolute(relFromReal)
+        ) {
           return normalizePolicyPath(relFromReal);
         }
+      } catch {
+        /* ignore */
       }
-    } catch {
-      /* ignore */
     }
+    return normalizePolicyPath(rel);
   }
-  return normalizePolicyPath(trimmed);
+  return normalizePolicyPath(slashInput);
 }
 
 interface MutableFileEntry {

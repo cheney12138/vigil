@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import Foundation
 import SwiftUI
 import XCTest
@@ -478,7 +479,9 @@ final class PulseStoreInteractionTests: XCTestCase {
         )
     }
 
-    func testWaitingUserSessionTriggersZeroDelayAxScanAndSynthesizesInteraction() async throws {
+    func testWaitingUserSessionTriggersZeroDelayAxScanWithoutSynthesizingFakeInteraction() async throws {
+        XCTAssertFalse(AntigravityAXApprovalBridge.enableHeuristicBackgroundSynthesis)
+
         let store = makeStore()
         store.autoRetryEnabled = false
         defer {
@@ -491,12 +494,17 @@ final class PulseStoreInteractionTests: XCTestCase {
             sessionId: "agy-zero-delay-1",
             liveState: .thinking
         )
+        store.setBackgroundSynthesisDwellSecondsForTesting(0)
+        store.setMockAntigravityScanObservationForTesting(
+            mountedConversationIds: [],
+            isTurboModeDetected: false
+        )
         store.setConnectedRunningForTesting(true)
         store.applySnapshot(sessions: [thinkingSession], workspaces: [])
         XCTAssertFalse(store.hasWaitingUserNeedingImmediateAxScan())
         XCTAssertTrue(store.pendingInteractions.isEmpty)
 
-        // ask_question / 等待你回答问题 不应触发合成确认卡扫描。
+        // ask_question / 等待你回答问题 不应触发确认卡扫描。
         let askSession = try makeAntigravitySession(
             sessionId: "agy-ask-1",
             liveState: .waitingUser,
@@ -512,7 +520,8 @@ final class PulseStoreInteractionTests: XCTestCase {
         ))
         XCTAssertFalse(store.hasWaitingUserNeedingImmediateAxScan())
 
-        // 后台 Antigravity 会话转为 waitingUser（文件读取），应在远小于 1.2s 轮询周期内零延迟唤醒并合成卡片。
+        // Antigravity 会话转为 waitingUser 时可零延迟唤醒物理 AX 扫描，
+        // 但未扫到真实 AX DOM 弹窗时，绝不再凭空合成 AGY 后台待确认假卡。
         let waitingReadSession = try makeAntigravitySession(
             sessionId: "agy-zero-delay-1",
             liveState: .waitingUser,
@@ -529,23 +538,12 @@ final class PulseStoreInteractionTests: XCTestCase {
         ))
         XCTAssertTrue(store.hasWaitingUserNeedingImmediateAxScan())
 
-        var synthesized: InteractionRequest?
-        for _ in 0..<40 {
-            if let found = store.pendingInteractions.first(where: {
-                $0.sessionId == "agy-zero-delay-1" && $0.requestId.hasPrefix(PulseStore.nativeAxRequestPrefix)
-            }) {
-                synthesized = found
-                break
-            }
-            try await Task.sleep(nanoseconds: 15_000_000)
-        }
+        store.triggerAntigravityScanNowForTesting()
+        try await Task.sleep(nanoseconds: 120_000_000)
 
-        let card = try XCTUnwrap(synthesized, "waitingUser 会话应零延迟唤醒并合成原生 AX 确认卡")
-        XCTAssertEqual(card.toolName, "Allow read access to this path?")
-        XCTAssertEqual(card.command, "/Users/dev/projectA/Sources/Main.swift")
-        XCTAssertFalse(
-            store.hasWaitingUserNeedingImmediateAxScan(),
-            "已存在未过期确认卡后，不应再重复触发立即扫描"
+        XCTAssertTrue(
+            store.pendingInteractions.isEmpty,
+            "默认禁用启发式后台合成后，未扫到真实 AX DOM 弹窗时不应凭空合成确认卡"
         )
     }
 
@@ -1856,7 +1854,9 @@ final class PulseStoreInteractionTests: XCTestCase {
         XCTAssertNil(displayedWave.activeAlertBanner)
     }
 
-    func testTurboModeSuppressesOrdinaryWaitingUserAndSubagentButAllowsFileAndApprovalHint() async throws {
+    func testTurboModeUpdatesObservationAndSuppressesHeuristicSynthesis() async throws {
+        XCTAssertFalse(AntigravityAXApprovalBridge.enableHeuristicBackgroundSynthesis)
+
         let store = makeStore()
         store.autoRetryEnabled = false
         defer {
@@ -1871,6 +1871,15 @@ final class PulseStoreInteractionTests: XCTestCase {
             toolSummary: "locate codeisland source",
             detail: "rg codeisland",
             callId: "call-turbo-cmd"
+        )
+        let ordinarySubagentSession = try makeAntigravitySession(
+            sessionId: "agy-turbo-subagent-ordinary",
+            parentSessionId: "agy-turbo-cmd",
+            liveState: .waitingUser,
+            toolName: "run_command",
+            toolSummary: "run helper command",
+            detail: "echo hello",
+            callId: "call-turbo-subagent-ordinary"
         )
         let subagentFileSession = try makeAntigravitySession(
             sessionId: "agy-turbo-subagent",
@@ -1900,30 +1909,31 @@ final class PulseStoreInteractionTests: XCTestCase {
             requiresApprovalHint: true
         )
 
+        store.setBackgroundSynthesisDwellSecondsForTesting(0)
         store.setMockAntigravityScanObservationForTesting(
             mountedConversationIds: [],
             isTurboModeDetected: true
         )
         store.setConnectedRunningForTesting(true)
         store.applySnapshot(
-            sessions: [ordinaryCmdSession, subagentFileSession, outsideFileSession, hintedCmdSession],
+            sessions: [ordinaryCmdSession, ordinarySubagentSession, subagentFileSession, outsideFileSession, hintedCmdSession],
             workspaces: []
         )
         store.triggerAntigravityScanNowForTesting()
 
         for _ in 0..<40 {
-            if store.isAntigravityTurboMode && store.pendingInteractions.count >= 2 {
+            if store.isAntigravityTurboMode {
                 break
             }
             try await Task.sleep(nanoseconds: 15_000_000)
         }
+        try await Task.sleep(nanoseconds: 60_000_000)
 
-        XCTAssertTrue(store.isAntigravityTurboMode)
-        let synthesizedSessionIds = Set(store.pendingInteractions.map(\.sessionId))
-        XCTAssertFalse(synthesizedSessionIds.contains("agy-turbo-cmd"), "Turbo 模式下普通命令不应合成确认卡")
-        XCTAssertFalse(synthesizedSessionIds.contains("agy-turbo-subagent"), "Subagent 禁止后台合成确认卡")
-        XCTAssertTrue(synthesizedSessionIds.contains("agy-turbo-file"), "Turbo 模式下文件审批仍允许后台合成")
-        XCTAssertTrue(synthesizedSessionIds.contains("agy-turbo-hinted"), "Turbo 模式下 requiresApprovalHint=true 仍允许后台合成")
+        XCTAssertTrue(store.isAntigravityTurboMode, "关闭启发式合成后，Turbo 模式探测仍须正常同步至 store")
+        XCTAssertTrue(
+            store.pendingInteractions.isEmpty,
+            "无真实 AX DOM 弹窗时，即使处于 Turbo 模式且携带 requiresApprovalHint / 文件提示，也不应启发式合成假卡"
+        )
 
         XCTAssertEqual(
             store.sessions.first(where: { $0.sessionId == "agy-turbo-cmd" })?.liveState,
@@ -1934,6 +1944,27 @@ final class PulseStoreInteractionTests: XCTestCase {
             store.sessions.first(where: { $0.sessionId == "agy-turbo-file" })?.liveState,
             .waitingUser
         )
+
+        store.setMockAntigravityScanObservationForTesting(
+            mountedConversationIds: ["agy-turbo-cmd"],
+            isTurboModeDetected: true
+        )
+        store.triggerAntigravityScanNowForTesting()
+
+        for _ in 0..<40 {
+            if store.mountedCleanAntigravitySessionIds.contains("agy-turbo-cmd") {
+                break
+            }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+
+        XCTAssertTrue(store.mountedCleanAntigravitySessionIds.contains("agy-turbo-cmd"), "挂载观测仍须正常更新")
+        // 普通未提权会话（agy-turbo-cmd / agy-turbo-subagent-ordinary / agy-turbo-file）仍严禁合成；
+        // 仅已确认未挂载且带 requiresApprovalHint=true 的会话推送 .openHostOnly 回窗口提醒。
+        let pendingSessionIds = Set(store.pendingInteractions.map(\.sessionId))
+        XCTAssertFalse(pendingSessionIds.contains("agy-turbo-cmd"))
+        XCTAssertFalse(pendingSessionIds.contains("agy-turbo-subagent-ordinary"))
+        XCTAssertTrue(store.pendingInteractions.allSatisfy { $0.presentationMode == .openHostOnly })
     }
 
     func testCompletionPeekDoesNotPrematurelyFireOnSubagentFinishOrIncompletePlanSteps() throws {
@@ -3766,7 +3797,7 @@ final class PulseStoreInteractionTests: XCTestCase {
             store: store,
             accessibilityMonitor: AccessibilityTrustMonitor(),
             loginItemModel: LoginItemStatusModel(),
-            initialTab: .labs,
+            initialTab: .assets,
             initialWorkshopSubtab: .experience
         )
         .frame(width: 820, height: 860)
@@ -3926,6 +3957,403 @@ final class PulseStoreInteractionTests: XCTestCase {
             let cgImage = try XCTUnwrap(renderer.cgImage, "WaveCard(\(wave.id)) 应能离屏渲染为 CGImage")
             XCTAssertGreaterThan(cgImage.width, 0)
             XCTAssertGreaterThan(cgImage.height, 0)
+        }
+    }
+
+    func testInterpretAXBoolHandlesBoolNSNumberStringAndInvalidValues() {
+        XCTAssertEqual(AntigravityAXApprovalBridge.interpretAXBool(true), true)
+        XCTAssertEqual(AntigravityAXApprovalBridge.interpretAXBool(false), false)
+        XCTAssertEqual(AntigravityAXApprovalBridge.interpretAXBool(kCFBooleanTrue), true)
+        XCTAssertEqual(AntigravityAXApprovalBridge.interpretAXBool(kCFBooleanFalse), false)
+
+        XCTAssertEqual(AntigravityAXApprovalBridge.interpretAXBool(NSNumber(value: 1)), true)
+        XCTAssertEqual(AntigravityAXApprovalBridge.interpretAXBool(NSNumber(value: 0)), false)
+
+        XCTAssertEqual(AntigravityAXApprovalBridge.interpretAXBool("1"), true)
+        XCTAssertEqual(AntigravityAXApprovalBridge.interpretAXBool("true"), true)
+        XCTAssertEqual(AntigravityAXApprovalBridge.interpretAXBool("  TrUe \n"), true)
+        XCTAssertEqual(AntigravityAXApprovalBridge.interpretAXBool("0"), false)
+        XCTAssertEqual(AntigravityAXApprovalBridge.interpretAXBool("false"), false)
+        XCTAssertEqual(AntigravityAXApprovalBridge.interpretAXBool(" FALSE "), false)
+
+        XCTAssertNil(AntigravityAXApprovalBridge.interpretAXBool("yes"))
+        XCTAssertNil(AntigravityAXApprovalBridge.interpretAXBool(""))
+        XCTAssertNil(AntigravityAXApprovalBridge.interpretAXBool(nil))
+        XCTAssertNil(AntigravityAXApprovalBridge.interpretAXBool(["unexpected"]))
+    }
+
+    func testIsPressLikelyUnmountedClassification() {
+        XCTAssertTrue(AntigravityAXApprovalBridge.isPressLikelyUnmounted(.success))
+        XCTAssertTrue(AntigravityAXApprovalBridge.isPressLikelyUnmounted(.invalidUIElement))
+        XCTAssertTrue(AntigravityAXApprovalBridge.isPressLikelyUnmounted(.cannotComplete))
+
+        XCTAssertFalse(AntigravityAXApprovalBridge.isPressLikelyUnmounted(.actionUnsupported))
+        XCTAssertFalse(AntigravityAXApprovalBridge.isPressLikelyUnmounted(.attributeUnsupported))
+        XCTAssertFalse(AntigravityAXApprovalBridge.isPressLikelyUnmounted(.failure))
+        XCTAssertFalse(AntigravityAXApprovalBridge.isPressLikelyUnmounted(.illegalArgument))
+    }
+
+    func testSelectRadioIndexEdgeCases() {
+        let standard = [
+            "1 Allow this time",
+            "2 Always allow 'git status'",
+            "3 Always allow terminal commands",
+            "4 No (esc)",
+        ]
+        XCTAssertEqual(AntigravityAXApprovalBridge.selectRadioIndex(for: .allowOnce, in: standard), 0)
+        XCTAssertEqual(AntigravityAXApprovalBridge.selectRadioIndex(for: .allowAlways, in: standard), 2)
+        XCTAssertEqual(AntigravityAXApprovalBridge.selectRadioIndex(for: .deny, in: standard), 3)
+        XCTAssertNil(AntigravityAXApprovalBridge.selectRadioIndex(for: .openPanel, in: standard))
+
+        // 无 "1 " 前缀时优先匹配 "allow this time"，否则回退首项
+        let reorderedOnce = ["0 Something else", "Allow This Time"]
+        XCTAssertEqual(AntigravityAXApprovalBridge.selectRadioIndex(for: .allowOnce, in: reorderedOnce), 1)
+        XCTAssertEqual(AntigravityAXApprovalBridge.selectRadioIndex(for: .allowOnce, in: ["Option A", "Option B"]), 0)
+
+        // 无 "3 " 前缀时，allowAlways 回退最后一个含 "always allow" 的选项
+        let twoAlways = ["Allow once", "Always allow this command", "Always allow all"]
+        XCTAssertEqual(AntigravityAXApprovalBridge.selectRadioIndex(for: .allowAlways, in: twoAlways), 2)
+        XCTAssertNil(AntigravityAXApprovalBridge.selectRadioIndex(for: .allowAlways, in: ["Allow once", "No"]))
+
+        // 无 "4 " 前缀时匹配 "no ("，缺失则返回 nil（交由 Skip 按钮兜底）
+        XCTAssertEqual(AntigravityAXApprovalBridge.selectRadioIndex(for: .deny, in: ["Allow once", "No (tell agent)"]), 1)
+        XCTAssertNil(AntigravityAXApprovalBridge.selectRadioIndex(for: .deny, in: ["1 Allow this time", "2 Always allow"]))
+
+        // 空数组一律返回 nil
+        XCTAssertNil(AntigravityAXApprovalBridge.selectRadioIndex(for: .allowOnce, in: []))
+        XCTAssertNil(AntigravityAXApprovalBridge.selectRadioIndex(for: .allowAlways, in: []))
+        XCTAssertNil(AntigravityAXApprovalBridge.selectRadioIndex(for: .deny, in: []))
+    }
+
+    func testHeuristicBackgroundSynthesisDisabledSuppressesUnmountedWaitingUserEvenAfterDwell() async throws {
+        XCTAssertFalse(AntigravityAXApprovalBridge.enableHeuristicBackgroundSynthesis)
+
+        let store = makeStore()
+        store.autoRetryEnabled = false
+        defer {
+            store.setConnectedRunningForTesting(false)
+            store.stop()
+        }
+
+        XCTAssertEqual(store.backgroundSynthesisDwellSecondsForTesting(), 2.0, accuracy: 0.001)
+
+        store.setBackgroundSynthesisDwellSecondsForTesting(0.05)
+        store.setMockAntigravityScanObservationForTesting(
+            mountedConversationIds: [],
+            isTurboModeDetected: false
+        )
+        store.setConnectedRunningForTesting(true)
+
+        let waitingReadSession = try makeAntigravitySession(
+            sessionId: "agy-dwell-1",
+            liveState: .waitingUser,
+            toolName: "read_file",
+            detail: "/Users/dev/projectA/Sources/Dwell.swift",
+            callId: "call-dwell-1"
+        )
+        store.applySnapshot(sessions: [waitingReadSession], workspaces: [])
+        store.triggerAntigravityScanNowForTesting()
+        try await Task.sleep(nanoseconds: 150_000_000)
+        store.triggerAntigravityScanNowForTesting()
+        try await Task.sleep(nanoseconds: 60_000_000)
+
+        XCTAssertTrue(store.pendingInteractions.isEmpty, "默认已禁用启发式后台合成，即使超过 dwell 也不得凭空合成假卡")
+        XCTAssertFalse(store.isExpanded, "不得因假阳合成弹出或展开灵动岛")
+    }
+
+    func testExternalNativeAxDismissShowsClarifyingToastWhileUserResponseDoesNot() throws {
+        let store = makeStore()
+        let ws = try makeWorkspace(id: "ws-a", name: "projectA", cwd: "/Users/dev/projectA")
+        store.applySnapshot(sessions: [], workspaces: [ws])
+
+        // 1) 外部自行完成/在原窗口处理导致卡片消失时，应弹出澄清 Toast
+        let externalReq = makeNativeAxRequest(
+            id: "\(PulseStore.nativeAxRequestPrefix)call:external-dismiss-1",
+            sessionId: "sess-a-1",
+            cwd: "/Users/dev/projectA",
+            projectName: "projectA"
+        )
+        store.syncNativeAxInteractions([externalReq])
+        XCTAssertTrue(store.isExpanded)
+        XCTAssertNil(store.toastMessage)
+
+        store.syncNativeAxInteractions([])
+        XCTAssertTrue(store.pendingInteractions.isEmpty)
+        XCTAssertFalse(store.isExpanded)
+        XCTAssertEqual(
+            store.toastMessage,
+            "原操作已自行完成或已在原窗口处理，无需再确认",
+            "未经过用户点击而外部消退时，应给出澄清 Toast 说明 Vigil 未静默放行"
+        )
+
+        // 2) 用户主动点击批准后，不应弹出外部消退澄清 Toast
+        let store2 = makeStore()
+        store2.applySnapshot(sessions: [], workspaces: [ws])
+        let userHandledReq = makeNativeAxRequest(
+            id: "\(PulseStore.nativeAxRequestPrefix)call:user-handled-1",
+            sessionId: "sess-a-2",
+            cwd: "/Users/dev/projectA",
+            projectName: "projectA"
+        )
+        store2.syncNativeAxInteractions([userHandledReq])
+        XCTAssertTrue(store2.isExpanded)
+
+        store2.respondToNativeAxInteraction(requestId: userHandledReq.requestId, choice: .allowOnce)
+        store2.syncNativeAxInteractions([])
+        XCTAssertTrue(store2.pendingInteractions.isEmpty)
+        XCTAssertFalse(store2.isExpanded)
+        XCTAssertNotEqual(
+            store2.toastMessage,
+            "原操作已自行完成或已在原窗口处理，无需再确认"
+        )
+        XCTAssertNil(store2.toastMessage)
+
+        // 3) 用户点击「去原窗口」后，保留「已交回原窗口处理」提示且不被外部消退提示覆盖
+        let openPanelReq = makeNativeAxRequest(
+            id: "\(PulseStore.nativeAxRequestPrefix)call:open-panel-1",
+            sessionId: "sess-a-3",
+            cwd: "/Users/dev/projectA",
+            projectName: "projectA"
+        )
+        store2.syncNativeAxInteractions([openPanelReq])
+        store2.respondToNativeAxInteraction(requestId: openPanelReq.requestId, choice: .openPanel)
+        store2.syncNativeAxInteractions([])
+        XCTAssertEqual(store2.toastMessage, "已交回原窗口处理")
+    }
+
+    func testResolvedPipelineClassifiesTwoOriginsAndSixModesWithBackwardsCompatibility() throws {
+        // 1) 显式 vigil_policy_hook + policy_gate + policyRuleLabel
+        let explicitPolicyJson = """
+        {
+          "requestId": "req-policy-1",
+          "kind": "permission",
+          "agentType": "claude-code",
+          "sessionId": "sess-p1",
+          "cwd": "/Users/dev/agentBuild",
+          "projectName": "agentBuild",
+          "toolName": "Bash",
+          "createdAt": 1759260000000,
+          "expiresAt": 0,
+          "command": "git push --force origin main",
+          "reason": "命中仓库门禁规则",
+          "origin": "vigil_policy_hook",
+          "transport": "protocol_hook",
+          "presentationMode": "policy_gate",
+          "policyRuleLabel": "no-force-push"
+        }
+        """
+        let explicitPolicy = try JSONDecoder().decode(InteractionRequest.self, from: Data(explicitPolicyJson.utf8))
+        XCTAssertEqual(explicitPolicy.origin, .vigilPolicyHook)
+        XCTAssertEqual(explicitPolicy.transport, .protocolHook)
+        XCTAssertEqual(explicitPolicy.presentationMode, .policyGate)
+        XCTAssertEqual(explicitPolicy.policyRuleLabel, "no-force-push")
+        XCTAssertEqual(
+            explicitPolicy.resolvedPipeline,
+            InteractionRequest.ResolvedApprovalPipeline(
+                origin: .vigilPolicyHook,
+                transport: .protocolHook,
+                mode: .policyGate
+            )
+        )
+
+        // 2) 旧版 daemon 无新字段：按 reason 含「仓库门禁 / 红线」兼容推导 vigilPolicyHook + policyGate
+        let legacyPolicyJson = """
+        {
+          "requestId": "req-policy-legacy",
+          "kind": "permission",
+          "agentType": "pi",
+          "toolName": "bash",
+          "command": "rm -rf /tmp/foo",
+          "reason": "触发项目红线拦截"
+        }
+        """
+        let legacyPolicy = try JSONDecoder().decode(InteractionRequest.self, from: Data(legacyPolicyJson.utf8))
+        XCTAssertNil(legacyPolicy.origin)
+        XCTAssertNil(legacyPolicy.transport)
+        XCTAssertNil(legacyPolicy.presentationMode)
+        XCTAssertEqual(
+            legacyPolicy.resolvedPipeline,
+            InteractionRequest.ResolvedApprovalPipeline(
+                origin: .vigilPolicyHook,
+                transport: .protocolHook,
+                mode: .policyGate
+            )
+        )
+
+        // 3) 未来未知枚举值宽容回落 nil，并经 resolvedPipeline 安全收敛
+        let futureUnknownJson = """
+        {
+          "requestId": "req-future-1",
+          "kind": "permission",
+          "agentType": "codex",
+          "toolName": "Bash",
+          "command": "npm test",
+          "origin": "future_origin_v9",
+          "transport": "future_transport_v9",
+          "presentationMode": "future_mode_v9"
+        }
+        """
+        let futureReq = try JSONDecoder().decode(InteractionRequest.self, from: Data(futureUnknownJson.utf8))
+        XCTAssertNil(futureReq.origin)
+        XCTAssertNil(futureReq.transport)
+        XCTAssertNil(futureReq.presentationMode)
+        XCTAssertEqual(
+            futureReq.resolvedPipeline,
+            InteractionRequest.ResolvedApprovalPipeline(
+                origin: .hostNativePrompt,
+                transport: .protocolHook,
+                mode: .hostPermission
+            )
+        )
+
+        // 4) host_native_prompt (protocol_hook): single_select / multi_select / plan_review / host_permission
+        let singleSelectReq = InteractionRequest(
+            requestId: "req-q-single",
+            kind: .question,
+            agentType: "claude-code",
+            toolName: "ask_question",
+            questions: [
+                InteractionQuestionItem(question: "Pick one", options: ["A", "B"], isMultiSelect: false)
+            ]
+        )
+        XCTAssertEqual(
+            singleSelectReq.resolvedPipeline,
+            InteractionRequest.ResolvedApprovalPipeline(
+                origin: .hostNativePrompt,
+                transport: .protocolHook,
+                mode: .singleSelect
+            )
+        )
+
+        let multiSelectReq = InteractionRequest(
+            requestId: "req-q-multi",
+            kind: .question,
+            agentType: "pi",
+            toolName: "ask_question",
+            questions: [
+                InteractionQuestionItem(question: "Pick many", options: ["A", "B"], isMultiSelect: true)
+            ]
+        )
+        XCTAssertEqual(
+            multiSelectReq.resolvedPipeline,
+            InteractionRequest.ResolvedApprovalPipeline(
+                origin: .hostNativePrompt,
+                transport: .protocolHook,
+                mode: .multiSelect
+            )
+        )
+
+        let planReviewReq = InteractionRequest(
+            requestId: "req-plan-1",
+            kind: .permission,
+            agentType: "claude-code",
+            toolName: "exit_plan_mode",
+            command: "1. Edit A\n2. Run tests"
+        )
+        XCTAssertEqual(
+            planReviewReq.resolvedPipeline,
+            InteractionRequest.ResolvedApprovalPipeline(
+                origin: .hostNativePrompt,
+                transport: .protocolHook,
+                mode: .planReview
+            )
+        )
+
+        let axLegacyReq = makeNativeAxRequest(
+            id: "\(PulseStore.nativeAxRequestPrefix)legacy-ax",
+            sessionId: "sess-ax-1",
+            cwd: "/Users/dev/projectA",
+            projectName: "projectA"
+        )
+        XCTAssertEqual(
+            axLegacyReq.resolvedPipeline,
+            InteractionRequest.ResolvedApprovalPipeline(
+                origin: .hostNativePrompt,
+                transport: .axMirror,
+                mode: .hostPermission
+            )
+        )
+    }
+
+    func testHeuristicBackgroundSynthesisDisabledAcrossAccessibilityTrustStates() async throws {
+        XCTAssertFalse(AntigravityAXApprovalBridge.enableHeuristicBackgroundSynthesis)
+
+        for isTrusted in [false, true] {
+            let store = makeStore()
+            store.autoRetryEnabled = false
+            defer {
+                store.setConnectedRunningForTesting(false)
+                store.stop()
+            }
+
+            store.setBackgroundSynthesisDwellSecondsForTesting(0)
+            store.setMockAntigravityScanObservationForTesting(
+                mountedConversationIds: [],
+                isTurboModeDetected: false
+            )
+            store.setMockAccessibilityTrustedForTesting(isTrusted)
+            store.setConnectedRunningForTesting(true)
+
+            let waitingFileSession = try makeAntigravitySession(
+                sessionId: "agy-no-synth-\(isTrusted)",
+                liveState: .waitingUser,
+                toolName: "read_file",
+                detail: "/Users/dev/outside/secret.txt",
+                callId: "call-no-synth-\(isTrusted)",
+                requiresApprovalHint: true,
+                waitingPrompt: "等待确认文件读取权限"
+            )
+            store.applySnapshot(sessions: [waitingFileSession], workspaces: [])
+            store.triggerAntigravityScanNowForTesting()
+            try await Task.sleep(nanoseconds: 120_000_000)
+
+            XCTAssertTrue(
+                store.pendingInteractions.isEmpty,
+                "未扫到真实 AX DOM 审批卡时，无论辅助功能是否授权(\(isTrusted))，都不应合成 AGY 后台待确认假卡"
+            )
+        }
+    }
+
+    func testInteractionPromptCardRendersPolicyGateAndOpenHostOnlyOffscreen() {
+        let store = makeStore()
+        let policyReq = InteractionRequest(
+            requestId: "req-render-policy",
+            kind: .permission,
+            agentType: "claude-code",
+            sessionId: "sess-r1",
+            cwd: "/Users/dev/agentBuild",
+            projectName: "agentBuild",
+            toolName: "Bash",
+            command: "git push --force origin main",
+            reason: "命中仓库门禁：禁止强推 main",
+            origin: .vigilPolicyHook,
+            transport: .protocolHook,
+            presentationMode: .policyGate,
+            policyRuleLabel: "protect-main-branch"
+        )
+        let openHostReq = InteractionRequest(
+            requestId: "\(PulseStore.nativeAxRequestPrefix)render-open-host",
+            kind: .permission,
+            agentType: "antigravity",
+            sessionId: "sess-r2",
+            cwd: "/Users/dev/agentBuild",
+            projectName: "agentBuild",
+            toolName: "Allow read access to this path?",
+            command: "/Users/dev/outside/secret.txt",
+            origin: .hostNativePrompt,
+            transport: .axMirror,
+            presentationMode: .openHostOnly
+        )
+
+        for req in [policyReq, openHostReq] {
+            let view = InteractionPromptCard(store: store, requests: [req])
+                .frame(width: 440)
+                .background(Color.black)
+                .environment(store)
+                .environment(\.colorScheme, .dark)
+            let renderer = ImageRenderer(content: view)
+            renderer.scale = 2.0
+            XCTAssertNotNil(renderer.cgImage, "请求 \(req.requestId) 应能离屏渲染")
         }
     }
 }

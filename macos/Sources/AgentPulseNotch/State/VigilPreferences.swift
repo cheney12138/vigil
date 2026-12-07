@@ -303,7 +303,7 @@ public enum OnboardingGuideStep: Int, CaseIterable, Identifiable, Equatable, Sen
         switch self {
         case .mascotNarrate: return "sparkles"
         case .jumpToHost: return "arrow.up.right"
-        case .keyboardShortcuts: return "keyboard"
+        case .keyboardShortcuts: return "bell.badge"
         }
     }
 
@@ -311,18 +311,18 @@ public enum OnboardingGuideStep: Int, CaseIterable, Identifiable, Equatable, Sen
         switch self {
         case .mascotNarrate: return "戳 3D 手办触发 AI 解读"
         case .jumpToHost: return "点状态行 ↗ 回原窗口"
-        case .keyboardShortcuts: return "键盘二段式快捷审批"
+        case .keyboardShortcuts: return "灵动岛直批与跨应用提醒"
         }
     }
 
     public var message: String {
         switch self {
         case .mascotNarrate:
-            return "任务结束后直接点击 3D 手办，按需用 DeepSeek 总结实质改动与关键取舍；右键手办可切换布局。"
+            return "任务结束后直接点击 3D 手办，按需用外部模型总结实质改动与关键取舍。"
         case .jumpToHost:
             return "状态耗时末尾的 ↗ 平时保持极简，悬停显「回窗口」，轻点精准切回对应终端或 IDE。"
         case .keyboardShortcuts:
-            return "收起态按审批键先展开确认、再按才生效，全程不离键盘即可完成巡检与审批。"
+            return "悬停或点击灵动岛即可展开控制台；遇到 Hook 门禁可在岛内直接审批，宿主原生待确认时会自动弹出跨应用提醒，一键跳回原窗口处理。"
         }
     }
 }
@@ -338,6 +338,7 @@ public enum VigilPreferenceKeys {
     public static let completionPeekDurationPreset = "vigil.completionPeekDurationPreset"
     public static let alertBannerEnabled = "vigil.alertBannerEnabled"
     public static let alertBannerDurationPreset = "vigil.alertBannerDurationPreset"
+    public static let allowBackgroundTabSwitchApproval = "vigil.allowBackgroundTabSwitchApproval"
     public static let restorePanelAfterBackgroundApproval = "vigil.restorePanelAfterBackgroundApproval"
     public static let autoRetryEnabled = "vigil.autoRetryNetworkErrors"
     public static let autoRetryLimitPreset = "vigil.autoRetryLimitPreset"
@@ -346,11 +347,12 @@ public enum VigilPreferenceKeys {
     public static let maxWorkspaceTabs = "vigil.maxWorkspaceTabs"
     public static let runtimeGuardrailHintsEnabled = "vigil.runtimeGuardrailHintsEnabled"
     public static let dangerousCommandGuardEnabled = "vigil.dangerousCommandGuardEnabled"
-    public static let labsEnabled = "vigil.labsEnabled"
+    public static let headlessGitGuardEnabled = "vigil.headlessGitGuardEnabled"
     public static let claudeMascotVariant = "vigil.claudeMascotVariant"
     public static let piMascotVariant = "vigil.piMascotVariant"
     public static let dshMascotVariant = "vigil.dshMascotVariant"
     public static let copilotMascotVariant = "AgentPulse.copilotMascotVariant"
     public static let waveHeaderMascotLayout = "vigil.waveHeaderMascotLayout"
     public static let hasCompletedOnboardingGuide = "vigil.hasCompletedOnboardingGuide"
+    public static let showSessionTokenUsage = "vigil.showSessionTokenUsage"
 }

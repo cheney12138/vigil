@@ -4,6 +4,7 @@ import type { AnomalyThresholds } from './anomaly-engine.js';
 import { EpisodeProjector } from './episode-projector.js';
 import { LifecycleFSM } from './lifecycle-fsm.js';
 import { buildSteeringGuidance } from './steering-guidance.js';
+import { extractSessionHygieneTelemetry } from './session-hygiene.js';
 import { buildTurnProjections } from './turn-projector.js';
 import type {
   Episode,
@@ -176,6 +177,11 @@ export class SessionEngine implements SessionEnginePort {
       alerts,
       annotations: this.annotations,
     });
+    const hygieneTelemetry = extractSessionHygieneTelemetry({
+      facts: this.ledger,
+      turns,
+      alerts,
+    });
     const projection: SessionProjection = {
       sessionId: this.sessionId,
       agentType: this.agentType,
@@ -192,6 +198,7 @@ export class SessionEngine implements SessionEnginePort {
         citedFactIds: [...annotation.citedFactIds],
       })),
       summary: this.projector.getSummary(),
+      hygieneTelemetry,
       pendingL2Triggers: this.anomalyEngine.getPendingTriggers(),
     };
     this.cachedProjection = projection;
