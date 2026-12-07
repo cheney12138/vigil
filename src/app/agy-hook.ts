@@ -720,6 +720,16 @@ function recordHookDecision(
   }
 }
 
+function isBypassSandboxRequested(args: Record<string, unknown>): boolean {
+  for (const key of ['BypassSandbox', 'bypassSandbox', 'bypass_sandbox']) {
+    const raw = args[key];
+    if (raw === true || raw === 'true') {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * AGY PreToolUse hook 主入口。
  *
@@ -767,6 +777,7 @@ export async function handleAgyPreToolUse(
     return { decision: 'ask' };
   }
 
+  const bypassSandboxRequested = isBypassSandboxRequested(parsed.args);
   const commandCwd = resolveCwd(payload, parsed, deps);
   const policy = deps.policy ?? loadMergedPolicySync(commandCwd, deps.globalPolicyPath);
   const guardHit = evaluateCommandGuards(command, policy);
@@ -777,6 +788,11 @@ export async function handleAgyPreToolUse(
         deps.guardConfigPath === undefined ? undefined : { configPath: deps.guardConfigPath },
       );
     if (dangerousGuardEnabled && isDangerousCommand(command) && !isSafeTempCleanupCommand(command)) {
+      // AGY 原生对 BypassSandbox: true 强制弹出 GUI 确认框，外部 Hook 放行也无法跳过；
+      // 避免先弹 Vigil 卡片、再弹 AGY GUI 的双重确认，直接交回 AGY 单次确认。
+      if (bypassSandboxRequested) {
+        return { decision: 'ask' };
+      }
       try {
         return await handleDangerousCommand(
           payload,
@@ -818,6 +834,32 @@ export async function handleAgyPreToolUse(
       decision: 'deny',
       reason: `【仓库红线拦截 · ${guardHit.rule.id}】${guardHit.rule.reason}`,
     };
+  }
+
+  if (bypassSandboxRequested) {
+    // AGY 已携带 BypassSandbox: true 时宿主必然弹出原生权限确认框，
+    // 对 confirm 类规则不再前置叠加灵动岛卡片（deny 规则已在上方照常秒拒）。
+    recordHookDecision(deps, {
+      action: 'confirm',
+      ruleId: guardHit.rule.id,
+      reason: guardHit.rule.reason,
+      command,
+      cwd: commandCwd,
+    });
+    recordPolicyHitBestEffort(
+      {
+        agent: AGY_AGENT_TYPE,
+        ...(commandCwd ? { projectKey: basename(commandCwd) } : {}),
+        ruleId: guardHit.rule.id,
+        ruleKind: 'command_guard',
+        decision: 'confirm',
+        toolName: parsed.name,
+        target: command,
+        ...(guardHit.rule.assetId !== undefined ? { assetId: guardHit.rule.assetId } : {}),
+      },
+      deps.policyDbPath,
+    );
+    return { decision: 'ask' };
   }
 
   try {

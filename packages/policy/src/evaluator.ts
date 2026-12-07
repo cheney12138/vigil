@@ -43,6 +43,232 @@ function clip(text: string, max: number): string {
   return cleaned.length <= max ? cleaned : `${cleaned.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
 }
 
+const PURE_TEXT_DATA_BINS: ReadonlySet<string> = new Set([
+  'grep',
+  'egrep',
+  'fgrep',
+  'rg',
+  'ag',
+  'ack',
+  'echo',
+  'printf',
+]);
+
+const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=.*$/u;
+const PROSE_FLAG_QUOTED_RE =
+  /(^|\s)(--?(?:m|message|grep|title|notes|body))(\s+|=)(?:"(?:\\.|[^"\\])*"|'[^']*')/gu;
+
+function scanBalancedSubstitutionEnd(input: string, startAfterOpen: number): number {
+  let depth = 1;
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = startAfterOpen; i < input.length; i += 1) {
+    const ch = input[i]!;
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === '\\') {
+      i += 1;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') {
+        inDouble = false;
+      } else if (ch === '$' && input[i + 1] === '(') {
+        depth += 1;
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+    } else if (ch === '"') {
+      inDouble = true;
+    } else if (ch === '(') {
+      depth += 1;
+    } else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return input.length;
+}
+
+function splitShellSegmentsAndSubstitutions(command: string): {
+  readonly segments: readonly string[];
+  readonly substitutions: readonly string[];
+} {
+  const segments: string[] = [];
+  const substitutions: string[] = [];
+  let segStart = 0;
+  let inSingle = false;
+  let inDouble = false;
+
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]!;
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === '\\') {
+      i += 1;
+      continue;
+    }
+    if (ch === '$' && command[i + 1] === '(') {
+      const end = scanBalancedSubstitutionEnd(command, i + 2);
+      const inner = command.slice(i + 2, end).trim();
+      if (inner.length > 0) {
+        substitutions.push(inner);
+      }
+      i = end;
+      continue;
+    }
+    if (ch === '`') {
+      let end = i + 1;
+      while (end < command.length) {
+        if (command[end] === '\\') {
+          end += 2;
+          continue;
+        }
+        if (command[end] === '`') break;
+        end += 1;
+      }
+      const inner = command.slice(i + 1, end).trim();
+      if (inner.length > 0) {
+        substitutions.push(inner);
+      }
+      i = end;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+
+    const next = command[i + 1];
+    if (ch === '\n' || ch === ';') {
+      const seg = command.slice(segStart, i).trim();
+      if (seg.length > 0) segments.push(seg);
+      segStart = i + 1;
+    } else if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
+      const seg = command.slice(segStart, i).trim();
+      if (seg.length > 0) segments.push(seg);
+      i += 1;
+      segStart = i + 1;
+    } else if (ch === '|') {
+      const seg = command.slice(segStart, i).trim();
+      if (seg.length > 0) segments.push(seg);
+      segStart = i + 1;
+    }
+  }
+
+  const tail = command.slice(segStart).trim();
+  if (tail.length > 0) {
+    segments.push(tail);
+  }
+  return { segments, substitutions };
+}
+
+function extractLeadingExecutable(segment: string): string {
+  const cleaned = segment.replace(/^[(!\s]+/u, '');
+  const tokens = cleaned.split(/\s+/u);
+  for (const raw of tokens) {
+    if (raw.length === 0) continue;
+    if (ENV_ASSIGNMENT_RE.test(raw)) continue;
+    const unquoted = raw.replace(/^['"]|['"]$/gu, '');
+    const slash = unquoted.lastIndexOf('/');
+    return (slash >= 0 ? unquoted.slice(slash + 1) : unquoted).toLowerCase();
+  }
+  return '';
+}
+
+function maskQuotedLiterals(segment: string): string {
+  let out = '';
+  let i = 0;
+  while (i < segment.length) {
+    const ch = segment[i]!;
+    if (ch === '\\' && i + 1 < segment.length) {
+      out += segment.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+    if (ch === "'") {
+      let end = i + 1;
+      while (end < segment.length && segment[end] !== "'") {
+        end += 1;
+      }
+      out += "''";
+      i = end < segment.length ? end + 1 : segment.length;
+      continue;
+    }
+    if (ch === '"') {
+      let end = i + 1;
+      while (end < segment.length) {
+        if (segment[end] === '\\') {
+          end += 2;
+          continue;
+        }
+        if (segment[end] === '"') break;
+        end += 1;
+      }
+      out += '""';
+      i = end < segment.length ? end + 1 : segment.length;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function maskProseFlagQuotedValues(segment: string): string {
+  return segment.replace(
+    PROSE_FLAG_QUOTED_RE,
+    (_full, prefix: string, flag: string, sep: string) => `${prefix}${flag}${sep}""`,
+  );
+}
+
+/**
+ * Builds the executable scan surface for `evaluateCommandGuards`:
+ * - Splits shell pipelines/chains (`|`, `&&`, `||`, `;`, `\n`) so flags in one segment
+ *   cannot bleed into another.
+ * - Extracts command substitutions (`$(...)`, backticks) as executable segments so
+ *   `echo "$(git push -f)"` can never bypass command guards.
+ * - Masks quoted text arguments of read-only search/print utilities (`grep`, `rg`, `echo`, etc.)
+ *   and pure prose flags (`-m`, `--message`, `--grep`, `--title`, `--notes`, `--body`) to prevent
+ *   false positives like `tail log | grep -E "git push"` or `git commit -m "fix git push -f"`.
+ */
+export function buildCommandGuardScanSurface(command: string, depth = 0): string {
+  const { segments, substitutions } = splitShellSegmentsAndSubstitutions(command);
+  const lines: string[] = [];
+  for (const segment of segments) {
+    const bin = extractLeadingExecutable(segment);
+    if (PURE_TEXT_DATA_BINS.has(bin)) {
+      lines.push(maskQuotedLiterals(segment));
+    } else {
+      lines.push(maskProseFlagQuotedValues(segment));
+    }
+  }
+  if (depth < 4) {
+    for (const sub of substitutions) {
+      const subSurface = buildCommandGuardScanSurface(sub, depth + 1);
+      if (subSurface.length > 0) {
+        lines.push(subSurface);
+      }
+    }
+  }
+  return lines.join('\n');
+}
+
 /**
  * Evaluates declarative command guards against a shell command.
  * Priority: `deny` beats `confirm`.
@@ -58,13 +284,17 @@ export function evaluateCommandGuards(
   if (trimmed.length === 0) {
     return undefined;
   }
+  const scanSurface = buildCommandGuardScanSurface(trimmed);
+  if (scanSurface.length === 0) {
+    return undefined;
+  }
 
   let confirmMatch: CommandGuardMatch | undefined;
   for (const rule of policy.commandGuards) {
     if (rule.enabled === false) continue;
     const regex = compileSafe(rule.pattern, 'u');
     if (regex === undefined) continue;
-    const matched = regex.exec(trimmed);
+    const matched = regex.exec(scanSurface);
     if (matched === null) continue;
     const hit: CommandGuardMatch = { rule, matchedText: matched[0] ?? trimmed };
     if (rule.action === 'deny') {

@@ -1176,3 +1176,107 @@ describe('installAgyHook 原子写', () => {
     expect(await readdir(dir)).toEqual(['hooks.json']);
   });
 });
+
+// ============================================================================
+// 9. BypassSandbox: true 去重（避免 Vigil confirm 卡片 + AGY 原生 GUI 双重弹窗）
+// ============================================================================
+
+describe('handleAgyPreToolUse BypassSandbox 去重', () => {
+  it('BypassSandbox: true 命中 confirm 规则时直接退回 ask 交由 AGY 单次确认，不弹灵动岛卡片', async () => {
+    let called = 0;
+    const decision = await handleAgyPreToolUse(
+      {
+        tool_name: 'run_command',
+        tool_input: {
+          CommandLine: 'git push origin main',
+          BypassSandbox: true,
+        },
+        cwd: '/Users/dev/agentBuild',
+      },
+      {
+        policy: CONFIRM_POLICY,
+        requestInteraction: async () => {
+          called += 1;
+          return { action: 'allow' };
+        },
+      },
+    );
+
+    expect(decision).toEqual({ decision: 'ask' });
+    expect(called).toBe(0);
+  });
+
+  it('BypassSandbox: true 命中 deny 规则时仍照常前置秒拒，不放给 AGY 原生弹窗', async () => {
+    let called = 0;
+    const decision = await handleAgyPreToolUse(
+      {
+        tool_name: 'run_command',
+        tool_input: {
+          CommandLine: 'pkill -9 Vigil',
+          BypassSandbox: true,
+        },
+        cwd: '/Users/dev/agentBuild',
+      },
+      {
+        policy: CONFIRM_POLICY,
+        requestInteraction: async () => {
+          called += 1;
+          return { action: 'allow' };
+        },
+      },
+    );
+
+    expect(decision.decision).toBe('deny');
+    expect(decision.reason).toContain('block-pkill-9');
+    expect(called).toBe(0);
+  });
+
+  it('BypassSandbox 为 false 或未传时，confirm 规则仍正常弹 Vigil 灵动岛卡片', async () => {
+    let called = 0;
+    const decision = await handleAgyPreToolUse(
+      {
+        tool_name: 'run_command',
+        tool_input: {
+          CommandLine: 'git push origin main',
+          BypassSandbox: false,
+        },
+        cwd: '/Users/dev/agentBuild',
+      },
+      {
+        policy: CONFIRM_POLICY,
+        requestInteraction: async () => {
+          called += 1;
+          return { action: 'allow' };
+        },
+      },
+    );
+
+    expect(decision).toEqual({ decision: 'allow' });
+    expect(called).toBe(1);
+  });
+
+  it('BypassSandbox: true 且开启内置高危拦截时同样退回 ask，避免双重弹窗', async () => {
+    let called = 0;
+    const decision = await handleAgyPreToolUse(
+      {
+        tool_name: 'run_command',
+        tool_input: {
+          CommandLine: 'rm -rf /tmp/demo-build',
+          BypassSandbox: true,
+        },
+        cwd: '/Users/dev/agentBuild',
+      },
+      {
+        policy: { version: 1, commandGuards: [], codeRules: [], deliveryContracts: [] },
+        dangerousCommandGuardEnabled: true,
+        requestInteraction: async () => {
+          called += 1;
+          return { action: 'allow' };
+        },
+      },
+    );
+
+    expect(decision).toEqual({ decision: 'ask' });
+    expect(called).toBe(0);
+  });
+});

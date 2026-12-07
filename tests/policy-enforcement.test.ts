@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   evaluateCodeRules,
+  evaluateCommandGuards,
   mergePolicies,
   parsePolicyJson,
   type AgentPulsePolicy,
@@ -339,5 +340,73 @@ describe('declarative policy enforcement', () => {
     const reconciled = reconcileWaveWithPolicy(wave, evaluation!);
     expect(reconciled.deliveryReceipt?.verdict).toBe('failing_exit');
     expect(reconciled.deliveryReceipt?.policyViolationCount).toBe(2);
+  });
+});
+
+describe('evaluateCommandGuards 引号数据脱敏与防绕过', () => {
+  const guardPolicy = {
+    version: 1 as const,
+    commandGuards: [
+      {
+        id: 'deny-force-push',
+        pattern: '\\bgit\\s+push\\b[^\\n]*(?:--force\\b|--force-with-lease\\b|-f\\b)',
+        action: 'deny' as const,
+        reason: '禁止强推',
+      },
+      {
+        id: 'no-git-commit-push',
+        pattern: '\\bgit\\s+(?:commit|push)\\b',
+        action: 'confirm' as const,
+        reason: '严禁擅自 git commit / push',
+      },
+      {
+        id: 'block-pkill-9',
+        pattern: '\\bpkill\\s+-9\\b',
+        action: 'deny' as const,
+        reason: '禁止 pkill -9',
+      },
+    ],
+    codeRules: [],
+    deliveryContracts: [],
+  };
+
+  it('不误伤 tail | grep / rg / echo 引号里的检索词', () => {
+    expect(
+      evaluateCommandGuards(
+        'tail -n 30 ~/Library/Logs/AgentPulse/daemon-trace.jsonl 2>/dev/null | grep -E "git push|interaction|hook_decision" | tail -n 10',
+        guardPolicy,
+      ),
+    ).toBeUndefined();
+    expect(evaluateCommandGuards('rg "pkill -9" src/', guardPolicy)).toBeUndefined();
+    expect(evaluateCommandGuards('echo "git push --force origin main"', guardPolicy)).toBeUndefined();
+  });
+
+  it('不把 commit message / --notes / 后续命令 -f 误判为强推', () => {
+    const commitHit = evaluateCommandGuards(
+      'git commit -m "fix: block git push --force in policy"',
+      guardPolicy,
+    );
+    expect(commitHit?.rule.id).toBe('no-git-commit-push');
+
+    const chainHit = evaluateCommandGuards(
+      'git push origin feature/demo && rm -f /tmp/demo.txt',
+      guardPolicy,
+    );
+    expect(chainHit?.rule.id).toBe('no-git-commit-push');
+  });
+
+  it('严防通过命令替换或 shell 包装器绕过红线', () => {
+    expect(
+      evaluateCommandGuards('echo "$(git push --force origin main)"', guardPolicy)?.rule.id,
+    ).toBe('deny-force-push');
+    expect(
+      evaluateCommandGuards('echo `pkill -9 Vigil`', guardPolicy)?.rule.id,
+    ).toBe('block-pkill-9');
+    expect(
+      evaluateCommandGuards('bash -c "git push --force origin main"', guardPolicy)?.rule.id,
+    ).toBe('deny-force-push');
+    expect(
+      evaluateCommandGuards('grep -E "git push" a.log && git push origin main', guardPolicy)?.rule.id,
+    ).toBe('no-git-commit-push');
   });
 });
