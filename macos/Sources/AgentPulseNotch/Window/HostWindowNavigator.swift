@@ -158,10 +158,8 @@ public enum HostWindowNavigator {
            let antigravityApp = resolveHostApp(for: agentType, from: runningApps),
            appMatches(antigravityApp, keyword: "antigravity") {
             guard AXIsProcessTrusted() else {
-                let opts = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-                _ = AXIsProcessTrustedWithOptions(opts)
                 await activateApp(antigravityApp)
-                return .needsAccessibilityPermission
+                return .activatedWindow
             }
 
             let pid = antigravityApp.processIdentifier
@@ -1321,14 +1319,17 @@ public enum HostWindowNavigator {
         if #available(macOS 14.0, *), NSApp.isActive {
             NSApp.yieldActivation(to: app)
         }
-        let activated = app.activate(options: [.activateIgnoringOtherApps])
+        _ = app.activate(options: [.activateIgnoringOtherApps])
         let pid = app.processIdentifier
         await runOnNavigationQueue {
             guard AXIsProcessTrusted() else { return }
             let appElem = AXUIElementCreateApplication(pid)
             _ = AXUIElementSetAttributeValue(appElem, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
         }
-        if !activated, let bundleURL = app.bundleURL {
+        // macOS 14+ 协同激活机制下，后台 LSUIElement / 非激活面板调用 `app.activate()`
+        // 常被系统静默忽略且仍返回 true；若目标 App 仍未置前，必须通过 LaunchServices
+        // `NSWorkspace.openApplication` 显式激活（跨 Space 有效且不依赖辅助功能权限）。
+        if !app.isActive, let bundleURL = app.bundleURL {
             let config = NSWorkspace.OpenConfiguration()
             config.activates = true
             _ = try? await NSWorkspace.shared.openApplication(at: bundleURL, configuration: config)
