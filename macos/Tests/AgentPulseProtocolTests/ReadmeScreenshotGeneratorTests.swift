@@ -1,0 +1,1140 @@
+import AppKit
+import Foundation
+import SwiftUI
+import XCTest
+
+@testable import AgentPulseNotch
+
+@MainActor
+final class ReadmeScreenshotGeneratorTests: XCTestCase {
+
+    private static let envKey = "VIGIL_GENERATE_README_SCREENSHOTS"
+
+    private func makeIsolatedDefaults() -> (suiteName: String, defaults: UserDefaults) {
+        let suiteName = "ReadmeScreenshotGeneratorTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        defaults.set(true, forKey: VigilPreferenceKeys.hasCompletedOnboardingGuide)
+        return (suiteName, defaults)
+    }
+
+    private func makeConnectedStore(defaults: UserDefaults) -> PulseStore {
+        let client = PulseSocketClient(socketPath: "/tmp/vigil-readme-gen-\(UUID().uuidString).sock")
+        let store = PulseStore(
+            socketPath: client.socketPath,
+            client: client,
+            userDefaults: defaults
+        )
+        store.handleConnectionStatusChanged(true)
+        store.isExpanded = true
+        store.visualExpanded = true
+        return store
+    }
+
+    private func repoRootURL() -> URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // AgentPulseProtocolTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // macos
+            .deletingLastPathComponent() // repo root
+    }
+
+    private func outputURL(filename: String) throws -> URL {
+        let dir = repoRootURL().appendingPathComponent("assets/readme", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent(filename)
+    }
+
+    private func renderToPng<V: View>(
+        _ view: V,
+        size: CGSize,
+        to url: URL
+    ) throws {
+        _ = NSApplication.shared
+        let hostingView = NSHostingView(rootView: view)
+        hostingView.frame = NSRect(origin: .zero, size: size)
+        hostingView.appearance = NSAppearance(named: .darkAqua)
+
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.contentView = hostingView
+        window.orderBack(nil)
+        defer {
+            window.contentView = nil
+            window.orderOut(nil)
+        }
+
+        // Pump run loop briefly so SwiftUI ScrollViews and layout passes settle.
+        for _ in 0..<3 {
+            hostingView.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.04))
+        }
+
+        let pixelWidth = Int(size.width * 2.0)
+        let pixelHeight = Int(size.height * 2.0)
+        let rep = try XCTUnwrap(
+            NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: pixelWidth,
+                pixelsHigh: pixelHeight,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
+            ),
+            "Failed to allocate 2x NSBitmapImageRep for \(url.lastPathComponent)"
+        )
+        rep.size = size
+        hostingView.cacheDisplay(in: hostingView.bounds, to: rep)
+
+        let pngData = try XCTUnwrap(
+            rep.representation(using: .png, properties: [:]),
+            "Failed to encode PNG for \(url.lastPathComponent)"
+        )
+        try pngData.write(to: url, options: .atomic)
+    }
+
+    // MARK: - Presentation Stages
+
+    private func notchPresentationStage<Content: View>(
+        width: CGFloat,
+        height: CGFloat,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        let notchShape = NotchShape(
+            topEarWidth: NotchShape.expandedEarWidth,
+            bottomRadius: NotchShape.expandedCornerRadius
+        )
+        let stageRadius: CGFloat = 18
+
+        return ZStack(alignment: .top) {
+            LinearGradient(
+                colors: [
+                    Color(agentPulseHex: 0x0B0F17),
+                    Color(agentPulseHex: 0x111827),
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+
+            ZStack(alignment: .top) {
+                notchShape.fill(PulsePalette.island)
+
+                notchShape.fill(
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.045), Color.white.opacity(0.012)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+
+                content()
+                    .frame(width: width, height: height, alignment: .top)
+                    .clipShape(notchShape)
+
+                notchShape.stroke(Color.white.opacity(0.11), lineWidth: 1)
+            }
+            .frame(width: width, height: height, alignment: .top)
+            .padding(.horizontal, 28)
+            .padding(.bottom, 28)
+        }
+        .frame(width: width + 56, height: height + 28, alignment: .top)
+        .clipShape(RoundedRectangle(cornerRadius: stageRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: stageRadius, style: .continuous)
+                .stroke(Color.white.opacity(0.12), lineWidth: 1)
+        )
+        .environment(\.colorScheme, .dark)
+    }
+
+    private func settingsPresentationStage<Content: View>(
+        width: CGFloat = 940,
+        height: CGFloat = 660,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        let windowShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+
+        return ZStack {
+            Color(agentPulseHex: 0x0B0F17)
+
+            ZStack(alignment: .topLeading) {
+                content()
+                    .frame(width: width, height: height)
+
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(Color(agentPulseHex: 0xFF5F57))
+                        .frame(width: 12, height: 12)
+                    Circle()
+                        .fill(Color(agentPulseHex: 0xFEBC2E))
+                        .frame(width: 12, height: 12)
+                    Circle()
+                        .fill(Color(agentPulseHex: 0x28C840))
+                        .frame(width: 12, height: 12)
+                }
+                .padding(.leading, 16)
+                .padding(.top, 14)
+            }
+            .frame(width: width, height: height)
+            .clipShape(windowShape)
+            .overlay(
+                windowShape.stroke(Color.white.opacity(0.14), lineWidth: 1)
+            )
+            .padding(20)
+        }
+        .frame(width: width + 40, height: height + 40)
+        .environment(\.colorScheme, .dark)
+        .environment(\.vigilEmbedInScrollView, false)
+    }
+
+    // MARK: - Entry Point
+
+    func testGenerateReadmeScreenshotsWhenOptedIn() throws {
+        guard ProcessInfo.processInfo.environment[Self.envKey] == "1" else {
+            return
+        }
+
+        try generateNotchApprovalHero()
+        try generateNotchQaAndHygiene()
+        try generateSettingsRulesWorkbench()
+        try generateSettingsCostAudit()
+    }
+
+    // MARK: - 1. notch-approval-hero.png
+
+    private func generateNotchApprovalHero() throws {
+        let (suiteName, defaults) = makeIsolatedDefaults()
+        let store = makeConnectedStore(defaults: defaults)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let nowMs = Date().timeIntervalSince1970 * 1000.0
+        let paymentsWave = WorkWave(
+            id: "wave-payments-hero",
+            mode: .singleTurn,
+            title: "实现订单幂等重试与限流单元测试",
+            summary: "已完成幂等键与令牌桶限流改造并通过 18 项单测，准备推送合入主干。",
+            decisionNote: nil,
+            userPrompt: "实现订单幂等重试与限流单元测试",
+            agentTypes: ["claude-code"],
+            orchestratorAgentType: nil,
+            startedAt: nowMs - 42_000,
+            endedAt: nil,
+            isRunning: true,
+            runningWorkerCount: 1,
+            totalWorkerCount: 1,
+            health: .healthy,
+            evidenceLevel: .runtimeProbed,
+            actionCount: 7,
+            mutationCount: 3,
+            verifyPassCount: 1,
+            verifyFailCount: 0,
+            touchedFiles: [
+                "/Users/dev/payments-api/src/checkout/retry.ts",
+                "/Users/dev/payments-api/src/checkout/limiter.ts",
+                "/Users/dev/payments-api/tests/checkout.test.ts",
+            ],
+            inspectedFiles: [],
+            primarySessionId: "sess-payments-1",
+            primaryTurnId: "turn-payments-1",
+            turnNumber: 3,
+            dominantPhase: .verifying,
+            microSteps: [
+                TurnMicroStep(phase: .mutating, actionCount: 4, verifyPassCount: 0, verifyFailCount: 0, mutationCount: 3, probeCount: 0),
+                TurnMicroStep(phase: .verifying, actionCount: 2, verifyPassCount: 1, verifyFailCount: 0, mutationCount: 0, probeCount: 0),
+            ],
+            cacheHit: true,
+            workers: [
+                WaveWorkerSummary(
+                    sessionId: "sess-payments-1",
+                    agentType: "claude-code",
+                    role: nil,
+                    roleTitle: "Claude Code",
+                    promptSnippet: "实现订单幂等重试与限流单元测试",
+                    liveState: .waitingUser,
+                    isRunning: true,
+                    health: .healthy,
+                    evidenceLevel: .runtimeProbed,
+                    turnId: "turn-payments-1",
+                    representativeEpisodeId: nil,
+                    stageTitle: "等待审批推送",
+                    whatChanged: nil,
+                    decisionNote: nil,
+                    cacheHit: true,
+                    startedAt: nowMs - 42_000,
+                    endedAt: nil,
+                    actionCount: 7,
+                    mutationCount: 3,
+                    verifyPassCount: 1,
+                    verifyFailCount: 0,
+                    microSteps: [],
+                    touchedFiles: [],
+                    inspectedFiles: [],
+                    steeringGuidance: nil,
+                    multicaIssue: nil
+                ),
+            ],
+            steeringGuidance: nil,
+            timeline: [
+                TurnTimelineStep(id: "t1", ts: nowMs - 30_000, kind: "edit", label: "修改 retry.ts 与 limiter.ts", status: "ok"),
+                TurnTimelineStep(id: "t2", ts: nowMs - 14_000, kind: "verify", label: "vitest run tests/checkout.test.ts (18/18)", status: "ok", durationMs: 3200),
+            ],
+            codeChanges: [
+                FileChangeSummary(path: "src/checkout/retry.ts", addedLines: 48, removedLines: 12, symbols: ["withIdempotencyRetry"], editCount: 2),
+                FileChangeSummary(path: "src/checkout/limiter.ts", addedLines: 34, removedLines: 6, symbols: ["TokenBucketLimiter"], editCount: 1),
+            ],
+            subagents: nil,
+            currentStepStartedAt: nowMs - 6_000,
+            currentStepLabel: "等待确认 git push",
+            activeAlertBanner: nil,
+            liveProgressNote: nil,
+            planSteps: nil,
+            deliveryReceipt: nil,
+            activeGuardrail: nil,
+            fileConflicts: nil,
+            handoffSummary: nil,
+            policyViolations: nil,
+            historicalTrap: nil,
+            stopAttribution: nil,
+            multicaIssue: nil,
+            hasAiNarrative: false
+        )
+
+        let infraWave = WorkWave(
+            id: "wave-infra-hero",
+            mode: .singleTurn,
+            title: "检查生产集群 HPA 扩容策略",
+            summary: "",
+            decisionNote: nil,
+            userPrompt: "检查生产集群 HPA 扩容策略",
+            agentTypes: ["codex"],
+            orchestratorAgentType: nil,
+            startedAt: nowMs - 18_000,
+            endedAt: nil,
+            isRunning: true,
+            runningWorkerCount: 1,
+            totalWorkerCount: 1,
+            health: .healthy,
+            evidenceLevel: .staticOnly,
+            actionCount: 3,
+            mutationCount: 0,
+            verifyPassCount: 0,
+            verifyFailCount: 0,
+            touchedFiles: [],
+            inspectedFiles: ["k8s/prod/hpa.yaml"],
+            primarySessionId: "sess-infra-1",
+            primaryTurnId: "turn-infra-1",
+            turnNumber: 1,
+            dominantPhase: .exploring,
+            microSteps: [],
+            cacheHit: nil,
+            workers: [
+                WaveWorkerSummary(
+                    sessionId: "sess-infra-1",
+                    agentType: "codex",
+                    role: nil,
+                    roleTitle: "Codex",
+                    promptSnippet: "检查生产集群 HPA 扩容策略",
+                    liveState: .executingTool,
+                    isRunning: true,
+                    health: .healthy,
+                    evidenceLevel: .staticOnly,
+                    turnId: "turn-infra-1",
+                    representativeEpisodeId: nil,
+                    stageTitle: nil,
+                    whatChanged: nil,
+                    decisionNote: nil,
+                    cacheHit: nil,
+                    startedAt: nowMs - 18_000,
+                    endedAt: nil,
+                    actionCount: 3,
+                    mutationCount: 0,
+                    verifyPassCount: 0,
+                    verifyFailCount: 0,
+                    microSteps: [],
+                    touchedFiles: [],
+                    inspectedFiles: [],
+                    steeringGuidance: nil,
+                    multicaIssue: nil
+                ),
+            ],
+            steeringGuidance: nil,
+            timeline: nil,
+            codeChanges: nil,
+            subagents: nil,
+            currentStepStartedAt: nowMs - 5_000,
+            currentStepLabel: "比对集群阈值配置",
+            activeAlertBanner: nil,
+            liveProgressNote: nil,
+            planSteps: nil,
+            deliveryReceipt: nil,
+            activeGuardrail: nil,
+            fileConflicts: nil,
+            handoffSummary: nil,
+            policyViolations: nil,
+            historicalTrap: nil,
+            stopAttribution: nil,
+            multicaIssue: nil,
+            hasAiNarrative: false
+        )
+
+        let webWave = WorkWave(
+            id: "wave-web-hero",
+            mode: .singleTurn,
+            title: "重构结账页状态管理与无障碍焦点流",
+            summary: "已完成重构并通过端到端检查。",
+            decisionNote: nil,
+            userPrompt: "重构结账页状态管理与无障碍焦点流",
+            agentTypes: ["antigravity"],
+            orchestratorAgentType: nil,
+            startedAt: nowMs - 240_000,
+            endedAt: nowMs - 120_000,
+            isRunning: false,
+            runningWorkerCount: 0,
+            totalWorkerCount: 1,
+            health: .healthy,
+            evidenceLevel: .verifiedPass,
+            actionCount: 9,
+            mutationCount: 3,
+            verifyPassCount: 2,
+            verifyFailCount: 0,
+            touchedFiles: ["src/pages/Checkout.tsx"],
+            inspectedFiles: [],
+            primarySessionId: "sess-web-1",
+            primaryTurnId: "turn-web-1",
+            turnNumber: 4,
+            dominantPhase: .verifying,
+            microSteps: [],
+            cacheHit: true,
+            workers: [],
+            steeringGuidance: nil,
+            timeline: nil,
+            codeChanges: nil,
+            subagents: nil,
+            currentStepStartedAt: nil,
+            currentStepLabel: nil,
+            activeAlertBanner: nil,
+            liveProgressNote: nil,
+            planSteps: nil,
+            deliveryReceipt: DeliveryReceipt(
+                verdict: "verified_pass",
+                summary: "改 2 文件 · 类型检查与单测全部通过",
+                mutatedSourceFiles: 2,
+                gitReconciled: true
+            ),
+            activeGuardrail: nil,
+            fileConflicts: nil,
+            handoffSummary: nil,
+            policyViolations: nil,
+            historicalTrap: nil,
+            stopAttribution: nil,
+            multicaIssue: nil,
+            hasAiNarrative: false
+        )
+
+        let wsPayments = WorkspaceSummary(
+            id: "ws-payments",
+            projectName: "payments-api",
+            cwd: "/Users/dev/payments-api",
+            agentTypes: ["claude-code"],
+            primarySessionId: "sess-payments-1",
+            isBusy: true,
+            activeWorkerCount: 1,
+            totalSessionCount: 1,
+            health: .healthy,
+            lastActivityAt: nowMs,
+            headline: "实现订单幂等重试与限流单元测试",
+            waves: [paymentsWave]
+        )
+
+        let wsInfra = WorkspaceSummary(
+            id: "ws-infra",
+            projectName: "infra-k8s",
+            cwd: "/Users/dev/infra-k8s",
+            agentTypes: ["codex"],
+            primarySessionId: "sess-infra-1",
+            isBusy: true,
+            activeWorkerCount: 1,
+            totalSessionCount: 1,
+            health: .healthy,
+            lastActivityAt: nowMs - 10_000,
+            headline: "检查生产集群 HPA 扩容策略",
+            waves: [infraWave]
+        )
+
+        let wsWeb = WorkspaceSummary(
+            id: "ws-web",
+            projectName: "web-console",
+            cwd: "/Users/dev/web-console",
+            agentTypes: ["antigravity"],
+            primarySessionId: "sess-web-1",
+            isBusy: false,
+            activeWorkerCount: 0,
+            totalSessionCount: 1,
+            health: .healthy,
+            lastActivityAt: nowMs - 120_000,
+            headline: "重构结账页状态管理与无障碍焦点流",
+            waves: [webWave]
+        )
+
+        let policyRequest = InteractionRequest(
+            requestId: "req-policy-merge-master",
+            kind: .permission,
+            agentType: "claude-code",
+            sessionId: "sess-payments-1",
+            cwd: "/Users/dev/payments-api",
+            projectName: "payments-api",
+            toolName: "Bash",
+            createdAt: nowMs - 4_000,
+            expiresAt: 0,
+            command: "git push origin feature/checkout-v2:master",
+            reason: "【仓库门禁 · vigil-preset-confirm-merge-to-master】禁止开发分支（feature/dev 等非 master 分支）直接合入 master / origin/master，需人工审批放行",
+            origin: .vigilPolicyHook,
+            transport: .protocolHook,
+            presentationMode: .policyGate,
+            policyRuleLabel: "vigil-preset-confirm-merge-to-master"
+        )
+
+        store.applySnapshot(
+            sessions: [],
+            workspaces: [wsPayments, wsInfra, wsWeb],
+            pendingInteractions: [policyRequest]
+        )
+        store.selectWorkspace("ws-payments")
+
+        let metrics = NotchMetrics(
+            screenFrame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            hasNotch: false,
+            notchWidth: 180,
+            notchHeight: 28,
+            collapsedSize: CGSize(width: 240, height: 28),
+            expandedSize: CGSize(width: 620, height: 470)
+        )
+
+        let view = notchPresentationStage(width: 620, height: 470) {
+            ExpandedDrawerView(store: store, metrics: metrics, onCollapse: {})
+                .environment(store)
+        }
+
+        try renderToPng(
+            view,
+            size: CGSize(width: 620 + 56, height: 470 + 28),
+            to: outputURL(filename: "notch-approval-hero.png")
+        )
+    }
+
+    // MARK: - 2. notch-qa-and-hygiene.png
+
+    private func generateNotchQaAndHygiene() throws {
+        let (suiteName, defaults) = makeIsolatedDefaults()
+        let store = makeConnectedStore(defaults: defaults)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let nowMs = Date().timeIntervalSince1970 * 1000.0
+
+        let rootRequirement = MulticaIssueContext(
+            issueId: "issue-pay-42",
+            identifier: "PAY-42",
+            title: "结算网关韧性与测试加固",
+            issueTree: nil
+        )
+
+        let settledPassWave = WorkWave(
+            id: "wave-qa-pass",
+            mode: .singleTurn,
+            title: "实现订单幂等重试与令牌桶限流",
+            summary: "",
+            decisionNote: nil,
+            userPrompt: "实现订单幂等重试与令牌桶限流，并补齐 18 项单元测试",
+            agentTypes: ["claude-code"],
+            orchestratorAgentType: nil,
+            startedAt: nowMs - 185_000,
+            endedAt: nowMs - 20_000,
+            isRunning: false,
+            runningWorkerCount: 0,
+            totalWorkerCount: 1,
+            health: .watch,
+            evidenceLevel: .verifiedPass,
+            actionCount: 11,
+            mutationCount: 4,
+            verifyPassCount: 2,
+            verifyFailCount: 0,
+            touchedFiles: [
+                "src/checkout/retry.ts",
+                "src/checkout/limiter.ts",
+                "tests/checkout.test.ts",
+                "package.json",
+            ],
+            inspectedFiles: [],
+            primarySessionId: "sess-qa-claude",
+            primaryTurnId: "turn-qa-1",
+            turnNumber: 14,
+            dominantPhase: .verifying,
+            microSteps: [],
+            cacheHit: true,
+            workers: [],
+            steeringGuidance: nil,
+            timeline: nil,
+            codeChanges: nil,
+            subagents: nil,
+            currentStepStartedAt: nil,
+            currentStepLabel: nil,
+            activeAlertBanner: nil,
+            liveProgressNote: nil,
+            planSteps: nil,
+            deliveryReceipt: DeliveryReceipt(
+                verdict: "verified_pass",
+                summary: "改 4 文件 · 18/18 单测通过",
+                mutatedSourceFiles: 4,
+                gitReconciled: true
+            ),
+            activeGuardrail: nil,
+            fileConflicts: nil,
+            handoffSummary: "已完成订单幂等重试与限流器改造，18/18 单测通过。",
+            policyViolations: nil,
+            historicalTrap: nil,
+            stopAttribution: nil,
+            multicaIssue: MulticaIssueContext(
+                issueId: "issue-pay-43",
+                identifier: "PAY-43",
+                title: "订单幂等重试与限流器单测"
+            ),
+            hasAiNarrative: false,
+            liveTelemetry: nil,
+            sessionHygiene: SessionHygieneReport(
+                sessionId: "sess-qa-claude",
+                level: "watch",
+                headline: "上下文 392K / 1M · 建议先 /compact 减负",
+                summary: "上下文 392K / 1M · 缓存命中 98.6%",
+                reasons: [
+                    SessionHygieneReason(
+                        code: .contextFillHigh,
+                        severity: "watch",
+                        label: "上下文水位偏高",
+                        detail: "缓存命中 98.6% · 压缩基线健康，/compact 后可回落至 ~45K"
+                    )
+                ],
+                compactionCount: 1,
+                contextFillRatio: 0.392,
+                postCompactionFloorRatio: 0.045,
+                postCompactionFloorTokens: 45_000,
+                sessionAgeHours: 1.4,
+                turnCount: 14,
+                latestContextTokens: 392_000,
+                contextWindowTokens: 1_000_000,
+                recentCacheHitRatio: 0.986
+            )
+        )
+
+        let settledUnverifiedWave = WorkWave(
+            id: "wave-qa-unverified",
+            mode: .singleTurn,
+            title: "迁移 Webhook 签名验签中间件至 HMAC-SHA256",
+            summary: "",
+            decisionNote: nil,
+            userPrompt: "迁移 Webhook 签名验签中间件至 HMAC-SHA256",
+            agentTypes: ["codex"],
+            orchestratorAgentType: nil,
+            startedAt: nowMs - 95_000,
+            endedAt: nowMs - 8_000,
+            isRunning: false,
+            runningWorkerCount: 0,
+            totalWorkerCount: 1,
+            health: .watch,
+            evidenceLevel: .unverifiedMutation,
+            actionCount: 5,
+            mutationCount: 2,
+            verifyPassCount: 0,
+            verifyFailCount: 0,
+            touchedFiles: [
+                "src/webhook/verify.ts",
+                "src/webhook/router.ts",
+            ],
+            inspectedFiles: [],
+            primarySessionId: "sess-qa-codex",
+            primaryTurnId: "turn-qa-2",
+            turnNumber: 4,
+            dominantPhase: .mutating,
+            microSteps: [],
+            cacheHit: nil,
+            workers: [],
+            steeringGuidance: nil,
+            timeline: nil,
+            codeChanges: nil,
+            subagents: nil,
+            currentStepStartedAt: nil,
+            currentStepLabel: nil,
+            activeAlertBanner: nil,
+            liveProgressNote: nil,
+            planSteps: nil,
+            deliveryReceipt: DeliveryReceipt(
+                verdict: "unverified_mutation",
+                summary: "改 2 文件 · 末次改动后未跑校验",
+                mutatedSourceFiles: 2,
+                followUpPrompt: "请补跑 npm run typecheck && npm test 验证 Webhook 验签改动",
+                gitReconciled: true
+            ),
+            activeGuardrail: nil,
+            fileConflicts: nil,
+            handoffSummary: nil,
+            policyViolations: nil,
+            historicalTrap: nil,
+            stopAttribution: nil,
+            multicaIssue: MulticaIssueContext(
+                issueId: "issue-pay-44",
+                identifier: "PAY-44",
+                title: "Webhook 签名验签中间件迁移"
+            ),
+            hasAiNarrative: false
+        )
+
+        let wsPayments = WorkspaceSummary(
+            id: "ws-payments",
+            projectName: "payments-api",
+            cwd: "/Users/dev/payments-api",
+            agentTypes: ["claude-code", "codex"],
+            primarySessionId: "sess-qa-claude",
+            isBusy: false,
+            activeWorkerCount: 0,
+            totalSessionCount: 2,
+            health: .watch,
+            lastActivityAt: nowMs,
+            headline: "改 4 文件 · 18/18 单测通过",
+            waves: [settledPassWave, settledUnverifiedWave],
+            multicaRequirement: rootRequirement
+        )
+
+        let wsInfra = WorkspaceSummary(
+            id: "ws-infra",
+            projectName: "infra-k8s",
+            cwd: "/Users/dev/infra-k8s",
+            agentTypes: ["codex"],
+            primarySessionId: "sess-infra-idle",
+            isBusy: false,
+            activeWorkerCount: 0,
+            totalSessionCount: 1,
+            health: .healthy,
+            lastActivityAt: nowMs - 300_000,
+            headline: "HPA 阈值巡检完成",
+            waves: []
+        )
+
+        store.applySnapshot(sessions: [], workspaces: [wsPayments, wsInfra])
+        store.selectWorkspace("ws-payments")
+
+        let metrics = NotchMetrics(
+            screenFrame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            hasNotch: false,
+            notchWidth: 180,
+            notchHeight: 28,
+            collapsedSize: CGSize(width: 240, height: 28),
+            expandedSize: CGSize(width: 620, height: 450)
+        )
+
+        let view = notchPresentationStage(width: 620, height: 450) {
+            ExpandedDrawerView(store: store, metrics: metrics, onCollapse: {})
+                .environment(store)
+        }
+
+        try renderToPng(
+            view,
+            size: CGSize(width: 620 + 56, height: 450 + 28),
+            to: outputURL(filename: "notch-qa-and-hygiene.png")
+        )
+    }
+
+    // MARK: - 3. settings-rules-workbench.png
+
+    private func generateSettingsRulesWorkbench() throws {
+        let (suiteName, defaults) = makeIsolatedDefaults()
+        let store = makeConnectedStore(defaults: defaults)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let preset0 = BalancedGuardrailPack.rules[0]
+        let preset1 = BalancedGuardrailPack.rules[1]
+
+        let agentSources: [AgentSourceStatus] = [
+            AgentSourceStatus(
+                id: ManagedAgentSourceId.claudeCode.rawValue,
+                monitoringEnabled: true,
+                detectedOnDisk: true,
+                activeSessionCount: 2,
+                hookSupported: true,
+                hookInstalled: true,
+                hookConfigPath: "~/.claude/settings.json",
+                harnessPackSupported: true,
+                harnessPackInstalled: true,
+                harnessPackPath: "~/.claude/CLAUDE.md"
+            ),
+            AgentSourceStatus(
+                id: ManagedAgentSourceId.codex.rawValue,
+                monitoringEnabled: true,
+                detectedOnDisk: true,
+                activeSessionCount: 1,
+                hookSupported: true,
+                hookInstalled: true,
+                hookConfigPath: "~/.codex/hooks.json",
+                harnessPackSupported: true,
+                harnessPackInstalled: true,
+                harnessPackPath: "~/.codex/AGENTS.md"
+            ),
+            AgentSourceStatus(
+                id: ManagedAgentSourceId.antigravity.rawValue,
+                monitoringEnabled: true,
+                detectedOnDisk: true,
+                activeSessionCount: 1,
+                hookSupported: true,
+                hookInstalled: true,
+                hookConfigPath: "~/.gemini/antigravity/settings.json"
+            ),
+            AgentSourceStatus(
+                id: ManagedAgentSourceId.pi.rawValue,
+                monitoringEnabled: true,
+                detectedOnDisk: true,
+                activeSessionCount: 0,
+                hookSupported: true,
+                hookInstalled: true,
+                hookConfigPath: "~/.pi/agent/extensions"
+            ),
+            AgentSourceStatus(
+                id: ManagedAgentSourceId.copilot.rawValue,
+                monitoringEnabled: true,
+                detectedOnDisk: true,
+                activeSessionCount: 0,
+                hookSupported: true,
+                hookInstalled: true,
+                hookConfigPath: "~/.copilot/hooks.json"
+            ),
+        ]
+
+        let auditSnapshot = ApprovalAuditSnapshot(
+            records: [
+                ApprovalAuditRecord(
+                    id: "aud-1",
+                    ts: 1_765_087_900_000,
+                    agentType: "claude-code",
+                    projectName: "payments-api",
+                    cwd: "/Users/dev/payments-api",
+                    toolName: "Bash",
+                    command: "git push origin feature/checkout-v2:master",
+                    headline: "非主干分支直接合入 master 需审批",
+                    riskLevel: .high,
+                    outcome: .policyConfirm,
+                    matchedPattern: preset1.pattern,
+                    ruleId: preset1.id
+                ),
+                ApprovalAuditRecord(
+                    id: "aud-2",
+                    ts: 1_765_087_500_000,
+                    agentType: "codex",
+                    projectName: "infra-k8s",
+                    cwd: "/Users/dev/infra-k8s",
+                    toolName: "Bash",
+                    command: "git push --force origin staging",
+                    headline: "强推远端分支被拦截",
+                    riskLevel: .high,
+                    outcome: .policyBlock,
+                    matchedPattern: preset0.pattern,
+                    ruleId: preset0.id
+                ),
+            ],
+            activeRules: [],
+            persistedRules: [
+                PersistedCommandGuardSummary(
+                    id: preset0.id,
+                    scope: .global,
+                    filePath: "/Users/dev/.agentpulse/rules.json",
+                    pattern: preset0.pattern,
+                    action: preset0.action,
+                    reason: preset0.reason,
+                    enabled: true,
+                    hitCount: 3
+                ),
+                PersistedCommandGuardSummary(
+                    id: preset1.id,
+                    scope: .global,
+                    filePath: "/Users/dev/.agentpulse/rules.json",
+                    pattern: preset1.pattern,
+                    action: preset1.action,
+                    reason: preset1.reason,
+                    enabled: true,
+                    hitCount: 5
+                ),
+                PersistedCommandGuardSummary(
+                    id: "no-git-commit-push",
+                    scope: .repo,
+                    filePath: "/Users/dev/payments-api/.agentpulse/rules.json",
+                    projectName: "payments-api",
+                    cwd: "/Users/dev/payments-api",
+                    pattern: #"\bgit\s+(?:commit|push)\b"#,
+                    action: "confirm",
+                    reason: "仓库红线：严禁擅自 git commit / push，必须经人工确认",
+                    enabled: true,
+                    hitCount: 2
+                ),
+                PersistedCommandGuardSummary(
+                    id: "guard-disk-mkfs-dd",
+                    scope: .repo,
+                    filePath: "/Users/dev/infra-k8s/.agentpulse/rules.json",
+                    projectName: "infra-k8s",
+                    cwd: "/Users/dev/infra-k8s",
+                    pattern: #"\b(?:mkfs|dd\s+if=|wipefs)\b"#,
+                    action: "deny",
+                    reason: "禁止执行裸盘格式化或块设备覆写命令",
+                    enabled: true,
+                    hitCount: 1
+                ),
+            ],
+            globalPolicyPath: "/Users/dev/.agentpulse/rules.json",
+            ts: 1_765_087_900_000
+        )
+
+        store.applySnapshot(
+            sessions: [],
+            workspaces: [],
+            agentSources: agentSources,
+            approvalAudit: auditSnapshot
+        )
+
+        let view = settingsPresentationStage(width: 940, height: 805) {
+            SettingsView(
+                store: store,
+                accessibilityMonitor: AccessibilityTrustMonitor(),
+                loginItemModel: LoginItemStatusModel(),
+                initialTab: .rulesAndAudit
+            )
+        }
+
+        try renderToPng(
+            view,
+            size: CGSize(width: 940 + 40, height: 805 + 40),
+            to: outputURL(filename: "settings-rules-workbench.png")
+        )
+    }
+
+    // MARK: - 4. settings-cost-audit.png
+
+    private func generateSettingsCostAudit() throws {
+        let (suiteName, defaults) = makeIsolatedDefaults()
+        let store = makeConnectedStore(defaults: defaults)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let nowMs = Date().timeIntervalSince1970 * 1000.0
+        let costSnapshot = CostAuditSnapshot(
+            status: .ready,
+            days: 7,
+            updatedAt: nowMs,
+            totals: CostAuditTotals(
+                taskCount: 24,
+                sessionCount: 9,
+                subagentCallCount: 11,
+                burnInput: 360_000,
+                burnOutput: 84_000,
+                cacheRead: 8_460_000,
+                cacheWrite: 180_000,
+                subagentBurnTokens: 118_000,
+                estimatedWastedBurnTokens: 74_200,
+                wasteRatio: 0.167,
+                costUsd: 6.84
+            ),
+            byAgent: [
+                CostAuditAgentRow(
+                    agent: "claude-code",
+                    taskCount: 13,
+                    subagentCallCount: 7,
+                    burnInput: 215_000,
+                    burnOutput: 51_000,
+                    cacheRead: 5_420_000,
+                    cacheWrite: 112_000,
+                    estimatedWastedBurnTokens: 42_600
+                ),
+                CostAuditAgentRow(
+                    agent: "codex",
+                    taskCount: 7,
+                    subagentCallCount: 3,
+                    burnInput: 96_000,
+                    burnOutput: 22_000,
+                    cacheRead: 2_110_000,
+                    cacheWrite: 44_000,
+                    estimatedWastedBurnTokens: 21_400
+                ),
+                CostAuditAgentRow(
+                    agent: "antigravity",
+                    taskCount: 4,
+                    subagentCallCount: 1,
+                    burnInput: 49_000,
+                    burnOutput: 11_000,
+                    cacheRead: 930_000,
+                    cacheWrite: 24_000,
+                    estimatedWastedBurnTokens: 10_200
+                ),
+            ],
+            behaviorInsights: [
+                BehaviorInsightCard(
+                    id: "insight-snowball-1",
+                    kind: "large_output_snowball",
+                    severity: "high",
+                    title: "大输出滚雪球放大",
+                    evidence: "3 个任务单轮读入超 80 KB 测试日志，典型工具：Bash / read_file",
+                    suggestion: "开启大输出裁剪与分段读取策略，避免整份日志直接进入后续全量缓存。",
+                    affectedTaskCount: 3,
+                    estimatedSaveableBurnTokens: 48_500,
+                    actionKind: "enable_playbook",
+                    recommendedPlaybookId: "output-budget-trim",
+                    sampleTaskIds: ["task-payments-1"]
+                ),
+            ],
+            topTasks: [
+                TaskCostUnit(
+                    taskId: "task-payments-1",
+                    sessionId: "sess-p1",
+                    agent: "claude-code",
+                    projectKey: "/Users/dev/payments-api",
+                    intentTitle: "实现订单幂等重试与限流单元测试",
+                    startedAt: nowMs - 480_000,
+                    endedAt: nowMs - 180_000,
+                    durationMs: 300_000,
+                    scale: "M",
+                    mutatedFiles: ["src/checkout/retry.ts", "src/checkout/limiter.ts", "tests/checkout.test.ts"],
+                    verifiedPass: true,
+                    turnCount: 14,
+                    mainBurnInput: 108_000,
+                    mainBurnOutput: 24_500,
+                    mainCacheRead: 2_980_000,
+                    mainCacheWrite: 58_000,
+                    totalBurnInput: 142_000,
+                    totalBurnOutput: 31_200,
+                    totalCacheRead: 3_620_000,
+                    totalCacheWrite: 74_000,
+                    costUsd: 2.94,
+                    subagents: [
+                        TaskSubagentNode(
+                            id: "sub-p1",
+                            sourceKind: "subagent",
+                            agent: "claude-code",
+                            model: "claude-sonnet-4-5",
+                            turns: 4,
+                            burnInput: 34_000,
+                            burnOutput: 6_700,
+                            cacheRead: 640_000,
+                            cacheWrite: 16_000,
+                            costUsd: 0.62,
+                            exitCode: 0,
+                            failed: false,
+                            duplicateReadFiles: ["src/checkout/retry.ts"],
+                            startedAt: nowMs - 390_000,
+                            durationMs: 52_000
+                        ),
+                    ],
+                    subagentBurnTokens: 40_700,
+                    failedSubagentCount: 0,
+                    duplicateReadCount: 1,
+                    estimatedWastedBurnTokens: 32_400,
+                    wasteRatio: 0.187,
+                    findings: [
+                        CostWasteFinding(
+                            kind: "large_output_snowball",
+                            severity: "high",
+                            title: "单轮大输出引发缓存放大",
+                            summary: "第 5 轮测试全量输出 92 KB，导致后续 6 轮缓存重放显著膨胀。",
+                            wastedBurnTokens: 32_400,
+                            amplifiedCacheTokens: 840_000,
+                            evidenceTurnSeqs: [5, 6, 7],
+                            highlightTool: "Bash",
+                            highlightTarget: "tests/checkout.test.ts",
+                            actionKind: "enable_playbook",
+                            recommendedPlaybookId: "output-budget-trim",
+                            habitTip: "测试命令附带 --reporter=dot 或只输出失败用例摘要。"
+                        ),
+                    ]
+                ),
+                TaskCostUnit(
+                    taskId: "task-infra-2",
+                    sessionId: "sess-i2",
+                    agent: "codex",
+                    projectKey: "/Users/dev/infra-k8s",
+                    intentTitle: "排查生产集群 HPA 指标延迟与副本震荡",
+                    startedAt: nowMs - 960_000,
+                    endedAt: nowMs - 720_000,
+                    durationMs: 240_000,
+                    scale: "M",
+                    mutatedFiles: ["k8s/prod/hpa.yaml", "helm/values-prod.yaml"],
+                    verifiedPass: true,
+                    turnCount: 9,
+                    mainBurnInput: 76_000,
+                    mainBurnOutput: 18_400,
+                    mainCacheRead: 1_840_000,
+                    mainCacheWrite: 38_000,
+                    totalBurnInput: 96_000,
+                    totalBurnOutput: 22_000,
+                    totalCacheRead: 2_110_000,
+                    totalCacheWrite: 44_000,
+                    costUsd: 1.85,
+                    subagents: [],
+                    subagentBurnTokens: 0,
+                    failedSubagentCount: 0,
+                    duplicateReadCount: 2,
+                    estimatedWastedBurnTokens: 21_400,
+                    wasteRatio: 0.181
+                ),
+                TaskCostUnit(
+                    taskId: "task-web-3",
+                    sessionId: "sess-w3",
+                    agent: "antigravity",
+                    projectKey: "/Users/dev/web-console",
+                    intentTitle: "重构结账页状态管理与无障碍键盘导航",
+                    startedAt: nowMs - 1_500_000,
+                    endedAt: nowMs - 1_310_000,
+                    durationMs: 190_000,
+                    scale: "S",
+                    mutatedFiles: ["src/pages/Checkout.tsx", "src/hooks/useFocusTrap.ts"],
+                    verifiedPass: true,
+                    turnCount: 7,
+                    mainBurnInput: 49_000,
+                    mainBurnOutput: 11_000,
+                    mainCacheRead: 930_000,
+                    mainCacheWrite: 24_000,
+                    totalBurnInput: 49_000,
+                    totalBurnOutput: 11_000,
+                    totalCacheRead: 930_000,
+                    totalCacheWrite: 24_000,
+                    costUsd: 0.92,
+                    subagents: [],
+                    subagentBurnTokens: 0,
+                    failedSubagentCount: 0,
+                    duplicateReadCount: 0,
+                    estimatedWastedBurnTokens: 10_200,
+                    wasteRatio: 0.170
+                ),
+            ]
+        )
+
+        store.handle(.costAuditSnapshot(costSnapshot))
+
+        let view = settingsPresentationStage(width: 940, height: 865) {
+            SettingsView(
+                store: store,
+                accessibilityMonitor: AccessibilityTrustMonitor(),
+                loginItemModel: LoginItemStatusModel(),
+                initialTab: .costAudit
+            )
+        }
+
+        try renderToPng(
+            view,
+            size: CGSize(width: 940 + 40, height: 865 + 40),
+            to: outputURL(filename: "settings-cost-audit.png")
+        )
+    }
+}
