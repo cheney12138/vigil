@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 
-import { isBenignPluginPreToolHookBlock } from '../../src/domain/anomaly-engine.js';
+import {
+  isBenignPluginPreToolHookBlock,
+  isBenignUpstreamRetryError,
+} from '../../src/domain/anomaly-engine.js';
 import { AnomalyEngine, EpisodeProjector } from '../../src/domain/index.js';
 import type { ActionCategory, Episode, FactEvent } from '../../src/domain/index.js';
 
@@ -310,5 +313,72 @@ describe('AnomalyEngine error_loop plugin hook & non-shell reset behavior', () =
     const seqCmdAlert = seqCmdRes.alerts.find((candidate) => candidate.code === 'error_loop');
     expect(seqCmdAlert).toBeDefined();
     expect(seqCmdAlert?.metricValue).toBe(3);
+  });
+});
+
+describe('isBenignUpstreamRetryError & upstream retry exemption', () => {
+  it('recognizes transient upstream 503/429 capacity retry errors while rejecting code errors', () => {
+    expect(isBenignUpstreamRetryError('API error (attempt 1): HTTP 503')).toBe(true);
+    expect(isBenignUpstreamRetryError('No capacity available for model gemini-2.5-pro')).toBe(true);
+    expect(isBenignUpstreamRetryError('status 503 Service Unavailable')).toBe(true);
+    expect(isBenignUpstreamRetryError('overloaded_error: please retry')).toBe(true);
+    expect(isBenignUpstreamRetryError('HTTP 429 Too Many Requests: rate limit exceeded')).toBe(true);
+
+    expect(isBenignUpstreamRetryError(undefined)).toBe(false);
+    expect(isBenignUpstreamRetryError('')).toBe(false);
+    expect(
+      isBenignUpstreamRetryError('src/a.ts(12,4): error TS2304: Cannot find name Foo.'),
+    ).toBe(false);
+    expect(isBenignUpstreamRetryError('AssertionError: expected 1 to equal 2')).toBe(false);
+  });
+
+  it('does not trigger error_loop on repeated upstream 503/capacity/429 retry failures', () => {
+    const retries = [
+      'API error (attempt 1): HTTP 503 Service Unavailable',
+      'API error (attempt 2): No capacity available',
+      'API error (attempt 3): HTTP 429 rate limited',
+    ];
+    const b = new SessionBuilder().prompt('call llm subagent');
+    for (const err of retries) {
+      b.action(
+        {
+          tool: 'invoke_subagent',
+          category: 'other',
+          errorSummary: err,
+        },
+        true,
+      );
+    }
+
+    const result = evaluateErrorLoops(b.facts, 'call llm subagent');
+    expect(result.alerts.filter((alert) => alert.code === 'error_loop')).toEqual([]);
+  });
+
+  it('still triggers error_loop on genuine compile/test errors even after upstream retries', () => {
+    const b = new SessionBuilder().prompt('fix tests');
+    b.action(
+      {
+        tool: 'invoke_subagent',
+        category: 'other',
+        errorSummary: 'API error (attempt 1): HTTP 503',
+      },
+      true,
+    );
+    for (let index = 0; index < 3; index += 1) {
+      b.action(
+        {
+          tool: 'bash',
+          category: 'verify',
+          command: 'npm run typecheck',
+          errorSummary: 'src/index.ts(10,5): error TS2322: Type string is not assignable to number.',
+        },
+        true,
+      );
+    }
+
+    const result = evaluateErrorLoops(b.facts, 'fix tests');
+    const alert = result.alerts.find((candidate) => candidate.code === 'error_loop');
+    expect(alert).toBeDefined();
+    expect(alert?.metricValue).toBe(3);
   });
 });

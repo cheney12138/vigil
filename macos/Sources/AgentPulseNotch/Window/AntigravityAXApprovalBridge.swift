@@ -23,6 +23,9 @@ final class AntigravityAXApprovalBridge {
         let headline: String
         let codePreview: String?
         let radioTitles: [String]
+        let radioButtons: [AXUIElement]
+        let submitButton: AXUIElement?
+        let skipButton: AXUIElement?
         let webAreaURLs: [String]
     }
 
@@ -62,6 +65,12 @@ final class AntigravityAXApprovalBridge {
         let projectName: String
         let cwd: String
         let agentType: String
+        let headline: String
+        let radioTitles: [String]
+        let hasMountedAxCard: Bool
+        let radioButtons: [AXElementBox]
+        let submitButton: AXElementBox?
+        let skipButton: AXElementBox?
     }
 
     private nonisolated static let pollIntervalNs: UInt64 = 1_200_000_000
@@ -100,6 +109,18 @@ final class AntigravityAXApprovalBridge {
         let webAreaURLs: [String]
     }
 
+    enum NativeAxDirectClickOutcome: Equatable, Sendable {
+        case succeeded
+        case cardAlreadyGone
+        case fellBackToHostWindow
+    }
+
+    private struct DirectClickResult: Sendable {
+        let outcome: NativeAxDirectClickOutcome
+        let reason: String
+        let diagnostics: [String: String]
+    }
+
     private var hasMountedPhysicalApprovalCard = false
     internal var backgroundSynthesisDwellSeconds: TimeInterval = 2.5
     var skipLiveAXTreeScanForTesting = false
@@ -110,6 +131,9 @@ final class AntigravityAXApprovalBridge {
     var onAsyncScanSuspensionForTesting: (@MainActor () async -> Void)?
     var retryFirstBackoffOverrideForTesting: TimeInterval?
     var backgroundRetrySwitchHandlerForTesting: (@MainActor (String) -> Bool)?
+    var mockDirectClickExecutorForTesting: (@MainActor (NativeAxApprovalChoice, String, Int?) async -> NativeAxDirectClickOutcome)?
+    var mockFallbackPanelActivatedRequestIdsForTesting: [String] = []
+    var directClickVerifyDelayNsForTesting: UInt64?
     nonisolated(unsafe) private var workspaceActivationObserver: NSObjectProtocol?
 
     init(store: PulseStore) {
@@ -271,15 +295,17 @@ final class AntigravityAXApprovalBridge {
     /// 经 dwell 防抖后推送 `.openHostOnly` 提醒，避免切到其他面板时漏掉真实外部权限弹窗。
     nonisolated static let enableExplicitApprovalUnmountedReminder = true
 
-    /// 方式 A（前台免打扰）：仅当 Antigravity 不在前台时才在灵动岛推送已挂载的原生审批提醒。
+    /// 取消前台免打扰退让：无论 Antigravity 是否在前台，只要宿主挂载了原生审批卡，
+    /// 均在灵动岛镜像展示以便用户随时通过卡片或全局快捷键静默放行/拒绝。
     nonisolated static func shouldPresentMountedHostCard(isAntigravityFrontmost: Bool) -> Bool {
-        !isAntigravityFrontmost
+        _ = isAntigravityFrontmost
+        return true
     }
 
-    /// 方式 A（统一收敛）：Antigravity 原生审批统一收敛为 `.openHostOnly`（「去原窗口确认」），
-    /// 不再在非激活 Electron 窗口上模拟点击易失效的代理按钮。
-    nonisolated static func resolvedNativePresentationMode() -> InteractionPresentationMode {
-        .openHostOnly
+    /// 双模式呈现策略：已挂载物理 AX 卡使用 `.hostPermission`（支持后台静默 AXPress + 200ms 校验 + 失败自动回退），
+    /// 未挂载的后台 Tab 提醒保持 `.openHostOnly`（因 Electron 会卸载非激活 Tab 的 DOM）。
+    nonisolated static func resolvedNativePresentationMode(hasMountedAxCard: Bool = true) -> InteractionPresentationMode {
+        hasMountedAxCard ? .hostPermission : .openHostOnly
     }
 
     // MARK: - 扫描与交互同步
@@ -337,6 +363,9 @@ final class AntigravityAXApprovalBridge {
                     headline: card.headline,
                     codePreview: card.codePreview,
                     radioTitles: card.radioTitles,
+                    radioButtons: [],
+                    submitButton: nil,
+                    skipButton: nil,
                     webAreaURLs: card.webAreaURLs
                 )
             }
@@ -436,7 +465,13 @@ final class AntigravityAXApprovalBridge {
                 sessionIds: sessionIds,
                 projectName: resolvedProjectName,
                 cwd: resolvedCwd,
-                agentType: "antigravity"
+                agentType: "antigravity",
+                headline: card.headline,
+                radioTitles: radioTitles,
+                hasMountedAxCard: true,
+                radioButtons: card.radioButtons.map(AXElementBox.init),
+                submitButton: card.submitButton.map(AXElementBox.init),
+                skipButton: card.skipButton.map(AXElementBox.init)
             )
 
             activeRequests.append(
@@ -467,7 +502,7 @@ final class AntigravityAXApprovalBridge {
                     ),
                     origin: .hostNativePrompt,
                     transport: .axMirror,
-                    presentationMode: Self.resolvedNativePresentationMode()
+                    presentationMode: Self.resolvedNativePresentationMode(hasMountedAxCard: true)
                 )
             )
         }
@@ -589,7 +624,13 @@ final class AntigravityAXApprovalBridge {
                     sessionIds: sessionIds,
                     projectName: resolvedProjectName,
                     cwd: resolvedCwd,
-                    agentType: "antigravity"
+                    agentType: "antigravity",
+                    headline: headline,
+                    radioTitles: [],
+                    hasMountedAxCard: false,
+                    radioButtons: [],
+                    submitButton: nil,
+                    skipButton: nil
                 )
 
                 activeRequests.append(
@@ -620,7 +661,7 @@ final class AntigravityAXApprovalBridge {
                         ),
                         origin: .hostNativePrompt,
                         transport: .backgroundHint,
-                        presentationMode: Self.resolvedNativePresentationMode()
+                        presentationMode: Self.resolvedNativePresentationMode(hasMountedAxCard: false)
                     )
                 )
             }
@@ -645,7 +686,8 @@ final class AntigravityAXApprovalBridge {
         )
         store.syncNativeAxInteractions(
             activeRequests,
-            suppressedByForeground: antigravityFrontmost && activeRequests.isEmpty
+            suppressedByForeground: !Self.shouldPresentMountedHostCard(isAntigravityFrontmost: antigravityFrontmost)
+                && activeRequests.isEmpty
         )
 
         await processAutoRetries(
@@ -1319,11 +1361,238 @@ final class AntigravityAXApprovalBridge {
         guard let handle = liveHandles[requestId] else {
             return
         }
-        // Way A（.openHostOnly）：Antigravity 原生审批统一路由至「去原窗口确认」，
-        // 不再在后台对 Electron AXRadioButton 执行临时切页或模拟点击。
-        _ = choice
-        recordOpenHostCooldown(for: requestId)
-        activateFallbackPanel(for: handle)
+        if choice == .openPanel || !handle.hasMountedAxCard {
+            recordOpenHostCooldown(for: requestId)
+            store?.showToast("已交回原窗口处理")
+            activateFallbackPanel(for: handle, requestId: requestId)
+            return
+        }
+
+        let targetRadioIndex = Self.selectRadioIndex(for: choice, in: handle.radioTitles)
+        recordOpenHostCooldown(for: requestId, ttl: 4.0)
+
+        let result: DirectClickResult
+        if let mockExecutor = mockDirectClickExecutorForTesting {
+            let mockOutcome = await mockExecutor(choice, requestId, targetRadioIndex)
+            result = DirectClickResult(outcome: mockOutcome, reason: "mock", diagnostics: [:])
+        } else {
+            result = await performSilentBackgroundApprovalClick(
+                handle: handle,
+                choice: choice,
+                targetRadioIndex: targetRadioIndex
+            )
+        }
+
+        var traceData: [String: String] = result.diagnostics
+        traceData["choice"] = choice.rawValue
+        traceData["reason"] = result.reason
+
+        switch result.outcome {
+        case .succeeded:
+            traceData["outcome"] = "succeeded"
+            AppTraceRecorder.shared.record("native_ax_direct_click", data: traceData)
+            let toastText: String
+            switch choice {
+            case .allowOnce:
+                toastText = "已静默放行 ✓"
+            case .allowAlways:
+                toastText = "已设为始终允许 ✓"
+            case .deny:
+                toastText = "已静默拒绝 ✓"
+            case .openPanel:
+                toastText = "已交回原窗口处理"
+            }
+            store?.showToast(toastText)
+            triggerImmediateScan()
+
+        case .cardAlreadyGone:
+            traceData["outcome"] = "already_gone"
+            AppTraceRecorder.shared.record("native_ax_direct_click", data: traceData)
+            store?.showToast("原确认卡已处理 ✓")
+            triggerImmediateScan()
+
+        case .fellBackToHostWindow:
+            traceData["outcome"] = "fallback_open_host"
+            AppTraceRecorder.shared.record("native_ax_direct_click", data: traceData)
+            recordOpenHostCooldown(for: requestId)
+            store?.showToast("后台点击未生效，已切回原窗口确认")
+            activateFallbackPanel(for: handle, requestId: requestId)
+        }
+    }
+
+    private func performSilentBackgroundApprovalClick(
+        handle: LiveApprovalHandle,
+        choice: NativeAxApprovalChoice,
+        targetRadioIndex: Int?
+    ) async -> DirectClickResult {
+        let startNs = DispatchTime.now().uptimeNanoseconds
+        let isFrontmost = mockAntigravityFrontmostForTesting ?? isAntigravityFrontmost()
+        let isAccessibilityTrusted = skipLiveAXTreeScanForTesting
+            ? (mockAccessibilityTrustedForTesting ?? true)
+            : AXIsProcessTrusted()
+
+        func makeResult(
+            _ outcome: NativeAxDirectClickOutcome,
+            reason: String,
+            extra: [String: String] = [:]
+        ) -> DirectClickResult {
+            let elapsedMs = Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000)
+            var diag = extra
+            diag["frontmost"] = isFrontmost ? "true" : "false"
+            diag["targetRadioIdx"] = targetRadioIndex.map(String.init) ?? "nil"
+            diag["cachedRadioCount"] = String(handle.radioTitles.count)
+            diag["elapsedMs"] = String(elapsedMs)
+            return DirectClickResult(outcome: outcome, reason: reason, diagnostics: diag)
+        }
+
+        guard isAccessibilityTrusted else {
+            return makeResult(.fellBackToHostWindow, reason: "ax_untrusted")
+        }
+        guard let pid = resolveRunningAntigravityApp()?.processIdentifier else {
+            return makeResult(.fellBackToHostWindow, reason: "no_app_pid")
+        }
+
+        let expectedHeadline = handle.headline
+        let expectedRadioTitles = handle.radioTitles
+        let verifyDelayNs = directClickVerifyDelayNsForTesting ?? 450_000_000
+        let retryVerifyUs: useconds_t = directClickVerifyDelayNsForTesting != nil
+            ? useconds_t(min(verifyDelayNs / 1_000, UInt64(UInt32.max)))
+            : 450_000
+
+        let rawOutcome: (NativeAxDirectClickOutcome, String, [String: String]) = await runOnAXQueue {
+            let appElem = AXUIElementCreateApplication(pid)
+            let initialScan = Self.scanAntigravityCards(appElem: appElem)
+            var diag: [String: String] = [
+                "mountedTabsCount": String(initialScan.mountedConversationIds.count),
+                "scannedCardCount": String(initialScan.approvalCards.count)
+            ]
+            guard let freshCard = Self.findMatchingApprovalCard(
+                in: initialScan.approvalCards,
+                headline: expectedHeadline,
+                radioTitles: expectedRadioTitles
+            ) else {
+                return (.cardAlreadyGone, "already_gone", diag)
+            }
+
+            let freshRadioIdx = Self.selectRadioIndex(for: choice, in: freshCard.radioTitles) ?? targetRadioIndex
+            diag["freshRadioCount"] = String(freshCard.radioButtons.count)
+            diag["freshRadioIdx"] = freshRadioIdx.map(String.init) ?? "nil"
+            diag["hasSkipBtn"] = freshCard.skipButton != nil ? "true" : "false"
+            diag["hasSubmitBtn"] = freshCard.submitButton != nil ? "true" : "false"
+
+            if let idx = freshRadioIdx, freshCard.radioButtons.indices.contains(idx) {
+                let radio = freshCard.radioButtons[idx]
+                let valBefore = Self.axIntAttribute(radio, kAXValueAttribute as CFString)
+                diag["radioValBefore"] = valBefore.map(String.init) ?? "nil"
+
+                if valBefore != 1 {
+                    let pressErr1 = AXUIElementPerformAction(radio, kAXPressAction as CFString)
+                    diag["radioPressErr1"] = String(pressErr1.rawValue)
+                    usleep(140_000)
+
+                    if Self.axIntAttribute(radio, kAXValueAttribute as CFString) != 1 {
+                        // 子元素 AXFocused 不会调用 NSRunningApplication.activate() 抢窗口焦点
+                        _ = AXUIElementSetAttributeValue(radio, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                        _ = AXUIElementSetAttributeValue(radio, kAXValueAttribute as CFString, kCFBooleanTrue)
+                        let pressErr2 = AXUIElementPerformAction(radio, kAXPressAction as CFString)
+                        diag["radioPressErr2"] = String(pressErr2.rawValue)
+                        usleep(160_000)
+                    }
+                }
+                let valAfter = Self.axIntAttribute(radio, kAXValueAttribute as CFString)
+                diag["radioValAfter"] = valAfter.map(String.init) ?? "nil"
+
+                if valAfter != 1 {
+                    // 安全防线：
+                    // - 拒绝时绝不在未确认选中 No 的情况下盲按 Submit（防止把默认选中的 Allow 误放行）
+                    // - 始终允许时若未能选中目标单选框，也不应退回提交默认项
+                    // - 允许本次时若明确读到 0（未选中），同样回退到原窗口避免错点
+                    if choice == .deny {
+                        if let skipButton = freshCard.skipButton {
+                            let skipErr = AXUIElementPerformAction(skipButton, kAXPressAction as CFString)
+                            diag["skipPressErr"] = String(skipErr.rawValue)
+                            let verifyUs = useconds_t(min(verifyDelayNs / 1_000, UInt64(UInt32.max)))
+                            if verifyUs > 0 { usleep(verifyUs) }
+                            let cardsAfterSkip = Self.scanAntigravityCards(appElem: appElem).approvalCards
+                            if Self.findMatchingApprovalCard(
+                                in: cardsAfterSkip,
+                                headline: expectedHeadline,
+                                radioTitles: expectedRadioTitles
+                            ) == nil {
+                                return (.succeeded, "ok_via_skip", diag)
+                            }
+                        }
+                        return (.fellBackToHostWindow, "radio_not_selected", diag)
+                    }
+                    if choice == .allowAlways || valAfter == 0 {
+                        return (.fellBackToHostWindow, "radio_not_selected", diag)
+                    }
+                }
+            } else if choice == .allowAlways {
+                return (.fellBackToHostWindow, "radio_not_found_allow_always", diag)
+            } else if choice == .deny, freshCard.skipButton == nil {
+                // 拒绝操作既没匹配到拒绝单选项也没有 Skip 按钮，绝不盲按 Submit！
+                return (.fellBackToHostWindow, "radio_not_found_deny", diag)
+            }
+
+            let actionButton: AXUIElement?
+            if choice == .deny && freshRadioIdx == nil, let skipButton = freshCard.skipButton {
+                actionButton = skipButton
+            } else {
+                actionButton = freshCard.submitButton
+            }
+            guard let actionBtn = actionButton else {
+                return (.fellBackToHostWindow, "no_action_button", diag)
+            }
+
+            let submitErr1 = AXUIElementPerformAction(actionBtn, kAXPressAction as CFString)
+            diag["submitPressErr1"] = String(submitErr1.rawValue)
+
+            let verifyUs = useconds_t(min(verifyDelayNs / 1_000, UInt64(UInt32.max)))
+            if verifyUs > 0 {
+                usleep(verifyUs)
+            }
+            let cardsAfterFirstPress = Self.scanAntigravityCards(appElem: appElem).approvalCards
+            if Self.findMatchingApprovalCard(
+                in: cardsAfterFirstPress,
+                headline: expectedHeadline,
+                radioTitles: expectedRadioTitles
+            ) == nil {
+                return (.succeeded, "ok_first_press", diag)
+            }
+
+            _ = AXUIElementSetAttributeValue(actionBtn, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            let submitErr2 = AXUIElementPerformAction(actionBtn, kAXPressAction as CFString)
+            diag["submitPressErr2"] = String(submitErr2.rawValue)
+            if retryVerifyUs > 0 {
+                usleep(retryVerifyUs)
+            }
+            let cardsAfterSecondPress = Self.scanAntigravityCards(appElem: appElem).approvalCards
+            if Self.findMatchingApprovalCard(
+                in: cardsAfterSecondPress,
+                headline: expectedHeadline,
+                radioTitles: expectedRadioTitles
+            ) == nil {
+                return (.succeeded, "ok_second_press", diag)
+            }
+            return (.fellBackToHostWindow, "still_present_after_retry", diag)
+        }
+
+        return makeResult(rawOutcome.0, reason: rawOutcome.1, extra: rawOutcome.2)
+    }
+
+    private nonisolated static func findMatchingApprovalCard(
+        in cards: [ExtractedApprovalCard],
+        headline: String,
+        radioTitles: [String]
+    ) -> ExtractedApprovalCard? {
+        if let exact = cards.first(where: { $0.headline == headline && $0.radioTitles == radioTitles }) {
+            return exact
+        }
+        if cards.count == 1, cards[0].headline == headline {
+            return cards[0]
+        }
+        return nil
     }
 
     nonisolated static func shouldDismissStaleSynthesizedCard(
@@ -1334,7 +1603,8 @@ final class AntigravityAXApprovalBridge {
         resolvedExternally || (wasBackgroundSynthesized && targetConversationMounted)
     }
 
-    private func activateFallbackPanel(for handle: LiveApprovalHandle) {
+    private func activateFallbackPanel(for handle: LiveApprovalHandle, requestId: String) {
+        mockFallbackPanelActivatedRequestIdsForTesting.append(requestId)
         store?.activateSessionPanel(
             sessionIds: handle.sessionIds,
             projectName: handle.projectName,
@@ -1352,7 +1622,9 @@ final class AntigravityAXApprovalBridge {
             return nil
         case .allowOnce:
             if let exact = titles.firstIndex(where: {
-                $0.hasPrefix("1 ") || $0.localizedCaseInsensitiveContains("allow this time")
+                $0.hasPrefix("1 ")
+                    || $0.localizedCaseInsensitiveContains("allow this time")
+                    || $0.localizedCaseInsensitiveContains("allow once")
             }) {
                 return exact
             }
@@ -1366,8 +1638,27 @@ final class AntigravityAXApprovalBridge {
             }
             return alwaysIndices.last
         case .deny:
-            return titles.firstIndex(where: {
-                $0.hasPrefix("4 ") || $0.localizedCaseInsensitiveContains("no (")
+            return titles.firstIndex(where: { rawTitle in
+                let trimmed = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                // 剥离任意前导数字序号（如 "2 No", "3 No, ...", "4 No (Esc)", "3. Deny"）
+                var stripped = trimmed
+                if let first = stripped.first, first.isNumber {
+                    stripped = String(stripped.drop(while: { $0.isNumber || $0 == "." || $0 == ")" || $0 == " " }))
+                }
+                return stripped == "no"
+                    || stripped.hasPrefix("no ")
+                    || stripped.hasPrefix("no,")
+                    || stripped.hasPrefix("no(")
+                    || stripped.hasPrefix("no（")
+                    || stripped.hasPrefix("don't")
+                    || stripped.hasPrefix("do not")
+                    || stripped == "deny"
+                    || stripped.hasPrefix("deny ")
+                    || stripped == "reject"
+                    || stripped.hasPrefix("reject ")
+                    || stripped == "cancel"
+                    || stripped.hasPrefix("拒绝")
+                    || stripped.hasPrefix("不允许")
             })
         }
     }
@@ -1459,6 +1750,7 @@ final class AntigravityAXApprovalBridge {
         if role == "AXButton" {
             if isSubmitButton(element) {
                 if let card = extractApprovalCard(
+                    submitButton: element,
                     ancestors: ancestors,
                     webAreaURLs: webAreaURLs
                 ) {
@@ -1536,6 +1828,7 @@ final class AntigravityAXApprovalBridge {
     }
 
     private nonisolated static func extractApprovalCard(
+        submitButton: AXUIElement,
         ancestors: [AXUIElement],
         webAreaURLs: [String]
     ) -> ExtractedApprovalCard? {
@@ -1548,6 +1841,7 @@ final class AntigravityAXApprovalBridge {
             }
             guard let inspected = inspectCardContainer(
                 ancestor,
+                submitButton: submitButton,
                 webAreaURLs: webAreaURLs
             ) else {
                 continue
@@ -1570,10 +1864,13 @@ final class AntigravityAXApprovalBridge {
 
     private nonisolated static func inspectCardContainer(
         _ container: AXUIElement,
+        submitButton: AXUIElement,
         webAreaURLs: [String]
     ) -> InspectedContainer? {
         var inspectedNodes = 0
         var radioTitles: [String] = []
+        var radioButtons: [AXUIElement] = []
+        var skipButton: AXUIElement?
         var headline: String?
         var hasAllowHeadline = false
         var fallbackHeadline: String?
@@ -1592,11 +1889,15 @@ final class AntigravityAXApprovalBridge {
                 foundFirstRadio = true
                 if let title = radioButtonTitle(element), !title.isEmpty {
                     radioTitles.append(title)
+                    radioButtons.append(element)
                 }
                 return
             }
 
             if role == "AXButton" {
+                if skipButton == nil, isSkipOrDenyButton(element) {
+                    skipButton = element
+                }
                 // 不把按钮内部文字（如 Copy / Skip / Submit）混入命令行预览。
                 return
             }
@@ -1638,10 +1939,26 @@ final class AntigravityAXApprovalBridge {
                 headline: resolvedHeadline,
                 codePreview: codePreview,
                 radioTitles: radioTitles,
+                radioButtons: radioButtons,
+                submitButton: submitButton,
+                skipButton: skipButton,
                 webAreaURLs: webAreaURLs
             ),
             hasAllowHeadline: hasAllowHeadline
         )
+    }
+
+    private nonisolated static func isSkipOrDenyButton(_ button: AXUIElement) -> Bool {
+        guard let text = axButtonDisplayText(button)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+              !text.isEmpty else {
+            return false
+        }
+        let keywords = ["skip", "cancel", "reject", "deny", "跳过", "取消", "拒绝"]
+        return keywords.contains { kw in
+            text == kw || text.hasPrefix("\(kw) ") || text.hasPrefix("\(kw)(") || text.hasPrefix("\(kw)（")
+        }
     }
 
     private nonisolated static func isSubmitButton(_ button: AXUIElement) -> Bool {
@@ -2268,6 +2585,21 @@ final class AntigravityAXApprovalBridge {
             return nil
         }
         return str
+    }
+
+    private nonisolated static func axIntAttribute(_ elem: AXUIElement, _ attribute: CFString) -> Int? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(elem, attribute, &value) == .success,
+              let value else {
+            return nil
+        }
+        if let num = value as? NSNumber {
+            return num.intValue
+        }
+        if let intVal = value as? Int {
+            return intVal
+        }
+        return nil
     }
 
     private nonisolated static func axURLString(_ elem: AXUIElement) -> String? {

@@ -199,14 +199,15 @@ final class P0CoreFixesTests: XCTestCase {
         await bridge.performSingleScanForTesting()
         let card = try XCTUnwrap(store.pendingInteractions.first)
 
-        // ⌘Tab 切入 Antigravity：静默隐藏、无虚假 Toast、保留 seen
+        // ⌘Tab 切入 Antigravity：不再退避，卡片稳定留在灵动岛、无虚假 Toast、保留 seen
         bridge.mockAntigravityFrontmostForTesting = true
         await bridge.performSingleScanForTesting()
-        XCTAssertTrue(store.pendingInteractions.isEmpty)
+        XCTAssertEqual(store.pendingInteractions.count, 1)
+        XCTAssertEqual(store.pendingInteractions.first?.presentationMode, .hostPermission)
         XCTAssertNil(store.toastMessage)
         XCTAssertTrue(store.isInteractionSeenForTesting(card.requestId))
 
-        // 切回后台重新出现，点 .openPanel 后再次轮询不得反弹
+        // 切回后台卡片继续稳定存在，点 .openPanel 后再次轮询不得反弹
         bridge.mockAntigravityFrontmostForTesting = false
         await bridge.performSingleScanForTesting()
         XCTAssertEqual(store.pendingInteractions.count, 1)

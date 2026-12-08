@@ -88,9 +88,27 @@ final class AntigravityWayAInteractionTests: XCTestCase {
 
     func testStaticWayAPolicyHelpers() {
         XCTAssertFalse(AntigravityAXApprovalBridge.enableHeuristicBackgroundSynthesis)
-        XCTAssertFalse(AntigravityAXApprovalBridge.shouldPresentMountedHostCard(isAntigravityFrontmost: true))
+        XCTAssertTrue(AntigravityAXApprovalBridge.shouldPresentMountedHostCard(isAntigravityFrontmost: true))
         XCTAssertTrue(AntigravityAXApprovalBridge.shouldPresentMountedHostCard(isAntigravityFrontmost: false))
-        XCTAssertEqual(AntigravityAXApprovalBridge.resolvedNativePresentationMode(), .openHostOnly)
+        XCTAssertEqual(AntigravityAXApprovalBridge.resolvedNativePresentationMode(), .hostPermission)
+        XCTAssertEqual(AntigravityAXApprovalBridge.resolvedNativePresentationMode(hasMountedAxCard: true), .hostPermission)
+        XCTAssertEqual(AntigravityAXApprovalBridge.resolvedNativePresentationMode(hasMountedAxCard: false), .openHostOnly)
+        XCTAssertEqual(
+            AntigravityAXApprovalBridge.selectRadioIndex(
+                for: .deny,
+                in: ["1 Yes, allow this time", "2 Yes, always allow for this conversation", "3 No"]
+            ),
+            2,
+            "3 选项文件授权卡的 '3 No' 也必须精准命中拒绝单选框"
+        )
+        XCTAssertEqual(
+            AntigravityAXApprovalBridge.selectRadioIndex(
+                for: .deny,
+                in: ["1 Allow once", "2 No, don't allow"]
+            ),
+            1,
+            "2 选项授权卡的 '2 No, don't allow' 也必须精准命中拒绝单选框"
+        )
 
         // Prompt card 3 处遗留 UI 清理策略断言
         XCTAssertTrue(InteractionPromptCard.shouldShowRulesButton(origin: .vigilPolicyHook))
@@ -297,20 +315,23 @@ final class AntigravityWayAInteractionTests: XCTestCase {
 
         await bridge.performSingleScanForTesting()
 
-        XCTAssertTrue(
-            store.pendingInteractions.isEmpty,
-            "AGY 在前台且审批卡已挂载在当前窗口时，灵动岛不应弹冗余卡片，也不应回落成后台合成卡"
+        let card = try XCTUnwrap(
+            store.pendingInteractions.first(where: { $0.sessionId == "agy-fg-1" }),
+            "取消前台退让后，AGY 在前台挂载原生审批卡时也应呈现 .hostPermission 卡片，不回落成后台合成卡"
         )
+        XCTAssertEqual(card.origin, .hostNativePrompt)
+        XCTAssertEqual(card.transport, .axMirror)
+        XCTAssertEqual(card.presentationMode, .hostPermission)
         XCTAssertEqual(
             store.sessions.first(where: { $0.sessionId == "agy-fg-1" })?.liveState,
             .waitingUser,
-            "前台免打扰仅隐藏冗余弹卡，会话真实物理 AX 等待状态必须保持 waitingUser"
+            "会话真实物理 AX 等待状态必须保持 waitingUser"
         )
         let displayedWave = try XCTUnwrap(store.workspaces.first?.waves.first)
         XCTAssertEqual(displayedWave.workers.first?.liveState, .waitingUser)
         XCTAssertTrue(displayedWave.hasWaitingUser, "波次状态芯片应真实显示等待确认，不能误覆写为执行工具")
 
-        // 物理 AX 卡消失（宿主已处理/放行）但面板仍挂载 -> 立即降噪回 executingTool
+        // 物理 AX 卡消失（宿主已处理/放行）但面板仍挂载 -> 立即清理卡片并降噪回 executingTool
         bridge.mockApprovalCardsForTesting = []
         await bridge.performSingleScanForTesting()
         XCTAssertTrue(store.pendingInteractions.isEmpty)
@@ -321,7 +342,7 @@ final class AntigravityWayAInteractionTests: XCTestCase {
         XCTAssertEqual(store.workspaces.first?.waves.first?.workers.first?.liveState, .executingTool)
     }
 
-    func testSwitchingOutOfAntigravityPushesOpenHostOnlyCardAndSwitchingBackDismissesIt() async throws {
+    func testSwitchingBetweenForegroundAndBackgroundKeepsHostPermissionCardWithoutBounce() async throws {
         let store = makeStore()
         store.autoRetryEnabled = false
         let bridge = AntigravityAXApprovalBridge(store: store)
@@ -341,47 +362,46 @@ final class AntigravityWayAInteractionTests: XCTestCase {
         let session = try makeAntigravityWaitingSession(sessionId: "agy-switch-1")
         store.applySnapshot(sessions: [session], workspaces: [])
 
-        // 1) AGY 在前台：免打扰
+        // 1) AGY 在前台：直接呈现 .hostPermission
         bridge.mockAntigravityFrontmostForTesting = true
         await bridge.performSingleScanForTesting()
-        XCTAssertTrue(store.pendingInteractions.isEmpty)
-
-        // 2) 切去 Chrome 等其他 App：立即推送跨应用提醒，且统一收敛为 .openHostOnly
-        bridge.mockAntigravityFrontmostForTesting = false
-        await bridge.performSingleScanForTesting()
-
-        let card = try XCTUnwrap(
+        let fgCard = try XCTUnwrap(
             store.pendingInteractions.first(where: { $0.sessionId == "agy-switch-1" }),
-            "切出 Antigravity 后应推送跨应用审批提醒"
+            "前台挂载审批卡应直接呈现"
         )
-        XCTAssertEqual(card.origin, .hostNativePrompt)
-        XCTAssertEqual(card.transport, .axMirror)
-        XCTAssertEqual(card.presentationMode, .openHostOnly)
+        XCTAssertEqual(fgCard.origin, .hostNativePrompt)
+        XCTAssertEqual(fgCard.transport, .axMirror)
+        XCTAssertEqual(fgCard.presentationMode, .hostPermission)
         XCTAssertEqual(
-            card.resolvedPipeline,
+            fgCard.resolvedPipeline,
             InteractionRequest.ResolvedApprovalPipeline(
                 origin: .hostNativePrompt,
                 transport: .axMirror,
-                mode: .openHostOnly
+                mode: .hostPermission
             )
         )
 
-        // 3) 切回 AGY 前台：免打扰立即消退，且不得误弹「原操作已自行完成或已在原窗口处理」Toast
-        bridge.mockAntigravityFrontmostForTesting = true
-        await bridge.performSingleScanForTesting()
-        XCTAssertTrue(store.pendingInteractions.isEmpty, "切回 Antigravity 前台后应立即消退冗余卡片")
-        XCTAssertNil(store.toastMessage, "⌘Tab 切回前台静默隐藏卡片时，不得误报外部完成 Toast")
-        XCTAssertTrue(store.isInteractionSeenForTesting(card.requestId), "前台静默隐藏期间应保留 seenInteractionIds，防止切出后重复响铃")
-
-        // 4) 再次切出 AGY 弹出 .openHostOnly 提醒卡，校验快捷键：deny 不误拒，approve 路由去原窗口
+        // 2) 切去 Chrome 等其他 App：卡片保持 .hostPermission，不重复响铃或弹外部完成 Toast
         bridge.mockAntigravityFrontmostForTesting = false
         await bridge.performSingleScanForTesting()
+        let bgCard = try XCTUnwrap(store.pendingInteractions.first(where: { $0.sessionId == "agy-switch-1" }))
+        XCTAssertEqual(bgCard.requestId, fgCard.requestId)
+        XCTAssertEqual(bgCard.presentationMode, .hostPermission)
+        XCTAssertNil(store.toastMessage)
+
+        // 3) 再次切回 AGY 前台：卡片继续保留为 .hostPermission，不得误消退或弹外部完成 Toast
+        bridge.mockAntigravityFrontmostForTesting = true
+        await bridge.performSingleScanForTesting()
         XCTAssertEqual(store.pendingInteractions.count, 1)
-        store.handleHotKeyAction(.deny)
-        XCTAssertEqual(store.pendingInteractions.count, 1)
-        store.handleHotKeyAction(.approve)
+        XCTAssertEqual(store.pendingInteractions.first?.presentationMode, .hostPermission)
+        XCTAssertNil(store.toastMessage)
+        XCTAssertTrue(store.isInteractionSeenForTesting(fgCard.requestId))
+
+        // 4) 宿主内自行点完批准后：卡片清理且 seenInteractionIds 清理
+        bridge.mockApprovalCardsForTesting = []
+        await bridge.performSingleScanForTesting()
         XCTAssertTrue(store.pendingInteractions.isEmpty)
-        XCTAssertEqual(store.toastMessage, "已交回原窗口处理")
+        XCTAssertFalse(store.isInteractionSeenForTesting(fgCard.requestId))
     }
 
     func testOpenPanelRecordsInFlightCooldownSoNextPollDoesNotBounceCardBack() async throws {
@@ -422,6 +442,7 @@ final class AntigravityWayAInteractionTests: XCTestCase {
     func testForegroundSuppressionResolvedInsideHostDoesNotFlashStaleExternalDismissToastWhenSwitchingAway() async throws {
         let store = makeStore()
         store.autoRetryEnabled = false
+        store.autoExpandOnApproval = false
         let bridge = try XCTUnwrap(store.axApprovalBridgeForTesting)
         bridge.skipLiveAXTreeScanForTesting = true
         bridge.mockAccessibilityTrustedForTesting = true
@@ -445,19 +466,252 @@ final class AntigravityWayAInteractionTests: XCTestCase {
         let card = try XCTUnwrap(store.pendingInteractions.first)
         XCTAssertTrue(store.isInteractionSeenForTesting(card.requestId))
 
-        // 2) ⌘Tab 切入 Antigravity 前台：静默隐藏，不弹外部消失 Toast
+        // 2) ⌘Tab 切入 Antigravity 前台：卡片继续保留为 .hostPermission，不弹外部消失 Toast
         bridge.mockAntigravityFrontmostForTesting = true
         await bridge.performSingleScanForTesting()
-        XCTAssertTrue(store.pendingInteractions.isEmpty)
+        XCTAssertEqual(store.pendingInteractions.count, 1)
+        XCTAssertEqual(store.pendingInteractions.first?.presentationMode, .hostPermission)
         XCTAssertNil(store.toastMessage)
 
-        // 3) 用户在 Antigravity 内点完批准后切回其他 App：不该补弹虚假的「原操作已自行完成」Toast
+        // 3) 用户在 Antigravity 内点完批准后切回其他 App：未展开状态不该补弹虚假的外部完成 Toast
         bridge.mockApprovalCardsForTesting = []
         bridge.mockAntigravityFrontmostForTesting = false
         await bridge.performSingleScanForTesting()
         XCTAssertTrue(store.pendingInteractions.isEmpty)
         XCTAssertNil(store.toastMessage)
         XCTAssertFalse(store.isInteractionSeenForTesting(card.requestId))
+    }
+
+    private func waitUntil(
+        timeoutNs: UInt64 = 1_000_000_000,
+        condition: @MainActor () -> Bool
+    ) async {
+        let deadline = DispatchTime.now().uptimeNanoseconds + timeoutNs
+        while !condition() && DispatchTime.now().uptimeNanoseconds < deadline {
+            await Task.yield()
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+    }
+
+    func testMountedCardDirectClickAllowOnceAlwaysAndDenySucceedsWithoutSwitchingWindow() async throws {
+        let store = makeStore()
+        store.autoRetryEnabled = false
+        let bridge = try XCTUnwrap(store.axApprovalBridgeForTesting)
+        bridge.skipLiveAXTreeScanForTesting = true
+        bridge.mockAccessibilityTrustedForTesting = true
+        bridge.backgroundSynthesisDwellSeconds = 0
+        bridge.mockAntigravityFrontmostForTesting = false
+
+        var recordedCalls: [(choice: NativeAxApprovalChoice, requestId: String, radioIndex: Int?)] = []
+        bridge.mockDirectClickExecutorForTesting = { choice, requestId, radioIndex in
+            recordedCalls.append((choice, requestId, radioIndex))
+            return .succeeded
+        }
+
+        let cases: [(sessionId: String, choice: NativeAxApprovalChoice, expectedRadioIndex: Int, expectedToast: String)] = [
+            ("agy-direct-once", .allowOnce, 0, "已静默放行 ✓"),
+            ("agy-direct-always", .allowAlways, 1, "已设为始终允许 ✓"),
+            ("agy-direct-deny", .deny, 2, "已静默拒绝 ✓"),
+        ]
+
+        for testCase in cases {
+            bridge.mockScanObservationForTesting = (mountedConversationIds: [testCase.sessionId], isTurboModeDetected: false)
+            bridge.mockApprovalCardsForTesting = [
+                .init(
+                    headline: "Allow command execution?",
+                    codePreview: "swift test --filter \(testCase.sessionId)",
+                    radioTitles: ["1 Yes, allow this time", "3 Yes, and always allow", "4 No"],
+                    webAreaURLs: ["antigravity://workspace/c/\(testCase.sessionId)"]
+                )
+            ]
+            let session = try makeAntigravityWaitingSession(
+                sessionId: testCase.sessionId,
+                detail: "swift test --filter \(testCase.sessionId)"
+            )
+            store.applySnapshot(sessions: [session], workspaces: [])
+            await bridge.performSingleScanForTesting()
+
+            let card = try XCTUnwrap(store.pendingInteractions.first(where: { $0.sessionId == testCase.sessionId }))
+            XCTAssertEqual(card.presentationMode, .hostPermission)
+
+            let expectedCallCount = recordedCalls.count + 1
+            store.respondToNativeAxInteraction(requestId: card.requestId, choice: testCase.choice)
+            await waitUntil { recordedCalls.count == expectedCallCount && store.toastMessage == testCase.expectedToast }
+
+            XCTAssertEqual(recordedCalls.last?.choice, testCase.choice)
+            XCTAssertEqual(recordedCalls.last?.requestId, card.requestId)
+            XCTAssertEqual(recordedCalls.last?.radioIndex, testCase.expectedRadioIndex)
+            XCTAssertEqual(store.toastMessage, testCase.expectedToast)
+            XCTAssertTrue(bridge.mockFallbackPanelActivatedRequestIdsForTesting.isEmpty)
+            XCTAssertTrue(store.pendingInteractions.isEmpty)
+
+            bridge.mockApprovalCardsForTesting = []
+            await bridge.performSingleScanForTesting()
+        }
+    }
+
+    func testMountedCardDirectClickFallsBackToHostWindowWhenVerificationFails() async throws {
+        let store = makeStore()
+        store.autoRetryEnabled = false
+        let bridge = try XCTUnwrap(store.axApprovalBridgeForTesting)
+        bridge.skipLiveAXTreeScanForTesting = true
+        bridge.mockAccessibilityTrustedForTesting = true
+        bridge.backgroundSynthesisDwellSeconds = 0
+        bridge.mockAntigravityFrontmostForTesting = false
+        bridge.mockScanObservationForTesting = (mountedConversationIds: ["agy-fallback-1"], isTurboModeDetected: false)
+        bridge.mockApprovalCardsForTesting = [
+            .init(
+                headline: "Allow command execution?",
+                codePreview: "swift test",
+                radioTitles: ["1 Yes, allow this time", "3 Yes, and always allow", "4 No"],
+                webAreaURLs: ["antigravity://workspace/c/agy-fallback-1"]
+            )
+        ]
+
+        var executorCalled = false
+        bridge.mockDirectClickExecutorForTesting = { _, _, _ in
+            executorCalled = true
+            return .fellBackToHostWindow
+        }
+
+        let session = try makeAntigravityWaitingSession(sessionId: "agy-fallback-1")
+        store.applySnapshot(sessions: [session], workspaces: [])
+        await bridge.performSingleScanForTesting()
+
+        let card = try XCTUnwrap(store.pendingInteractions.first(where: { $0.sessionId == "agy-fallback-1" }))
+        store.respondToNativeAxInteraction(requestId: card.requestId, choice: .allowOnce)
+        await waitUntil {
+            executorCalled
+                && bridge.mockFallbackPanelActivatedRequestIdsForTesting.contains(card.requestId)
+                && store.toastMessage == "后台点击未生效，已切回原窗口确认"
+        }
+
+        XCTAssertTrue(executorCalled)
+        XCTAssertEqual(bridge.mockFallbackPanelActivatedRequestIdsForTesting, [card.requestId])
+        XCTAssertEqual(store.toastMessage, "后台点击未生效，已切回原窗口确认")
+        XCTAssertTrue(store.pendingInteractions.isEmpty)
+
+        // 冷却期内下一轮扫描不得将同一卡片反弹回灵动岛
+        await bridge.performSingleScanForTesting()
+        XCTAssertTrue(store.pendingInteractions.isEmpty)
+    }
+
+    func testMountedCardHotkeysDirectlyTriggerSilentAllowAndDeny() async throws {
+        let store = makeStore()
+        store.autoRetryEnabled = false
+        let bridge = try XCTUnwrap(store.axApprovalBridgeForTesting)
+        bridge.skipLiveAXTreeScanForTesting = true
+        bridge.mockAccessibilityTrustedForTesting = true
+        bridge.backgroundSynthesisDwellSeconds = 0
+        bridge.mockAntigravityFrontmostForTesting = false
+
+        var executedChoices: [(choice: NativeAxApprovalChoice, requestId: String, radioIndex: Int?)] = []
+        bridge.mockDirectClickExecutorForTesting = { choice, requestId, radioIndex in
+            executedChoices.append((choice, requestId, radioIndex))
+            return .succeeded
+        }
+
+        // 1) .approve 快捷键触发静默放行 (.allowOnce)
+        bridge.mockScanObservationForTesting = (mountedConversationIds: ["agy-hotkey-1"], isTurboModeDetected: false)
+        bridge.mockApprovalCardsForTesting = [
+            .init(
+                headline: "Allow command execution?",
+                codePreview: "swift test --filter hotkey1",
+                radioTitles: ["1 Yes, allow this time", "3 Yes, and always allow", "4 No"],
+                webAreaURLs: ["antigravity://workspace/c/agy-hotkey-1"]
+            )
+        ]
+        let session1 = try makeAntigravityWaitingSession(sessionId: "agy-hotkey-1", detail: "swift test --filter hotkey1")
+        store.applySnapshot(sessions: [session1], workspaces: [])
+        await bridge.performSingleScanForTesting()
+
+        let card1 = try XCTUnwrap(store.pendingInteractions.first(where: { $0.sessionId == "agy-hotkey-1" }))
+        XCTAssertEqual(card1.presentationMode, .hostPermission)
+
+        store.handleHotKeyAction(.approve)
+        await waitUntil { executedChoices.count == 1 && store.toastMessage == "已静默放行 ✓" }
+        XCTAssertEqual(executedChoices.last?.choice, .allowOnce)
+        XCTAssertEqual(executedChoices.last?.requestId, card1.requestId)
+        XCTAssertEqual(executedChoices.last?.radioIndex, 0)
+        XCTAssertTrue(bridge.mockFallbackPanelActivatedRequestIdsForTesting.isEmpty)
+        XCTAssertTrue(store.pendingInteractions.isEmpty)
+
+        bridge.mockApprovalCardsForTesting = []
+        await bridge.performSingleScanForTesting()
+
+        // 2) .deny 快捷键触发静默拒绝 (.deny)
+        bridge.mockScanObservationForTesting = (mountedConversationIds: ["agy-hotkey-2"], isTurboModeDetected: false)
+        bridge.mockApprovalCardsForTesting = [
+            .init(
+                headline: "Allow command execution?",
+                codePreview: "swift test --filter hotkey2",
+                radioTitles: ["1 Yes, allow this time", "3 Yes, and always allow", "4 No"],
+                webAreaURLs: ["antigravity://workspace/c/agy-hotkey-2"]
+            )
+        ]
+        let session2 = try makeAntigravityWaitingSession(sessionId: "agy-hotkey-2", detail: "swift test --filter hotkey2")
+        store.applySnapshot(sessions: [session2], workspaces: [])
+        await bridge.performSingleScanForTesting()
+
+        let card2 = try XCTUnwrap(store.pendingInteractions.first(where: { $0.sessionId == "agy-hotkey-2" }))
+        XCTAssertEqual(card2.presentationMode, .hostPermission)
+
+        store.handleHotKeyAction(.deny)
+        await waitUntil { executedChoices.count == 2 && store.toastMessage == "已静默拒绝 ✓" }
+        XCTAssertEqual(executedChoices.last?.choice, .deny)
+        XCTAssertEqual(executedChoices.last?.requestId, card2.requestId)
+        XCTAssertEqual(executedChoices.last?.radioIndex, 2)
+        XCTAssertTrue(bridge.mockFallbackPanelActivatedRequestIdsForTesting.isEmpty)
+        XCTAssertTrue(store.pendingInteractions.isEmpty)
+    }
+
+    func testUnmountedExplicitReminderRemainsOpenHostOnlyAndRoutesToPanel() async throws {
+        let store = makeStore()
+        store.autoRetryEnabled = false
+        let bridge = try XCTUnwrap(store.axApprovalBridgeForTesting)
+        bridge.skipLiveAXTreeScanForTesting = true
+        bridge.mockAccessibilityTrustedForTesting = true
+        bridge.backgroundSynthesisDwellSeconds = 0
+        bridge.mockAntigravityFrontmostForTesting = false
+        bridge.mockScanObservationForTesting = (mountedConversationIds: ["agy-other-panel"], isTurboModeDetected: false)
+        bridge.mockApprovalCardsForTesting = []
+
+        var directClickCalled = false
+        bridge.mockDirectClickExecutorForTesting = { _, _, _ in
+            directClickCalled = true
+            return .succeeded
+        }
+
+        let unmountedSession = try makeAntigravityWaitingSession(
+            sessionId: "agy-unmounted-explicit",
+            toolName: "run_command",
+            detail: "npx vitest run",
+            requiresApprovalHint: true,
+            waitingPrompt: "等待你在宿主窗口确认命令执行"
+        )
+        store.applySnapshot(sessions: [unmountedSession], workspaces: [])
+        await bridge.performSingleScanForTesting()
+
+        let reminder = try XCTUnwrap(store.pendingInteractions.first(where: { $0.sessionId == "agy-unmounted-explicit" }))
+        XCTAssertEqual(reminder.presentationMode, .openHostOnly)
+        XCTAssertEqual(reminder.transport, .backgroundHint)
+
+        // deny 快捷键不得误拒未挂载的 .openHostOnly 提醒卡
+        store.handleHotKeyAction(.deny)
+        XCTAssertEqual(store.pendingInteractions.count, 1)
+        XCTAssertFalse(directClickCalled)
+
+        // 通过 store approve 快捷键将 .openHostOnly 路由去原窗口（不尝试静默点击）
+        store.handleHotKeyAction(.approve)
+        XCTAssertTrue(store.pendingInteractions.isEmpty)
+        XCTAssertFalse(directClickCalled)
+        XCTAssertEqual(store.toastMessage, "已交回原窗口处理")
+
+        // 即使直接调用 bridge.performChoice(.allowOnce, ...)，也必须走回原窗口而不是尝试点击缺失 DOM
+        await bridge.performChoice(.allowOnce, for: reminder.requestId)
+        XCTAssertFalse(directClickCalled)
+        XCTAssertEqual(bridge.mockFallbackPanelActivatedRequestIdsForTesting, [reminder.requestId])
+        XCTAssertEqual(store.toastMessage, "已交回原窗口处理")
     }
 
     func testVigilPolicyGateAndHookHostsRemainDirectlyActionable() {

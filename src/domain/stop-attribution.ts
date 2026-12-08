@@ -1,8 +1,15 @@
-import type { AssistantNoteFact, FactEvent, StopAttribution } from './types.js';
+import type {
+  ActionStartedFact,
+  AssistantNoteFact,
+  DeliveryReceipt,
+  FactEvent,
+  StopAttribution,
+} from './types.js';
 
 export interface StopAttributionInput {
   readonly facts: readonly FactEvent[];
   readonly isRunning: boolean;
+  readonly deliveryReceipt?: DeliveryReceipt;
 }
 
 const MAX_ERROR_MESSAGE_CHARS = 120;
@@ -16,6 +23,20 @@ const TRANSIENT_RETRYABLE_ERROR_PATTERN =
 
 const NETWORK_DISCONNECT_ERROR_PATTERN =
   /\b(?:eof|unexpected\s+eof|connection\s+reset|broken\s+pipe|econnreset|etimedout|econnrefused|ehostunreach|enetunreach|enotfound|socket\s+hang\s+up|network|fetch\s+failed|stream\s+(?:reading\s+)?error|rst_stream|goaway|deadline[_ ]exceeded|unavailable|502|503|504)\b/iu;
+
+const MAX_IRREVERSIBLE_CMD_CHARS = 80;
+
+const IRREVERSIBLE_COMMAND_PATTERNS: readonly RegExp[] = [
+  /\bgit\s+push\b/iu,
+  /\bmcak\s+release\b/iu,
+  /\bgh\s+release\s+create\b/iu,
+  /\b(?:npm|pnpm|yarn|bun)\s+publish\b/iu,
+  /\bcargo\s+publish\b/iu,
+  /\bdocker\s+push\b/iu,
+  /\bkubectl\s+(?:apply|delete|rollout)\b/iu,
+  /\bterraform\s+(?:apply|destroy)\b/iu,
+  /\bvercel\s+--prod\b/iu,
+];
 
 /** Returns true when an error message indicates a transient error suitable for automatic retry. */
 export function isTransientRetryableError(rawError: string | undefined): boolean {
@@ -141,6 +162,84 @@ function baseAttributionFields(
   };
 }
 
+function matchIrreversibleSegment(command: string): string | undefined {
+  const segments = command.split(/\s*(?:&&|;|\|\||\n)\s*/u);
+  let matched: string | undefined;
+  for (const rawSegment of segments) {
+    const segment = rawSegment.trim();
+    if (segment.length === 0) {
+      continue;
+    }
+    if (/(?:^|\s)--dry-run(?:=|\s|$)/iu.test(segment)) {
+      continue;
+    }
+    if (/\bgit\s+push\b/iu.test(segment) && /(?:^|\s)-n(?:\s|$)/u.test(segment)) {
+      continue;
+    }
+    if (IRREVERSIBLE_COMMAND_PATTERNS.some((pattern) => pattern.test(segment))) {
+      matched = collapseAndClip(segment, MAX_IRREVERSIBLE_CMD_CHARS);
+    }
+  }
+  return matched;
+}
+
+function isShellCommandStarted(fact: ActionStartedFact): boolean {
+  if (
+    fact.subagentName !== undefined ||
+    fact.subagentTask !== undefined ||
+    fact.tool.trim().toLowerCase() === 'subagent'
+  ) {
+    return false;
+  }
+  if (fact.category === 'inspect') {
+    return false;
+  }
+  return fact.command !== undefined && fact.command.trim().length > 0;
+}
+
+/**
+ * Find the last succeeded irreversible release/publish/push/deploy command
+ * strictly before `beforeIndex` in the turn fact ledger.
+ */
+export function findLastSucceededIrreversibleCommand(
+  facts: readonly FactEvent[],
+  beforeIndex: number,
+): string | undefined {
+  const limit = Math.min(beforeIndex, facts.length);
+  if (limit <= 0) {
+    return undefined;
+  }
+  const startedByCallId = new Map<string, ActionStartedFact>();
+  let lastSucceeded: string | undefined;
+  for (let index = 0; index < limit; index += 1) {
+    const fact = facts[index];
+    if (fact === undefined) {
+      continue;
+    }
+    if (fact.kind === 'action_started') {
+      if (isShellCommandStarted(fact)) {
+        startedByCallId.set(fact.callId, fact);
+      }
+      continue;
+    }
+    if (fact.kind === 'action_finished') {
+      const started = startedByCallId.get(fact.callId);
+      if (started === undefined || fact.isError) {
+        continue;
+      }
+      const exitCode = (fact as { readonly exitCode?: unknown }).exitCode;
+      if (typeof exitCode === 'number' && exitCode !== 0) {
+        continue;
+      }
+      const matched = matchIrreversibleSegment(started.command ?? '');
+      if (matched !== undefined) {
+        lastSucceeded = matched;
+      }
+    }
+  }
+  return lastSucceeded;
+}
+
 /**
  * Pure 0-token deterministic attribution for abnormal or silent agent stops.
  * Distinguishes LLM failures/early-stops from intentional user aborts.
@@ -190,6 +289,44 @@ export function evaluateStopAttribution(
     const isNet = isNetworkDisconnectError(rawErrorForClassify);
     const modelLabel = shortModelName(lastNote.model);
     const modelParen = modelLabel !== undefined ? `（${modelLabel}）` : '';
+
+    if (isNet) {
+      const irreversibleCommand = findLastSucceededIrreversibleCommand(
+        input.facts,
+        lastNoteIndex,
+      );
+      const verifiedPass = input.deliveryReceipt?.verdict === 'verified_pass';
+      const completedBeforeStop = irreversibleCommand !== undefined || verifiedPass;
+      if (completedBeforeStop) {
+        const label =
+          irreversibleCommand !== undefined
+            ? '收尾流中断（产物已落地）'
+            : '网络波动（改动已通过校验）';
+        const errSuffix = cleanErr !== undefined ? `：${cleanErr}` : '';
+        const reason =
+          irreversibleCommand !== undefined
+            ? `已执行完成 \`${irreversibleCommand}\`，仅收尾回复时网络中断${modelParen}${errSuffix}`
+            : `本轮改动已实测通过，仅收尾回复时网络中断${modelParen}${errSuffix}`;
+        const errDetail = cleanErr ?? '连接断开';
+        const resumePrompt =
+          irreversibleCommand !== undefined
+            ? `刚才收尾时网络波动中断（${errDetail}），但 \`${irreversibleCommand}\` 已执行完成。请先核对当前结果并补全总结，切勿重复执行已完成的推送/发版等不可逆操作。`
+            : `刚才收尾时网络波动中断（${errDetail}），但本轮改动已通过校验。请先核对结果并补全最终总结，无需从头重做。`;
+        return {
+          kind: 'llm_api_error',
+          blame: 'llm',
+          severity: 'amber',
+          label,
+          reason,
+          resumePrompt,
+          retryable: false,
+          completedBeforeStop: true,
+          ...(irreversibleCommand !== undefined ? { irreversibleCommand } : {}),
+          ...baseAttributionFields(lastNote, cleanErr),
+        };
+      }
+    }
+
     const label = isNet ? '网络波动中断' : 'LLM 接口报错';
     const reason = isNet
       ? cleanErr !== undefined

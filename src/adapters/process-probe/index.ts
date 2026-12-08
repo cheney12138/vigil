@@ -75,6 +75,8 @@ const BUILD_OR_TEST_BINS = new Set([
   'swift',
   'codesign',
   'hdiutil',
+  'ditto',
+  'sign_update',
   'make',
   'cmake',
   'ninja',
@@ -979,8 +981,10 @@ function evaluateSubtree(
   const buildMatches: { readonly entry: PsProcessEntry; readonly bin: string }[] = [];
   let hottest = matched;
   let maxSubtreeCpu = matched.cpuPercent;
+  let totalSubtreeCpu = 0;
 
   for (const proc of subtree) {
+    totalSubtreeCpu += proc.cpuPercent;
     if (proc.cpuPercent > hottest.cpuPercent) {
       hottest = proc;
     }
@@ -993,8 +997,14 @@ function evaluateSubtree(
     }
   }
 
+  let totalBuildCpu = 0;
+  for (const item of buildMatches) {
+    totalBuildCpu += item.entry.cpuPercent;
+  }
+
   const hasActiveBuild =
     buildMatches.some((item) => item.entry.cpuPercent > ACTIVE_BUILD_CPU_THRESHOLD) ||
+    totalBuildCpu > ACTIVE_BUILD_CPU_THRESHOLD ||
     buildMatches.length >= 2;
   if (hasActiveBuild) {
     let hottestBuild = buildMatches[0]!;
@@ -1027,6 +1037,7 @@ function evaluateSubtree(
   if (
     matched.cpuPercent <= IDLE_CPU_THRESHOLD &&
     maxSubtreeCpu <= IDLE_CPU_THRESHOLD &&
+    totalSubtreeCpu <= IDLE_CPU_THRESHOLD &&
     WAITING_STATE_PREFIX_RE.test(matched.state)
   ) {
     return {

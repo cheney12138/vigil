@@ -5497,4 +5497,159 @@ describe('buildWorkspaceSummaries · Subagent 分组归并与去重回归保护'
     expect(wave.totalWorkerCount).toBe(2);
     expect(wave.subagents?.map((s) => s.id)).toEqual(['call-reviewer-2', 'call-other']);
   });
+
+  it('buildOrchestratedWave 不把子任务的 historical stopAttribution 冒泡给已干净收口的主控波次', () => {
+    const orch = makeAgySession({
+      sessionId: 'agy-clean-orch',
+      liveState: 'idle',
+      lastActivityAt: TS + 100_000,
+      projection: makeProjection({
+        sessionId: 'agy-clean-orch',
+        agentType: AGY,
+        lifecycleState: 'idle',
+        turns: [
+          makeTurn({
+            id: 'orch-t1',
+            startedAt: TS,
+            endedAt: TS + 100_000,
+            isRunning: false,
+            stopAttribution: undefined,
+            deliveryReceipt: {
+              verdict: 'verified_pass',
+              summary: '全量验证通过',
+              mutatedSourceFiles: 1,
+              verifiedStacks: ['ts'],
+              lastVerifyPassTs: TS + 95_000,
+            },
+          }),
+        ],
+      }),
+    });
+
+    const childWithError = makePiSession(
+      'pi-child-503',
+      {
+        startedAt: TS + 5_000,
+        endedAt: TS + 40_000,
+        isRunning: false,
+        stopAttribution: {
+          kind: 'llm_api_error',
+          blame: 'llm',
+          severity: 'red',
+          label: '网络波动中断',
+          reason: '网络或流连接中断：HTTP 503',
+          retryable: true,
+        },
+      },
+      {
+        parentSessionId: 'agy-clean-orch',
+        subagentType: 'worker',
+        liveState: 'aborted',
+        lastActivityAt: TS + 40_000,
+      },
+    );
+
+    const wave = buildWorkspaceSummaries([orch, childWithError])[0]!.waves[0]!;
+    expect(wave.totalWorkerCount).toBe(1);
+    expect(wave.stopAttribution).toBeUndefined();
+    expect(wave.health).toBe('healthy');
+  });
+
+  it('buildOrchestratedWave 仍保留主控自身产生的 stopAttribution（含 completedBeforeStop 降级为 amber/watch）', () => {
+    const orchRed = makeAgySession({
+      sessionId: 'agy-err-orch',
+      liveState: 'aborted',
+      lastActivityAt: TS + 100_000,
+      projection: makeProjection({
+        sessionId: 'agy-err-orch',
+        agentType: AGY,
+        lifecycleState: 'aborted',
+        turns: [
+          makeTurn({
+            id: 'orch-err-t1',
+            startedAt: TS,
+            endedAt: TS + 100_000,
+            isRunning: false,
+            stopAttribution: {
+              kind: 'llm_api_error',
+              blame: 'llm',
+              severity: 'red',
+              label: '网络波动中断',
+              reason: '网络或流连接中断：HTTP 503',
+              retryable: true,
+            },
+          }),
+        ],
+      }),
+    });
+
+    const childClean = makePiSession(
+      'pi-child-ok',
+      {
+        startedAt: TS + 5_000,
+        endedAt: TS + 40_000,
+        isRunning: false,
+      },
+      {
+        parentSessionId: 'agy-err-orch',
+        subagentType: 'worker',
+        liveState: 'idle',
+        lastActivityAt: TS + 40_000,
+      },
+    );
+
+    const redWave = buildWorkspaceSummaries([orchRed, childClean])[0]!.waves[0]!;
+    expect(redWave.stopAttribution?.kind).toBe('llm_api_error');
+    expect(redWave.stopAttribution?.severity).toBe('red');
+    expect(redWave.health).toBe('alert');
+
+    const orchAmber = makeAgySession({
+      sessionId: 'agy-amber-orch',
+      liveState: 'aborted',
+      lastActivityAt: TS + 100_000,
+      projection: makeProjection({
+        sessionId: 'agy-amber-orch',
+        agentType: AGY,
+        lifecycleState: 'aborted',
+        turns: [
+          makeTurn({
+            id: 'orch-amber-t1',
+            startedAt: TS,
+            endedAt: TS + 100_000,
+            isRunning: false,
+            stopAttribution: {
+              kind: 'llm_api_error',
+              blame: 'llm',
+              severity: 'amber',
+              label: '收尾流中断（产物已落地）',
+              reason: '已执行完成 `mcak release 0.1.3`，仅收尾回复时网络中断',
+              completedBeforeStop: true,
+              irreversibleCommand: 'mcak release 0.1.3',
+              retryable: false,
+            },
+          }),
+        ],
+      }),
+    });
+
+    const childClean2 = makePiSession(
+      'pi-child-ok-2',
+      {
+        startedAt: TS + 5_000,
+        endedAt: TS + 40_000,
+        isRunning: false,
+      },
+      {
+        parentSessionId: 'agy-amber-orch',
+        subagentType: 'worker',
+        liveState: 'idle',
+        lastActivityAt: TS + 40_000,
+      },
+    );
+
+    const amberWave = buildWorkspaceSummaries([orchAmber, childClean2])[0]!.waves[0]!;
+    expect(amberWave.stopAttribution?.severity).toBe('amber');
+    expect(amberWave.stopAttribution?.completedBeforeStop).toBe(true);
+    expect(amberWave.health).toBe('watch');
+  });
 });

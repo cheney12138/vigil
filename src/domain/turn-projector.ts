@@ -472,6 +472,33 @@ function turnFactsOf(
   return facts.sort((left, right) => left.ts - right.ts);
 }
 
+/** Merge episode-attached facts with same-turn slice facts (e.g. stranded trailing notes) in ledger order. */
+function mergeTurnFacts(
+  episodeFacts: readonly FactEvent[],
+  sliceFacts: readonly FactEvent[] | undefined,
+  factOrderById: ReadonlyMap<string, number>,
+): FactEvent[] {
+  if (sliceFacts === undefined || sliceFacts.length === 0) {
+    return [...episodeFacts];
+  }
+  const seen = new Set<string>(episodeFacts.map((fact) => fact.id));
+  const merged: FactEvent[] = [...episodeFacts];
+  for (const fact of sliceFacts) {
+    if (!seen.has(fact.id)) {
+      seen.add(fact.id);
+      merged.push(fact);
+    }
+  }
+  return merged.sort((left, right) => {
+    const leftOrder = factOrderById.get(left.id);
+    const rightOrder = factOrderById.get(right.id);
+    if (leftOrder !== undefined && rightOrder !== undefined) {
+      return leftOrder - rightOrder;
+    }
+    return left.ts - right.ts;
+  });
+}
+
 /** 按 callId 配对 action_started / action_finished（跨 episode 也能配上）。 */
 function actionPairsOf(
   facts: readonly FactEvent[],
@@ -1079,10 +1106,12 @@ function buildTurn(
   turnProgressNotes: ReadonlyMap<number, string> | undefined,
   turnPlanSteps: ReadonlyMap<number, readonly PlanStepItem[]> | undefined,
   factById: ReadonlyMap<string, FactEvent>,
+  factOrderById: ReadonlyMap<string, number>,
   finishedByCallId: ReadonlyMap<string, ActionFinishedFact>,
   lifecycleState: LifecycleState | undefined,
   hasFactsLedger: boolean,
   cwd: string | undefined,
+  promptSlice: PromptTurnSlice | undefined,
 ): TurnProjection | undefined {
   const episodes = group.episodes;
   const last = lastOf(episodes);
@@ -1096,7 +1125,6 @@ function buildTurn(
     (alert) => !alert.resolved && episodeIdSet.has(alert.episodeId),
   );
   const isRunning = !sessionSettled && last.endedAt === undefined;
-  const resolvedEndedAt = isRunning ? undefined : (last.endedAt ?? last.startedAt);
   const touchedFiles: string[] = [];
   const inspectedFiles: string[] = [];
   for (const episode of episodes) {
@@ -1113,29 +1141,39 @@ function buildTurn(
 
   // --- 0 Token 细节投影（全部来自 Layer 1 事实） -------------------------
   const turnFacts = turnFactsOf(episodes, factById);
-  const pairs = actionPairsOf(turnFacts, finishedByCallId);
+  const mergedTurnFacts = mergeTurnFacts(turnFacts, promptSlice?.facts, factOrderById);
+  const pairs = actionPairsOf(mergedTurnFacts, finishedByCallId);
   const codeChanges = buildCodeChanges(pairs);
-  const subagents = buildSubagents(pairs, isRunning, artifactReadAt(turnFacts));
-  const lastEventTs =
-    turnFacts.length > 0
-      ? turnFacts[turnFacts.length - 1]?.ts
-      : (last.endedAt ?? last.startedAt);
+  const subagents = buildSubagents(pairs, isRunning, artifactReadAt(mergedTurnFacts));
+  const lastFactTs =
+    mergedTurnFacts.length > 0 ? mergedTurnFacts[mergedTurnFacts.length - 1]?.ts : undefined;
+  const baseEndedAt = last.endedAt ?? last.startedAt;
+  const resolvedEndedAt = isRunning
+    ? undefined
+    : lastFactTs === undefined
+      ? baseEndedAt
+      : Math.max(baseEndedAt, lastFactTs);
+  const lastEventTs = lastFactTs ?? baseEndedAt;
   const timelineResult = buildTimeline(pairs, isRunning, lastEventTs, lifecycleState);
 
   const errorLoopAlert = activeAlerts.find((alert) => alert.code === 'error_loop');
   const hasErrorLoop = errorLoopAlert !== undefined;
-  const hasTurnFacts = hasFactsLedger && (turnFacts.length > 0 || totals.actionCount === 0);
+  const hasTurnFacts = hasFactsLedger && (mergedTurnFacts.length > 0 || totals.actionCount === 0);
   const deliveryReceipt = hasTurnFacts
     ? evaluateDeliveryReceipt({
-        facts: turnFacts,
+        facts: mergedTurnFacts,
         hasErrorLoop,
         ...(cwd === undefined ? {} : { cwd }),
       })
     : undefined;
   const stopAttribution = hasTurnFacts
-    ? evaluateStopAttribution({ facts: turnFacts, isRunning })
+    ? evaluateStopAttribution({
+        facts: mergedTurnFacts,
+        isRunning,
+        ...(deliveryReceipt === undefined ? {} : { deliveryReceipt }),
+      })
     : undefined;
-  const telemetry = hasTurnFacts ? aggregateTurnTelemetry(turnFacts) : undefined;
+  const telemetry = hasTurnFacts ? aggregateTurnTelemetry(mergedTurnFacts) : undefined;
   const evidenceLevel = computeTurnEvidenceLevel(episodes, totals, activeAlerts, deliveryReceipt);
 
   let activeGuardrail: GuardrailAlert | undefined;
@@ -1158,7 +1196,7 @@ function buildTurn(
           }
         : undefined;
     activeGuardrail = evaluateRuntimeGuardrails({
-      facts: turnFacts,
+      facts: mergedTurnFacts,
       userPrompt: rawPrompt,
       ...(cwd === undefined ? {} : { cwd }),
       ...(errorLoopInfo === undefined ? {} : { errorLoopInfo }),
@@ -1277,9 +1315,21 @@ function buildZeroActionTurn(
   const planSteps = turnPlanSteps?.get(turnIndex);
   const hasPlanSteps = planSteps !== undefined && planSteps.length > 0;
   const turnFacts = slice?.facts ?? [];
+  const deliveryReceipt =
+    hasFactsLedger && !isRunning
+      ? evaluateDeliveryReceipt({
+          facts: turnFacts,
+          hasErrorLoop: false,
+          ...(cwd === undefined ? {} : { cwd }),
+        })
+      : undefined;
   const stopAttribution =
     hasFactsLedger && turnFacts.length > 0
-      ? evaluateStopAttribution({ facts: turnFacts, isRunning })
+      ? evaluateStopAttribution({
+          facts: turnFacts,
+          isRunning,
+          ...(deliveryReceipt === undefined ? {} : { deliveryReceipt }),
+        })
       : undefined;
   const telemetry =
     hasFactsLedger && turnFacts.length > 0 ? aggregateTurnTelemetry(turnFacts) : undefined;
@@ -1304,14 +1354,6 @@ function buildZeroActionTurn(
     lastEventTs > 0 ? lastEventTs : undefined,
     lifecycleState,
   );
-  const deliveryReceipt =
-    hasFactsLedger && !isRunning
-      ? evaluateDeliveryReceipt({
-          facts: turnFacts,
-          hasErrorLoop: false,
-          ...(cwd === undefined ? {} : { cwd }),
-        })
-      : undefined;
 
   let activeGuardrail: GuardrailAlert | undefined;
   if (isRunning && hasFactsLedger && lifecycleState === 'stalled') {
@@ -1395,17 +1437,38 @@ export function buildTurnProjections(
   const sessionSettled = lifecycleState === 'idle' || lifecycleState === 'aborted';
   const sessionActive = lifecycleState !== undefined && !sessionSettled;
   const factById = new Map<string, FactEvent>();
+  const factOrderById = new Map<string, number>();
   const finishedByCallId = new Map<string, ActionFinishedFact>();
   const hasFactsLedger = options?.facts !== undefined;
-  for (const fact of options?.facts ?? []) {
+  const ledgerFacts = options?.facts ?? [];
+  for (let index = 0; index < ledgerFacts.length; index += 1) {
+    const fact = ledgerFacts[index]!;
     factById.set(fact.id, fact);
+    factOrderById.set(fact.id, index);
     if (fact.kind === 'action_finished') {
       finishedByCallId.set(fact.callId, fact);
     }
   }
+  const promptSlices = sliceFactsByPromptTurn(options?.facts);
+  const turnGroups = groupByTurn(episodes);
+  const hasAnyUserPrompt = ledgerFacts.some((fact) => fact.kind === 'user_prompt');
+  const fallbackTurn0Slice: PromptTurnSlice | undefined =
+    !hasAnyUserPrompt &&
+    turnGroups.length === 1 &&
+    turnGroups[0]?.turnIndex === 0 &&
+    ledgerFacts.length > 0
+      ? {
+          startedAt: ledgerFacts[0]!.ts,
+          endedAt: ledgerFacts[ledgerFacts.length - 1]!.ts,
+          facts: [...ledgerFacts],
+        }
+      : undefined;
   const turns: TurnProjection[] = [];
   const emittedTurnIndices = new Set<number>();
-  for (const group of groupByTurn(episodes)) {
+  for (const group of turnGroups) {
+    const promptSlice =
+      promptSlices.get(group.turnIndex) ??
+      (group.turnIndex === 0 ? fallbackTurn0Slice : undefined);
     const turn = buildTurn(
       group,
       turnPrompts,
@@ -1415,10 +1478,12 @@ export function buildTurnProjections(
       options?.turnProgressNotes,
       options?.turnPlanSteps,
       factById,
+      factOrderById,
       finishedByCallId,
       lifecycleState,
       hasFactsLedger,
       options?.cwd,
+      promptSlice,
     );
     if (turn !== undefined) {
       turns.push(turn);
@@ -1433,7 +1498,6 @@ export function buildTurnProjections(
         latestPromptTurnIndex = turnIndex;
       }
     }
-    const promptSlices = sliceFactsByPromptTurn(options?.facts);
     for (const [turnIndex, rawPrompt] of [...turnPrompts.entries()].sort((a, b) => a[0] - b[0])) {
       if (emittedTurnIndices.has(turnIndex)) {
         continue;

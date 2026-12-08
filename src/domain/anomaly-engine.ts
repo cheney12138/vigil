@@ -326,6 +326,25 @@ export function isBenignPluginPreToolHookBlock(
   return false;
 }
 
+const BENIGN_UPSTREAM_RETRY_PATTERNS: readonly RegExp[] = [
+  /\bapi\s+error\s*\(attempt\s+\d+\)/iu,
+  /\bno\s+capacity\s+available\b/iu,
+  /\b(?:http\s+503|status\s+503|503\s+service\s+unavailable|service\s+unavailable|temporarily\s+unavailable|overloaded_error)\b/iu,
+  /\b(?:http\s+429|rate[_ ]limit(?:ed)?|too\s+many\s+requests)\b/iu,
+];
+
+/**
+ * Identify transient upstream LLM/provider capacity or rate-limit retries so they
+ * do not falsely trigger code `error_loop` alerts.
+ */
+export function isBenignUpstreamRetryError(errorSummary: string | undefined): boolean {
+  const text = (errorSummary ?? '').trim();
+  if (text.length === 0) {
+    return false;
+  }
+  return BENIGN_UPSTREAM_RETRY_PATTERNS.some((pattern) => pattern.test(text));
+}
+
 function extractCommandDirs(command: string | undefined): string[] {
   if (!command) {
     return [];
@@ -749,6 +768,9 @@ export class AnomalyEngine {
         continue;
       }
       if (isBenignPluginPreToolHookBlock(fact.errorSummary, info?.category, fact.tool)) {
+        continue;
+      }
+      if (isBenignUpstreamRetryError(fact.errorSummary)) {
         continue;
       }
       const rawFingerprint =

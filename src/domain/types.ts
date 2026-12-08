@@ -384,6 +384,10 @@ export interface StopAttribution {
   readonly resumePrompt?: string;
   /** True when the stop was caused by a transient network/stream/upstream error suitable for automatic retry. */
   readonly retryable?: boolean;
+  /** True when meaningful work (verified pass or irreversible command) already succeeded before a tail stream disconnect. */
+  readonly completedBeforeStop?: boolean;
+  /** Short command summary when an irreversible command succeeded before the tail disconnect, warning against blind retries. */
+  readonly irreversibleCommand?: string;
   readonly model?: string;
   readonly provider?: string;
   readonly stopReason?: string;

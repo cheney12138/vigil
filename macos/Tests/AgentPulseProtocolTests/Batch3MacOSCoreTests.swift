@@ -242,7 +242,7 @@ final class Batch3MacOSCoreTests: XCTestCase {
         await bridge.performSingleScanForTesting()
 
         let card = try XCTUnwrap(store.pendingInteractions.first(where: { $0.sessionId == "agy-batch3-1" }))
-        XCTAssertEqual(card.presentationMode, .openHostOnly)
+        XCTAssertEqual(card.presentationMode, .hostPermission)
 
         await bridge.performChoice(.openPanel, for: card.requestId)
         await bridge.performSingleScanForTesting()

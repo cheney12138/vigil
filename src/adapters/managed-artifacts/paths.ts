@@ -7,7 +7,7 @@
 // ============================================================================
 
 import { createHash } from 'node:crypto';
-import { realpathSync } from 'node:fs';
+import { chmodSync, mkdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 
@@ -43,6 +43,24 @@ export function resolveVigilRoot(options?: VigilPathOptions): string {
 
   const homeDir = nonEmptyTrimmed(options?.homeDir) ?? homedir();
   return join(homeDir, '.vigil');
+}
+
+/**
+ * Best-effort ensures the `~/.vigil/` directory exists with owner-only `0o700` permissions.
+ * Strictly fail-safe so sandboxed or restricted environments never fail.
+ */
+export function ensurePrivateVigilDir(vigilRoot?: string): void {
+  const dir = nonEmptyTrimmed(vigilRoot) ?? resolveVigilRoot();
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+  } catch {
+    return;
+  }
+  try {
+    chmodSync(dir, 0o700);
+  } catch {
+    // Fail-safe: ignore permission hardening failures in sandboxed/read-only environments.
+  }
 }
 
 export function vigilManifestPath(options?: VigilPathOptions): string {

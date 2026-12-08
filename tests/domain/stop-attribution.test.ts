@@ -379,6 +379,213 @@ describe('evaluateStopAttribution', () => {
     expect(netErr?.label).toBe('网络波动中断');
     expect(netErr?.reason).toContain('网络或流连接中断');
     expect(netErr?.retryable).toBe(true);
+    expect(netErr?.completedBeforeStop).toBeUndefined();
+  });
+
+  it('downgrades tail 503 after verified_pass deliveryReceipt to amber completedBeforeStop with retryable=false', () => {
+    const facts: FactEvent[] = [
+      { id: 'f1', parentId: null, ts: TS, kind: 'user_prompt', text: '修复并跑测试' },
+      {
+        id: 'f2',
+        parentId: 'f1',
+        ts: TS + 100,
+        kind: 'action_started',
+        callId: 'c1',
+        tool: 'edit',
+        category: 'mutate',
+        targetPath: 'src/a.ts',
+      },
+      {
+        id: 'f3',
+        parentId: 'f2',
+        ts: TS + 200,
+        kind: 'action_finished',
+        callId: 'c1',
+        tool: 'edit',
+        isError: false,
+      },
+      {
+        id: 'f4',
+        parentId: 'f3',
+        ts: TS + 300,
+        kind: 'action_started',
+        callId: 'c2',
+        tool: 'bash',
+        category: 'verify',
+        command: 'npm test',
+      },
+      {
+        id: 'f5',
+        parentId: 'f4',
+        ts: TS + 400,
+        kind: 'action_finished',
+        callId: 'c2',
+        tool: 'bash',
+        isError: false,
+      },
+      {
+        id: 'f6',
+        parentId: 'f5',
+        ts: TS + 500,
+        kind: 'assistant_note',
+        text: '',
+        hasThinking: false,
+        stopReason: 'error',
+        model: 'anthropic/claude-opus-4',
+        errorMessage: 'API error: HTTP 503 upstream unavailable',
+      },
+    ];
+
+    const attr = evaluateStopAttribution({
+      facts,
+      isRunning: false,
+      deliveryReceipt: {
+        verdict: 'verified_pass',
+        summary: '已通过 npm test',
+        mutatedSourceFiles: 1,
+      },
+    });
+    expect(attr).toBeDefined();
+    expect(attr?.kind).toBe('llm_api_error');
+    expect(attr?.severity).toBe('amber');
+    expect(attr?.completedBeforeStop).toBe(true);
+    expect(attr?.irreversibleCommand).toBeUndefined();
+    expect(attr?.retryable).toBe(false);
+    expect(attr?.label).toBe('网络波动（改动已通过校验）');
+    expect(attr?.reason).toContain('本轮改动已实测通过');
+    expect(attr?.resumePrompt).toContain('本轮改动已通过校验');
+    expect(attr?.resumePrompt).toContain('无需从头重做');
+  });
+
+  it('downgrades tail 503 after succeeded irreversible command (mcak release / git push) to amber, while keeping --dry-run and failed commands red', () => {
+    const makePushFacts = (command: string, isError: boolean): FactEvent[] => [
+      { id: 'f1', parentId: null, ts: TS, kind: 'user_prompt', text: '发版并推送' },
+      {
+        id: 'f2',
+        parentId: 'f1',
+        ts: TS + 100,
+        kind: 'action_started',
+        callId: 'c1',
+        tool: 'bash',
+        category: 'mutate',
+        command,
+      },
+      {
+        id: 'f3',
+        parentId: 'f2',
+        ts: TS + 200,
+        kind: 'action_finished',
+        callId: 'c1',
+        tool: 'bash',
+        isError,
+      },
+      {
+        id: 'f4',
+        parentId: 'f3',
+        ts: TS + 300,
+        kind: 'assistant_note',
+        text: '',
+        hasThinking: false,
+        stopReason: 'error',
+        model: 'openai/gpt-5',
+        errorMessage: 'HTTP 503 stream reading error',
+      },
+    ];
+
+    const releaseAttr = evaluateStopAttribution({
+      facts: makePushFacts('mcak release 0.1.3', false),
+      isRunning: false,
+    });
+    expect(releaseAttr?.severity).toBe('amber');
+    expect(releaseAttr?.completedBeforeStop).toBe(true);
+    expect(releaseAttr?.irreversibleCommand).toBe('mcak release 0.1.3');
+    expect(releaseAttr?.retryable).toBe(false);
+    expect(releaseAttr?.label).toBe('收尾流中断（产物已落地）');
+    expect(releaseAttr?.reason).toContain('`mcak release 0.1.3`');
+    expect(releaseAttr?.resumePrompt).toContain('切勿重复执行已完成的推送/发版等不可逆操作');
+
+    const pushAttr = evaluateStopAttribution({
+      facts: makePushFacts('cd /repo && git push origin main', false),
+      isRunning: false,
+    });
+    expect(pushAttr?.severity).toBe('amber');
+    expect(pushAttr?.completedBeforeStop).toBe(true);
+    expect(pushAttr?.irreversibleCommand).toBe('git push origin main');
+    expect(pushAttr?.retryable).toBe(false);
+
+    const dryRunAttr = evaluateStopAttribution({
+      facts: makePushFacts('git push --dry-run origin main', false),
+      isRunning: false,
+    });
+    expect(dryRunAttr?.severity).toBe('red');
+    expect(dryRunAttr?.completedBeforeStop).toBeUndefined();
+    expect(dryRunAttr?.irreversibleCommand).toBeUndefined();
+    expect(dryRunAttr?.retryable).toBe(true);
+
+    const shortDryRunAttr = evaluateStopAttribution({
+      facts: makePushFacts('git push -n origin main', false),
+      isRunning: false,
+    });
+    expect(shortDryRunAttr?.severity).toBe('red');
+    expect(shortDryRunAttr?.completedBeforeStop).toBeUndefined();
+    expect(shortDryRunAttr?.retryable).toBe(true);
+
+    const failedPushAttr = evaluateStopAttribution({
+      facts: makePushFacts('git push origin main', true),
+      isRunning: false,
+    });
+    expect(failedPushAttr?.severity).toBe('red');
+    expect(failedPushAttr?.completedBeforeStop).toBeUndefined();
+    expect(failedPushAttr?.irreversibleCommand).toBeUndefined();
+    expect(failedPushAttr?.retryable).toBe(true);
+  });
+
+  it('keeps mid-turn 503 without verified_pass or irreversible command as red and retryable=true', () => {
+    const facts: FactEvent[] = [
+      { id: 'f1', parentId: null, ts: TS, kind: 'user_prompt', text: '改代码' },
+      {
+        id: 'f2',
+        parentId: 'f1',
+        ts: TS + 100,
+        kind: 'action_started',
+        callId: 'c1',
+        tool: 'edit',
+        category: 'mutate',
+        targetPath: 'src/a.ts',
+      },
+      {
+        id: 'f3',
+        parentId: 'f2',
+        ts: TS + 200,
+        kind: 'action_finished',
+        callId: 'c1',
+        tool: 'edit',
+        isError: false,
+      },
+      {
+        id: 'f4',
+        parentId: 'f3',
+        ts: TS + 300,
+        kind: 'assistant_note',
+        text: '',
+        hasThinking: false,
+        stopReason: 'error',
+        errorMessage: 'API error (attempt 1): HTTP 503',
+      },
+    ];
+    const attr = evaluateStopAttribution({
+      facts,
+      isRunning: false,
+      deliveryReceipt: {
+        verdict: 'unverified_mutation',
+        summary: '未验证修改',
+        mutatedSourceFiles: 1,
+      },
+    });
+    expect(attr?.severity).toBe('red');
+    expect(attr?.retryable).toBe(true);
+    expect(attr?.completedBeforeStop).toBeUndefined();
+    expect(attr?.label).toBe('网络波动中断');
   });
 });
 
@@ -577,5 +784,152 @@ describe('Pi JSONL -> SessionEngine -> WorkWave stopAttribution end-to-end', () 
     expect(workspaces[0]?.waves[0]?.stopAttribution?.kind).toBe('llm_api_error');
     expect(workspaces[0]?.waves[0]?.health).toBe('alert');
     expect(buildNotchPillState(workspaces).dotTone).toBe('alert');
+  });
+
+  it('retains trailing recovery assistant_note stranded after transient error in SessionEngine and updates endedAt', () => {
+    const engine = new SessionEngine();
+    engine.appendAll([
+      {
+        id: 'm1',
+        parentId: null,
+        ts: TS,
+        kind: 'session_meta',
+        sessionId: 'sess-503-recover',
+        agentType: 'pi',
+        cwd: CWD,
+      },
+      { id: 'u1', parentId: null, ts: TS + 1_000, kind: 'user_prompt', text: '修复问题并验证' },
+      {
+        id: 'a1-start',
+        parentId: 'u1',
+        ts: TS + 2_000,
+        kind: 'action_started',
+        callId: 'call-1',
+        tool: 'bash',
+        category: 'verify',
+        command: 'npm test',
+      },
+      {
+        id: 'a1-end',
+        parentId: 'a1-start',
+        ts: TS + 3_000,
+        kind: 'action_finished',
+        callId: 'call-1',
+        tool: 'bash',
+        isError: false,
+      },
+      {
+        id: 'n1-err',
+        parentId: 'a1-end',
+        ts: TS + 4_000,
+        kind: 'assistant_note',
+        text: '',
+        hasThinking: false,
+        stopReason: 'error',
+        errorMessage: 'API error (attempt 1): HTTP 503',
+      },
+      {
+        id: 'n2-recover',
+        parentId: 'n1-err',
+        ts: TS + 8_000,
+        kind: 'assistant_note',
+        text: '测试全部通过，已完成交付。',
+        hasThinking: false,
+        stopReason: 'stop',
+        outputTokens: 24,
+        totalTokens: 12_000,
+      },
+    ]);
+
+    const projection = engine.getProjection();
+    expect(projection.turns).toHaveLength(1);
+    const turn = projection.turns[0]!;
+    expect(turn.stopAttribution).toBeUndefined();
+    expect(turn.endedAt).toBe(TS + 8_000);
+    expect(turn.assistantSummary).toContain('测试全部通过');
+    expect(turn.telemetry?.llmCalls).toBe(1);
+    expect(turn.telemetry?.outputTokens).toBe(24);
+  });
+
+  it('keeps turn facts strictly isolated per turnIndex when merging prompt slices', () => {
+    const engine = new SessionEngine();
+    engine.appendAll([
+      {
+        id: 'm1',
+        parentId: null,
+        ts: TS,
+        kind: 'session_meta',
+        sessionId: 'sess-two-turns',
+        agentType: 'pi',
+        cwd: CWD,
+      },
+      { id: 'u1', parentId: null, ts: TS + 1_000, kind: 'user_prompt', text: '第一轮' },
+      {
+        id: 'a1-start',
+        parentId: 'u1',
+        ts: TS + 2_000,
+        kind: 'action_started',
+        callId: 'call-1',
+        tool: 'bash',
+        category: 'verify',
+        command: 'npm test',
+      },
+      {
+        id: 'a1-end',
+        parentId: 'a1-start',
+        ts: TS + 3_000,
+        kind: 'action_finished',
+        callId: 'call-1',
+        tool: 'bash',
+        isError: false,
+      },
+      {
+        id: 'n1-ok',
+        parentId: 'a1-end',
+        ts: TS + 4_000,
+        kind: 'assistant_note',
+        text: '第一轮完成',
+        hasThinking: false,
+        stopReason: 'stop',
+      },
+      { id: 'u2', parentId: 'n1-ok', ts: TS + 10_000, kind: 'user_prompt', text: '第二轮' },
+      {
+        id: 'a2-start',
+        parentId: 'u2',
+        ts: TS + 11_000,
+        kind: 'action_started',
+        callId: 'call-2',
+        tool: 'edit',
+        category: 'mutate',
+        targetPath: 'src/x.ts',
+      },
+      {
+        id: 'a2-end',
+        parentId: 'a2-start',
+        ts: TS + 12_000,
+        kind: 'action_finished',
+        callId: 'call-2',
+        tool: 'edit',
+        isError: false,
+      },
+      {
+        id: 'n2-err',
+        parentId: 'a2-end',
+        ts: TS + 13_000,
+        kind: 'assistant_note',
+        text: '',
+        hasThinking: false,
+        stopReason: 'error',
+        errorMessage: 'HTTP 503',
+      },
+    ]);
+
+    const projection = engine.getProjection();
+    expect(projection.turns).toHaveLength(2);
+    expect(projection.turns[0]?.stopAttribution).toBeUndefined();
+    expect(projection.turns[0]?.endedAt).toBe(TS + 4_000);
+    expect(projection.turns[1]?.stopAttribution?.kind).toBe('llm_api_error');
+    expect(projection.turns[1]?.stopAttribution?.severity).toBe('red');
+    expect(projection.turns[1]?.endedAt).toBe(TS + 13_000);
   });
 });

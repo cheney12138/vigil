@@ -37,9 +37,9 @@ describe('defaultLaunchAgentPlistPath', () => {
     );
   });
 
-  it('defaults daemon log path to ~/Library/Logs/AgentPulse/daemon.log', () => {
+  it('defaults daemon log path to ~/Library/Logs/Vigil/daemon.log', () => {
     expect(DEFAULT_LAUNCH_AGENT_LOG_PATH).toBe(
-      path.join(os.homedir(), 'Library', 'Logs', 'AgentPulse', 'daemon.log'),
+      path.join(os.homedir(), 'Library', 'Logs', 'Vigil', 'daemon.log'),
     );
   });
 });

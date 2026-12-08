@@ -6,8 +6,8 @@
 //      绝不能因为记黑匣子日志把 Daemon 或 AGY PreToolUse Hook 弄崩。
 //   2. 严格限容：单文件默认上限 5MB，最多保留 2 个备份（.1.jsonl / .2.jsonl），
 //      总磁盘占用封顶 ≤ 15MB。
-//   3. 跨重启可观测：默认落盘到 ~/Library/Logs/AgentPulse/，配合 CLI `trace`
-//      合并回溯 Daemon + Hook + macOS App 的时间线。
+//   3. 跨重启可观测：默认落盘到 ~/Library/Logs/Vigil/（兼容读取旧 ~/Library/Logs/AgentPulse/），
+//      配合 CLI `trace` 合并回溯 Daemon + Hook + macOS App 的时间线。
 // ============================================================================
 
 import {
@@ -54,6 +54,10 @@ export interface ReadRecentTraceOptions {
 }
 
 export function defaultTraceLogDir(): string {
+  return join(homedir(), 'Library', 'Logs', 'Vigil');
+}
+
+export function legacyTraceLogDir(): string {
   return join(homedir(), 'Library', 'Logs', 'AgentPulse');
 }
 
@@ -112,7 +116,7 @@ export class FileTraceRecorder implements TraceRecorderPort {
         return;
       }
       if (!this.dirCreated) {
-        mkdirSync(dirname(this.filePath), { recursive: true });
+        mkdirSync(dirname(this.filePath), { recursive: true, mode: 0o700 });
         this.dirCreated = true;
       }
       if (this.currentBytes === undefined) {
@@ -259,23 +263,12 @@ function readTraceFile(
   };
 }
 
-/**
- * 合并读取 daemon-trace.jsonl（必要时含 .1.jsonl）与 app-trace.jsonl，
- * 按 ts 升序排列，支持 lastMs、event 子串过滤与最新 N 条截断。
- */
-export function readRecentTraceEntries(options: ReadRecentTraceOptions = {}): TraceEntry[] {
-  const logDir = options.logDir ?? defaultTraceLogDir();
-  const limit =
-    options.limit !== undefined && Number.isFinite(options.limit) && options.limit > 0
-      ? Math.floor(options.limit)
-      : DEFAULT_RECENT_LIMIT;
-  const cutoff =
-    options.lastMs !== undefined && Number.isFinite(options.lastMs) && options.lastMs > 0
-      ? Date.now() - options.lastMs
-      : undefined;
-  const rawFilter = options.eventFilter?.trim();
-  const eventNeedle = rawFilter !== undefined && rawFilter.length > 0 ? rawFilter.toLowerCase() : undefined;
-
+function readDirTraceEntries(
+  logDir: string,
+  limit: number,
+  cutoff: number | undefined,
+  eventNeedle: string | undefined,
+): TraceEntry[] {
   const daemonPrimaryPath = join(logDir, 'daemon-trace.jsonl');
   const daemonPrimary = readTraceFile(daemonPrimaryPath, 'daemon', cutoff, eventNeedle);
   const daemonEntries = [...daemonPrimary.entries];
@@ -292,7 +285,59 @@ export function readRecentTraceEntries(options: ReadRecentTraceOptions = {}): Tr
   const appPrimaryPath = join(logDir, 'app-trace.jsonl');
   const appPrimary = readTraceFile(appPrimaryPath, 'app', cutoff, eventNeedle);
 
-  const merged = [...daemonEntries, ...appPrimary.entries];
+  const hookPrimaryPath = join(logDir, 'hook-trace.jsonl');
+  const hookPrimary = readTraceFile(hookPrimaryPath, 'hook', cutoff, eventNeedle);
+
+  return [...daemonEntries, ...appPrimary.entries, ...hookPrimary.entries];
+}
+
+function traceDedupeKey(entry: TraceEntry): string {
+  return `${entry.ts}|${entry.source}|${entry.event}|${entry.pid ?? ''}`;
+}
+
+/**
+ * 合并读取 daemon-trace.jsonl（必要时含 .1.jsonl）、app-trace.jsonl 与 hook-trace.jsonl，
+ * 未显式指定 logDir 时同时兼容读取 legacy ~/Library/Logs/AgentPulse/ 目录；
+ * 去重相同 (ts, source, event, pid) 条目后按 ts 升序排列，支持 lastMs、event 子串过滤与最新 N 条截断。
+ */
+export function readRecentTraceEntries(options: ReadRecentTraceOptions = {}): TraceEntry[] {
+  const explicitLogDir = options.logDir;
+  const limit =
+    options.limit !== undefined && Number.isFinite(options.limit) && options.limit > 0
+      ? Math.floor(options.limit)
+      : DEFAULT_RECENT_LIMIT;
+  const cutoff =
+    options.lastMs !== undefined && Number.isFinite(options.lastMs) && options.lastMs > 0
+      ? Date.now() - options.lastMs
+      : undefined;
+  const rawFilter = options.eventFilter?.trim();
+  const eventNeedle = rawFilter !== undefined && rawFilter.length > 0 ? rawFilter.toLowerCase() : undefined;
+
+  const dirsToRead: string[] = [];
+  if (explicitLogDir !== undefined) {
+    dirsToRead.push(explicitLogDir);
+  } else {
+    const primaryDir = defaultTraceLogDir();
+    dirsToRead.push(primaryDir);
+    const legacyDir = legacyTraceLogDir();
+    if (legacyDir !== primaryDir && existsSync(legacyDir)) {
+      dirsToRead.push(legacyDir);
+    }
+  }
+
+  const seen = new Set<string>();
+  const merged: TraceEntry[] = [];
+  for (const dir of dirsToRead) {
+    for (const entry of readDirTraceEntries(dir, limit, cutoff, eventNeedle)) {
+      const key = traceDedupeKey(entry);
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      merged.push(entry);
+    }
+  }
+
   merged.sort((left, right) => left.ts - right.ts);
   if (merged.length <= limit) {
     return merged;

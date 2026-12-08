@@ -112,6 +112,10 @@ struct WaveCard: View {
 
     /// 头部状态标签：明确区分「执行工具」vs「LLM 思考中」vs「压缩上下文」vs 结束态四级交付结论。
     private var statusKind: WaveStatusKind {
+        Self.resolveStatusKind(for: wave)
+    }
+
+    private static func resolveStatusKind(for wave: WorkWave) -> WaveStatusKind {
         let states = wave.isRunning ? wave.activeWorkerStates : wave.workers.map(\.liveState)
         if wave.isRunning {
             if states.contains(.stalled) { return .stalled }
@@ -124,6 +128,12 @@ struct WaveCard: View {
         }
         if wave.deliveryReceipt?.isFailingExit == true { return .failingExit }
         if let attr = wave.stopAttribution, attr.isLlmFault {
+            if attr.isCompletedBeforeStop {
+                if wave.deliveryReceipt?.isVerifiedPass == true {
+                    return .verifiedPass
+                }
+                return .llmSilentStop
+            }
             return attr.isRed ? .llmStopError : .llmSilentStop
         }
         if wave.deliveryReceipt?.isSandboxBlocked == true { return .sandboxBlocked }
@@ -137,8 +147,12 @@ struct WaveCard: View {
         return .done
     }
 
-    private var statusLabel: String {
-        switch statusKind {
+    static func resolveStatusLabel(for wave: WorkWave) -> String {
+        resolveStatusLabel(for: wave, kind: resolveStatusKind(for: wave))
+    }
+
+    private static func resolveStatusLabel(for wave: WorkWave, kind: WaveStatusKind) -> String {
+        switch kind {
         case .executingTool: return "执行工具"
         case .thinking: return "LLM 思考中"
         case .compacting: return "压缩上下文"
@@ -159,6 +173,10 @@ struct WaveCard: View {
             return label.isEmpty ? "LLM 空回早停" : label
         case .done: return "已完成"
         }
+    }
+
+    private var statusLabel: String {
+        Self.resolveStatusLabel(for: wave, kind: statusKind)
     }
 
     private var statusIcon: String {
@@ -737,6 +755,17 @@ struct WaveCard: View {
         }
     }
 
+    static func shouldShowStopAttributionRetryAction(
+        _ attr: StopAttribution,
+        isAntigravityWave: Bool
+    ) -> Bool {
+        attr.retryable == true && !attr.isCompletedBeforeStop && isAntigravityWave
+    }
+
+    static func stopAttributionCopyToast(for attr: StopAttribution) -> String {
+        attr.isCompletedBeforeStop ? "核对指令已复制 ✓" : "续跑指令已复制 ✓"
+    }
+
     @ViewBuilder
     private var stopAttributionStrip: some View {
         if !wave.isRunning,
@@ -746,13 +775,16 @@ struct WaveCard: View {
             if !reason.isEmpty {
                 let trimmedPrompt = attr.resumePrompt?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let prompt = (trimmedPrompt?.isEmpty == false) ? trimmedPrompt : nil
-                let showRetryAction = attr.retryable == true && isAntigravityWave
+                let showRetryAction = Self.shouldShowStopAttributionRetryAction(
+                    attr,
+                    isAntigravityWave: isAntigravityWave
+                )
                 CompactAlertStrip(
                     reason: reason,
-                    isCritical: attr.isRed,
+                    isCritical: attr.isRed && !attr.isCompletedBeforeStop,
                     steeringPrompt: prompt,
                     onCopy: { prompt in
-                        store.copyToClipboard(prompt, toast: "续跑指令已复制 ✓")
+                        store.copyToClipboard(prompt, toast: Self.stopAttributionCopyToast(for: attr))
                     },
                     actionLabel: showRetryAction ? "去窗口重试" : nil,
                     onAction: showRetryAction

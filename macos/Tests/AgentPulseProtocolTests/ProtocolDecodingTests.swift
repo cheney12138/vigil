@@ -1,4 +1,5 @@
 import XCTest
+import SwiftUI
 
 @testable import AgentPulseNotch
 
@@ -1857,6 +1858,149 @@ final class ProtocolDecodingTests: XCTestCase {
 
         let legacyWave = try JSONDecoder().decode(WorkWave.self, from: Data(#"{"id":"wave-legacy"}"#.utf8))
         XCTAssertNil(legacyWave.stopAttribution)
+        XCTAssertNil(silentAttr.completedBeforeStop)
+        XCTAssertNil(silentAttr.irreversibleCommand)
+        XCTAssertFalse(silentAttr.isCompletedBeforeStop)
+        XCTAssertNil(errorAttr.completedBeforeStop)
+        XCTAssertNil(errorAttr.irreversibleCommand)
+        XCTAssertFalse(errorAttr.isCompletedBeforeStop)
+    }
+
+    func testDecodesStopAttributionCompletedBeforeStopAndIrreversibleCommand() throws {
+        let completedTailJson = """
+        {
+          "id": "wave-completed-tail-disconnect",
+          "mode": "single_turn",
+          "userPrompt": "打包发布新版本并验证",
+          "summary": "已完成测试并通过验收",
+          "isRunning": false,
+          "startedAt": 1759260900000,
+          "endedAt": 1759260945000,
+          "deliveryReceipt": {
+            "verdict": "verified_pass",
+            "summary": "测试已实测通过",
+            "mutatedSourceFiles": 2
+          },
+          "stopAttribution": {
+            "kind": "llm_api_error",
+            "blame": "llm",
+            "severity": "amber",
+            "label": "尾端断连（已完成）",
+            "reason": "主体改动与验收已完成，仅尾端流连接断开；已跳过自动重试以防重复执行",
+            "resumePrompt": "请仅核对 git status 与最新测试结果，不要重新执行发布命令。",
+            "errorMessage": "stream disconnected before response.completed",
+            "retryable": false,
+            "completedBeforeStop": true,
+            "irreversibleCommand": "mcak release 0.1.4"
+          }
+        }
+        """
+        let wave = try JSONDecoder().decode(WorkWave.self, from: Data(completedTailJson.utf8))
+        let attr = try XCTUnwrap(wave.stopAttribution)
+        XCTAssertEqual(attr.completedBeforeStop, true)
+        XCTAssertTrue(attr.isCompletedBeforeStop)
+        XCTAssertEqual(attr.irreversibleCommand, "mcak release 0.1.4")
+        XCTAssertEqual(attr.severity, "amber")
+        XCTAssertFalse(attr.isRed)
+        XCTAssertEqual(attr.retryable, false)
+        XCTAssertTrue(wave.hasVisibleAmberAlert)
+        XCTAssertFalse(wave.hasVisibleRedAlert())
+
+        // Verify wave status badge stays calm when completedBeforeStop + verified_pass
+        XCTAssertEqual(WaveCard.resolveStatusLabel(for: wave), "已实测通过")
+        XCTAssertEqual(WaveCard.stopAttributionCopyToast(for: attr), "核对指令已复制 ✓")
+        XCTAssertFalse(WaveCard.shouldShowStopAttributionRetryAction(attr, isAntigravityWave: true))
+
+        // Verify normal red llm_api_error without completedBeforeStop keeps red status & retry toast
+        let normalErrorWave = try JSONDecoder().decode(
+            WorkWave.self,
+            from: Data("""
+            {
+              "id": "wave-normal-llm-error",
+              "isRunning": false,
+              "stopAttribution": {
+                "kind": "llm_api_error",
+                "blame": "llm",
+                "severity": "red",
+                "label": "LLM 接口报错",
+                "reason": "上游模型返回 503 Service Unavailable",
+                "retryable": true
+              }
+            }
+            """.utf8)
+        )
+        let normalAttr = try XCTUnwrap(normalErrorWave.stopAttribution)
+        XCTAssertFalse(normalAttr.isCompletedBeforeStop)
+        XCTAssertEqual(WaveCard.resolveStatusLabel(for: normalErrorWave), "LLM 接口报错")
+        XCTAssertEqual(WaveCard.stopAttributionCopyToast(for: normalAttr), "续跑指令已复制 ✓")
+        XCTAssertTrue(WaveCard.shouldShowStopAttributionRetryAction(normalAttr, isAntigravityWave: true))
+    }
+
+    @MainActor
+    func testWaveCardWithCompletedBeforeStopAmberAttributionRendersOffscreenWithoutCrash() throws {
+        let suiteName = "ProtocolDecodingTests.CompletedBeforeStopWaveCard.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = PulseStore(
+            socketPath: "/tmp/vigil-test-\(UUID().uuidString).sock",
+            userDefaults: defaults
+        )
+
+        let waveJson = """
+        {
+          "id": "wave-completed-before-stop-ui",
+          "mode": "single_turn",
+          "title": "校验尾端断连冷静态渲染",
+          "summary": "已完成并实测通过",
+          "userPrompt": "修改协议并运行 Swift 测试",
+          "agentTypes": ["antigravity"],
+          "startedAt": 1759260900000,
+          "endedAt": 1759260932000,
+          "isRunning": false,
+          "runningWorkerCount": 0,
+          "totalWorkerCount": 1,
+          "health": "watch",
+          "evidenceLevel": "verified_pass",
+          "actionCount": 6,
+          "mutationCount": 2,
+          "verifyPassCount": 1,
+          "verifyFailCount": 0,
+          "touchedFiles": ["macos/Sources/AgentPulseNotch/Models/ProtocolModels.swift"],
+          "inspectedFiles": [],
+          "primarySessionId": "sess-completed-stop",
+          "primaryTurnId": "turn-1",
+          "turnNumber": 1,
+          "dominantPhase": "verifying",
+          "microSteps": [],
+          "workers": [],
+          "deliveryReceipt": {
+            "verdict": "verified_pass",
+            "summary": "已实测通过",
+            "mutatedSourceFiles": 1
+          },
+          "stopAttribution": {
+            "kind": "llm_api_error",
+            "blame": "llm",
+            "severity": "amber",
+            "label": "尾端断连（已完成）",
+            "reason": "主体工作已完成，仅尾端连接中断，请核对结果而非盲目重跑",
+            "resumePrompt": "请仅核对测试输出与 git status。",
+            "retryable": false,
+            "completedBeforeStop": true,
+            "irreversibleCommand": "git push"
+          }
+        }
+        """
+        let wave = try JSONDecoder().decode(WorkWave.self, from: Data(waveJson.utf8))
+        let card = WaveCard(store: store, wave: wave, isFocusCard: true)
+            .frame(width: 460)
+            .background(Color.black)
+            .environment(\.colorScheme, .dark)
+
+        let renderer = ImageRenderer(content: card)
+        renderer.scale = 2.0
+        XCTAssertNotNil(renderer.cgImage, "含 completedBeforeStop=true 琥珀态 StopAttribution 的 WaveCard 应可正常离屏渲染")
     }
 
     // MARK: - Managed Agent Sources & Four-Brand Recognition

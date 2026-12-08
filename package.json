@@ -13,6 +13,7 @@
     "build": "npm run build:workspaces && tsc",
     "typecheck": "npm run build:workspaces && npm run typecheck --workspaces --if-present && tsc --noEmit",
     "test:pulse": "vitest run tests",
+    "eval:golden": "vitest run tests/golden/golden-replay.test.ts",
     "test:smartflow": "NODE_OPTIONS='--no-warnings' tsx --test packages/smartflow-core/test/*.test.ts packages/smartflow-adapters/test/*.test.ts",
     "test": "npm run test:pulse && npm run test:smartflow",
     "check:purity": "! grep -rnE \"from ['\\\"](node:|\\.\\./adapters|\\.\\./app)\" src/domain/ packages/policy/src/ packages/smartflow-core/domain/",

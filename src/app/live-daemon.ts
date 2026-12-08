@@ -65,6 +65,7 @@ import {
 } from '../adapters/smartflow/correction-recorder.js';
 import { FsArtifactRegistry } from '../adapters/managed-artifacts/fs-artifact-registry.js';
 import { FsHandbookStore } from '../adapters/managed-artifacts/fs-handbook-store.js';
+import { ensurePrivateVigilDir, resolveVigilRoot } from '../adapters/managed-artifacts/paths.js';
 import type { TrapMemoryPort } from '../adapters/smartflow/trap-memory.js';
 import type { CostWorkshopService } from '../adapters/smartflow/cost-workshop.js';
 import { createArtifactEffectivenessEnricher } from '../adapters/smartflow/artifact-effectiveness-evaluator.js';
@@ -1223,6 +1224,20 @@ export class LiveDaemon {
       return;
     }
     this.started = true;
+    const hasIsolatedVigilTarget =
+      nonEmpty(this.options.vigilRoot) !== undefined ||
+      nonEmpty(this.options.homeDir) !== undefined ||
+      nonEmpty(process.env['VIGIL_HOME']) !== undefined;
+    if (
+      hasIsolatedVigilTarget ||
+      (process.env['VITEST'] !== 'true' && process.env['NODE_ENV'] !== 'test')
+    ) {
+      const vigilRoot = resolveVigilRoot({
+        ...(this.options.homeDir === undefined ? {} : { homeDir: this.options.homeDir }),
+        ...(this.options.vigilRoot === undefined ? {} : { vigilRoot: this.options.vigilRoot }),
+      });
+      ensurePrivateVigilDir(vigilRoot);
+    }
     this.restoreRuntimeState();
     this.prewarmCodexDesktopThreads();
     this.assetCandidatesCache = this.loadAssetCandidatesSafe();

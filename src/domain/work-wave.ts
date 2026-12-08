@@ -2433,8 +2433,18 @@ const STOP_ATTRIBUTION_PRIORITY: Readonly<Record<StopAttributionKind, number>> =
 function mergeStopAttribution(
   entries: readonly WorkerEntry[],
   isRunning: boolean,
+  orchestratorEntry?: WorkerEntry,
 ): StopAttribution | undefined {
   if (isRunning) {
+    return undefined;
+  }
+  if (orchestratorEntry !== undefined) {
+    if (
+      !workerIsRunning(orchestratorEntry) &&
+      orchestratorEntry.turn?.stopAttribution !== undefined
+    ) {
+      return orchestratorEntry.turn.stopAttribution;
+    }
     return undefined;
   }
   let best: StopAttribution | undefined;
@@ -3390,7 +3400,7 @@ function buildOrchestratedWave(
   const liveProgressNote = isRunning ? pickLiveProgressNote(entries) : undefined;
   const planSteps = pickPlanSteps(turn, entries);
   const deliveryReceipt = mergeDeliveryReceipts(entries);
-  const stopAttribution = mergeStopAttribution(entries, isRunning);
+  const stopAttribution = mergeStopAttribution(entries, isRunning, master);
   const liveTelemetry = buildWaveLiveTelemetry(
     entries
       .map((entry) => entry.turn)

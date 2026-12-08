@@ -529,3 +529,130 @@ describe('probeEntriesForCommand · P1-12 工作区构建兜底不得劫持非�
     }
   });
 });
+
+describe('probeEntriesForCommand · 子树汇总 CPU 与打包工具识别', () => {
+  const workspaceCwd = '/Users/dev/agentBuild';
+
+  it('将 mcak release 派生出的 ditto / sign_update 识别为活跃构建进程', () => {
+    const dittoEntries: PsProcessEntry[] = [
+      {
+        pid: 9201,
+        ppid: 1,
+        cpuPercent: 0.2,
+        state: 'S',
+        command: '/bin/bash /opt/homebrew/bin/mcak release 0.1.4',
+      },
+      {
+        pid: 9202,
+        ppid: 9201,
+        cpuPercent: 4.2,
+        state: 'R',
+        command: 'ditto -c -k --keepParent build/Vigil.app Vigil.zip',
+      },
+    ];
+    const dittoRes = probeEntriesForCommand(dittoEntries, {
+      command: 'cd macos && mcak release 0.1.4',
+      commandKey: 'mcak release',
+      cwd: workspaceCwd,
+    });
+    expect(dittoRes.verdict).toBe('active_build_tree');
+    expect(dittoRes.pid).toBe(9202);
+
+    const signUpdateEntries: PsProcessEntry[] = [
+      {
+        pid: 9211,
+        ppid: 1,
+        cpuPercent: 1.5,
+        state: 'S',
+        command: '/bin/bash /opt/homebrew/bin/mcak release 0.1.4',
+      },
+      {
+        pid: 9212,
+        ppid: 9211,
+        cpuPercent: 2.3,
+        state: 'R',
+        command: '/opt/homebrew/bin/sign_update /Users/dev/Desktop/Vigil/Vigil-0.1.4.dmg',
+      },
+    ];
+    const signRes = probeEntriesForCommand(signUpdateEntries, {
+      command: 'cd macos && mcak release 0.1.4',
+      commandKey: 'mcak release',
+      cwd: workspaceCwd,
+    });
+    expect(signRes.verdict).toBe('active_build_tree');
+    expect(signRes.pid).toBe(9212);
+  });
+
+  it('多个低单核 CPU 构建子进程（总 CPU 超过阈值或 >=2 个构建进程）判定为 active_build_tree', () => {
+    const entries: PsProcessEntry[] = [
+      {
+        pid: 9301,
+        ppid: 1,
+        cpuPercent: 0.0,
+        state: 'S',
+        command: '/bin/bash -c "npm run build && xcodebuild -scheme Vigil build"',
+      },
+      {
+        pid: 9302,
+        ppid: 9301,
+        cpuPercent: 0.6,
+        state: 'S',
+        command: 'swift-frontend -c Foo.swift',
+      },
+      {
+        pid: 9303,
+        ppid: 9301,
+        cpuPercent: 0.6,
+        state: 'S',
+        command: 'swift-frontend -c Bar.swift',
+      },
+    ];
+
+    const result = probeEntriesForCommand(entries, {
+      command: 'npm run build && xcodebuild -scheme Vigil build',
+      commandKey: 'xcodebuild',
+      cwd: workspaceCwd,
+    });
+    expect(result.verdict).toBe('active_build_tree');
+  });
+
+  it('父 shell 处于 S 状态且单个子进程 CPU <= 1.5%，但子树总 CPU > 1.5% 时不误判为 waiting_io_or_input', () => {
+    const entries: PsProcessEntry[] = [
+      {
+        pid: 9401,
+        ppid: 1,
+        cpuPercent: 0.1,
+        state: 'S',
+        command: 'bash scripts/fanout-workers.sh',
+      },
+      {
+        pid: 9402,
+        ppid: 9401,
+        cpuPercent: 0.6,
+        state: 'S',
+        command: 'worker-alpha --batch 1',
+      },
+      {
+        pid: 9403,
+        ppid: 9401,
+        cpuPercent: 0.6,
+        state: 'S',
+        command: 'worker-beta --batch 2',
+      },
+      {
+        pid: 9404,
+        ppid: 9401,
+        cpuPercent: 0.6,
+        state: 'S',
+        command: 'worker-gamma --batch 3',
+      },
+    ];
+
+    const result = probeEntriesForCommand(entries, {
+      command: 'bash scripts/fanout-workers.sh',
+      commandKey: 'bash',
+      cwd: workspaceCwd,
+    });
+    expect(result.verdict).toBe('running');
+  });
+});

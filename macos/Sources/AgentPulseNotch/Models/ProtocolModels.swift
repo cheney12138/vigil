@@ -1090,6 +1090,8 @@ public struct StopAttribution: Codable, Equatable, Sendable {
     public let totalTokens: Int?
     public let errorMessage: String?
     public let retryable: Bool?
+    public let completedBeforeStop: Bool?
+    public let irreversibleCommand: String?
 
     public init(
         kind: String,
@@ -1104,7 +1106,9 @@ public struct StopAttribution: Codable, Equatable, Sendable {
         outputTokens: Int? = nil,
         totalTokens: Int? = nil,
         errorMessage: String? = nil,
-        retryable: Bool? = nil
+        retryable: Bool? = nil,
+        completedBeforeStop: Bool? = nil,
+        irreversibleCommand: String? = nil
     ) {
         self.kind = kind
         self.blame = blame
@@ -1119,11 +1123,14 @@ public struct StopAttribution: Codable, Equatable, Sendable {
         self.totalTokens = totalTokens
         self.errorMessage = errorMessage
         self.retryable = retryable
+        self.completedBeforeStop = completedBeforeStop
+        self.irreversibleCommand = irreversibleCommand
     }
 
     private enum CodingKeys: String, CodingKey {
         case kind, blame, severity, label, reason, resumePrompt
         case model, provider, stopReason, outputTokens, totalTokens, errorMessage, retryable
+        case completedBeforeStop, irreversibleCommand
     }
 
     public init(from decoder: Decoder) throws {
@@ -1141,10 +1148,13 @@ public struct StopAttribution: Codable, Equatable, Sendable {
         totalTokens = container.tolerant(Int.self, forKey: .totalTokens)
         errorMessage = container.tolerant(String.self, forKey: .errorMessage)
         retryable = container.tolerant(Bool.self, forKey: .retryable)
+        completedBeforeStop = container.tolerant(Bool.self, forKey: .completedBeforeStop)
+        irreversibleCommand = container.tolerant(String.self, forKey: .irreversibleCommand)
     }
 
     public var isLlmFault: Bool { blame == "llm" }
     public var isRed: Bool { severity == "red" }
+    public var isCompletedBeforeStop: Bool { completedBeforeStop == true }
 }
 
 /// v1.2 并发文件撞车明细：记录同一工作区 / 波次中被多个活跃 Agent 同时修改的文件。

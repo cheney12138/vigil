@@ -2739,6 +2739,8 @@ private struct AboutSettingsTab: View {
     @State private var refreshRotationDegrees: Double = 0
     @State private var refreshResetTask: Task<Void, Never>?
     @State private var showManagedArtifacts = false
+    @State private var diagnosticPreview: DiagnosticBundlePreview?
+    @State private var isBuildingDiagnosticPreview = false
 
     var body: some View {
         VigilAboutBrandHeroCard(
@@ -2894,6 +2896,21 @@ private struct AboutSettingsTab: View {
             VigilSettingsDivider()
 
             VigilSettingsRow(
+                title: "导出脱敏诊断包",
+                description: "汇总最近 20 分钟运行追踪并自动脱敏路径、密钥与对话正文；先本地预览确认，再决定是否附到 GitHub Issue。"
+            ) {
+                VigilActionButton(
+                    title: isBuildingDiagnosticPreview ? "正在生成…" : "预览并导出",
+                    icon: "doc.badge.gearshape",
+                    tone: .accent
+                ) {
+                    triggerBuildDiagnosticPreview()
+                }
+            }
+
+            VigilSettingsDivider()
+
+            VigilSettingsRow(
                 title: "恢复默认配置",
                 description: "将灵动岛停靠、微展时长、自动回切与自动重试等偏好全部还原为出厂推荐值。"
             ) {
@@ -2901,6 +2918,9 @@ private struct AboutSettingsTab: View {
                     store.resetPreferencesToDefaults()
                 }
             }
+        }
+        .sheet(item: $diagnosticPreview) { preview in
+            DiagnosticBundlePreviewSheet(preview: preview, store: store)
         }
 
         VigilSettingsSection("托管与卸载") {
@@ -2994,6 +3014,164 @@ private struct AboutSettingsTab: View {
             withAnimation(reduceMotion ? .easeOut(duration: 0.14) : .easeOut(duration: 0.2)) {
                 isRefreshedState = false
             }
+        }
+    }
+
+    private func triggerBuildDiagnosticPreview() {
+        guard !isBuildingDiagnosticPreview else { return }
+        isBuildingDiagnosticPreview = true
+
+        let appVersion = formattedBundleVersion
+        let daemonConnected = store.isConnected
+        let workspaceCount = store.workspaces.count
+        let sessionCount = store.activeSessionCount
+
+        Task.detached(priority: .userInitiated) {
+            let preview = DiagnosticBundleExporter.buildPreview(
+                appVersion: appVersion,
+                daemonConnected: daemonConnected,
+                workspaceCount: workspaceCount,
+                sessionCount: sessionCount
+            )
+            await MainActor.run {
+                isBuildingDiagnosticPreview = false
+                diagnosticPreview = preview
+            }
+        }
+    }
+}
+
+private struct DiagnosticBundlePreviewSheet: View {
+    let preview: DiagnosticBundlePreview
+    let store: PulseStore
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var savedStatusText: String?
+    @State private var saveErrorText: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("脱敏诊断包预览")
+                    .font(VigilSettingsTypography.cardTitle)
+                    .foregroundStyle(VigilSettingsTheme.cardTitle)
+
+                Text(
+                    "最近 \(preview.windowMinutes) 分钟 · \(preview.entryCount) 条追踪事件 · 已脱敏 \(preview.redactedFieldCount) 处敏感信息"
+                )
+                .font(VigilSettingsTypography.body)
+                .foregroundStyle(VigilSettingsTheme.pageSubtitle)
+            }
+
+            HStack(spacing: 8) {
+                Image(systemName: "lock.shield")
+                    .font(VigilSettingsTypography.captionStrong)
+                    .foregroundStyle(PulsePalette.emerald)
+                Text("仅保存在本机，不会自动上传；路径用户名、密钥 Token 与命令/对话正文均已脱敏。")
+                    .font(VigilSettingsTypography.captionMedium)
+                    .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                    .fill(VigilSettingsTheme.insetSurface)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                            .stroke(PulsePalette.emerald.opacity(0.24), lineWidth: 1)
+                    )
+            )
+
+            ScrollView([.vertical, .horizontal]) {
+                Text(preview.redactedJSON)
+                    .font(VigilSettingsTypography.code)
+                    .foregroundStyle(Color.white.opacity(0.86))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                    .fill(VigilSettingsTheme.codeSurface)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                            .stroke(VigilSettingsTheme.groupBorder, lineWidth: 1)
+                    )
+            )
+
+            if let savedStatusText {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(VigilSettingsTypography.captionStrong)
+                        .foregroundStyle(PulsePalette.emerald)
+                    Text(savedStatusText)
+                        .font(VigilSettingsTypography.captionMedium)
+                        .foregroundStyle(PulsePalette.emerald)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            } else if let saveErrorText {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(VigilSettingsTypography.captionStrong)
+                        .foregroundStyle(PulsePalette.coral)
+                    Text(saveErrorText)
+                        .font(VigilSettingsTypography.captionMedium)
+                        .foregroundStyle(PulsePalette.coral)
+                        .lineLimit(2)
+                }
+            }
+
+            HStack(spacing: 8) {
+                VigilActionButton(title: "关闭", tone: .neutral) {
+                    dismiss()
+                }
+
+                Spacer(minLength: 0)
+
+                VigilActionButton(
+                    title: "复制摘要",
+                    icon: "doc.on.doc",
+                    tone: .neutral
+                ) {
+                    store.copyToClipboard(preview.issueBodySummary, toast: "诊断摘要已复制")
+                }
+
+                VigilActionButton(
+                    title: "保存并定位文件",
+                    icon: "square.and.arrow.down",
+                    tone: .neutral
+                ) {
+                    saveAndRevealBundle()
+                }
+
+                VigilActionButton(
+                    title: "去 GitHub 提 Issue",
+                    icon: "arrow.up.right.square",
+                    tone: .accent
+                ) {
+                    let url = DiagnosticBundleExporter.buildGitHubIssueURL(for: preview)
+                    NSWorkspace.shared.open(url)
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 680, height: 520)
+        .background(VigilSettingsTheme.contentBackground)
+    }
+
+    private func saveAndRevealBundle() {
+        do {
+            let savedURL = try DiagnosticBundleExporter.saveBundle(preview)
+            saveErrorText = nil
+            savedStatusText = "已保存：\(savedURL.lastPathComponent)"
+            NSWorkspace.shared.activateFileViewerSelecting([savedURL])
+        } catch {
+            savedStatusText = nil
+            saveErrorText = "保存失败：\(error.localizedDescription)"
         }
     }
 }
