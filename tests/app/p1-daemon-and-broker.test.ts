@@ -135,6 +135,7 @@ function makeRecord(overrides: Partial<SessionRecord> = {}): SessionRecord {
     facts: [],
     diagnosedEpisodes: new Set(),
     diagnosedTurnSignatures: new Set(),
+    autoDiagnosedAlertKeys: new Set(),
     previewedRunningTurns: new Set(),
     inFlightEpisodes: new Set(),
     l2Issued: 0,

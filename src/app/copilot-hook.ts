@@ -36,6 +36,7 @@ import type {
   TraceRecorderPort,
 } from '../ports/index.js';
 import { defaultCliDistPath } from './agy-hook.js';
+import { formatCommandGuardReason } from './guard-config.js';
 import {
   BEACON_TIMEOUT_MS,
   asRecord,
@@ -554,7 +555,7 @@ export async function handleCopilotHook(
           const guardHit = evaluateCommandGuards(command, policy);
           if (guardHit !== undefined) {
             if (guardHit.rule.action === 'deny') {
-              const denyReason = `【仓库红线拦截 · ${guardHit.rule.id}】${guardHit.rule.reason}`;
+              const denyReason = formatCommandGuardReason(guardHit.rule, 'deny');
               recordCopilotDecision(deps, {
                 action: 'deny',
                 ruleId: guardHit.rule.id,

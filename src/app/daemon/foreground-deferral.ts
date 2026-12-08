@@ -520,7 +520,7 @@ export async function evaluateForegroundDeferral(
     request.origin === 'vigil_policy_hook' ||
     request.presentationMode === 'policy_gate' ||
     (request.reason !== undefined &&
-      (request.reason.includes('【仓库门禁') || request.reason.includes('【仓库红线')))
+      /【(?:仓库|全局|项目)(?:门禁|红线)/u.test(request.reason))
   ) {
     return { defer: false, reason: 'explicit_policy_guard' };
   }

@@ -86,7 +86,7 @@ const LATENCY_LOCAL_CAUSE_MAX_CACHE_HIT = 0.50;
 
 const MULTIMODAL_WATCH_IMAGES = 6;
 const MULTIMODAL_ALERT_IMAGES = 12;
-const MULTIMODAL_COMPOUND_MIN_TOKENS = 150_000;
+const MULTIMODAL_EXTREME_IMAGES = 20;
 const MULTIMODAL_COMPOUND_MAX_CACHE_HIT = 0.50;
 
 const COMPOUND_CONTEXT_FILL_ROLLOVER_RATIO = 0.85;
@@ -159,6 +159,19 @@ function isImageReadAction(tool: string, targetPath: string | undefined): boolea
   return IMAGE_FILE_EXTENSION_PATTERN.test(targetPath.trim());
 }
 
+function pushNormalizedLatencySample(
+  rawMs: number,
+  out: number,
+  latencySamples: number[],
+): void {
+  if (!Number.isFinite(rawMs) || rawMs <= 0 || rawMs > MAX_LATENCY_RAW_MS) {
+    return;
+  }
+  const outputMs = (out / LATENCY_OUTPUT_STREAM_TPS) * 1000;
+  const effectivePrefillMs = Math.max(0, rawMs - outputMs);
+  latencySamples.push(effectivePrefillMs);
+}
+
 /**
  * Format a byte count into a compact human-readable string (e.g. `46 MB`, `1.2 GB`, `820 KB`).
  */
@@ -212,6 +225,9 @@ export function extractSessionHygieneTelemetry(input: {
 
   const pendingToolCalls = new Set<string>();
   let lastTurnAnchorTs: number | undefined;
+  let pendingStartAnchoredNote:
+    | { readonly startTs: number; readonly out: number }
+    | undefined;
   let latencySamples: number[] = [];
 
   for (const fact of input.facts) {
@@ -223,10 +239,12 @@ export function extractSessionHygieneTelemetry(input: {
     switch (fact.kind) {
       case 'session_meta': {
         awaitingCacheColdStart = true;
+        pendingStartAnchoredNote = undefined;
         break;
       }
       case 'user_prompt': {
         activeWindowImageCount += toNonNegativeInt(fact.imageCount);
+        pendingStartAnchoredNote = undefined;
         if (pendingToolCalls.size === 0 && Number.isFinite(fact.ts)) {
           lastTurnAnchorTs = fact.ts;
         }
@@ -247,6 +265,11 @@ export function extractSessionHygieneTelemetry(input: {
           pendingToolCalls.delete(fact.callId);
         }
         if (Number.isFinite(fact.ts)) {
+          if (pendingStartAnchoredNote !== undefined) {
+            const pending = pendingStartAnchoredNote;
+            pendingStartAnchoredNote = undefined;
+            pushNormalizedLatencySample(fact.ts - pending.startTs, pending.out, latencySamples);
+          }
           lastCacheActivityTs = fact.ts;
           if (pendingToolCalls.size === 0) {
             lastTurnAnchorTs = fact.ts;
@@ -257,11 +280,21 @@ export function extractSessionHygieneTelemetry(input: {
       case 'lifecycle': {
         if (fact.state === 'waiting_user' || fact.state === 'compacting') {
           lastTurnAnchorTs = undefined;
+          pendingStartAnchoredNote = undefined;
+        } else if (
+          fact.state === 'executing_tool' &&
+          pendingStartAnchoredNote !== undefined &&
+          Number.isFinite(fact.ts)
+        ) {
+          const pending = pendingStartAnchoredNote;
+          pendingStartAnchoredNote = undefined;
+          pushNormalizedLatencySample(fact.ts - pending.startTs, pending.out, latencySamples);
         }
         break;
       }
       case 'branch_switched': {
         lastTurnAnchorTs = undefined;
+        pendingStartAnchoredNote = undefined;
         break;
       }
       case 'compaction': {
@@ -288,6 +321,7 @@ export function extractSessionHygieneTelemetry(input: {
         awaitingCacheColdStart = true;
         cacheSamples = [];
         lastTurnAnchorTs = undefined;
+        pendingStartAnchoredNote = undefined;
         pendingToolCalls.clear();
         if (Number.isFinite(fact.ts)) {
           lastCompactionTs = fact.ts;
@@ -295,6 +329,7 @@ export function extractSessionHygieneTelemetry(input: {
         break;
       }
       case 'assistant_note': {
+        pendingStartAnchoredNote = undefined;
         const prevModel = latestModel;
         const model = nonEmptyText(fact.model);
         const modelChanged = model !== undefined && prevModel !== undefined && model !== prevModel;
@@ -362,23 +397,28 @@ export function extractSessionHygieneTelemetry(input: {
           lastCacheActivityTs = fact.ts;
         }
 
-        if (
+        const thinkingLen = toNonNegativeInt(fact.thinkingLength);
+        if (fact.responseDurationMs !== undefined && Number.isFinite(fact.responseDurationMs)) {
+          if (out <= LATENCY_MAX_OUTPUT_TOKENS && thinkingLen <= LATENCY_MAX_THINKING_LENGTH) {
+            pushNormalizedLatencySample(fact.responseDurationMs, out, latencySamples);
+          }
+        } else if (fact.timestampAnchor === 'start') {
+          if (
+            fact.stopReason === 'tool_use' &&
+            Number.isFinite(fact.ts) &&
+            out <= LATENCY_MAX_OUTPUT_TOKENS &&
+            thinkingLen <= LATENCY_MAX_THINKING_LENGTH
+          ) {
+            pendingStartAnchoredNote = { startTs: fact.ts, out };
+          }
+        } else if (
           lastTurnAnchorTs !== undefined &&
           pendingToolCalls.size === 0 &&
           Number.isFinite(fact.ts)
         ) {
           const rawMs = fact.ts - lastTurnAnchorTs;
-          const thinkingLen = toNonNegativeInt(fact.thinkingLength);
-          if (
-            Number.isFinite(rawMs) &&
-            rawMs > 0 &&
-            rawMs <= MAX_LATENCY_RAW_MS &&
-            out <= LATENCY_MAX_OUTPUT_TOKENS &&
-            thinkingLen <= LATENCY_MAX_THINKING_LENGTH
-          ) {
-            const outputMs = (out / LATENCY_OUTPUT_STREAM_TPS) * 1000;
-            const effectivePrefillMs = Math.max(0, rawMs - outputMs);
-            latencySamples.push(effectivePrefillMs);
+          if (out <= LATENCY_MAX_OUTPUT_TOKENS && thinkingLen <= LATENCY_MAX_THINKING_LENGTH) {
+            pushNormalizedLatencySample(rawMs, out, latencySamples);
           }
         }
         lastTurnAnchorTs = undefined;
@@ -873,19 +913,30 @@ export function evaluateSessionHygiene(input: {
 
   // --------------------------------------------------------------------------
   // Tier A.4: multimodal_bloat (Active-window images since last compaction)
+  // Active-window images are cleanly cleared by /compact, so healthy-cache,
+  // low-latency sessions with 6–11 images stay `watch` (suggest /compact) and
+  // only escalate to `alert` when objective degradation or extreme overload hits.
   // --------------------------------------------------------------------------
   const imageCount = activeWindowImageCount ?? 0;
   if (imageCount >= MULTIMODAL_WATCH_IMAGES) {
+    const hasHeavyImageCompound =
+      imageCount >= MULTIMODAL_ALERT_IMAGES &&
+      (hasLatencyWatch ||
+        (postCompactionFloorRatio ?? 0) >= floorElevatedRatio ||
+        (contextFillRatio ?? 0) >= t.watchContextFillRatio);
     const isMultimodalAlert =
-      imageCount >= MULTIMODAL_ALERT_IMAGES ||
+      imageCount >= MULTIMODAL_EXTREME_IMAGES ||
       hasLatencyAlert ||
-      (latestContextTokens ?? 0) >= MULTIMODAL_COMPOUND_MIN_TOKENS ||
-      (recentCacheHitRatio ?? 1) < MULTIMODAL_COMPOUND_MAX_CACHE_HIT;
+      hasCacheAlert ||
+      (recentCacheHitRatio ?? 1) < MULTIMODAL_COMPOUND_MAX_CACHE_HIT ||
+      hasHeavyImageCompound;
     reasons.push({
       code: 'multimodal_bloat',
       severity: isMultimodalAlert ? 'alert' : 'watch',
       label: '活跃窗口图片偏多',
-      detail: `当前上下文仍携带 ${imageCount} 张图片，易触发缓存失效与 TTFT 飙升`,
+      detail: isMultimodalAlert
+        ? `当前上下文仍携带 ${imageCount} 张图片且已引发缓存/延迟退化，建议切换新会话`
+        : `当前上下文仍携带 ${imageCount} 张图片，可先 /compact 清理避免缓存失效与 TTFT 飙升`,
     });
   }
 

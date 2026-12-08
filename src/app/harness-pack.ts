@@ -78,6 +78,7 @@ export {
 export interface HarnessPackPathOptions {
   readonly homeDir?: string;
   readonly vigilRoot?: string;
+  readonly geminiConfigDir?: string;
   readonly claudeRoot?: string;
   readonly codexRoot?: string;
   readonly workBuddyRoot?: string;
@@ -136,6 +137,10 @@ export function defaultHarnessPackTargetPath(
   const allowProcessEnv = options.homeDir === undefined;
 
   switch (sourceId) {
+    case 'antigravity': {
+      const root = options.geminiConfigDir ?? join(homeDir, '.gemini', 'config');
+      return join(root, 'AGENTS.md');
+    }
     case 'claude-code': {
       const root =
         options.claudeRoot ??

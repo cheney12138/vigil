@@ -44,6 +44,8 @@ export interface PiLiveTailerOptions {
   readonly activeWindowMs?: number;
   readonly classifyAction?: (tool: string, args?: Record<string, unknown>) => ActionCategory;
   readonly normalizeErrorFingerprint?: (text: string) => string;
+  /** 可选：自定义 Pi `models.json` 路径，默认 `~/.pi/agent/models.json`。 */
+  readonly modelsJsonPath?: string;
 }
 
 // ============================================================================
@@ -110,6 +112,36 @@ function tryParseObject(line: string): JsonObject | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** 从 Pi `models.json` 提取 provider/model -> contextWindow 映射（严禁读取、存储或输出 apiKey）。 */
+function extractPiModelContextWindows(parsed: unknown): Map<string, number> {
+  const index = new Map<string, number>();
+  const root = asObject(parsed);
+  const providers = asObject(root?.['providers']);
+  if (providers === undefined) return index;
+
+  for (const [providerName, providerVal] of Object.entries(providers)) {
+    const providerObj = asObject(providerVal);
+    if (providerObj === undefined || !Array.isArray(providerObj['models'])) continue;
+    const normalizedProvider = providerName.trim().toLowerCase();
+    for (const modelVal of providerObj['models'] as readonly unknown[]) {
+      const modelObj = asObject(modelVal);
+      if (modelObj === undefined) continue;
+      const modelId = asString(modelObj['id'])?.trim();
+      if (modelId === undefined || modelId.length === 0) continue;
+      const rawWindow = modelObj['contextWindow'];
+      if (typeof rawWindow !== 'number' || !Number.isFinite(rawWindow) || rawWindow <= 0) continue;
+      const contextWindow = Math.round(rawWindow);
+      if (contextWindow <= 0) continue;
+      const normalizedId = modelId.toLowerCase();
+      if (normalizedProvider.length > 0) {
+        index.set(`${normalizedProvider}/${normalizedId}`, contextWindow);
+      }
+      index.set(normalizedId, contextWindow);
+    }
+  }
+  return index;
 }
 
 /** 增量单行解析产生的树形告警（占位父行造成）对下游无意义，过滤掉。 */
@@ -203,10 +235,14 @@ export class PiLiveTailer implements LiveIngestionPort {
   private readonly pollIntervalMs: number;
   private readonly maxActiveFiles: number;
   private readonly activeWindowMs: number;
+  private readonly modelsJsonPath: string;
   private readonly parserOptions: PiParserOptions;
 
   private readonly tracked = new Map<string, FileCursor>();
   private readonly pendingWatch = new Set<string>();
+
+  private modelsJsonMtimeMs: number | null = null;
+  private modelContextWindows = new Map<string, number>();
 
   private onBatch: ((batch: LiveFactsBatch) => void) | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
@@ -236,12 +272,62 @@ export class PiLiveTailer implements LiveIngestionPort {
       options?.activeWindowMs !== undefined && options.activeWindowMs > 0
         ? Math.floor(options.activeWindowMs)
         : DEFAULT_ACTIVE_WINDOW_MS;
+    this.modelsJsonPath =
+      options?.modelsJsonPath !== undefined && options.modelsJsonPath.trim().length > 0
+        ? path.resolve(options.modelsJsonPath)
+        : path.join(os.homedir(), '.pi', 'agent', 'models.json');
     this.parserOptions = {
       ...(options?.classifyAction !== undefined ? { classifyAction: options.classifyAction } : {}),
       ...(options?.normalizeErrorFingerprint !== undefined
         ? { normalizeErrorFingerprint: options.normalizeErrorFingerprint }
         : {}),
+      resolveModelContextWindow: (model, provider) =>
+        this.resolveModelContextWindow(model, provider),
     };
+  }
+
+  private resolveModelContextWindow(model: string, provider?: string): number | undefined {
+    const normalizedModel = model.trim().toLowerCase();
+    if (normalizedModel.length === 0) return undefined;
+    const normalizedProvider = provider?.trim().toLowerCase();
+    if (normalizedProvider !== undefined && normalizedProvider.length > 0) {
+      const scoped = this.modelContextWindows.get(`${normalizedProvider}/${normalizedModel}`);
+      if (scoped !== undefined) return scoped;
+    }
+    return this.modelContextWindows.get(normalizedModel);
+  }
+
+  private async refreshModelContextWindows(): Promise<void> {
+    let info;
+    try {
+      info = await stat(this.modelsJsonPath);
+    } catch {
+      this.modelsJsonMtimeMs = null;
+      if (this.modelContextWindows.size > 0) {
+        this.modelContextWindows = new Map<string, number>();
+      }
+      return;
+    }
+    if (this.modelsJsonMtimeMs === info.mtimeMs) return;
+    this.modelsJsonMtimeMs = info.mtimeMs;
+
+    let rawText: string;
+    try {
+      rawText = await readFile(this.modelsJsonPath, 'utf8');
+    } catch {
+      this.modelContextWindows = new Map<string, number>();
+      return;
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText) as unknown;
+    } catch {
+      this.modelContextWindows = new Map<string, number>();
+      return;
+    }
+
+    this.modelContextWindows = extractPiModelContextWindows(parsed);
   }
 
   // --------------------------------------------------------------------------
@@ -253,6 +339,7 @@ export class PiLiveTailer implements LiveIngestionPort {
     this.onBatch = onBatch;
     this.running = true;
 
+    await this.refreshModelContextWindows();
     await this.loadExplicitFiles(this.pendingWatch);
     this.pendingWatch.clear();
     await this.discoverNewFiles();
@@ -276,6 +363,8 @@ export class PiLiveTailer implements LiveIngestionPort {
     this.ticking = false;
     this.tracked.clear();
     this.pendingWatch.clear();
+    this.modelsJsonMtimeMs = null;
+    this.modelContextWindows.clear();
   }
 
   /**
@@ -288,6 +377,7 @@ export class PiLiveTailer implements LiveIngestionPort {
       this.pendingWatch.add(resolved);
       return;
     }
+    await this.refreshModelContextWindows();
     const existing = this.tracked.get(resolved);
     if (existing !== undefined) {
       await this.refresh(existing);
@@ -306,6 +396,7 @@ export class PiLiveTailer implements LiveIngestionPort {
     if (!this.running || this.ticking) return;
     this.ticking = true;
     try {
+      await this.refreshModelContextWindows();
       for (const cursor of [...this.tracked.values()]) {
         if (!this.running) return;
         await this.refresh(cursor);

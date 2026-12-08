@@ -289,11 +289,34 @@ export interface AgentSourceUsage {
 
 export type ThirdPartyHookIssueKind = 'broken_binary' | 'coexisting_hook';
 
+export interface ThirdPartyHookMatchEntry {
+  /** 所属 Hook 事件名（如 PreToolUse / PermissionRequest / PostToolUse）。 */
+  readonly eventName: string;
+  /** Antigravity hooks.json 的顶层 provider 键名（仅 Antigravity 存在）。 */
+  readonly providerKey?: string;
+  /** 原始配置中的 JSON 路径提示（如 hooks.PreToolUse[1] 或 codeisland.PreToolUse[0]）。 */
+  readonly jsonPath: string;
+  /** matcher 字段（若存在，如 "Bash" / ".*"）。 */
+  readonly matcher?: string;
+  /** 完整原始 command 字符串（用于精确展示与定向移除校验）。 */
+  readonly command: string;
+  /** 命中的起始行号（1-based，若能从原文定位）。 */
+  readonly line?: number;
+  /** 命中的结束行号（1-based，若能从原文定位）。 */
+  readonly endLine?: number;
+  /** 待删除或修改的最小 JSON 片段（格式化后的该条 hook 对象或外层 matcher 块）。 */
+  readonly snippet: string;
+  /** 若为 broken_binary，该条目缺失的可执行文件路径。 */
+  readonly missingPath?: string;
+}
+
 export interface ThirdPartyHookIssue {
   readonly kind: ThirdPartyHookIssueKind;
   readonly name: string;
   readonly missingPath?: string;
   readonly events?: readonly string[];
+  readonly configPath?: string;
+  readonly entries?: readonly ThirdPartyHookMatchEntry[];
   readonly message: string;
 }
 
@@ -321,12 +344,16 @@ export interface AgentSourceStatus {
   readonly usage?: AgentSourceUsage;
   /** Read-only diagnostics for third-party hooks in the same host config (broken binaries or overlapping interactive hooks). */
   readonly hookIssues?: readonly ThirdPartyHookIssue[];
+  /** True when Vigil previously observed/installed this source's Hook, the agent is detected on disk, and the Hook is now missing (e.g. overwritten by an external config switcher like CC Switch). */
+  readonly hookDrifted?: boolean;
 }
 
 export type SourceControlOp =
   | 'set_monitoring'
   | 'install_hook'
   | 'uninstall_hook'
+  | 'dismiss_hook_drift'
+  | 'remove_third_party_hook'
   | 'install_harness_pack'
   | 'uninstall_harness_pack'
   | 'set_harness_playbook';
@@ -345,6 +372,8 @@ export interface SourceControlAction {
   readonly op: SourceControlOp;
   readonly enabled?: boolean;
   readonly playbookId?: HarnessPlaybookId;
+  readonly hookName?: string;
+  readonly hookCommands?: readonly string[];
 }
 
 export interface SourceControlResult {
@@ -387,6 +416,7 @@ export interface HarnessPlaybookAgentState {
   readonly abVerdict?: string;
   readonly abSampleProgress?: string;
   readonly abComplianceRate?: number;
+  readonly abBeforeComplianceRate?: number;
   readonly abNetBenefitScore?: number;
   readonly abRecommendation?: string;
 }

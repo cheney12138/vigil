@@ -250,4 +250,65 @@ describe('AnomalyEngine error_loop plugin hook & non-shell reset behavior', () =
     expect(alert).toBeDefined();
     expect(alert?.metricValue).toBe(3);
   });
+
+  it('deduplicates same-batch parallel read_file errors dispatched before first error returns (no false error_loop)', () => {
+    const facts: FactEvent[] = [
+      { id: 'f0', parentId: null, ts: 1000, kind: 'user_prompt', text: 'read files' },
+      { id: 's1', parentId: null, ts: 2000, kind: 'action_started', callId: 'c1', tool: 'read_file', category: 'inspect', targetPath: 'src/a.ts' },
+      { id: 's2', parentId: null, ts: 2001, kind: 'action_started', callId: 'c2', tool: 'read_file', category: 'inspect', targetPath: 'src/b.ts' },
+      { id: 's3', parentId: null, ts: 2002, kind: 'action_started', callId: 'c3', tool: 'read_file', category: 'inspect', targetPath: 'src/c.ts' },
+      { id: 's4', parentId: null, ts: 2003, kind: 'action_started', callId: 'c4', tool: 'read_file', category: 'inspect', targetPath: 'src/d.ts' },
+      { id: 'e1', parentId: null, ts: 3000, kind: 'action_finished', callId: 'c1', tool: 'read_file', isError: true, errorSummary: 'Path must be absolute: src/a.ts' },
+      { id: 'e2', parentId: null, ts: 3001, kind: 'action_finished', callId: 'c2', tool: 'read_file', isError: true, errorSummary: 'Path must be absolute: src/b.ts' },
+      { id: 'e3', parentId: null, ts: 3002, kind: 'action_finished', callId: 'c3', tool: 'read_file', isError: true, errorSummary: 'Path must be absolute: src/c.ts' },
+      { id: 'e4', parentId: null, ts: 3003, kind: 'action_finished', callId: 'c4', tool: 'read_file', isError: true, errorSummary: 'Path must be absolute: src/d.ts' },
+    ];
+
+    const result = evaluateErrorLoops(facts, 'read files');
+    expect(result.alerts.filter((alert) => alert.code === 'error_loop')).toEqual([]);
+  });
+
+  it('still fires error_loop for 3 sequential read_file or run_command errors and marks resolved when same non-shell tool later succeeds', () => {
+    const seqRead = new SessionBuilder().prompt('read sequentially');
+    for (let index = 0; index < 3; index += 1) {
+      seqRead.action(
+        {
+          tool: 'read_file',
+          category: 'inspect',
+          targetPath: `src/rel-${index}.ts`,
+          errorSummary: 'Path must be absolute: src/rel.ts',
+        },
+        true,
+      );
+    }
+    const seqReadRes = evaluateErrorLoops(seqRead.facts, 'read sequentially');
+    const seqReadAlert = seqReadRes.alerts.find((candidate) => candidate.code === 'error_loop');
+    expect(seqReadAlert).toBeDefined();
+    expect(seqReadAlert?.metricValue).toBe(3);
+    expect(seqReadAlert?.resolved).toBeUndefined();
+
+    // When a 4th read_file call succeeds afterwards, the non-shell error_loop is marked resolved
+    seqRead.action({ tool: 'read_file', category: 'inspect', targetPath: '/abs/ok.ts' }, false);
+    const resolvedRes = evaluateErrorLoops(seqRead.facts, 'read sequentially');
+    const resolvedAlert = resolvedRes.alerts.find((candidate) => candidate.code === 'error_loop');
+    expect(resolvedAlert?.resolved).toBe(true);
+    expect(resolvedRes.health).toBe('healthy');
+
+    const seqCmd = new SessionBuilder().prompt('run command');
+    for (let index = 0; index < 3; index += 1) {
+      seqCmd.action(
+        {
+          tool: 'run_command',
+          category: 'verify',
+          command: 'npm test',
+          errorSummary: 'Command failed with ECONNREFUSED',
+        },
+        true,
+      );
+    }
+    const seqCmdRes = evaluateErrorLoops(seqCmd.facts, 'run command');
+    const seqCmdAlert = seqCmdRes.alerts.find((candidate) => candidate.code === 'error_loop');
+    expect(seqCmdAlert).toBeDefined();
+    expect(seqCmdAlert?.metricValue).toBe(3);
+  });
 });

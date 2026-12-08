@@ -4,8 +4,8 @@ import AppKit
 // ============================================================================
 // OnboardingCoachmarkBubble — 首次展开 3 步微型暗色气泡引导
 //
-// macOS 26 避坑：全文件不使用 `.blur(...)` 与 `.compositingGroup()`；
-// 使用单路径 `CoachmarkBubbleShape` 绘制无缝带尖角暗色卡片 + 描边 + 柔和阴影。
+// macOS 26 避坑：全文件不使用 `.shadow(...)`、`.blur(...)` 与 `.compositingGroup()`；
+// 使用单路径 `CoachmarkBubbleShape` 绘制无缝带尖角暗色卡片 + 清晰双描边。
 // ============================================================================
 
 enum CoachmarkPointerEdge: Equatable {
@@ -109,9 +109,11 @@ struct OnboardingCoachmarkBubble: View {
     var pointerEdge: CoachmarkPointerEdge = .none
     let onSkip: () -> Void
     let onNext: () -> Void
+    var onOpenSettingsTour: (() -> Void)? = nil
 
     @State private var isNextHovered = false
     @State private var isSkipHovered = false
+    @State private var isTourHovered = false
 
     private static let surfaceFill = Color(agentPulseHex: 0x161C28)
 
@@ -121,35 +123,20 @@ struct OnboardingCoachmarkBubble: View {
 
     private var nextButtonTitle: String {
         step.isLast
-            ? "我知道了 (\(step.stepNumber)/\(step.totalSteps))"
-            : "下一步 (\(step.stepNumber)/\(step.totalSteps))"
+            ? "我知道了（\(step.stepNumber)/\(step.totalSteps)）"
+            : "下一步（\(step.stepNumber)/\(step.totalSteps)）"
     }
 
     private var displayIcon: String {
-        switch step {
-        case .mascotNarrate: return "sparkles"
-        case .jumpToHost: return "arrow.up.right"
-        case .keyboardShortcuts: return "bell.badge"
-        }
+        step.icon
     }
 
     private var displayTitle: String {
-        switch step {
-        case .mascotNarrate: return "戳 3D 手办触发 AI 解读"
-        case .jumpToHost: return "点状态行 ↗ 回原窗口"
-        case .keyboardShortcuts: return "跨应用提醒与门禁直批"
-        }
+        step.title
     }
 
     private var displayMessage: String {
-        switch step {
-        case .mascotNarrate:
-            return "任务结束后点击 3D 手办，按需生成实质改动与关键取舍的中文交付解读。"
-        case .jumpToHost:
-            return "状态耗时末尾的 ↗ 平时保持极简，悬停显「回窗口」，轻点精准切回对应终端或 IDE。"
-        case .keyboardShortcuts:
-            return "悬停或点击灵动岛展开控制台；待确认审批或卡住时自动弹出提醒，支持直批 Hook 门禁或回原窗口。"
-        }
+        step.message
     }
 
     var body: some View {
@@ -166,37 +153,39 @@ struct OnboardingCoachmarkBubble: View {
                     )
 
                 Text(displayTitle)
-                    .font(.system(size: 11.5, weight: .bold))
+                    .font(NotchTypography.compactTitleBold)
                     .foregroundStyle(PulsePalette.primaryText)
                     .lineLimit(1)
 
                 Spacer(minLength: 6)
 
-                HStack(spacing: 3.5) {
+                HStack(spacing: 4) {
                     ForEach(OnboardingGuideStep.allCases) { item in
-                        Circle()
-                            .fill(
-                                item == step
-                                    ? PulsePalette.sky
-                                    : Color.white.opacity(item.rawValue < step.rawValue ? 0.42 : 0.16)
-                            )
-                            .frame(width: 4.5, height: 4.5)
+                        if item == step {
+                            Capsule(style: .continuous)
+                                .fill(PulsePalette.sky)
+                                .frame(width: 14, height: 5)
+                        } else {
+                            Circle()
+                                .fill(Color.white.opacity(item.rawValue < step.rawValue ? 0.42 : 0.16))
+                                .frame(width: 5, height: 5)
+                        }
                     }
                 }
             }
 
             Text(displayMessage)
-                .font(.system(size: 10.5, weight: .regular))
+                .font(NotchTypography.rowPrimaryRegular)
                 .foregroundStyle(PulsePalette.bodyText)
                 .lineSpacing(2)
-                .lineLimit(3)
+                .lineLimit(4)
                 .fixedSize(horizontal: false, vertical: true)
 
-            // 底部动作栏：左跳过 + 右主色胶囊
+            // 底部动作栏：左跳过 +（末步可选设置导览）+ 右主色胶囊
             HStack(alignment: .center, spacing: 8) {
                 Button(action: onSkip) {
                     Text("跳过")
-                        .font(.system(size: 10.5, weight: .medium))
+                        .font(NotchTypography.rowSecondaryStrong)
                         .foregroundStyle(
                             isSkipHovered
                                 ? PulsePalette.primaryText
@@ -220,12 +209,42 @@ struct OnboardingCoachmarkBubble: View {
 
                 Spacer(minLength: 0)
 
+                if step.isLast, let onOpenSettingsTour {
+                    Button(action: onOpenSettingsTour) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "map")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("看完整设置导览")
+                                .font(NotchTypography.rowSecondaryStrong)
+                        }
+                        .foregroundStyle(PulsePalette.sky)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(isTourHovered ? PulsePalette.sky.opacity(0.20) : PulsePalette.sky.opacity(0.12))
+                        )
+                        .contentShape(Capsule(style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { hovering in
+                        withAnimation(.easeOut(duration: 0.12)) {
+                            isTourHovered = hovering
+                        }
+                        if hovering {
+                            NSCursor.pointingHand.set()
+                        } else {
+                            NSCursor.arrow.set()
+                        }
+                    }
+                }
+
                 Button(action: onNext) {
                     Text(nextButtonTitle)
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(NotchTypography.rowSecondaryStrong)
                         .foregroundStyle(Color(agentPulseHex: 0x0A1018))
                         .padding(.horizontal, 11)
-                        .padding(.vertical, 4.5)
+                        .padding(.vertical, 5)
                         .background(
                             Capsule(style: .continuous)
                                 .fill(isNextHovered ? PulsePalette.sky : PulsePalette.sky.opacity(0.88))
@@ -253,16 +272,20 @@ struct OnboardingCoachmarkBubble: View {
         .background(
             bubbleShape
                 .fill(Self.surfaceFill)
-                .shadow(color: .black.opacity(0.45), radius: 10, y: 4)
+        )
+        .overlay(
+            bubbleShape
+                .stroke(Color.black.opacity(0.45), lineWidth: 2)
         )
         .overlay(
             bubbleShape
                 .stroke(PulsePalette.sky.opacity(0.42), lineWidth: 1)
         )
         .onDisappear {
-            if isNextHovered || isSkipHovered {
+            if isNextHovered || isSkipHovered || isTourHovered {
                 isNextHovered = false
                 isSkipHovered = false
+                isTourHovered = false
                 NSCursor.arrow.set()
             }
         }

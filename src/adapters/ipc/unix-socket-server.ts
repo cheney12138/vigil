@@ -122,6 +122,8 @@ const SOURCE_CONTROL_OPS: ReadonlySet<string> = new Set([
   'set_monitoring',
   'install_hook',
   'uninstall_hook',
+  'dismiss_hook_drift',
+  'remove_third_party_hook',
   'install_harness_pack',
   'uninstall_harness_pack',
   'set_harness_playbook',
@@ -483,11 +485,35 @@ function normalizeSourceControlAction(raw: unknown): SourceControlAction | null 
   if (op === 'set_harness_playbook' && (playbookId === undefined || typeof candidate.enabled !== 'boolean')) {
     return null;
   }
+  const hookName = nonEmptyString(candidate.hookName);
+  if (candidate.hookName !== undefined && (hookName === undefined || hookName.length > 256)) {
+    return null;
+  }
+  let hookCommands: readonly string[] | undefined;
+  if (candidate.hookCommands !== undefined) {
+    if (!Array.isArray(candidate.hookCommands) || candidate.hookCommands.length > 64) {
+      return null;
+    }
+    const normalized: string[] = [];
+    for (const item of candidate.hookCommands) {
+      const cmd = nonEmptyString(item);
+      if (cmd === undefined || cmd.length > 4096) {
+        return null;
+      }
+      normalized.push(cmd);
+    }
+    hookCommands = normalized;
+  }
+  if (op === 'remove_third_party_hook' && hookName === undefined) {
+    return null;
+  }
   return {
     sourceId: sourceId as ManagedAgentSourceId,
     op: op as SourceControlOp,
     ...(typeof candidate.enabled === 'boolean' ? { enabled: candidate.enabled } : {}),
     ...(playbookId === undefined ? {} : { playbookId: playbookId as HarnessPlaybookId }),
+    ...(hookName === undefined ? {} : { hookName }),
+    ...(hookCommands === undefined ? {} : { hookCommands }),
   };
 }
 

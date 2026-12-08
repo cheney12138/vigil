@@ -386,15 +386,36 @@ describe('Phase 4B Harness Workshop Backend', () => {
       },
     ]);
 
-    // Unsupported source fails cleanly
-    expect(registry.getInstalledHarnessPlaybooks('antigravity')).toEqual([]);
+    // Antigravity set_harness_playbook writes ~/.gemini/config/AGENTS.md and records adoption
+    const agyAgentsPath = path.join(home, '.gemini', 'config', 'AGENTS.md');
     const agyRes = await registry.applyControl({
       sourceId: 'antigravity',
       op: 'set_harness_playbook',
       playbookId: 'checklist-anchoring',
       enabled: true,
     });
-    expect(agyRes.ok).toBe(false);
+    expect(agyRes.ok).toBe(true);
+    expect(registry.getInstalledHarnessPlaybooks('antigravity')).toEqual(['checklist-anchoring']);
+    const agyContent = await readFile(agyAgentsPath, 'utf8');
+    expect(agyContent).toContain('<!-- vigil-managed:start v=2 playbooks=checklist-anchoring -->');
+    expect(agyContent).toContain('`update_steps`');
+    expect(recorded[1]).toEqual({
+      agent: 'antigravity',
+      packVersion: 'v2:checklist-anchoring',
+      action: 'enabled',
+      targetPath: '~/.gemini/config/AGENTS.md',
+      note: 'workshop',
+    });
+
+    // Unsupported source fails cleanly
+    expect(registry.getInstalledHarnessPlaybooks('unknown-source' as never)).toEqual([]);
+    const unknownRes = await registry.applyControl({
+      sourceId: 'unknown-source' as never,
+      op: 'set_harness_playbook',
+      playbookId: 'checklist-anchoring',
+      enabled: true,
+    });
+    expect(unknownRes.ok).toBe(false);
   });
 
   it('3. HarnessWorkshopService cold start without trace.db transitions idle -> analyzing -> ready', async () => {
@@ -412,7 +433,8 @@ describe('Phase 4B Harness Workshop Backend', () => {
     const initial = service.getSnapshot();
     expect(initial.status).toBe('idle');
     expect(initial.playbooks).toHaveLength(4);
-    expect(initial.playbooks[0]?.agents).toHaveLength(6);
+    expect(initial.playbooks[0]?.agents).toHaveLength(7);
+    expect(initial.playbooks[0]?.agents.some((ag) => ag.sourceId === 'antigravity')).toBe(true);
     expect(initial.playbooks[0]?.agents[0]?.rulePreview.length).toBeGreaterThan(0);
 
     const ready = await service.refresh();
@@ -424,11 +446,13 @@ describe('Phase 4B Harness Workshop Backend', () => {
     expect(ready.playbooks).toHaveLength(4);
     for (const pb of ready.playbooks) {
       expect(pb.evidenceReady).toBe(false);
-      expect(pb.agents).toHaveLength(6);
+      expect(pb.agents).toHaveLength(7);
       for (const ag of pb.agents) {
         expect(ag.rulePreview).toBe(buildHarnessPlaybookRuleLine(ag.sourceId as 'pi', pb.id));
         expect(ag.abStatus).toBe('untracked');
       }
+      const agyAgent = pb.agents.find((ag) => ag.sourceId === 'antigravity');
+      expect(agyAgent?.targetPath).toBe('~/.gemini/config/AGENTS.md');
     }
   });
 
@@ -1113,6 +1137,15 @@ describe('Phase 4B Harness Workshop Backend', () => {
     expect(checklistClaude.abVerdict).toBe('rollback_recommended');
     expect(checklistClaude.abSampleProgress).toBe('6/5');
     expect(checklistClaude.abComplianceRate).toBe(0.8);
+    expect(checklistClaude.abBeforeComplianceRate).toBe(0.4);
+
+    // When complianceDelta is null (no baseline), abBeforeComplianceRate must be omitted
+    const piFastPath = snapshot.playbooks
+      .find((p) => p.id === 'small-task-fast-path')!
+      .agents.find((a) => a.sourceId === 'pi')!;
+    expect(piFastPath.abComplianceRate).toBe(0.6);
+    expect(piFastPath.abBeforeComplianceRate).toBeUndefined();
+    expect('abBeforeComplianceRate' in piFastPath).toBe(false);
 
     const parallelPbCases = snapshot.playbooks
       .find((p) => p.id === 'disjoint-parallel-subagents')!

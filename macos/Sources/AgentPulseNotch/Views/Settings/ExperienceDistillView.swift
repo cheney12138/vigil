@@ -544,103 +544,85 @@ struct ExperienceDistillView: View {
         expandedId = visibleIds.first
     }
 
-    // MARK: - 顶部筛选与状态条
+    // MARK: - 顶部筛选与状态条（无边框轻量工具栏）
 
     private var filterAndStatusSection: some View {
-        VigilSettingsSection("待审经验", isFirst: true) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .firstTextBaseline, spacing: 12) {
-                    if isFiltered {
-                        HStack(alignment: .firstTextBaseline, spacing: 5) {
-                            Text("显示 \(visibleCandidates.count) 条")
-                                .font(.system(size: 13, weight: .semibold))
-                                .monospacedDigit()
-                                .foregroundStyle(VigilSettingsTheme.rowTitle)
-                            Text("/ 共 \(store.pendingAssetCount) 条")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .monospacedDigit()
-                                .foregroundStyle(PulsePalette.metaText)
-                        }
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                    } else {
-                        Text("待审 \(store.pendingAssetCount) 条")
-                            .font(.system(size: 13, weight: .semibold))
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                if isFiltered {
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        Text("显示 \(visibleCandidates.count) 条")
+                            .font(VigilSettingsTypography.rowTitleStrong)
                             .monospacedDigit()
                             .foregroundStyle(VigilSettingsTheme.rowTitle)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
+                        Text("/ 共 \(store.pendingAssetCount) 条")
+                            .font(VigilSettingsTypography.captionMedium)
+                            .monospacedDigit()
+                            .foregroundStyle(VigilSettingsTheme.metaText)
                     }
-
-                    Spacer(minLength: 12)
-
-                    Text("0-Token 自动初筛，按需点单卡「AI 复核」可深度评估与改写")
-                        .font(.system(size: 11.5, weight: .regular))
-                        .foregroundStyle(VigilSettingsTheme.rowDescription)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                } else {
+                    Text("待审 \(store.pendingAssetCount) 条")
+                        .font(VigilSettingsTypography.rowTitleStrong)
+                        .monospacedDigit()
+                        .foregroundStyle(VigilSettingsTheme.rowTitle)
                         .lineLimit(1)
-                        .truncationMode(.tail)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
 
-                if !store.assetCandidates.isEmpty {
-                    if shouldShowCapabilityFilter {
-                        HStack(alignment: .center, spacing: 8) {
-                            Text("类型")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(PulsePalette.metaText)
-                                .fixedSize(horizontal: true, vertical: false)
-                            capabilityFilterBar
-                        }
-                    }
+                Spacer(minLength: 12)
 
-                    if shouldShowScopeFilter {
-                        HStack(alignment: .center, spacing: 8) {
-                            Text("项目")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(PulsePalette.metaText)
-                                .fixedSize(horizontal: true, vertical: false)
-                            scopeFilterBar
-                        }
+                Text("0-Token 自动初筛，按需点单卡「AI 复核」可深度评估与改写")
+                    .font(VigilSettingsTypography.caption)
+                    .foregroundStyle(VigilSettingsTheme.rowDescription)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+
+            if !store.assetCandidates.isEmpty {
+                if shouldShowCapabilityFilter {
+                    HStack(alignment: .center, spacing: 8) {
+                        Text("类型")
+                            .font(VigilSettingsTypography.captionMedium)
+                            .foregroundStyle(VigilSettingsTheme.metaText)
+                            .fixedSize(horizontal: true, vertical: false)
+                        capabilityFilterBar
+                    }
+                }
+
+                if shouldShowScopeFilter {
+                    HStack(alignment: .center, spacing: 8) {
+                        Text("项目")
+                            .font(VigilSettingsTypography.captionMedium)
+                            .foregroundStyle(VigilSettingsTheme.metaText)
+                            .fixedSize(horizontal: true, vertical: false)
+                        scopeFilterBar
                     }
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
         }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: VigilSettingsRadius.card, style: .continuous)
+                .fill(VigilSettingsTheme.insetSurface)
+        )
+        .padding(.top, 16)
     }
 
     private var scopeFilterBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 4) {
+            HStack(spacing: 6) {
                 ForEach(scopedTabs) { tab in
-                    let isSelected = tab.id == effectiveScopeId
-                    Button {
+                    VigilFilterPill(
+                        title: tab.label,
+                        count: tab.count,
+                        isSelected: tab.id == effectiveScopeId
+                    ) {
                         store.selectAssetScope(tab.id)
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text(tab.label)
-                                .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
-                                .foregroundStyle(isSelected ? PulsePalette.primaryText : PulsePalette.secondaryText)
-                                .lineLimit(1)
-                            Text("\(tab.count)")
-                                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                                .monospacedDigit()
-                                .foregroundStyle(isSelected ? PulsePalette.primaryText.opacity(0.85) : PulsePalette.metaText)
-                        }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4.5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(isSelected ? Color.white.opacity(0.11) : Color.clear)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .stroke(isSelected ? Color.white.opacity(0.18) : Color.clear, lineWidth: 1)
-                        )
-                        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                     }
-                    .buttonStyle(.plain)
-                    .focusable(false)
-                    .focusEffectDisabled()
                 }
             }
             .padding(.vertical, 1)
@@ -649,42 +631,15 @@ struct ExperienceDistillView: View {
 
     private var capabilityFilterBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 4) {
+            HStack(spacing: 6) {
                 ForEach(capabilityTabs, id: \.filter.id) { item in
-                    let isSelected = selectedCapability == item.filter
-                    let tint = item.filter.tint
-                    let selectedFill = item.filter == .all ? Color.white.opacity(0.11) : tint.opacity(0.13)
-                    let selectedStroke = item.filter == .all ? Color.white.opacity(0.18) : tint.opacity(0.28)
-                    Button {
+                    VigilFilterPill(
+                        title: item.filter.title,
+                        count: item.count,
+                        isSelected: selectedCapability == item.filter
+                    ) {
                         selectedCapability = item.filter
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: item.filter.icon)
-                                .font(.system(size: 10.5, weight: .semibold))
-                            Text(item.filter.title)
-                                .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
-                                .lineLimit(1)
-                            Text("\(item.count)")
-                                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                                .monospacedDigit()
-                                .foregroundStyle(isSelected ? tint.opacity(0.88) : PulsePalette.metaText)
-                        }
-                        .foregroundStyle(isSelected ? tint : PulsePalette.secondaryText)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4.5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(isSelected ? selectedFill : Color.clear)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .stroke(isSelected ? selectedStroke : Color.clear, lineWidth: 1)
-                        )
-                        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                     }
-                    .buttonStyle(.plain)
-                    .focusable(false)
-                    .focusEffectDisabled()
                 }
             }
             .padding(.vertical, 1)
@@ -701,11 +656,11 @@ struct ExperienceDistillView: View {
                     .foregroundStyle(PulsePalette.sky)
 
                 Text("当前没有待审阅的经验规则")
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(VigilSettingsTypography.rowTitleStrong)
                     .foregroundStyle(VigilSettingsTheme.rowTitle)
 
-                Text("后台会自动从 Pi / Antigravity / Claude / Codex 会话中提炼高频纠偏与避坑规范；出现候选后可在此按需 AI 复核并分流落盘。")
-                    .font(.system(size: 12))
+                Text("后台会自动从已接入的 Coding Agent 会话中提炼高频纠偏与避坑规范；出现候选后可在此按需 AI 复核并分流落盘。")
+                    .font(VigilSettingsTypography.body)
                     .foregroundStyle(VigilSettingsTheme.rowDescription)
                     .multilineTextAlignment(.center)
                     .lineSpacing(2.5)
@@ -722,11 +677,11 @@ struct ExperienceDistillView: View {
         VigilSettingsSection("当前分组为空") {
             VStack(spacing: 10) {
                 Text("当前项目分组暂无待审阅经验")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(VigilSettingsTypography.rowTitleStrong)
                     .foregroundStyle(VigilSettingsTheme.rowTitle)
 
                 VigilActionButton(
-                    title: "查看全部候选 (\(store.pendingAssetCount))",
+                    title: "查看全部候选（\(store.pendingAssetCount)）",
                     icon: "line.3.horizontal.decrease.circle",
                     tone: .neutral
                 ) {
@@ -742,11 +697,11 @@ struct ExperienceDistillView: View {
         VigilSettingsSection("当前类型为空") {
             VStack(spacing: 10) {
                 Text("当前能力类型暂无待审阅条目")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(VigilSettingsTypography.rowTitleStrong)
                     .foregroundStyle(VigilSettingsTheme.rowTitle)
 
                 VigilActionButton(
-                    title: "查看全部 (\(allCandidates.count))",
+                    title: "查看全部（\(allCandidates.count)）",
                     icon: "square.grid.2x2",
                     tone: .neutral
                 ) {
@@ -972,17 +927,17 @@ struct ExperienceCandidateRow: View {
     private var mechanismNote: String {
         switch effectiveExportKind {
         case .l3Hook:
-            return "生效后自动在改码或执行前物理拦截，落盘至托管策略，可在「托管与卸载」一键撤回"
+            return "生效后自动在改码或执行前物理拦截，落盘至托管策略，可在「关于与卸载 → 托管与卸载」一键撤回"
         case .l2Skill:
-            return "生成带 --dry-run 的本地可执行脚本并软链到各 Agent，可在「托管与卸载」一键卸载"
+            return "生成带 --dry-run 的本地可执行脚本并软链到各 Agent，可在「关于与卸载 → 托管与卸载」一键卸载"
         case .l1Rule:
             if isManagedHandbook {
-                return "静态参考规范，按需渐进式加载，不污染 AGENTS.md，可在「托管与卸载」单条撤回"
+                return "静态参考规范，按需渐进式加载，不污染 AGENTS.md，可在「关于与卸载 → 托管与卸载」单条撤回"
             }
             if activeTarget.optionId?.hasPrefix("rulebook:") == true {
                 return "追加写入领域手册文档，按需查阅并支持 Git 版本跟踪"
             }
-            return "写入指令文件，对话启动时加载，可在「托管与卸载」随时撤回"
+            return "写入指令文件，对话启动时加载，可在「关于与卸载 → 托管与卸载」随时撤回"
         case .featureBrief:
             return "沉淀为需求上下文活手册，跨会话持续复用"
         }
@@ -997,6 +952,51 @@ struct ExperienceCandidateRow: View {
             return "跨 \(candidate.distinctSessionCount) 会话 · \(candidate.hitCount) 次"
         }
         return "\(candidate.hitCount) 次澄清 · \(Int((candidate.confidence * 100).rounded()))%"
+    }
+
+    private var headerMetadataLabel: String {
+        if let latestDate = candidate.evidences.compactMap({ formattedEvidenceDate($0.timestamp) }).first {
+            return "\(latestDate) · \(frequencyLabel)"
+        }
+        return frequencyLabel
+    }
+
+    private func normalizedComparisonText(_ raw: String) -> String {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        for prefix in ["+", "拦截规则：", "拦截规则:", "固化步骤：", "固化步骤:", "修复建议：", "修复建议:"] {
+            if text.hasPrefix(prefix) {
+                text = String(text.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return text
+            .replacingOccurrences(of: "“", with: "")
+            .replacingOccurrences(of: "”", with: "")
+            .replacingOccurrences(of: "\"", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+    }
+
+    /// 过滤掉与卡片标题或下方「拦截规则/预览正文」完全重复的原话引用，避免视觉复读。
+    private var distinctEvidenceQuotes: [AssetEvidenceSnippet] {
+        let normalizedTitle = normalizedComparisonText(effectiveTitle)
+        let normalizedPreviewLines = previewLines.map { normalizedComparisonText($0) }.filter { !$0.isEmpty }
+        var seen: Set<String> = []
+        var result: [AssetEvidenceSnippet] = []
+
+        for ev in candidate.evidences.prefix(2) {
+            let norm = normalizedComparisonText(ev.quote)
+            guard !norm.isEmpty else { continue }
+            guard seen.insert(norm).inserted else { continue }
+
+            let matchesTitle = !normalizedTitle.isEmpty && (norm == normalizedTitle || normalizedTitle.contains(norm))
+            let matchesPreview = normalizedPreviewLines.contains { line in
+                line == norm || line.contains(norm) || (line.count >= 6 && norm.contains(line))
+            }
+            if !matchesTitle && !matchesPreview {
+                result.append(ev)
+            }
+        }
+        return result
     }
 
     private func verdictStyle(_ verdict: AssetReviewVerdict) -> (badge: String, title: String, color: Color) {
@@ -1113,7 +1113,7 @@ struct ExperienceCandidateRow: View {
                 VigilSettingsDivider()
 
                 VStack(alignment: .leading, spacing: 14) {
-                    if !candidate.evidences.isEmpty {
+                    if !distinctEvidenceQuotes.isEmpty {
                         evidenceBlock
                     }
 
@@ -1186,25 +1186,16 @@ struct ExperienceCandidateRow: View {
         Button(action: onToggle) {
             VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 7) {
-                    HStack(spacing: 4) {
-                        Image(systemName: exportMeta.icon)
-                            .font(.system(size: 10, weight: .semibold))
-                        Text(exportMeta.label)
-                            .font(.system(size: 11, weight: .semibold))
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(exportMeta.color)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(exportMeta.color.opacity(0.14))
+                    VigilSoftTag(
+                        title: exportMeta.label,
+                        tint: exportMeta.color,
+                        fillOpacity: 0.14,
+                        icon: exportMeta.icon
                     )
 
                     if store.selectedAssetScope == "all" {
                         Text("· \(scopeLabel)")
-                            .font(.system(size: 11.5, weight: .regular))
+                            .font(VigilSettingsTypography.caption)
                             .foregroundStyle(PulsePalette.secondaryText)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -1215,9 +1206,9 @@ struct ExperienceCandidateRow: View {
                         HStack(spacing: 4) {
                             Circle()
                                 .fill(style.color)
-                                .frame(width: 5.5, height: 5.5)
+                                .frame(width: 6, height: 6)
                             Text(style.badge)
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(VigilSettingsTypography.captionStrong)
                                 .lineLimit(1)
                         }
                         .foregroundStyle(style.color)
@@ -1226,22 +1217,22 @@ struct ExperienceCandidateRow: View {
 
                     Spacer(minLength: 8)
 
-                    Text(frequencyLabel)
-                        .font(.system(size: 11, weight: .medium, design: .rounded))
+                    Text(headerMetadataLabel)
+                        .font(VigilSettingsTypography.captionMedium)
                         .monospacedDigit()
-                        .foregroundStyle(PulsePalette.metaText)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
 
                     Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(VigilSettingsTypography.captionStrong)
                         .foregroundStyle(PulsePalette.secondaryText)
                         .frame(width: 14, alignment: .center)
                 }
 
                 Text(effectiveTitle)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(VigilSettingsTheme.rowTitle)
+                    .font(VigilSettingsTypography.cardTitle)
+                    .foregroundStyle(VigilSettingsTheme.cardTitle)
                     .lineLimit(isExpanded ? nil : 1)
                     .fixedSize(horizontal: false, vertical: isExpanded)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1259,31 +1250,32 @@ struct ExperienceCandidateRow: View {
         .focusEffectDisabled()
     }
 
-    // MARK: - 块 1：原话证据 + 生效机制
+    // MARK: - 块 1：补充原话证据 + 生效机制
 
     private var evidenceBlock: some View {
         VStack(alignment: .leading, spacing: 6) {
-            ForEach(Array(candidate.evidences.prefix(2))) { ev in
-                HStack(alignment: .top, spacing: 8) {
-                    RoundedRectangle(cornerRadius: 1, style: .continuous)
-                        .fill(PulsePalette.sky.opacity(0.65))
-                        .frame(width: 2)
+            ForEach(distinctEvidenceQuotes) { ev in
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("“\(ev.quote)”")
+                        .font(VigilSettingsTypography.body)
+                        .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
+                        .lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true)
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("“\(ev.quote)”")
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(PulsePalette.bodyText)
-                            .lineSpacing(2)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        if let dateText = formattedEvidenceDate(ev.timestamp) {
-                            Text(dateText)
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(PulsePalette.metaText)
-                        }
+                    if let dateText = formattedEvidenceDate(ev.timestamp) {
+                        Text(dateText)
+                            .font(VigilSettingsTypography.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(VigilSettingsTheme.metaText)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                        .fill(VigilSettingsTheme.insetSurface)
+                )
             }
         }
     }
@@ -1291,11 +1283,11 @@ struct ExperienceCandidateRow: View {
     private var mechanismRow: some View {
         HStack(spacing: 6) {
             Image(systemName: "info.circle")
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(exportMeta.color.opacity(0.78))
+                .font(VigilSettingsTypography.captionMedium)
+                .foregroundStyle(VigilSettingsTheme.metaText)
             Text(mechanismNote)
-                .font(.system(size: 11, weight: .regular))
-                .foregroundStyle(PulsePalette.metaText)
+                .font(VigilSettingsTypography.caption)
+                .foregroundStyle(VigilSettingsTheme.metaText)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -1344,11 +1336,11 @@ struct ExperienceCandidateRow: View {
         let tint = shadowReplayAccentColor(replay.confidenceLevel)
         let label = shadowReplayBadgeText(replay)
 
-        return HStack(spacing: 4.5) {
+        return HStack(spacing: 5) {
             Image(systemName: "clock.arrow.circlepath")
-                .font(.system(size: 10, weight: .semibold))
+                .font(VigilSettingsTypography.captionMedium)
             Text(label)
-                .font(.system(size: 11, weight: .medium))
+                .font(VigilSettingsTypography.captionMedium)
                 .monospacedDigit()
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
@@ -1365,11 +1357,13 @@ struct ExperienceCandidateRow: View {
             HStack(alignment: .center, spacing: 8) {
                 HStack(spacing: 5) {
                     Image(systemName: "clock.arrow.circlepath")
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(VigilSettingsTypography.captionStrong)
                         .foregroundStyle(tint)
                     Text("\(windowDays) 天历史回放验证")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(VigilSettingsTheme.rowTitle)
+                        .font(VigilSettingsTypography.subsectionTitle)
+                        .tracking(0.3)
+                        .monospacedDigit()
+                        .foregroundStyle(VigilSettingsTheme.subsectionTitle)
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                 }
@@ -1378,8 +1372,9 @@ struct ExperienceCandidateRow: View {
 
                 if replay.scannedInvocations > 0 {
                     Text("扫描 \(replay.scannedInvocations) 次历史调用")
-                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(PulsePalette.metaText)
+                        .font(VigilSettingsTypography.code)
+                        .monospacedDigit()
+                        .foregroundStyle(VigilSettingsTheme.metaText)
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                 }
@@ -1387,8 +1382,8 @@ struct ExperienceCandidateRow: View {
 
             if !headline.isEmpty {
                 Text(headline)
-                    .font(.system(size: 12, weight: .regular))
-                    .foregroundStyle(PulsePalette.bodyText)
+                    .font(VigilSettingsTypography.body)
+                    .foregroundStyle(VigilSettingsTheme.rowDescription)
                     .lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -1401,7 +1396,7 @@ struct ExperienceCandidateRow: View {
                                 .fill(tint.opacity(0.85))
                                 .frame(width: 4, height: 4)
                             Text(sample)
-                                .font(.system(size: 10.5, weight: .regular, design: .monospaced))
+                                .font(VigilSettingsTypography.code)
                                 .foregroundStyle(PulsePalette.secondaryText)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
@@ -1412,21 +1407,13 @@ struct ExperienceCandidateRow: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .padding(.leading, 12)
-        .padding(.trailing, 11)
-        .padding(.vertical, 9)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(Color.white.opacity(0.03))
+            RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                .fill(VigilSettingsTheme.insetSurface)
         )
-        .overlay(alignment: .leading) {
-            RoundedRectangle(cornerRadius: 1, style: .continuous)
-                .fill(tint.opacity(0.85))
-                .frame(width: 2)
-                .padding(.vertical, 5)
-                .padding(.leading, 1)
-        }
     }
 
     // MARK: - 块 2：AI 复核诊室（按需触发）
@@ -1440,18 +1427,20 @@ struct ExperienceCandidateRow: View {
                 HStack(alignment: .center, spacing: 6) {
                     HStack(spacing: 5) {
                         Image(systemName: verdictIcon(review.verdict))
-                            .font(.system(size: 11.5, weight: .semibold))
+                            .font(VigilSettingsTypography.captionStrong)
+                            .foregroundStyle(style.color)
                         Text(style.title)
-                            .font(.system(size: 12.5, weight: .semibold))
+                            .font(VigilSettingsTypography.subsectionTitle)
+                            .tracking(0.3)
+                            .foregroundStyle(VigilSettingsTheme.subsectionTitle)
                     }
-                    .foregroundStyle(style.color)
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
 
                     if !review.modelId.isEmpty {
                         Text("· \(review.modelId)")
-                            .font(.system(size: 10.5, weight: .regular, design: .monospaced))
-                            .foregroundStyle(PulsePalette.metaText)
+                            .font(VigilSettingsTypography.code)
+                            .foregroundStyle(VigilSettingsTheme.metaText)
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
@@ -1463,48 +1452,34 @@ struct ExperienceCandidateRow: View {
                             ProgressView()
                                 .controlSize(.small)
                             Text("AI 评估中…")
-                                .font(.system(size: 11.5, weight: .medium))
+                                .font(VigilSettingsTypography.captionMedium)
                                 .foregroundStyle(PulsePalette.secondaryText)
                         }
                     } else {
-                        Button {
+                        VigilGhostLinkButton(
+                            title: "重新复核",
+                            icon: "arrow.clockwise"
+                        ) {
                             awaitingRefineResponse = false
                             store.requestAssetAiReview(candidateId: candidate.id, force: true)
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "arrow.clockwise")
-                                    .font(.system(size: 10, weight: .semibold))
-                                Text("重新复核")
-                                    .font(.system(size: 11.5, weight: .medium))
-                            }
-                            .foregroundStyle(Color.white.opacity(0.68))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(Color.white.opacity(0.06))
-                            )
                         }
-                        .buttonStyle(.plain)
-                        .focusable(false)
-                        .focusEffectDisabled()
                     }
                 }
 
                 if let reviewError {
                     HStack(spacing: 6) {
                         Image(systemName: "exclamationmark.triangle")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(VigilSettingsTypography.captionStrong)
                         Text(reviewError)
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(VigilSettingsTypography.captionMedium)
                     }
                     .foregroundStyle(PulsePalette.warn)
                 }
 
                 if !review.summary.isEmpty {
                     Text(review.summary)
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(VigilSettingsTheme.rowTitle)
+                        .font(VigilSettingsTypography.body)
+                        .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
                         .lineSpacing(2.5)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -1514,12 +1489,12 @@ struct ExperienceCandidateRow: View {
                         ForEach(Array(review.risks.enumerated()), id: \.offset) { _, risk in
                             HStack(alignment: .top, spacing: 6) {
                                 Image(systemName: "exclamationmark.circle")
-                                    .font(.system(size: 11, weight: .semibold))
+                                    .font(VigilSettingsTypography.captionStrong)
                                     .foregroundStyle(PulsePalette.warn)
                                     .padding(.top, 2)
                                 Text(risk)
-                                    .font(.system(size: 11.5, weight: .regular))
-                                    .foregroundStyle(PulsePalette.bodyText)
+                                    .font(VigilSettingsTypography.caption)
+                                    .foregroundStyle(VigilSettingsTheme.rowDescription)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                         }
@@ -1530,24 +1505,24 @@ struct ExperienceCandidateRow: View {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 5) {
                             Image(systemName: "doc.on.doc")
-                                .font(.system(size: 10.5, weight: .semibold))
+                                .font(VigilSettingsTypography.captionStrong)
                                 .foregroundStyle(PulsePalette.secondaryText)
                             Text("命中既有规则：\(coveredBy.filePath)")
-                                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                .font(VigilSettingsTypography.codeMedium)
                                 .foregroundStyle(PulsePalette.secondaryText)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                         }
                         if !coveredBy.excerpt.isEmpty {
                             Text(coveredBy.excerpt)
-                                .font(.system(size: 11.5, design: .monospaced))
-                                .foregroundStyle(PulsePalette.metaText)
+                                .font(VigilSettingsTypography.code)
+                                .foregroundStyle(VigilSettingsTheme.metaText)
                                 .lineLimit(3)
                                 .padding(8)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .background(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .fill(Color.black.opacity(0.28))
+                                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                        .fill(VigilSettingsTheme.codeSurface)
                                 )
                         }
                     }
@@ -1561,21 +1536,13 @@ struct ExperienceCandidateRow: View {
                 // 路径 ②：快捷精修 Chips + 一句话追问重写
                 refineClinicSection
             }
-            .padding(.leading, 12)
+            .padding(.horizontal, 12)
             .padding(.vertical, 10)
-            .padding(.trailing, 12)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(Color.black.opacity(0.26))
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                    .fill(VigilSettingsTheme.insetSurface)
             )
-            .overlay(alignment: .leading) {
-                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                    .fill(style.color.opacity(0.88))
-                    .frame(width: 2.5)
-                    .padding(.vertical, 6)
-                    .padding(.leading, 1)
-            }
         } else if isReviewInFlight || reviewError != nil {
             HStack(alignment: .center, spacing: 12) {
                 if isReviewInFlight {
@@ -1583,16 +1550,16 @@ struct ExperienceCandidateRow: View {
                         ProgressView()
                             .controlSize(.small)
                         Text("AI 评估中…")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(VigilSettingsTypography.control)
                             .foregroundStyle(VigilSettingsTheme.rowTitle)
                     }
                 } else if let reviewError {
                     HStack(spacing: 6) {
                         Image(systemName: "exclamationmark.triangle")
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(VigilSettingsTypography.controlStrong)
                             .foregroundStyle(PulsePalette.warn)
                         Text(reviewError)
-                            .font(.system(size: 12, weight: .regular))
+                            .font(VigilSettingsTypography.body)
                             .foregroundStyle(PulsePalette.warn)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -1616,12 +1583,8 @@ struct ExperienceCandidateRow: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
             .background(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(Color.black.opacity(0.24))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .stroke(VigilSettingsTheme.groupBorder, lineWidth: 1)
-                    )
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                    .fill(VigilSettingsTheme.insetSurface)
             )
         }
     }
@@ -1639,7 +1602,7 @@ struct ExperienceCandidateRow: View {
         VStack(alignment: .leading, spacing: 7) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
-                    versionPill(
+                    VigilFilterPill(
                         title: "原始草案",
                         isSelected: selectedVersion == .original && userEditedDraft == nil
                     ) {
@@ -1651,7 +1614,7 @@ struct ExperienceCandidateRow: View {
 
                     ForEach(proposals) { proposal in
                         let isSelected = selectedVersion == .proposal(proposal.id) && userEditedDraft == nil
-                        versionPill(title: proposal.label, isSelected: isSelected) {
+                        VigilFilterPill(title: proposal.label, isSelected: isSelected) {
                             selectedVersion = .proposal(proposal.id)
                             userEditedDraft = nil
                             initialEditorBaseline = nil
@@ -1672,15 +1635,15 @@ struct ExperienceCandidateRow: View {
                         let isBlock = ex.outcome == "block"
                         HStack(alignment: .top, spacing: 6) {
                             Image(systemName: isBlock ? "xmark.circle.fill" : "checkmark.circle.fill")
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(VigilSettingsTypography.captionStrong)
                                 .foregroundStyle(isBlock ? PulsePalette.coral : PulsePalette.emerald)
                                 .padding(.top, 2)
                             Text(isBlock ? "会拦截：" : "会放行：")
-                                .font(.system(size: 11.5, weight: .semibold))
+                                .font(VigilSettingsTypography.captionStrong)
                                 .foregroundStyle(isBlock ? PulsePalette.coral : PulsePalette.emerald)
                             Text(ex.input)
-                                .font(.system(size: 11.5, design: .monospaced))
-                                .foregroundStyle(PulsePalette.bodyText)
+                                .font(VigilSettingsTypography.code)
+                                .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
@@ -1688,33 +1651,11 @@ struct ExperienceCandidateRow: View {
                 .padding(8)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(Color.black.opacity(0.28))
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                        .fill(VigilSettingsTheme.codeSurface)
                 )
             }
         }
-    }
-
-    private func versionPill(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
-                .foregroundStyle(isSelected ? PulsePalette.primaryText : PulsePalette.secondaryText)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4.5)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(isSelected ? PulsePalette.sky.opacity(0.18) : Color.white.opacity(0.06))
-                )
-                .overlay(
-                    Capsule(style: .continuous)
-                        .stroke(isSelected ? PulsePalette.sky.opacity(0.42) : VigilSettingsTheme.groupBorder, lineWidth: 1)
-                )
-                .contentShape(Capsule(style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .focusable(false)
-        .focusEffectDisabled()
     }
 
     private var refineClinicSection: some View {
@@ -1726,15 +1667,15 @@ struct ExperienceCandidateRow: View {
                             triggerRefine(instruction: chip)
                         } label: {
                             Text(chip)
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(Color.white.opacity(0.84))
-                                .padding(.horizontal, 8.5)
+                                .font(VigilSettingsTypography.captionMedium)
+                                .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
+                                .padding(.horizontal, 9)
                                 .padding(.vertical, 4)
                                 .background(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
                                         .fill(Color.white.opacity(0.07))
                                 )
-                                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .contentShape(RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous))
                         }
                         .buttonStyle(.plain)
                         .focusable(false)
@@ -1749,17 +1690,13 @@ struct ExperienceCandidateRow: View {
             HStack(spacing: 8) {
                 TextField("输入你的修改要求，例如：只拦截 Java Util，放行单测…", text: $customRefineText)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 12))
+                    .font(VigilSettingsTypography.body)
                     .foregroundStyle(PulsePalette.primaryText)
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 6.5)
+                    .padding(.vertical, 7)
                     .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(Color.black.opacity(0.36))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .stroke(VigilSettingsTheme.groupBorder, lineWidth: 1)
-                            )
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                            .fill(VigilSettingsTheme.codeSurface)
                     )
                     .onSubmit {
                         submitCustomRefine()
@@ -1862,83 +1799,43 @@ struct ExperienceCandidateRow: View {
 
             HStack(spacing: 8) {
                 Image(systemName: "doc.text")
-                    .font(.system(size: 11, weight: .medium))
+                    .font(VigilSettingsTypography.captionMedium)
                     .foregroundStyle(PulsePalette.secondaryText)
 
                 Text(activeTarget.displayTargetPath)
-                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                    .font(VigilSettingsTypography.codeMedium)
                     .foregroundStyle(PulsePalette.secondaryText)
                     .lineLimit(1)
                     .truncationMode(.middle)
 
                 let badge = targetPathBadge
-                Text(badge.text)
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(badge.color)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .fill(Color.white.opacity(0.05))
-                    )
-                    .fixedSize()
+                VigilSoftTag(
+                    title: badge.text,
+                    tint: badge.color,
+                    fillOpacity: 0.08
+                )
 
                 Spacer(minLength: 8)
 
                 if review == nil && !isReviewInFlight && reviewError == nil {
-                    Button {
+                    VigilGhostLinkButton(
+                        title: "AI 复核",
+                        icon: "wand.and.stars"
+                    ) {
                         awaitingRefineResponse = false
                         store.requestAssetAiReview(candidateId: candidate.id, force: false)
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "wand.and.stars")
-                                .font(.system(size: 10, weight: .semibold))
-                            Text("AI 复核")
-                                .font(.system(size: 11.5, weight: .medium))
-                        }
-                        .foregroundStyle(Color.white.opacity(0.76))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(Color.white.opacity(0.06))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .stroke(VigilSettingsTheme.groupBorder, lineWidth: 1)
-                                )
-                        )
                     }
-                    .buttonStyle(.plain)
-                    .focusable(false)
-                    .focusEffectDisabled()
                     .disabled(isDecisionInFlight)
                     .opacity(isDecisionInFlight ? 0.55 : 1.0)
                 }
 
-                Button {
+                VigilGhostLinkButton(
+                    title: isEditing ? "完成微调" : "手动微调",
+                    icon: isEditing ? "checkmark" : "pencil",
+                    tint: isEditing ? PulsePalette.emerald : nil
+                ) {
                     toggleInlineEditMode()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: isEditing ? "checkmark" : "pencil")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text(isEditing ? "完成微调" : "手动微调")
-                            .font(.system(size: 11.5, weight: .medium))
-                    }
-                    .foregroundStyle(isEditing ? PulsePalette.emerald : Color.white.opacity(0.76))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(isEditing ? PulsePalette.emerald.opacity(0.14) : Color.white.opacity(0.06))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .stroke(isEditing ? PulsePalette.emerald.opacity(0.32) : VigilSettingsTheme.groupBorder, lineWidth: 1)
-                            )
-                    )
                 }
-                .buttonStyle(.plain)
-                .focusable(false)
-                .focusEffectDisabled()
                 .disabled(isDecisionInFlight)
             }
 
@@ -1989,39 +1886,23 @@ struct ExperienceCandidateRow: View {
     private func targetOptionsRow(_ options: [AssetTargetOption]) -> some View {
         HStack(spacing: 8) {
             Text("落盘至")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(PulsePalette.metaText)
+                .font(VigilSettingsTypography.captionMedium)
+                .foregroundStyle(VigilSettingsTheme.metaText)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(options) { option in
-                        let isSelected = option.id == activeTarget.optionId
-                        Button {
+                        VigilFilterPill(
+                            title: option.label,
+                            isSelected: option.id == activeTarget.optionId
+                        ) {
                             selectedOptionId = option.id
                             if selectedVersion == .original {
                                 userEditedDraft = nil
                                 initialEditorBaseline = nil
                                 isEditing = false
                             }
-                        } label: {
-                            Text(option.label)
-                                .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
-                                .foregroundStyle(isSelected ? PulsePalette.primaryText : PulsePalette.secondaryText)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 4)
-                                .background(
-                                    Capsule(style: .continuous)
-                                        .fill(isSelected ? Color.white.opacity(0.14) : Color.white.opacity(0.05))
-                                )
-                                .overlay(
-                                    Capsule(style: .continuous)
-                                        .stroke(isSelected ? Color.white.opacity(0.28) : VigilSettingsTheme.groupBorder, lineWidth: 1)
-                                )
-                                .contentShape(Capsule(style: .continuous))
                         }
-                        .buttonStyle(.plain)
-                        .focusable(false)
-                        .focusEffectDisabled()
                     }
                 }
                 .padding(.vertical, 1)
@@ -2035,21 +1916,17 @@ struct ExperienceCandidateRow: View {
     private var diffPreviewBox: some View {
         let lines = previewLines
         if !lines.isEmpty {
-            VStack(alignment: .leading, spacing: 3.5) {
+            VStack(alignment: .leading, spacing: 4) {
                 ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
                     previewLineRow(line)
                 }
             }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 9)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.black.opacity(0.38))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(VigilSettingsTheme.groupBorder, lineWidth: 1)
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                    .fill(VigilSettingsTheme.codeSurface)
             )
         }
     }
@@ -2068,17 +1945,17 @@ struct ExperienceCandidateRow: View {
         if isBlockedLine || isAllowedLine {
             HStack(alignment: .top, spacing: 6) {
                 Image(systemName: isBlockedLine ? "xmark.circle.fill" : "checkmark.circle.fill")
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(VigilSettingsTypography.captionStrong)
                     .foregroundStyle(isBlockedLine ? PulsePalette.coral : PulsePalette.emerald)
                     .padding(.top, 2)
                 Text(displayText)
-                    .font(.system(size: 11.5, design: .monospaced))
+                    .font(VigilSettingsTypography.code)
                     .foregroundStyle(isBlockedLine ? PulsePalette.coral.opacity(0.92) : PulsePalette.emerald.opacity(0.92))
                     .fixedSize(horizontal: false, vertical: true)
             }
         } else {
             Text(displayText.isEmpty ? " " : displayText)
-                .font(.system(size: 11.5, design: .monospaced))
+                .font(VigilSettingsTypography.code)
                 .foregroundStyle(plainPreviewLineColor(trimmed))
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -2128,54 +2005,42 @@ struct ExperienceCandidateRow: View {
         return VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("标题")
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(VigilSettingsTypography.captionStrong)
                     .foregroundStyle(VigilSettingsTheme.sectionTitle)
 
                 TextField("输入规范标题…", text: titleBinding)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(VigilSettingsTypography.rowTitle)
                     .foregroundStyle(PulsePalette.primaryText)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 7)
                     .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(Color.black.opacity(0.38))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .stroke(VigilSettingsTheme.groupBorder, lineWidth: 1)
-                            )
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                            .fill(VigilSettingsTheme.codeSurface)
                     )
             }
 
             VStack(alignment: .leading, spacing: 4) {
                 Text("规则正文")
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(VigilSettingsTypography.captionStrong)
                     .foregroundStyle(VigilSettingsTheme.sectionTitle)
 
                 TextEditor(text: bodyBinding)
-                    .font(.system(size: 12, design: .monospaced))
+                    .font(VigilSettingsTypography.bodyCode)
                     .foregroundStyle(PulsePalette.primaryText)
                     .scrollContentBackground(.hidden)
                     .padding(8)
                     .frame(height: 84)
                     .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(Color.black.opacity(0.38))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .stroke(VigilSettingsTheme.groupBorder, lineWidth: 1)
-                            )
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                            .fill(VigilSettingsTheme.codeSurface)
                     )
             }
         }
         .padding(12)
         .background(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(Color.black.opacity(0.24))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .stroke(VigilSettingsTheme.groupBorder, lineWidth: 1)
-                )
+            RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                .fill(VigilSettingsTheme.insetSurface)
         )
     }
 
@@ -2222,7 +2087,7 @@ struct ExperienceCandidateRow: View {
             // 1. 怎么处理
             HStack(alignment: .center, spacing: 12) {
                 Text("怎么处理")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(VigilSettingsTypography.controlStrong)
                     .foregroundStyle(VigilSettingsTheme.rowTitle)
                     .frame(width: 112, alignment: .leading)
 
@@ -2240,23 +2105,19 @@ struct ExperienceCandidateRow: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .center, spacing: 10) {
                     Text("拦什么")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(VigilSettingsTypography.controlStrong)
                         .foregroundStyle(VigilSettingsTheme.rowTitle)
                         .frame(width: 112, alignment: .leading)
 
                     TextField("输入关键字或正则，例如 git checkout -b 或 static class", text: patternBinding)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 12, design: .monospaced))
+                        .font(VigilSettingsTypography.bodyCode)
                         .foregroundStyle(PulsePalette.primaryText)
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 6.5)
+                        .padding(.vertical, 7)
                         .background(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(Color.black.opacity(0.38))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .stroke(VigilSettingsTheme.groupBorder, lineWidth: 1)
-                                )
+                            RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                                .fill(VigilSettingsTheme.codeSurface)
                         )
 
                     Button {
@@ -2264,15 +2125,15 @@ struct ExperienceCandidateRow: View {
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: regexModeBinding.wrappedValue ? "checkmark.square.fill" : "square")
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(VigilSettingsTypography.captionStrong)
                             Text("按正则匹配")
-                                .font(.system(size: 11.5, weight: .medium))
+                                .font(VigilSettingsTypography.captionMedium)
                         }
                         .foregroundStyle(regexModeBinding.wrappedValue ? PulsePalette.sky : PulsePalette.secondaryText)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 5)
                         .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
                                 .fill(Color.white.opacity(0.05))
                         )
                     }
@@ -2286,23 +2147,19 @@ struct ExperienceCandidateRow: View {
             if currentL3.envelopeKind == "codeRule" && !currentL3.isPureProtectPath {
                 HStack(alignment: .center, spacing: 10) {
                     Text("作用范围")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(VigilSettingsTypography.controlStrong)
                         .foregroundStyle(VigilSettingsTheme.rowTitle)
                         .frame(width: 112, alignment: .leading)
 
                     TextField("**/*.java", text: filesBinding)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 12, design: .monospaced))
+                        .font(VigilSettingsTypography.bodyCode)
                         .foregroundStyle(PulsePalette.primaryText)
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 6.5)
+                        .padding(.vertical, 7)
                         .background(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(Color.black.opacity(0.38))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .stroke(VigilSettingsTheme.groupBorder, lineWidth: 1)
-                                )
+                            RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                                .fill(VigilSettingsTheme.codeSurface)
                         )
                 }
             }
@@ -2310,23 +2167,19 @@ struct ExperienceCandidateRow: View {
             // 4. 拦住时对 Agent 说的话
             HStack(alignment: .center, spacing: 10) {
                 Text("拦住时对 Agent 说")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(VigilSettingsTypography.controlStrong)
                     .foregroundStyle(VigilSettingsTheme.rowTitle)
                     .frame(width: 112, alignment: .leading)
 
                 TextField("输入拦截原因或引导提示…", text: reasonBinding)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 12))
+                    .font(VigilSettingsTypography.body)
                     .foregroundStyle(PulsePalette.primaryText)
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 6.5)
+                    .padding(.vertical, 7)
                     .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(Color.black.opacity(0.38))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .stroke(VigilSettingsTheme.groupBorder, lineWidth: 1)
-                            )
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                            .fill(VigilSettingsTheme.codeSurface)
                     )
             }
 
@@ -2334,23 +2187,19 @@ struct ExperienceCandidateRow: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .center, spacing: 10) {
                     Text("本地沙箱试测")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(VigilSettingsTypography.controlStrong)
                         .foregroundStyle(VigilSettingsTheme.rowTitle)
                         .frame(width: 112, alignment: .leading)
 
                     TextField("随手输一条命令或代码试测是否会被拦…", text: $sandboxSampleText)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 12, design: .monospaced))
+                        .font(VigilSettingsTypography.bodyCode)
                         .foregroundStyle(PulsePalette.primaryText)
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 6.5)
+                        .padding(.vertical, 7)
                         .background(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(Color.black.opacity(0.38))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .stroke(VigilSettingsTheme.groupBorder, lineWidth: 1)
-                                )
+                            RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                                .fill(VigilSettingsTheme.codeSurface)
                         )
 
                     sandboxResultBadge(sandboxResult)
@@ -2364,9 +2213,9 @@ struct ExperienceCandidateRow: View {
                             } label: {
                                 HStack(spacing: 5) {
                                     Image(systemName: "xmark.circle")
-                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .font(VigilSettingsTypography.captionStrong)
                                     Text("试测反例: \(currentL3.blockedExample)")
-                                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                        .font(VigilSettingsTypography.code)
                                         .lineLimit(1)
                                         .truncationMode(.tail)
                                 }
@@ -2374,10 +2223,10 @@ struct ExperienceCandidateRow: View {
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 4)
                                 .background(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
                                         .fill(PulsePalette.coral.opacity(0.10))
                                 )
-                                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .contentShape(RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous))
                             }
                             .buttonStyle(.plain)
                             .focusable(false)
@@ -2390,9 +2239,9 @@ struct ExperienceCandidateRow: View {
                             } label: {
                                 HStack(spacing: 5) {
                                     Image(systemName: "checkmark.circle")
-                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .font(VigilSettingsTypography.captionStrong)
                                     Text("试测正例: \(currentL3.allowedExample)")
-                                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                        .font(VigilSettingsTypography.code)
                                         .lineLimit(1)
                                         .truncationMode(.tail)
                                 }
@@ -2400,10 +2249,10 @@ struct ExperienceCandidateRow: View {
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 4)
                                 .background(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
                                         .fill(PulsePalette.emerald.opacity(0.10))
                                 )
-                                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .contentShape(RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous))
                             }
                             .buttonStyle(.plain)
                             .focusable(false)
@@ -2418,12 +2267,12 @@ struct ExperienceCandidateRow: View {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     Text("实时生效预览")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(PulsePalette.metaText)
+                        .font(VigilSettingsTypography.captionStrong)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
 
                     if !currentL3.compiledRegexPattern.isEmpty {
                         Text(currentL3.compiledRegexPattern)
-                            .font(.system(size: 10.5, design: .monospaced))
+                            .font(VigilSettingsTypography.code)
                             .foregroundStyle(PulsePalette.sky.opacity(0.88))
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -2440,20 +2289,16 @@ struct ExperienceCandidateRow: View {
                     .padding(.vertical, 8)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(Color.black.opacity(0.36))
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                            .fill(VigilSettingsTheme.codeSurface)
                     )
                 }
             }
         }
         .padding(12)
         .background(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(Color.black.opacity(0.24))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .stroke(VigilSettingsTheme.groupBorder, lineWidth: 1)
-                )
+            RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                .fill(VigilSettingsTheme.insetSurface)
         )
     }
 
@@ -2461,76 +2306,36 @@ struct ExperienceCandidateRow: View {
     private func sandboxResultBadge(_ result: ExperienceSandboxResult) -> some View {
         switch result {
         case .matched:
-            HStack(spacing: 4) {
-                Image(systemName: "xmark.shield.fill")
-                    .font(.system(size: 11, weight: .semibold))
-                Text("会拦截")
-                    .font(.system(size: 11.5, weight: .semibold))
-            }
-            .foregroundStyle(PulsePalette.coral)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4.5)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(PulsePalette.coral.opacity(0.15))
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .stroke(PulsePalette.coral.opacity(0.35), lineWidth: 1)
-                    )
+            VigilSoftTag(
+                title: "会拦截",
+                tint: PulsePalette.coral,
+                fillOpacity: 0.15,
+                icon: "xmark.shield.fill"
             )
-            .fixedSize()
 
         case .allowed:
-            HStack(spacing: 4) {
-                Image(systemName: "checkmark.shield.fill")
-                    .font(.system(size: 11, weight: .semibold))
-                Text("会放行")
-                    .font(.system(size: 11.5, weight: .semibold))
-            }
-            .foregroundStyle(PulsePalette.emerald)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4.5)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(PulsePalette.emerald.opacity(0.15))
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .stroke(PulsePalette.emerald.opacity(0.35), lineWidth: 1)
-                    )
+            VigilSoftTag(
+                title: "会放行",
+                tint: PulsePalette.emerald,
+                fillOpacity: 0.15,
+                icon: "checkmark.shield.fill"
             )
-            .fixedSize()
 
         case .invalidRegex:
-            HStack(spacing: 4) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 11, weight: .semibold))
-                Text("正则有误")
-                    .font(.system(size: 11.5, weight: .semibold))
-            }
-            .foregroundStyle(PulsePalette.warn)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4.5)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(PulsePalette.warn.opacity(0.15))
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .stroke(PulsePalette.warn.opacity(0.35), lineWidth: 1)
-                    )
+            VigilSoftTag(
+                title: "正则有误",
+                tint: PulsePalette.warn,
+                fillOpacity: 0.15,
+                icon: "exclamationmark.triangle.fill"
             )
-            .fixedSize()
 
         case .emptySample, .emptyRule:
-            Text("0ms 就绪")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(PulsePalette.metaText)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4.5)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(Color.white.opacity(0.05))
-                )
-                .fixedSize()
+            VigilSoftTag(
+                title: "0ms 就绪",
+                tint: VigilSettingsTheme.metaText,
+                fillOpacity: 0.06
+            )
+            .monospacedDigit()
         }
     }
 
@@ -2549,8 +2354,8 @@ struct ExperienceCandidateRow: View {
                     )
                 } label: {
                     Text("忽略")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.84))
+                        .font(VigilSettingsTypography.controlStrong)
+                        .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
                         .padding(.leading, 11)
                         .padding(.trailing, 8)
                         .padding(.vertical, 6.5)
@@ -2588,7 +2393,7 @@ struct ExperienceCandidateRow: View {
                     }
                 } label: {
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 9.5, weight: .semibold))
+                        .font(VigilSettingsTypography.captionStrong)
                         .foregroundStyle(Color.white.opacity(0.70))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 6.5)
@@ -2602,32 +2407,17 @@ struct ExperienceCandidateRow: View {
                 .disabled(isDecisionInFlight)
             }
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.white.opacity(0.05))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .stroke(Color.white.opacity(0.10), lineWidth: 1)
-                    )
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                    .fill(Color.white.opacity(0.06))
             )
             .opacity(isDecisionInFlight ? 0.6 : 1.0)
 
-            Button {
+            VigilGhostLinkButton(
+                title: "复制",
+                icon: "doc.on.doc"
+            ) {
                 store.copyToClipboard(effectiveDraftContent, toast: "内容已复制")
-            } label: {
-                HStack(spacing: 4.5) {
-                    Image(systemName: "doc.on.doc")
-                        .font(.system(size: 11, weight: .medium))
-                    Text("复制")
-                        .font(.system(size: 12, weight: .medium))
-                }
-                .foregroundStyle(PulsePalette.secondaryText)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 6)
-                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
-            .buttonStyle(.plain)
-            .focusable(false)
-            .focusEffectDisabled()
 
             Spacer(minLength: 8)
 
@@ -2664,7 +2454,7 @@ struct ExperienceCandidateRow: View {
                 .opacity(isDecisionInFlight ? 0.65 : 1.0)
             } else {
                 Text("目录不在本机，可先复制内容")
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(VigilSettingsTypography.captionMedium)
                     .foregroundStyle(PulsePalette.warn)
             }
         }

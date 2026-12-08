@@ -20,17 +20,18 @@ struct LabeledLine: View {
     var body: some View {
         HStack(alignment: .top, spacing: 5) {
             Image(systemName: icon)
-                .font(.system(size: 7.5, weight: .bold))
+                .font(.system(size: 9, weight: .bold))
                 .foregroundStyle(tint)
                 .frame(width: 10, alignment: .center)
                 .padding(.top, 2.5)
             Text(label)
-                .font(.system(size: 8.5, weight: .semibold))
+                .font(NotchTypography.microBadge)
                 .foregroundStyle(tint.opacity(0.9))
                 .padding(.top, 1.5)
                 .fixedSize()
             Text(text)
-                .font(.system(size: 9.5))
+                .font(NotchTypography.rowSecondaryRegular)
+                .lineSpacing(2)
                 .foregroundStyle(PulsePalette.bodyText)
                 .lineLimit(lineLimit)
                 .truncationMode(.tail)
@@ -58,7 +59,8 @@ struct CompactAlertStrip: View {
     var body: some View {
         HStack(alignment: .center, spacing: 5) {
             Text(reason)
-                .font(.system(size: 9.5, weight: .medium))
+                .font(NotchTypography.rowSecondary)
+                .lineSpacing(2)
                 .foregroundStyle(PulsePalette.bodyText)
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -110,10 +112,10 @@ struct CompactAlertStrip: View {
             HStack(spacing: 3) {
                 if let icon, !icon.isEmpty {
                     Image(systemName: icon)
-                        .font(.system(size: 7, weight: .bold))
+                        .font(.system(size: 9, weight: .bold))
                 }
                 Text(label)
-                    .font(.system(size: 8.5, weight: .semibold))
+                    .font(NotchTypography.microBadge)
                     .lineLimit(1)
             }
             .foregroundStyle(tint)
@@ -225,11 +227,11 @@ struct FileConflictBanner: View {
         VStack(alignment: .leading, spacing: 3.5) {
             HStack(alignment: .center, spacing: 5) {
                 Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 9, weight: .bold))
+                    .font(.system(size: 11, weight: .bold))
                     .foregroundStyle(PulsePalette.coral)
 
                 Text("并发文件撞车")
-                    .font(.system(size: 10, weight: .bold))
+                    .font(NotchTypography.sectionHeader)
                     .foregroundStyle(PulsePalette.coral)
                     .fixedSize()
 
@@ -239,7 +241,7 @@ struct FileConflictBanner: View {
 
                 if files.count > 3 {
                     Text("等 \(files.count) 个")
-                        .font(.system(size: 8.5, weight: .medium))
+                        .font(NotchTypography.microBadgeMedium)
                         .foregroundStyle(PulsePalette.secondaryText)
                         .fixedSize()
                 }
@@ -252,9 +254,9 @@ struct FileConflictBanner: View {
                     } label: {
                         HStack(alignment: .center, spacing: 3) {
                             Image(systemName: "doc.on.doc")
-                                .font(.system(size: 7, weight: .bold))
+                                .font(.system(size: 9, weight: .bold))
                             Text("复制协调")
-                                .font(.system(size: 8.5, weight: .semibold))
+                                .font(NotchTypography.microBadge)
                                 .lineLimit(1)
                         }
                         .foregroundStyle(PulsePalette.coral)
@@ -275,14 +277,14 @@ struct FileConflictBanner: View {
             if onFocusSession != nil, !agentTargets.isEmpty {
                 HStack(alignment: .center, spacing: 5) {
                     Text("涉及：")
-                        .font(.system(size: 8.5, weight: .medium))
+                        .font(NotchTypography.rowSecondary)
                         .foregroundStyle(PulsePalette.secondaryText)
                         .fixedSize()
 
                     ForEach(Array(agentTargets.enumerated()), id: \.element.id) { index, target in
                         if index > 0 {
                             Text("·")
-                                .font(.system(size: 8.5, weight: .medium))
+                                .font(NotchTypography.rowSecondary)
                                 .foregroundStyle(PulsePalette.tertiaryText)
                                 .fixedSize()
                         }
@@ -293,7 +295,7 @@ struct FileConflictBanner: View {
                 }
             } else if !labels.isEmpty {
                 Text("涉及：\(labels.joined(separator: " · "))")
-                    .font(.system(size: 8.5, weight: .medium))
+                    .font(NotchTypography.rowSecondary)
                     .foregroundStyle(PulsePalette.secondaryText)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -316,7 +318,7 @@ struct FileConflictBanner: View {
     private func fileCapsule(_ item: ConflictFileItem) -> some View {
         let isHovered = hoveredFileId == item.id && canOpenFiles
         let pill = Text(item.name)
-            .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+            .font(NotchTypography.microBadgeMono)
             .foregroundStyle(isHovered ? Color.white : PulsePalette.primaryText)
             .lineLimit(1)
             .truncationMode(.middle)
@@ -362,12 +364,11 @@ struct FileConflictBanner: View {
             return
         }
         let cwd = (workspaceCwd ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cwd.isEmpty,
-              let safe = FileDiffReader.resolveSafeFileURL(cwd: cwd, filePath: path),
-              FileManager.default.fileExists(atPath: safe.url.path) else {
+        guard let target = FileDiffReader.resolveInspectableFileURL(cwd: cwd, filePath: path),
+              FileManager.default.fileExists(atPath: target.url.path) else {
             return
         }
-        FileEditorLauncher.openFile(safe.url)
+        FileEditorLauncher.openFile(target.url)
     }
 
     @ViewBuilder
@@ -377,7 +378,7 @@ struct FileConflictBanner: View {
             onFocusSession?(target.sessionId)
         } label: {
             Text("去 \(target.label) ↗")
-                .font(.system(size: 8.5, weight: .medium))
+                .font(NotchTypography.rowSecondary)
                 .foregroundStyle(isHovered ? PulsePalette.primaryText : PulsePalette.coral.opacity(0.92))
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -494,6 +495,7 @@ struct DeliveryReceiptStrip: View {
             return "doc.text.fill"
         }
         if receipt.isFailingExit { return "xmark.octagon.fill" }
+        if receipt.isSandboxBlocked { return "lock.shield.fill" }
         if receipt.isUnverifiedMutation || receipt.hasUncoveredStacks { return "clock.badge.questionmark" }
         if receipt.isVerifiedPass { return "checkmark.seal.fill" }
         return "info.circle.fill"
@@ -512,17 +514,30 @@ struct DeliveryReceiptStrip: View {
                 return actionSummary.isEmpty ? "已回退本轮代码改动" : actionSummary
             }
             if checkpoint.rollbackFileCount > 0 {
-                return "本轮触碰 \(checkpoint.rollbackFileCount) 个文件"
+                return "本轮改动 \(checkpoint.rollbackFileCount) 个文件"
             }
         }
         return "已完成本轮代码改动"
     }
 
     private static func compactReceiptSummary(_ raw: String) -> String {
-        raw
+        var text = raw
+            .replacingOccurrences(of: "Git 检测到源码改动但未跑编译/测试", with: "未跑编译/测试")
             .replacingOccurrences(of: "末次改动后未跑编译/测试", with: "未跑编译/测试")
+            .replacingOccurrences(of: "校验因沙箱受限中断（待放行重跑）", with: "沙箱受限 · 待放行重跑")
+            .replacingOccurrences(of: "处高危静默风险", with: "处高危风险")
             .replacingOccurrences(of: "处静默风险待复核", with: "处风险")
             .replacingOccurrences(of: "含 ", with: "")
+        // 当摘要已经写明「未跑编译/测试」或「沙箱受限」且开头已有「改 N 文件」时，
+        // 去掉末尾重复的「· N 个文件待验证 / 待沙箱外重跑」，避免同一数字念两遍。
+        if text.contains("未跑编译/测试") || text.contains("沙箱受限") {
+            text = text.replacingOccurrences(
+                of: #"\s*·\s*\d+\s*个文件(?:待验证|待沙箱外重跑)$"#,
+                with: "",
+                options: .regularExpression
+            )
+        }
+        return text
     }
 
     private var summaryHasLineDelta: Bool {
@@ -555,16 +570,18 @@ struct DeliveryReceiptStrip: View {
     @ViewBuilder
     private var lineDeltaBadges: some View {
         if let delta = lineDelta, !summaryHasLineDelta {
-            HStack(alignment: .center, spacing: 5) {
+            HStack(alignment: .center, spacing: 4) {
                 if let added = LineDeltaText.added(delta.added) {
                     Text(added)
-                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .font(NotchTypography.rowSecondaryMonoStrong)
+                        .monospacedDigit()
                         .foregroundStyle(PulsePalette.emerald)
                         .fixedSize()
                 }
                 if let removed = LineDeltaText.removed(delta.removed) {
                     Text(removed)
-                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .font(NotchTypography.rowSecondaryMonoStrong)
+                        .monospacedDigit()
                         .foregroundStyle(PulsePalette.coral)
                         .fixedSize()
                 }
@@ -572,34 +589,43 @@ struct DeliveryReceiptStrip: View {
         }
     }
 
+    private var hasInlineLineDelta: Bool {
+        lineDelta != nil && !summaryHasLineDelta
+    }
+
     @ViewBuilder
     private func summaryRow(singleLine: Bool, includeDelta: Bool = true) -> some View {
-        HStack(alignment: .center, spacing: 6) {
+        HStack(alignment: singleLine ? .center : .top, spacing: 6) {
             Image(systemName: icon)
-                .font(.system(size: 10, weight: .semibold))
+                .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(tint)
+                .padding(.top, singleLine ? 0 : 1.5)
 
             if singleLine {
                 Text(summaryText)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(PulsePalette.primaryText.opacity(0.92))
+                    .font(NotchTypography.rowPrimary)
+                    .foregroundStyle(Color.white.opacity(0.86))
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: true)
+
+                if includeDelta {
+                    lineDeltaBadges
+                }
             } else {
-                Text(summaryText)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(PulsePalette.primaryText.opacity(0.92))
-                    .lineLimit(receipt?.hasUncoveredStacks == true ? 3 : 2)
-                    .truncationMode(.tail)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(summaryText)
+                        .font(NotchTypography.rowPrimary)
+                        .lineSpacing(2)
+                        .foregroundStyle(Color.white.opacity(0.86))
+                        .lineLimit(receipt?.hasUncoveredStacks == true ? 3 : 2)
+                        .truncationMode(.tail)
+                        .fixedSize(horizontal: false, vertical: true)
 
-            if includeDelta {
-                lineDeltaBadges
-            }
-
-            if !singleLine {
-                Spacer(minLength: 0)
+                    if includeDelta && hasInlineLineDelta {
+                        lineDeltaBadges
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
     }
@@ -608,38 +634,28 @@ struct DeliveryReceiptStrip: View {
         let stripCard = VStack(alignment: .leading, spacing: 6) {
             Group {
                 if hasAnyActionButton {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(alignment: .center, spacing: 8) {
+                    HStack(alignment: .center, spacing: 10) {
+                        ViewThatFits(in: .horizontal) {
                             summaryRow(singleLine: true, includeDelta: true)
-                            Spacer(minLength: 8)
-                            HStack(alignment: .center, spacing: 5) {
-                                actionButtonsRow
-                            }
-                            .fixedSize()
+                            summaryRow(singleLine: false, includeDelta: true)
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
 
-                        VStack(alignment: .leading, spacing: 6) {
-                            summaryRow(singleLine: false, includeDelta: false)
-                            HStack(alignment: .center, spacing: 6) {
-                                if lineDelta != nil && !summaryHasLineDelta {
-                                    lineDeltaBadges
-                                    Spacer(minLength: 6)
-                                }
-                                HStack(alignment: .center, spacing: 5) {
-                                    actionButtonsRow
-                                }
-                                if lineDelta == nil || summaryHasLineDelta {
-                                    Spacer(minLength: 0)
-                                }
-                            }
+                        HStack(alignment: .center, spacing: 5) {
+                            actionButtonsRow
                         }
+                        .fixedSize()
+                        .layoutPriority(1)
                     }
                 } else {
-                    summaryRow(singleLine: false, includeDelta: true)
+                    ViewThatFits(in: .horizontal) {
+                        summaryRow(singleLine: true, includeDelta: true)
+                        summaryRow(singleLine: false, includeDelta: true)
+                    }
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7.5)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 8.5)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -653,10 +669,10 @@ struct DeliveryReceiptStrip: View {
             if receipt != nil, let note = rolledBackStatusNote {
                 HStack(spacing: 5) {
                     Image(systemName: "arrow.uturn.backward.circle")
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(PulsePalette.amber)
                     Text(note)
-                        .font(.system(size: 9.5, weight: .medium))
+                        .font(NotchTypography.rowSecondary)
                         .foregroundStyle(PulsePalette.secondaryText)
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -747,10 +763,10 @@ struct DeliveryReceiptStrip: View {
                         .frame(width: 9, height: 9)
                 } else {
                     Image(systemName: "arrow.uturn.backward")
-                        .font(.system(size: 8, weight: .semibold))
+                        .font(.system(size: 9, weight: .semibold))
                 }
                 Text("回退")
-                    .font(.system(size: 9, weight: isRiskyDelivery ? .semibold : .medium))
+                    .font(NotchTypography.rowSecondaryStrong)
                     .lineLimit(1)
             }
             .foregroundStyle(foreground)
@@ -763,7 +779,7 @@ struct DeliveryReceiptStrip: View {
         }
         .buttonStyle(.plain)
         .disabled(isCheckpointBusy)
-        .help("仅还原本轮触碰的文件（保留其他未提交改动）")
+        .help("回退本轮改动的文件（不影响其他文件，支持恢复）")
     }
 
     private func undoRollbackButton() -> some View {
@@ -778,10 +794,10 @@ struct DeliveryReceiptStrip: View {
                         .frame(width: 9, height: 9)
                 } else {
                     Image(systemName: "arrow.uturn.forward")
-                        .font(.system(size: 8, weight: .semibold))
+                        .font(.system(size: 9, weight: .semibold))
                 }
-                Text("撤销回滚")
-                    .font(.system(size: 9, weight: .semibold))
+                Text("恢复改动")
+                    .font(NotchTypography.rowSecondaryStrong)
                     .lineLimit(1)
             }
             .foregroundStyle(PulsePalette.amber)
@@ -811,30 +827,29 @@ struct DeliveryReceiptStrip: View {
         let previewText: String? = if previewFiles.isEmpty {
             nil
         } else if totalCount > previewFiles.count {
-            "\(previewFiles.joined(separator: ", ")) 等 \(totalCount) 个文件"
+            "\(previewFiles.joined(separator: " · ")) 等 \(totalCount) 个文件"
         } else {
-            previewFiles.joined(separator: ", ")
+            previewFiles.joined(separator: " · ")
         }
         let confirmTint = receipt?.isFailingExit == true ? PulsePalette.coral : PulsePalette.amber
 
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .top, spacing: 6) {
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .top, spacing: 7) {
                 Image(systemName: "arrow.uturn.backward.circle.fill")
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(PulsePalette.amber)
                     .padding(.top, 1)
 
-                VStack(alignment: .leading, spacing: 2.5) {
-                    Text("将仅还原本轮触碰的 \(cp.rollbackFileCount) 个文件（保留无关脏文件，回滚前自动存保护快照）")
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundStyle(PulsePalette.bodyText)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("仅回退本轮改动的 \(totalCount) 个文件")
+                        .font(NotchTypography.rowPrimaryStrong)
+                        .foregroundStyle(Color.white.opacity(0.94))
+                        .lineLimit(1)
 
                     if let previewText {
                         Text(previewText)
-                            .font(.system(size: 8.5, weight: .regular, design: .monospaced))
-                            .foregroundStyle(PulsePalette.metaText)
+                            .font(NotchTypography.rowSecondaryMono)
+                            .foregroundStyle(Color.white.opacity(0.72))
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
@@ -842,8 +857,13 @@ struct DeliveryReceiptStrip: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            HStack(spacing: 6) {
-                Spacer(minLength: 0)
+            HStack(alignment: .center, spacing: 6) {
+                Text(cp.isPostMutationBaseline ? "快照拍于首改后 · 早期改动可能保留" : "不影响其他改动 · 回退后可随时恢复")
+                    .font(NotchTypography.rowSecondary)
+                    .foregroundStyle(cp.isPostMutationBaseline ? PulsePalette.warn.opacity(0.9) : PulsePalette.metaText)
+                    .lineLimit(1)
+
+                Spacer(minLength: 8)
 
                 Button {
                     withAnimation(reduceMotion ? nil : .spring(response: 0.2, dampingFraction: 0.9)) {
@@ -851,10 +871,10 @@ struct DeliveryReceiptStrip: View {
                     }
                 } label: {
                     Text("取消")
-                        .font(.system(size: 9, weight: .medium))
+                        .font(NotchTypography.rowSecondary)
                         .foregroundStyle(PulsePalette.secondaryText)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3.5)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
                         .background(
                             RoundedRectangle(cornerRadius: 6, style: .continuous)
                                 .fill(Color.white.opacity(0.055))
@@ -872,10 +892,10 @@ struct DeliveryReceiptStrip: View {
                     onRollbackCheckpoint?()
                 } label: {
                     Text("确认回退")
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(NotchTypography.rowSecondaryStrong)
                         .foregroundStyle(confirmTint)
-                        .padding(.horizontal, 8.5)
-                        .padding(.vertical, 3.5)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
                         .background(
                             RoundedRectangle(cornerRadius: 6, style: .continuous)
                                 .fill(confirmTint.opacity(0.16))
@@ -889,8 +909,8 @@ struct DeliveryReceiptStrip: View {
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -905,7 +925,7 @@ struct DeliveryReceiptStrip: View {
     private func diffToggleButton(action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(isDiffActive ? "收起 Diff" : "看 Diff")
-                .font(.system(size: 9, weight: .semibold))
+                .font(NotchTypography.rowSecondaryStrong)
                 .lineLimit(1)
                 .foregroundStyle(isDiffActive ? PulsePalette.sky : PulsePalette.primaryText.opacity(0.86))
                 .padding(.horizontal, 7.5)
@@ -929,7 +949,7 @@ struct DeliveryReceiptStrip: View {
             action(handoff)
         } label: {
             Text("交接包")
-                .font(.system(size: 9, weight: .medium))
+                .font(NotchTypography.rowSecondaryStrong)
                 .lineLimit(1)
                 .foregroundStyle(PulsePalette.secondaryText)
                 .padding(.horizontal, 7.5)
@@ -949,9 +969,9 @@ struct DeliveryReceiptStrip: View {
         } label: {
             HStack(spacing: 3.5) {
                 Image(systemName: "doc.on.doc")
-                    .font(.system(size: 7.5, weight: .semibold))
-                Text("复制追问")
                     .font(.system(size: 9, weight: .semibold))
+                Text("复制追问")
+                    .font(NotchTypography.rowSecondaryStrong)
                     .lineLimit(1)
             }
             .foregroundStyle(tint)
@@ -963,13 +983,17 @@ struct DeliveryReceiptStrip: View {
             .fixedSize()
         }
         .buttonStyle(.plain)
-        .help("复制追问指令，直接粘给 Agent 补跑验证或修复报错")
+        .help(
+            receipt?.isSandboxBlocked == true
+                ? "复制放行重跑指令，直接粘给 Agent 在沙箱外补跑校验"
+                : "复制追问指令，直接粘给 Agent 补跑验证或修复报错"
+        )
     }
 
     private func acknowledgeButton(action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text("已知晓")
-                .font(.system(size: 9, weight: .semibold))
+                .font(NotchTypography.rowSecondaryStrong)
                 .lineLimit(1)
                 .foregroundStyle(PulsePalette.emerald)
                 .padding(.horizontal, 7.5)
@@ -1026,13 +1050,13 @@ struct HistoricalTrapStrip: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
                     Text("历史踩过同坑")
-                        .font(.system(size: 8.5, weight: .bold))
+                        .font(NotchTypography.microBadgeBold)
                         .foregroundStyle(PulsePalette.sky)
                         .fixedSize()
 
                     if !metadataText.isEmpty {
                         Text(metadataText)
-                            .font(.system(size: 8.5, weight: .medium))
+                            .font(NotchTypography.microBadgeMedium)
                             .foregroundStyle(PulsePalette.metaText)
                             .lineLimit(1)
                             .truncationMode(.tail)
@@ -1041,7 +1065,8 @@ struct HistoricalTrapStrip: View {
 
                 if !summaryText.isEmpty {
                     Text(summaryText)
-                        .font(.system(size: 9.5, weight: .medium))
+                        .font(NotchTypography.rowSecondary)
+                        .lineSpacing(2)
                         .foregroundStyle(PulsePalette.bodyText)
                         .lineLimit(2)
                         .truncationMode(.tail)
@@ -1073,9 +1098,9 @@ struct HistoricalTrapStrip: View {
         } label: {
             HStack(spacing: 3) {
                 Image(systemName: "doc.on.doc")
-                    .font(.system(size: 7.5, weight: .bold))
+                    .font(.system(size: 9, weight: .bold))
                 Text("复制历史解法")
-                    .font(.system(size: 8.5, weight: .semibold))
+                    .font(NotchTypography.microBadge)
                     .lineLimit(1)
             }
             .foregroundStyle(PulsePalette.sky)
@@ -1155,7 +1180,7 @@ struct UnifiedAlertPanel: View {
 
                     if overflowCount > 0 {
                         Text("另有 \(overflowCount) 条异常（点击右侧一次复制全部）")
-                            .font(.system(size: 8.5, weight: .medium))
+                            .font(NotchTypography.rowSecondary)
                             .foregroundStyle(PulsePalette.metaText)
                             .padding(.leading, 14)
                     }
@@ -1168,9 +1193,9 @@ struct UnifiedAlertPanel: View {
                     } label: {
                         HStack(spacing: 3.5) {
                             Image(systemName: "doc.on.doc")
-                                .font(.system(size: 7.5, weight: .semibold))
-                            Text(buttonLabel)
                                 .font(.system(size: 9, weight: .semibold))
+                            Text(buttonLabel)
+                                .font(NotchTypography.microBadge)
                                 .lineLimit(1)
                         }
                         .foregroundStyle(tint)
@@ -1214,7 +1239,7 @@ struct UnifiedAlertPanel: View {
         let itemTint = item.isRed ? PulsePalette.coral : PulsePalette.warn
         return HStack(alignment: .top, spacing: 5) {
             Image(systemName: iconName(for: item))
-                .font(.system(size: 8.5, weight: .bold))
+                .font(.system(size: 10, weight: .bold))
                 .foregroundStyle(itemTint)
                 .frame(width: 10, alignment: .center)
                 .padding(.top, 2)
@@ -1222,13 +1247,13 @@ struct UnifiedAlertPanel: View {
             VStack(alignment: .leading, spacing: 1.5) {
                 HStack(spacing: 4) {
                     Text(item.badge)
-                        .font(.system(size: 8.5, weight: .bold))
+                        .font(NotchTypography.sectionHeader)
                         .foregroundStyle(itemTint)
                         .fixedSize()
 
                     if let location = item.location, !location.isEmpty {
                         Text(location)
-                            .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                            .font(NotchTypography.microBadgeMonoStrong)
                             .foregroundStyle(PulsePalette.primaryText)
                             .padding(.horizontal, 4)
                             .padding(.vertical, 0.5)
@@ -1239,7 +1264,8 @@ struct UnifiedAlertPanel: View {
                 }
 
                 Text(item.reason)
-                    .font(.system(size: 9.5, weight: .medium))
+                    .font(NotchTypography.rowSecondary)
+                    .lineSpacing(2)
                     .foregroundStyle(PulsePalette.bodyText)
                     .lineLimit(2)
                     .truncationMode(.tail)
@@ -1275,7 +1301,7 @@ struct PolicyViolationsStrip: View {
 
                 if overflowCount > 0 {
                     Text("另有 \(overflowCount) 条规则违约")
-                        .font(.system(size: 8.5, weight: .medium))
+                        .font(NotchTypography.rowSecondary)
                         .foregroundStyle(PulsePalette.metaText)
                         .padding(.leading, 14)
                 }
@@ -1301,7 +1327,7 @@ struct PolicyViolationsStrip: View {
 
         return HStack(alignment: .top, spacing: 5) {
             Image(systemName: item.isRed ? "shield.slash.fill" : "exclamationmark.shield.fill")
-                .font(.system(size: 8.5, weight: .bold))
+                .font(.system(size: 10, weight: .bold))
                 .foregroundStyle(itemTint)
                 .frame(width: 10, alignment: .center)
                 .padding(.top, 2)
@@ -1309,14 +1335,15 @@ struct PolicyViolationsStrip: View {
             VStack(alignment: .leading, spacing: 1.5) {
                 if let location = item.locationLabel {
                     Text(location)
-                        .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                        .font(NotchTypography.microBadgeMonoStrong)
                         .foregroundStyle(itemTint.opacity(0.95))
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
 
                 Text(reasonText.isEmpty ? item.ruleId : reasonText)
-                    .font(.system(size: 9.5, weight: .medium))
+                    .font(NotchTypography.rowSecondary)
+                    .lineSpacing(2)
                     .foregroundStyle(PulsePalette.bodyText)
                     .lineLimit(2)
                     .truncationMode(.tail)
@@ -1337,9 +1364,9 @@ struct PolicyViolationsStrip: View {
         } label: {
             HStack(spacing: 3) {
                 Image(systemName: "doc.on.doc")
-                    .font(.system(size: 7, weight: .bold))
+                    .font(.system(size: 9, weight: .bold))
                 Text("复制修复")
-                    .font(.system(size: 8.5, weight: .semibold))
+                    .font(NotchTypography.microBadge)
                     .lineLimit(1)
             }
             .foregroundStyle(tint)
@@ -1370,7 +1397,7 @@ func stripRedundantLocationSuffix(_ rawReason: String, location: String?) -> Str
 struct CacheHitCapsule: View {
     var body: some View {
         Text("缓存")
-            .font(.system(size: 7.5, weight: .bold))
+            .font(NotchTypography.microBadgeBold)
             .foregroundStyle(PulsePalette.metaText)
             .padding(.horizontal, 3.5)
             .padding(.vertical, 0.5)
@@ -1400,7 +1427,7 @@ struct LiveElapsedText: View {
             let stuck = elapsed > stuckThresholdSeconds
             let effectivePrefix = resolvedPrefix(stepElapsed: elapsed, nowSeconds: nowSeconds)
             Text("\(effectivePrefix)\(compactDurationText(elapsed))")
-                .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                .font(NotchTypography.rowSecondaryMono)
                 .monospacedDigit()
                 .foregroundStyle(stuck ? PulsePalette.warn : tint)
                 .lineLimit(1)
@@ -1550,7 +1577,7 @@ struct SessionSummaryCard: View {
                 )
 
                 Text(session.projectName)
-                    .font(.system(size: 14, weight: .semibold, design: .rounded))
+                    .font(NotchTypography.heroTitle)
                     .foregroundStyle(PulsePalette.primaryText)
                     .lineLimit(1)
 
@@ -1564,11 +1591,11 @@ struct SessionSummaryCard: View {
             if !session.cwd.isEmpty {
                 HStack(spacing: 4) {
                     Image(systemName: "folder")
-                        .font(.system(size: 8.5, weight: .medium))
+                        .font(.system(size: 9, weight: .medium))
                         .foregroundStyle(PulsePalette.metaText)
                     Text(abbreviateHome(session.cwd))
-                        .font(.system(size: 9, weight: .medium, design: .monospaced))
-                        .foregroundStyle(PulsePalette.tertiaryText)
+                        .font(NotchTypography.microBadgeMono)
+                        .foregroundStyle(PulsePalette.metaText)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
@@ -1576,7 +1603,8 @@ struct SessionSummaryCard: View {
 
             if !session.projection.currentTurnPrompt.isEmpty {
                 Text(session.projection.currentTurnPrompt)
-                    .font(.system(size: 9.5))
+                    .font(NotchTypography.rowSecondaryRegular)
+                    .lineSpacing(2)
                     .foregroundStyle(PulsePalette.secondaryText)
                     .lineLimit(2)
                     .truncationMode(.tail)
@@ -1601,11 +1629,12 @@ struct SessionSummaryCard: View {
             if session.liveState == .waitingUser, let prompt = session.waitingPrompt, !prompt.isEmpty {
                 HStack(alignment: .top, spacing: 5) {
                     Image(systemName: "hand.raised.fill")
-                        .font(.system(size: 8.5, weight: .bold))
+                        .font(.system(size: 9, weight: .bold))
                         .foregroundStyle(PulsePalette.amber)
                         .padding(.top, 1.5)
                     Text(prompt)
-                        .font(.system(size: 9.5))
+                        .font(NotchTypography.rowSecondaryRegular)
+                        .lineSpacing(2)
                         .foregroundStyle(PulsePalette.bodyText)
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1631,7 +1660,7 @@ struct SessionSummaryCard: View {
         case .pi: PulsePalette.coral
         }
         return Text(AgentBrand.displayName(for: agentType))
-            .font(.system(size: 8.5, weight: .semibold, design: .rounded))
+            .font(NotchTypography.microBadgeRounded)
             .foregroundStyle(tint.opacity(0.92))
             .lineLimit(1)
             .padding(.horizontal, 5)
@@ -1660,9 +1689,9 @@ struct SessionSummaryCard: View {
                 .truncationMode(.tail)
             if let elapsed {
                 Text(elapsed)
-                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                    .font(NotchTypography.microBadgeMono)
                     .monospacedDigit()
-                    .foregroundStyle(PulsePalette.tertiaryText)
+                    .foregroundStyle(PulsePalette.metaText)
             }
         }
         .padding(.horizontal, 8)
@@ -1675,10 +1704,10 @@ struct SessionSummaryCard: View {
     private func metricChip(_ label: String, _ value: String, tint: Color?) -> some View {
         HStack(spacing: 3) {
             Text(label)
-                .font(.system(size: 8.5, weight: .medium))
+                .font(NotchTypography.microBadgeMedium)
                 .foregroundStyle(PulsePalette.metaText)
             Text(value)
-                .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                .font(.system(size: 10, weight: .semibold, design: .rounded))
                 .monospacedDigit()
                 .foregroundStyle(tint ?? PulsePalette.bodyText)
         }
@@ -1719,12 +1748,12 @@ private struct LegacyFileListSection: View {
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                    .font(.system(size: 7, weight: .bold))
+                    .font(.system(size: 8, weight: .bold))
                 Text("改动 \(touchedFiles.count) 文件")
-                    .font(.system(size: 8.5, weight: .medium))
+                    .font(NotchTypography.microBadgeMedium)
                 if !inspectedFiles.isEmpty {
                     Text("· 阅读 \(inspectedFiles.count) 文件")
-                        .font(.system(size: 8.5, weight: .medium))
+                        .font(NotchTypography.microBadgeMedium)
                 }
                 Spacer(minLength: 0)
             }
@@ -1740,7 +1769,7 @@ private struct LegacyFileListSection: View {
                 fileRow(item.element, tint: PulsePalette.warn, badge: "改")
             }
             ForEach(Array(inspectedFiles.prefix(10).enumerated()), id: \.offset) { item in
-                fileRow(item.element, tint: PulsePalette.tertiaryText, badge: "读")
+                fileRow(item.element, tint: PulsePalette.metaText, badge: "读")
             }
         }
         .padding(.leading, 2)
@@ -1749,11 +1778,11 @@ private struct LegacyFileListSection: View {
     private func fileRow(_ path: String, tint: Color, badge: String) -> some View {
         HStack(spacing: 5) {
             Text(badge)
-                .font(.system(size: 7.5, weight: .bold))
+                .font(NotchTypography.microBadgeBold)
                 .foregroundStyle(tint)
                 .frame(width: 10, alignment: .center)
             Text(shortFilePath(path))
-                .font(.system(size: 8.5, design: .monospaced))
+                .font(NotchTypography.microBadgeMono)
                 .foregroundStyle(PulsePalette.secondaryText)
                 .lineLimit(1)
                 .truncationMode(.middle)
@@ -1844,9 +1873,9 @@ struct TurnCard: View {
             Spacer(minLength: 4)
 
             Text("\(durationText) · \(turn.actionCount) 动作")
-                .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                .font(NotchTypography.microBadgeMono)
                 .monospacedDigit()
-                .foregroundStyle(PulsePalette.tertiaryText)
+                .foregroundStyle(PulsePalette.metaText)
                 .lineLimit(1)
                 .fixedSize()
 
@@ -1857,7 +1886,7 @@ struct TurnCard: View {
     private func phaseChip(_ phase: EpisodePhase) -> some View {
         let tint = phaseColor(phase)
         return Text(phase.label)
-            .font(.system(size: 8.5, weight: .semibold))
+            .font(NotchTypography.microBadge)
             .foregroundStyle(tint)
             .padding(.horizontal, 5)
             .padding(.vertical, 1.5)
@@ -1872,9 +1901,9 @@ struct TurnCard: View {
         let tint = evidenceColor(level)
         return HStack(spacing: 3) {
             Image(systemName: evidenceIcon(level))
-                .font(.system(size: 7.5, weight: .bold))
+                .font(.system(size: 8, weight: .bold))
             Text(level.badgeLabel)
-                .font(.system(size: 8.5, weight: .semibold))
+                .font(NotchTypography.microBadge)
         }
         .foregroundStyle(tint)
         .padding(.horizontal, 5)
@@ -1894,9 +1923,9 @@ struct TurnCard: View {
         } label: {
             HStack(spacing: 3) {
                 Image(systemName: "sparkles")
-                    .font(.system(size: 7.5, weight: .bold))
+                    .font(.system(size: 8, weight: .bold))
                 Text(annotation == nil ? "AI 解读" : "重译")
-                    .font(.system(size: 8.5, weight: .semibold))
+                    .font(NotchTypography.microBadge)
             }
             .foregroundStyle(PulsePalette.sky)
             .padding(.horizontal, 5)
@@ -1913,7 +1942,7 @@ struct TurnCard: View {
         let text = singleLinePrompt(turn.userPrompt)
         if !text.isEmpty {
             Text("“\(text)”")
-                .font(.system(size: 9.5))
+                .font(NotchTypography.rowSecondaryRegular)
                 .foregroundStyle(PulsePalette.secondaryText)
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -1931,15 +1960,15 @@ struct TurnCard: View {
                 microStepChip(item.element)
                 if item.offset < visible.count - 1 {
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 6, weight: .bold))
+                        .font(.system(size: 7, weight: .bold))
                         .foregroundStyle(PulsePalette.tertiaryText)
                 }
             }
             if overflow > 0 {
                 Text("+\(overflow)")
-                    .font(.system(size: 8, weight: .bold, design: .rounded))
+                    .font(NotchTypography.microBadgeRounded)
                     .monospacedDigit()
-                    .foregroundStyle(PulsePalette.tertiaryText)
+                    .foregroundStyle(PulsePalette.metaText)
                     .padding(.horizontal, 4)
                     .padding(.vertical, 1)
                     .background(Capsule(style: .continuous).fill(PulsePalette.cardFill))
@@ -1951,7 +1980,7 @@ struct TurnCard: View {
     private func microStepChip(_ step: TurnMicroStep) -> some View {
         let tint = phaseColor(step.phase)
         return Text(microStepLabel(step))
-            .font(.system(size: 8.5, weight: .semibold))
+            .font(NotchTypography.microBadge)
             .monospacedDigit()
             .foregroundStyle(tint)
             .padding(.horizontal, 4.5)
@@ -1982,7 +2011,7 @@ struct TurnCard: View {
                 HStack(spacing: 5) {
                     if let title = annotation.stageTitle, !title.isEmpty {
                         Text(title)
-                            .font(.system(size: 11.5, weight: .bold))
+                            .font(NotchTypography.compactTitleBold)
                             .foregroundStyle(PulsePalette.primaryText)
                             .lineLimit(2)
                     }
@@ -2013,11 +2042,11 @@ struct TurnCard: View {
         } else {
             HStack(alignment: .top, spacing: 5) {
                 Image(systemName: "text.append")
-                    .font(.system(size: 8, weight: .bold))
+                    .font(.system(size: 9, weight: .bold))
                     .foregroundStyle(PulsePalette.tertiaryText)
                     .padding(.top, 2)
                 Text(turn.toolsSummary)
-                    .font(.system(size: 9.5))
+                    .font(NotchTypography.rowSecondaryRegular)
                     .foregroundStyle(PulsePalette.secondaryText)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -2083,9 +2112,9 @@ struct EpisodeCard: View {
     private var headerRow: some View {
         HStack(spacing: 5) {
             Text(String(format: "T%02d", ordinal))
-                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                .font(NotchTypography.microBadgeMonoStrong)
                 .monospacedDigit()
-                .foregroundStyle(PulsePalette.tertiaryText)
+                .foregroundStyle(PulsePalette.metaText)
 
             phaseChip
             evidenceBadge
@@ -2093,9 +2122,9 @@ struct EpisodeCard: View {
             Spacer(minLength: 4)
 
             Text("\(durationText) · \(episode.actionCount) 动作")
-                .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                .font(NotchTypography.microBadgeMono)
                 .monospacedDigit()
-                .foregroundStyle(PulsePalette.tertiaryText)
+                .foregroundStyle(PulsePalette.metaText)
                 .lineLimit(1)
                 .fixedSize()
 
@@ -2106,7 +2135,7 @@ struct EpisodeCard: View {
     private var phaseChip: some View {
         let tint = phaseColor(episode.phase)
         return Text(episode.phase.label)
-            .font(.system(size: 8.5, weight: .semibold))
+            .font(NotchTypography.microBadge)
             .foregroundStyle(tint)
             .padding(.horizontal, 5)
             .padding(.vertical, 1.5)
@@ -2121,9 +2150,9 @@ struct EpisodeCard: View {
         let tint = evidenceColor(episode.evidenceLevel)
         return HStack(spacing: 3) {
             Image(systemName: evidenceIcon(episode.evidenceLevel))
-                .font(.system(size: 7.5, weight: .bold))
+                .font(.system(size: 8, weight: .bold))
             Text(episode.evidenceLevel.badgeLabel)
-                .font(.system(size: 8.5, weight: .semibold))
+                .font(NotchTypography.microBadge)
         }
         .foregroundStyle(tint)
         .padding(.horizontal, 5)
@@ -2138,9 +2167,9 @@ struct EpisodeCard: View {
         } label: {
             HStack(spacing: 3) {
                 Image(systemName: "sparkles")
-                    .font(.system(size: 7.5, weight: .bold))
+                    .font(.system(size: 8, weight: .bold))
                 Text(annotation == nil ? "AI 解读" : "重译")
-                    .font(.system(size: 8.5, weight: .semibold))
+                    .font(NotchTypography.microBadge)
             }
             .foregroundStyle(PulsePalette.sky)
             .padding(.horizontal, 5)
@@ -2159,7 +2188,7 @@ struct EpisodeCard: View {
                 HStack(spacing: 5) {
                     if let title = annotation.stageTitle, !title.isEmpty {
                         Text(title)
-                            .font(.system(size: 11.5, weight: .semibold))
+                            .font(NotchTypography.compactTitleBold)
                             .foregroundStyle(PulsePalette.primaryText)
                             .lineLimit(2)
                     }
@@ -2188,11 +2217,12 @@ struct EpisodeCard: View {
         } else {
             HStack(alignment: .top, spacing: 5) {
                 Image(systemName: "text.append")
-                    .font(.system(size: 8, weight: .bold))
+                    .font(.system(size: 9, weight: .bold))
                     .foregroundStyle(PulsePalette.tertiaryText)
                     .padding(.top, 2)
                 Text(toolsSummary)
-                    .font(.system(size: 9.5))
+                    .font(NotchTypography.rowSecondaryRegular)
+                    .lineSpacing(2)
                     .foregroundStyle(PulsePalette.secondaryText)
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)

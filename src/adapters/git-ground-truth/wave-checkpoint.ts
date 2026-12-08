@@ -16,6 +16,8 @@ import {
   chmod,
   lstat,
   mkdir,
+  open,
+  readdir,
   readFile,
   realpath,
   rename,
@@ -29,6 +31,7 @@ import path from 'node:path';
 
 import type {
   WaveCheckpointCaptureResult,
+  WaveCheckpointPersistedSummary,
   WaveCheckpointPort,
   WaveCheckpointRollbackRequest,
   WaveCheckpointRollbackResult,
@@ -41,6 +44,9 @@ const MAX_TEXT_OUTPUT_BYTES = 16 * 1024 * 1024;
 const MAX_BLOB_BYTES = 50 * 1024 * 1024;
 const LS_TREE_CHUNK_SIZE = 100;
 const CHECKPOINT_REF_PREFIX = 'refs/vigil/checkpoints/';
+const METADATA_LOCK_WAIT_TIMEOUT_MS = 3_000;
+const METADATA_LOCK_POLL_MS = 30;
+const METADATA_LOCK_STALE_MS = 30_000;
 
 export interface GitWaveCheckpointAdapterOptions {
   /** 快照元数据 JSON 落盘目录，默认 `~/.agentpulse/checkpoints`。 */
@@ -67,10 +73,12 @@ interface PersistedCheckpointRecord {
   readonly repoRoot: string;
   readonly treeSha: string;
   readonly commitSha: string;
+  readonly refName?: string;
   readonly headCommit?: string;
   readonly capturedAt: number;
   readonly isSafetySnapshot?: boolean;
   readonly lastRollback?: RollbackSafetyMetadata;
+  readonly lastUndoSafetyCheckpointId?: string;
 }
 
 interface PersistedRepoMetadataFile {
@@ -187,6 +195,91 @@ function runGitBuffer(
   });
 }
 
+function runGitCheckIgnore(
+  cwd: string,
+  paths: readonly string[],
+  timeoutMs: number,
+): Promise<ReadonlySet<string> | null> {
+  return new Promise<ReadonlySet<string> | null>((resolve) => {
+    const child = execFile(
+      GIT_BINARY,
+      ['check-ignore', '-z', '--stdin'],
+      {
+        cwd,
+        timeout: timeoutMs,
+        maxBuffer: MAX_TEXT_OUTPUT_BYTES,
+        encoding: 'utf8',
+        windowsHide: true,
+        env: buildBaseGitEnv(),
+      },
+      (error, stdout) => {
+        if (error === null) {
+          const matched = new Set<string>();
+          if (typeof stdout === 'string' && stdout.length > 0) {
+            for (const item of stdout.split('\0')) {
+              if (item.length > 0) {
+                matched.add(item);
+              }
+            }
+          }
+          resolve(matched);
+          return;
+        }
+        const execErr = error as {
+          code?: unknown;
+          killed?: unknown;
+          signal?: unknown;
+        };
+        if (
+          execErr.code === 1 &&
+          execErr.killed !== true &&
+          (execErr.signal === undefined || execErr.signal === null)
+        ) {
+          resolve(new Set<string>());
+          return;
+        }
+        resolve(null);
+      },
+    );
+    child.stdin?.on('error', () => {
+      /* ignore EPIPE if git exits early */
+    });
+    child.stdin?.end(`${paths.join('\0')}\0`, 'utf8');
+  });
+}
+
+async function resolveDiskRelativeCasePath(
+  repoRoot: string,
+  relPath: string,
+): Promise<string | null> {
+  const segments = relPath.split('/');
+  let currentAbs = repoRoot;
+  const resolvedSegments: string[] = [];
+
+  for (const seg of segments) {
+    let entries: string[];
+    try {
+      entries = await readdir(currentAbs);
+    } catch {
+      return null;
+    }
+    let matched: string | undefined;
+    if (entries.includes(seg)) {
+      matched = seg;
+    } else {
+      const lowerSeg = seg.toLowerCase();
+      matched = entries.find((entry) => entry.toLowerCase() === lowerSeg);
+    }
+    if (matched === undefined) {
+      return null;
+    }
+    resolvedSegments.push(matched);
+    currentAbs = path.join(currentAbs, matched);
+  }
+
+  return resolvedSegments.join('/');
+}
+
 async function isExistingDirectory(target: string): Promise<boolean> {
   try {
     const info = await stat(target);
@@ -254,6 +347,48 @@ function sanitizeRefId(raw: string): string {
 
 function hashRepoRoot(repoRoot: string): string {
   return createHash('sha256').update(repoRoot).digest('hex').slice(0, 16);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+function parseDiffTreeNameStatusZ(
+  stdout: string,
+): Array<{ readonly oldPath: string; readonly newPath: string }> {
+  const renames: Array<{ readonly oldPath: string; readonly newPath: string }> = [];
+  if (stdout.length === 0) {
+    return renames;
+  }
+  const tokens = stdout.split('\0');
+  let i = 0;
+  while (i < tokens.length) {
+    const status = tokens[i];
+    if (status === undefined || status.length === 0) {
+      i += 1;
+      continue;
+    }
+    const kind = status[0];
+    if (kind === 'R' || kind === 'C') {
+      const oldPath = tokens[i + 1];
+      const newPath = tokens[i + 2];
+      i += 3;
+      if (
+        kind === 'R' &&
+        oldPath !== undefined &&
+        newPath !== undefined &&
+        oldPath.length > 0 &&
+        newPath.length > 0
+      ) {
+        renames.push({ oldPath, newPath });
+      }
+    } else {
+      i += 2;
+    }
+  }
+  return renames;
 }
 
 function parseLsTreeZOutput(stdout: string): Map<string, TreeEntry> {
@@ -380,13 +515,16 @@ export class GitWaveCheckpointAdapter implements WaveCheckpointPort {
           repoRoot,
           treeSha: snapshot.treeSha,
           commitSha: snapshot.commitSha,
+          refName: snapshot.refName,
           ...(headCommit === undefined ? {} : { headCommit }),
           capturedAt: snapshot.capturedAt,
         };
 
-        const store = await this.loadRepoMetadata(repoRoot);
-        const nextRecords = [...store.records, record];
-        const pruned = await this.pruneAndPersist(repoRoot, nextRecords);
+        const pruned = await this.withMetadataFileLock(repoRoot, async () => {
+          const store = await this.loadRepoMetadata(repoRoot);
+          const nextRecords = [...store.records, record];
+          return await this.pruneAndPersist(repoRoot, nextRecords);
+        });
         this.syncMemoryRecords(pruned);
 
         return {
@@ -399,7 +537,7 @@ export class GitWaveCheckpointAdapter implements WaveCheckpointPort {
           capturedAt: record.capturedAt,
         };
       } catch (error) {
-        await this.deleteCheckpointRefBestEffort(repoRoot, checkpointId);
+        await this.deleteCheckpointRefBestEffort(repoRoot, checkpointId, snapshot.refName);
         throw error;
       }
     });
@@ -496,13 +634,25 @@ export class GitWaveCheckpointAdapter implements WaveCheckpointPort {
           repoRoot,
           treeSha: safetySnapshot.treeSha,
           commitSha: safetySnapshot.commitSha,
+          refName: safetySnapshot.refName,
           capturedAt: safetySnapshot.capturedAt,
           isSafetySnapshot: true,
         };
 
-        const baselineEntries = await this.queryTreeEntries(repoRoot, record.treeSha, relPaths);
-        if (baselineEntries === null) {
-          await this.deleteCheckpointRefBestEffort(repoRoot, safetyId);
+        const effectiveRelPaths = await this.expandRenamePaths(
+          repoRoot,
+          record.treeSha,
+          safetySnapshot.treeSha,
+          relPaths,
+        );
+
+        const resolved = await this.resolveTreeEntriesWithCaseFallback(
+          repoRoot,
+          record.treeSha,
+          effectiveRelPaths,
+        );
+        if (resolved === null) {
+          await this.deleteCheckpointRefBestEffort(repoRoot, safetyId, safetySnapshot.refName);
           return {
             ok: false,
             checkpointId: request.checkpointId,
@@ -513,55 +663,203 @@ export class GitWaveCheckpointAdapter implements WaveCheckpointPort {
           };
         }
 
-        const applied = await this.applyTreeEntriesToDisk(repoRoot, relPaths, baselineEntries);
-        if (!applied.ok) {
-          const mutatedAnyFile =
-            applied.restoredFiles.length > 0 || applied.removedNewFiles.length > 0;
-          if (!mutatedAnyFile) {
-            await this.deleteCheckpointRefBestEffort(repoRoot, safetyId);
+        const {
+          entries: baselineEntries,
+          resolvedRelPaths,
+          diskCaseByCanonicalPath,
+        } = resolved;
+
+        const missingFromBaseline = resolvedRelPaths.filter((p) => !baselineEntries.has(p));
+        const skippedIgnoredFiles: string[] = [];
+        let applyRelPaths: readonly string[] = resolvedRelPaths;
+
+        if (missingFromBaseline.length > 0) {
+          const checkIgnoreInput = missingFromBaseline.map(
+            (p) => diskCaseByCanonicalPath.get(p) ?? p,
+          );
+          const ignoredSet = await this.queryIgnoredPaths(repoRoot, checkIgnoreInput);
+          if (ignoredSet === null) {
+            await this.deleteCheckpointRefBestEffort(repoRoot, safetyId, safetySnapshot.refName);
+            return {
+              ok: false,
+              checkpointId: request.checkpointId,
+              restoredFiles: [],
+              removedNewFiles: [],
+              summary: '检查 .gitignore 忽略规则失败，已中止回退',
+              error: 'CHECK_IGNORE_FAILED',
+            };
           }
+
+          if (ignoredSet.size > 0) {
+            const ignoredCanonical = new Set<string>();
+            for (const p of missingFromBaseline) {
+              const checkPath = diskCaseByCanonicalPath.get(p) ?? p;
+              if (ignoredSet.has(checkPath) || ignoredSet.has(p)) {
+                ignoredCanonical.add(p);
+                skippedIgnoredFiles.push(p);
+              }
+            }
+            applyRelPaths = resolvedRelPaths.filter((p) => !ignoredCanonical.has(p));
+          }
+        }
+
+        if (applyRelPaths.length === 0 && skippedIgnoredFiles.length > 0) {
+          await this.deleteCheckpointRefBestEffort(repoRoot, safetyId, safetySnapshot.refName);
+          return {
+            ok: false,
+            checkpointId: request.checkpointId,
+            restoredFiles: [],
+            removedNewFiles: [],
+            skippedIgnoredFiles,
+            summary: '目标文件均受 .gitignore 保护，已跳过回退以避免误删',
+            error: 'IGNORED_FILES_ONLY',
+          };
+        }
+
+        const applied = await this.applyTreeEntriesToDisk(
+          repoRoot,
+          applyRelPaths,
+          baselineEntries,
+          diskCaseByCanonicalPath,
+        );
+        if (!applied.ok) {
+          const mutatedPaths = [...applied.restoredFiles, ...applied.removedNewFiles];
+          if (mutatedPaths.length === 0) {
+            await this.deleteCheckpointRefBestEffort(repoRoot, safetyId, safetySnapshot.refName);
+            return {
+              ok: false,
+              checkpointId: request.checkpointId,
+              restoredFiles: [],
+              removedNewFiles: [],
+              ...(skippedIgnoredFiles.length > 0 ? { skippedIgnoredFiles } : {}),
+              summary: `部分文件回退失败：${applied.error ?? 'UNKNOWN_ERROR'}`,
+              error: applied.error ?? 'RESTORE_FAILED',
+            };
+          }
+
+          const safetyEntries = await this.queryTreeEntries(
+            repoRoot,
+            safetySnapshot.treeSha,
+            mutatedPaths,
+          );
+          let autoRecovered = false;
+          if (safetyEntries !== null) {
+            const recovery = await this.applyTreeEntriesToDisk(
+              repoRoot,
+              mutatedPaths,
+              safetyEntries,
+            );
+            autoRecovered = recovery.ok;
+          }
+
+          if (autoRecovered) {
+            await this.deleteCheckpointRefBestEffort(repoRoot, safetyId, safetySnapshot.refName);
+            return {
+              ok: false,
+              checkpointId: request.checkpointId,
+              restoredFiles: [],
+              removedNewFiles: [],
+              ...(skippedIgnoredFiles.length > 0 ? { skippedIgnoredFiles } : {}),
+              summary: '回退中断，已自动恢复已改动的文件',
+              error: applied.error ?? 'RESTORE_FAILED',
+            };
+          }
+
+          const failedRollbackRecord: PersistedCheckpointRecord = {
+            ...record,
+            lastRollback: {
+              safetyCheckpointId: safetyId,
+              safetyTreeSha: safetySnapshot.treeSha,
+              affectedPaths: mutatedPaths,
+              rolledBackAt: this.nowFn(),
+            },
+          };
+          const pruned = await this.withMetadataFileLock(repoRoot, async () => {
+            const store = await this.loadRepoMetadata(repoRoot);
+            const filtered = store.records.filter(
+              (item) => item.checkpointId !== record.checkpointId && item.checkpointId !== safetyId,
+            );
+            return await this.pruneAndPersist(repoRoot, [
+              ...filtered,
+              failedRollbackRecord,
+              safetyRecord,
+            ]);
+          });
+          this.syncMemoryRecords(pruned);
+
           return {
             ok: false,
             checkpointId: request.checkpointId,
             restoredFiles: applied.restoredFiles,
             removedNewFiles: applied.removedNewFiles,
-            ...(mutatedAnyFile ? { safetyCheckpointId: safetyId } : {}),
+            ...(skippedIgnoredFiles.length > 0 ? { skippedIgnoredFiles } : {}),
+            safetyCheckpointId: safetyId,
             summary: `部分文件回退失败：${applied.error ?? 'UNKNOWN_ERROR'}`,
             error: applied.error ?? 'RESTORE_FAILED',
           };
         }
 
+        if (
+          applied.restoredFiles.length === 0 &&
+          applied.removedNewFiles.length === 0 &&
+          skippedIgnoredFiles.length > 0
+        ) {
+          await this.deleteCheckpointRefBestEffort(repoRoot, safetyId, safetySnapshot.refName);
+          return {
+            ok: false,
+            checkpointId: request.checkpointId,
+            restoredFiles: [],
+            removedNewFiles: [],
+            skippedIgnoredFiles,
+            summary: '目标文件均受 .gitignore 保护，已跳过回退以避免误删',
+            error: 'IGNORED_FILES_ONLY',
+          };
+        }
+
+        const affectedPaths = [...applied.restoredFiles, ...applied.removedNewFiles];
         const updatedRecord: PersistedCheckpointRecord = {
           ...record,
           lastRollback: {
             safetyCheckpointId: safetyId,
             safetyTreeSha: safetySnapshot.treeSha,
-            affectedPaths: relPaths,
+            affectedPaths,
             rolledBackAt: this.nowFn(),
           },
         };
 
-        const store = await this.loadRepoMetadata(repoRoot);
-        const filtered = store.records.filter(
-          (item) => item.checkpointId !== record.checkpointId && item.checkpointId !== safetyId,
-        );
-        const pruned = await this.pruneAndPersist(repoRoot, [
-          ...filtered,
-          updatedRecord,
-          safetyRecord,
-        ]);
+        const pruned = await this.withMetadataFileLock(repoRoot, async () => {
+          const store = await this.loadRepoMetadata(repoRoot);
+          const filtered = store.records.filter(
+            (item) => item.checkpointId !== record.checkpointId && item.checkpointId !== safetyId,
+          );
+          return await this.pruneAndPersist(repoRoot, [
+            ...filtered,
+            updatedRecord,
+            safetyRecord,
+          ]);
+        });
         this.syncMemoryRecords(pruned);
+
+        const baseSummary = formatRollbackSummary(
+          applied.restoredFiles.length,
+          applied.removedNewFiles.length,
+        );
+        const summary =
+          skippedIgnoredFiles.length > 0
+            ? `${baseSummary}（已跳过 ${skippedIgnoredFiles.length} 个 .gitignore 忽略文件）`
+            : baseSummary;
 
         return {
           ok: true,
           checkpointId: request.checkpointId,
           restoredFiles: applied.restoredFiles,
           removedNewFiles: applied.removedNewFiles,
+          ...(skippedIgnoredFiles.length > 0 ? { skippedIgnoredFiles } : {}),
           safetyCheckpointId: safetyId,
-          summary: formatRollbackSummary(applied.restoredFiles.length, applied.removedNewFiles.length),
+          summary,
         };
       } catch (error) {
-        await this.deleteCheckpointRefBestEffort(repoRoot, safetyId);
+        await this.deleteCheckpointRefBestEffort(repoRoot, safetyId, safetySnapshot.refName);
         throw error;
       }
     });
@@ -622,57 +920,198 @@ export class GitWaveCheckpointAdapter implements WaveCheckpointPort {
       }
 
       const repoRoot = record.repoRoot;
-      const safetyEntries = await this.queryTreeEntries(
-        repoRoot,
-        lastRollback.safetyTreeSha,
-        lastRollback.affectedPaths,
-      );
-      if (safetyEntries === null) {
+      if (!(await isExistingDirectory(repoRoot))) {
         return {
           ok: false,
           checkpointId,
           restoredFiles: [],
           removedNewFiles: [],
-          safetyCheckpointId: lastRollback.safetyCheckpointId,
-          summary: '读取回退前安全快照失败',
-          error: 'SAFETY_TREE_INSPECT_FAILED',
+          summary: '工作区仓库目录不存在',
+          error: 'REPO_NOT_FOUND',
         };
       }
 
-      const applied = await this.applyTreeEntriesToDisk(
-        repoRoot,
-        lastRollback.affectedPaths,
-        safetyEntries,
+      // 恢复前先拍一份当前工作区保护快照，防止覆盖用户在回退后所做的手动改动。
+      const preUndoId = sanitizeRefId(
+        `preundo-${record.checkpointId}-${randomUUID().slice(0, 8)}`,
       );
-      if (!applied.ok) {
+      const preUndoSnapshot = await this.captureTreeAndPinRef(repoRoot, preUndoId, true);
+      if (preUndoSnapshot === null) {
         return {
           ok: false,
           checkpointId,
-          restoredFiles: applied.restoredFiles,
-          removedNewFiles: applied.removedNewFiles,
-          safetyCheckpointId: lastRollback.safetyCheckpointId,
-          summary: `撤销回退失败：${applied.error ?? 'UNKNOWN_ERROR'}`,
-          error: applied.error ?? 'UNDO_FAILED',
+          restoredFiles: [],
+          removedNewFiles: [],
+          summary: '恢复前安全快照创建失败，已中止恢复',
+          error: 'SAFETY_SNAPSHOT_FAILED',
         };
       }
 
-      const { lastRollback: _cleared, ...recordWithoutRollback } = record;
-      const store = await this.loadRepoMetadata(repoRoot);
-      const nextRecords = store.records.map((item) =>
-        item.checkpointId === record.checkpointId ? recordWithoutRollback : item,
-      );
-      const pruned = await this.pruneAndPersist(repoRoot, nextRecords);
-      this.syncMemoryRecords(pruned);
+      try {
+        const preUndoRecord: PersistedCheckpointRecord = {
+          checkpointId: preUndoId,
+          waveId: `${record.waveId}:preundo`,
+          cwd: record.cwd,
+          repoRoot,
+          treeSha: preUndoSnapshot.treeSha,
+          commitSha: preUndoSnapshot.commitSha,
+          refName: preUndoSnapshot.refName,
+          capturedAt: preUndoSnapshot.capturedAt,
+          isSafetySnapshot: true,
+        };
 
-      return {
-        ok: true,
-        checkpointId,
-        restoredFiles: applied.restoredFiles,
-        removedNewFiles: applied.removedNewFiles,
-        safetyCheckpointId: lastRollback.safetyCheckpointId,
-        summary: formatUndoSummary(applied.restoredFiles.length, applied.removedNewFiles.length),
-      };
+        const resolvedSafety = await this.resolveTreeEntriesWithCaseFallback(
+          repoRoot,
+          lastRollback.safetyTreeSha,
+          lastRollback.affectedPaths,
+        );
+        if (resolvedSafety === null) {
+          await this.deleteCheckpointRefBestEffort(repoRoot, preUndoId, preUndoSnapshot.refName);
+          return {
+            ok: false,
+            checkpointId,
+            restoredFiles: [],
+            removedNewFiles: [],
+            safetyCheckpointId: lastRollback.safetyCheckpointId,
+            summary: '读取回退前安全快照失败',
+            error: 'SAFETY_TREE_INSPECT_FAILED',
+          };
+        }
+
+        const applied = await this.applyTreeEntriesToDisk(
+          repoRoot,
+          resolvedSafety.resolvedRelPaths,
+          resolvedSafety.entries,
+          resolvedSafety.diskCaseByCanonicalPath,
+        );
+        if (!applied.ok) {
+          const mutatedPaths = [...applied.restoredFiles, ...applied.removedNewFiles];
+          if (mutatedPaths.length === 0) {
+            await this.deleteCheckpointRefBestEffort(repoRoot, preUndoId, preUndoSnapshot.refName);
+            return {
+              ok: false,
+              checkpointId,
+              restoredFiles: [],
+              removedNewFiles: [],
+              safetyCheckpointId: lastRollback.safetyCheckpointId,
+              summary: `撤销回退失败：${applied.error ?? 'UNKNOWN_ERROR'}`,
+              error: applied.error ?? 'UNDO_FAILED',
+            };
+          }
+
+          const preUndoEntries = await this.queryTreeEntries(
+            repoRoot,
+            preUndoSnapshot.treeSha,
+            mutatedPaths,
+          );
+          let autoRecovered = false;
+          if (preUndoEntries !== null) {
+            const recovery = await this.applyTreeEntriesToDisk(
+              repoRoot,
+              mutatedPaths,
+              preUndoEntries,
+            );
+            autoRecovered = recovery.ok;
+          }
+
+          if (autoRecovered) {
+            await this.deleteCheckpointRefBestEffort(repoRoot, preUndoId, preUndoSnapshot.refName);
+            return {
+              ok: false,
+              checkpointId,
+              restoredFiles: [],
+              removedNewFiles: [],
+              safetyCheckpointId: lastRollback.safetyCheckpointId,
+              summary: '撤销回退中断，已自动恢复已改动的文件',
+              error: applied.error ?? 'UNDO_FAILED',
+            };
+          }
+
+          const failedUndoRecord: PersistedCheckpointRecord = {
+            ...record,
+            lastUndoSafetyCheckpointId: preUndoId,
+          };
+          const pruned = await this.withMetadataFileLock(repoRoot, async () => {
+            const store = await this.loadRepoMetadata(repoRoot);
+            const filtered = store.records.filter(
+              (item) => item.checkpointId !== record.checkpointId && item.checkpointId !== preUndoId,
+            );
+            return await this.pruneAndPersist(repoRoot, [
+              ...filtered,
+              failedUndoRecord,
+              preUndoRecord,
+            ]);
+          });
+          this.syncMemoryRecords(pruned);
+
+          return {
+            ok: false,
+            checkpointId,
+            restoredFiles: applied.restoredFiles,
+            removedNewFiles: applied.removedNewFiles,
+            safetyCheckpointId: preUndoId,
+            summary: `撤销回退失败：${applied.error ?? 'UNKNOWN_ERROR'}`,
+            error: applied.error ?? 'UNDO_FAILED',
+          };
+        }
+
+        const { lastRollback: _cleared, ...recordWithoutRollback } = record;
+        const updatedRecord: PersistedCheckpointRecord = {
+          ...recordWithoutRollback,
+          lastUndoSafetyCheckpointId: preUndoId,
+        };
+        const pruned = await this.withMetadataFileLock(repoRoot, async () => {
+          const store = await this.loadRepoMetadata(repoRoot);
+          const filtered = store.records.filter(
+            (item) => item.checkpointId !== record.checkpointId && item.checkpointId !== preUndoId,
+          );
+          return await this.pruneAndPersist(repoRoot, [
+            ...filtered,
+            updatedRecord,
+            preUndoRecord,
+          ]);
+        });
+        this.syncMemoryRecords(pruned);
+
+        return {
+          ok: true,
+          checkpointId,
+          restoredFiles: applied.restoredFiles,
+          removedNewFiles: applied.removedNewFiles,
+          safetyCheckpointId: preUndoId,
+          summary: formatUndoSummary(applied.restoredFiles.length, applied.removedNewFiles.length),
+        };
+      } catch (error) {
+        await this.deleteCheckpointRefBestEffort(repoRoot, preUndoId, preUndoSnapshot.refName);
+        throw error;
+      }
     });
+  }
+
+  async listForRepo(cwd: string): Promise<readonly WaveCheckpointPersistedSummary[]> {
+    const repoRoot = await this.resolveRepoRoot(cwd);
+    if (repoRoot === null) {
+      return [];
+    }
+    const store = await this.loadRepoMetadata(repoRoot);
+    this.syncMemoryRecords(store.records);
+
+    return store.records
+      .filter((record) => record.isSafetySnapshot !== true)
+      .slice()
+      .sort((a, b) => b.capturedAt - a.capturedAt)
+      .map((record): WaveCheckpointPersistedSummary => ({
+        checkpointId: record.checkpointId,
+        waveId: record.waveId,
+        cwd: record.cwd,
+        capturedAt: record.capturedAt,
+        status: record.lastRollback !== undefined ? 'rolled_back' : 'ready',
+        rollbackFiles: record.lastRollback?.affectedPaths ?? [],
+        canUndoRollback: record.lastRollback !== undefined,
+        ...(record.lastRollback !== undefined
+          ? { lastActionAt: record.lastRollback.rolledBackAt }
+          : {}),
+      }));
   }
 
   private async resolveRepoRoot(cwd: string): Promise<string | null> {
@@ -694,9 +1133,17 @@ export class GitWaveCheckpointAdapter implements WaveCheckpointPort {
     return safeRealpath(rawRoot);
   }
 
+  private checkpointRefName(repoRoot: string, checkpointId: string): string {
+    return `${CHECKPOINT_REF_PREFIX}${hashRepoRoot(repoRoot)}/${checkpointId}`;
+  }
+
+  private legacyCheckpointRefName(checkpointId: string): string {
+    return `${CHECKPOINT_REF_PREFIX}${checkpointId}`;
+  }
+
   /**
    * 零污染捕获：使用独占临时 GIT_INDEX_FILE 执行 `git add -A` + `git write-tree`，
-   * 再用 `git commit-tree` + `git update-ref refs/vigil/checkpoints/<id>` 钉住对象防 GC。
+   * 再用 `git commit-tree` + `git update-ref refs/vigil/checkpoints/<repoHash>/<id>` 钉住对象防 GC。
    */
   private async captureTreeAndPinRef(
     repoRoot: string,
@@ -705,6 +1152,7 @@ export class GitWaveCheckpointAdapter implements WaveCheckpointPort {
   ): Promise<{
     readonly treeSha: string;
     readonly commitSha: string;
+    readonly refName: string;
     readonly capturedAt: number;
   } | null> {
     // 重要：不要预先创建空 0 字节文件，Git 会拒绝 0 字节的 index 文件。
@@ -750,7 +1198,7 @@ export class GitWaveCheckpointAdapter implements WaveCheckpointPort {
         return null;
       }
 
-      const refName = `${CHECKPOINT_REF_PREFIX}${checkpointId}`;
+      const refName = this.checkpointRefName(repoRoot, checkpointId);
       let refCreated = false;
       try {
         const refRes = await runGitText(
@@ -766,11 +1214,12 @@ export class GitWaveCheckpointAdapter implements WaveCheckpointPort {
         return {
           treeSha,
           commitSha,
+          refName,
           capturedAt: this.nowFn(),
         };
       } catch (error) {
         if (refCreated) {
-          await this.deleteCheckpointRefBestEffort(repoRoot, checkpointId);
+          await this.deleteCheckpointRefBestEffort(repoRoot, checkpointId, refName);
         }
         throw error;
       }
@@ -782,12 +1231,82 @@ export class GitWaveCheckpointAdapter implements WaveCheckpointPort {
   private async deleteCheckpointRefBestEffort(
     repoRoot: string,
     checkpointId: string,
+    refName?: string,
   ): Promise<void> {
-    await runGitText(
-      repoRoot,
-      ['update-ref', '-d', `${CHECKPOINT_REF_PREFIX}${checkpointId}`],
-      this.timeoutMs,
-    ).catch(() => undefined);
+    if (refName !== undefined && refName.length > 0) {
+      await runGitText(
+        repoRoot,
+        ['update-ref', '-d', refName],
+        this.timeoutMs,
+      ).catch(() => undefined);
+      return;
+    }
+
+    const candidates = [
+      this.checkpointRefName(repoRoot, checkpointId),
+      this.legacyCheckpointRefName(checkpointId),
+    ];
+    for (const candidate of candidates) {
+      await runGitText(
+        repoRoot,
+        ['update-ref', '-d', candidate],
+        this.timeoutMs,
+      ).catch(() => undefined);
+    }
+  }
+
+  private async isSafeRepoRelativePath(repoRoot: string, relPath: string): Promise<boolean> {
+    if (isDisallowedRepoRelativePath(relPath)) {
+      return false;
+    }
+    const realRepoRoot = await safeRealpath(repoRoot);
+    const absTarget = path.resolve(realRepoRoot, relPath);
+    const resolvedTarget = await resolveWithRealAncestor(absTarget);
+    if (!isInsideDir(realRepoRoot, resolvedTarget)) {
+      return false;
+    }
+    const realParent = await resolveWithRealAncestor(path.dirname(absTarget));
+    return isInsideDirOrSame(realRepoRoot, realParent);
+  }
+
+  private async expandRenamePaths(
+    repoRoot: string,
+    baselineTreeSha: string,
+    safetyTreeSha: string,
+    relPaths: readonly string[],
+  ): Promise<readonly string[]> {
+    try {
+      const diffRes = await runGitText(
+        repoRoot,
+        ['diff-tree', '-r', '-M', '--name-status', '-z', baselineTreeSha, safetyTreeSha],
+        this.timeoutMs,
+      );
+      if (!diffRes.ok) {
+        return relPaths;
+      }
+      const renames = parseDiffTreeNameStatusZ(diffRes.stdout);
+      if (renames.length === 0) {
+        return relPaths;
+      }
+      const expanded = [...relPaths];
+      const seen = new Set(relPaths);
+      for (const { oldPath, newPath } of renames) {
+        if (seen.has(newPath) && !seen.has(oldPath)) {
+          if (await this.isSafeRepoRelativePath(repoRoot, oldPath)) {
+            seen.add(oldPath);
+            expanded.push(oldPath);
+          }
+        } else if (seen.has(oldPath) && !seen.has(newPath)) {
+          if (await this.isSafeRepoRelativePath(repoRoot, newPath)) {
+            seen.add(newPath);
+            expanded.push(newPath);
+          }
+        }
+      }
+      return expanded;
+    } catch {
+      return relPaths;
+    }
   }
 
   private async normalizeAndValidateFilePaths(
@@ -882,6 +1401,162 @@ export class GitWaveCheckpointAdapter implements WaveCheckpointPort {
     return result;
   }
 
+  private async isCaseInsensitiveRepo(repoRoot: string): Promise<boolean> {
+    const res = await runGitText(
+      repoRoot,
+      ['config', '--bool', 'core.ignorecase'],
+      this.timeoutMs,
+    );
+    if (res.ok) {
+      const normalized = res.stdout.trim().toLowerCase();
+      if (normalized === 'true') {
+        return true;
+      }
+      if (normalized === 'false') {
+        return false;
+      }
+    }
+    return process.platform === 'darwin';
+  }
+
+  private async queryIgnoredPaths(
+    repoRoot: string,
+    relPaths: readonly string[],
+  ): Promise<ReadonlySet<string> | null> {
+    const ignored = new Set<string>();
+    for (let offset = 0; offset < relPaths.length; offset += LS_TREE_CHUNK_SIZE) {
+      const chunk = relPaths.slice(offset, offset + LS_TREE_CHUNK_SIZE);
+      const chunkIgnored = await runGitCheckIgnore(repoRoot, chunk, this.timeoutMs);
+      if (chunkIgnored === null) {
+        return null;
+      }
+      for (const item of chunkIgnored) {
+        ignored.add(item);
+      }
+    }
+    return ignored;
+  }
+
+  private async resolveTreeEntriesWithCaseFallback(
+    repoRoot: string,
+    treeSha: string,
+    relPaths: readonly string[],
+  ): Promise<{
+    readonly entries: Map<string, TreeEntry>;
+    readonly resolvedRelPaths: readonly string[];
+    readonly diskCaseByCanonicalPath: ReadonlyMap<string, string>;
+  } | null> {
+    const entries = await this.queryTreeEntries(repoRoot, treeSha, relPaths);
+    if (entries === null) {
+      return null;
+    }
+
+    const diskCaseByCanonicalPath = new Map<string, string>();
+    const missingPaths = relPaths.filter((p) => !entries.has(p));
+    if (missingPaths.length === 0) {
+      return {
+        entries,
+        resolvedRelPaths: relPaths,
+        diskCaseByCanonicalPath,
+      };
+    }
+
+    const caseInsensitive = await this.isCaseInsensitiveRepo(repoRoot);
+    if (!caseInsensitive) {
+      return {
+        entries,
+        resolvedRelPaths: relPaths,
+        diskCaseByCanonicalPath,
+      };
+    }
+
+    const canonicalByInput = new Map<string, string>();
+    const diskPathByInput = new Map<string, string>();
+    const diskPathsToQuery: string[] = [];
+
+    for (const missingPath of missingPaths) {
+      const diskPath = await resolveDiskRelativeCasePath(repoRoot, missingPath);
+      if (diskPath !== null) {
+        diskPathByInput.set(missingPath, diskPath);
+        if (
+          diskPath !== missingPath &&
+          !entries.has(diskPath) &&
+          !diskPathsToQuery.includes(diskPath)
+        ) {
+          diskPathsToQuery.push(diskPath);
+        }
+      }
+    }
+
+    if (diskPathsToQuery.length > 0) {
+      const diskEntries = await this.queryTreeEntries(repoRoot, treeSha, diskPathsToQuery);
+      if (diskEntries === null) {
+        return null;
+      }
+      for (const [entryPath, entry] of diskEntries) {
+        entries.set(entryPath, entry);
+      }
+    }
+
+    const stillMissing: string[] = [];
+    for (const missingPath of missingPaths) {
+      const diskPath = diskPathByInput.get(missingPath);
+      if (diskPath !== undefined && entries.has(diskPath)) {
+        canonicalByInput.set(missingPath, diskPath);
+      } else {
+        stillMissing.push(missingPath);
+      }
+    }
+
+    if (stillMissing.length > 0) {
+      const fullRes = await runGitText(
+        repoRoot,
+        ['ls-tree', '-r', '-z', treeSha],
+        this.timeoutMs,
+      );
+      if (fullRes.ok) {
+        const fullEntries = parseLsTreeZOutput(fullRes.stdout);
+        const lowerToCanonical = new Map<string, string>();
+        for (const entryPath of fullEntries.keys()) {
+          const lower = entryPath.toLowerCase();
+          if (!lowerToCanonical.has(lower)) {
+            lowerToCanonical.set(lower, entryPath);
+          }
+        }
+        for (const missingPath of stillMissing) {
+          const canonical = lowerToCanonical.get(missingPath.toLowerCase());
+          if (canonical !== undefined) {
+            const entry = fullEntries.get(canonical);
+            if (entry !== undefined) {
+              entries.set(canonical, entry);
+              canonicalByInput.set(missingPath, canonical);
+            }
+          }
+        }
+      }
+    }
+
+    const resolvedRelPaths: string[] = [];
+    const seen = new Set<string>();
+    for (const relPath of relPaths) {
+      const canonical = canonicalByInput.get(relPath) ?? relPath;
+      const diskPath = diskPathByInput.get(relPath);
+      if (diskPath !== undefined && diskPath !== canonical) {
+        diskCaseByCanonicalPath.set(canonical, diskPath);
+      }
+      if (!seen.has(canonical)) {
+        seen.add(canonical);
+        resolvedRelPaths.push(canonical);
+      }
+    }
+
+    return {
+      entries,
+      resolvedRelPaths,
+      diskCaseByCanonicalPath,
+    };
+  }
+
   private async queryTreeEntries(
     repoRoot: string,
     treeSha: string,
@@ -910,23 +1585,50 @@ export class GitWaveCheckpointAdapter implements WaveCheckpointPort {
     repoRoot: string,
     relPaths: readonly string[],
     treeEntries: ReadonlyMap<string, TreeEntry>,
+    diskCaseByCanonicalPath?: ReadonlyMap<string, string>,
   ): Promise<{
     readonly ok: boolean;
     readonly restoredFiles: readonly string[];
     readonly removedNewFiles: readonly string[];
     readonly error?: string;
   }> {
-    const restoredFiles: string[] = [];
-    const removedNewFiles: string[] = [];
+    type PreparedApplyOp =
+      | {
+          readonly kind: 'restore_symlink';
+          readonly relPath: string;
+          readonly absPath: string;
+          readonly diskAbsPath?: string;
+          readonly target: string;
+          readonly hasExisting: boolean;
+        }
+      | {
+          readonly kind: 'restore_file';
+          readonly relPath: string;
+          readonly absPath: string;
+          readonly diskAbsPath?: string;
+          readonly mode: string;
+          readonly buffer: Buffer;
+          readonly existingFileMode?: number;
+          readonly existingIsSymlink: boolean;
+        }
+      | {
+          readonly kind: 'remove';
+          readonly relPath: string;
+          readonly absPath: string;
+        };
 
+    const realRepoRoot = await safeRealpath(repoRoot);
+    const ops: PreparedApplyOp[] = [];
+
+    // Phase 1: Pre-flight 校验与预读（任何异常均在修改用户文件前中止）
     for (const relPath of relPaths) {
       const absPath = path.resolve(repoRoot, relPath);
       const realParent = await resolveWithRealAncestor(path.dirname(absPath));
-      if (!isInsideDirOrSame(repoRoot, realParent)) {
+      if (!isInsideDirOrSame(realRepoRoot, realParent)) {
         return {
           ok: false,
-          restoredFiles,
-          removedNewFiles,
+          restoredFiles: [],
+          removedNewFiles: [],
           error: `SYMLINK_ESCAPE:${relPath}`,
         };
       }
@@ -937,83 +1639,170 @@ export class GitWaveCheckpointAdapter implements WaveCheckpointPort {
           // 子模块 (commit/160000) 或目录树 (tree) 条目：不可当作普通 blob 覆盖，更严禁落入删除分支
           continue;
         }
-        try {
-          if (entry.mode === '120000') {
-            const linkRes = await runGitBuffer(
-              repoRoot,
-              ['cat-file', 'blob', entry.objectSha],
-              this.timeoutMs,
-            );
-            if (!linkRes.ok) {
+
+        const relDir = path.posix.dirname(relPath);
+        if (relDir !== '.' && relDir.length > 0) {
+          const dirSegments = relDir.split('/');
+          let ancRel = '';
+          for (const seg of dirSegments) {
+            ancRel = ancRel.length === 0 ? seg : `${ancRel}/${seg}`;
+            const ancStat = await lstat(path.resolve(repoRoot, ancRel)).catch(() => null);
+            if (ancStat === null) {
+              break;
+            }
+            if (!ancStat.isDirectory()) {
               return {
                 ok: false,
-                restoredFiles,
-                removedNewFiles,
-                error: `READ_BLOB_FAILED:${relPath}`,
+                restoredFiles: [],
+                removedNewFiles: [],
+                error: `PATH_TYPE_CONFLICT:${relPath}`,
               };
             }
-            const target = linkRes.buffer.toString('utf8');
-            await mkdir(path.dirname(absPath), { recursive: true });
-            await rm(absPath, { force: true, recursive: true });
-            await symlink(target, absPath);
-            restoredFiles.push(relPath);
-          } else {
-            const blobRes = await runGitBuffer(
-              repoRoot,
-              ['cat-file', 'blob', entry.objectSha],
-              this.timeoutMs,
-            );
-            if (!blobRes.ok) {
-              return {
-                ok: false,
-                restoredFiles,
-                removedNewFiles,
-                error: `READ_BLOB_FAILED:${relPath}`,
-              };
-            }
-            await mkdir(path.dirname(absPath), { recursive: true });
-            const existingStat = await lstat(absPath).catch(() => null);
-            if (existingStat !== null && (existingStat.isSymbolicLink() || existingStat.isDirectory())) {
-              await rm(absPath, { force: true, recursive: true });
-            }
-            const tmpTarget = path.join(
-              path.dirname(absPath),
-              `.vigil-restore-${randomUUID()}`,
-            );
-            await writeFile(tmpTarget, blobRes.buffer);
-            if (entry.mode === '100755') {
-              await chmod(tmpTarget, 0o755);
-            } else if (existingStat !== null && (existingStat.mode & 0o111) !== 0) {
-              await chmod(tmpTarget, 0o644);
-            }
-            await rename(tmpTarget, absPath);
-            restoredFiles.push(relPath);
           }
-        } catch (error) {
+        }
+
+        const diskCasePath = diskCaseByCanonicalPath?.get(relPath);
+        const diskAbsPath =
+          diskCasePath !== undefined && diskCasePath !== relPath
+            ? path.resolve(repoRoot, diskCasePath)
+            : undefined;
+        const checkAbsPath = diskAbsPath ?? absPath;
+        const existingStat = await lstat(checkAbsPath).catch(() => null);
+        if (existingStat !== null && existingStat.isDirectory()) {
           return {
             ok: false,
-            restoredFiles,
-            removedNewFiles,
-            error: error instanceof Error ? error.message : String(error),
+            restoredFiles: [],
+            removedNewFiles: [],
+            error: `DIRECTORY_CONFLICT:${relPath}`,
           };
+        }
+
+        const sizeRes = await runGitText(
+          repoRoot,
+          ['cat-file', '-s', entry.objectSha],
+          this.timeoutMs,
+        );
+        if (!sizeRes.ok) {
+          return {
+            ok: false,
+            restoredFiles: [],
+            removedNewFiles: [],
+            error: `READ_BLOB_FAILED:${relPath}`,
+          };
+        }
+        const blobSize = Number.parseInt(sizeRes.stdout.trim(), 10);
+        if (!Number.isFinite(blobSize) || blobSize < 0 || blobSize > MAX_BLOB_BYTES) {
+          return {
+            ok: false,
+            restoredFiles: [],
+            removedNewFiles: [],
+            error: `READ_BLOB_FAILED:${relPath}`,
+          };
+        }
+
+        const blobRes = await runGitBuffer(
+          repoRoot,
+          ['cat-file', 'blob', entry.objectSha],
+          this.timeoutMs,
+        );
+        if (!blobRes.ok) {
+          return {
+            ok: false,
+            restoredFiles: [],
+            removedNewFiles: [],
+            error: `READ_BLOB_FAILED:${relPath}`,
+          };
+        }
+
+        if (entry.mode === '120000') {
+          ops.push({
+            kind: 'restore_symlink',
+            relPath,
+            absPath,
+            ...(diskAbsPath !== undefined ? { diskAbsPath } : {}),
+            target: blobRes.buffer.toString('utf8'),
+            hasExisting: existingStat !== null,
+          });
+        } else {
+          ops.push({
+            kind: 'restore_file',
+            relPath,
+            absPath,
+            ...(diskAbsPath !== undefined ? { diskAbsPath } : {}),
+            mode: entry.mode,
+            buffer: blobRes.buffer,
+            ...(existingStat !== null && existingStat.isFile()
+              ? { existingFileMode: existingStat.mode }
+              : {}),
+            existingIsSymlink: existingStat !== null && existingStat.isSymbolicLink(),
+          });
         }
       } else {
-        // 基线树中不存在该文件 -> 属于本波次新建的文件，从工作区移除（内容已保存在 safetyCheckpointId 中）
-        // 安全护栏：仅移除非目录节点（普通文件或符号链接），严禁递归删除目录（避免误删子模块或未入树目录）。
-        try {
-          const existingStat = await lstat(absPath).catch(() => null);
-          if (existingStat !== null && !existingStat.isDirectory()) {
-            await rm(absPath, { force: true });
-            removedNewFiles.push(relPath);
+        const diskCasePath = diskCaseByCanonicalPath?.get(relPath);
+        const removeRel = diskCasePath ?? relPath;
+        ops.push({
+          kind: 'remove',
+          relPath: removeRel,
+          absPath: path.resolve(repoRoot, removeRel),
+        });
+      }
+    }
+
+    // Phase 2: 执行磁盘写盘 / 删除
+    const restoredFiles: string[] = [];
+    const removedNewFiles: string[] = [];
+
+    for (const op of ops) {
+      try {
+        if (op.kind === 'restore_symlink') {
+          await mkdir(path.dirname(op.absPath), { recursive: true });
+          if (op.diskAbsPath !== undefined) {
+            await rm(op.diskAbsPath, { force: true });
+          } else if (op.hasExisting) {
+            await rm(op.absPath, { force: true });
           }
-        } catch (error) {
-          return {
-            ok: false,
-            restoredFiles,
-            removedNewFiles,
-            error: error instanceof Error ? error.message : String(error),
-          };
+          await symlink(op.target, op.absPath);
+          restoredFiles.push(op.relPath);
+        } else if (op.kind === 'restore_file') {
+          await mkdir(path.dirname(op.absPath), { recursive: true });
+          const tmpTarget = path.join(
+            path.dirname(op.absPath),
+            `.vigil-restore-${randomUUID()}`,
+          );
+          try {
+            await writeFile(tmpTarget, op.buffer);
+            if (op.mode === '100755') {
+              await chmod(tmpTarget, 0o755);
+            } else if (op.existingFileMode !== undefined) {
+              await chmod(tmpTarget, op.existingFileMode & 0o666);
+            }
+            if (op.diskAbsPath !== undefined) {
+              await rm(op.diskAbsPath, { force: true });
+            } else if (op.existingIsSymlink) {
+              await rm(op.absPath, { force: true });
+            }
+            await rename(tmpTarget, op.absPath);
+          } catch (writeError) {
+            await rm(tmpTarget, { force: true }).catch(() => undefined);
+            throw writeError;
+          }
+          restoredFiles.push(op.relPath);
+        } else {
+          // 基线树中不存在该文件 -> 属于本波次新建的文件，从工作区移除（内容已保存在 safetyCheckpointId 中）
+          // 安全护栏：仅移除非目录节点（普通文件或符号链接），严禁递归删除目录（避免误删子模块或未入树目录）。
+          const existingStat = await lstat(op.absPath).catch(() => null);
+          if (existingStat !== null && !existingStat.isDirectory()) {
+            await rm(op.absPath, { force: true });
+            removedNewFiles.push(op.relPath);
+          }
         }
+      } catch (error) {
+        return {
+          ok: false,
+          restoredFiles,
+          removedNewFiles,
+          error: error instanceof Error ? error.message : String(error),
+        };
       }
     }
 
@@ -1090,6 +1879,9 @@ export class GitWaveCheckpointAdapter implements WaveCheckpointPort {
       if (item.lastRollback?.safetyCheckpointId !== undefined) {
         referencedSafetyIds.add(item.lastRollback.safetyCheckpointId);
       }
+      if (item.lastUndoSafetyCheckpointId !== undefined) {
+        referencedSafetyIds.add(item.lastUndoSafetyCheckpointId);
+      }
     }
 
     const safetyRecords = allRecords.filter((item) => item.isSafetySnapshot === true);
@@ -1105,11 +1897,7 @@ export class GitWaveCheckpointAdapter implements WaveCheckpointPort {
 
     for (const dropped of [...droppedRegular, ...droppedSafety]) {
       this.memoryRecords.delete(dropped.checkpointId);
-      await runGitText(
-        repoRoot,
-        ['update-ref', '-d', `${CHECKPOINT_REF_PREFIX}${dropped.checkpointId}`],
-        this.timeoutMs,
-      ).catch(() => undefined);
+      await this.deleteCheckpointRefBestEffort(repoRoot, dropped.checkpointId, dropped.refName);
     }
 
     const nextRecords = [...retainedRegular, ...retainedSafety];
@@ -1130,6 +1918,54 @@ export class GitWaveCheckpointAdapter implements WaveCheckpointPort {
   private syncMemoryRecords(records: readonly PersistedCheckpointRecord[]): void {
     for (const item of records) {
       this.memoryRecords.set(item.checkpointId, item);
+    }
+  }
+
+  private async withMetadataFileLock<T>(repoRoot: string, fn: () => Promise<T>): Promise<T> {
+    await mkdir(this.metadataDir, { recursive: true });
+    const lockPath = `${this.metadataFilePath(repoRoot)}.lock`;
+    const lockToken = randomUUID();
+    const deadline = Date.now() + METADATA_LOCK_WAIT_TIMEOUT_MS;
+    let acquired = false;
+
+    while (!acquired) {
+      try {
+        const handle = await open(lockPath, 'wx');
+        try {
+          await handle.writeFile(lockToken, 'utf8');
+        } catch (writeErr) {
+          await handle.close().catch(() => undefined);
+          await rm(lockPath, { force: true }).catch(() => undefined);
+          throw writeErr;
+        }
+        await handle.close().catch(() => undefined);
+        acquired = true;
+      } catch (error) {
+        const code = (error as { code?: unknown } | null)?.code;
+        if (code !== 'EEXIST') {
+          throw error;
+        }
+        const st = await stat(lockPath).catch(() => null);
+        if (st !== null && Date.now() - st.mtimeMs > METADATA_LOCK_STALE_MS) {
+          await rm(lockPath, { force: true }).catch(() => undefined);
+          continue;
+        }
+        if (Date.now() >= deadline) {
+          throw new Error(`Timed out waiting for checkpoint metadata lock: ${lockPath}`);
+        }
+        await sleep(METADATA_LOCK_POLL_MS);
+      }
+    }
+
+    try {
+      return await fn();
+    } finally {
+      if (acquired) {
+        const currentToken = await readFile(lockPath, 'utf8').catch(() => null);
+        if (currentToken === lockToken) {
+          await rm(lockPath, { force: true }).catch(() => undefined);
+        }
+      }
     }
   }
 

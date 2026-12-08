@@ -3,12 +3,18 @@ import { test } from "node:test";
 import {
   AuditHarnessEfficacy,
   TRACKED_PLAYBOOK_IDS,
+  classifyScaleBucket,
+  emptyTokenAmount,
   evaluateHarnessAdoptions,
   normalizeAdoptionAgent,
   parsePlaybooksFromPackVersion,
+  rollupChildSessionEpisodes,
   type HarnessAdoptionEvent,
   type HarnessEpisode,
+  type ToolInvocation,
+  type TraceSession,
   type TraceStore,
+  type TraceTurn,
 } from "../index.js";
 
 const T0 = 1_700_000_000_000;
@@ -923,4 +929,295 @@ test("14. targeted-verify-first tracks verifiedPass on M/L independently, rates 
   assert.equal(verifyDisabled.complianceRate, 0);
   assert.equal(verifyDisabled.verdict, "low_compliance");
   assert.deepEqual(verifyDisabled.warnings, []);
+});
+
+test("15. rollupChildSessionEpisodes merges disjoint subagent edits into parent L-bucket episode, handles raw parentSessionId & 3-level nesting, and preserves orphans", () => {
+  const mkSession = (
+    sessionId: string,
+    agent: TraceSession["agent"],
+    parentSessionId?: string,
+    startedAt = T0,
+  ): TraceSession => ({
+    sessionId,
+    agent,
+    filePath: `/tmp/${sessionId}.jsonl`,
+    projectKey: "alpha",
+    ...(parentSessionId !== undefined ? { parentSessionId } : {}),
+    startedAt,
+    lastActiveAt: startedAt + 30_000,
+    turnCount: 2,
+    tokens: emptyTokenAmount(),
+  });
+
+  const mkEp = (
+    episodeId: string,
+    sessionId: string,
+    agent: TraceSession["agent"],
+    startedAt: number,
+    durationMs: number,
+    files: string[],
+    opts: {
+      usedSubagent?: boolean;
+      usedPlanTool?: boolean;
+      reworkCount?: number;
+      hasUserCorrection?: boolean;
+      compactionCount?: number;
+      totalInputTokens?: number;
+      verifiedPass?: boolean;
+    } = {},
+  ): HarnessEpisode => ({
+    episodeId,
+    sessionId,
+    agent,
+    projectKey: "alpha",
+    startedAt,
+    endedAt: startedAt + durationMs,
+    durationMs,
+    usedPlanTool: opts.usedPlanTool ?? false,
+    usedSubagent: opts.usedSubagent ?? false,
+    compactionCount: opts.compactionCount ?? 0,
+    totalInputTokens: opts.totalInputTokens ?? 500,
+    reworkCount: opts.reworkCount ?? 0,
+    hasUserCorrection: opts.hasUserCorrection ?? false,
+    verifiedPass: opts.verifiedPass ?? false,
+    dag: {
+      uniqueMutatedFiles: files,
+      parallelComponentCount: files.length > 0 ? 1 : 0,
+      components: [],
+      verifyDurationMs: 0,
+      serialDurationMs: durationMs,
+      criticalPathDurationMs: durationMs,
+      parallelOverheadMs: 0,
+      estimatedSavedMs: 0,
+      theoreticalSpeedup: 1.0,
+      isParallelizable: false,
+    },
+  });
+
+  // Case 1: Parent mutates 0 files (usedSubagent=true), 2 children each mutate 3 disjoint files
+  const rootSid = "antigravity:root-1";
+  const child1Sid = "antigravity:child-1";
+  const child2Sid = "antigravity:child-2";
+  // Case 2: Unprefixed parentSessionId ("root-2") + 3-level nesting (root-2 -> mid-2 -> grand-2)
+  const root2Sid = "antigravity:root-2";
+  const mid2Sid = "antigravity:mid-2";
+  const grand2Sid = "antigravity:grand-2";
+  // Case 3: Orphan child whose parent is NOT in sessions window
+  const orphanSid = "antigravity:orphan-1";
+
+  const sessions: TraceSession[] = [
+    mkSession(rootSid, "antigravity", undefined, T0),
+    mkSession(child1Sid, "antigravity", rootSid, T0 + 2_000),
+    mkSession(child2Sid, "antigravity", rootSid, T0 + 2_500),
+    mkSession(root2Sid, "antigravity", undefined, T0 + 200_000),
+    mkSession(mid2Sid, "antigravity", "root-2", T0 + 201_000),
+    mkSession(grand2Sid, "antigravity", "mid-2", T0 + 202_000),
+    mkSession(orphanSid, "antigravity", "missing-parent-999", T0 + 400_000),
+  ];
+
+  const parent1Ep = mkEp("ep-root1", rootSid, "antigravity", T0, 5_000, [], {
+    usedSubagent: true,
+    usedPlanTool: true,
+    totalInputTokens: 1_000,
+  });
+  const child1Ep = mkEp(
+    "ep-c1",
+    child1Sid,
+    "antigravity",
+    T0 + 2_000,
+    20_000,
+    ["/repo/a1.ts", "/repo/a2.ts", "/repo/a3.ts"],
+    { reworkCount: 1, totalInputTokens: 2_000 },
+  );
+  const child2Ep = mkEp(
+    "ep-c2",
+    child2Sid,
+    "antigravity",
+    T0 + 2_500,
+    20_000,
+    ["/repo/b1.ts", "/repo/b2.ts", "/repo/b3.ts"],
+    { verifiedPass: true, compactionCount: 1, totalInputTokens: 2_500 },
+  );
+
+  // Multiple episodes on root2 to verify time-window matching
+  const root2EpEarly = mkEp("ep-root2-early", root2Sid, "antigravity", T0 + 200_000, 15_000, [
+    "/repo/r1.ts",
+  ]);
+  const root2EpLate = mkEp("ep-root2-late", root2Sid, "antigravity", T0 + 350_000, 10_000, [
+    "/repo/r2.ts",
+  ]);
+  const mid2Ep = mkEp(
+    "ep-mid2",
+    mid2Sid,
+    "antigravity",
+    T0 + 201_000,
+    10_000,
+    ["/repo/m1.ts", "/repo/m2.ts"],
+  );
+  const grand2Ep = mkEp(
+    "ep-grand2",
+    grand2Sid,
+    "antigravity",
+    T0 + 202_000,
+    10_000,
+    ["/repo/g1.ts", "/repo/g2.ts"],
+    { hasUserCorrection: true },
+  );
+
+  const orphanEp = mkEp("ep-orphan", orphanSid, "antigravity", T0 + 400_000, 12_000, [
+    "/repo/o1.ts",
+    "/repo/o2.ts",
+    "/repo/o3.ts",
+  ]);
+
+  const inputEpisodes = [
+    parent1Ep,
+    child1Ep,
+    child2Ep,
+    root2EpEarly,
+    root2EpLate,
+    mid2Ep,
+    grand2Ep,
+    orphanEp,
+  ];
+  const rolled = rollupChildSessionEpisodes(sessions, inputEpisodes);
+
+  // Children merged into parents are removed from top-level; orphan stays
+  assert.deepEqual(
+    rolled.map((e) => e.episodeId),
+    ["ep-root1", "ep-root2-early", "ep-root2-late", "ep-orphan"],
+  );
+
+  // Verify immutability of original parent1Ep
+  assert.equal(parent1Ep.dag.uniqueMutatedFiles.length, 0);
+
+  // Case 1 assertions: L bucket (6 files), usedSubagent=true, parallelComponentCount=2, speedup=2.0 -> counts as compliant!
+  const merged1 = rolled[0]!;
+  assert.equal(classifyScaleBucket(merged1.dag.uniqueMutatedFiles.length), "L");
+  assert.deepEqual(merged1.dag.uniqueMutatedFiles, [
+    "/repo/a1.ts",
+    "/repo/a2.ts",
+    "/repo/a3.ts",
+    "/repo/b1.ts",
+    "/repo/b2.ts",
+    "/repo/b3.ts",
+  ]);
+  assert.equal(merged1.usedSubagent, true);
+  assert.equal(merged1.usedPlanTool, true);
+  assert.equal(merged1.dag.isParallelizable, false);
+  assert.equal(merged1.dag.parallelComponentCount, 2);
+  assert.equal(merged1.dag.theoreticalSpeedup, 2.0);
+  assert.equal(merged1.endedAt, T0 + 22_500);
+  assert.equal(merged1.durationMs, 22_500);
+  assert.equal(merged1.reworkCount, 1);
+  assert.equal(merged1.compactionCount, 1);
+  assert.equal(merged1.verifiedPass, true);
+  assert.equal(merged1.totalInputTokens, 5_500);
+
+  // Case 2 assertions: mid2 + grand2 both rolled into root2EpEarly (not root2EpLate)
+  const merged2Early = rolled[1]!;
+  assert.deepEqual(merged2Early.dag.uniqueMutatedFiles, [
+    "/repo/g1.ts",
+    "/repo/g2.ts",
+    "/repo/m1.ts",
+    "/repo/m2.ts",
+    "/repo/r1.ts",
+  ]);
+  assert.equal(merged2Early.usedSubagent, true);
+  assert.equal(merged2Early.hasUserCorrection, true);
+  assert.equal(rolled[2]!.dag.uniqueMutatedFiles.length, 1);
+
+  // Case 3 assertions: orphan preserved untouched
+  assert.equal(rolled[3]!.episodeId, "ep-orphan");
+  assert.deepEqual(rolled[3]!.dag.uniqueMutatedFiles, [
+    "/repo/o1.ts",
+    "/repo/o2.ts",
+    "/repo/o3.ts",
+  ]);
+
+  // Verify AuditHarnessEfficacy end-to-end integration with AuditHarnessEfficacy.execute()
+  const adoptTs = T0 - 1_000;
+  const subagentInv: ToolInvocation = {
+    invocationId: `${rootSid}:inv_1`,
+    sessionId: rootSid,
+    turnId: `${rootSid}:turn_1`,
+    seq: 1,
+    timestamp: T0 + 500,
+    toolName: "invoke_subagent",
+    rawToolName: "invoke_subagent",
+    actionKind: "other",
+    isError: 0,
+  };
+  const mkMutateInv = (sid: string, seq: number, file: string, ts: number): ToolInvocation => ({
+    invocationId: `${sid}:inv_${seq}`,
+    sessionId: sid,
+    turnId: `${sid}:turn_1`,
+    seq,
+    timestamp: ts,
+    toolName: "edit",
+    rawToolName: "edit_file",
+    actionKind: "file_mutate",
+    primaryTarget: file,
+    durationMs: 10_000,
+    isError: 0,
+  });
+  const mkUserTurn = (sid: string, ts: number): TraceTurn => ({
+    turnId: `${sid}:turn_1`,
+    sessionId: sid,
+    seq: 1,
+    role: "user",
+    timestamp: ts,
+    textContent: "implement feature",
+    tokens: emptyTokenAmount(),
+  });
+
+  const storeData = [
+    {
+      session: mkSession(rootSid, "antigravity", undefined, T0),
+      turns: [mkUserTurn(rootSid, T0)],
+      invocations: [subagentInv],
+    },
+    {
+      session: mkSession(child1Sid, "antigravity", rootSid, T0 + 2_000),
+      turns: [mkUserTurn(child1Sid, T0 + 2_000)],
+      invocations: [
+        mkMutateInv(child1Sid, 1, "/repo/a1.ts", T0 + 2_000),
+        mkMutateInv(child1Sid, 2, "/repo/a2.ts", T0 + 12_000),
+        mkMutateInv(child1Sid, 3, "/repo/a3.ts", T0 + 22_000),
+      ],
+    },
+    {
+      session: mkSession(child2Sid, "antigravity", rootSid, T0 + 2_500),
+      turns: [mkUserTurn(child2Sid, T0 + 2_500)],
+      invocations: [
+        mkMutateInv(child2Sid, 1, "/repo/b1.ts", T0 + 2_500),
+        mkMutateInv(child2Sid, 2, "/repo/b2.ts", T0 + 12_500),
+        mkMutateInv(child2Sid, 3, "/repo/b3.ts", T0 + 22_500),
+      ],
+    },
+  ];
+  const auditStore = {
+    listSessionsWithData: () => storeData,
+    listSubagentRuns: () => [],
+    upsertSubagentRuns: () => {},
+    listHarnessAdoptions: () => [
+      makeAdoption("a-par", "antigravity", "enabled", adoptTs, "v2:disjoint-parallel-subagents"),
+    ],
+    recordPolicyHit: () => {},
+    listPolicyHitStats: () => [],
+  } as unknown as TraceStore;
+
+  const auditRes = new AuditHarnessEfficacy(auditStore).execute({
+    days: null,
+    includeAb: true,
+    minSamples: 1,
+  });
+  assert.equal(auditRes.totalEpisodes, 1);
+  assert.equal(auditRes.scaleCounts.L, 1);
+  const parPb = auditRes.abReport?.playbookEvaluations.find(
+    (p) => p.agent === "antigravity" && p.playbookId === "disjoint-parallel-subagents",
+  );
+  assert.ok(parPb);
+  assert.equal(parPb.afterSampleCount, 1);
+  assert.equal(parPb.complianceRate, 1);
 });

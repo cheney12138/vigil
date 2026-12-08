@@ -101,7 +101,7 @@ final class AntigravityAXApprovalBridge {
     }
 
     private var hasMountedPhysicalApprovalCard = false
-    internal var backgroundSynthesisDwellSeconds: TimeInterval = 2.0
+    internal var backgroundSynthesisDwellSeconds: TimeInterval = 2.5
     var skipLiveAXTreeScanForTesting = false
     var mockAccessibilityTrustedForTesting: Bool?
     var mockAntigravityFrontmostForTesting: Bool?
@@ -197,6 +197,12 @@ final class AntigravityAXApprovalBridge {
         hasMountedPhysicalApprovalCard = false
         liveHandles.removeAll()
         backgroundCandidateFirstSeen.removeAll()
+        store?.updateAntigravityMountObservation(
+            mountedCleanSessionIds: [],
+            allMountedSessionIds: [],
+            mountedApprovalSessionIds: [],
+            isTurboMode: false
+        )
         store?.syncNativeAxInteractions([])
     }
 
@@ -259,9 +265,10 @@ final class AntigravityAXApprovalBridge {
     /// 彻底关闭普通命令的启发式「AGY 后台待确认」瞎猜合成（避免 `mcak dev` 等普通沙箱命令误报假警报）。
     nonisolated static let enableHeuristicBackgroundSynthesis = false
 
-    /// 显式提权/越界授权（`requiresApprovalHint == true`，如 `BypassSandbox: true` 或工作区外文件访问）
-    /// 且 Daemon OS 进程探针已确认进程未启动（`liveState == .waitingUser`）时的精准回窗口提醒：
-    /// 解决子代理 Tab 未挂载 DOM、或切出 AGY 时非 Radio 弹窗导致 AX 扫描未命中的漏报问题。
+    /// Electron 会卸载非激活会话 Tab/面板的 AXWebArea DOM，仅当前可见面板会出现在 `mountedConversationIds` 中。
+    /// 配合 TS 解析层/Daemon 已豁免技能/插件/内置只读路径，重新开启「未挂载显式提权确认提醒」：
+    /// 仅当 `requiresApprovalHint == true`、OS 探针确认 `waitingUser`、AX 在线且该会话确实未挂载在当前 DOM 时，
+    /// 经 dwell 防抖后推送 `.openHostOnly` 提醒，避免切到其他面板时漏掉真实外部权限弹窗。
     nonisolated static let enableExplicitApprovalUnmountedReminder = true
 
     /// 方式 A（前台免打扰）：仅当 Antigravity 不在前台时才在灵动岛推送已挂载的原生审批提醒。
@@ -633,6 +640,7 @@ final class AntigravityAXApprovalBridge {
         store.updateAntigravityMountObservation(
             mountedCleanSessionIds: mountedCleanSessionIds,
             allMountedSessionIds: scanned.mountedConversationIds,
+            mountedApprovalSessionIds: coveredSessionIds,
             isTurboMode: scanned.isTurboModeDetected
         )
         store.syncNativeAxInteractions(

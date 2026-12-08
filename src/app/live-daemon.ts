@@ -44,7 +44,11 @@ import type {
 import { buildStalledCommandDiagnosis, evaluateCommandSlo } from '../domain/command-slo.js';
 import { isNoiseFilePath } from '../domain/code-change-analyzer.js';
 import { deriveMulticaContextFromFacts, parseMulticaWorkdirPath } from '../domain/multica.js';
-import { buildNotchPillState, buildWorkspaceSummaries } from '../domain/work-wave.js';
+import {
+  buildNotchPillState,
+  buildWorkspaceSummaries,
+  isOrchestratorAgent,
+} from '../domain/work-wave.js';
 import { createDefaultSessionFootprintProbe } from '../adapters/session-footprint/index.js';
 import { GitWaveCheckpointAdapter } from '../adapters/git-ground-truth/wave-checkpoint.js';
 import { GitWaveDiffFetcher } from '../adapters/git-ground-truth/wave-diff-fetcher.js';
@@ -339,7 +343,13 @@ export function isExternalApprovalTargetPath(
 
   if (
     normTarget.includes('/.gemini/antigravity/brain/') ||
-    normTarget.endsWith('/.gemini/antigravity/brain')
+    normTarget.endsWith('/.gemini/antigravity/brain') ||
+    normTarget.includes('/.gemini/antigravity/builtin/') ||
+    normTarget.endsWith('/.gemini/antigravity/builtin') ||
+    normTarget.includes('/.gemini/config/plugins/') ||
+    normTarget.endsWith('/.gemini/config/plugins') ||
+    normTarget.includes('/.agents/skills/') ||
+    normTarget.endsWith('/.agents/skills')
   ) {
     return false;
   }
@@ -541,8 +551,10 @@ export interface LiveDaemonOptions {
   ) => SemanticAnnotation | undefined;
   /**
    * Automatic L2 policy:
-   *  - `'alerts_only'` (default): 0 remote tokens on normal runs; only red `alert` anomalies
-   *    auto-invoke L2, while normal turns are decoded on demand when the user clicks "AI 解读".
+   *  - `'manual_only'` (default): 0 background LLM tokens; L2 runs only when explicitly
+   *    requested by the user (`requestDiagnose` / "AI 解读"), while local cache hydration remains active.
+   *  - `'alerts_only'`: 0 remote tokens on normal runs; only unresolved red `error_loop`
+   *    anomalies auto-invoke L2 (at most once per unresolved alert per turn).
    *  - `'all_turns'`: legacy eager auto-narrative for the latest N turns.
    */
   readonly l2AutoMode?: L2AutoMode;
@@ -1076,7 +1088,7 @@ export class LiveDaemon {
       diagnoser: dynamicDiagnoser,
       usageLedger: options.usageLedger,
       lookupCachedAnnotation: options.lookupCachedAnnotation,
-      l2AutoMode: options.l2AutoMode ?? 'alerts_only',
+      l2AutoMode: options.l2AutoMode ?? 'manual_only',
       maxL2PerSession,
       maxTurnsAutoDiagnose,
       onSessionUpdated: (record) => this.broadcastUpdate(record),
@@ -2105,7 +2117,10 @@ export class LiveDaemon {
         : { silentRiskInputByCwd: this.silentRiskTracker.getSilentRiskInputMap() }),
       ...(this.checkpointTracker === undefined
         ? {}
-        : { checkpointInputByCwd: this.checkpointTracker.getCheckpointInputMap() }),
+        : {
+            checkpointInputByCwd: this.checkpointTracker.getCheckpointInputMap(),
+            checkpointInputByWaveId: this.checkpointTracker.getCheckpointInputByWaveIdMap(),
+          }),
       ...(this.trapTracker === undefined
         ? {}
         : { historicalTrapByCwd: this.trapTracker.getHistoricalTrapMap() }),
@@ -2263,7 +2278,7 @@ export class LiveDaemon {
     }
   }
 
-  handleInteractionRequest(
+  async handleInteractionRequest(
     request: InteractionRequest,
     context: {
       readonly hasSubscribers: boolean;
@@ -2280,6 +2295,14 @@ export class LiveDaemon {
           this.scheduleRuntimeStateSave();
         }
       }
+    }
+    const requestCwd = nonEmpty(request.cwd);
+    if (
+      this.checkpointTracker !== undefined &&
+      requestCwd !== undefined &&
+      this.checkpointTracker.hasInFlightCapture(requestCwd)
+    ) {
+      await this.checkpointTracker.waitForActiveCheckpoint(requestCwd, 1500);
     }
     return this.interactions.handleRequest(request, context);
   }
@@ -2437,6 +2460,7 @@ export class LiveDaemon {
       record.facts = [];
       record.diagnosedEpisodes.clear();
       record.diagnosedTurnSignatures.clear();
+      record.autoDiagnosedAlertKeys.clear();
       record.previewedRunningTurns.clear();
       record.inFlightEpisodes.clear();
       record.pendingToolCalls.clear();
@@ -2878,6 +2902,15 @@ export class LiveDaemon {
     record.lastActivityAt = Math.max(event.ts, record.lastActivityAt);
     if (!isSubagentBeaconOnParent) {
       this.applyBeaconState(record, event);
+      if (event.kind === 'user_prompt_submit' || event.kind === 'session_start') {
+        const effectiveCwd = nonEmpty(event.cwd) ?? nonEmpty(record.cwd);
+        if (effectiveCwd !== undefined && this.checkpointTracker !== undefined) {
+          const preWaveId = isOrchestratorAgent(record.agentType)
+            ? `wave:orchestrated:${record.sessionId}:latest`
+            : `wave:single:${record.sessionId}:latest`;
+          this.checkpointTracker.ensureCheckpoint(effectiveCwd, preWaveId);
+        }
+      }
     }
     if (event.kind === 'plan_updated' && event.planSteps !== undefined && event.planSteps.length > 0) {
       let factId = `beacon-plan:${record.sessionId}:${event.ts}`;
@@ -4317,6 +4350,7 @@ export class LiveDaemon {
       facts: [],
       diagnosedEpisodes: new Set(),
       diagnosedTurnSignatures: new Set(),
+      autoDiagnosedAlertKeys: new Set(),
       previewedRunningTurns: new Set(),
       inFlightEpisodes: new Set(),
       l2Issued: 0,
@@ -4426,7 +4460,10 @@ export class LiveDaemon {
         : { silentRiskInputByCwd: this.silentRiskTracker.getSilentRiskInputMap() }),
       ...(this.checkpointTracker === undefined
         ? {}
-        : { checkpointInputByCwd: this.checkpointTracker.getCheckpointInputMap() }),
+        : {
+            checkpointInputByCwd: this.checkpointTracker.getCheckpointInputMap(),
+            checkpointInputByWaveId: this.checkpointTracker.getCheckpointInputByWaveIdMap(),
+          }),
       sessionFootprintBySessionId: this.footprintTracker.getFootprintMap(),
     });
   }
@@ -4639,7 +4676,9 @@ export class LiveDaemon {
     const cwdKey = normalizeCwdKey(cwd);
     const best = cwdKey.length > 0 ? this.findBestRecordForCwd(cwdKey) : undefined;
     if (best !== undefined) {
-      this.refreshSilentRiskForRecord(best, true);
+      const observerWorkspaces = this.buildObserverWorkspacesForRecord(best, false);
+      this.observePolicyForRecord(best, false, true, observerWorkspaces);
+      this.refreshSilentRiskForRecord(best, true, observerWorkspaces);
     }
     this.broadcastSnapshot();
   }

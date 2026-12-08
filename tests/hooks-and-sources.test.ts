@@ -30,9 +30,11 @@ import {
   isWorkBuddyHookInstalled,
 } from '../src/app/workbuddy-hook.js';
 import {
+  handleDshHook,
   installDshHook,
   isDshHookInstalled,
 } from '../src/app/dsh-hook.js';
+import { setDangerousCommandGuardEnabledSync } from '../src/app/guard-config.js';
 import {
   SourceRegistry,
   installPiBeaconFile,
@@ -455,6 +457,212 @@ describe('claude-hook', () => {
     expect(offlineFallback.stdoutJson).toBeUndefined();
   });
 
+  it('内置 dangerousCommandGuardEnabled 开启时覆盖 Claude Code / WorkBuddy / DeepSeek Harness 并豁免 /tmp 清理', async () => {
+    const dir = await makeTempDir();
+    const guardConfigPath = path.join(dir, 'guard-config.json');
+    const emptyPolicy: AgentPulsePolicy = {
+      version: 1,
+      commandGuards: [],
+      codeRules: [],
+      deliveryContracts: [],
+    };
+
+    const requests: InteractionRequest[] = [];
+    const reqAllow = async (req: InteractionRequest): Promise<InteractionResponse> => {
+      requests.push(req);
+      return { requestId: req.requestId, action: 'allow' };
+    };
+
+    // 1. 未开启时（guardConfigPath 缺失或显式 false），不弹窗直接放行
+    for (const handler of [handleClaudeHook, handleWorkBuddyHook, handleDshHook]) {
+      const offRes = await handler(
+        {
+          hook_event_name: 'PreToolUse',
+          session_id: 'guard-off',
+          cwd: dir,
+          tool_name: 'Bash',
+          tool_input: { command: 'rm -rf ./src' },
+        },
+        {
+          homeDir: dir,
+          guardConfigPath,
+          policy: emptyPolicy,
+          sendBeacon: () => undefined,
+          requestInteraction: reqAllow,
+        },
+      );
+      expect(offRes.stdoutJson).toBeUndefined();
+    }
+    expect(requests).toHaveLength(0);
+
+    // 2. 通过 guard-config.json 开启开关
+    setDangerousCommandGuardEnabledSync(true, { configPath: guardConfigPath });
+
+    // 安全 /tmp 清理零阻塞豁免
+    for (const handler of [handleClaudeHook, handleWorkBuddyHook, handleDshHook]) {
+      const safeRes = await handler(
+        {
+          hook_event_name: 'PreToolUse',
+          session_id: 'guard-tmp',
+          cwd: dir,
+          tool_name: 'Bash',
+          tool_input: { command: 'rm -rf /tmp/vigil-test-dir' },
+        },
+        {
+          homeDir: dir,
+          guardConfigPath,
+          policy: emptyPolicy,
+          sendBeacon: () => undefined,
+          requestInteraction: reqAllow,
+        },
+      );
+      expect(safeRes.stdoutJson).toBeUndefined();
+    }
+    expect(requests).toHaveLength(0);
+
+    // 3. Claude Code：rm -rf ./src 弹窗放行 / 拒绝
+    const claudeAllow = await handleClaudeHook(
+      {
+        hook_event_name: 'PreToolUse',
+        session_id: 'guard-cl',
+        cwd: dir,
+        tool_name: 'Bash',
+        tool_input: { command: 'rm -rf ./src' },
+      },
+      {
+        homeDir: dir,
+        guardConfigPath,
+        policy: emptyPolicy,
+        sendBeacon: () => undefined,
+        requestInteraction: reqAllow,
+      },
+    );
+    expect(claudeAllow.stdoutJson).toEqual({
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'allow',
+      },
+    });
+    expect(requests[0]).toMatchObject({
+      agentType: 'claude-code',
+      origin: 'vigil_policy_hook',
+      presentationMode: 'policy_gate',
+      policyRuleLabel: '内置高危命令门禁',
+      reason: 'Vigil 高危拦截（非宿主原生弹窗）',
+      command: 'rm -rf ./src',
+    });
+
+    const claudeDeny = await handleClaudeHook(
+      {
+        hook_event_name: 'PreToolUse',
+        session_id: 'guard-cl',
+        cwd: dir,
+        tool_name: 'Bash',
+        tool_input: { command: 'git push -f origin main' },
+      },
+      {
+        homeDir: dir,
+        guardConfigPath,
+        policy: emptyPolicy,
+        sendBeacon: () => undefined,
+        requestInteraction: async (req) => ({
+          requestId: req.requestId,
+          action: 'deny',
+          reason: '禁止强推',
+        }),
+      },
+    );
+    expect(claudeDeny.stdoutJson).toEqual({
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: '禁止强推',
+      },
+    });
+
+    // 4. WorkBuddy & DeepSeek Harness：同样走高危拦截并带各自 agentType
+    const wbAllow = await handleWorkBuddyHook(
+      {
+        hook_event_name: 'PreToolUse',
+        session_id: 'guard-wb',
+        cwd: dir,
+        tool_name: 'bash',
+        tool_input: { cmd: 'git push -f origin main' },
+      },
+      {
+        homeDir: dir,
+        guardConfigPath,
+        policy: emptyPolicy,
+        sendBeacon: () => undefined,
+        requestInteraction: reqAllow,
+      },
+    );
+    expect(wbAllow.stdoutJson).toEqual({
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'allow',
+      },
+    });
+    expect(requests[1]).toMatchObject({
+      agentType: 'workbuddy',
+      origin: 'vigil_policy_hook',
+      policyRuleLabel: '内置高危命令门禁',
+    });
+
+    const dshDeny = await handleDshHook(
+      {
+        hook_event_name: 'PreToolUse',
+        session_id: 'guard-dsh',
+        cwd: dir,
+        tool_name: 'bash',
+        tool_input: { command: 'rm -rf ./src' },
+      },
+      {
+        homeDir: dir,
+        guardConfigPath,
+        policy: emptyPolicy,
+        sendBeacon: () => undefined,
+        requestInteraction: async (req) => {
+          requests.push(req);
+          return { requestId: req.requestId, action: 'deny', reason: 'DSH 拒绝删除' };
+        },
+      },
+    );
+    expect(dshDeny.stdoutJson).toEqual({
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: 'DSH 拒绝删除',
+      },
+    });
+    expect(requests[2]).toMatchObject({
+      agentType: 'dsh',
+      origin: 'vigil_policy_hook',
+      policyRuleLabel: '内置高危命令门禁',
+    });
+
+    // 显式 dangerousCommandGuardEnabled: false 覆盖配置文件
+    const explicitOff = await handleClaudeHook(
+      {
+        hook_event_name: 'PreToolUse',
+        session_id: 'guard-explicit-off',
+        cwd: dir,
+        tool_name: 'Bash',
+        tool_input: { command: 'rm -rf ./src' },
+      },
+      {
+        homeDir: dir,
+        guardConfigPath,
+        dangerousCommandGuardEnabled: false,
+        policy: emptyPolicy,
+        sendBeacon: () => undefined,
+        requestInteraction: reqAllow,
+      },
+    );
+    expect(explicitOff.stdoutJson).toBeUndefined();
+    expect(requests).toHaveLength(3);
+  });
+
   it('非阻塞生命周期事件完整映射为 BeaconEvent 且真实 socket 失败快速不挂死', async () => {
     const dir = await makeTempDir();
     const sockPath = path.join(dir, 'beacon.sock');
@@ -780,6 +988,145 @@ describe('codex-hook', () => {
     expect(hookOut.permissionDecision).toBe('deny');
     expect(hookOut.permissionDecisionReason).toContain('要保留旧兼容层吗？');
     expect(hookOut.permissionDecisionReason).toContain('保留 — 平滑迁移');
+  });
+
+  it('Codex PreToolUse 支持 dangerousCommandGuardEnabled（含 auto_review / 无窗会话、always_allow 不写规则、/tmp 豁免）', async () => {
+    const dir = await makeTempDir();
+    const guardConfigPath = path.join(dir, 'guard-config.json');
+    const rulesPath = path.join(dir, 'rules', 'vigil.rules');
+    const configTomlPath = path.join(dir, 'config.toml');
+    await writeFile(configTomlPath, 'approvals_reviewer = "auto_review"\n', 'utf8');
+    const emptyPolicy: AgentPulsePolicy = {
+      version: 1,
+      commandGuards: [],
+      codeRules: [],
+      deliveryContracts: [],
+    };
+
+    const requests: InteractionRequest[] = [];
+    // 1. 未开启时直通
+    const offRes = await handleCodexHook(
+      {
+        hook_event_name: 'PreToolUse',
+        session_id: 'cx-guard-off',
+        cwd: dir,
+        tool_name: 'shell_command',
+        tool_input: { command: ['zsh', '-lc', 'rm -rf ./src'] },
+      },
+      {
+        homeDir: dir,
+        guardConfigPath,
+        configTomlPath,
+        rulesPath,
+        policy: emptyPolicy,
+        sendBeacon: () => undefined,
+        requestInteraction: async (req) => {
+          requests.push(req);
+          return { requestId: req.requestId, action: 'allow' };
+        },
+      },
+    );
+    expect(offRes.stdoutJson).toBeUndefined();
+    expect(requests).toHaveLength(0);
+
+    // 2. 开启后：/tmp 豁免、高危命令在 auto_review + Multica 无窗下仍拦截
+    setDangerousCommandGuardEnabledSync(true, { configPath: guardConfigPath });
+
+    const safeTempRes = await handleCodexHook(
+      {
+        hook_event_name: 'PreToolUse',
+        session_id: 'cx-guard-tmp',
+        cwd: dir,
+        tool_name: 'shell_command',
+        tool_input: { command: ['zsh', '-lc', 'rm -rf /tmp/foo'] },
+      },
+      {
+        homeDir: dir,
+        guardConfigPath,
+        configTomlPath,
+        rulesPath,
+        policy: emptyPolicy,
+        sendBeacon: () => undefined,
+        requestInteraction: async (req) => {
+          requests.push(req);
+          return { requestId: req.requestId, action: 'allow' };
+        },
+      },
+    );
+    expect(safeTempRes.stdoutJson).toBeUndefined();
+    expect(requests).toHaveLength(0);
+
+    const headlessWorkdir = '/tmp/multica_workspaces/ws-guard/task-1/workdir';
+    const dangerDeny = await handleCodexHook(
+      {
+        hook_event_name: 'PreToolUse',
+        approvals_reviewer: 'auto_review',
+        session_id: 'cx-guard-deny',
+        cwd: headlessWorkdir,
+        tool_name: 'shell_command',
+        tool_input: { command: ['zsh', '-lc', 'rm -rf ./src'] },
+      },
+      {
+        homeDir: dir,
+        guardConfigPath,
+        configTomlPath,
+        rulesPath,
+        policy: emptyPolicy,
+        sendBeacon: () => undefined,
+        requestInteraction: async (req) => {
+          requests.push(req);
+          return { requestId: req.requestId, action: 'deny', reason: '禁止删除 src' };
+        },
+      },
+    );
+    expect(dangerDeny.stdoutJson).toEqual({
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: '禁止删除 src',
+      },
+    });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({
+      agentType: 'codex',
+      origin: 'vigil_policy_hook',
+      presentationMode: 'policy_gate',
+      policyRuleLabel: '内置高危命令门禁',
+      reason: 'Vigil 高危拦截（非宿主原生弹窗）',
+      command: 'rm -rf ./src',
+    });
+
+    // 3. always_allow 放行 sudo ls，但绝不写入 Codex prefix_rule 持久化文件
+    const sudoAlwaysAllow = await handleCodexHook(
+      {
+        hook_event_name: 'PreToolUse',
+        approvals_reviewer: 'guardian_subagent',
+        session_id: 'cx-guard-allow',
+        cwd: dir,
+        tool_name: 'shell_command',
+        tool_input: { command: ['zsh', '-lc', 'sudo ls'] },
+      },
+      {
+        homeDir: dir,
+        guardConfigPath,
+        configTomlPath,
+        rulesPath,
+        policy: emptyPolicy,
+        sendBeacon: () => undefined,
+        requestInteraction: async (req) => {
+          requests.push(req);
+          return { requestId: req.requestId, action: 'always_allow' };
+        },
+      },
+    );
+    expect(sudoAlwaysAllow.stdoutJson).toEqual({
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'allow',
+      },
+    });
+    expect(requests).toHaveLength(2);
+    expect(existsSync(rulesPath)).toBe(false);
   });
 
   it('installCodexHook 与 uninstall 幂等且保留第三方 hooks', async () => {

@@ -221,7 +221,7 @@ public final class PulseStore {
     /// 首次展开 3 步微型气泡引导当前步骤（nil 表示未激活）。
     public var activeOnboardingStep: OnboardingGuideStep? = nil
 
-    /// 六源（Claude Code / Codex / WorkBuddy / Antigravity / Pi / DeepSeek Harness）监听开关、Hook 与效能增强包状态。
+    /// 七源（Claude Code / Codex / WorkBuddy / Antigravity / Pi / DeepSeek Harness / Copilot）监听开关、Hook 与效能增强包状态。
     public static let defaultAgentSources: [AgentSourceStatus] = [
         AgentSourceStatus(
             id: ManagedAgentSourceId.claudeCode.rawValue,
@@ -295,11 +295,24 @@ public final class PulseStore {
             harnessPackInstalled: false,
             harnessPackPath: "~/.dsh/AGENTS.md"
         ),
+        AgentSourceStatus(
+            id: ManagedAgentSourceId.copilot.rawValue,
+            monitoringEnabled: true,
+            detectedOnDisk: false,
+            activeSessionCount: 0,
+            hookSupported: true,
+            hookInstalled: false,
+            hookConfigPath: "~/.copilot/hooks/vigil.json",
+            harnessPackSupported: true,
+            harnessPackInstalled: false,
+            harnessPackPath: "~/.copilot/copilot-instructions.md"
+        ),
     ]
     public private(set) var agentSources: [AgentSourceStatus] = PulseStore.defaultAgentSources
     public private(set) var lastSourceControlResult: SourceControlResult?
     public private(set) var inFlightSourceIds: Set<String> = []
     public private(set) var inFlightHarnessPackIds: Set<String> = []
+    public private(set) var inFlightHookCleanupKeys: Set<String> = []
 
     /// 能效工坊（Phase 4C）状态、单按钮局部 loading 集合与反馈文案。
     public private(set) var harnessWorkshop: HarnessWorkshopSnapshot?
@@ -363,6 +376,7 @@ public final class PulseStore {
     @ObservationIgnored private(set) var isRunning = false
     @ObservationIgnored private var inFlightSourceTimeoutTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var inFlightHarnessPackTimeoutTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var inFlightHookCleanupTimeoutTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var inFlightPlaybookTimeoutTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var assetReviewTimeoutTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var checkpointTimeoutTasks: [String: Task<Void, Never>] = [:]
@@ -411,6 +425,7 @@ public final class PulseStore {
     @ObservationIgnored private var rawWorkspaces: [WorkspaceSummary] = []
     @ObservationIgnored private(set) var mountedCleanAntigravitySessionIds: Set<String> = []
     @ObservationIgnored private(set) var allMountedAntigravitySessionIds: Set<String> = []
+    @ObservationIgnored private var mountedApprovalAntigravitySessionIds: Set<String> = []
     @ObservationIgnored private(set) var isAntigravityTurboMode: Bool = false
     @ObservationIgnored nonisolated(unsafe) private var frontmostAppObserver: NSObjectProtocol?
     @ObservationIgnored private var lastSentFocusSignature: String?
@@ -1929,12 +1944,70 @@ public final class PulseStore {
         )
     }
 
+    public func dismissAgentSourceHookDrift(sourceId: String) {
+        sendSourceControlToggle(
+            sourceId: sourceId,
+            op: .dismissHookDrift,
+            kind: .hook,
+            actionName: "dismiss_agent_source_hook_drift"
+        )
+    }
+
     public func toggleAgentSourceHarnessPack(sourceId: String, install: Bool) {
         sendSourceControlToggle(
             sourceId: sourceId,
             op: install ? .installHarnessPack : .uninstallHarnessPack,
             kind: .harnessPack,
             actionName: "toggle_agent_source_harness_pack"
+        )
+    }
+
+    public static func hookCleanupKey(sourceId: String, hookName: String) -> String {
+        "\(sourceId)::\(hookName)"
+    }
+
+    public func removeThirdPartyHook(sourceId: String, hookName: String, commands: [String]? = nil) {
+        let trimmedName = hookName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else { return }
+
+        let key = Self.hookCleanupKey(sourceId: sourceId, hookName: trimmedName)
+        guard !inFlightHookCleanupKeys.contains(key) else { return }
+
+        let cleanedCommands: [String]? = {
+            guard let commands else { return nil }
+            let filtered = commands
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            return filtered.isEmpty ? nil : filtered
+        }()
+
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "remove_third_party_hook",
+                "sourceId": sourceId,
+                "hookName": trimmedName,
+            ]
+        )
+
+        inFlightHookCleanupKeys.insert(key)
+        inFlightHookCleanupTimeoutTasks[key]?.cancel()
+        inFlightHookCleanupTimeoutTasks[key] = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.inFlightHookCleanupKeys.remove(key)
+            self.inFlightHookCleanupTimeoutTasks.removeValue(forKey: key)
+        }
+
+        client.send(
+            .sourceControl(
+                SourceControlAction(
+                    sourceId: sourceId,
+                    op: .removeThirdPartyHook,
+                    hookName: trimmedName,
+                    hookCommands: cleanedCommands
+                )
+            )
         )
     }
 
@@ -2130,7 +2203,7 @@ public final class PulseStore {
             case .installHarnessPack, .uninstallHarnessPack:
                 inFlightHarnessPackIds.remove(lastResult.sourceId)
                 inFlightHarnessPackTimeoutTasks.removeValue(forKey: lastResult.sourceId)?.cancel()
-            case .setMonitoring, .installHook, .uninstallHook:
+            case .setMonitoring, .installHook, .uninstallHook, .dismissHookDrift:
                 inFlightSourceIds.remove(lastResult.sourceId)
                 inFlightSourceTimeoutTasks.removeValue(forKey: lastResult.sourceId)?.cancel()
                 if !pendingBatchHookInstallSourceIds.isEmpty {
@@ -2153,6 +2226,15 @@ public final class PulseStore {
                     }
                     activeBatchPlaybookKey = nil
                     dispatchNextBatchPlaybook()
+                }
+            case .removeThirdPartyHook:
+                let prefix = "\(lastResult.sourceId)::"
+                for key in inFlightHookCleanupKeys where key.hasPrefix(prefix) {
+                    inFlightHookCleanupKeys.remove(key)
+                    inFlightHookCleanupTimeoutTasks.removeValue(forKey: key)?.cancel()
+                }
+                for key in Array(inFlightHookCleanupTimeoutTasks.keys) where key.hasPrefix(prefix) {
+                    inFlightHookCleanupTimeoutTasks.removeValue(forKey: key)?.cancel()
                 }
             }
             if let message = lastResult.message, !message.isEmpty {
@@ -2637,6 +2719,12 @@ public final class PulseStore {
         }
         inFlightHarnessPackTimeoutTasks.removeAll()
 
+        inFlightHookCleanupKeys.removeAll()
+        for task in inFlightHookCleanupTimeoutTasks.values {
+            task.cancel()
+        }
+        inFlightHookCleanupTimeoutTasks.removeAll()
+
         clearInFlightPlaybooks()
 
         isBatchApplyingPlaybooks = false
@@ -2782,23 +2870,41 @@ public final class PulseStore {
         guard let raw else { return "" }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
-        return URL(fileURLWithPath: trimmed).standardized.path
+        var url = URL(fileURLWithPath: trimmed).standardized
+        var trailingComponents: [String] = []
+        let fileManager = FileManager.default
+        while !fileManager.fileExists(atPath: url.path) {
+            let parent = url.deletingLastPathComponent()
+            let component = url.lastPathComponent
+            if component.isEmpty || parent.path == url.path {
+                break
+            }
+            trailingComponents.append(component)
+            url = parent
+        }
+        var resolved = url.resolvingSymlinksInPath().standardized
+        for component in trailingComponents.reversed() {
+            resolved.appendPathComponent(component)
+        }
+        return resolved.standardized.path
     }
 
     public func hasActiveWaveCheckpoint(forCwd cwd: String?) -> Bool {
         let target = Self.normalizedCheckpointCwd(cwd)
         guard !target.isEmpty else { return false }
-        guard let workspace = workspaces.first(where: { Self.normalizedCheckpointCwd($0.cwd) == target }) else {
+        guard let workspace = workspaces.first(where: {
+            Self.normalizedCheckpointCwd($0.cwd).caseInsensitiveCompare(target) == .orderedSame
+        }) else {
             return false
         }
-        if let runningWave = workspace.waves.first(where: \.isRunning),
-           let checkpoint = runningWave.checkpoint {
-            return checkpoint.status == .ready || checkpoint.status == .undone
+        if let runningWave = workspace.waves.first(where: \.isRunning) {
+            guard let checkpoint = runningWave.checkpoint else { return false }
+            return (checkpoint.status == .ready || checkpoint.status == .undone)
+                && !checkpoint.isPostMutationBaseline
         }
-        return workspace.waves.contains { wave in
-            guard let checkpoint = wave.checkpoint else { return false }
-            return checkpoint.status == .ready || checkpoint.status == .undone
-        }
+        guard let latestCheckpoint = workspace.waves.first?.checkpoint else { return false }
+        return (latestCheckpoint.status == .ready || latestCheckpoint.status == .undone)
+            && !latestCheckpoint.isPostMutationBaseline
     }
 
     public func rollbackWaveCheckpoint(
@@ -2872,7 +2978,7 @@ public final class PulseStore {
     private func scheduleCheckpointTimeout(for waveId: String, timeoutMessage: String) {
         checkpointTimeoutTasks[waveId]?.cancel()
         checkpointTimeoutTasks[waveId] = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 12_000_000_000)
+            try? await Task.sleep(nanoseconds: 30_000_000_000)
             guard !Task.isCancelled, let self else { return }
             if self.checkpointBusyWaveIds.remove(waveId) != nil {
                 self.showToast(timeoutMessage)
@@ -3068,13 +3174,16 @@ public final class PulseStore {
     func updateAntigravityMountObservation(
         mountedCleanSessionIds: Set<String>,
         allMountedSessionIds: Set<String> = [],
+        mountedApprovalSessionIds: Set<String> = [],
         isTurboMode: Bool
     ) {
         let mountedAllChanged = allMountedAntigravitySessionIds != allMountedSessionIds
         let changed = mountedCleanAntigravitySessionIds != mountedCleanSessionIds
+            || mountedApprovalAntigravitySessionIds != mountedApprovalSessionIds
             || isAntigravityTurboMode != isTurboMode
         mountedCleanAntigravitySessionIds = mountedCleanSessionIds
         allMountedAntigravitySessionIds = allMountedSessionIds
+        mountedApprovalAntigravitySessionIds = mountedApprovalSessionIds
         isAntigravityTurboMode = isTurboMode
         if changed {
             reconcileDisplayedSnapshots()
@@ -3875,24 +3984,20 @@ public final class PulseStore {
         }
     }
 
+    /// 严格证据过滤：对 Antigravity 而言，仅以下可信证据之一成立时才保留 `waitingUser`：
+    /// 1. 确定性 `ask_question` / `ask_user` 问答（`isDeterministicWaitingUser`）；
+    /// 2. `pendingInteractions` 中存在对应活跃卡片（Vigil Hook、后台物理 AX 弹窗或经 dwell 验证的未挂载提权提醒）；
+    /// 3. `mountedApprovalAntigravitySessionIds` 命中（前台 AGY 窗口正挂载真实物理 AX 弹窗，仅因前台免打扰隐藏了冗余弹卡）。
+    /// 其余启发式 `waiting_user`（含已挂载无卡的自动放行会话，及未提权的普通后台工具）一律降噪回 `.executingTool`。
     private func shouldSuppressHeuristicWaitingUser(_ session: LiveSessionSnapshot) -> Bool {
         guard session.agentType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "antigravity",
               session.liveState == .waitingUser,
               !Self.isDeterministicWaitingUser(session),
-              !hasActivePendingInteraction(forSessionId: session.sessionId) else {
+              !hasActivePendingInteraction(forSessionId: session.sessionId),
+              !mountedApprovalAntigravitySessionIds.contains(session.sessionId) else {
             return false
         }
-        if mountedCleanAntigravitySessionIds.contains(session.sessionId) {
-            return true
-        }
-        if isAntigravityTurboMode {
-            let requiresApproval = session.activeTool?.requiresApprovalHint == true
-            let isFilePrompt = session.waitingPrompt?.contains("文件") ?? false
-            if !requiresApproval && !isFilePrompt {
-                return true
-            }
-        }
-        return false
+        return true
     }
 
     private func reconcileDisplayedSnapshots() {
@@ -3929,7 +4034,8 @@ public final class PulseStore {
                     if let rawSession = rawById[worker.sessionId] {
                         suppress = shouldSuppressHeuristicWaitingUser(rawSession)
                     } else if worker.agentType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "antigravity",
-                              !hasActivePendingInteraction(forSessionId: worker.sessionId) {
+                              !hasActivePendingInteraction(forSessionId: worker.sessionId),
+                              !mountedApprovalAntigravitySessionIds.contains(worker.sessionId) {
                         if mountedCleanAntigravitySessionIds.contains(worker.sessionId) {
                             suppress = true
                         } else if let primaryRaw = rawById[wave.primarySessionId],

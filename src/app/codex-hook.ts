@@ -71,6 +71,13 @@ import {
 } from './config-file-editor.js';
 import { captureTerminalRoutingHint } from './terminal-env.js';
 import {
+  DANGEROUS_COMMAND_REASON,
+  DANGEROUS_COMMAND_RULE_LABEL,
+  formatCommandGuardReason,
+  isDangerousCommandGuardEnabledSync,
+  shouldPromptDangerousCommand,
+} from './guard-config.js';
+import {
   evaluateFileMutationPreToolGuard,
   isFileMutationToolName,
 } from './policy-pretool-guard.js';
@@ -221,6 +228,7 @@ export interface CodexHookDeps {
   readonly policyDbPath?: string;
   readonly steeringDir?: string;
   readonly guardConfigPath?: string;
+  readonly dangerousCommandGuardEnabled?: boolean;
   readonly env?: NodeJS.ProcessEnv;
 }
 
@@ -1703,11 +1711,12 @@ export async function handleCodexHook(
     return {};
   }
 
-  // 3) 壳命令先检查 .agentpulse/rules.json 显式 commandGuards 与无窗 P7 防乱推/提交门禁（不受 auto_review 旁路）
+  // 3) 壳命令先检查 .agentpulse/rules.json 显式 commandGuards、无窗 P7 防乱推/提交门禁与内置高危拦截（不受 auto_review 旁路）
   let guardRuleId: string | undefined;
   let guardAssetId: string | undefined;
   let isPolicyCommandGuard = false;
   let isHeadlessGitGate = false;
+  let isDangerousCommandGate = false;
   let permissionReason = 'Codex 正在等待操作授权确认';
   if (unwrappedShell !== undefined) {
     const policy =
@@ -1743,14 +1752,14 @@ export async function handleCodexHook(
           stdoutJson: buildCodexDecisionStdout(
             hookEventKind,
             'deny',
-            `【仓库红线拦截 · ${guardHit.rule.id}】${guardHit.rule.reason}`,
+            formatCommandGuardReason(guardHit.rule, 'deny'),
           ),
         };
       }
       isPolicyCommandGuard = true;
       guardRuleId = guardHit.rule.id;
       guardAssetId = guardHit.rule.assetId;
-      permissionReason = `【仓库门禁 · ${guardHit.rule.id}】${guardHit.rule.reason}`;
+      permissionReason = formatCommandGuardReason(guardHit.rule, 'confirm');
     } else {
       const headlessGitGuardActive =
         (isHeadlessSession || (isPermissionRequest && isHeadlessRuntimeProcess(cwd, deps.env ?? process.env))) &&
@@ -1762,27 +1771,41 @@ export async function handleCodexHook(
         isHeadlessGitGate = true;
         guardRuleId = '无窗防乱推护栏';
         permissionReason = headlessGitMatch.reason;
-      } else if (isPreToolUse) {
-        if (isHeadlessSession) {
-          const steeringDirective = consumePreToolSteering();
-          if (steeringDirective !== undefined) {
-            if (steeringDirective.mode === 'hard_brake') {
-              return buildHardBrakeDenyResult(steeringDirective.formattedHookMessage);
+      } else {
+        const dangerousGuardEnabled = isPreToolUse
+          ? (deps.dangerousCommandGuardEnabled ??
+              isDangerousCommandGuardEnabledSync({
+                ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
+                ...(deps.guardConfigPath === undefined ? {} : { configPath: deps.guardConfigPath }),
+                ...(deps.env === undefined ? {} : { env: deps.env }),
+              }))
+          : false;
+        if (dangerousGuardEnabled && shouldPromptDangerousCommand(unwrappedShell)) {
+          isDangerousCommandGate = true;
+          guardRuleId = DANGEROUS_COMMAND_RULE_LABEL;
+          permissionReason = DANGEROUS_COMMAND_REASON;
+        } else if (isPreToolUse) {
+          if (isHeadlessSession) {
+            const steeringDirective = consumePreToolSteering();
+            if (steeringDirective !== undefined) {
+              if (steeringDirective.mode === 'hard_brake') {
+                return buildHardBrakeDenyResult(steeringDirective.formattedHookMessage);
+              }
+              softSteeringContext = steeringDirective.formattedHookMessage;
             }
-            softSteeringContext = steeringDirective.formattedHookMessage;
           }
-        }
-        await emitPreToolStart();
-        return softSteeringContext !== undefined
-          ? {
-              stdoutJson: {
-                hookSpecificOutput: {
-                  hookEventName: 'PreToolUse',
-                  additionalContext: softSteeringContext,
+          await emitPreToolStart();
+          return softSteeringContext !== undefined
+            ? {
+                stdoutJson: {
+                  hookSpecificOutput: {
+                    hookEventName: 'PreToolUse',
+                    additionalContext: softSteeringContext,
+                  },
                 },
-              },
-            }
-          : {};
+              }
+            : {};
+        }
       }
     }
   }
@@ -1887,10 +1910,14 @@ export async function handleCodexHook(
           deps.policyDbPath,
         );
       }
-      if (!isHeadlessGitGate && shellCommandForRules !== undefined) {
+      if (!isHeadlessGitGate && !isDangerousCommandGate && shellCommandForRules !== undefined) {
         const rulesPath = deps.rulesPath ?? defaultCodexRulesPath(deps.codexRoot);
         await appendCodexPrefixRule(shellCommandForRules, rulesPath).catch(() => false);
-      } else if (!isHeadlessGitGate && parseCodexMcpToolName(toolName) !== undefined) {
+      } else if (
+        !isHeadlessGitGate &&
+        !isDangerousCommandGate &&
+        parseCodexMcpToolName(toolName) !== undefined
+      ) {
         await persistCodexMcpToolApproval(toolName, configTomlPath).catch(() => false);
       }
       if (isPreToolUse && softSteeringContext !== undefined) {

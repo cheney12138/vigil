@@ -3,6 +3,7 @@ import Darwin
 
 extension Notification.Name {
     static let vigilOpenExperienceWorkshop = Notification.Name("vigil.openExperienceWorkshop")
+    static let vigilOpenSettingsTour = Notification.Name("vigil.openSettingsTour")
 }
 
 /// 应用委托：组装 `PulseStore` + `NotchPanelController` + 菜单栏托盘。
@@ -14,11 +15,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private let store: PulseStore
     private let panelController: NotchPanelController
-    private lazy var settingsWindowController = SettingsWindowController(store: store)
+    private var loadedSettingsWindowController: SettingsWindowController?
+    private var settingsWindowController: SettingsWindowController {
+        if let existing = loadedSettingsWindowController {
+            return existing
+        }
+        let created = SettingsWindowController(store: store)
+        loadedSettingsWindowController = created
+        return created
+    }
 
     private var statusItem: NSStatusItem?
     private var statusMenu: NSMenu?
     private var openExperienceWorkshopObserver: NSObjectProtocol?
+    private var openSettingsTourObserver: NSObjectProtocol?
     private var sigtermSource: DispatchSourceSignal?
     private var isHandlingSigterm = false
     /// 菜单项引用，用于每次打开菜单时按实时状态刷新文案。
@@ -72,6 +82,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 )
             }
         }
+
+        openSettingsTourObserver = NotificationCenter.default.addObserver(
+            forName: .vigilOpenSettingsTour,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.settingsWindowController.startTour(resetCompletion: true)
+            }
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -82,10 +102,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NotificationCenter.default.removeObserver(openExperienceWorkshopObserver)
             self.openExperienceWorkshopObserver = nil
         }
+        if let openSettingsTourObserver {
+            NotificationCenter.default.removeObserver(openSettingsTourObserver)
+            self.openSettingsTourObserver = nil
+        }
         AppTraceRecorder.shared.record("app_terminate")
         VigilSoundManager.shared.stopMonitoring()
         store.stop()
+        loadedSettingsWindowController?.closeSilently()
         panelController.hide()
+    }
+
+    func applicationShouldSaveApplicationState(_ app: NSApplication) -> Bool {
+        false
+    }
+
+    func applicationShouldRestoreApplicationState(_ app: NSApplication) -> Bool {
+        false
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -247,6 +280,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settingsItem.image = Self.makeMenuSymbol("gearshape")
         menu.addItem(settingsItem)
 
+        menu.addItem(.separator())
+
         let checkForUpdatesItem = NSMenuItem(
             title: "检查更新…",
             action: #selector(checkForUpdatesAction(_:)),
@@ -293,13 +328,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         maintenanceMenu.addItem(repositionItem)
 
         let replayGuideItem = NSMenuItem(
-            title: "重新演示气泡引导",
+            title: "灵动岛气泡引导（3 步）",
             action: #selector(replayOnboardingAction(_:)),
             keyEquivalent: ""
         )
         replayGuideItem.target = self
         replayGuideItem.image = Self.makeMenuSymbol("questionmark.bubble")
         maintenanceMenu.addItem(replayGuideItem)
+
+        let settingsTourItem = NSMenuItem(
+            title: "设置面板功能导览…",
+            action: #selector(openSettingsTourAction(_:)),
+            keyEquivalent: ""
+        )
+        settingsTourItem.target = self
+        settingsTourItem.image = Self.makeMenuSymbol("map")
+        maintenanceMenu.addItem(settingsTourItem)
 
         maintenanceMenu.addItem(.separator())
 
@@ -530,6 +574,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func replayOnboardingAction(_ sender: Any?) {
         store.replayOnboardingGuide()
+    }
+
+    @objc private func openSettingsTourAction(_ sender: Any?) {
+        settingsWindowController.startTour(resetCompletion: true)
     }
 
     @objc private func openLogsDirectoryAction(_ sender: Any?) {

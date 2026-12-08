@@ -196,8 +196,132 @@ final class SilentRiskReviewTests: XCTestCase {
         let emptyReport = SilentRiskReport(findings: [], highCount: 0, mediumCount: 0, focusReviewFiles: [], summary: "")
         let emptyPartitioned = SilentRiskReviewBucketer.partition(changes: changes, report: emptyReport)
         XCTAssertTrue(emptyPartitioned.focusFiles.isEmpty)
+        XCTAssertTrue(emptyPartitioned.unverifiedFiles.isEmpty)
         XCTAssertEqual(emptyPartitioned.routineFiles, changes)
         XCTAssertTrue(emptyPartitioned.findingsByPath.isEmpty)
+    }
+
+    func testBucketerStratifiesSubstantiveFocusFromUnverifiedOnlyAndRoutine() {
+        var changes: [FileChangeSummary] = [
+            FileChangeSummary(path: "tests/pay.test.ts", addedLines: 2, removedLines: 10),
+        ]
+        var findings: [SilentRiskFinding] = [
+            SilentRiskFinding(
+                code: "unverified_source_mutation",
+                severity: "medium",
+                filePath: "tests/pay.test.ts",
+                label: "沙箱待重跑",
+                detail: "测试命令在沙箱中受限"
+            ),
+            SilentRiskFinding(
+                code: "deleted_assertions",
+                severity: "high",
+                filePath: "tests/pay.test.ts",
+                line: 22,
+                label: "删减断言",
+                detail: "删除了 2 条关键断言"
+            ),
+        ]
+        var focusReviewFiles: [String] = ["tests/pay.test.ts"]
+
+        for idx in 1...11 {
+            let path = "src/module\(idx).ts"
+            changes.append(FileChangeSummary(path: path, addedLines: idx, removedLines: 0))
+            findings.append(
+                SilentRiskFinding(
+                    code: "unverified_source_mutation",
+                    severity: "medium",
+                    filePath: path,
+                    label: "沙箱待重跑",
+                    detail: "改码后未跑通过校验"
+                )
+            )
+            focusReviewFiles.append(path)
+        }
+        changes.append(FileChangeSummary(path: "README.md", addedLines: 4, removedLines: 1))
+
+        let report = SilentRiskReport(
+            findings: findings,
+            highCount: 1,
+            mediumCount: 12,
+            focusReviewFiles: focusReviewFiles,
+            summary: "1 项删减断言 · 12 个文件未完成沙箱外校验"
+        )
+
+        let partitioned = SilentRiskReviewBucketer.partition(changes: changes, report: report)
+        XCTAssertEqual(partitioned.focusFiles.map(\.path), ["tests/pay.test.ts"])
+        XCTAssertEqual(partitioned.unverifiedFiles.count, 11)
+        XCTAssertEqual(partitioned.unverifiedFiles.first?.path, "src/module1.ts")
+        XCTAssertEqual(partitioned.unverifiedFiles.last?.path, "src/module11.ts")
+        XCTAssertEqual(partitioned.routineFiles.map(\.path), ["README.md"])
+
+        // Substantive finding (high + non-unverified) must be sorted before unverified_source_mutation
+        let payFindings = partitioned.findingsByPath["tests/pay.test.ts"]
+        XCTAssertEqual(payFindings?.first?.code, "deleted_assertions")
+        XCTAssertEqual(payFindings?.last?.code, "unverified_source_mutation")
+    }
+
+    func testBucketerSeparatesUnverifiedOnlyAndKeepsSubstantiveMediumInFocus() {
+        let unverifiedChanges = [
+            FileChangeSummary(path: "src/a.ts", addedLines: 5, removedLines: 1),
+            FileChangeSummary(path: "src/b.ts", addedLines: 3, removedLines: 0),
+            FileChangeSummary(path: "src/c.ts", addedLines: 2, removedLines: 2),
+        ]
+        let unverifiedOnlyReport = SilentRiskReport(
+            findings: unverifiedChanges.map {
+                SilentRiskFinding(
+                    code: "unverified_source_mutation",
+                    severity: "medium",
+                    filePath: $0.path,
+                    label: "无验证背书",
+                    detail: "末次改码后未跑测试"
+                )
+            },
+            highCount: 0,
+            mediumCount: 3,
+            focusReviewFiles: unverifiedChanges.map(\.path),
+            summary: "3 个文件未跑验证"
+        )
+        let unverifiedPartitioned = SilentRiskReviewBucketer.partition(
+            changes: unverifiedChanges,
+            report: unverifiedOnlyReport
+        )
+        XCTAssertTrue(unverifiedPartitioned.focusFiles.isEmpty)
+        XCTAssertEqual(unverifiedPartitioned.unverifiedFiles.map(\.path), ["src/a.ts", "src/b.ts", "src/c.ts"])
+        XCTAssertTrue(unverifiedPartitioned.routineFiles.isEmpty)
+
+        // Substantive medium risk (`config_or_guard_boundary`) stays in focusFiles
+        let guardChanges = [
+            FileChangeSummary(path: "src/guard.ts", addedLines: 4, removedLines: 2),
+            FileChangeSummary(path: "src/plain.ts", addedLines: 2, removedLines: 0),
+        ]
+        let guardReport = SilentRiskReport(
+            findings: [
+                SilentRiskFinding(
+                    code: "config_or_guard_boundary",
+                    severity: "medium",
+                    filePath: "src/guard.ts",
+                    line: 12,
+                    label: "动配置/门禁",
+                    detail: "修改了沙箱开关配置"
+                ),
+                SilentRiskFinding(
+                    code: "unverified_source_mutation",
+                    severity: "medium",
+                    filePath: "src/plain.ts",
+                    label: "无验证背书",
+                    detail: "改码后未跑测试"
+                ),
+            ],
+            highCount: 0,
+            mediumCount: 2,
+            focusReviewFiles: ["src/guard.ts", "src/plain.ts"],
+            summary: "1 项门禁配置变更"
+        )
+        let guardPartitioned = SilentRiskReviewBucketer.partition(changes: guardChanges, report: guardReport)
+        XCTAssertEqual(guardPartitioned.focusFiles.map(\.path), ["src/guard.ts"])
+        XCTAssertEqual(guardPartitioned.unverifiedFiles.map(\.path), ["src/plain.ts"])
+        XCTAssertTrue(guardPartitioned.routineFiles.isEmpty)
     }
 
     // MARK: - 3. Offscreen SwiftUI Rendering Smoke Tests
@@ -366,5 +490,133 @@ final class SilentRiskReviewTests: XCTestCase {
         let cardRenderer = ImageRenderer(content: cardView)
         cardRenderer.scale = 2.0
         XCTAssertNotNil(cardRenderer.cgImage)
+
+        // 5) Mixed focusFiles + unverifiedFiles + sandboxBlocked receipt offscreen render
+        let mixedChanges = [
+            FileChangeSummary(path: "tests/pay.test.ts", addedLines: 1, removedLines: 5, symbols: ["testPay"]),
+            FileChangeSummary(path: "src/service.ts", addedLines: 8, removedLines: 2, symbols: ["pay"]),
+            FileChangeSummary(path: "src/helper.ts", addedLines: 3, removedLines: 1),
+            FileChangeSummary(path: "README.md", addedLines: 2, removedLines: 0),
+        ]
+        let mixedReport = SilentRiskReport(
+            findings: [
+                SilentRiskFinding(
+                    code: "deleted_assertions",
+                    severity: "high",
+                    filePath: "tests/pay.test.ts",
+                    line: 14,
+                    label: "删减断言",
+                    detail: "删除了支付金额校验断言"
+                ),
+                SilentRiskFinding(
+                    code: "unverified_source_mutation",
+                    severity: "medium",
+                    filePath: "src/service.ts",
+                    label: "沙箱待重跑",
+                    detail: "沙箱阻断，待沙箱外重跑"
+                ),
+                SilentRiskFinding(
+                    code: "unverified_source_mutation",
+                    severity: "medium",
+                    filePath: "src/helper.ts",
+                    label: "沙箱待重跑",
+                    detail: "沙箱阻断，待沙箱外重跑"
+                ),
+            ],
+            highCount: 1,
+            mediumCount: 2,
+            focusReviewFiles: ["tests/pay.test.ts"],
+            summary: "1 项删减断言 · 2 个文件沙箱待重跑"
+        )
+        let sandboxWave = WorkWave(
+            id: "wave-sandbox-mixed",
+            mode: .singleTurn,
+            title: "沙箱受限且含混合风险",
+            summary: "测试在沙箱中受限",
+            decisionNote: nil,
+            userPrompt: "修改支付逻辑并跑测试",
+            agentTypes: ["codex"],
+            orchestratorAgentType: nil,
+            startedAt: 1_759_260_000_000,
+            endedAt: 1_759_260_045_000,
+            isRunning: false,
+            runningWorkerCount: 0,
+            totalWorkerCount: 1,
+            health: .watch,
+            evidenceLevel: .unverifiedMutation,
+            actionCount: 8,
+            mutationCount: 4,
+            verifyPassCount: 0,
+            verifyFailCount: 0,
+            touchedFiles: mixedChanges.map(\.path),
+            inspectedFiles: [],
+            primarySessionId: "sess-sr-2",
+            primaryTurnId: "turn-2",
+            turnNumber: 2,
+            dominantPhase: .mutating,
+            microSteps: [],
+            cacheHit: nil,
+            workers: [],
+            steeringGuidance: nil,
+            timeline: nil,
+            codeChanges: mixedChanges,
+            subagents: nil,
+            currentStepStartedAt: nil,
+            currentStepLabel: nil,
+            activeAlertBanner: nil,
+            liveProgressNote: nil,
+            planSteps: nil,
+            deliveryReceipt: DeliveryReceipt(
+                verdict: "unverified_mutation",
+                summary: "改 4 文件 · 沙箱阻断校验未完成",
+                mutatedSourceFiles: 4,
+                followUpPrompt: "请在沙箱外重跑 swift test",
+                sandboxBlocked: true,
+                sandboxBlockedCommand: "swift test"
+            ),
+            activeGuardrail: nil,
+            fileConflicts: nil,
+            handoffSummary: nil,
+            policyViolations: nil,
+            historicalTrap: nil,
+            stopAttribution: nil,
+            multicaIssue: nil,
+            hasAiNarrative: false,
+            liveTelemetry: nil,
+            sessionHygiene: nil,
+            silentRisk: mixedReport
+        )
+        let sandboxCardView = WaveCard(store: store, wave: sandboxWave, isFocusCard: true)
+            .frame(width: 460)
+            .background(Color.black)
+            .environment(\.colorScheme, .dark)
+        let sandboxCardRenderer = ImageRenderer(content: sandboxCardView)
+        sandboxCardRenderer.scale = 2.0
+        XCTAssertNotNil(sandboxCardRenderer.cgImage)
+
+        // 6) Unverified-only section offscreen render
+        let unverifiedOnlySection = WaveCodeChangesSection(
+            sourceChanges: Array(mixedChanges[1...2]),
+            isFocusCard: true,
+            isWaveRunning: false,
+            overrideExpanded: .constant(true),
+            showAll: .constant(false),
+            silentRisk: SilentRiskReport(
+                findings: Array(mixedReport.findings[1...2]),
+                highCount: 0,
+                mediumCount: 2,
+                focusReviewFiles: [],
+                summary: "2 个文件沙箱待重跑"
+            ),
+            isVerifiedDelivery: false,
+            isSandboxBlocked: true
+        )
+        .frame(width: 440)
+        .padding(8)
+        .background(Color.black)
+        .environment(\.colorScheme, .dark)
+        let unverifiedOnlyRenderer = ImageRenderer(content: unverifiedOnlySection)
+        unverifiedOnlyRenderer.scale = 2.0
+        XCTAssertNotNil(unverifiedOnlyRenderer.cgImage)
     }
 }

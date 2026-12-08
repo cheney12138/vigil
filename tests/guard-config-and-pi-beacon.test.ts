@@ -253,6 +253,37 @@ describe('isSafeTempCleanupCommand (/tmp & $TMPDIR 安全子目录豁免)', () =
       expect(isPiSafeTempCleanupCommand(cmd), `pi: ${cmd}`).toBe(false);
     }
   });
+
+  it('带单引号字面量 heredoc（含函数括号与撇号）后跟 /tmp 清理可安全豁免；heredoc 内藏高危命令仍拦截', () => {
+    const safeHeredoc = [
+      "cd /Users/dev/proj && python3 - <<'EOF'",
+      "# don't fail on apostrophe or parens",
+      "import sys; sys.path.insert(0, '.')",
+      "print({'ok': True})",
+      'EOF',
+      'rm -rf /tmp/r1 /tmp/r2 /tmp/r3',
+    ].join('\n');
+    expect(isSafeTempCleanupCommand(safeHeredoc)).toBe(true);
+    expect(isPiSafeTempCleanupCommand(safeHeredoc)).toBe(true);
+    expect(isDangerousBashCommand(safeHeredoc)).toBe(false);
+
+    const dangerousInHeredoc = [
+      "python3 - <<'EOF'",
+      "os.system('rm -rf /')",
+      'EOF',
+      'rm -rf /tmp/r1',
+    ].join('\n');
+    expect(isSafeTempCleanupCommand(dangerousInHeredoc)).toBe(false);
+    expect(isPiSafeTempCleanupCommand(dangerousInHeredoc)).toBe(false);
+
+    const unclosedHeredoc = [
+      "python3 - <<'EOF'",
+      'print(1)',
+      'rm -rf /tmp/r1',
+    ].join('\n');
+    expect(isSafeTempCleanupCommand(unclosedHeredoc)).toBe(false);
+    expect(isPiSafeTempCleanupCommand(unclosedHeredoc)).toBe(false);
+  });
 });
 
 // ============================================================================
@@ -346,6 +377,9 @@ describe('Pi beacon 高危拦截开关与来源标注', () => {
     expect(dangerRes).toBeUndefined();
     expect(fake.requests).toHaveLength(1);
     expect(fake.requests[0]?.reason).toBe('Vigil 高危拦截（非 Pi 原生弹窗）');
+    expect(fake.requests[0]?.origin).toBe('vigil_policy_hook');
+    expect(fake.requests[0]?.presentationMode).toBe('policy_gate');
+    expect(fake.requests[0]?.policyRuleLabel).toBe('内置高危命令门禁');
   });
 
   it('Pi beacon 源码包含 isDangerousCommandGuardEnabledSync 且老版本指纹触发升级检测', async () => {

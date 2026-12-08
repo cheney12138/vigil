@@ -955,6 +955,11 @@ export class FsArtifactRegistry implements ManagedArtifactRegistryPort {
   private fenceTargetSpecs(): readonly FenceTargetSpec[] {
     return [
       {
+        sourceId: 'antigravity',
+        title: 'Antigravity 全局效率围栏 (L0)',
+        targetPath: join(this.geminiConfigDir, 'AGENTS.md'),
+      },
+      {
         sourceId: 'claude-code',
         title: 'Claude Code 全局效率围栏 (L0)',
         targetPath: join(this.claudeRoot, 'CLAUDE.md'),

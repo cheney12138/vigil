@@ -127,14 +127,20 @@ function reconcileFinishedWave(
   firstRed: PolicyViolationItem | undefined,
   firstAmber: PolicyViolationItem | undefined,
   allViolations: readonly PolicyViolationItem[],
+  workspaceCwd?: string,
 ): WorkWave {
   const mutatedSourceFiles = countMutatedSourceFiles(wave);
   const existingReceipt = wave.deliveryReceipt;
   let updatedWave: WorkWave;
 
   if (firstRed !== undefined) {
+    const {
+      sandboxBlocked: _ignoredSandboxBlocked,
+      sandboxBlockedCommand: _ignoredSandboxBlockedCommand,
+      ...baseReceipt
+    } = existingReceipt ?? { mutatedSourceFiles };
     const nextReceipt: DeliveryReceipt = {
-      ...(existingReceipt ?? { mutatedSourceFiles }),
+      ...baseReceipt,
       verdict: 'failing_exit',
       mutatedSourceFiles,
       summary: `改 ${mutatedSourceFiles} 文件 · 红线违约：${firstRed.reason}`,
@@ -219,7 +225,11 @@ function reconcileFinishedWave(
     };
   }
 
-  const handoffSummary = buildWaveHandoffSummary(updatedWave);
+  const trimmedCwd = workspaceCwd?.trim();
+  const handoffSummary = buildWaveHandoffSummary(
+    updatedWave,
+    trimmedCwd !== undefined && trimmedCwd.length > 0 ? { workspaceCwd: trimmedCwd } : undefined,
+  );
   return handoffSummary === undefined ? updatedWave : { ...updatedWave, handoffSummary };
 }
 
@@ -231,6 +241,7 @@ function reconcileFinishedWave(
 export function reconcileWaveWithPolicy(
   wave: WorkWave,
   evaluation: WorkspacePolicyEvaluation,
+  workspaceCwd?: string,
 ): WorkWave {
   if (evaluation.waveId !== wave.id) {
     return wave;
@@ -260,5 +271,5 @@ export function reconcileWaveWithPolicy(
     return reconcileRunningWave(wave, firstRed, firstAmber, allViolations);
   }
 
-  return reconcileFinishedWave(wave, evaluation, firstRed, firstAmber, allViolations);
+  return reconcileFinishedWave(wave, evaluation, firstRed, firstAmber, allViolations, workspaceCwd);
 }

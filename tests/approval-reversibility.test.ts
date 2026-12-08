@@ -427,8 +427,13 @@ describe('WorkWave checkpoint reconciliation', () => {
     const reconciledWave = workspaces[0]!.waves[0]!;
     expect(reconciledWave.checkpoint).toEqual({
       ...checkpoint,
-      rollbackFiles: ['src/domain/approval-brief.ts', 'src/domain/types.ts'],
-      rollbackFileCount: 2,
+      rollbackFiles: [
+        'src/domain/approval-brief.ts',
+        'src/domain/types.ts',
+        'src/domain/a.ts',
+        'src/domain/b.ts',
+      ],
+      rollbackFileCount: 4,
     });
   });
 

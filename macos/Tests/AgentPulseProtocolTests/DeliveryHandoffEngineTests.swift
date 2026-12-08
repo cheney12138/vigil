@@ -275,10 +275,50 @@ final class DeliveryHandoffEngineTests: XCTestCase {
         XCTAssertFalse(cleanPreview.isUntracked)
         XCTAssertEqual(cleanPreview.emptyReason, "当前工作区无未提交的 Git 差异（可能已提交或已还原）")
 
-        // 4) 越界路径保护
+        // 4) 越界路径与系统敏感路径保护
         let unsafePreview = await FileDiffReader.loadDiff(cwd: repoDir.path, filePath: "../../etc/passwd")
         XCTAssertTrue(unsafePreview.lines.isEmpty)
         XCTAssertEqual(unsafePreview.emptyReason, "文件路径不在当前项目目录内")
+
+        let systemPreview = await FileDiffReader.loadDiff(cwd: repoDir.path, filePath: "/etc/passwd")
+        XCTAssertTrue(systemPreview.lines.isEmpty)
+        XCTAssertEqual(systemPreview.emptyReason, "系统敏感路径暂不支持直接预览")
+
+        // 5) 跨仓库绝对路径：自动定位该文件所属 Git 仓库并读取 diff
+        let siblingRepo = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vigil-sibling-repo-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: siblingRepo, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: siblingRepo) }
+
+        try runGitSync(in: siblingRepo, ["init"])
+        try runGitSync(in: siblingRepo, ["config", "user.email", "test@vigil.local"])
+        try runGitSync(in: siblingRepo, ["config", "user.name", "Vigil Test"])
+        let externalFile = siblingRepo.appendingPathComponent("talos_fetch.py")
+        try "def fetch():\n    return 1\n".write(to: externalFile, atomically: true, encoding: .utf8)
+        try runGitSync(in: siblingRepo, ["add", "talos_fetch.py"])
+        try runGitSync(in: siblingRepo, ["commit", "-m", "init sibling"])
+        try "def fetch():\n    return 2\n".write(to: externalFile, atomically: true, encoding: .utf8)
+
+        let externalDiff = await FileDiffReader.loadDiff(cwd: repoDir.path, filePath: externalFile.path)
+        XCTAssertNil(externalDiff.emptyReason)
+        XCTAssertEqual(externalDiff.relativePath, "\(siblingRepo.lastPathComponent)/talos_fetch.py")
+        XCTAssertEqual(externalDiff.addedCount, 1)
+        XCTAssertEqual(externalDiff.removedCount, 1)
+        XCTAssertTrue(externalDiff.lines.contains(where: { $0.kind == .added && $0.text == "+    return 2" }))
+
+        // 6) 非 Git 仓库外部文件：只读内容预览
+        let nonGitDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vigil-nongit-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: nonGitDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: nonGitDir) }
+        let standalone = nonGitDir.appendingPathComponent("SKILL.md")
+        try "---\nname: demo\n---\n".write(to: standalone, atomically: true, encoding: .utf8)
+
+        let nonGitPreview = await FileDiffReader.loadDiff(cwd: repoDir.path, filePath: standalone.path)
+        XCTAssertNil(nonGitPreview.emptyReason)
+        XCTAssertFalse(nonGitPreview.isUntracked)
+        XCTAssertEqual(nonGitPreview.lines.first?.kind, .meta)
+        XCTAssertTrue(nonGitPreview.lines.contains(where: { $0.kind == .context && $0.text == " name: demo" }))
     }
 
     // MARK: - 4. CompletionPeekFormatter
@@ -1086,5 +1126,542 @@ final class DeliveryHandoffEngineTests: XCTestCase {
         let renderer = ImageRenderer(content: card)
         renderer.scale = 2.0
         XCTAssertNotNil(renderer.cgImage, "含实时遥测与止损护栏条的 WaveCard 应可正常离屏渲染")
+    }
+
+    // MARK: - 8. AgentSessionLocator & Session Context Handoff
+
+    private func createFile(at url: URL, contents: String = "{}\n", modifiedAt: Date? = nil) throws {
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try Data(contents.utf8).write(to: url)
+        if let modifiedAt {
+            try FileManager.default.setAttributes(
+                [.modificationDate: modifiedAt],
+                ofItemAtPath: url.path
+            )
+        }
+    }
+
+    func testAgentSessionLocatorResolvesAllSevenAgentsWithFallbacks() throws {
+        let home = try makeTempDir(prefix: "vigil-home")
+        let projectCwd = "/Users/dev/work/agentBuild"
+
+        // 1. Antigravity: brain/<id>/.system_generated/logs/transcript.jsonl + artifactDirectoryPath
+        let agyId = "agy-uuid-001"
+        let agyBrainDir = home.appendingPathComponent(".gemini/antigravity/brain/\(agyId)", isDirectory: true)
+        let agyTranscript = agyBrainDir.appendingPathComponent(".system_generated/logs/transcript.jsonl")
+        try createFile(at: agyTranscript)
+        let agyResolved = try XCTUnwrap(AgentSessionLocator.resolve(
+            agentType: "antigravity",
+            sessionId: agyId,
+            cwd: projectCwd,
+            homeDirectory: home.path,
+            environment: [:]
+        ))
+        XCTAssertEqual(agyResolved.displayName, "Antigravity")
+        XCTAssertEqual(agyResolved.sessionFilePath, agyTranscript.standardizedFileURL.path)
+        XCTAssertEqual(agyResolved.artifactDirectoryPath, agyBrainDir.standardizedFileURL.path)
+        XCTAssertTrue(agyResolved.isFileVerifiedOnDisk)
+        XCTAssertEqual(agyResolved.source, .diskLocated)
+
+        // 2. Claude Code: direct encoded cwd, moved cross-folder fallback, AND subagent <parent>:<stem>
+        let claudeDirectId = "claude-direct-1"
+        let claudeDirectFile = home.appendingPathComponent(".claude/projects/-Users-dev-work-agentBuild/\(claudeDirectId).jsonl")
+        try createFile(at: claudeDirectFile)
+        let claudeDirect = try XCTUnwrap(AgentSessionLocator.resolve(
+            agentType: "claude-code",
+            sessionId: claudeDirectId,
+            cwd: projectCwd,
+            homeDirectory: home.path,
+            environment: [:]
+        ))
+        XCTAssertEqual(claudeDirect.sessionFilePath, claudeDirectFile.standardizedFileURL.path)
+        XCTAssertEqual(claudeDirect.source, .diskLocated)
+
+        let claudeMovedId = "claude-moved-2"
+        let claudeMovedOld = home.appendingPathComponent(".claude/projects/-Users-dev-old-dir/\(claudeMovedId).jsonl")
+        let claudeMovedNew = home.appendingPathComponent(".claude/projects/-Users-dev-renamed-dir/\(claudeMovedId).jsonl")
+        try createFile(at: claudeMovedOld, modifiedAt: Date(timeIntervalSince1970: 1_000))
+        try createFile(at: claudeMovedNew, modifiedAt: Date(timeIntervalSince1970: 2_000))
+        let claudeMoved = try XCTUnwrap(AgentSessionLocator.resolve(
+            agentType: "claude",
+            sessionId: claudeMovedId,
+            cwd: projectCwd,
+            homeDirectory: home.path,
+            environment: [:]
+        ))
+        XCTAssertEqual(claudeMoved.displayName, "Claude Code")
+        XCTAssertEqual(claudeMoved.sessionFilePath, claudeMovedNew.standardizedFileURL.path)
+
+        let claudeSubId = "parent-uuid-9:agent-a1b2"
+        let claudeSubFile = home.appendingPathComponent(".claude/projects/-Users-dev-work-agentBuild/parent-uuid-9/subagents/agent-a1b2.jsonl")
+        try createFile(at: claudeSubFile)
+        let claudeSub = try XCTUnwrap(AgentSessionLocator.resolve(
+            agentType: "claude-code",
+            sessionId: claudeSubId,
+            cwd: projectCwd,
+            homeDirectory: home.path,
+            environment: [:]
+        ))
+        XCTAssertEqual(claudeSub.sessionFilePath, claudeSubFile.standardizedFileURL.path)
+
+        // 3. Codex: sessions/YYYY/MM/DD/rollout-*-<id>.jsonl + archived_sessions fallback
+        let codexLiveId = "019d5616-codex-live"
+        let codexLiveFile = home.appendingPathComponent(".codex/sessions/2026/12/08/rollout-2026-12-08T10-00-00-\(codexLiveId).jsonl")
+        try createFile(at: codexLiveFile)
+        let codexLive = try XCTUnwrap(AgentSessionLocator.resolve(
+            agentType: "codex",
+            sessionId: codexLiveId,
+            cwd: projectCwd,
+            homeDirectory: home.path,
+            environment: [:]
+        ))
+        XCTAssertEqual(codexLive.displayName, "Codex")
+        XCTAssertEqual(codexLive.sessionFilePath, codexLiveFile.standardizedFileURL.path)
+
+        let codexArchivedId = "019d5616-codex-archived"
+        let codexArchivedFile = home.appendingPathComponent(".codex/archived_sessions/rollout-2026-11-01T09-00-00-\(codexArchivedId).jsonl")
+        try createFile(at: codexArchivedFile)
+        let codexArchived = try XCTUnwrap(AgentSessionLocator.resolve(
+            agentType: "codex",
+            sessionId: codexArchivedId,
+            cwd: projectCwd,
+            homeDirectory: home.path,
+            environment: [:]
+        ))
+        XCTAssertEqual(codexArchived.sessionFilePath, codexArchivedFile.standardizedFileURL.path)
+
+        // 4. Pi & Multica: direct encoded cwd, different cwd fallback, AND multica cross-root fallback
+        let piDirectId = "pi-direct-1"
+        let piDirectFile = home.appendingPathComponent(".pi/agent/sessions/--Users-dev-work-agentBuild--/2026-12-08T01-00-00Z_\(piDirectId).jsonl")
+        try createFile(at: piDirectFile)
+        let piDirect = try XCTUnwrap(AgentSessionLocator.resolve(
+            agentType: "pi",
+            sessionId: piDirectId,
+            cwd: projectCwd,
+            homeDirectory: home.path,
+            environment: [:]
+        ))
+        XCTAssertEqual(piDirect.displayName, "Pi")
+        XCTAssertEqual(piDirect.sessionFilePath, piDirectFile.standardizedFileURL.path)
+
+        let piMovedId = "pi-moved-2"
+        let piMovedFile = home.appendingPathComponent(".pi/agent/sessions/--Users-dev-other-repo--/2026-12-08T02-00-00Z_\(piMovedId).jsonl")
+        try createFile(at: piMovedFile)
+        let piMoved = try XCTUnwrap(AgentSessionLocator.resolve(
+            agentType: "pi",
+            sessionId: piMovedId,
+            cwd: projectCwd,
+            homeDirectory: home.path,
+            environment: [:]
+        ))
+        XCTAssertEqual(piMoved.sessionFilePath, piMovedFile.standardizedFileURL.path)
+
+        let multicaId = "multica-cross-3"
+        let multicaFile = home.appendingPathComponent(".multica/pi-sessions/--Users-dev-work-agentBuild--/2026-12-08T03-00-00Z_\(multicaId).jsonl")
+        try createFile(at: multicaFile)
+        let piViaMultica = try XCTUnwrap(AgentSessionLocator.resolve(
+            agentType: "pi",
+            sessionId: multicaId,
+            cwd: projectCwd,
+            homeDirectory: home.path,
+            environment: [:]
+        ))
+        XCTAssertEqual(piViaMultica.sessionFilePath, multicaFile.standardizedFileURL.path)
+
+        let multicaExplicit = try XCTUnwrap(AgentSessionLocator.resolve(
+            agentType: "multica",
+            sessionId: multicaId,
+            cwd: projectCwd,
+            homeDirectory: home.path,
+            environment: [:]
+        ))
+        XCTAssertEqual(multicaExplicit.displayName, "Multica (Pi)")
+        XCTAssertEqual(multicaExplicit.sessionFilePath, multicaFile.standardizedFileURL.path)
+
+        // 5. WorkBuddy: sanitized cwd + cross-folder fallback, ignoring .file-rollback.ndjson
+        let wbId = "wb-sess-1"
+        let wbRollback = home.appendingPathComponent(".workbuddy/projects/Users-dev-work-agentBuild/\(wbId).file-rollback.ndjson")
+        let wbSessionFile = home.appendingPathComponent(".workbuddy/projects/Users-dev-work-agentBuild/\(wbId).jsonl")
+        try createFile(at: wbRollback)
+        try createFile(at: wbSessionFile)
+        let wbDirect = try XCTUnwrap(AgentSessionLocator.resolve(
+            agentType: "workbuddy",
+            sessionId: wbId,
+            cwd: projectCwd,
+            homeDirectory: home.path,
+            environment: [:]
+        ))
+        XCTAssertEqual(wbDirect.displayName, "WorkBuddy")
+        XCTAssertEqual(wbDirect.sessionFilePath, wbSessionFile.standardizedFileURL.path)
+
+        let wbCrossId = "wb-moved-2"
+        let wbCrossFile = home.appendingPathComponent(".workbuddy/projects/Users-dev-other-project/\(wbCrossId).jsonl")
+        try createFile(at: wbCrossFile)
+        let wbCross = try XCTUnwrap(AgentSessionLocator.resolve(
+            agentType: "codebuddy",
+            sessionId: wbCrossId,
+            cwd: projectCwd,
+            homeDirectory: home.path,
+            environment: [:]
+        ))
+        XCTAssertEqual(wbCross.sessionFilePath, wbCrossFile.standardizedFileURL.path)
+
+        // 6. Copilot: session-state/<id>/events.jsonl
+        let copilotId = "copilot-uuid-1"
+        let copilotEvents = home.appendingPathComponent(".copilot/session-state/\(copilotId)/events.jsonl")
+        try createFile(at: copilotEvents)
+        let copilotResolved = try XCTUnwrap(AgentSessionLocator.resolve(
+            agentType: "copilot",
+            sessionId: copilotId,
+            cwd: projectCwd,
+            homeDirectory: home.path,
+            environment: [:]
+        ))
+        XCTAssertEqual(copilotResolved.displayName, "GitHub Copilot")
+        XCTAssertEqual(copilotResolved.sessionFilePath, copilotEvents.standardizedFileURL.path)
+
+        // 7. DSH: sessions/<ws>/<id>/session.jsonl and .jsonl.zstd
+        let dshId = "dsh-uuid-1"
+        let dshJsonl = home.appendingPathComponent(".dsh/sessions/ws-alpha/\(dshId)/session-01.jsonl")
+        let dshZstd = home.appendingPathComponent(".dsh/sessions/ws-alpha/\(dshId)/session-01.jsonl.zstd")
+        let equalDate = Date(timeIntervalSince1970: 5_000)
+        try createFile(at: dshZstd, modifiedAt: equalDate)
+        try createFile(at: dshJsonl, modifiedAt: equalDate)
+        let dshResolved = try XCTUnwrap(AgentSessionLocator.resolve(
+            agentType: "dsh",
+            sessionId: dshId,
+            cwd: projectCwd,
+            homeDirectory: home.path,
+            environment: [:]
+        ))
+        XCTAssertEqual(dshResolved.displayName, "DeepSeek Harness")
+        XCTAssertEqual(dshResolved.sessionFilePath, dshJsonl.standardizedFileURL.path)
+
+        let dshZstdOnlyId = "dsh-zstd-2"
+        let dshZstdOnly = home.appendingPathComponent(".dsh/sessions/ws-beta/\(dshZstdOnlyId)/session.jsonl.zstd")
+        try createFile(at: dshZstdOnly)
+        let dshZstdResolved = try XCTUnwrap(AgentSessionLocator.resolve(
+            agentType: "deepseek-harness",
+            sessionId: dshZstdOnlyId,
+            cwd: projectCwd,
+            homeDirectory: home.path,
+            environment: [:]
+        ))
+        XCTAssertEqual(dshZstdResolved.sessionFilePath, dshZstdOnly.standardizedFileURL.path)
+    }
+
+    func testAgentSessionLocatorStaleDaemonPathFallsBackAndRejectsUnsafeInputs() throws {
+        let home = try makeTempDir(prefix: "vigil-stale")
+        let codexId = "019d9999-stale-recovery"
+        let realArchived = home.appendingPathComponent(".codex/archived_sessions/rollout-2026-12-08T00-00-00-\(codexId).jsonl")
+        try createFile(at: realArchived)
+
+        let staleDaemonPath = home.appendingPathComponent(".codex/sessions/2026/12/08/rollout-missing-\(codexId).jsonl").path
+        let recovered = try XCTUnwrap(AgentSessionLocator.resolve(
+            agentType: "codex",
+            sessionId: codexId,
+            cwd: "/Users/dev/work/agentBuild",
+            daemonSourcePath: staleDaemonPath,
+            homeDirectory: home.path,
+            environment: [:]
+        ))
+        XCTAssertEqual(recovered.source, .diskLocated)
+        XCTAssertTrue(recovered.isFileVerifiedOnDisk)
+        XCTAssertEqual(recovered.sessionFilePath, realArchived.standardizedFileURL.path)
+
+        // Unsafe / placeholder inputs must be rejected safely
+        XCTAssertNil(AgentSessionLocator.normalizedSessionId("../evil"))
+        XCTAssertNil(AgentSessionLocator.normalizedSessionId("foo\\bar"))
+        XCTAssertNil(AgentSessionLocator.normalizedSessionId("unknown-pi-session"))
+        XCTAssertNil(AgentSessionLocator.normalizedSessionId("UNKNOWN-codex-SESSION"))
+        XCTAssertNil(AgentSessionLocator.normalizedSourcePath("<memory>"))
+        XCTAssertNil(AgentSessionLocator.normalizedSourcePath("../evil"))
+        XCTAssertNil(AgentSessionLocator.normalizedSourcePath("/Users/dev/../evil/session.jsonl"))
+        XCTAssertNil(AgentSessionLocator.resolve(
+            agentType: "pi",
+            sessionId: "unknown-pi-session",
+            cwd: "/Users/dev/work/agentBuild",
+            daemonSourcePath: "<memory>",
+            fallbackInspectPath: "../evil",
+            homeDirectory: home.path,
+            environment: [:]
+        ))
+    }
+
+    func testCrossAgentHandoffBuildAndStopLossIncludeSessionPathsAndParallelChildren() throws {
+        let home = try makeTempDir(prefix: "vigil-handoff-bundle")
+        let cwd = "/Users/dev/work/agentBuild"
+
+        let primaryId = "agy-main-001"
+        let primaryBrain = home.appendingPathComponent(".gemini/antigravity/brain/\(primaryId)", isDirectory: true)
+        let primaryTranscript = primaryBrain.appendingPathComponent(".system_generated/logs/transcript.jsonl")
+        try createFile(at: primaryTranscript)
+
+        let child1Id = "pi-worker-1"
+        let child1File = home.appendingPathComponent(".pi/agent/sessions/--Users-dev-work-agentBuild--/2026-12-08T01-00-00Z_\(child1Id).jsonl")
+        try createFile(at: child1File)
+
+        let child2Id = "codex-worker-2"
+        let child2File = home.appendingPathComponent(".codex/sessions/2026/12/08/rollout-2026-12-08T01-00-00-\(child2Id).jsonl")
+        try createFile(at: child2File)
+
+        let workers = [
+            WaveWorkerSummary(
+                sessionId: primaryId,
+                agentType: "antigravity",
+                role: "orchestrator",
+                roleTitle: "主控",
+                promptSnippet: "拆解任务",
+                liveState: .idle,
+                isRunning: false,
+                health: .healthy,
+                evidenceLevel: .verifiedPass,
+                turnId: "t0",
+                representativeEpisodeId: nil,
+                stageTitle: nil,
+                whatChanged: nil,
+                decisionNote: nil,
+                cacheHit: nil,
+                startedAt: 1_759_260_000_000,
+                endedAt: 1_759_260_010_000,
+                actionCount: 2,
+                mutationCount: 0,
+                verifyPassCount: 0,
+                verifyFailCount: 0,
+                microSteps: [],
+                touchedFiles: [],
+                inspectedFiles: [],
+                steeringGuidance: nil,
+                multicaIssue: nil
+            ),
+            WaveWorkerSummary(
+                sessionId: child1Id,
+                agentType: "pi",
+                role: "worker",
+                roleTitle: "Protocol 模型",
+                promptSnippet: "补齐字段",
+                liveState: .idle,
+                isRunning: false,
+                health: .healthy,
+                evidenceLevel: .verifiedPass,
+                turnId: "t1",
+                representativeEpisodeId: nil,
+                stageTitle: nil,
+                whatChanged: nil,
+                decisionNote: nil,
+                cacheHit: nil,
+                startedAt: 1_759_260_001_000,
+                endedAt: 1_759_260_020_000,
+                actionCount: 4,
+                mutationCount: 1,
+                verifyPassCount: 1,
+                verifyFailCount: 0,
+                microSteps: [],
+                touchedFiles: ["macos/Sources/AgentPulseNotch/Models/ProtocolModels.swift"],
+                inspectedFiles: [],
+                steeringGuidance: nil,
+                multicaIssue: nil
+            ),
+            WaveWorkerSummary(
+                sessionId: child2Id,
+                agentType: "codex",
+                role: "worker",
+                roleTitle: "定位引擎",
+                promptSnippet: "实现定位",
+                liveState: .idle,
+                isRunning: false,
+                health: .healthy,
+                evidenceLevel: .verifiedPass,
+                turnId: "t2",
+                representativeEpisodeId: nil,
+                stageTitle: nil,
+                whatChanged: nil,
+                decisionNote: nil,
+                cacheHit: nil,
+                startedAt: 1_759_260_002_000,
+                endedAt: 1_759_260_025_000,
+                actionCount: 5,
+                mutationCount: 1,
+                verifyPassCount: 1,
+                verifyFailCount: 0,
+                microSteps: [],
+                touchedFiles: ["macos/Sources/AgentPulseNotch/State/AgentSessionLocator.swift"],
+                inspectedFiles: [],
+                steeringGuidance: nil,
+                multicaIssue: nil
+            ),
+        ]
+
+        let wave = WorkWave(
+            id: "wave-parallel",
+            mode: .parallelWave,
+            title: "补齐会话路径定位与交接包上下文",
+            summary: "已完成",
+            decisionNote: nil,
+            userPrompt: "补齐来源会话定位",
+            agentTypes: ["antigravity", "pi", "codex"],
+            orchestratorAgentType: "antigravity",
+            startedAt: 1_759_260_000_000,
+            endedAt: 1_759_260_030_000,
+            isRunning: false,
+            runningWorkerCount: 0,
+            totalWorkerCount: 3,
+            health: .healthy,
+            evidenceLevel: .verifiedPass,
+            actionCount: 11,
+            mutationCount: 2,
+            verifyPassCount: 2,
+            verifyFailCount: 0,
+            touchedFiles: [],
+            inspectedFiles: [],
+            primarySessionId: primaryId,
+            primaryTurnId: "t0",
+            turnNumber: 1,
+            dominantPhase: .verifying,
+            microSteps: [],
+            cacheHit: nil,
+            workers: workers,
+            steeringGuidance: nil,
+            timeline: nil,
+            codeChanges: nil,
+            subagents: nil,
+            currentStepStartedAt: nil,
+            currentStepLabel: nil,
+            activeAlertBanner: nil,
+            liveProgressNote: nil,
+            planSteps: nil,
+            deliveryReceipt: nil,
+            activeGuardrail: nil,
+            fileConflicts: nil,
+            handoffSummary: nil,
+            policyViolations: nil,
+            historicalTrap: nil,
+            stopAttribution: nil,
+            multicaIssue: nil,
+            hasAiNarrative: false,
+            liveTelemetry: WaveLiveTelemetry(
+                inputTokens: 20_000,
+                outputTokens: 2_000,
+                totalTokens: 22_000,
+                llmCalls: 4,
+                estimatedCostUsd: 0.15,
+                latestContextTokens: 140_000,
+                contextWindowTokens: 200_000,
+                contextFillRatio: 0.70,
+                model: "gemini-2.5-pro",
+                budgetAlert: WaveBudgetAlert(severity: "amber", reason: "上下文较高", suggestion: "建议止损交接")
+            )
+        )
+        let workspace = WorkspaceSummary(id: "ws-1", projectName: "Vigil", cwd: cwd, headline: "会话定位")
+
+        let built = CrossAgentHandoffBuilder.build(
+            wave: wave,
+            workspace: workspace,
+            sessions: [],
+            probeDisk: true,
+            homeDirectory: home.path,
+            environment: [:]
+        )
+        XCTAssertTrue(built.contains("- **来源会话**：Antigravity · Session ID `\(primaryId)`"))
+        XCTAssertTrue(built.contains("- **会话路径**：`\(primaryTranscript.standardizedFileURL.path)`"))
+        XCTAssertTrue(built.contains("- **会话产物目录**：`\(primaryBrain.standardizedFileURL.path)`"))
+        XCTAssertTrue(built.contains("- **原项目目录**：`\(cwd)`（若当前不在该目录，下文相对路径均以此目录为基准；如需完整历史可直接读取上述会话路径）"))
+        XCTAssertTrue(built.contains("- **关联子会话（2 个）**："))
+        XCTAssertTrue(built.contains("Protocol 模型（Pi） · `\(child1Id)` · `\(child1File.standardizedFileURL.path)`"))
+        XCTAssertTrue(built.contains("定位引擎（Codex） · `\(child2Id)` · `\(child2File.standardizedFileURL.path)`"))
+
+        let stopLoss = CrossAgentHandoffBuilder.buildStopLossHandoff(
+            wave: wave,
+            workspaceName: "Vigil",
+            workspaceCwd: cwd,
+            sessions: [],
+            probeDisk: true,
+            homeDirectory: home.path,
+            environment: [:]
+        )
+        XCTAssertTrue(stopLoss.contains("- **来源会话**：Antigravity · Session ID `\(primaryId)`"))
+        XCTAssertTrue(stopLoss.contains("- **会话路径**：`\(primaryTranscript.standardizedFileURL.path)`"))
+        XCTAssertTrue(stopLoss.contains("- **关联子会话（2 个）**："))
+    }
+
+    func testWorkWaveAndWorkerTolerantlyDecodeSourcePaths() throws {
+        let withPathsJSON = """
+        {
+          "id": "wave-src-1",
+          "mode": "parallel_wave",
+          "title": "透传路径",
+          "summary": "done",
+          "userPrompt": "go",
+          "agentTypes": ["antigravity", "pi"],
+          "primarySessionId": "agy-1",
+          "primarySourcePath": "/Users/dev/.gemini/antigravity/brain/agy-1/.system_generated/logs/transcript.jsonl",
+          "workers": [
+            {
+              "sessionId": "pi-1",
+              "agentType": "pi",
+              "role": "worker",
+              "roleTitle": "实现者",
+              "promptSnippet": "edit",
+              "liveState": "idle",
+              "isRunning": false,
+              "health": "healthy",
+              "evidenceLevel": "verified_pass",
+              "startedAt": 1000,
+              "actionCount": 1,
+              "mutationCount": 1,
+              "verifyPassCount": 1,
+              "verifyFailCount": 0,
+              "microSteps": [],
+              "touchedFiles": [],
+              "inspectedFiles": [],
+              "sourcePath": "/Users/dev/.pi/agent/sessions/pi-1.jsonl"
+            }
+          ]
+        }
+        """
+        let decodedWithPaths = try JSONDecoder().decode(WorkWave.self, from: Data(withPathsJSON.utf8))
+        XCTAssertEqual(
+            decodedWithPaths.primarySourcePath,
+            "/Users/dev/.gemini/antigravity/brain/agy-1/.system_generated/logs/transcript.jsonl"
+        )
+        XCTAssertEqual(decodedWithPaths.workers.first?.sourcePath, "/Users/dev/.pi/agent/sessions/pi-1.jsonl")
+
+        let legacyJSON = """
+        {
+          "id": "wave-legacy",
+          "mode": "single_turn",
+          "title": "旧版报文",
+          "summary": "done",
+          "userPrompt": "go",
+          "agentTypes": ["pi"],
+          "primarySessionId": "pi-legacy",
+          "workers": [
+            {
+              "sessionId": "pi-legacy",
+              "agentType": "pi",
+              "roleTitle": "Worker",
+              "promptSnippet": "edit",
+              "liveState": "idle",
+              "isRunning": false,
+              "health": "healthy",
+              "evidenceLevel": "verified_pass",
+              "startedAt": 1000,
+              "actionCount": 1,
+              "mutationCount": 0,
+              "verifyPassCount": 0,
+              "verifyFailCount": 0,
+              "microSteps": [],
+              "touchedFiles": [],
+              "inspectedFiles": []
+            }
+          ]
+        }
+        """
+        let decodedLegacy = try JSONDecoder().decode(WorkWave.self, from: Data(legacyJSON.utf8))
+        XCTAssertNil(decodedLegacy.primarySourcePath)
+        XCTAssertNil(decodedLegacy.workers.first?.sourcePath)
     }
 }

@@ -339,6 +339,57 @@ describe('aggregateTurnTelemetry', () => {
       latestModel: 'gpt-4o',
     });
   });
+
+  it('tracks explicit modelContextWindow and resets it when model changes', () => {
+    const facts: FactEvent[] = [
+      {
+        id: 'f1',
+        parentId: null,
+        ts: TS,
+        kind: 'assistant_note',
+        text: '',
+        hasThinking: false,
+        model: 'custom-local-70b',
+        modelContextWindow: 64_000,
+        outputTokens: 500,
+        totalTokens: 48_500,
+      },
+    ];
+    expect(aggregateTurnTelemetry(facts)).toEqual({
+      inputTokens: 48_000,
+      outputTokens: 500,
+      totalTokens: 48_500,
+      llmCalls: 1,
+      latestContextTokens: 48_000,
+      latestModel: 'custom-local-70b',
+      modelContextWindow: 64_000,
+    });
+
+    const switchedModelFacts: FactEvent[] = [
+      ...facts,
+      {
+        id: 'f2',
+        parentId: 'f1',
+        ts: TS + 100,
+        kind: 'assistant_note',
+        text: 'done',
+        hasThinking: false,
+        model: 'claude-sonnet-4',
+        outputTokens: 200,
+        totalTokens: 20_200,
+      },
+    ];
+    const switched = aggregateTurnTelemetry(switchedModelFacts);
+    expect(switched).toEqual({
+      inputTokens: 68_000,
+      outputTokens: 700,
+      totalTokens: 68_700,
+      llmCalls: 2,
+      latestContextTokens: 20_000,
+      latestModel: 'claude-sonnet-4',
+    });
+    expect(switched && 'modelContextWindow' in switched).toBe(false);
+  });
 });
 
 describe('buildWaveLiveTelemetry', () => {
@@ -397,6 +448,66 @@ describe('buildWaveLiveTelemetry', () => {
     expect(live && 'contextWindowTokens' in live).toBe(false);
     expect(live && 'contextFillRatio' in live).toBe(false);
     expect(live && 'budgetAlert' in live).toBe(false);
+  });
+
+  it('honors explicit modelContextWindow for both known and custom models', () => {
+    // 1. Overrides default 200k window on a known model while retaining cost pricing
+    const knownOverride = buildWaveLiveTelemetry([
+      makeTurn({
+        telemetry: {
+          inputTokens: 150_000,
+          outputTokens: 2_000,
+          totalTokens: 152_000,
+          llmCalls: 1,
+          latestContextTokens: 150_000,
+          latestModel: 'claude-sonnet-4',
+          modelContextWindow: 1_000_000,
+        },
+      }),
+    ]);
+    expect(knownOverride).toEqual({
+      inputTokens: 150_000,
+      outputTokens: 2_000,
+      totalTokens: 152_000,
+      llmCalls: 1,
+      estimatedCostUsd: 0.48,
+      latestContextTokens: 150_000,
+      contextWindowTokens: 1_000_000,
+      contextFillRatio: 0.15,
+      model: 'claude-sonnet-4',
+    });
+    expect(knownOverride && 'budgetAlert' in knownOverride).toBe(false);
+
+    // 2. Custom unknown model with explicit modelContextWindow computes context ratio & alert without fabricating cost
+    const customModel = buildWaveLiveTelemetry([
+      makeTurn({
+        telemetry: {
+          inputTokens: 48_000,
+          outputTokens: 1_000,
+          totalTokens: 49_000,
+          llmCalls: 2,
+          latestContextTokens: 48_000,
+          latestModel: 'my-private-llama-v2',
+          modelContextWindow: 64_000,
+        },
+      }),
+    ]);
+    expect(customModel).toEqual({
+      inputTokens: 48_000,
+      outputTokens: 1_000,
+      totalTokens: 49_000,
+      llmCalls: 2,
+      latestContextTokens: 48_000,
+      contextWindowTokens: 64_000,
+      contextFillRatio: 0.75,
+      model: 'my-private-llama-v2',
+      budgetAlert: {
+        severity: 'amber',
+        reason: '上下文水位已达 75%',
+        suggestion: '接近压缩阈值，任务收尾前可提前备好交接包',
+      },
+    });
+    expect(customModel && 'estimatedCostUsd' in customModel).toBe(false);
   });
 
   it('enforces amber/red guardrail thresholds and red-over-amber priority', () => {
@@ -736,5 +847,157 @@ describe('End-to-end SessionEngine -> buildWorkspaceSummaries', () => {
     const wave = workspaces[0]?.waves[0];
     expect(wave).toBeDefined();
     expect(wave && 'liveTelemetry' in wave).toBe(false);
+  });
+
+  it('anchors orchestrated wave context watermark and budgetAlert strictly to master turn while summing total spend', () => {
+    const parentEngine = new SessionEngine();
+    parentEngine.appendAll([
+      {
+        id: 'p-meta',
+        parentId: null,
+        ts: TS,
+        kind: 'session_meta',
+        sessionId: 'parent-conv',
+        cwd: CWD,
+        agentType: 'antigravity',
+      },
+      {
+        id: 'p-prompt',
+        parentId: 'p-meta',
+        ts: TS + 100,
+        kind: 'user_prompt',
+        text: '并行审计并优化设置页',
+      },
+      {
+        id: 'p-note',
+        parentId: 'p-prompt',
+        ts: TS + 500,
+        kind: 'assistant_note',
+        text: '派发子任务',
+        hasThinking: false,
+        stopReason: 'tool_use',
+        model: 'gemini-4-neon-xhigh',
+        modelContextWindow: 512_000,
+        outputTokens: 1_000,
+        totalTokens: 233_667,
+      },
+    ]);
+
+    const childEngine = new SessionEngine();
+    childEngine.appendAll([
+      {
+        id: 'c-meta',
+        parentId: null,
+        ts: TS + 200,
+        kind: 'session_meta',
+        sessionId: 'child-subagent',
+        parentSession: 'parent-conv',
+        subagentType: 'research',
+        cwd: CWD,
+        agentType: 'antigravity',
+      },
+      {
+        id: 'c-prompt',
+        parentId: 'c-meta',
+        ts: TS + 250,
+        kind: 'user_prompt',
+        text: '审计文案',
+      },
+      {
+        id: 'c-act',
+        parentId: 'c-prompt',
+        ts: TS + 300,
+        kind: 'action_started',
+        callId: 'c-read-1',
+        tool: 'read',
+        category: 'inspect',
+        targetPath: 'src/app/cli.ts',
+      },
+      {
+        id: 'c-act-end',
+        parentId: 'c-act',
+        ts: TS + 400,
+        kind: 'action_finished',
+        callId: 'c-read-1',
+        tool: 'read',
+        isError: false,
+      },
+      {
+        id: 'c-note',
+        parentId: 'c-act-end',
+        ts: TS + 600,
+        kind: 'assistant_note',
+        text: '审计完成',
+        hasThinking: false,
+        stopReason: 'stop',
+        model: 'gemini-4-hydrogen-tiered-high',
+        modelContextWindow: 512_000,
+        outputTokens: 2_000,
+        totalTokens: 379_048,
+      },
+    ]);
+
+    const parentProj = parentEngine.getProjection();
+    const childProj = childEngine.getProjection();
+    const workspaces = buildWorkspaceSummaries([
+      {
+        sessionId: 'parent-conv',
+        agentType: 'antigravity',
+        cwd: CWD,
+        projectName: 'agentBuild',
+        liveState: parentProj.lifecycleState,
+        lastActivityAt: TS + 500,
+        headline: '运行中',
+        projection: parentProj,
+      },
+      {
+        sessionId: 'child-subagent',
+        parentSessionId: 'parent-conv',
+        subagentType: 'research',
+        agentType: 'antigravity',
+        cwd: CWD,
+        projectName: 'agentBuild',
+        liveState: childProj.lifecycleState,
+        lastActivityAt: TS + 600,
+        headline: '已完成',
+        projection: childProj,
+      },
+    ]);
+
+    const wave = workspaces[0]?.waves[0];
+    expect(wave?.id).toContain('wave:orchestrated:');
+    expect(wave?.orchestratorAgentType).toBe('antigravity');
+    // Total spend still aggregates master + child
+    expect(wave?.liveTelemetry?.inputTokens).toBe(232_667 + 377_048);
+    expect(wave?.liveTelemetry?.outputTokens).toBe(3_000);
+    expect(wave?.liveTelemetry?.llmCalls).toBe(2);
+    // Context watermark stays anchored to master's persistent 45.4% window (never hijacked by 73.6% child)
+    expect(wave?.liveTelemetry?.latestContextTokens).toBe(232_667);
+    expect(wave?.liveTelemetry?.contextWindowTokens).toBe(512_000);
+    expect(wave?.liveTelemetry?.contextFillRatio).toBeCloseTo(232_667 / 512_000, 4);
+    expect(wave?.liveTelemetry?.model).toBe('gemini-4-neon-xhigh');
+    expect(wave?.liveTelemetry?.budgetAlert).toBeUndefined();
+
+    // Even if master has no context tokens yet, child's ephemeral 74% must NOT fire a wave alert
+    const noMasterCtx = buildWaveLiveTelemetry(
+      [
+        makeTurn({
+          telemetry: {
+            inputTokens: 377_048,
+            outputTokens: 2_000,
+            totalTokens: 379_048,
+            llmCalls: 1,
+            latestContextTokens: 377_048,
+            latestModel: 'gemini-4-hydrogen-tiered-high',
+            modelContextWindow: 512_000,
+          },
+        }),
+      ],
+      { contextTurns: [makeTurn()] },
+    );
+    expect(noMasterCtx?.totalTokens).toBe(379_048);
+    expect(noMasterCtx?.latestContextTokens).toBeUndefined();
+    expect(noMasterCtx?.contextFillRatio).toBeUndefined();
+    expect(noMasterCtx?.budgetAlert).toBeUndefined();
   });
 });

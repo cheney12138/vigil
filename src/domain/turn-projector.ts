@@ -394,6 +394,36 @@ function editStepLabel(targetPath: string, added: number, removed: number): stri
   return added + removed > 0 ? `${base} (+${added}/-${removed})` : base;
 }
 
+const SUBAGENT_QUERY_OR_CONTROL_PATTERN =
+  /^subagent\s+(?:status|wait|poll|check|list|logs?|output|result|read|inspect|cancel|kill|stop|abort|delete|remove|close)\b/iu;
+
+const SPAWNED_SUBAGENT_ID_PATTERN =
+  /(?:conversationId|subagentId|agentId|\bid)\s*[:=：]\s*["']?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{6,})["']?/giu;
+
+function isSubagentQueryOrControlCall(started: ActionStartedFact): boolean {
+  if (
+    nonEmptyText(started.subagentName) !== undefined ||
+    nonEmptyText(started.subagentTask) !== undefined
+  ) {
+    return false;
+  }
+  return SUBAGENT_QUERY_OR_CONTROL_PATTERN.test((started.command ?? '').trim());
+}
+
+function extractSpawnedSubagentIds(outputSummary: string | undefined): string[] {
+  if (outputSummary === undefined) {
+    return [];
+  }
+  const ids: string[] = [];
+  for (const match of outputSummary.matchAll(SPAWNED_SUBAGENT_ID_PATTERN)) {
+    const captured = nonEmptyText(match[1]);
+    if (captured !== undefined) {
+      ids.push(captured);
+    }
+  }
+  return ids;
+}
+
 function isSubagentCall(started: ActionStartedFact): boolean {
   return (
     started.subagentName !== undefined ||
@@ -543,13 +573,22 @@ function buildSubagents(
   artifactTs: number | undefined,
 ): SubagentActivity[] {
   const byId = new Map<string, SubagentActivity>();
+  const aliasToKey = new Map<string, string>();
   const order: string[] = [];
   for (const pair of pairs) {
     const { started, finished } = pair;
     if (!isSubagentCall(started)) {
       continue;
     }
-    const id = nonEmptyText(started.subagentId) ?? started.callId;
+    const rawId = nonEmptyText(started.subagentId) ?? started.callId;
+    const key = byId.has(rawId)
+      ? rawId
+      : (aliasToKey.get(rawId) ?? aliasToKey.get(rawId.toLowerCase()) ?? rawId);
+    const existing = byId.get(key);
+    if (existing === undefined && isSubagentQueryOrControlCall(started)) {
+      // 孤立的状态轮询 / 控制调用（无对应派发记录）绝不凭空建出裸 UUID 子任务行。
+      continue;
+    }
     let status: SubagentActivity['status'];
     if (finished === undefined) {
       status = 'running';
@@ -569,11 +608,11 @@ function buildSubagents(
     const detail =
       nonEmptyText(finished?.outputSummary) ?? nonEmptyText(finished?.errorSummary);
     const endedAt = finished?.ts ?? (status !== 'running' && sawArtifact ? artifactTs : undefined);
-    const existing = byId.get(id);
+
     if (existing === undefined) {
-      order.push(id);
-      byId.set(id, {
-        id,
+      order.push(key);
+      byId.set(key, {
+        id: key,
         name: subagentDisplayName(started),
         taskSnippet: clipText(
           nonEmptyText(started.subagentTask) ?? subagentDisplayName(started),
@@ -584,16 +623,19 @@ function buildSubagents(
         ...(endedAt === undefined ? {} : { endedAt }),
         ...(detail === undefined ? {} : { detail }),
       });
-      continue;
-    }
-    // 同一 subagentId 的后续动作（status 检查 / 收尾）：保留最早起点，收敛状态。
-    if (existing.status === 'running' && status !== 'running') {
-      byId.set(id, {
+    } else if (existing.status === 'running' && status !== 'running') {
+      // 同一 subagentId（含输出别名）的后续动作（status 检查 / 收尾）：保留最早起点，收敛状态。
+      byId.set(key, {
         ...existing,
         status,
         ...(endedAt === undefined ? {} : { endedAt }),
         ...(detail === undefined ? {} : { detail }),
       });
+    }
+
+    for (const spawnedId of extractSpawnedSubagentIds(nonEmptyText(finished?.outputSummary))) {
+      aliasToKey.set(spawnedId, key);
+      aliasToKey.set(spawnedId.toLowerCase(), key);
     }
   }
   return order
@@ -749,6 +791,7 @@ function appendSubagentStep(
   started: ActionStartedFact,
   finished: ActionFinishedFact,
 ): void {
+  const isQueryOrControl = isSubagentQueryOrControlCall(started);
   const detail =
     nonEmptyText(started.subagentTask) ??
     nonEmptyText(finished.outputSummary) ??
@@ -758,7 +801,7 @@ function appendSubagentStep(
       id: `step-${started.id}`,
       ts: started.ts,
       kind: 'subagent',
-      label: `子任务 ${subagentDisplayName(started)}`,
+      label: isQueryOrControl ? '查询子任务状态' : `子任务 ${subagentDisplayName(started)}`,
       ...(detail === undefined ? {} : { detail: clipText(detail, MAX_DETAIL_CHARS) }),
       status: finished.isError ? 'fail' : 'ok',
       ...(finished.durationMs === undefined ? {} : { durationMs: finished.durationMs }),
@@ -787,6 +830,12 @@ function appendFailedCommandStep(
 
 function runningStepOf(started: ActionStartedFact): { label: string; kind: TimelineStepKind; detail?: string } {
   if (isSubagentCall(started)) {
+    if (isSubagentQueryOrControlCall(started)) {
+      return {
+        label: '正在查询子任务状态',
+        kind: 'subagent',
+      };
+    }
     const detail = nonEmptyText(started.subagentTask);
     return {
       label: `正在等待子任务 ${subagentDisplayName(started)}`,

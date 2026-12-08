@@ -66,12 +66,12 @@ struct VigilSidebarBrandHeader: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text("Vigil")
-                .font(.system(size: 16, weight: .bold))
+                .font(VigilSettingsTypography.cardTitle)
                 .tracking(-0.2)
-                .foregroundStyle(Color.white.opacity(0.95))
+                .foregroundStyle(VigilSettingsTheme.pageTitle)
             Text("Agent 心电监护仪")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(Color.white.opacity(0.46))
+                .font(VigilSettingsTypography.captionMedium)
+                .foregroundStyle(VigilSettingsTheme.metaText)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -168,6 +168,9 @@ struct VigilAboutBrandHeroCard: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isIconHovered = false
+    @State private var isRepoLinkHovered = false
+
+    private static let githubRepoURL = URL(string: "https://github.com/cheney12138/vigil")!
 
     /// 品牌图标渲染尺寸与内部心电基线纵坐标比例（对应 app_icon_ui.png 视觉心电横轴 68.3% 处）。
     private let iconSize: CGFloat = 122
@@ -229,21 +232,43 @@ struct VigilAboutBrandHeroCard: View {
 
             VStack(spacing: 12) {
                 VigilBrandIconArtwork(size: iconSize)
-                    .shadow(color: PulsePalette.emerald.opacity(isIconHovered ? 0.24 : 0.12), radius: isIconHovered ? 18 : 12, x: 0, y: 3)
                     .scaleEffect(isIconHovered && !reduceMotion ? 1.035 : 1.0)
                     .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.72), value: isIconHovered)
                     .onHover { hovering in
                         isIconHovered = hovering
                     }
 
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text("Vigil")
-                        .font(.system(size: 21, weight: .bold))
-                        .foregroundStyle(Color.white.opacity(0.96))
+                VStack(spacing: 6) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("Vigil")
+                            .font(VigilSettingsTypography.pageTitle)
+                            .foregroundStyle(VigilSettingsTheme.pageTitle)
 
-                    Text(versionText)
-                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(Color.white.opacity(0.48))
+                        Text(versionText)
+                            .font(VigilSettingsTypography.codeMedium)
+                            .foregroundStyle(VigilSettingsTheme.rowDescription)
+                    }
+
+                    Button {
+                        NSWorkspace.shared.open(Self.githubRepoURL)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("https://github.com/cheney12138/vigil")
+                                .font(VigilSettingsTypography.code)
+                            Image(systemName: "arrow.up.right")
+                                .font(VigilSettingsTypography.captionStrong)
+                        }
+                        .foregroundStyle(isRepoLinkHovered ? PulsePalette.sky : Color.white.opacity(0.56))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .focusEffectDisabled()
+                    .onHover { hovering in
+                        isRepoLinkHovered = hovering
+                    }
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isRepoLinkHovered)
+                    .help("在浏览器打开 Vigil GitHub 开源仓库")
                 }
             }
             .frame(maxWidth: .infinity)
@@ -368,7 +393,7 @@ struct IslandScreenSchematicBanner: View {
 
                     // 显示器底部标签
                     Text("内建刘海屏")
-                        .font(.system(size: 10, weight: .medium))
+                        .font(VigilSettingsTypography.captionMedium)
                         .foregroundStyle(
                             Color.white.opacity(placementMode == .builtInNotch || placementMode == .followMouse ? 0.72 : 0.34)
                         )
@@ -376,7 +401,7 @@ struct IslandScreenSchematicBanner: View {
                         .position(x: leftCenterX, y: 101)
 
                     Text(placementMode == .primaryDisplay ? "主显示器 · 已锁定" : "外接显示器")
-                        .font(.system(size: 10, weight: .medium))
+                        .font(VigilSettingsTypography.captionMedium)
                         .foregroundStyle(
                             Color.white.opacity(placementMode != .builtInNotch ? 0.72 : 0.34)
                         )
@@ -600,7 +625,6 @@ private struct SchematicIslandPill: View {
                     RoundedRectangle(cornerRadius: isPinned ? 7 : 4.5, style: .continuous)
                         .stroke(accent.opacity(0.88), lineWidth: 1.2)
                 )
-                .shadow(color: accent.opacity(0.28), radius: 5, x: 0, y: 1)
 
             if isPinned {
                 VStack(alignment: .leading, spacing: 3.5) {
@@ -624,7 +648,7 @@ private struct SchematicIslandPill: View {
                         .frame(width: 28, height: 4)
                 }
                 .padding(.horizontal, 5)
-                .padding(.top, 4.5)
+                .padding(.top, 5)
             } else {
                 HStack(spacing: 3) {
                     Circle()
@@ -635,7 +659,7 @@ private struct SchematicIslandPill: View {
                         .fill(hoverEnabled ? PulsePalette.sky : Color.white.opacity(0.45))
                         .frame(width: 3.5, height: 3.5)
                 }
-                .padding(.horizontal, 4.5)
+                .padding(.horizontal, 5)
                 .frame(height: height)
             }
         }
@@ -737,11 +761,11 @@ struct NotificationAnatomySchematicBanner: View {
                                         )
                                 )
                             Image(systemName: autoExpandOnApproval ? "checkmark.shield.fill" : "shield.slash")
-                                .font(.system(size: 12.5, weight: .semibold))
+                                .font(VigilSettingsTypography.controlStrong)
                                 .foregroundStyle(autoExpandOnApproval ? PulsePalette.amber : Color.white.opacity(0.32))
                         }
                         Text(autoExpandOnApproval ? "授权自动弹开" : "仅岛底胶囊")
-                            .font(.system(size: 10, weight: .medium))
+                            .font(VigilSettingsTypography.captionMedium)
                             .foregroundStyle(autoExpandOnApproval ? PulsePalette.amber.opacity(0.92) : Color.white.opacity(0.38))
                     }
                     .position(x: leftWingX, y: 66)
@@ -760,11 +784,11 @@ struct NotificationAnatomySchematicBanner: View {
                                         )
                                 )
                             Image(systemName: alertBannerEnabled ? "exclamationmark.triangle.fill" : "bell.slash")
-                                .font(.system(size: 12, weight: .semibold))
+                                .font(VigilSettingsTypography.controlStrong)
                                 .foregroundStyle(alertBannerEnabled ? PulsePalette.coral : Color.white.opacity(0.32))
                         }
                         Text(alertBannerEnabled ? "异常冒泡 · \(alertDurationLabel)" : "异常冒泡关闭")
-                            .font(.system(size: 10, weight: .medium))
+                            .font(VigilSettingsTypography.captionMedium)
                             .foregroundStyle(alertBannerEnabled ? PulsePalette.coral.opacity(0.92) : Color.white.opacity(0.38))
                     }
                     .position(x: rightWingX, y: 66)
@@ -785,15 +809,15 @@ struct NotificationAnatomySchematicBanner: View {
                                         .fill(PulsePalette.emerald)
                                         .frame(width: 5.5, height: 5.5)
                                     Image(systemName: "sparkle")
-                                        .font(.system(size: 9, weight: .bold))
+                                        .font(.system(size: 10, weight: .bold))
                                         .foregroundStyle(PulsePalette.sky)
                                 }
                                 Spacer()
                                 Text("2")
-                                    .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                                    .font(.system(size: 10, weight: .bold, design: .rounded))
                                     .foregroundStyle(Color.white.opacity(0.88))
                                     .padding(.horizontal, 5)
-                                    .padding(.vertical, 1.5)
+                                    .padding(.vertical, 1)
                                     .background(Capsule().fill(Color.white.opacity(0.14)))
                             }
                             .padding(.horizontal, 14)
@@ -803,7 +827,7 @@ struct NotificationAnatomySchematicBanner: View {
                         // 完成微展托盘
                         HStack(spacing: 7) {
                             Image(systemName: "checkmark.circle.fill")
-                                .font(.system(size: 10.5, weight: .semibold))
+                                .font(VigilSettingsTypography.captionStrong)
                                 .foregroundStyle(
                                     completionPeekEnabled ? PulsePalette.emerald : Color.white.opacity(0.24)
                                 )
@@ -816,12 +840,12 @@ struct NotificationAnatomySchematicBanner: View {
                                 .frame(width: 64, height: 4)
                             Spacer(minLength: 0)
                             Text("余 1")
-                                .font(.system(size: 9, weight: .semibold))
+                                .font(.system(size: 10, weight: .semibold))
                                 .foregroundStyle(
                                     completionPeekEnabled ? PulsePalette.sky : Color.white.opacity(0.26)
                                 )
                                 .padding(.horizontal, 5)
-                                .padding(.vertical, 1.5)
+                                .padding(.vertical, 1)
                                 .background(
                                     Capsule()
                                         .fill(
@@ -900,7 +924,7 @@ struct NotificationAnatomySchematicBanner: View {
                                             : Color.white.opacity(0.42)
                                     )
                             }
-                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .font(VigilSettingsTypography.codeMedium)
                             .frame(width: 158)
                         }
                         .padding(.top, 12)
@@ -1066,7 +1090,7 @@ struct AutomationCircuitSchematicBanner: View {
                         .fill(restorePanelAfterBackgroundApproval ? PulsePalette.sky : Color.white.opacity(0.45))
                         .frame(width: 5, height: 5)
                     Text("面板 A")
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(VigilSettingsTypography.captionStrong)
                         .foregroundStyle(Color.white.opacity(0.90))
                 }
                 .frame(width: 64, height: 28)
@@ -1088,10 +1112,10 @@ struct AutomationCircuitSchematicBanner: View {
                 // 节点 B
                 HStack(spacing: 4) {
                     Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 9.5, weight: .bold))
+                        .font(VigilSettingsTypography.captionStrong)
                         .foregroundStyle(PulsePalette.emerald)
                     Text("授权 B")
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(VigilSettingsTypography.captionStrong)
                         .foregroundStyle(Color.white.opacity(0.90))
                 }
                 .frame(width: 64, height: 28)
@@ -1106,7 +1130,7 @@ struct AutomationCircuitSchematicBanner: View {
                 .position(x: nodeBX, y: nodeY)
 
                 Text(restorePanelAfterBackgroundApproval ? "放行后自动回切面板 A" : "停留在授权目标窗口")
-                    .font(.system(size: 10, weight: .medium))
+                    .font(VigilSettingsTypography.captionMedium)
                     .foregroundStyle(
                         restorePanelAfterBackgroundApproval
                             ? PulsePalette.sky.opacity(0.92)
@@ -1201,7 +1225,7 @@ struct AutomationCircuitSchematicBanner: View {
                     let isLit = autoRetryEnabled && stationNumber <= activeCount
 
                     Text(stepLabels[idx])
-                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                        .font(VigilSettingsTypography.codeMedium)
                         .foregroundStyle(isLit ? Color.white.opacity(0.84) : Color.white.opacity(0.30))
                         .position(x: cx, y: 80)
                 }
@@ -1209,13 +1233,13 @@ struct AutomationCircuitSchematicBanner: View {
                 // 熔断护盾图标定位在当前上限节点后方
                 if autoRetryEnabled {
                     Image(systemName: "shield.lefthalf.filled")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(VigilSettingsTypography.captionStrong)
                         .foregroundStyle(PulsePalette.amber)
                         .position(x: gateX, y: 19)
                 }
 
                 Text(autoRetryEnabled ? "退避重试上限 \(autoRetryLimitPreset.rawValue) 次后熔断" : "已关闭自动重试 · 静息待命")
-                    .font(.system(size: 10, weight: .medium))
+                    .font(VigilSettingsTypography.captionMedium)
                     .foregroundStyle(
                         autoRetryEnabled ? PulsePalette.emerald.opacity(0.92) : Color.white.opacity(0.45)
                     )
@@ -1356,8 +1380,8 @@ struct TelemetryTopologySchematicBanner: View {
                     )
 
                     Text(topologyStatusCaption)
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.62))
+                        .font(VigilSettingsTypography.captionMedium)
+                        .foregroundStyle(VigilSettingsTheme.rowDescription)
                         .frame(width: w)
                         .position(x: w / 2, y: 100)
                 }
@@ -1410,13 +1434,13 @@ struct TelemetryTopologySchematicBanner: View {
                         )
                 )
             Image(systemName: icon)
-                .font(.system(size: 14, weight: .semibold))
+                .font(VigilSettingsTypography.cardTitle)
                 .foregroundStyle(active || warningRing ? tint : Color.white.opacity(0.38))
         }
         .position(x: x, y: iconCenterY)
 
         Text(label)
-            .font(.system(size: 10, weight: .medium))
+            .font(VigilSettingsTypography.captionMedium)
             .foregroundStyle(Color.white.opacity(active ? 0.84 : 0.56))
             .lineLimit(1)
             .position(x: x, y: iconCenterY + 29)

@@ -38,6 +38,7 @@ export type LlmProfileSource =
   | 'pi-models-json'
   | 'claude-settings'
   | 'codex-config'
+  | 'cc-switch'
   | 'env';
 
 export interface LlmModelOption {

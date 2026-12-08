@@ -394,6 +394,16 @@ describe('Pi beacon — .agentpulse/rules.json commandGuards 与 subagentType', 
 
   it('bash 命中 rules.json deny 直接拦截，命中 confirm 走灵动岛且支持 always_allow', async () => {
     const dir = await makeTempDir();
+    const isolatedHome = await makeTempDir();
+    const prevHome = process.env.HOME;
+    process.env.HOME = isolatedHome;
+    cleanups.push(() => {
+      if (prevHome === undefined) {
+        delete process.env.HOME;
+      } else {
+        process.env.HOME = prevHome;
+      }
+    });
     await mkdir(path.join(dir, '.agentpulse'), { recursive: true });
     await writeFile(
       path.join(dir, '.agentpulse', 'rules.json'),

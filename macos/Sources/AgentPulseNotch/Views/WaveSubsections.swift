@@ -34,24 +34,24 @@ struct WavePlanStepsSection: View {
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 6.5, weight: .bold))
+                            .font(.system(size: 8, weight: .bold))
                             .foregroundStyle(PulsePalette.secondaryText)
 
                         Text("清单进度 \(doneCount)/\(steps.count)")
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(NotchTypography.microBadge)
                             .monospacedDigit()
                             .foregroundStyle(PulsePalette.secondaryText)
                             .fixedSize()
 
                         if let current = inProgressStep {
                             Text("· 正在：\(current.title)")
-                                .font(.system(size: 9, weight: .medium))
-                                .foregroundStyle(PulsePalette.primaryText)
+                                .font(NotchTypography.microBadgeMedium)
+                                .foregroundStyle(PulsePalette.bodyText)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                         } else if allDone {
                             Text("· 已全部完成")
-                                .font(.system(size: 9, weight: .semibold))
+                                .font(NotchTypography.microBadge)
                                 .foregroundStyle(PulsePalette.emerald)
                                 .lineLimit(1)
                         }
@@ -94,13 +94,13 @@ struct WavePlanStepsSection: View {
             Group {
                 if step.isDone {
                     Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 8.5, weight: .bold))
+                        .font(.system(size: 9, weight: .bold))
                         .foregroundStyle(PulsePalette.emerald)
                 } else if step.isInProgress {
                     StatusDot(color: PulsePalette.sky, size: 6, glowing: true)
                 } else if step.isFailed {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 8.5, weight: .bold))
+                        .font(.system(size: 9, weight: .bold))
                         .foregroundStyle(PulsePalette.coral)
                 } else {
                     Image(systemName: "circle")
@@ -111,10 +111,10 @@ struct WavePlanStepsSection: View {
             .frame(width: 10, alignment: .center)
 
             Text(step.title)
-                .font(.system(size: 9, weight: step.isInProgress ? .semibold : .regular))
+                .font(step.isInProgress ? NotchTypography.rowSecondaryStrong : NotchTypography.rowSecondary)
                 .foregroundStyle(
                     step.isInProgress
-                        ? PulsePalette.primaryText
+                        ? PulsePalette.bodyText
                         : (step.isFailed ? PulsePalette.coral : PulsePalette.secondaryText)
                 )
                 .lineLimit(2)
@@ -171,15 +171,15 @@ struct WaveTimelineSection: View {
 
         return HStack(alignment: .top, spacing: 5) {
             Image(systemName: timelineIcon(step))
-                .font(.system(size: 7.5, weight: .bold))
+                .font(.system(size: 8, weight: .bold))
                 .foregroundStyle(tint)
                 .frame(width: 10, alignment: .center)
-                .padding(.top, 1.5)
+                .padding(.top, 2)
 
-            VStack(alignment: .leading, spacing: 1) {
+            VStack(alignment: .leading, spacing: 1.5) {
                 HStack(spacing: 4) {
                     Text(timelineLabel(step))
-                        .font(.system(size: 9.5, weight: .medium))
+                        .font(NotchTypography.rowSecondary)
                         .foregroundStyle(PulsePalette.bodyText)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -188,12 +188,14 @@ struct WaveTimelineSection: View {
                         // +0 -0 一律不渲染：只展示真实存在的增删行。
                         if let added = LineDeltaText.added(change.addedLines) {
                             Text(added)
-                                .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                                .font(NotchTypography.microBadgeMonoStrong)
+                                .monospacedDigit()
                                 .foregroundStyle(PulsePalette.emerald)
                         }
                         if let removed = LineDeltaText.removed(change.removedLines) {
                             Text(removed)
-                                .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                                .font(NotchTypography.microBadgeMonoStrong)
+                                .monospacedDigit()
                                 .foregroundStyle(PulsePalette.coral)
                         }
                     }
@@ -201,11 +203,11 @@ struct WaveTimelineSection: View {
                     if let times = repeatCount(step) {
                         let badgeTint = step.isFailed ? PulsePalette.coral : PulsePalette.secondaryText
                         Text("×\(times)")
-                            .font(.system(size: 8, weight: .bold, design: .rounded))
+                            .font(NotchTypography.microBadgeBold)
                             .monospacedDigit()
                             .foregroundStyle(badgeTint)
-                            .padding(.horizontal, 3.5)
-                            .padding(.vertical, 0.5)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
                             .background(Capsule(style: .continuous).fill(badgeTint.opacity(step.isFailed ? 0.18 : 0.14)))
                             .fixedSize()
                     }
@@ -223,8 +225,8 @@ struct WaveTimelineSection: View {
 
                 if let detail = timelineDetail(step) {
                     Text(detail)
-                        .font(.system(size: 8.5))
-                        .foregroundStyle(PulsePalette.tertiaryText)
+                        .font(NotchTypography.rowSecondary)
+                        .foregroundStyle(PulsePalette.metaText)
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
@@ -241,9 +243,9 @@ struct WaveTimelineSection: View {
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                    .font(.system(size: 6.5, weight: .bold))
+                    .font(.system(size: 8, weight: .bold))
                 Text(isExpanded ? "收起节点" : "展开全部 \(allSteps.count) 个节点")
-                    .font(.system(size: 8.5, weight: .medium))
+                    .font(NotchTypography.rowSecondary)
                 Spacer(minLength: 0)
             }
             .foregroundStyle(PulsePalette.metaText)
@@ -320,12 +322,25 @@ struct WaveTimelineSection: View {
     }
 }
 
-/// 纯确定性 20/80 重点复核分桶器：把触达高危静默风险的文件置顶，其余常规文件折叠沉淀。
+/// 纯确定性 20/80 重点复核分桶器：把触达实质代码/配置风险的文件置顶，纯待验证文件独立分层，其余常规文件折叠沉淀。
 public enum SilentRiskReviewBucketer {
     public struct PartitionedChanges: Equatable {
         public let focusFiles: [FileChangeSummary]
+        public let unverifiedFiles: [FileChangeSummary]
         public let routineFiles: [FileChangeSummary]
         public let findingsByPath: [String: [SilentRiskFinding]]
+
+        public init(
+            focusFiles: [FileChangeSummary],
+            unverifiedFiles: [FileChangeSummary] = [],
+            routineFiles: [FileChangeSummary],
+            findingsByPath: [String: [SilentRiskFinding]]
+        ) {
+            self.focusFiles = focusFiles
+            self.unverifiedFiles = unverifiedFiles
+            self.routineFiles = routineFiles
+            self.findingsByPath = findingsByPath
+        }
     }
 
     public static func normalizePath(_ path: String) -> String {
@@ -345,6 +360,7 @@ public enum SilentRiskReviewBucketer {
         guard let report else {
             return PartitionedChanges(
                 focusFiles: [],
+                unverifiedFiles: [],
                 routineFiles: changes,
                 findingsByPath: [:]
             )
@@ -357,7 +373,15 @@ public enum SilentRiskReviewBucketer {
             groupedFindings[norm, default: []].append(finding)
         }
         for (path, items) in groupedFindings {
-            groupedFindings[path] = items.sorted { $0.isHigh && !$1.isHigh }
+            groupedFindings[path] = items.sorted { lhs, rhs in
+                if lhs.isHigh != rhs.isHigh {
+                    return lhs.isHigh && !rhs.isHigh
+                }
+                if lhs.isUnverifiedOnlyCode != rhs.isUnverifiedOnlyCode {
+                    return !lhs.isUnverifiedOnlyCode && rhs.isUnverifiedOnlyCode
+                }
+                return false
+            }
         }
 
         var focusOrderIndex: [String: Int] = [:]
@@ -375,13 +399,16 @@ public enum SilentRiskReviewBucketer {
         }
 
         var focusEntries: [IndexedFocusEntry] = []
+        var unverifiedFiles: [FileChangeSummary] = []
         var routineFiles: [FileChangeSummary] = []
 
         for (index, change) in changes.enumerated() {
             let norm = normalizePath(change.path)
             let fileFindings = groupedFindings[norm] ?? []
             let focusIndex = focusOrderIndex[norm]
-            if focusIndex != nil || !fileFindings.isEmpty {
+            let hasSubstantiveRisk = fileFindings.contains { !$0.isUnverifiedOnlyCode }
+
+            if hasSubstantiveRisk || (focusIndex != nil && fileFindings.isEmpty) {
                 focusEntries.append(
                     IndexedFocusEntry(
                         change: change,
@@ -390,6 +417,9 @@ public enum SilentRiskReviewBucketer {
                         originalIndex: index
                     )
                 )
+            } else if !fileFindings.isEmpty {
+                // fileFindings 非空且全部为 unverified_source_mutation → 独立分层，不污染真·重点复核
+                unverifiedFiles.append(change)
             } else {
                 routineFiles.append(change)
             }
@@ -407,6 +437,7 @@ public enum SilentRiskReviewBucketer {
 
         return PartitionedChanges(
             focusFiles: focusEntries.map(\.change),
+            unverifiedFiles: unverifiedFiles,
             routineFiles: routineFiles,
             findingsByPath: groupedFindings
         )
@@ -425,6 +456,7 @@ struct WaveCodeChangesSection: View {
     var preferredAgentType: String? = nil
     var silentRisk: SilentRiskReport? = nil
     var isVerifiedDelivery: Bool = true
+    var isSandboxBlocked: Bool = false
     var onOpenFile: ((URL) -> Void)? = nil
     var onFileOpened: ((String, String) -> Void)? = nil
 
@@ -432,6 +464,7 @@ struct WaveCodeChangesSection: View {
     @State private var diffCache: [String: FileDiffPreview] = [:]
     @State private var loadingDiffPath: String? = nil
     @State private var hoveredPath: String? = nil
+    @State private var unverifiedBucketExpanded: Bool = false
     @State private var routineBucketExpanded: Bool = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -463,9 +496,9 @@ struct WaveCodeChangesSection: View {
     private var totalAddedLines: Int { sourceChanges.reduce(0) { $0 + max(0, $1.addedLines) } }
     private var totalRemovedLines: Int { sourceChanges.reduce(0) { $0 + max(0, $1.removedLines) } }
 
-    /// 代码改动是否展开：运行中默认收起，结束后焦点卡或存在静默风险的已结束卡默认展开。
+    /// 代码改动是否展开：运行中默认收起，结束后焦点卡或存在实质性静默风险的已结束卡默认展开。
     private var isExpanded: Bool {
-        overrideExpanded ?? ((isFocusCard && !isWaveRunning) || (!isWaveRunning && (silentRisk?.hasFindings == true)))
+        overrideExpanded ?? ((isFocusCard && !isWaveRunning) || (!isWaveRunning && !partitionedChanges.focusFiles.isEmpty))
     }
 
     private var partitionedChanges: SilentRiskReviewBucketer.PartitionedChanges {
@@ -504,7 +537,7 @@ struct WaveCodeChangesSection: View {
     var body: some View {
         if !sourceChanges.isEmpty {
             let partitioned = partitionedChanges
-            let hasFocusSplit = (silentRisk?.hasFindings == true) && !partitioned.focusFiles.isEmpty
+            let hasStratifiedBuckets = !partitioned.focusFiles.isEmpty || !partitioned.unverifiedFiles.isEmpty
 
             VStack(alignment: .leading, spacing: 3) {
                 Button {
@@ -512,24 +545,27 @@ struct WaveCodeChangesSection: View {
                         overrideExpanded = !isExpanded
                     }
                 } label: {
-                    HStack(alignment: .center, spacing: 4) {
+                    HStack(alignment: .center, spacing: 5) {
                         Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 6.5, weight: .bold))
+                            .font(.system(size: 8, weight: .bold))
                         Text("代码改动 · \(sourceChanges.count) 文件")
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(NotchTypography.sectionHeader)
+                            .tracking(0.2)
                         // 汇总行同样不摆 +0 / -0：没有增行就不亮绿，没有删行就不亮红。
                         if let added = LineDeltaText.added(totalAddedLines) {
                             Text(added)
-                                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                .font(NotchTypography.rowSecondaryMonoStrong)
+                                .monospacedDigit()
                                 .foregroundStyle(PulsePalette.emerald)
                         }
                         if let removed = LineDeltaText.removed(totalRemovedLines) {
                             Text(removed)
-                                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                .font(NotchTypography.rowSecondaryMonoStrong)
+                                .monospacedDigit()
                                 .foregroundStyle(PulsePalette.coral)
                         }
-                        if let risk = silentRisk, risk.hasFindings {
-                            silentRiskHeaderBadge(risk, fallbackFocusCount: partitioned.focusFiles.count)
+                        if let risk = silentRisk, (risk.hasFindings || !partitioned.focusFiles.isEmpty) {
+                            silentRiskHeaderBadge(risk, partitioned: partitioned)
                         }
                         Spacer(minLength: 0)
                     }
@@ -540,12 +576,12 @@ struct WaveCodeChangesSection: View {
                 .help(isExpanded ? "收起代码改动明细" : "展开代码改动明细")
 
                 if isExpanded {
-                    VStack(alignment: .leading, spacing: 4) {
-                        if hasFocusSplit {
+                    VStack(alignment: .leading, spacing: 2) {
+                        if hasStratifiedBuckets {
                             focusReviewBucketsView(partitioned)
                         } else {
                             ForEach(visibleCodeChanges) { change in
-                                VStack(alignment: .leading, spacing: 4) {
+                                VStack(alignment: .leading, spacing: 3) {
                                     codeChangeRow(change)
                                     if canInspectDiff && activeDiffPath == change.path {
                                         inlineDiffPanel(for: change)
@@ -556,16 +592,16 @@ struct WaveCodeChangesSection: View {
                                 expandRemainingChangesButton(sourceChanges.count - Self.focusCodeChangePreview)
                             } else if sourceChanges.count > Self.maxCodeChangeRows {
                                 Text("另有 \(sourceChanges.count - Self.maxCodeChangeRows) 个文件未展开")
-                                    .font(.system(size: 8))
-                                    .foregroundStyle(PulsePalette.tertiaryText)
+                                    .font(NotchTypography.rowSecondaryRegular)
+                                    .foregroundStyle(PulsePalette.metaText)
                             }
                         }
                     }
-                    .padding(.leading, 12)
+                    .padding(.leading, 10)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, 2)
+            .padding(.top, 4)
             .task(id: activeDiffPath) {
                 guard let targetPath = activeDiffPath,
                       canInspectDiff,
@@ -587,68 +623,197 @@ struct WaveCodeChangesSection: View {
         }
     }
 
-    private func silentRiskHeaderBadge(_ risk: SilentRiskReport, fallbackFocusCount: Int) -> some View {
-        let tint = risk.hasHighRisk ? PulsePalette.coral : PulsePalette.warn
-        let focusCount = risk.focusReviewFiles.isEmpty ? fallbackFocusCount : risk.focusReviewFiles.count
-        let helpSummary = risk.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func isSandboxUnverifiedBucket(_ partitioned: SilentRiskReviewBucketer.PartitionedChanges) -> Bool {
+        if isSandboxBlocked { return true }
+        guard !partitioned.unverifiedFiles.isEmpty else { return false }
+        let unverifiedFindings = partitioned.unverifiedFiles.flatMap { findings(for: $0, in: partitioned) }
+        return !unverifiedFindings.isEmpty && unverifiedFindings.allSatisfy { $0.label == "沙箱待重跑" }
+    }
 
-        return HStack(spacing: 3) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 7.5, weight: .bold))
-            Text("\(focusCount) 重点复核")
-                .font(.system(size: 8, weight: .semibold))
-                .monospacedDigit()
+    @ViewBuilder
+    private func silentRiskHeaderBadge(
+        _ risk: SilentRiskReport,
+        partitioned: SilentRiskReviewBucketer.PartitionedChanges
+    ) -> some View {
+        let helpSummary = risk.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isSandbox = isSandboxUnverifiedBucket(partitioned)
+        let unverifiedNoun = isSandbox ? "沙箱待重跑" : "待验证"
+
+        if !partitioned.focusFiles.isEmpty {
+            let hasFocusHigh = risk.hasHighRisk || partitioned.focusFiles.contains { change in
+                findings(for: change, in: partitioned).contains(where: \.isHigh)
+            }
+            let tint = hasFocusHigh ? PulsePalette.coral : PulsePalette.warn
+
+            HStack(spacing: 4) {
+                HStack(spacing: 3) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 8, weight: .bold))
+                    Text("\(partitioned.focusFiles.count) 重点复核")
+                        .font(NotchTypography.microBadge)
+                        .monospacedDigit()
+                }
+                .foregroundStyle(tint)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(tint.opacity(0.14))
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .stroke(tint.opacity(0.32), lineWidth: 0.75)
+                )
+                .fixedSize()
+                .help(helpSummary.isEmpty ? "存在实质性静默风险，建议重点复核" : helpSummary)
+
+                if !partitioned.unverifiedFiles.isEmpty {
+                    Text("· \(partitioned.unverifiedFiles.count) \(unverifiedNoun)")
+                        .font(NotchTypography.microBadgeMedium)
+                        .monospacedDigit()
+                        .foregroundStyle(PulsePalette.metaText)
+                        .fixedSize()
+                }
+            }
+        } else if !partitioned.unverifiedFiles.isEmpty {
+            let tint = PulsePalette.warn
+            let iconName = isSandbox ? "lock.shield.fill" : "clock.badge.questionmark"
+
+            HStack(spacing: 3) {
+                Image(systemName: iconName)
+                    .font(.system(size: 8, weight: .semibold))
+                Text("\(partitioned.unverifiedFiles.count) \(unverifiedNoun)")
+                    .font(NotchTypography.microBadge)
+                    .monospacedDigit()
+            }
+            .foregroundStyle(tint)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(tint.opacity(0.11))
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .stroke(tint.opacity(0.26), lineWidth: 0.75)
+            )
+            .fixedSize()
+            .help(helpSummary.isEmpty ? "仅含待验证源码改动，无高危静默风险" : helpSummary)
         }
-        .foregroundStyle(tint)
-        .padding(.horizontal, 5)
-        .padding(.vertical, 1.5)
-        .background(
-            Capsule(style: .continuous)
-                .fill(tint.opacity(0.14))
-        )
-        .overlay(
-            Capsule(style: .continuous)
-                .stroke(tint.opacity(0.32), lineWidth: 0.75)
-        )
-        .fixedSize()
-        .help(helpSummary.isEmpty ? "存在静默风险，建议重点复核" : helpSummary)
     }
 
     @ViewBuilder
     private func focusReviewBucketsView(_ partitioned: SilentRiskReviewBucketer.PartitionedChanges) -> some View {
-        let hasAnyHigh = partitioned.focusFiles.contains { change in
-            findings(for: change, in: partitioned).contains(where: \.isHigh)
-        }
-        let subheaderTint = (silentRisk?.hasHighRisk == true || hasAnyHigh) ? PulsePalette.coral : PulsePalette.warn
-        let visibleFocusFiles = Array(partitioned.focusFiles.prefix(Self.maxCodeChangeRows))
+        let isSandbox = isSandboxUnverifiedBucket(partitioned)
+        let unverifiedTitle = isSandbox ? "沙箱待重跑" : "待验证改动"
 
         VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 4) {
-                Circle()
-                    .fill(subheaderTint)
-                    .frame(width: 5, height: 5)
-                Text("重点复核 · \(partitioned.focusFiles.count)")
-                    .font(.system(size: 8.5, weight: .semibold))
-                    .monospacedDigit()
-                    .foregroundStyle(subheaderTint)
-                Spacer(minLength: 0)
-            }
-            .padding(.top, 1)
+            if !partitioned.focusFiles.isEmpty {
+                let hasAnyHigh = partitioned.focusFiles.contains { change in
+                    findings(for: change, in: partitioned).contains(where: \.isHigh)
+                }
+                let subheaderTint = (silentRisk?.hasHighRisk == true || hasAnyHigh) ? PulsePalette.coral : PulsePalette.warn
+                let visibleFocusFiles = Array(partitioned.focusFiles.prefix(Self.maxCodeChangeRows))
 
-            ForEach(visibleFocusFiles) { change in
-                let fileFindings = findings(for: change, in: partitioned)
-                VStack(alignment: .leading, spacing: 4) {
-                    codeChangeRow(change, findings: fileFindings)
-                    if canInspectDiff && activeDiffPath == change.path {
-                        inlineDiffPanel(for: change, findings: fileFindings)
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(subheaderTint)
+                        .frame(width: 5, height: 5)
+                    Text("重点复核 · \(partitioned.focusFiles.count)")
+                        .font(NotchTypography.rowSecondaryStrong)
+                        .monospacedDigit()
+                        .foregroundStyle(subheaderTint)
+                    Spacer(minLength: 0)
+                }
+                .padding(.top, 2)
+
+                ForEach(visibleFocusFiles) { change in
+                    let fileFindings = findings(for: change, in: partitioned)
+                    VStack(alignment: .leading, spacing: 3) {
+                        codeChangeRow(change, findings: fileFindings)
+                        if canInspectDiff && activeDiffPath == change.path {
+                            inlineDiffPanel(for: change, findings: fileFindings)
+                        }
                     }
                 }
-            }
 
-            if partitioned.focusFiles.count > Self.maxCodeChangeRows {
-                Text("另有 \(partitioned.focusFiles.count - Self.maxCodeChangeRows) 个重点文件未展开")
-                    .font(.system(size: 8))
-                    .foregroundStyle(PulsePalette.tertiaryText)
+                if partitioned.focusFiles.count > Self.maxCodeChangeRows {
+                    Text("另有 \(partitioned.focusFiles.count - Self.maxCodeChangeRows) 个重点文件未展开")
+                        .font(NotchTypography.rowSecondaryRegular)
+                        .foregroundStyle(PulsePalette.metaText)
+                }
+
+                if !partitioned.unverifiedFiles.isEmpty {
+                    let disclosureLabel = "\(unverifiedTitle) · \(partitioned.unverifiedFiles.count) 个文件（无高危静默风险，点击展开）"
+
+                    Button {
+                        runAnimatedChange {
+                            unverifiedBucketExpanded.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: unverifiedBucketExpanded ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 8, weight: .bold))
+                            Text(disclosureLabel)
+                                .font(NotchTypography.rowSecondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Spacer(minLength: 0)
+                        }
+                        .foregroundStyle(PulsePalette.warn.opacity(0.85))
+                        .padding(.top, 2)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if unverifiedBucketExpanded {
+                        let visibleUnverifiedFiles = Array(partitioned.unverifiedFiles.prefix(Self.maxCodeChangeRows))
+                        ForEach(visibleUnverifiedFiles) { change in
+                            let fileFindings = findings(for: change, in: partitioned)
+                            VStack(alignment: .leading, spacing: 3) {
+                                codeChangeRow(change, findings: fileFindings, showRiskTags: false)
+                                if canInspectDiff && activeDiffPath == change.path {
+                                    inlineDiffPanel(for: change, findings: fileFindings)
+                                }
+                            }
+                        }
+                        if partitioned.unverifiedFiles.count > Self.maxCodeChangeRows {
+                            Text("另有 \(partitioned.unverifiedFiles.count - Self.maxCodeChangeRows) 个待验证文件未展开")
+                                .font(NotchTypography.rowSecondaryRegular)
+                                .foregroundStyle(PulsePalette.metaText)
+                        }
+                    }
+                }
+            } else if !partitioned.unverifiedFiles.isEmpty {
+                let visibleUnverifiedFiles = Array(partitioned.unverifiedFiles.prefix(Self.maxCodeChangeRows))
+
+                HStack(spacing: 4) {
+                    Image(systemName: isSandbox ? "lock.shield.fill" : "clock.badge.questionmark")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(PulsePalette.warn)
+                    Text("\(unverifiedTitle) · \(partitioned.unverifiedFiles.count)")
+                        .font(NotchTypography.rowSecondaryStrong)
+                        .monospacedDigit()
+                        .foregroundStyle(PulsePalette.warn)
+                    Spacer(minLength: 0)
+                }
+                .padding(.top, 2)
+
+                ForEach(visibleUnverifiedFiles) { change in
+                    let fileFindings = findings(for: change, in: partitioned)
+                    VStack(alignment: .leading, spacing: 3) {
+                        codeChangeRow(change, findings: fileFindings, showRiskTags: false)
+                        if canInspectDiff && activeDiffPath == change.path {
+                            inlineDiffPanel(for: change, findings: fileFindings)
+                        }
+                    }
+                }
+
+                if partitioned.unverifiedFiles.count > Self.maxCodeChangeRows {
+                    Text("另有 \(partitioned.unverifiedFiles.count - Self.maxCodeChangeRows) 个待验证文件未展开")
+                        .font(NotchTypography.rowSecondaryRegular)
+                        .foregroundStyle(PulsePalette.metaText)
+                }
             }
 
             if !partitioned.routineFiles.isEmpty {
@@ -663,14 +828,14 @@ struct WaveCodeChangesSection: View {
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: routineBucketExpanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 6.5, weight: .bold))
+                            .font(.system(size: 8, weight: .bold))
                         Text(routineLabel)
-                            .font(.system(size: 8, weight: .medium))
+                            .font(NotchTypography.rowSecondary)
                             .lineLimit(1)
                             .truncationMode(.tail)
                         Spacer(minLength: 0)
                     }
-                    .foregroundStyle(PulsePalette.tertiaryText)
+                    .foregroundStyle(PulsePalette.metaText)
                     .padding(.top, 2)
                     .contentShape(Rectangle())
                 }
@@ -679,7 +844,7 @@ struct WaveCodeChangesSection: View {
                 if routineBucketExpanded {
                     let visibleRoutineFiles = Array(partitioned.routineFiles.prefix(Self.maxCodeChangeRows))
                     ForEach(visibleRoutineFiles) { change in
-                        VStack(alignment: .leading, spacing: 4) {
+                        VStack(alignment: .leading, spacing: 3) {
                             codeChangeRow(change)
                             if canInspectDiff && activeDiffPath == change.path {
                                 inlineDiffPanel(for: change)
@@ -688,8 +853,8 @@ struct WaveCodeChangesSection: View {
                     }
                     if partitioned.routineFiles.count > Self.maxCodeChangeRows {
                         Text("另有 \(partitioned.routineFiles.count - Self.maxCodeChangeRows) 个常规文件未展开")
-                            .font(.system(size: 8))
-                            .foregroundStyle(PulsePalette.tertiaryText)
+                            .font(NotchTypography.rowSecondaryRegular)
+                            .foregroundStyle(PulsePalette.metaText)
                     }
                 }
             }
@@ -703,14 +868,15 @@ struct WaveCodeChangesSection: View {
                 showAll = true
             }
         } label: {
-            HStack(spacing: 3) {
+            HStack(spacing: 4) {
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 6.5, weight: .bold))
+                    .font(.system(size: 8, weight: .bold))
                 Text("展开其余 \(remaining) 个文件")
-                    .font(.system(size: 8, weight: .medium))
+                    .font(NotchTypography.rowSecondary)
                 Spacer(minLength: 0)
             }
-            .foregroundStyle(PulsePalette.tertiaryText)
+            .foregroundStyle(PulsePalette.metaText)
+            .padding(.top, 2)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -736,12 +902,16 @@ struct WaveCodeChangesSection: View {
         }.joined(separator: "\n")
     }
 
-    private func codeChangeRow(_ change: FileChangeSummary, findings: [SilentRiskFinding] = []) -> some View {
+    private func codeChangeRow(
+        _ change: FileChangeSummary,
+        findings: [SilentRiskFinding] = [],
+        showRiskTags: Bool = true
+    ) -> some View {
         let isRowExpanded = canInspectDiff && activeDiffPath == change.path
         let safeURL = existingFileURL(for: change.path)
         let isHovered = hoveredPath == change.path
         let showOpenButton = safeURL != nil && (isHovered || isRowExpanded)
-        let riskTags = compactRiskTags(for: findings)
+        let riskTags = showRiskTags ? compactRiskTags(for: findings) : []
 
         return HStack(alignment: .center, spacing: 5) {
             Button {
@@ -751,16 +921,16 @@ struct WaveCodeChangesSection: View {
                     setActiveDiffPath(nextPath)
                 }
             } label: {
-                HStack(alignment: .center, spacing: 5) {
+                HStack(alignment: .center, spacing: 6) {
                     if canInspectDiff {
                         Image(systemName: isRowExpanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 6.5, weight: .bold))
+                            .font(.system(size: 8, weight: .bold))
                             .foregroundStyle(isRowExpanded ? PulsePalette.sky : PulsePalette.tertiaryText)
-                            .frame(width: 8, alignment: .center)
+                            .frame(width: 10, alignment: .center)
                     }
 
                     Text(fileName(change.path))
-                        .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                        .font(NotchTypography.rowPrimaryMono)
                         .foregroundStyle(isRowExpanded ? PulsePalette.primaryText : PulsePalette.bodyText)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -768,21 +938,23 @@ struct WaveCodeChangesSection: View {
                     // 纯符号改名 / 空改动时后端会下发 0/0：绝不渲染「+0 -0」这种假零。
                     if let added = LineDeltaText.added(change.addedLines) {
                         Text(added)
-                            .font(.system(size: 8, weight: .semibold, design: .monospaced))
+                            .font(NotchTypography.rowSecondaryMonoStrong)
+                            .monospacedDigit()
                             .foregroundStyle(PulsePalette.emerald)
                     }
                     if let removed = LineDeltaText.removed(change.removedLines) {
                         Text(removed)
-                            .font(.system(size: 8, weight: .semibold, design: .monospaced))
+                            .font(NotchTypography.rowSecondaryMonoStrong)
+                            .monospacedDigit()
                             .foregroundStyle(PulsePalette.coral)
                     }
                     ForEach(riskTags) { tag in
                         let tagTint = tag.isHigh ? PulsePalette.coral : PulsePalette.warn
                         Text(tag.label)
-                            .font(.system(size: 7.5, weight: .semibold))
+                            .font(NotchTypography.microBadge)
                             .foregroundStyle(tagTint)
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
                             .background(
                                 Capsule(style: .continuous)
                                     .fill(tagTint.opacity(0.14))
@@ -791,7 +963,7 @@ struct WaveCodeChangesSection: View {
                     }
                     if !change.symbols.isEmpty {
                         Text(change.symbols.prefix(4).joined(separator: ", "))
-                            .font(.system(size: 8))
+                            .font(NotchTypography.rowSecondaryMono)
                             .foregroundStyle(PulsePalette.metaText)
                             .lineLimit(1)
                             .truncationMode(.tail)
@@ -808,9 +980,9 @@ struct WaveCodeChangesSection: View {
                     openFile(url)
                 } label: {
                     Image(systemName: "arrow.up.forward.square")
-                        .font(.system(size: 9.5, weight: .medium))
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(isHovered ? PulsePalette.primaryText : PulsePalette.secondaryText)
-                        .frame(width: 18, height: 18)
+                        .frame(width: 20, height: 20)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -849,7 +1021,7 @@ struct WaveCodeChangesSection: View {
 
             if isLoading {
                 Text("正在读取 Git Diff…")
-                    .font(.system(size: 9.5, weight: .medium))
+                    .font(NotchTypography.rowSecondary)
                     .foregroundStyle(PulsePalette.secondaryText)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 7)
@@ -874,7 +1046,7 @@ struct WaveCodeChangesSection: View {
                     .padding(.bottom, 3)
                 } else {
                     Text(preview.emptyReason ?? "暂无未提交的 Git 差异")
-                        .font(.system(size: 9.5))
+                        .font(NotchTypography.rowSecondaryRegular)
                         .foregroundStyle(PulsePalette.secondaryText)
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
@@ -902,21 +1074,24 @@ struct WaveCodeChangesSection: View {
         return VStack(alignment: .leading, spacing: 3) {
             ForEach(findings) { finding in
                 let rowTint = finding.isHigh ? PulsePalette.coral : PulsePalette.warn
+                let iconName = finding.isUnverifiedOnlyCode
+                    ? (finding.label == "沙箱待重跑" ? "lock.shield.fill" : "clock.badge.questionmark")
+                    : "exclamationmark.triangle.fill"
                 HStack(alignment: .top, spacing: 4) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 7.5, weight: .bold))
+                    Image(systemName: iconName)
+                        .font(.system(size: 8, weight: .bold))
                         .foregroundStyle(rowTint)
-                        .padding(.top, 1.5)
+                        .padding(.top, 2)
 
                     HStack(alignment: .firstTextBaseline, spacing: 4) {
                         Text("\(finding.label) · \(finding.detail)")
-                            .font(.system(size: 8.5, weight: .medium))
-                            .foregroundStyle(PulsePalette.primaryText)
+                            .font(NotchTypography.rowSecondary)
+                            .foregroundStyle(PulsePalette.bodyText)
                             .fixedSize(horizontal: false, vertical: true)
 
                         if let line = finding.line, line > 0 {
                             Text("L\(line)")
-                                .font(.system(size: 8, weight: .semibold, design: .monospaced))
+                                .font(NotchTypography.microBadgeMonoStrong)
                                 .foregroundStyle(rowTint)
                                 .fixedSize()
                         }
@@ -943,34 +1118,36 @@ struct WaveCodeChangesSection: View {
     ) -> some View {
         HStack(alignment: .center, spacing: 6) {
             Text(preview.relativePath.isEmpty ? fileName(changePath) : preview.relativePath)
-                .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                .font(NotchTypography.microBadgeMono)
                 .foregroundStyle(PulsePalette.secondaryText)
                 .lineLimit(1)
                 .truncationMode(.middle)
 
             if preview.isUntracked {
                 Text("新文件")
-                    .font(.system(size: 8, weight: .semibold))
+                    .font(NotchTypography.microBadge)
                     .foregroundStyle(PulsePalette.emerald)
                     .fixedSize()
             }
 
             if let added = LineDeltaText.added(preview.addedCount) {
                 Text(added)
-                    .font(.system(size: 8, weight: .semibold, design: .monospaced))
+                    .font(NotchTypography.microBadgeMonoStrong)
+                    .monospacedDigit()
                     .foregroundStyle(PulsePalette.emerald)
                     .fixedSize()
             }
             if let removed = LineDeltaText.removed(preview.removedCount) {
                 Text(removed)
-                    .font(.system(size: 8, weight: .semibold, design: .monospaced))
+                    .font(NotchTypography.microBadgeMonoStrong)
+                    .monospacedDigit()
                     .foregroundStyle(PulsePalette.coral)
                     .fixedSize()
             }
 
             if preview.isTruncated {
                 Text("· 仅前 \(Self.maxDiffLines) 行")
-                    .font(.system(size: 8, weight: .regular))
+                    .font(NotchTypography.microBadgeMedium)
                     .foregroundStyle(PulsePalette.metaText)
                     .fixedSize()
             }
@@ -981,7 +1158,7 @@ struct WaveCodeChangesSection: View {
                 refreshDiff(for: changePath)
             } label: {
                 Text("刷新")
-                    .font(.system(size: 8.5, weight: .medium))
+                    .font(NotchTypography.microBadgeMedium)
                     .foregroundStyle(PulsePalette.metaText)
             }
             .buttonStyle(.plain)
@@ -1009,7 +1186,7 @@ struct WaveCodeChangesSection: View {
         }()
 
         return Text(line.text)
-            .font(.system(size: 9.5, design: .monospaced))
+            .font(NotchTypography.rowSecondaryMono)
             .foregroundStyle(textColor)
             .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 8)
@@ -1019,12 +1196,11 @@ struct WaveCodeChangesSection: View {
     }
 
     private func existingFileURL(for path: String) -> URL? {
-        guard canInspectDiff,
-              let safe = FileDiffReader.resolveSafeFileURL(cwd: trimmedCwd, filePath: path),
-              FileManager.default.fileExists(atPath: safe.url.path) else {
+        guard let target = FileDiffReader.resolveInspectableFileURL(cwd: trimmedCwd, filePath: path),
+              FileManager.default.fileExists(atPath: target.url.path) else {
             return nil
         }
-        return safe.url
+        return target.url
     }
 
     private func openFile(_ url: URL) {
@@ -1094,6 +1270,73 @@ struct WaveSubtasksSection: View {
         return worker.verifyFailCount > 0 && worker.verifyPassCount == 0
     }
 
+    /// 过滤并抵消已由真实 `WaveWorkerSummary` 表达的内置 subagent，
+    /// 同时跳过兼容旧 daemon 缓冲期残余的孤立裸 UUID 状态轮询行。
+    static func filteredSubagents(
+        _ subagents: [SubagentActivity],
+        against workers: [WaveWorkerSummary]
+    ) -> [SubagentActivity] {
+        guard !subagents.isEmpty else { return [] }
+
+        let genericNames: Set<String> = ["并行子任务", "子任务"]
+        let normalizedWorkers = workers.map { worker in
+            (
+                sessionId: worker.sessionId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                roleTitle: worker.roleTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            )
+        }
+        var consumedWorkers = [Bool](repeating: false, count: normalizedWorkers.count)
+
+        var result: [SubagentActivity] = []
+        result.reserveCapacity(subagents.count)
+
+        for activity in subagents {
+            let trimmedName = activity.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedSnippet = activity.taskSnippet.trimmingCharacters(in: .whitespacesAndNewlines)
+            if isBareUUID(trimmedName),
+               trimmedSnippet.isEmpty || trimmedSnippet.lowercased() == trimmedName.lowercased() {
+                continue
+            }
+
+            if !normalizedWorkers.isEmpty {
+                let normalizedId = activity.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if let matchedIndex = normalizedWorkers.indices.first(where: { index in
+                    !consumedWorkers[index] && subagentId(normalizedId, matchesWorkerSessionId: normalizedWorkers[index].sessionId)
+                }) {
+                    consumedWorkers[matchedIndex] = true
+                    continue
+                }
+
+                let normalizedName = trimmedName.lowercased()
+                if !normalizedName.isEmpty,
+                   !genericNames.contains(normalizedName),
+                   let matchedIndex = normalizedWorkers.indices.first(where: { index in
+                       !consumedWorkers[index] && normalizedWorkers[index].roleTitle == normalizedName
+                   }) {
+                    consumedWorkers[matchedIndex] = true
+                    continue
+                }
+            }
+
+            result.append(activity)
+        }
+
+        return result
+    }
+
+    private static func isBareUUID(_ text: String) -> Bool {
+        guard text.count == 36 else { return false }
+        return UUID(uuidString: text) != nil
+    }
+
+    private static func subagentId(_ activityId: String, matchesWorkerSessionId workerSessionId: String) -> Bool {
+        guard !activityId.isEmpty, !workerSessionId.isEmpty else { return false }
+        if activityId == workerSessionId { return true }
+        if activityId.count >= 8, workerSessionId.hasPrefix(activityId) { return true }
+        if workerSessionId.count >= 8, activityId.hasPrefix(workerSessionId) { return true }
+        return false
+    }
+
     /// 统一承载：并行波次的 worker（AGY 派出的 hc Pi workers）+ 会话内置 subagent。
     private var subtaskRows: [SubtaskRow] {
         var rows: [SubtaskRow] = []
@@ -1122,7 +1365,7 @@ struct WaveSubtasksSection: View {
             )
         }
 
-        for activity in wave.subagents ?? [] {
+        for activity in Self.filteredSubagents(wave.subagents ?? [], against: workers) {
             rows.append(
                 SubtaskRow(
                     id: "subagent-\(activity.id)",
@@ -1211,18 +1454,19 @@ struct WaveSubtasksSection: View {
                         overrideExpanded = !isExpanded
                     }
                 } label: {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 5) {
                         Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 6.5, weight: .bold))
+                            .font(.system(size: 8, weight: .bold))
                         Text(subtasksToggleLabel(rows))
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(NotchTypography.sectionHeader)
+                            .tracking(0.2)
                         if stalledSubtaskCount > 0 {
                             Text("● \(stalledSubtaskCount) 个疑似卡住")
-                                .font(.system(size: 8.5, weight: .semibold))
+                                .font(NotchTypography.rowSecondaryStrong)
                                 .foregroundStyle(PulsePalette.coral)
                         } else if runningSubtaskCount > 0 {
                             Text("\(runningSubtaskCount) 个运行中")
-                                .font(.system(size: 8.5, weight: .medium))
+                                .font(NotchTypography.rowSecondary)
                                 .foregroundStyle(PulsePalette.secondaryText)
                         }
                         Spacer(minLength: 0)
@@ -1265,8 +1509,8 @@ struct WaveSubtasksSection: View {
 
         return HStack(spacing: 8) {
             Text(row.title)
-                .font(.system(size: 9.5, weight: .semibold))
-                .foregroundStyle(PulsePalette.primaryText)
+                .font(NotchTypography.rowPrimary)
+                .foregroundStyle(PulsePalette.bodyText)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1274,7 +1518,7 @@ struct WaveSubtasksSection: View {
             HStack(spacing: 5) {
                 if row.isConflicting {
                     Text("撞车")
-                        .font(.system(size: 8, weight: .bold))
+                        .font(NotchTypography.microBadgeBold)
                         .foregroundStyle(PulsePalette.coral)
                         .padding(.horizontal, 4.5)
                         .padding(.vertical, 1)
@@ -1292,15 +1536,15 @@ struct WaveSubtasksSection: View {
                 HStack(spacing: 3) {
                     if row.isStalled {
                         Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 7, weight: .bold))
+                            .font(.system(size: 8, weight: .bold))
                     } else if row.isRunning {
-                        StatusDot(color: PulsePalette.sky, size: 4.5, glowing: true)
+                        StatusDot(color: PulsePalette.sky, size: 5, glowing: true)
                     } else if row.isAborted {
                         Image(systemName: "stop.circle")
-                            .font(.system(size: 7, weight: .semibold))
+                            .font(.system(size: 8, weight: .semibold))
                     } else {
                         Image(systemName: row.isFailed ? "xmark.circle.fill" : "checkmark")
-                            .font(.system(size: 7, weight: row.isFailed ? .bold : .semibold))
+                            .font(.system(size: 8, weight: row.isFailed ? .bold : .semibold))
                     }
                     Text(
                         row.isStalled
@@ -1309,7 +1553,7 @@ struct WaveSubtasksSection: View {
                                 ? "运行中"
                                 : (row.isAborted ? "已中断" : (row.isFailed ? "失败" : "完成")))
                     )
-                    .font(.system(size: 8.5, weight: .semibold))
+                    .font(NotchTypography.microBadge)
                 }
                 .foregroundStyle(
                     row.isStalled
@@ -1317,8 +1561,8 @@ struct WaveSubtasksSection: View {
                         : (row.isRunning
                             ? PulsePalette.sky
                             : (row.isAborted
-                                ? Color.white.opacity(0.45)
-                                : (row.isFailed ? PulsePalette.coral : Color.white.opacity(0.45))))
+                                ? PulsePalette.metaText
+                                : (row.isFailed ? PulsePalette.coral : PulsePalette.metaText)))
                 )
                 .fixedSize()
             }
@@ -1354,22 +1598,23 @@ struct WaveConclusionSection: View {
                     : candidate
             }
             if change != nil || tradeoff != nil {
-                VStack(alignment: .leading, spacing: 3) {
+                let styles = narrativeLensStyles
+                VStack(alignment: .leading, spacing: 4) {
                     if let change {
-                        LabeledLine(
-                            icon: "wrench.and.screwdriver.fill",
-                            label: "实质改动",
+                        conclusionNarrativeLine(
+                            icon: styles.primary.icon,
+                            label: styles.primary.label,
                             text: change,
-                            tint: PulsePalette.sky,
+                            tint: styles.primary.tint,
                             lineLimit: 2
                         )
                     }
                     if let tradeoff {
-                        LabeledLine(
-                            icon: "arrow.triangle.branch",
-                            label: "关键取舍",
+                        conclusionNarrativeLine(
+                            icon: styles.secondary.icon,
+                            label: styles.secondary.label,
                             text: tradeoff,
-                            tint: PulsePalette.violet,
+                            tint: styles.secondary.tint,
                             lineLimit: 2
                         )
                     }
@@ -1390,15 +1635,71 @@ struct WaveConclusionSection: View {
         }
     }
 
+    private var narrativeLensStyles: (
+        primary: (icon: String, label: String, tint: Color),
+        secondary: (icon: String, label: String, tint: Color)
+    ) {
+        let isIncident = wave.health == .alert
+            || wave.evidenceLevel == .failingLoop
+            || (wave.verifyFailCount > 0 && wave.verifyPassCount == 0)
+        if isIncident {
+            return (
+                primary: ("exclamationmark.triangle.fill", "异常归因", PulsePalette.coral),
+                secondary: ("wrench.and.screwdriver.fill", "救场建议", PulsePalette.amber)
+            )
+        }
+        if wave.isRunning {
+            return (
+                primary: ("scope", "当前态势", PulsePalette.sky),
+                secondary: ("arrow.triangle.branch", "关注点", PulsePalette.violet)
+            )
+        }
+        return (
+            primary: ("checkmark.seal.fill", "验收结论", PulsePalette.emerald),
+            secondary: ("eye.fill", "重点复核", PulsePalette.violet)
+        )
+    }
+
+    private func conclusionNarrativeLine(
+        icon: String,
+        label: String,
+        text: String,
+        tint: Color,
+        lineLimit: Int? = 2
+    ) -> some View {
+        HStack(alignment: .top, spacing: 5) {
+            Image(systemName: icon)
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(tint.opacity(0.84))
+                .frame(width: 11, alignment: .center)
+                .padding(.top, 2.5)
+            Text(label)
+                .font(NotchTypography.rowSecondaryStrong)
+                .foregroundStyle(tint.opacity(0.84))
+                .padding(.top, 1.5)
+                .fixedSize()
+            Text(text)
+                .font(NotchTypography.rowPrimary)
+                .foregroundStyle(PulsePalette.bodyText)
+                .lineSpacing(2)
+                .lineLimit(lineLimit)
+                .truncationMode(.tail)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private func deliveryLine(_ text: String) -> some View {
         HStack(alignment: .top, spacing: 5) {
             Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 8.5, weight: .bold))
+                .font(.system(size: 9, weight: .bold))
                 .foregroundStyle(PulsePalette.emerald)
-                .padding(.top, 1.5)
+                .padding(.top, 2.5)
             Text(text)
-                .font(.system(size: 10))
+                .font(NotchTypography.rowPrimary)
                 .foregroundStyle(PulsePalette.bodyText)
+                .lineSpacing(2)
                 .lineLimit(2)
                 .truncationMode(.tail)
                 .fixedSize(horizontal: false, vertical: true)

@@ -273,6 +273,31 @@ describe('ManagedArtifacts IPC, SourceRegistry, LiveDaemon & CLI', () => {
     expect(dshBefore?.harnessPackInstalled).toBe(false);
     expect(dshBefore?.harnessPackPath).toBe('~/.dsh/AGENTS.md');
 
+    // antigravity 状态包含完整 harnessPack 元信息
+    const agyBefore = registry.getStatuses().find((s) => s.id === 'antigravity');
+    expect(agyBefore?.harnessPackSupported).toBe(true);
+    expect(agyBefore?.harnessPackInstalled).toBe(false);
+    expect(agyBefore?.harnessPackPath).toBe('~/.gemini/config/AGENTS.md');
+
+    const agyAgentsPath = path.join(home, '.gemini', 'config', 'AGENTS.md');
+    const agyUserPrelude = '# AGY Custom Rules\n\n- Keep diffs clean.\n';
+    await mkdir(path.dirname(agyAgentsPath), { recursive: true });
+    await writeFile(agyAgentsPath, agyUserPrelude, 'utf8');
+
+    const agyInstallRes = await registry.applyControl({
+      sourceId: 'antigravity',
+      op: 'set_harness_playbook',
+      playbookId: 'checklist-anchoring',
+      enabled: true,
+    });
+    expect(agyInstallRes.ok).toBe(true);
+    expect(registry.getStatuses().find((s) => s.id === 'antigravity')?.harnessPackInstalled).toBe(
+      true,
+    );
+    expect(registry.getInstalledHarnessPlaybooks('antigravity')).toEqual(['checklist-anchoring']);
+    expect(await readFile(agyAgentsPath, 'utf8')).toContain('`update_steps`');
+    expect(mutatedCount).toBe(1);
+
     const dshInstallRes = await registry.applyControl({
       sourceId: 'dsh',
       op: 'set_harness_playbook',
@@ -283,7 +308,7 @@ describe('ManagedArtifacts IPC, SourceRegistry, LiveDaemon & CLI', () => {
     expect(existsSync(path.join(dshRoot, 'AGENTS.md'))).toBe(true);
     expect(registry.getStatuses().find((s) => s.id === 'dsh')?.harnessPackInstalled).toBe(true);
     expect(registry.getInstalledHarnessPlaybooks('dsh')).toEqual(['checklist-anchoring']);
-    expect(mutatedCount).toBe(1);
+    expect(mutatedCount).toBe(2);
 
     // 安装 Codex Hook 前 config.toml 未启用 [features] hooks = true
     const codexInstallRes = await registry.applyControl({
@@ -291,7 +316,7 @@ describe('ManagedArtifacts IPC, SourceRegistry, LiveDaemon & CLI', () => {
       op: 'install_hook',
     });
     expect(codexInstallRes.ok).toBe(true);
-    expect(mutatedCount).toBe(2);
+    expect(mutatedCount).toBe(3);
     expect(recordedEntries).toHaveLength(1);
     expect(recordedEntries[0]?.id).toBe('hook:codex');
     expect(recordedEntries[0]?.preExistingState).toEqual({
@@ -310,7 +335,21 @@ describe('ManagedArtifacts IPC, SourceRegistry, LiveDaemon & CLI', () => {
     await mkdir(codexRoot, { recursive: true });
     await mkdir(launchAgentsDir, { recursive: true });
 
-    // 1. 种子数据：旧版 Claude 围栏 + 项目仓库中历史 ## SmartFlow 沉淀规范 + 沙盒 LaunchAgent plist
+    // 1. 种子数据：Antigravity v2 围栏 + 旧版 Claude 围栏 + 项目仓库中历史 ## SmartFlow 沉淀规范 + 沙盒 LaunchAgent plist
+    await mkdir(path.join(home, '.gemini', 'config'), { recursive: true });
+    await writeFile(
+      path.join(home, '.gemini', 'config', 'AGENTS.md'),
+      [
+        '# Antigravity Rules',
+        '',
+        '<!-- vigil-managed:start v=2 playbooks=checklist-anchoring -->',
+        '## Vigil 效率约定',
+        '- **阶段清单**：测试',
+        '<!-- vigil-managed:end -->',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
     await writeFile(
       path.join(claudeRoot, 'CLAUDE.md'),
       [
@@ -453,6 +492,7 @@ describe('ManagedArtifacts IPC, SourceRegistry, LiveDaemon & CLI', () => {
           ),
       'managed_artifacts_update with legacy_rule',
     );
+    expect(initialUpdate.snapshot.items.some((i) => i.id === 'fence:antigravity' && i.status === 'active')).toBe(true);
     expect(initialUpdate.snapshot.items.some((i) => i.id === 'fence:claude-code' && i.status === 'legacy')).toBe(true);
     expect(initialUpdate.snapshot.items.some((i) => i.id === 'hook:codex')).toBe(true);
     expect(initialUpdate.snapshot.items.some((i) => i.id === 'launch-agent:daemon')).toBe(true);
@@ -529,6 +569,13 @@ describe('ManagedArtifacts IPC, SourceRegistry, LiveDaemon & CLI', () => {
     const claudeMdAfterUninstall = await readFile(path.join(claudeRoot, 'CLAUDE.md'), 'utf8');
     expect(claudeMdAfterUninstall).toContain('# User Rules');
     expect(claudeMdAfterUninstall).not.toContain('vigil-managed:start');
+
+    const agyAgentsAfterUninstall = await readFile(
+      path.join(home, '.gemini', 'config', 'AGENTS.md'),
+      'utf8',
+    );
+    expect(agyAgentsAfterUninstall).toContain('# Antigravity Rules');
+    expect(agyAgentsAfterUninstall).not.toContain('vigil-managed:start');
 
     expect(existsSync(plistPath)).toBe(false);
     const skillLinkExists = await lstat(path.join(claudeRoot, 'skills', 'vigil-handbook'))

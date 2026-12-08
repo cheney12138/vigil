@@ -8,6 +8,7 @@ export const POLICY_SCHEMA_VERSION = 1 as const;
 export type CommandGuardAction = 'deny' | 'confirm';
 export type PolicySeverity = 'red' | 'amber';
 export type PolicyRuleSource = 'manual' | 'smartflow';
+export type PolicyRuleOriginScope = 'global' | 'private_project' | 'repo';
 
 export interface CommandGuardRule {
   readonly id: string;
@@ -20,6 +21,7 @@ export interface CommandGuardRule {
   readonly enabled?: boolean;
   readonly assetId?: string;
   readonly source?: PolicyRuleSource;
+  readonly originScope?: PolicyRuleOriginScope;
 }
 
 export interface CodeRedlineRule {

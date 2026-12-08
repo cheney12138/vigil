@@ -448,6 +448,7 @@ export function reconcileWaveWithGitTruth(
           uncoveredStacks,
           uncoveredFiles,
           true,
+          verifiedStacks,
         );
       } else {
         const updatedSummary = /^改 \d+ 文件/u.test(nextReceipt.summary)
@@ -492,7 +493,11 @@ export function reconcileWaveWithGitTruth(
   };
 
   if (!updatedWave.isRunning) {
-    const handoffSummary = buildWaveHandoffSummary(updatedWave);
+    const trimmedCwd = workspaceCwd.trim();
+    const handoffSummary = buildWaveHandoffSummary(
+      updatedWave,
+      trimmedCwd.length > 0 ? { workspaceCwd: trimmedCwd } : undefined,
+    );
     if (handoffSummary !== undefined) {
       return { ...updatedWave, handoffSummary };
     }

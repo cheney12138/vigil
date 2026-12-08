@@ -210,6 +210,7 @@ final class ReadmeScreenshotGeneratorTests: XCTestCase {
         try generateNotchQaAndHygiene()
         try generateSettingsRulesWorkbench()
         try generateSettingsCostAudit()
+        try generateSettingsExperienceAssets()
     }
 
     // MARK: - 1. notch-approval-hero.png
@@ -1135,6 +1136,146 @@ final class ReadmeScreenshotGeneratorTests: XCTestCase {
             view,
             size: CGSize(width: 940 + 40, height: 865 + 40),
             to: outputURL(filename: "settings-cost-audit.png")
+        )
+    }
+
+    // MARK: - 5. settings-experience-assets.png
+
+    private func generateSettingsExperienceAssets() throws {
+        let (suiteName, defaults) = makeIsolatedDefaults()
+        let store = makeConnectedStore(defaults: defaults)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let nowMs = Date().timeIntervalSince1970 * 1000.0
+
+        let cand1DraftJson = """
+        {
+          "kind": "commandGuard",
+          "rule": {
+            "id": "guard-non-master-merge",
+            "action": "confirm",
+            "pattern": "\\\\bgit\\\\s+push\\\\b[^\\\\n]*\\\\s+(?!master:)[^\\\\s:]+:(?:origin/)?(?:master|main)\\\\b",
+            "reason": "来自灵动岛 3 次实时拦截纠偏 · 命中 feature/checkout-v2、dev 等分支"
+          },
+          "examples": {
+            "blocked": "git push origin feature/checkout-v2:master",
+            "allowed": "git push origin feature/checkout-v2"
+          }
+        }
+        """
+
+        let cand1 = AssetCandidate(
+            id: "cand-live-merge-guard",
+            fingerprint: "fp-live-merge-guard",
+            source: .liveCorrection,
+            tier: .repoRule,
+            exportKind: .l3Hook,
+            scope: "project",
+            projectName: "payments-api",
+            projectCwd: "/Users/dev/payments-api",
+            categoryLabel: "命令拦截门禁",
+            title: "禁止非 master 分支直接合入主干",
+            draftContent: cand1DraftJson,
+            targetPath: "/Users/dev/payments-api/.agentpulse/rules.json",
+            displayTargetPath: ".agentpulse/rules.json",
+            writeMode: .create,
+            previewDiff: "",
+            canWrite: true,
+            hitCount: 3,
+            distinctSessionCount: 2,
+            totalFollowupTokens: 4_200,
+            confidence: 0.94,
+            latestAt: nowMs - 600_000,
+            evidences: [
+                AssetEvidenceSnippet(
+                    id: "ev-1",
+                    timestamp: nowMs - 1_800_000,
+                    quote: "来自灵动岛 3 次实时拦截纠偏 · 命中 feature/checkout-v2、dev 等分支，合入 master 前必须经人工审批放行"
+                ),
+            ]
+        )
+
+        let cand2 = AssetCandidate(
+            id: "cand-skill-macos-signing",
+            fingerprint: "fp-skill-macos-signing",
+            source: .minedSignal,
+            tier: .globalStage,
+            exportKind: .l2Skill,
+            scope: "global",
+            projectName: "全局通用",
+            categoryLabel: "可执行脚本",
+            title: "macOS 签名锚定固定证书（防 TCC 权限反复重置）",
+            draftContent: "#!/usr/bin/env bash\n# 跨 4 次会话重复排查总结 · 避免 ad-hoc 导致辅助功能失效\nmcak dev --verify-no-cdhash",
+            targetPath: "~/.agents/skills/macos-signing/SKILL.md",
+            displayTargetPath: ".agents/skills/macos-signing/SKILL.md",
+            writeMode: .create,
+            previewDiff: "跨 4 次会话重复排查总结 · 避免 ad-hoc 导致辅助功能失效",
+            canWrite: true,
+            hitCount: 4,
+            distinctSessionCount: 4,
+            totalFollowupTokens: 9_600,
+            confidence: 0.91,
+            latestAt: nowMs - 3_600_000,
+            evidences: [
+                AssetEvidenceSnippet(
+                    id: "ev-2",
+                    timestamp: nowMs - 3_600_000,
+                    quote: "跨 4 次会话重复排查总结 · 避免 ad-hoc 导致辅助功能失效"
+                ),
+            ]
+        )
+
+        let cand3 = AssetCandidate(
+            id: "cand-rule-node-sqlite",
+            fingerprint: "fp-rule-node-sqlite",
+            source: .verdictCluster,
+            tier: .globalStage,
+            exportKind: .l1Rule,
+            scope: "project",
+            projectName: "infra-k8s",
+            projectCwd: "/Users/dev/infra-k8s",
+            categoryLabel: "团队规范",
+            title: "Node 22.5+ 内置 node:sqlite 零 C++ 依赖规范",
+            draftContent: "- 3 个仓库高频复用约束 · 写入 AGENTS.md / CLAUDE.md 后全 Agent 自动遵循（优先使用内置 node:sqlite）",
+            targetPath: "/Users/dev/infra-k8s/AGENTS.md",
+            displayTargetPath: "AGENTS.md",
+            writeMode: .append,
+            previewDiff: "+ - 3 个仓库高频复用约束 · 写入 AGENTS.md / CLAUDE.md 后全 Agent 自动遵循",
+            canWrite: true,
+            hitCount: 3,
+            distinctSessionCount: 3,
+            totalFollowupTokens: 6_100,
+            confidence: 0.88,
+            latestAt: nowMs - 7_200_000,
+            evidences: [
+                AssetEvidenceSnippet(
+                    id: "ev-3",
+                    timestamp: nowMs - 7_200_000,
+                    quote: "3 个仓库高频复用约束 · 写入 AGENTS.md / CLAUDE.md 后全 Agent 自动遵循"
+                ),
+            ]
+        )
+
+        store.applyAssetCandidatesUpdate([cand1, cand2, cand3])
+
+        let navigation = SettingsNavigationModel(
+            initialTab: .assets,
+            initialWorkshopSubtab: .experience
+        )
+
+        let view = settingsPresentationStage(width: 940, height: 860) {
+            SettingsView(
+                store: store,
+                accessibilityMonitor: AccessibilityTrustMonitor(),
+                loginItemModel: LoginItemStatusModel(),
+                navigation: navigation
+            )
+        }
+
+        try renderToPng(
+            view,
+            size: CGSize(width: 940 + 40, height: 860 + 40),
+            to: outputURL(filename: "settings-experience-assets.png")
         )
     }
 }

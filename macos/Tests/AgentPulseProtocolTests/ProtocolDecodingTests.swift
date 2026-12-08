@@ -1,6 +1,6 @@
 import XCTest
 
-import AgentPulseNotch
+@testable import AgentPulseNotch
 
 // ============================================================================
 // High-ROI wire-protocol tests.
@@ -761,7 +761,41 @@ final class ProtocolDecodingTests: XCTestCase {
             let turn = try JSONDecoder().decode(TurnProjection.self, from: Data(turnJson.utf8))
             XCTAssertEqual(turn.deliveryReceipt, receipt)
             XCTAssertNil(turn.activeGuardrail)
+            XCTAssertNil(receipt.sandboxBlocked)
+            XCTAssertNil(receipt.sandboxBlockedCommand)
+            XCTAssertFalse(receipt.isSandboxBlocked)
         }
+    }
+
+    func testDecodesDeliveryReceiptSandboxBlockedFieldsAndDefaultsNil() throws {
+        let sandboxBlockedJson = """
+        {
+          "verdict": "unverified_mutation",
+          "summary": "改 2 文件 · 沙箱阻断测试",
+          "mutatedSourceFiles": 2,
+          "followUpPrompt": "请在沙箱外重跑 npx vitest run",
+          "sandboxBlocked": true,
+          "sandboxBlockedCommand": "npx vitest run"
+        }
+        """
+        let blocked = try JSONDecoder().decode(DeliveryReceipt.self, from: Data(sandboxBlockedJson.utf8))
+        XCTAssertEqual(blocked.sandboxBlocked, true)
+        XCTAssertEqual(blocked.sandboxBlockedCommand, "npx vitest run")
+        XCTAssertTrue(blocked.isUnverifiedMutation)
+        XCTAssertTrue(blocked.isSandboxBlocked)
+        XCTAssertFalse(blocked.isFailingExit)
+
+        let legacyJson = """
+        {
+          "verdict": "unverified_mutation",
+          "summary": "改 1 文件 · 未跑测试",
+          "mutatedSourceFiles": 1
+        }
+        """
+        let legacy = try JSONDecoder().decode(DeliveryReceipt.self, from: Data(legacyJson.utf8))
+        XCTAssertNil(legacy.sandboxBlocked)
+        XCTAssertNil(legacy.sandboxBlockedCommand)
+        XCTAssertFalse(legacy.isSandboxBlocked)
     }
 
     func testDecodesActiveGuardrailRedAndAmberOnTurnAndWave() throws {
@@ -2770,6 +2804,45 @@ final class ProtocolDecodingTests: XCTestCase {
         XCTAssertNil(minimalRow.verifiedPassRate)
     }
 
+    func testDecodesHarnessPlaybookAgentAbBeforeComplianceRateWithTolerantNilFallback() throws {
+        let withRateJson = """
+        {
+          "sourceId": "antigravity",
+          "enabled": true,
+          "targetPath": "~/.gemini/GEMINI.md",
+          "rulePreview": "规则正文",
+          "abStatus": "evaluated",
+          "abVerdict": "effective",
+          "abBeforeComplianceRate": 0.15,
+          "abComplianceRate": 0.85
+        }
+        """
+        let decodedWithRate = try JSONDecoder().decode(
+            HarnessPlaybookAgentState.self,
+            from: Data(withRateJson.utf8)
+        )
+        XCTAssertEqual(decodedWithRate.abBeforeComplianceRate ?? -1, 0.15, accuracy: 0.0001)
+        XCTAssertEqual(decodedWithRate.abComplianceRate ?? -1, 0.85, accuracy: 0.0001)
+
+        let withoutRateJson = """
+        {
+          "sourceId": "codex",
+          "enabled": true,
+          "targetPath": "~/.codex/AGENTS.md",
+          "rulePreview": "规则正文",
+          "abStatus": "no_baseline",
+          "abVerdict": "no_baseline",
+          "abComplianceRate": 0.72
+        }
+        """
+        let decodedWithoutRate = try JSONDecoder().decode(
+            HarnessPlaybookAgentState.self,
+            from: Data(withoutRateJson.utf8)
+        )
+        XCTAssertNil(decodedWithoutRate.abBeforeComplianceRate)
+        XCTAssertEqual(decodedWithoutRate.abComplianceRate ?? -1, 0.72, accuracy: 0.0001)
+    }
+
     func testDecodesSnapshotManagedArtifactsAndTolerantFallbacks() throws {
         let json = """
         {
@@ -3297,6 +3370,225 @@ final class ProtocolDecodingTests: XCTestCase {
         let archiveDict = try XCTUnwrap(archiveDecisionObj["decision"] as? [String: Any])
         XCTAssertEqual(archiveDict["action"] as? String, "archive_covered")
         XCTAssertEqual(archiveDict["dismissReason"] as? String, "covered")
+    }
+
+    // MARK: - WaveSubtasksSection 去重与裸 UUID 过滤兜底
+
+    func testFilteredSubagentsConsumesMatchedWorkersOneToOneAndDeduplicatesIds() throws {
+        let workersJson = """
+        [
+          {
+            "sessionId": "90b024df-a8a1-4993-8f5e-d937082eb645",
+            "agentType": "pi",
+            "role": "worker",
+            "roleTitle": "SwiftUI 卡面重构",
+            "promptSnippet": "重构波次子任务区块",
+            "liveState": "executing_tool",
+            "isRunning": true,
+            "health": "healthy",
+            "evidenceLevel": "unverified_mutation",
+            "startedAt": 1759260400000
+          },
+          {
+            "sessionId": "ab12cd34-ef56-4789-9abc-1234567890ef",
+            "agentType": "pi",
+            "role": "worker",
+            "roleTitle": "后端协议",
+            "promptSnippet": "补齐字段",
+            "liveState": "idle",
+            "isRunning": false,
+            "health": "healthy",
+            "evidenceLevel": "verified_pass",
+            "startedAt": 1759260401000
+          },
+          {
+            "sessionId": "cd56ef78",
+            "agentType": "pi",
+            "role": "worker",
+            "roleTitle": "Code Reviewer",
+            "promptSnippet": "交叉审查",
+            "liveState": "idle",
+            "isRunning": false,
+            "health": "healthy",
+            "evidenceLevel": "verified_pass",
+            "startedAt": 1759260402000
+          }
+        ]
+        """
+        let subagentsJson = """
+        [
+          {
+            "id": " 90B024DF-A8A1-4993-8F5E-D937082EB645 ",
+            "name": "完全不同的展示名",
+            "taskSnippet": "同 sessionId 精确抵消",
+            "status": "running",
+            "startedAt": 1759260400000
+          },
+          {
+            "id": "ab12cd34",
+            "name": "短前缀匹配",
+            "taskSnippet": "8 字符前缀抵消长 sessionId",
+            "status": "done",
+            "startedAt": 1759260401000
+          },
+          {
+            "id": "cd56ef78-9999-4000-8000-111122223333",
+            "name": "反向前缀匹配",
+            "taskSnippet": "长 id 抵消 8 字符 sessionId",
+            "status": "done",
+            "startedAt": 1759260402000
+          },
+          {
+            "id": "ab12cd3",
+            "name": "不足 8 字符前缀",
+            "taskSnippet": "不应按前缀抵消",
+            "status": "running",
+            "startedAt": 1759260403000
+          }
+        ]
+        """
+        let workers = try JSONDecoder().decode([WaveWorkerSummary].self, from: Data(workersJson.utf8))
+        let subagents = try JSONDecoder().decode([SubagentActivity].self, from: Data(subagentsJson.utf8))
+
+        let filtered = WaveSubtasksSection.filteredSubagents(subagents, against: workers)
+        XCTAssertEqual(filtered.map(\.id), ["ab12cd3"])
+
+        // 即使 worker 未被消费，不足 8 字符前缀也不会误抵消；同时验证 "子任务" 通用名不参与名称抵消。
+        let unconsumedWorkerJson = """
+        [
+          {
+            "sessionId": "ab12cd34-ef56-4789-9abc-1234567890ef",
+            "agentType": "pi",
+            "role": "worker",
+            "roleTitle": "子任务",
+            "promptSnippet": "测试短前缀与通用名边界",
+            "liveState": "idle",
+            "isRunning": false,
+            "health": "healthy",
+            "evidenceLevel": "verified_pass",
+            "startedAt": 1759260400000
+          }
+        ]
+        """
+        let boundarySubagentsJson = """
+        [
+          {
+            "id": "ab12cd3",
+            "name": "子任务",
+            "taskSnippet": "短前缀与通用占位名均保留",
+            "status": "running",
+            "startedAt": 1759260400000
+          }
+        ]
+        """
+        let unconsumedWorkers = try JSONDecoder().decode([WaveWorkerSummary].self, from: Data(unconsumedWorkerJson.utf8))
+        let boundarySubagents = try JSONDecoder().decode([SubagentActivity].self, from: Data(boundarySubagentsJson.utf8))
+        XCTAssertEqual(
+            WaveSubtasksSection.filteredSubagents(boundarySubagents, against: unconsumedWorkers).map(\.id),
+            ["ab12cd3"]
+        )
+
+        // 同名 roleTitle 按 1 对 1 抵消：2 个同名 tool-call 配 1 个 worker 时保留第 2 个，不误删。
+        let singleRoleWorkerJson = """
+        [
+          {
+            "sessionId": "pi-worker-role-1",
+            "agentType": "pi",
+            "role": "worker",
+            "roleTitle": "Code Reviewer",
+            "promptSnippet": "单测审查",
+            "liveState": "executing_tool",
+            "isRunning": true,
+            "health": "healthy",
+            "evidenceLevel": "static_only",
+            "startedAt": 1759260400000
+          },
+          {
+            "sessionId": "pi-worker-generic",
+            "agentType": "pi",
+            "role": "worker",
+            "roleTitle": "并行子任务",
+            "promptSnippet": "通用占位名不应参与名称抵消",
+            "liveState": "idle",
+            "isRunning": false,
+            "health": "healthy",
+            "evidenceLevel": "verified_pass",
+            "startedAt": 1759260401000
+          }
+        ]
+        """
+        let duplicateRoleSubagentsJson = """
+        [
+          {
+            "id": "call-role-1",
+            "name": "  code reviewer ",
+            "taskSnippet": "第 1 组审查",
+            "status": "done",
+            "startedAt": 1759260400000
+          },
+          {
+            "id": "call-role-2",
+            "name": "Code Reviewer",
+            "taskSnippet": "第 2 组审查",
+            "status": "running",
+            "startedAt": 1759260401000
+          },
+          {
+            "id": "call-generic",
+            "name": "并行子任务",
+            "taskSnippet": "占位标题保留",
+            "status": "running",
+            "startedAt": 1759260402000
+          }
+        ]
+        """
+        let roleWorkers = try JSONDecoder().decode([WaveWorkerSummary].self, from: Data(singleRoleWorkerJson.utf8))
+        let roleSubagents = try JSONDecoder().decode([SubagentActivity].self, from: Data(duplicateRoleSubagentsJson.utf8))
+
+        let roleFiltered = WaveSubtasksSection.filteredSubagents(roleSubagents, against: roleWorkers)
+        XCTAssertEqual(roleFiltered.map(\.id), ["call-role-2", "call-generic"])
+    }
+
+    func testFilteredSubagentsSkipsBareUuidRowsAndPreservesRealSubagents() throws {
+        let subagentsJson = """
+        [
+          {
+            "id": "poll-1",
+            "name": "90b024df-a8a1-4993-8f5e-d937082eb645",
+            "taskSnippet": "",
+            "status": "running",
+            "startedAt": 1759260400000
+          },
+          {
+            "id": "poll-2",
+            "name": " 90B024DF-A8A1-4993-8F5E-D937082EB645 ",
+            "taskSnippet": "90b024df-a8a1-4993-8f5e-d937082eb645",
+            "status": "done",
+            "startedAt": 1759260401000
+          },
+          {
+            "id": "real-task-with-uuid-name",
+            "name": "90b024df-a8a1-4993-8f5e-d937082eb645",
+            "taskSnippet": "检查协议解码边界",
+            "status": "running",
+            "startedAt": 1759260402000
+          },
+          {
+            "id": "real-named-subagent",
+            "name": "协议单测补充",
+            "taskSnippet": "",
+            "status": "done",
+            "startedAt": 1759260403000
+          }
+        ]
+        """
+        let subagents = try JSONDecoder().decode([SubagentActivity].self, from: Data(subagentsJson.utf8))
+
+        let filteredWithoutWorkers = WaveSubtasksSection.filteredSubagents(subagents, against: [])
+        XCTAssertEqual(
+            filteredWithoutWorkers.map(\.id),
+            ["real-task-with-uuid-name", "real-named-subagent"]
+        )
     }
 
     // MARK: - Helpers

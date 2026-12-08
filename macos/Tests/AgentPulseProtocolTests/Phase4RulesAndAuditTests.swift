@@ -837,5 +837,701 @@ final class Phase4RulesAndAuditTests: XCTestCase {
         XCTAssertNil(coexisting.missingPath)
         XCTAssertEqual(coexisting.events, ["PreToolUse"])
         XCTAssertEqual(coexisting.message, "检测到与其他第三方 Hook 并存，可能产生重复弹窗")
+        XCTAssertNil(coexisting.configPath)
+        XCTAssertEqual(coexisting.entries, [])
+    }
+
+    func testThirdPartyHookIssueDecodesConfigPathAndMatchEntriesAndLegacyDefaults() throws {
+        let legacyJson = """
+        {
+          "kind": "broken_binary",
+          "name": "legacy-hook",
+          "missingPath": "/usr/local/bin/legacy-hook",
+          "events": ["PreToolUse"],
+          "message": "目标程序不存在"
+        }
+        """
+        let legacyIssue = try JSONDecoder().decode(ThirdPartyHookIssue.self, from: Data(legacyJson.utf8))
+        XCTAssertNil(legacyIssue.configPath)
+        XCTAssertEqual(legacyIssue.entries, [])
+
+        let fullJson = """
+        {
+          "kind": "broken_binary",
+          "name": "codeisland",
+          "missingPath": "/usr/local/bin/codeisland-hook",
+          "events": ["PreToolUse", "PostToolUse"],
+          "message": "目标程序已失效",
+          "configPath": "~/.claude/settings.json",
+          "entries": [
+            {
+              "eventName": "PreToolUse",
+              "providerKey": "hooks",
+              "jsonPath": "hooks.PreToolUse[0].hooks[0]",
+              "matcher": "Bash",
+              "command": "/usr/local/bin/codeisland-hook pre",
+              "line": 12,
+              "endLine": 19,
+              "snippet": "{\\n  \\"type\\": \\"command\\",\\n  \\"command\\": \\"/usr/local/bin/codeisland-hook pre\\"\\n}",
+              "missingPath": "/usr/local/bin/codeisland-hook"
+            },
+            {
+              "eventName": "PostToolUse",
+              "jsonPath": "hooks.PostToolUse[0].hooks[0]",
+              "command": "/usr/local/bin/codeisland-hook post",
+              "line": 28,
+              "endLine": 33,
+              "snippet": "{\\n  \\"command\\": \\"/usr/local/bin/codeisland-hook post\\"\\n}"
+            }
+          ]
+        }
+        """
+        let fullIssue = try JSONDecoder().decode(ThirdPartyHookIssue.self, from: Data(fullJson.utf8))
+        XCTAssertEqual(fullIssue.configPath, "~/.claude/settings.json")
+        XCTAssertEqual(fullIssue.entries.count, 2)
+
+        let first = fullIssue.entries[0]
+        XCTAssertEqual(first.eventName, "PreToolUse")
+        XCTAssertEqual(first.providerKey, "hooks")
+        XCTAssertEqual(first.jsonPath, "hooks.PreToolUse[0].hooks[0]")
+        XCTAssertEqual(first.matcher, "Bash")
+        XCTAssertEqual(first.command, "/usr/local/bin/codeisland-hook pre")
+        XCTAssertEqual(first.line, 12)
+        XCTAssertEqual(first.endLine, 19)
+        XCTAssertTrue(first.snippet.contains("/usr/local/bin/codeisland-hook pre"))
+        XCTAssertEqual(first.missingPath, "/usr/local/bin/codeisland-hook")
+
+        let second = fullIssue.entries[1]
+        XCTAssertEqual(second.eventName, "PostToolUse")
+        XCTAssertNil(second.providerKey)
+        XCTAssertNil(second.matcher)
+        XCTAssertNil(second.missingPath)
+        XCTAssertEqual(second.line, 28)
+        XCTAssertEqual(second.endLine, 33)
+    }
+
+    func testHookHealthDisplayHelperLocationSummary() {
+        let singleRangeIssue = ThirdPartyHookIssue(
+            kind: "broken_binary",
+            name: "codeisland",
+            missingPath: "/usr/local/bin/codeisland-hook",
+            events: ["PreToolUse"],
+            message: "失效",
+            configPath: "~/.claude/settings.json",
+            entries: [
+                ThirdPartyHookMatchEntry(
+                    eventName: "PreToolUse",
+                    jsonPath: "hooks.PreToolUse[0].hooks[0]",
+                    command: "/usr/local/bin/codeisland-hook",
+                    line: 12,
+                    endLine: 19,
+                    snippet: "{\"command\": \"/usr/local/bin/codeisland-hook\"}"
+                )
+            ]
+        )
+        XCTAssertEqual(HookHealthDisplayHelper.locationSummary(for: singleRangeIssue), "PreToolUse · L12-L19")
+
+        let multiEntryIssue = ThirdPartyHookIssue(
+            kind: "broken_binary",
+            name: "codeisland",
+            events: ["PreToolUse", "PostToolUse"],
+            message: "失效",
+            entries: [
+                ThirdPartyHookMatchEntry(
+                    eventName: "PreToolUse",
+                    jsonPath: "hooks.PreToolUse[0].hooks[0]",
+                    command: "/usr/local/bin/codeisland-hook pre",
+                    line: 12,
+                    snippet: "{\"command\": \"/usr/local/bin/codeisland-hook pre\"}"
+                ),
+                ThirdPartyHookMatchEntry(
+                    eventName: "PostToolUse",
+                    jsonPath: "hooks.PostToolUse[0].hooks[0]",
+                    command: "/usr/local/bin/codeisland-hook post",
+                    line: 24,
+                    snippet: "{\"command\": \"/usr/local/bin/codeisland-hook post\"}"
+                ),
+            ]
+        )
+        XCTAssertEqual(HookHealthDisplayHelper.locationSummary(for: multiEntryIssue), "PreToolUse 等 2 处 · L12")
+
+        let legacyEventOnlyIssue = ThirdPartyHookIssue(
+            kind: "coexisting_hook",
+            name: "other-guard",
+            events: ["PreToolUse", "Stop"],
+            message: "并存提示"
+        )
+        XCTAssertEqual(HookHealthDisplayHelper.locationSummary(for: legacyEventOnlyIssue), "PreToolUse 等 2 个事件")
+    }
+
+    func testHookHealthDisplayHelperBuildAgentPromptContainsDetails() {
+        let snippet = """
+        {
+          "type": "command",
+          "command": "/opt/old/codeisland-hook"
+        }
+        """
+        let issue = ThirdPartyHookIssue(
+            kind: "broken_binary",
+            name: "codeisland",
+            missingPath: "/opt/old/codeisland-hook",
+            events: ["PreToolUse"],
+            message: "目标程序已失效",
+            configPath: "~/.claude/settings.json",
+            entries: [
+                ThirdPartyHookMatchEntry(
+                    eventName: "PreToolUse",
+                    jsonPath: "hooks.PreToolUse[1].hooks[0]",
+                    matcher: "Bash",
+                    command: "/opt/old/codeisland-hook",
+                    line: 42,
+                    endLine: 49,
+                    snippet: snippet,
+                    missingPath: "/opt/old/codeisland-hook"
+                )
+            ]
+        )
+
+        let prompt = HookHealthDisplayHelper.buildAgentPrompt(
+            sourceName: "Claude Code",
+            configPath: "~/.claude/settings.json",
+            issue: issue
+        )
+
+        XCTAssertTrue(prompt.contains("~/.claude/settings.json"))
+        XCTAssertTrue(prompt.contains("codeisland"))
+        XCTAssertTrue(prompt.contains("L42-L49"))
+        XCTAssertTrue(prompt.contains("hooks.PreToolUse[1].hooks[0]"))
+        XCTAssertTrue(prompt.contains("/opt/old/codeisland-hook"))
+        XCTAssertTrue(prompt.contains(snippet))
+    }
+
+    @MainActor
+    func testHostNativeForwardSubtabRendersWithHookIssuesOffscreenCleanly() throws {
+        let store = PulseStore(
+            socketPath: "/tmp/agent-pulse-phase4-hook-health-\(UUID().uuidString).sock",
+            userDefaults: makeIsolatedDefaults()
+        )
+        let brokenIssue = ThirdPartyHookIssue(
+            kind: "broken_binary",
+            name: "codeisland",
+            missingPath: "/usr/local/bin/codeisland-hook",
+            events: ["PreToolUse"],
+            message: "目标程序不存在",
+            configPath: "~/.claude/settings.json",
+            entries: [
+                ThirdPartyHookMatchEntry(
+                    eventName: "PreToolUse",
+                    jsonPath: "hooks.PreToolUse[0].hooks[0]",
+                    matcher: "Bash",
+                    command: "/usr/local/bin/codeisland-hook",
+                    line: 12,
+                    endLine: 19,
+                    snippet: "{\n  \"type\": \"command\",\n  \"command\": \"/usr/local/bin/codeisland-hook\"\n}",
+                    missingPath: "/usr/local/bin/codeisland-hook"
+                )
+            ]
+        )
+        let coexistingIssue = ThirdPartyHookIssue(
+            kind: "coexisting_hook",
+            name: "custom-guard",
+            events: ["PreToolUse"],
+            message: "并存 Hook 提示",
+            configPath: "~/.codex/hooks.json",
+            entries: [
+                ThirdPartyHookMatchEntry(
+                    eventName: "PreToolUse",
+                    jsonPath: "hooks.PreToolUse[0]",
+                    command: "/opt/homebrew/bin/custom-guard",
+                    line: 4,
+                    endLine: 8,
+                    snippet: "{\n  \"command\": \"/opt/homebrew/bin/custom-guard\"\n}"
+                )
+            ]
+        )
+
+        store.handle(.agentSourcesUpdate(
+            agentSources: [
+                AgentSourceStatus(
+                    id: "claude-code",
+                    monitoringEnabled: true,
+                    detectedOnDisk: true,
+                    activeSessionCount: 1,
+                    hookSupported: true,
+                    hookInstalled: true,
+                    hookConfigPath: "~/.claude/settings.json",
+                    hookIssues: [brokenIssue]
+                ),
+                AgentSourceStatus(
+                    id: "codex",
+                    monitoringEnabled: true,
+                    detectedOnDisk: true,
+                    activeSessionCount: 0,
+                    hookSupported: true,
+                    hookInstalled: false,
+                    hookConfigPath: "~/.codex/hooks.json",
+                    hookIssues: [coexistingIssue]
+                ),
+                AgentSourceStatus(
+                    id: "antigravity",
+                    monitoringEnabled: true,
+                    detectedOnDisk: true,
+                    activeSessionCount: 1,
+                    hookSupported: true,
+                    hookInstalled: true,
+                    hookConfigPath: "~/.gemini/antigravity"
+                ),
+            ],
+            lastResult: SourceControlResult(
+                sourceId: "claude-code",
+                op: .removeThirdPartyHook,
+                ok: true,
+                message: "已清理失效 Hook 条目并备份原配置"
+            ),
+            ts: 1_759_260_500_000
+        ))
+
+        let monitor = AccessibilityTrustMonitor()
+        let nav = SettingsNavigationModel(initialTab: .rulesAndAudit)
+        let view = ScrollView(.vertical) {
+            RulesAndAuditView(
+                store: store,
+                navigation: nav,
+                accessibilityMonitor: monitor,
+                initialSubtab: .hostNativeForward
+            )
+            .padding(24)
+        }
+        .frame(width: 760, height: 640)
+        .background(VigilSettingsTheme.contentBackground)
+        .environment(\.colorScheme, .dark)
+
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 2.0
+        let cgImage = try XCTUnwrap(renderer.cgImage)
+        XCTAssertEqual(cgImage.width, 760 * 2)
+        XCTAssertEqual(cgImage.height, 640 * 2)
+    }
+
+    // MARK: - 7. SettingsNavigationModel Back / Forward History
+
+    @MainActor
+    func testSettingsNavigationBackAndForwardPreservesRulesSubtab() {
+        let nav = SettingsNavigationModel(initialTab: .rulesAndAudit)
+        XCTAssertFalse(nav.canGoBack)
+        XCTAssertFalse(nav.canGoForward)
+
+        nav.selectRulesSubtab(.hostNativeForward)
+        XCTAssertTrue(nav.canGoBack)
+        XCTAssertEqual(nav.previousRouteLabel, "审批与门禁 · Vigil 前置拦截")
+
+        nav.focusAgentSource("claude-code")
+        XCTAssertEqual(nav.selectedTab, .dataSources)
+        XCTAssertEqual(nav.dataSourcesSubtab, .agents)
+        XCTAssertEqual(nav.focusedSourceId, "claude-code")
+        XCTAssertEqual(nav.previousRouteLabel, "审批与门禁 · 原生弹窗与 Hook")
+
+        nav.goBack()
+        XCTAssertEqual(nav.selectedTab, .rulesAndAudit)
+        XCTAssertEqual(nav.rulesSubtab, .hostNativeForward)
+        XCTAssertNil(nav.focusedSourceId)
+        XCTAssertTrue(nav.canGoForward)
+        XCTAssertEqual(nav.nextRouteLabel, "数据源与模型 · Agent 接入")
+
+        nav.goForward()
+        XCTAssertEqual(nav.selectedTab, .dataSources)
+        XCTAssertEqual(nav.dataSourcesSubtab, .agents)
+        XCTAssertNil(nav.focusedSourceId)
+        XCTAssertFalse(nav.canGoForward)
+    }
+
+    @MainActor
+    func testSettingsNavigationNewRouteClearsForwardStack() {
+        let nav = SettingsNavigationModel(initialTab: .islandScreen)
+        nav.navigate(to: .rulesAndAudit)
+        nav.navigate(to: .costAudit)
+
+        nav.goBack()
+        XCTAssertTrue(nav.canGoForward)
+        XCTAssertEqual(nav.nextRouteLabel, "耗能透视")
+
+        nav.navigate(to: .automation)
+        XCTAssertFalse(nav.canGoForward)
+        XCTAssertNil(nav.nextRouteLabel)
+        XCTAssertEqual(nav.previousRouteLabel, "审批与门禁 · Vigil 前置拦截")
+    }
+
+    @MainActor
+    func testSettingsNavigationSkipsDuplicateRouteEntries() {
+        let nav = SettingsNavigationModel(initialTab: .rulesAndAudit)
+        nav.navigate(to: .rulesAndAudit)
+        nav.selectRulesSubtab(.vigilPreGate)
+        XCTAssertFalse(nav.canGoBack)
+        XCTAssertEqual(nav.backStack.count, 0)
+
+        nav.selectRulesSubtab(.auditLedger)
+        XCTAssertEqual(nav.backStack.count, 1)
+
+        nav.selectRulesSubtab(.auditLedger)
+        XCTAssertEqual(nav.backStack.count, 1)
+    }
+
+    @MainActor
+    func testSettingsNavigationCapsHistoryAtMaxDepth() {
+        let nav = SettingsNavigationModel(initialTab: .islandScreen)
+        let tabs: [SettingsTab] = [.rulesAndAudit, .assets, .automation, .dataSources, .costAudit, .about, .islandScreen]
+        for index in 0..<60 {
+            nav.navigate(to: tabs[index % tabs.count])
+        }
+        XCTAssertEqual(nav.backStack.count, 40)
+
+        for _ in 0..<50 {
+            nav.goBack()
+        }
+        XCTAssertFalse(nav.canGoBack)
+        XCTAssertEqual(nav.forwardStack.count, 40)
+    }
+
+    @MainActor
+    func testSettingsViewWithHistoryNavigationBarRendersOffscreenCleanly() throws {
+        let store = PulseStore(
+            socketPath: "/tmp/agent-pulse-phase4-history-bar-\(UUID().uuidString).sock",
+            userDefaults: makeIsolatedDefaults()
+        )
+        let nav = SettingsNavigationModel(initialTab: .rulesAndAudit)
+        nav.selectRulesSubtab(.hostNativeForward)
+        nav.focusAgentSource("claude-code")
+        XCTAssertTrue(nav.canGoBack)
+
+        let view = SettingsView(
+            store: store,
+            accessibilityMonitor: AccessibilityTrustMonitor(),
+            loginItemModel: LoginItemStatusModel(),
+            navigation: nav
+        )
+        .frame(width: 1040, height: 720)
+        .environment(\.colorScheme, .dark)
+        .environment(\.vigilEmbedInScrollView, false)
+
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 2.0
+        let cgImage = try XCTUnwrap(renderer.cgImage)
+        XCTAssertEqual(cgImage.width, 1040 * 2)
+        XCTAssertEqual(cgImage.height, 720 * 2)
+    }
+
+    // MARK: - 8. CC Switch & Hook Drift Interoperability
+
+    func testAgentSourceStatusDecodesHookDriftedAndDefaultsFalse() throws {
+        let legacyJson = """
+        {
+          "id": "claude-code",
+          "monitoringEnabled": true,
+          "detectedOnDisk": true,
+          "activeSessionCount": 0,
+          "hookSupported": true,
+          "hookInstalled": false
+        }
+        """
+        let legacyStatus = try JSONDecoder().decode(AgentSourceStatus.self, from: Data(legacyJson.utf8))
+        XCTAssertFalse(legacyStatus.hookDrifted)
+
+        let driftedJson = """
+        {
+          "id": "claude-code",
+          "monitoringEnabled": true,
+          "detectedOnDisk": true,
+          "activeSessionCount": 0,
+          "hookSupported": true,
+          "hookInstalled": false,
+          "hookDrifted": true
+        }
+        """
+        let driftedStatus = try JSONDecoder().decode(AgentSourceStatus.self, from: Data(driftedJson.utf8))
+        XCTAssertTrue(driftedStatus.hookDrifted)
+    }
+
+    func testSourceControlActionEncodesDismissHookDrift() throws {
+        let action = SourceControlAction(sourceId: "claude-code", op: .dismissHookDrift)
+        let data = try JSONEncoder().encode(action)
+        let line = try XCTUnwrap(String(data: data, encoding: .utf8))
+        let json = try decodeJsonObject(line)
+        XCTAssertEqual(json["sourceId"] as? String, "claude-code")
+        XCTAssertEqual(json["op"] as? String, "dismiss_hook_drift")
+    }
+
+    func testLlmProviderProfileViewFormatsCcSwitchSourceLabel() throws {
+        let json = """
+        {
+          "id": "cc-switch-claude",
+          "name": "CC Switch Claude",
+          "source": "cc-switch",
+          "sourceDetail": "~/.cc-switch/cc-switch.db",
+          "apiFormat": "anthropic-messages",
+          "authHeaderMode": "x-api-key",
+          "baseUrl": "https://api.example.com",
+          "defaultModel": "claude-sonnet-4-20250514",
+          "models": [],
+          "hasApiKey": true,
+          "readOnly": true
+        }
+        """
+        let profile = try JSONDecoder().decode(LlmProviderProfileView.self, from: Data(json.utf8))
+        XCTAssertEqual(profile.source, "cc-switch")
+        XCTAssertEqual(profile.sourceBadgeLabel, "CC Switch")
+        XCTAssertTrue(profile.isAutoDiscovered)
+    }
+
+    @MainActor
+    func testRulesAndAuditHostNativeForwardWithHookDriftRendersOffscreenCleanly() throws {
+        let store = PulseStore(
+            socketPath: "/tmp/agent-pulse-phase4-hook-drift-\(UUID().uuidString).sock",
+            userDefaults: makeIsolatedDefaults()
+        )
+        store.handle(.agentSourcesUpdate(
+            agentSources: [
+                AgentSourceStatus(
+                    id: "claude-code",
+                    monitoringEnabled: true,
+                    detectedOnDisk: true,
+                    activeSessionCount: 1,
+                    hookSupported: true,
+                    hookInstalled: false,
+                    hookConfigPath: "~/.claude/settings.json",
+                    hookDrifted: true
+                ),
+                AgentSourceStatus(
+                    id: "codex",
+                    monitoringEnabled: true,
+                    detectedOnDisk: true,
+                    activeSessionCount: 0,
+                    hookSupported: true,
+                    hookInstalled: true,
+                    hookConfigPath: "~/.codex/hooks.json"
+                ),
+            ],
+            lastResult: nil,
+            ts: 1_759_260_600_000
+        ))
+
+        let monitor = AccessibilityTrustMonitor()
+        let nav = SettingsNavigationModel(initialTab: .rulesAndAudit)
+        let view = ScrollView(.vertical) {
+            RulesAndAuditView(
+                store: store,
+                navigation: nav,
+                accessibilityMonitor: monitor,
+                initialSubtab: .hostNativeForward
+            )
+            .padding(24)
+        }
+        .frame(width: 760, height: 640)
+        .background(VigilSettingsTheme.contentBackground)
+        .environment(\.colorScheme, .dark)
+
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 2.0
+        let cgImage = try XCTUnwrap(renderer.cgImage)
+        XCTAssertEqual(cgImage.width, 760 * 2)
+        XCTAssertEqual(cgImage.height, 640 * 2)
+    }
+
+    // MARK: - 9. CommandGuardPatternHelper & HookCoexistenceLevel
+
+    func testCommandGuardPatternHelperParsesAndRecompilesReleaseDeployPreset() throws {
+        let preset = try XCTUnwrap(
+            BalancedGuardrailPack.rules.first { $0.id == "vigil-preset-confirm-release-deploy" }
+        )
+        let parsed = try XCTUnwrap(
+            CommandGuardPatternHelper.parseToChips(pattern: preset.pattern, ruleId: preset.id)
+        )
+        XCTAssertEqual(parsed.options.count, 7)
+        XCTAssertEqual(parsed.selectedIds.count, 7)
+
+        let mcakChip = try XCTUnwrap(parsed.options.first { $0.label == "mcak release" })
+        var nextSelected = parsed.selectedIds
+        nextSelected.remove(mcakChip.id)
+        let editedState = CommandGuardPatternHelper.ParsedChipState(
+            options: parsed.options,
+            selectedIds: nextSelected
+        )
+
+        let recompiled = CommandGuardPatternHelper.compilePattern(from: editedState)
+        XCTAssertEqual(
+            CommandGuardPatternHelper.testCommand("mcak release 0.7.0.1", against: recompiled),
+            .allowed
+        )
+        XCTAssertEqual(
+            CommandGuardPatternHelper.testCommand("npm publish", against: recompiled),
+            .matched
+        )
+        XCTAssertEqual(
+            CommandGuardPatternHelper.testCommand("kubectl apply -f a.yaml", against: recompiled),
+            .matched
+        )
+
+        let reparsed = try XCTUnwrap(
+            CommandGuardPatternHelper.parseToChips(pattern: recompiled, ruleId: preset.id)
+        )
+        XCTAssertEqual(reparsed.options.count, 7)
+        XCTAssertEqual(reparsed.selectedIds.count, 6)
+        XCTAssertFalse(reparsed.selectedIds.contains(mcakChip.id))
+    }
+
+    func testCommandGuardPatternHelperParsesAndRecompilesDestructiveGitPreset() throws {
+        let preset = try XCTUnwrap(
+            BalancedGuardrailPack.rules.first { $0.id == "vigil-preset-confirm-destructive-git" }
+        )
+        let parsed = try XCTUnwrap(
+            CommandGuardPatternHelper.parseToChips(pattern: preset.pattern, ruleId: preset.id)
+        )
+        XCTAssertEqual(parsed.options.count, 3)
+        XCTAssertEqual(parsed.selectedIds.count, 3)
+
+        let cleanChip = try XCTUnwrap(parsed.options.first { $0.label == "git clean -f" })
+        var nextSelected = parsed.selectedIds
+        nextSelected.remove(cleanChip.id)
+        let editedState = CommandGuardPatternHelper.ParsedChipState(
+            options: parsed.options,
+            selectedIds: nextSelected
+        )
+
+        let recompiled = CommandGuardPatternHelper.compilePattern(from: editedState)
+        XCTAssertEqual(
+            CommandGuardPatternHelper.testCommand("git checkout -- .", against: recompiled),
+            .matched
+        )
+        XCTAssertEqual(
+            CommandGuardPatternHelper.testCommand("git reset --hard", against: recompiled),
+            .matched
+        )
+        XCTAssertEqual(
+            CommandGuardPatternHelper.testCommand("git clean -fd", against: recompiled),
+            .allowed
+        )
+    }
+
+    func testCommandGuardPatternHelperReturnsNilForComplexLookaheadRegex() throws {
+        let preset = try XCTUnwrap(
+            BalancedGuardrailPack.rules.first { $0.id == "vigil-preset-confirm-merge-to-master" }
+        )
+        XCTAssertNil(CommandGuardPatternHelper.parseToChips(pattern: preset.pattern, ruleId: preset.id))
+        XCTAssertNil(CommandGuardPatternHelper.humanSummary(for: preset.pattern, ruleId: preset.id))
+    }
+
+    func testCommandGuardPatternHelperCustomPhrasesAndHumanSummary() {
+        let frag1 = CommandGuardPatternHelper.compileFragment(forPlainPhrase: "  mcak   release ")
+        XCTAssertEqual(frag1, #"mcak\s+release"#)
+
+        let shortOptions = [
+            CommandGuardPatternHelper.CommandChipOption(
+                id: "custom:1",
+                label: "mcak release",
+                regexFragment: frag1,
+                isPreset: false
+            ),
+            CommandGuardPatternHelper.CommandChipOption(
+                id: "custom:2",
+                label: "vercel --prod",
+                regexFragment: CommandGuardPatternHelper.compileFragment(forPlainPhrase: "vercel --prod"),
+                isPreset: false
+            ),
+        ]
+        let shortCompiled = CommandGuardPatternHelper.compilePattern(
+            from: .init(options: shortOptions, selectedIds: ["custom:1", "custom:2"])
+        )
+        XCTAssertEqual(
+            CommandGuardPatternHelper.humanSummary(for: shortCompiled),
+            "命中：mcak release · vercel --prod"
+        )
+        XCTAssertEqual(
+            CommandGuardPatternHelper.testCommand("mcak release 0.7.0.1", against: shortCompiled),
+            .matched
+        )
+        XCTAssertEqual(
+            CommandGuardPatternHelper.testCommand("   ", against: shortCompiled),
+            .empty
+        )
+        XCTAssertEqual(
+            CommandGuardPatternHelper.testCommand("npm test", against: "[unclosed"),
+            .invalidRegex
+        )
+
+        let longPhrases = ["cmd one", "cmd two", "cmd three", "cmd four"]
+        let longOptions = longPhrases.enumerated().map { idx, phrase in
+            CommandGuardPatternHelper.CommandChipOption(
+                id: "c:\(idx)",
+                label: phrase,
+                regexFragment: CommandGuardPatternHelper.compileFragment(forPlainPhrase: phrase),
+                isPreset: false
+            )
+        }
+        let longCompiled = CommandGuardPatternHelper.compilePattern(
+            from: .init(options: longOptions, selectedIds: Set(longOptions.map(\.id)))
+        )
+        XCTAssertEqual(
+            CommandGuardPatternHelper.humanSummary(for: longCompiled),
+            "命中：cmd one · cmd two · cmd three 等 4 项"
+        )
+    }
+
+    func testHookHealthDisplayHelperCoexistenceLevelsAndDescriptions() {
+        let serialIssue = ThirdPartyHookIssue(
+            kind: "coexisting_hook",
+            name: "context-helper",
+            events: ["PreToolUse"],
+            message: "并存 Hook",
+            configPath: "~/.claude/settings.json",
+            entries: [
+                ThirdPartyHookMatchEntry(
+                    eventName: "PreToolUse",
+                    jsonPath: "hooks.PreToolUse[0].hooks[0]",
+                    matcher: "Grep|Glob|Bash",
+                    command: "/usr/local/bin/context-helper",
+                    line: 10,
+                    snippet: "{\"command\": \"/usr/local/bin/context-helper\"}"
+                )
+            ]
+        )
+        let serialLevel = HookHealthDisplayHelper.coexistenceLevel(for: serialIssue)
+        XCTAssertEqual(serialLevel, .serialInfo)
+        XCTAssertEqual(HookHealthDisplayHelper.coexistingPillTitle(for: serialLevel), "正常并存")
+        let serialDesc = HookHealthDisplayHelper.coexistingDescription(for: serialIssue)
+        XCTAssertTrue(serialDesc.contains("PreToolUse"))
+        XCTAssertTrue(serialDesc.contains("Grep、Glob、Bash"))
+        XCTAssertTrue(serialDesc.contains("并非报错"))
+
+        let approvalIssue = ThirdPartyHookIssue(
+            kind: "coexisting_hook",
+            name: "other-approver",
+            events: ["PermissionRequest"],
+            message: "可能重复弹窗",
+            configPath: "~/.claude/settings.json",
+            entries: [
+                ThirdPartyHookMatchEntry(
+                    eventName: "PermissionRequest",
+                    jsonPath: "hooks.PermissionRequest[0].hooks[0]",
+                    command: "/usr/local/bin/other-approver",
+                    line: 20,
+                    snippet: "{\"command\": \"/usr/local/bin/other-approver\"}"
+                )
+            ]
+        )
+        let approvalLevel = HookHealthDisplayHelper.coexistenceLevel(for: approvalIssue)
+        XCTAssertEqual(approvalLevel, .approvalOverlap)
+        XCTAssertEqual(HookHealthDisplayHelper.coexistingPillTitle(for: approvalLevel), "可能重复弹窗")
+        let approvalDesc = HookHealthDisplayHelper.coexistingDescription(for: approvalIssue)
+        XCTAssertTrue(approvalDesc.contains("重复审批弹窗"))
+
+        let brokenIssue = ThirdPartyHookIssue(
+            kind: "broken_binary",
+            name: "dead-hook",
+            missingPath: "/opt/missing/hook",
+            events: ["PreToolUse"],
+            message: "失效"
+        )
+        let brokenLevel = HookHealthDisplayHelper.coexistenceLevel(for: brokenIssue)
+        XCTAssertEqual(brokenLevel, .broken)
+        XCTAssertEqual(HookHealthDisplayHelper.coexistingPillTitle(for: brokenLevel), "程序已失效")
     }
 }

@@ -188,6 +188,8 @@ function resolveDefaultTargetPathForSource(sourceId: HarnessPackSourceId): strin
     return raw !== undefined && raw.length > 0 ? raw : undefined;
   };
   switch (sourceId) {
+    case 'antigravity':
+      return join(home, '.gemini', 'config', 'AGENTS.md');
     case 'claude-code':
       return join(envVal('CLAUDE_CONFIG_DIR') ?? join(home, '.claude'), 'CLAUDE.md');
     case 'codex':
@@ -1373,6 +1375,16 @@ export class HarnessWorkshopService {
           : {};
 
       if (pbEv !== undefined) {
+        const beforeRate =
+          pbEv.complianceDelta !== null && Number.isFinite(pbEv.complianceDelta)
+            ? Math.max(
+                0,
+                Math.min(
+                  1,
+                  Math.round((pbEv.complianceRate - pbEv.complianceDelta) * 10000) / 10000,
+                ),
+              )
+            : undefined;
         return {
           sourceId,
           enabled,
@@ -1383,6 +1395,7 @@ export class HarnessWorkshopService {
           abVerdict: pbEv.verdict,
           abSampleProgress: `${pbEv.afterSampleCount}/${pbEv.minSamples}`,
           abComplianceRate: pbEv.complianceRate,
+          ...(beforeRate !== undefined ? { abBeforeComplianceRate: beforeRate } : {}),
           ...(pbEv.netBenefitScore !== null ? { abNetBenefitScore: pbEv.netBenefitScore } : {}),
           abRecommendation: pbEv.recommendation,
         };

@@ -411,11 +411,18 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
       limit: this.maxActiveConversations * 4,
     });
 
+    const metaById = new Map<string, AntigravityConversationMeta>();
+    for (const meta of metas) {
+      if (meta.conversationId.length > 0) {
+        metaById.set(meta.conversationId, meta);
+      }
+    }
+
     const inWindowMetas: AntigravityConversationMeta[] = [];
+    const outOfWindowIds: string[] = [];
     for (const meta of metas) {
       if (!this.isWithinWindow(meta, threshold)) {
-        // 超窗口的历史会话反过来可以清掉游标，避免长期运行无限增长。
-        this.tracked.delete(meta.conversationId);
+        outOfWindowIds.push(meta.conversationId);
         continue;
       }
       inWindowMetas.push(meta);
@@ -438,6 +445,33 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
       if (target === undefined) continue;
       seen.add(target.conversationId);
       targets.push(target);
+    }
+
+    // 沿已选会话的 parentConversationId 向上追溯（含窗口外/被上限挤掉的祖先），
+    // 确保活跃子代理不会因为父会话暂时 idle 或较老而失去父会话变成孤立 Tab。
+    for (let index = 0; index < targets.length; index += 1) {
+      const current = targets[index];
+      if (current === undefined) continue;
+      const visited = new Set<string>([current.conversationId]);
+      let parentId = current.parentConversationId;
+      while (parentId !== undefined && parentId.length > 0 && !visited.has(parentId)) {
+        visited.add(parentId);
+        if (seen.has(parentId)) break;
+        const parentMeta = metaById.get(parentId);
+        if (parentMeta === undefined) break;
+        const parentTarget = this.targetFromMeta(parentMeta);
+        if (parentTarget === undefined) break;
+        seen.add(parentTarget.conversationId);
+        targets.push(parentTarget);
+        parentId = parentTarget.parentConversationId;
+      }
+    }
+
+    // 超窗口且未作为任何已选子会话祖先的历史会话，再清理游标避免长期运行无限增长。
+    for (const conversationId of outOfWindowIds) {
+      if (!seen.has(conversationId)) {
+        this.tracked.delete(conversationId);
+      }
     }
 
     if (targets.length > 0) return targets;

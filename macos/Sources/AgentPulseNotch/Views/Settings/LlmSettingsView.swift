@@ -99,6 +99,7 @@ struct LlmSettingsView: View {
             }
 
             externalModelAndRoleSection
+                .settingsTourAnchor(.llmAssignment)
 
             providerManagementSection
         }
@@ -167,8 +168,8 @@ struct LlmSettingsView: View {
                             .fill(PulsePalette.amber)
                             .frame(width: 5.5, height: 5.5)
                         Text("已暂停 · 当前仅运行本地 0-Token 规则引擎")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(PulsePalette.secondaryText)
+                            .font(VigilSettingsTypography.caption)
+                            .foregroundStyle(VigilSettingsTheme.rowDescription)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(.top, 2)
@@ -256,10 +257,10 @@ struct LlmSettingsView: View {
         if !store.isConnected {
             HStack(spacing: 10) {
                 Image(systemName: "bolt.slash")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(VigilSettingsTypography.rowTitleStrong)
                     .foregroundStyle(PulsePalette.amber)
                 Text("尚未连接 Vigil 守护进程，连接后将自动读取本机发现的模型渠道与生效配置。")
-                    .font(.system(size: 12))
+                    .font(VigilSettingsTypography.body)
                     .foregroundStyle(VigilSettingsTheme.rowDescription)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -270,7 +271,7 @@ struct LlmSettingsView: View {
                 ProgressView()
                     .controlSize(.small)
                 Text("正在扫描本机已登录渠道与 `~/.vigil/models.json` 配置…")
-                    .font(.system(size: 12))
+                    .font(VigilSettingsTypography.body)
                     .foregroundStyle(VigilSettingsTheme.rowDescription)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -306,10 +307,10 @@ struct LlmSettingsView: View {
             HStack(alignment: .top, spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(title)
-                        .font(.system(size: 13.5, weight: .medium))
+                        .font(VigilSettingsTypography.rowTitleStrong)
                         .foregroundStyle(VigilSettingsTheme.rowTitle)
                     Text(description)
-                        .font(.system(size: 12))
+                        .font(VigilSettingsTypography.body)
                         .foregroundStyle(VigilSettingsTheme.rowDescription)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -360,16 +361,16 @@ struct LlmSettingsView: View {
                             selectedProfile.map { "\($0.name) · \($0.sourceBadgeLabel)" }
                                 ?? (profileId.wrappedValue.isEmpty ? "选择模型渠道" : profileId.wrappedValue)
                         )
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(PulsePalette.primaryText)
+                        .font(VigilSettingsTypography.control)
+                        .foregroundStyle(VigilSettingsTheme.rowTitle)
                         .lineLimit(1)
                         .truncationMode(.tail)
 
                         Spacer(minLength: 4)
 
                         Image(systemName: "chevron.up.chevron.down")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(PulsePalette.secondaryText)
+                            .font(VigilSettingsTypography.captionStrong)
+                            .foregroundStyle(VigilSettingsTheme.rowDescription)
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 7)
@@ -383,8 +384,8 @@ struct LlmSettingsView: View {
                 HStack(spacing: 8) {
                     TextField("输入或选择模型 ID，如 deepseek-chat", text: modelId)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(PulsePalette.primaryText)
+                        .font(VigilSettingsTypography.bodyCode)
+                        .foregroundStyle(VigilSettingsTheme.rowTitle)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 7)
                         .frame(minWidth: 0, maxWidth: .infinity)
@@ -413,13 +414,14 @@ struct LlmSettingsView: View {
                         } label: {
                             HStack(spacing: 5) {
                                 Image(systemName: "list.bullet")
-                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .font(VigilSettingsTypography.captionStrong)
                                 Text("挑选 (\(options.count))")
-                                    .font(.system(size: 12, weight: .medium))
+                                    .font(VigilSettingsTypography.control)
+                                    .monospacedDigit()
                                     .lineLimit(1)
                                     .fixedSize(horizontal: true, vertical: false)
                             }
-                            .foregroundStyle(PulsePalette.primaryText.opacity(0.88))
+                            .foregroundStyle(VigilSettingsTheme.rowTitle)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 7)
                             .background(inputFieldBackground)
@@ -463,8 +465,8 @@ struct LlmSettingsView: View {
 
         if baseUrl.isEmpty && sourceText.isEmpty {
             Text("尚未匹配到可用模型渠道，请刷新或添加外部模型")
-                .font(.system(size: 11.5))
-                .foregroundStyle(PulsePalette.secondaryText)
+                .font(VigilSettingsTypography.caption)
+                .foregroundStyle(VigilSettingsTheme.rowDescription)
                 .lineLimit(1)
                 .truncationMode(.tail)
         } else {
@@ -476,18 +478,18 @@ struct LlmSettingsView: View {
 
             HStack(spacing: 4) {
                 Text(prefixParts.joined(separator: " · "))
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .foregroundStyle(PulsePalette.secondaryText)
+                    .font(VigilSettingsTypography.code)
+                    .foregroundStyle(VigilSettingsTheme.rowDescription)
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .frame(minWidth: 0, alignment: .leading)
 
                 Text("·")
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .foregroundStyle(PulsePalette.tertiaryText)
+                    .font(VigilSettingsTypography.code)
+                    .foregroundStyle(VigilSettingsTheme.regexText)
                     .fixedSize(horizontal: true, vertical: false)
 
-                keyInlineText(hasApiKey: hasApiKey, maskedApiKey: maskedApiKey, fontSize: 11.5)
+                keyInlineText(hasApiKey: hasApiKey, maskedApiKey: maskedApiKey)
                     .fixedSize(horizontal: true, vertical: false)
             }
         }
@@ -523,7 +525,7 @@ struct LlmSettingsView: View {
                     .fill(PulsePalette.amber)
                     .frame(width: 5.5, height: 5.5)
                 Text("有未应用的模型分配变更")
-                    .font(.system(size: 12, weight: .medium))
+                    .font(VigilSettingsTypography.control)
                     .foregroundStyle(PulsePalette.warn)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -540,7 +542,7 @@ struct LlmSettingsView: View {
             VigilActionButton(
                 title: store.isLlmConfigSaving ? "应用中…" : "应用并热生效",
                 icon: store.isLlmConfigSaving ? "hourglass" : "checkmark.circle",
-                tone: .primary
+                tone: isEditorOpen ? .accent : .primary
             ) {
                 applyRoleAssignments()
             }
@@ -554,10 +556,10 @@ struct LlmSettingsView: View {
     private func saveFeedbackBanner(ok: Bool, message: String) -> some View {
         HStack(spacing: 8) {
             Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                .font(.system(size: 12.5, weight: .semibold))
+                .font(VigilSettingsTypography.controlStrong)
 
             Text(message)
-                .font(.system(size: 12, weight: .medium))
+                .font(VigilSettingsTypography.control)
                 .fixedSize(horizontal: false, vertical: true)
 
             Spacer(minLength: 0)
@@ -566,7 +568,7 @@ struct LlmSettingsView: View {
                 store.clearLlmFeedback()
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(VigilSettingsTypography.captionStrong)
                     .foregroundStyle(Color.white.opacity(0.56))
                     .padding(4)
             }
@@ -587,8 +589,9 @@ struct LlmSettingsView: View {
 
         return HStack(spacing: 8) {
             Text("累计调用 \(usage.remoteCalls) 次 · 缓存命中率 \(hitRateText) · 总 Token \(totalTokenText)\(localHitSuffix)")
-                .font(.system(size: 11.5, design: .monospaced))
-                .foregroundStyle(PulsePalette.secondaryText)
+                .font(VigilSettingsTypography.code)
+                .monospacedDigit()
+                .foregroundStyle(VigilSettingsTheme.rowDescription)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
@@ -604,11 +607,12 @@ struct LlmSettingsView: View {
             HStack(alignment: .center, spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("自动发现 \(autoDiscoveredProfiles.count) 个本机渠道 · 自定义 \(customProfiles.count) 个")
-                        .font(.system(size: 13, weight: .medium))
+                        .font(VigilSettingsTypography.rowTitle)
+                        .monospacedDigit()
                         .foregroundStyle(VigilSettingsTheme.rowTitle)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text("本机渠道自动读取自 ~/.pi/agent/models.json、Claude Code、Codex 与环境变量；自定义渠道保存在 ~/.vigil/models.json。")
-                        .font(.system(size: 12))
+                    Text("本机渠道自动读取自 ~/.pi/agent/models.json、Claude Code、Codex、CC Switch 与环境变量；自定义渠道保存在 ~/.vigil/models.json。")
+                        .font(VigilSettingsTypography.body)
                         .foregroundStyle(VigilSettingsTheme.rowDescription)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -682,8 +686,10 @@ struct LlmSettingsView: View {
     private func subSectionHeader(title: String, count: Int) -> some View {
         HStack {
             Text("\(title) · \(count)")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(VigilSettingsTheme.sectionTitle)
+                .font(VigilSettingsTypography.subsectionTitle)
+                .tracking(0.3)
+                .monospacedDigit()
+                .foregroundStyle(VigilSettingsTheme.subsectionTitle)
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 16)
@@ -693,7 +699,7 @@ struct LlmSettingsView: View {
 
     private func emptyListRow(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 12))
+            .font(VigilSettingsTypography.body)
             .foregroundStyle(VigilSettingsTheme.rowDescription)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 16)
@@ -709,17 +715,17 @@ struct LlmSettingsView: View {
         return VStack(alignment: .leading, spacing: 9) {
             HStack(alignment: .top, spacing: 12) {
                 // 左列：2 行克制排印
-                VStack(alignment: .leading, spacing: 4.5) {
+                VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
                         Text(profile.name)
-                            .font(.system(size: 13.5, weight: .semibold))
+                            .font(VigilSettingsTypography.rowTitle)
                             .foregroundStyle(VigilSettingsTheme.rowTitle)
                             .lineLimit(1)
                             .truncationMode(.tail)
 
                         Text("· \(profile.sourceBadgeLabel)")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(PulsePalette.secondaryText)
+                            .font(VigilSettingsTypography.caption)
+                            .foregroundStyle(VigilSettingsTheme.metaText)
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
 
@@ -729,7 +735,7 @@ struct LlmSettingsView: View {
                                     .fill(PulsePalette.emerald)
                                     .frame(width: 5.5, height: 5.5)
                                 Text("解读中")
-                                    .font(.system(size: 11, weight: .medium))
+                                    .font(VigilSettingsTypography.captionMedium)
                                     .foregroundStyle(PulsePalette.emerald.opacity(0.92))
                             }
                             .fixedSize(horizontal: true, vertical: false)
@@ -738,46 +744,40 @@ struct LlmSettingsView: View {
 
                     HStack(spacing: 4) {
                         Text("\(LlmApiFormat.shortBadge(for: profile.apiFormat)) · \(profile.baseUrl)")
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(PulsePalette.secondaryText)
+                            .font(VigilSettingsTypography.code)
+                            .foregroundStyle(VigilSettingsTheme.rowDescription)
                             .lineLimit(1)
                             .truncationMode(.middle)
                             .frame(minWidth: 0, alignment: .leading)
 
                         Text("·")
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(PulsePalette.tertiaryText)
+                            .font(VigilSettingsTypography.code)
+                            .foregroundStyle(VigilSettingsTheme.regexText)
                             .fixedSize(horizontal: true, vertical: false)
 
                         keyInlineText(
                             hasApiKey: profile.hasApiKey,
-                            maskedApiKey: profile.maskedApiKey,
-                            fontSize: 11
+                            maskedApiKey: profile.maskedApiKey
                         )
                         .fixedSize(horizontal: true, vertical: false)
 
                         if profile.models.count > 1 {
                             Text("·")
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(PulsePalette.tertiaryText)
+                                .font(VigilSettingsTypography.code)
+                                .foregroundStyle(VigilSettingsTheme.regexText)
                                 .fixedSize(horizontal: true, vertical: false)
 
-                            Button {
+                            VigilDisclosureLink(
+                                title: "\(profile.models.count) 个模型",
+                                isExpanded: isExpanded
+                            ) {
                                 if isExpanded {
                                     expandedProfileIds.remove(profile.id)
                                 } else {
                                     expandedProfileIds.insert(profile.id)
                                 }
-                            } label: {
-                                Text("\(profile.models.count) 个模型 \(isExpanded ? "▴" : "▾")")
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(PulsePalette.sky.opacity(0.92))
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
                             }
-                            .buttonStyle(.plain)
-                            .focusable(false)
-                            .focusEffectDisabled()
+                            .monospacedDigit()
                         }
                     }
                 }
@@ -818,8 +818,8 @@ struct LlmSettingsView: View {
                     } else {
                         if isDiagnosis {
                             Text("当前解读")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(PulsePalette.secondaryText)
+                                .font(VigilSettingsTypography.captionMedium)
+                                .foregroundStyle(VigilSettingsTheme.metaText)
                                 .fixedSize(horizontal: true, vertical: false)
                                 .padding(.horizontal, 6)
                         } else {
@@ -851,7 +851,7 @@ struct LlmSettingsView: View {
             if isConfirmingDelete {
                 HStack(spacing: 8) {
                     Text("确认删除「\(profile.name)」？")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(VigilSettingsTypography.control)
                         .foregroundStyle(PulsePalette.coral)
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -896,7 +896,7 @@ struct LlmSettingsView: View {
             items()
         } label: {
             Image(systemName: "ellipsis")
-                .font(.system(size: 12, weight: .semibold))
+                .font(VigilSettingsTypography.controlStrong)
                 .foregroundStyle(Color.white.opacity(0.78))
                 .frame(width: 28, height: 26)
                 .background(
@@ -938,15 +938,15 @@ struct LlmSettingsView: View {
                         }
 
                         Text(model.id)
-                            .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundStyle(isCurrentModel ? PulsePalette.primaryText : PulsePalette.bodyText)
+                            .font(VigilSettingsTypography.code)
+                            .foregroundStyle(isCurrentModel ? VigilSettingsTheme.cardTitle : VigilSettingsTheme.rowTitleMuted)
                             .lineLimit(1)
                             .truncationMode(.middle)
 
                         if let name = model.name, !name.isEmpty, name != model.id {
                             Text(name)
-                                .font(.system(size: 11))
-                                .foregroundStyle(PulsePalette.secondaryText)
+                                .font(VigilSettingsTypography.caption)
+                                .foregroundStyle(VigilSettingsTheme.rowDescription)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                         }
@@ -954,23 +954,16 @@ struct LlmSettingsView: View {
                         Spacer(minLength: 4)
 
                         Text(LlmApiFormat.shortBadge(for: effectiveFormat))
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(PulsePalette.secondaryText)
+                            .font(VigilSettingsTypography.code)
+                            .foregroundStyle(VigilSettingsTheme.metaText)
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
                     }
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 5.5)
+                    .padding(.vertical, 6)
                     .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(Color.black.opacity(0.24))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .stroke(
-                                        isCurrentModel ? PulsePalette.emerald.opacity(0.28) : Color.white.opacity(0.05),
-                                        lineWidth: 1
-                                    )
-                            )
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                            .fill(VigilSettingsTheme.codeSurface)
                     )
                 }
                 .buttonStyle(.plain)
@@ -988,13 +981,13 @@ struct LlmSettingsView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 8) {
                 Text(editorDraft.isEditingExisting ? "编辑外部模型渠道" : "添加外部模型渠道")
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(VigilSettingsTypography.rowTitleStrong)
                     .foregroundStyle(VigilSettingsTheme.rowTitle)
 
                 if let copiedName = editorDraft.copiedFromProfileName, !editorDraft.isEditingExisting {
                     Text("继承自 \(copiedName)")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(PulsePalette.secondaryText)
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(VigilSettingsTheme.rowDescription)
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
@@ -1005,8 +998,8 @@ struct LlmSettingsView: View {
             // 厂商预设快选轻芯片
             VStack(alignment: .leading, spacing: 6) {
                 Text("厂商预设快选")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(PulsePalette.secondaryText)
+                    .font(VigilSettingsTypography.captionStrong)
+                    .foregroundStyle(VigilSettingsTheme.rowDescription)
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
@@ -1016,9 +1009,9 @@ struct LlmSettingsView: View {
                                 applyPreset(preset)
                             } label: {
                                 Text(preset.label)
-                                    .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                                    .font(isSelected ? VigilSettingsTypography.captionStrong : VigilSettingsTypography.captionMedium)
                                     .foregroundStyle(
-                                        isSelected ? PulsePalette.primaryText : PulsePalette.secondaryText
+                                        isSelected ? VigilSettingsTheme.cardTitle : VigilSettingsTheme.rowDescription
                                     )
                                     .lineLimit(1)
                                     .fixedSize(horizontal: true, vertical: false)
@@ -1050,8 +1043,8 @@ struct LlmSettingsView: View {
                         .filter { !$0.isEmpty }
                     if !parts.isEmpty {
                         Text(parts.joined(separator: "  ·  "))
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(PulsePalette.secondaryText)
+                            .font(VigilSettingsTypography.caption)
+                            .foregroundStyle(VigilSettingsTheme.rowDescription)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -1062,10 +1055,10 @@ struct LlmSettingsView: View {
                 formFieldRow(label: "渠道名称") {
                     TextField("例如：DeepSeek 主力", text: $editorDraft.name)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(PulsePalette.primaryText)
+                        .font(VigilSettingsTypography.body)
+                        .foregroundStyle(VigilSettingsTheme.rowTitle)
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 6.5)
+                        .padding(.vertical, 7)
                         .background(inputFieldBackground)
                 }
 
@@ -1096,10 +1089,10 @@ struct LlmSettingsView: View {
                 formFieldRow(label: "Base URL") {
                     TextField("https://api.deepseek.com/v1", text: $editorDraft.baseUrl)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(PulsePalette.primaryText)
+                        .font(VigilSettingsTypography.bodyCode)
+                        .foregroundStyle(VigilSettingsTheme.rowTitle)
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 6.5)
+                        .padding(.vertical, 7)
                         .background(inputFieldBackground)
                 }
 
@@ -1114,18 +1107,18 @@ struct LlmSettingsView: View {
                                 }
                             }
                             .textFieldStyle(.plain)
-                            .font(.system(size: 12, design: .monospaced))
-                            .foregroundStyle(PulsePalette.primaryText)
+                            .font(VigilSettingsTypography.bodyCode)
+                            .foregroundStyle(VigilSettingsTheme.rowTitle)
                             .padding(.horizontal, 10)
-                            .padding(.vertical, 6.5)
+                            .padding(.vertical, 7)
                             .background(inputFieldBackground)
 
                             Button {
                                 revealApiKeyInEditor.toggle()
                             } label: {
                                 Image(systemName: revealApiKeyInEditor ? "eye.slash" : "eye")
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundStyle(PulsePalette.secondaryText)
+                                    .font(VigilSettingsTypography.control)
+                                    .foregroundStyle(VigilSettingsTheme.rowDescription)
                                     .frame(width: 28, height: 28)
                                     .background(inputFieldBackground)
                             }
@@ -1139,15 +1132,15 @@ struct LlmSettingsView: View {
                            editorDraft.apiKey.isEmpty {
                             HStack(spacing: 8) {
                                 Text("将自动继承「\(copiedName)」已存密钥（输入新密钥可覆盖）")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(PulsePalette.secondaryText)
+                                    .font(VigilSettingsTypography.caption)
+                                    .foregroundStyle(VigilSettingsTheme.rowDescription)
                                     .fixedSize(horizontal: false, vertical: true)
                                 Button("取消继承") {
                                     editorDraft.copyKeyFromProfileId = nil
                                     editorDraft.copiedFromProfileName = nil
                                 }
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(PulsePalette.primaryText)
+                                .font(VigilSettingsTypography.captionStrong)
+                                .foregroundStyle(VigilSettingsTheme.rowTitle)
                                 .buttonStyle(.plain)
                                 .focusable(false)
                                 .focusEffectDisabled()
@@ -1155,14 +1148,14 @@ struct LlmSettingsView: View {
                         } else if editorDraft.isEditingExisting && editorDraft.hasExistingApiKey && editorDraft.apiKey.isEmpty {
                             HStack(spacing: 10) {
                                 Text(editorDraft.clearApiKey ? "保存后将清空已存密钥" : "已安全存储密钥，留空则继续保留现有密钥")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(editorDraft.clearApiKey ? PulsePalette.coral : PulsePalette.secondaryText)
+                                    .font(VigilSettingsTypography.caption)
+                                    .foregroundStyle(editorDraft.clearApiKey ? PulsePalette.coral : VigilSettingsTheme.rowDescription)
                                     .fixedSize(horizontal: false, vertical: true)
 
                                 Button(editorDraft.clearApiKey ? "撤销清空" : "清空密钥") {
                                     editorDraft.clearApiKey.toggle()
                                 }
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(VigilSettingsTypography.captionStrong)
                                 .foregroundStyle(editorDraft.clearApiKey ? PulsePalette.sky : PulsePalette.coral)
                                 .buttonStyle(.plain)
                                 .focusable(false)
@@ -1176,10 +1169,10 @@ struct LlmSettingsView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         TextField("例如：deepseek-chat", text: $editorDraft.defaultModel)
                             .textFieldStyle(.plain)
-                            .font(.system(size: 12, design: .monospaced))
-                            .foregroundStyle(PulsePalette.primaryText)
+                            .font(VigilSettingsTypography.bodyCode)
+                            .foregroundStyle(VigilSettingsTheme.rowTitle)
                             .padding(.horizontal, 10)
-                            .padding(.vertical, 6.5)
+                            .padding(.vertical, 7)
                             .background(inputFieldBackground)
 
                         if !editorDraft.suggestedModels.isEmpty {
@@ -1191,14 +1184,14 @@ struct LlmSettingsView: View {
                                             editorDraft.defaultModel = model
                                         } label: {
                                             Text(model)
-                                                .font(.system(size: 11, design: .monospaced))
+                                                .font(VigilSettingsTypography.code)
                                                 .foregroundStyle(
-                                                    isPicked ? PulsePalette.primaryText : PulsePalette.secondaryText
+                                                    isPicked ? VigilSettingsTheme.cardTitle : VigilSettingsTheme.rowDescription
                                                 )
                                                 .lineLimit(1)
                                                 .fixedSize(horizontal: true, vertical: false)
                                                 .padding(.horizontal, 8)
-                                                .padding(.vertical, 3.5)
+                                                .padding(.vertical, 4)
                                                 .background(
                                                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                                                         .fill(Color.white.opacity(isPicked ? 0.11 : 0.04))
@@ -1267,7 +1260,7 @@ struct LlmSettingsView: View {
     ) -> some View {
         HStack(alignment: .top, spacing: 12) {
             Text(label)
-                .font(.system(size: 12, weight: .semibold))
+                .font(VigilSettingsTypography.controlStrong)
                 .foregroundStyle(VigilSettingsTheme.rowTitle)
                 .frame(width: 96, alignment: .leading)
                 .padding(.top, 6)
@@ -1289,21 +1282,21 @@ struct LlmSettingsView: View {
     }
 
     @ViewBuilder
-    private func keyInlineText(hasApiKey: Bool, maskedApiKey: String?, fontSize: CGFloat) -> some View {
+    private func keyInlineText(hasApiKey: Bool, maskedApiKey: String?, font: Font = VigilSettingsTypography.code) -> some View {
         if let masked = maskedApiKey, !masked.isEmpty {
             Text(masked)
-                .font(.system(size: fontSize, design: .monospaced))
+                .font(font)
                 .foregroundStyle(PulsePalette.emerald.opacity(0.90))
                 .lineLimit(1)
         } else if hasApiKey {
             Text("已配密钥")
-                .font(.system(size: fontSize, design: .monospaced))
+                .font(font)
                 .foregroundStyle(PulsePalette.emerald.opacity(0.90))
                 .lineLimit(1)
         } else {
             Text("无密钥")
-                .font(.system(size: fontSize, design: .monospaced))
-                .foregroundStyle(PulsePalette.secondaryText)
+                .font(font)
+                .foregroundStyle(VigilSettingsTheme.metaText)
                 .lineLimit(1)
         }
     }
@@ -1315,15 +1308,15 @@ struct LlmSettingsView: View {
                 ProgressView()
                     .controlSize(.small)
                 Text("正在发送最小探测请求验证连通性…")
-                    .font(.system(size: 12))
-                    .foregroundStyle(PulsePalette.secondaryText)
+                    .font(VigilSettingsTypography.body)
+                    .foregroundStyle(VigilSettingsTheme.rowDescription)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
                     .fill(Color.white.opacity(0.04))
             )
         } else if let result = store.lastLlmTestResult, store.testingLlmTargetKey == targetKey {
@@ -1331,19 +1324,21 @@ struct LlmSettingsView: View {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     Image(systemName: result.ok ? "checkmark.circle.fill" : "xmark.octagon.fill")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(VigilSettingsTypography.controlStrong)
 
                     if result.ok {
                         let preview = result.replyPreview?.trimmingCharacters(in: .whitespacesAndNewlines)
                         let suffix = (preview?.isEmpty == false) ? " · \(preview!)" : ""
                         Text("连通成功 · \(result.latencyMs)ms\(suffix)")
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(VigilSettingsTypography.controlStrong)
+                            .monospacedDigit()
                             .fixedSize(horizontal: false, vertical: true)
                     } else {
                         let statusPart = result.httpStatus.map { "HTTP \($0) · " } ?? ""
                         let errText = result.errorMessage ?? "请求未通过验证"
                         Text("连通失败 · \(result.latencyMs)ms · \(statusPart)\(errText)")
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(VigilSettingsTypography.controlStrong)
+                            .monospacedDigit()
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
@@ -1353,8 +1348,8 @@ struct LlmSettingsView: View {
 
                 if let endpoint = result.resolvedEndpoint, !endpoint.isEmpty {
                     Text(endpoint)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(PulsePalette.secondaryText)
+                        .font(VigilSettingsTypography.code)
+                        .foregroundStyle(VigilSettingsTheme.rowDescription)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
@@ -1681,6 +1676,7 @@ struct LlmSettingsView: View {
         case "vigil-config": return "自定义"
         case "pi-models-json": return "Pi 自动发现"
         case "claude-settings": return "Claude Code"
+        case "cc-switch": return "CC Switch"
         case "codex-config": return "Codex"
         case "env": return "环境变量"
         default: return source

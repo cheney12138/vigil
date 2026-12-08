@@ -16,6 +16,11 @@ const MAX_CONFLICT_FILES = 8;
 const MAX_HANDOFF_TITLE_CHARS = 60;
 const MAX_HANDOFF_FILES = 10;
 const MAX_HANDOFF_SYMBOLS_PER_FILE = 4;
+const PLACEHOLDER_SESSION_ID_RE = /^unknown-[a-z0-9_-]+-session$/iu;
+
+export interface WaveHandoffOptions {
+  readonly workspaceCwd?: string;
+}
 
 export interface ConflictParticipant {
   readonly sessionId: string;
@@ -359,11 +364,64 @@ function countWorkerMutatedFiles(worker: WorkWave['workers'][number]): number {
   return worker.touchedFiles.length;
 }
 
+function formatHandoffAgentLabel(agentType: string): string {
+  const trimmed = agentType.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  switch (trimmed.toLowerCase()) {
+    case 'antigravity':
+    case 'agy':
+    case 'gemini':
+      return 'Antigravity';
+    case 'claude-code':
+    case 'claude':
+      return 'Claude Code';
+    case 'codex':
+      return 'Codex';
+    case 'pi':
+      return 'Pi';
+    case 'multica':
+      return 'Multica (Pi)';
+    case 'workbuddy':
+    case 'codebuddy':
+      return 'WorkBuddy';
+    case 'copilot':
+    case 'github-copilot':
+    case 'gh-copilot':
+      return 'GitHub Copilot';
+    case 'dsh':
+    case 'deepseek-harness':
+      return 'DeepSeek Harness';
+    default:
+      return trimmed;
+  }
+}
+
+function resolveHandoffSessionId(raw: string | undefined): string | undefined {
+  const trimmed = raw?.trim();
+  if (trimmed === undefined || trimmed.length === 0 || PLACEHOLDER_SESSION_ID_RE.test(trimmed)) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+function resolveHandoffSourcePath(raw: string | undefined): string | undefined {
+  const trimmed = raw?.trim();
+  if (trimmed === undefined || trimmed.length === 0 || trimmed === '<memory>') {
+    return undefined;
+  }
+  return trimmed;
+}
+
 /**
  * Generates a deterministic, ready-to-paste 0-Token Markdown delivery/PR handoff summary
  * for finished waves that have source code changes.
  */
-export function buildWaveHandoffSummary(wave: WorkWave): string | undefined {
+export function buildWaveHandoffSummary(
+  wave: WorkWave,
+  options?: WaveHandoffOptions,
+): string | undefined {
   if (wave.isRunning) {
     return undefined;
   }
@@ -393,6 +451,37 @@ export function buildWaveHandoffSummary(wave: WorkWave): string | undefined {
     `### 交付摘要：${heading}`,
     `- **验收状态**：${statusLabel}${receiptPart}${durationPart}`,
   ];
+
+  const sessionId = resolveHandoffSessionId(wave.primarySessionId);
+  const matchingWorker = wave.workers.find((worker) => worker.sessionId === wave.primarySessionId);
+  const rawAgentType =
+    [
+      wave.orchestratorAgentType,
+      matchingWorker?.agentType,
+      wave.agentTypes[0],
+      wave.workers[0]?.agentType,
+    ]
+      .map((item) => item?.trim())
+      .find((item) => item !== undefined && item.length > 0) ?? '';
+  const agentLabel = formatHandoffAgentLabel(rawAgentType);
+  const sourcePath =
+    resolveHandoffSourcePath(wave.primarySourcePath) ??
+    resolveHandoffSourcePath(matchingWorker?.sourcePath);
+  const workspaceCwd = options?.workspaceCwd?.trim();
+
+  if (sessionId !== undefined) {
+    lines.push(
+      `- **来源会话**：${agentLabel.length > 0 ? `${agentLabel} · ` : ''}Session ID \`${sessionId}\``,
+    );
+  } else if (sourcePath !== undefined && agentLabel.length > 0) {
+    lines.push(`- **来源会话**：${agentLabel}`);
+  }
+  if (sourcePath !== undefined) {
+    lines.push(`- **会话路径**：\`${sourcePath}\``);
+  }
+  if (workspaceCwd !== undefined && workspaceCwd.length > 0) {
+    lines.push(`- **原项目目录**：\`${workspaceCwd}\``);
+  }
 
   const fileEntries: readonly FileChangeSummary[] =
     codeChanges.length > 0

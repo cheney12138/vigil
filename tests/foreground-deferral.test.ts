@@ -62,6 +62,7 @@ function makeMockSessionRecord(overrides: Partial<SessionRecord> = {}): SessionR
     facts: [],
     diagnosedEpisodes: new Set(),
     diagnosedTurnSignatures: new Set(),
+    autoDiagnosedAlertKeys: new Set(),
     previewedRunningTurns: new Set(),
     inFlightEpisodes: new Set(),
     l2Issued: 0,

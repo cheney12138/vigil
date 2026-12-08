@@ -1,13 +1,17 @@
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   chmod,
   lstat,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   readlink,
+  realpath,
   rm,
   stat,
+  utimes,
   writeFile,
 } from 'node:fs/promises';
 import os from 'node:os';
@@ -21,6 +25,7 @@ import { UnixSocketServer } from '../src/adapters/ipc/unix-socket-server.js';
 import { WaveCheckpointTracker } from '../src/app/daemon/checkpoint-tracker.js';
 import { InteractionBroker } from '../src/app/daemon/interaction-broker.js';
 import type { WorkWave } from '../src/domain/types.js';
+import { reconcileWaveWithCheckpoint } from '../src/domain/work-wave.js';
 import type { IpcServerMessage, WaveCheckpointPort } from '../src/ports/index.js';
 
 const execFileAsync = promisify(execFile);
@@ -128,7 +133,9 @@ describe('GitWaveCheckpointAdapter (real git integration)', () => {
     expect(cachedNames).toBe('staged.ts');
 
     const vigilRefs = (await git(repoDir, ['for-each-ref', 'refs/vigil/checkpoints'])).trim();
-    expect(vigilRefs).toContain(`refs/vigil/checkpoints/${captured!.checkpointId}`);
+    expect(vigilRefs).toMatch(
+      new RegExp(`refs/vigil/checkpoints/[0-9a-f]{16}/${captured!.checkpointId}(?:\\r?\\n|$)`),
+    );
   });
 
   it('performs scoped rollback while preserving unrelated dirty files, removing new wave files, and keeping .git/index untouched', async () => {
@@ -305,6 +312,466 @@ describe('GitWaveCheckpointAdapter (real git integration)', () => {
     const captured = await adapter.capture(nonGitDir, 'w1');
     expect(captured).toBeNull();
   });
+
+  it('skips .gitignore ignored files during rollback and undoRollback when mixed with normal files', async () => {
+    const repoDir = await makeTempDir('vigil-ckpt-ignore-mix-');
+    const metaDir = await makeTempDir('vigil-ckpt-meta-');
+    await initRepoWithInitialCommit(repoDir);
+
+    await writeFile(path.join(repoDir, '.gitignore'), '.env.local\n', 'utf8');
+    await git(repoDir, ['add', '.gitignore']);
+    await git(repoDir, ['commit', '-m', 'add gitignore']);
+
+    await writeFile(path.join(repoDir, '.env.local'), 'API_SECRET=keep-me\n', 'utf8');
+
+    const adapter = new GitWaveCheckpointAdapter({ metadataDir: metaDir });
+    const captured = await adapter.capture(repoDir, 'wave-ignore-mix');
+    expect(captured).not.toBeNull();
+
+    await writeFile(path.join(repoDir, 'a.ts'), 'export const a = "mutated";\n', 'utf8');
+    await writeFile(path.join(repoDir, 'new-wave.ts'), 'export const n = 1;\n', 'utf8');
+
+    const rb = await adapter.rollback({
+      checkpointId: captured!.checkpointId,
+      cwd: repoDir,
+      filePaths: ['a.ts', 'new-wave.ts', '.env.local'],
+    });
+
+    expect(rb.ok).toBe(true);
+    expect(rb.restoredFiles).toEqual(['a.ts']);
+    expect(rb.removedNewFiles).toEqual(['new-wave.ts']);
+    expect(rb.skippedIgnoredFiles).toEqual(['.env.local']);
+    expect(rb.summary).toContain('已跳过 1 个 .gitignore 忽略文件');
+    expect(await readFile(path.join(repoDir, '.env.local'), 'utf8')).toBe('API_SECRET=keep-me\n');
+
+    const undo = await adapter.undoRollback(captured!.checkpointId, repoDir);
+    expect(undo.ok).toBe(true);
+    expect(undo.restoredFiles).toEqual(['a.ts', 'new-wave.ts']);
+    expect(await readFile(path.join(repoDir, '.env.local'), 'utf8')).toBe('API_SECRET=keep-me\n');
+  });
+
+  it('aborts with IGNORED_FILES_ONLY and cleans up safety ref when all target files are gitignored', async () => {
+    const repoDir = await makeTempDir('vigil-ckpt-ignore-only-');
+    const metaDir = await makeTempDir('vigil-ckpt-meta-');
+    await initRepoWithInitialCommit(repoDir);
+
+    await writeFile(path.join(repoDir, '.gitignore'), '.env.local\n', 'utf8');
+    await git(repoDir, ['add', '.gitignore']);
+    await git(repoDir, ['commit', '-m', 'add gitignore']);
+    await writeFile(path.join(repoDir, '.env.local'), 'SECRET=123\n', 'utf8');
+
+    const adapter = new GitWaveCheckpointAdapter({ metadataDir: metaDir });
+    const captured = await adapter.capture(repoDir, 'wave-ignore-only');
+    expect(captured).not.toBeNull();
+
+    const rb = await adapter.rollback({
+      checkpointId: captured!.checkpointId,
+      cwd: repoDir,
+      filePaths: ['.env.local'],
+    });
+
+    expect(rb.ok).toBe(false);
+    expect(rb.error).toBe('IGNORED_FILES_ONLY');
+    expect(rb.skippedIgnoredFiles).toEqual(['.env.local']);
+    expect(rb.safetyCheckpointId).toBeUndefined();
+    expect(await readFile(path.join(repoDir, '.env.local'), 'utf8')).toBe('SECRET=123\n');
+
+    const refsOut = (
+      await git(repoDir, ['for-each-ref', '--format=%(refname)', 'refs/vigil/checkpoints'])
+    ).trim();
+    expect(refsOut).toMatch(
+      new RegExp(`^refs/vigil/checkpoints/[0-9a-f]{16}/${captured!.checkpointId}$`),
+    );
+  });
+
+  it('resolves case-insensitive paths (e.g. Readme.md -> README.md) without deleting tracked files', async () => {
+    const repoDir = await makeTempDir('vigil-ckpt-case-');
+    const metaDir = await makeTempDir('vigil-ckpt-meta-');
+    await initRepoWithInitialCommit(repoDir);
+    await git(repoDir, ['config', 'core.ignorecase', 'true']);
+
+    await writeFile(path.join(repoDir, 'README.md'), '# Baseline README\n', 'utf8');
+    await git(repoDir, ['add', 'README.md']);
+    await git(repoDir, ['commit', '-m', 'add README.md']);
+
+    const adapter = new GitWaveCheckpointAdapter({ metadataDir: metaDir });
+    const captured = await adapter.capture(repoDir, 'wave-case');
+    expect(captured).not.toBeNull();
+
+    await writeFile(path.join(repoDir, 'README.md'), '# Modified by wave\n', 'utf8');
+
+    const rb = await adapter.rollback({
+      checkpointId: captured!.checkpointId,
+      cwd: repoDir,
+      filePaths: ['Readme.md'],
+    });
+
+    expect(rb.ok).toBe(true);
+    expect(rb.restoredFiles).toEqual(['README.md']);
+    expect(rb.removedNewFiles).toEqual([]);
+    expect(await readFile(path.join(repoDir, 'README.md'), 'utf8')).toBe('# Baseline README\n');
+
+    // Also verify when README.md was deleted from disk before rollback with mismatched case
+    await rm(path.join(repoDir, 'README.md'));
+    const rbDeleted = await adapter.rollback({
+      checkpointId: captured!.checkpointId,
+      cwd: repoDir,
+      filePaths: ['readme.md'],
+    });
+    expect(rbDeleted.ok).toBe(true);
+    expect(rbDeleted.restoredFiles).toEqual(['README.md']);
+    expect(await readFile(path.join(repoDir, 'README.md'), 'utf8')).toBe('# Baseline README\n');
+  });
+
+  it('aborts during pre-flight on DIRECTORY_CONFLICT, PATH_TYPE_CONFLICT, or READ_BLOB_FAILED without touching earlier files', async () => {
+    const repoDir = await makeTempDir('vigil-ckpt-preflight-');
+    const metaDir = await makeTempDir('vigil-ckpt-meta-');
+    await initRepoWithInitialCommit(repoDir);
+
+    await mkdir(path.join(repoDir, 'nested'), { recursive: true });
+    await writeFile(path.join(repoDir, 'nested', 'inner.ts'), 'export const inner = 1;\n', 'utf8');
+    await git(repoDir, ['add', 'nested/inner.ts']);
+    await git(repoDir, ['commit', '-m', 'add nested file']);
+
+    // Add an untracked loose-object file before capture for READ_BLOB_FAILED test
+    await writeFile(path.join(repoDir, 'loose.ts'), 'export const loose = 1;\n', 'utf8');
+
+    const adapter = new GitWaveCheckpointAdapter({ metadataDir: metaDir });
+    const captured = await adapter.capture(repoDir, 'wave-preflight');
+    expect(captured).not.toBeNull();
+
+    // Mutate a.ts and replace b.ts with a non-empty directory
+    await writeFile(path.join(repoDir, 'a.ts'), 'export const a = "keep-mutated";\n', 'utf8');
+    await rm(path.join(repoDir, 'b.ts'));
+    await mkdir(path.join(repoDir, 'b.ts'), { recursive: true });
+    await writeFile(path.join(repoDir, 'b.ts', 'keep.txt'), 'important\n', 'utf8');
+
+    const dirConflict = await adapter.rollback({
+      checkpointId: captured!.checkpointId,
+      cwd: repoDir,
+      filePaths: ['a.ts', 'b.ts'],
+    });
+    expect(dirConflict.ok).toBe(false);
+    expect(dirConflict.error).toBe('DIRECTORY_CONFLICT:b.ts');
+    expect(dirConflict.restoredFiles).toEqual([]);
+    expect(dirConflict.removedNewFiles).toEqual([]);
+    expect(await readFile(path.join(repoDir, 'a.ts'), 'utf8')).toBe(
+      'export const a = "keep-mutated";\n',
+    );
+    expect(await readFile(path.join(repoDir, 'b.ts', 'keep.txt'), 'utf8')).toBe('important\n');
+
+    // Restore b.ts back to normal and test PATH_TYPE_CONFLICT on nested/inner.ts
+    await rm(path.join(repoDir, 'b.ts'), { recursive: true, force: true });
+    await writeFile(path.join(repoDir, 'b.ts'), 'export const b = 2;\n', 'utf8');
+    await rm(path.join(repoDir, 'nested'), { recursive: true, force: true });
+    await writeFile(path.join(repoDir, 'nested'), 'blocking regular file\n', 'utf8');
+
+    const pathConflict = await adapter.rollback({
+      checkpointId: captured!.checkpointId,
+      cwd: repoDir,
+      filePaths: ['a.ts', 'nested/inner.ts'],
+    });
+    expect(pathConflict.ok).toBe(false);
+    expect(pathConflict.error).toBe('PATH_TYPE_CONFLICT:nested/inner.ts');
+    expect(await readFile(path.join(repoDir, 'a.ts'), 'utf8')).toBe(
+      'export const a = "keep-mutated";\n',
+    );
+    expect(await readFile(path.join(repoDir, 'nested'), 'utf8')).toBe('blocking regular file\n');
+
+    // Test READ_BLOB_FAILED by mutating loose.ts (so safety snapshot hashes new content)
+    // and deleting the baseline loose object from .git/objects
+    const looseSha = (await git(repoDir, ['hash-object', 'loose.ts'])).trim();
+    await writeFile(path.join(repoDir, 'loose.ts'), 'export const loose = 2;\n', 'utf8');
+    const looseObjPath = path.join(repoDir, '.git', 'objects', looseSha.slice(0, 2), looseSha.slice(2));
+    await rm(looseObjPath, { force: true });
+
+    const blobMissing = await adapter.rollback({
+      checkpointId: captured!.checkpointId,
+      cwd: repoDir,
+      filePaths: ['a.ts', 'loose.ts'],
+    });
+    expect(blobMissing.ok).toBe(false);
+    expect(blobMissing.error).toBe('READ_BLOB_FAILED:loose.ts');
+    expect(blobMissing.restoredFiles).toEqual([]);
+    expect(await readFile(path.join(repoDir, 'a.ts'), 'utf8')).toBe(
+      'export const a = "keep-mutated";\n',
+    );
+
+    const refsOut = (
+      await git(repoDir, ['for-each-ref', '--format=%(refname)', 'refs/vigil/checkpoints'])
+    ).trim();
+    expect(refsOut).toMatch(
+      new RegExp(`^refs/vigil/checkpoints/[0-9a-f]{16}/${captured!.checkpointId}$`),
+    );
+  });
+
+  it('preserves restrictive 0o600 file permissions when rolling back 100644 files', async () => {
+    const repoDir = await makeTempDir('vigil-ckpt-perm-');
+    const metaDir = await makeTempDir('vigil-ckpt-meta-');
+    await initRepoWithInitialCommit(repoDir);
+
+    const secretFile = path.join(repoDir, 'secret.txt');
+    await writeFile(secretFile, 'v1-secret\n', 'utf8');
+    await chmod(secretFile, 0o600);
+
+    const adapter = new GitWaveCheckpointAdapter({ metadataDir: metaDir });
+    const captured = await adapter.capture(repoDir, 'wave-perm');
+    expect(captured).not.toBeNull();
+
+    await writeFile(secretFile, 'v2-secret\n', 'utf8');
+    await chmod(secretFile, 0o600);
+
+    const rb = await adapter.rollback({
+      checkpointId: captured!.checkpointId,
+      cwd: repoDir,
+      filePaths: ['secret.txt'],
+    });
+    expect(rb.ok).toBe(true);
+    expect(await readFile(secretFile, 'utf8')).toBe('v1-secret\n');
+    const restoredStat = await stat(secretFile);
+    expect(restoredStat.mode & 0o777).toBe(0o600);
+  });
+
+  it('buckets refs by 16-hex repoHash across worktrees and prunes both bucketed and legacy flat refs', async () => {
+    const repoDir = await makeTempDir('vigil-ckpt-wt-main-');
+    const worktreeParent = await makeTempDir('vigil-ckpt-wt-sub-');
+    const worktreeDir = path.join(worktreeParent, 'wt-1');
+    const metaDir = await makeTempDir('vigil-ckpt-meta-');
+    await initRepoWithInitialCommit(repoDir);
+
+    await git(repoDir, ['worktree', 'add', '-b', 'wt-branch', worktreeDir]);
+
+    const mainReal = await realpath(repoDir);
+    const wtReal = await realpath(worktreeDir);
+    const mainHash = createHash('sha256').update(mainReal).digest('hex').slice(0, 16);
+    const wtHash = createHash('sha256').update(wtReal).digest('hex').slice(0, 16);
+    expect(mainHash).not.toBe(wtHash);
+
+    const adapter = new GitWaveCheckpointAdapter({
+      metadataDir: metaDir,
+      maxRetainedCheckpoints: 1,
+    });
+    const capMain = await adapter.capture(repoDir, 'wave-main');
+    const capWt = await adapter.capture(worktreeDir, 'wave-wt');
+    expect(capMain).not.toBeNull();
+    expect(capWt).not.toBeNull();
+
+    const refsAfterBoth = (
+      await git(repoDir, ['for-each-ref', '--format=%(refname)', 'refs/vigil/checkpoints'])
+    )
+      .trim()
+      .split('\n')
+      .filter((line) => line.length > 0);
+    expect(refsAfterBoth).toContain(`refs/vigil/checkpoints/${mainHash}/${capMain!.checkpointId}`);
+    expect(refsAfterBoth).toContain(`refs/vigil/checkpoints/${wtHash}/${capWt!.checkpointId}`);
+
+    // Inject a legacy flat ref + record without refName into main repo metadata, then trigger prune
+    const headSha = (await git(repoDir, ['rev-parse', 'HEAD'])).trim();
+    const legacyId = 'ckpt-legacy-flat-1';
+    await git(repoDir, ['update-ref', `refs/vigil/checkpoints/${legacyId}`, headSha]);
+
+    const mainMetaPath = path.join(metaDir, `${mainHash}.json`);
+    const metaJson = JSON.parse(await readFile(mainMetaPath, 'utf8')) as {
+      version: 1;
+      repoRoot: string;
+      records: Array<Record<string, unknown>>;
+    };
+    metaJson.records.push({
+      checkpointId: legacyId,
+      waveId: 'wave-legacy',
+      cwd: mainReal,
+      repoRoot: mainReal,
+      treeSha: capMain!.treeSha,
+      commitSha: headSha,
+      capturedAt: capMain!.capturedAt - 10_000,
+    });
+    await writeFile(mainMetaPath, JSON.stringify(metaJson, null, 2), 'utf8');
+
+    const capMain2 = await adapter.capture(repoDir, 'wave-main-2');
+    expect(capMain2).not.toBeNull();
+
+    const refsAfterPrune = (
+      await git(repoDir, ['for-each-ref', '--format=%(refname)', 'refs/vigil/checkpoints'])
+    )
+      .trim()
+      .split('\n')
+      .filter((line) => line.length > 0);
+    expect(refsAfterPrune).not.toContain(`refs/vigil/checkpoints/${legacyId}`);
+    expect(refsAfterPrune).not.toContain(`refs/vigil/checkpoints/${mainHash}/${capMain!.checkpointId}`);
+    expect(refsAfterPrune).toContain(`refs/vigil/checkpoints/${mainHash}/${capMain2!.checkpointId}`);
+    expect(refsAfterPrune).toContain(`refs/vigil/checkpoints/${wtHash}/${capWt!.checkpointId}`);
+  });
+
+  it('hydrates ready and rolled_back summaries via listForRepo on a fresh adapter while excluding safety snapshots', async () => {
+    const repoDir = await makeTempDir('vigil-ckpt-list-');
+    const nonGitDir = await makeTempDir('vigil-ckpt-list-nongit-');
+    const metaDir = await makeTempDir('vigil-ckpt-meta-');
+    await initRepoWithInitialCommit(repoDir);
+
+    let nowMs = 1_735_000_000_000;
+    const adapter = new GitWaveCheckpointAdapter({
+      metadataDir: metaDir,
+      now: () => nowMs,
+    });
+
+    const cap1 = await adapter.capture(repoDir, 'wave-1');
+    nowMs += 1_000;
+    await writeFile(path.join(repoDir, 'a.ts'), 'export const a = "wave-1-edit";\n', 'utf8');
+    const rb1 = await adapter.rollback({
+      checkpointId: cap1!.checkpointId,
+      cwd: repoDir,
+      filePaths: ['a.ts'],
+    });
+    expect(rb1.ok).toBe(true);
+
+    nowMs += 2_000;
+    const cap2 = await adapter.capture(repoDir, 'wave-2');
+    expect(cap2).not.toBeNull();
+
+    const freshAdapter = new GitWaveCheckpointAdapter({ metadataDir: metaDir });
+    expect(await freshAdapter.listForRepo(nonGitDir)).toEqual([]);
+
+    const summaries = await freshAdapter.listForRepo(repoDir);
+    expect(summaries).toHaveLength(2);
+    expect(summaries[0]).toEqual({
+      checkpointId: cap2!.checkpointId,
+      waveId: 'wave-2',
+      cwd: repoDir,
+      capturedAt: cap2!.capturedAt,
+      status: 'ready',
+      rollbackFiles: [],
+      canUndoRollback: false,
+    });
+    expect(Object.prototype.hasOwnProperty.call(summaries[0], 'lastActionAt')).toBe(false);
+
+    expect(summaries[1]).toEqual({
+      checkpointId: cap1!.checkpointId,
+      waveId: 'wave-1',
+      cwd: repoDir,
+      capturedAt: cap1!.capturedAt,
+      status: 'rolled_back',
+      rollbackFiles: ['a.ts'],
+      canUndoRollback: true,
+      lastActionAt: 1_735_000_001_000,
+    });
+    expect(summaries.every((s) => !s.checkpointId.startsWith('safety-'))).toBe(true);
+  });
+
+  it('automatically completes both sides of a file rename during rollback and undoRollback', async () => {
+    const repoDir = await makeTempDir('vigil-ckpt-rename-');
+    const metaDir = await makeTempDir('vigil-ckpt-meta-');
+    await initRepoWithInitialCommit(repoDir);
+
+    const oldContent = Array.from({ length: 12 }, (_, idx) => `export const line${idx} = ${idx};`).join('\n') + '\n';
+    await writeFile(path.join(repoDir, 'old.ts'), oldContent, 'utf8');
+    await git(repoDir, ['add', 'old.ts']);
+    await git(repoDir, ['commit', '-m', 'add old.ts']);
+
+    const adapter = new GitWaveCheckpointAdapter({ metadataDir: metaDir });
+    const captured = await adapter.capture(repoDir, 'wave-rename');
+    expect(captured).not.toBeNull();
+
+    // Plain filesystem mv old.ts -> new.ts (not git mv)
+    await execFileAsync('mv', [path.join(repoDir, 'old.ts'), path.join(repoDir, 'new.ts')]);
+
+    // Caller only reports the new path observed after the wave
+    const rb = await adapter.rollback({
+      checkpointId: captured!.checkpointId,
+      cwd: repoDir,
+      filePaths: ['new.ts'],
+    });
+    expect(rb.ok).toBe(true);
+    expect(rb.restoredFiles).toEqual(['old.ts']);
+    expect(rb.removedNewFiles).toEqual(['new.ts']);
+    expect(await readFile(path.join(repoDir, 'old.ts'), 'utf8')).toBe(oldContent);
+    await expect(stat(path.join(repoDir, 'new.ts'))).rejects.toThrow();
+
+    const undo = await adapter.undoRollback(captured!.checkpointId, repoDir);
+    expect(undo.ok).toBe(true);
+    expect(undo.restoredFiles).toEqual(['new.ts']);
+    expect(undo.removedNewFiles).toEqual(['old.ts']);
+    expect(await readFile(path.join(repoDir, 'new.ts'), 'utf8')).toBe(oldContent);
+    await expect(stat(path.join(repoDir, 'old.ts'))).rejects.toThrow();
+  });
+
+  it('creates a preundo safety snapshot before undoRollback overwrites manual post-rollback edits and prunes it later', async () => {
+    const repoDir = await makeTempDir('vigil-ckpt-preundo-');
+    const metaDir = await makeTempDir('vigil-ckpt-meta-');
+    await initRepoWithInitialCommit(repoDir);
+
+    let nowMs = 1_735_000_000_000;
+    const adapter = new GitWaveCheckpointAdapter({
+      metadataDir: metaDir,
+      maxRetainedCheckpoints: 1,
+      now: () => nowMs,
+    });
+    const cap1 = await adapter.capture(repoDir, 'wave-1');
+    expect(cap1).not.toBeNull();
+
+    await writeFile(path.join(repoDir, 'a.ts'), 'export const a = "wave-v2";\n', 'utf8');
+    const rb = await adapter.rollback({
+      checkpointId: cap1!.checkpointId,
+      cwd: repoDir,
+      filePaths: ['a.ts'],
+    });
+    expect(rb.ok).toBe(true);
+
+    // User makes manual edits after rollback before clicking undoRollback
+    const manualPostRollback = 'export const a = "manual-after-rollback";\n';
+    await writeFile(path.join(repoDir, 'a.ts'), manualPostRollback, 'utf8');
+
+    const undo = await adapter.undoRollback(cap1!.checkpointId, repoDir);
+    expect(undo.ok).toBe(true);
+    expect(undo.safetyCheckpointId).toMatch(/^preundo-/);
+    expect(await readFile(path.join(repoDir, 'a.ts'), 'utf8')).toBe('export const a = "wave-v2";\n');
+
+    const refsAfterUndo = (
+      await git(repoDir, ['for-each-ref', '--format=%(refname)', 'refs/vigil/checkpoints'])
+    )
+      .trim()
+      .split('\n')
+      .filter((line) => line.length > 0);
+    const preUndoRef = refsAfterUndo.find((r) => r.endsWith(`/${undo.safetyCheckpointId}`));
+    expect(preUndoRef).toBeDefined();
+    // Old rollback safety-* ref should be pruned once undo clears lastRollback
+    expect(refsAfterUndo.some((r) => r.endsWith(`/${rb.safetyCheckpointId}`))).toBe(false);
+    // Manual post-rollback edit is preserved in the preundo-* ref
+    expect(await git(repoDir, ['show', `${preUndoRef}:a.ts`])).toBe(manualPostRollback);
+
+    // Subsequent checkpoint exceeding maxRetainedCheckpoints=1 should prune both cap1 and its preundo-* ref
+    nowMs += 5_000;
+    const cap2 = await adapter.capture(repoDir, 'wave-2');
+    expect(cap2).not.toBeNull();
+
+    const refsAfterPrune = (
+      await git(repoDir, ['for-each-ref', '--format=%(refname)', 'refs/vigil/checkpoints'])
+    )
+      .trim()
+      .split('\n')
+      .filter((line) => line.length > 0);
+    expect(refsAfterPrune).toHaveLength(1);
+    expect(refsAfterPrune[0]).toMatch(new RegExp(`/${cap2!.checkpointId}$`));
+  });
+
+  it('recovers stale metadata .lock files older than 30s without blocking capture', async () => {
+    const repoDir = await makeTempDir('vigil-ckpt-stalelock-');
+    const metaDir = await makeTempDir('vigil-ckpt-meta-');
+    await initRepoWithInitialCommit(repoDir);
+
+    const repoReal = await realpath(repoDir);
+    const repoHash = createHash('sha256').update(repoReal).digest('hex').slice(0, 16);
+    const staleLockPath = path.join(metaDir, `${repoHash}.json.lock`);
+    await writeFile(staleLockPath, 'dead-process-lock\n', 'utf8');
+    const staleDate = new Date(Date.now() - 45_000);
+    await utimes(staleLockPath, staleDate, staleDate);
+
+    const adapter = new GitWaveCheckpointAdapter({ metadataDir: metaDir });
+    const captured = await adapter.capture(repoDir, 'wave-stale-lock');
+    expect(captured).not.toBeNull();
+
+    const metaFiles = await readdir(metaDir);
+    expect(metaFiles).toEqual([`${repoHash}.json`]);
+  });
 });
 
 describe('WaveCheckpointTracker & InteractionBroker linkage', () => {
@@ -354,12 +821,14 @@ describe('WaveCheckpointTracker & InteractionBroker linkage', () => {
 
     const wave1 = makeWave({
       id: 'wave-1',
-      codeChanges: [{ path: 'src/a.ts', addedLines: 5, removedLines: 1, symbols: [] }],
+      mutationCount: 0,
+      codeChanges: [],
     });
     tracker.observeWorkspaceWave(cwd, wave1);
     // Repeated refresh for the same waveId MUST NOT trigger duplicate capture
     tracker.observeWorkspaceWave(cwd, {
       ...wave1,
+      mutationCount: 2,
       codeChanges: [
         { path: 'src/a.ts', addedLines: 5, removedLines: 1, symbols: [] },
         { path: 'src/new.ts', addedLines: 3, removedLines: 0, symbols: [] },
@@ -507,5 +976,166 @@ describe('WaveCheckpointTracker & InteractionBroker linkage', () => {
       await client.close();
       await server.stop();
     }
+  });
+
+  it('breaks the 50-file silent truncation across reconcileWaveWithCheckpoint and WaveCheckpointTracker.rollbackWave', async () => {
+    const cwd = '/tmp/vigil-65-files-repo';
+    const all65Files = Array.from({ length: 65 }, (_, idx) => `src/file-${String(idx + 1).padStart(2, '0')}.ts`);
+
+    const wave65 = makeWave({
+      id: 'wave-65',
+      codeChanges: all65Files.map((filePath) => ({
+        path: filePath,
+        addedLines: 1,
+        removedLines: 0,
+        symbols: [],
+      })),
+    });
+
+    const reconciled = reconcileWaveWithCheckpoint(
+      wave65,
+      {
+        waveId: 'wave-65',
+        checkpoint: {
+          checkpointId: 'ckpt-65',
+          waveId: 'wave-65',
+          status: 'ready',
+          capturedAt: 1_735_000_000_000,
+          rollbackFileCount: 0,
+          rollbackFiles: [],
+          canUndoRollback: false,
+        },
+      },
+      cwd,
+    );
+    expect(reconciled.checkpoint?.rollbackFiles).toHaveLength(50);
+    expect(reconciled.checkpoint?.rollbackFileCount).toBe(65);
+
+    const rollbackCalls: Array<readonly string[]> = [];
+    const mockPort: WaveCheckpointPort = {
+      capture: vi.fn(async (targetCwd: string, waveId: string) => ({
+        checkpointId: 'ckpt-65',
+        waveId,
+        cwd: targetCwd,
+        repoRoot: targetCwd,
+        treeSha: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+        capturedAt: 1_735_000_000_000,
+      })),
+      rollback: vi.fn(async (req) => {
+        rollbackCalls.push(req.filePaths);
+        return {
+          ok: true,
+          checkpointId: req.checkpointId,
+          restoredFiles: req.filePaths,
+          removedNewFiles: [],
+          safetyCheckpointId: 'safety-65',
+          summary: `已回退 ${req.filePaths.length} 个工作区文件`,
+        };
+      }),
+      undoRollback: vi.fn(async (checkpointId: string) => ({
+        ok: true,
+        checkpointId,
+        restoredFiles: [],
+        removedNewFiles: [],
+        summary: '已撤销回退',
+      })),
+    };
+
+    const tracker = new WaveCheckpointTracker({
+      checkpointPort: mockPort,
+      onUpdated: () => undefined,
+    });
+    tracker.ensureCheckpoint(cwd, 'wave-65');
+    tracker.observeWorkspaceWave(cwd, wave65);
+    await vi.waitFor(() => {
+      expect(tracker.hasActiveCheckpoint(cwd)).toBe(true);
+    });
+
+    // 1. Omitted filePaths -> full 65 files
+    const resOmitted = await tracker.rollbackWave({ cwd, waveId: 'wave-65' });
+    expect(resOmitted.ok).toBe(true);
+    expect(rollbackCalls[0]).toEqual(all65Files);
+
+    // 2. Legacy 50-file truncated preview list -> upgraded to full 65 files
+    const resLegacy50 = await tracker.rollbackWave({
+      cwd,
+      waveId: 'wave-65',
+      filePaths: all65Files.slice(0, 50),
+    });
+    expect(resLegacy50.ok).toBe(true);
+    expect(rollbackCalls[1]).toEqual(all65Files);
+
+    // 3. Explicit small subset -> exact subset rollback
+    const resSubset = await tracker.rollbackWave({
+      cwd,
+      waveId: 'wave-65',
+      filePaths: ['src/file-01.ts'],
+    });
+    expect(resSubset.ok).toBe(true);
+    expect(rollbackCalls[2]).toEqual(['src/file-01.ts']);
+
+    tracker.stop();
+  });
+
+  it('marks wave as rolled_back with canUndoRollback when rollback partially fails with a safetyCheckpointId', async () => {
+    const cwd = '/tmp/vigil-partial-fail-repo';
+    const updatedCwds: string[] = [];
+    const mockPort: WaveCheckpointPort = {
+      capture: vi.fn(async (targetCwd: string, waveId: string) => ({
+        checkpointId: 'ckpt-partial',
+        waveId,
+        cwd: targetCwd,
+        repoRoot: targetCwd,
+        treeSha: 'cccccccccccccccccccccccccccccccccccccccc',
+        capturedAt: 1_735_000_000_000,
+      })),
+      rollback: vi.fn(async (req) => ({
+        ok: false,
+        checkpointId: req.checkpointId,
+        restoredFiles: ['src/a.ts'],
+        removedNewFiles: [],
+        safetyCheckpointId: 'safety-partial-1',
+        summary: '部分文件回退失败：EACCES',
+        error: 'EACCES',
+      })),
+      undoRollback: vi.fn(async (checkpointId: string) => ({
+        ok: true,
+        checkpointId,
+        restoredFiles: ['src/a.ts'],
+        removedNewFiles: [],
+        summary: '已撤销回退',
+      })),
+    };
+
+    const tracker = new WaveCheckpointTracker({
+      checkpointPort: mockPort,
+      onUpdated: (cwdKey) => updatedCwds.push(cwdKey),
+    });
+    tracker.ensureCheckpoint(cwd, 'wave-partial');
+    tracker.observeWorkspaceWave(
+      cwd,
+      makeWave({
+        id: 'wave-partial',
+        codeChanges: [
+          { path: 'src/a.ts', addedLines: 1, removedLines: 0, symbols: [] },
+          { path: 'src/b.ts', addedLines: 1, removedLines: 0, symbols: [] },
+        ],
+      }),
+    );
+    await vi.waitFor(() => {
+      expect(tracker.hasActiveCheckpoint(cwd)).toBe(true);
+    });
+
+    const rb = await tracker.rollbackWave({ cwd, waveId: 'wave-partial' });
+    expect(rb.ok).toBe(false);
+    expect(rb.safetyCheckpointId).toBe('safety-partial-1');
+
+    const info = tracker.getCheckpointInputMap().get(cwd)?.checkpoint;
+    expect(info?.status).toBe('rolled_back');
+    expect(info?.canUndoRollback).toBe(true);
+    expect(info?.rollbackFiles).toEqual(['src/a.ts']);
+    expect(updatedCwds.length).toBeGreaterThanOrEqual(2);
+
+    tracker.stop();
   });
 });

@@ -172,8 +172,11 @@ struct CostAuditView: View {
                     subtitle: "跨 Agent 真实未缓存 Token 消耗、缓存失效与空转浪费透视，0-Token 本地计算。"
                 )
             }
-            controlsSection
-            panoramaSection
+            VStack(alignment: .leading, spacing: 0) {
+                controlsSection
+                panoramaSection
+            }
+            .settingsTourAnchor(.costControls)
             behaviorInsightsSection
             tasksSection
                 .id("costAuditTasksAnchor")
@@ -191,129 +194,98 @@ struct CostAuditView: View {
         }
     }
 
-    // MARK: - 分组 1：顶部控制条
+    // MARK: - 分组 1：顶部控制条（无边框轻量工具栏）
 
     private var controlsSection: some View {
         let agents = snapshot?.byAgent ?? []
 
-        return VigilSettingsSection("耗能范围与体检", isFirst: true) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .center, spacing: 12) {
-                    VigilSegmentedPicker(
-                        options: Self.dayOptions,
-                        selection: selectedDays,
-                        titleForOption: { "\($0) 天" },
-                        expands: false
-                    ) { days in
-                        guard selectedDays != days else { return }
-                        selectedDays = days
-                        store.refreshCostAudit(days: days, sync: false)
-                    }
-
-                    Spacer(minLength: 8)
-
-                    if isAnalyzing {
-                        HStack(spacing: 6) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text("正在归因扫描…")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(VigilSettingsTheme.rowDescription)
-                        }
-                    } else if let updatedAt = snapshot?.updatedAt, updatedAt > 0 {
-                        Text("更新于 \(formattedTime(updatedAt))")
-                            .font(.system(size: 11, weight: .regular))
-                            .foregroundStyle(Color.white.opacity(0.45))
-                    }
-
-                    VigilActionButton(
-                        title: isAnalyzing ? "分析中…" : "刷新数据",
-                        icon: isAnalyzing ? "hourglass" : "arrow.clockwise",
-                        tone: .neutral
-                    ) {
-                        store.refreshCostAudit(days: selectedDays, sync: true)
-                    }
-                    .disabled(isAnalyzing)
-                    .opacity(isAnalyzing ? 0.65 : 1.0)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 12) {
+                VigilSegmentedPicker(
+                    options: Self.dayOptions,
+                    selection: selectedDays,
+                    titleForOption: { "\($0) 天" },
+                    expands: false
+                ) { days in
+                    guard selectedDays != days else { return }
+                    selectedDays = days
+                    store.refreshCostAudit(days: days, sync: false)
                 }
 
-                if !agents.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            agentFilterChip(
-                                title: "全部",
-                                accentColor: PulsePalette.sky,
-                                isSelected: selectedAgentFilter == nil
+                Spacer(minLength: 8)
+
+                if isAnalyzing {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("正在归因扫描…")
+                            .font(VigilSettingsTypography.captionMedium)
+                            .foregroundStyle(VigilSettingsTheme.rowDescription)
+                    }
+                } else if let updatedAt = snapshot?.updatedAt, updatedAt > 0 {
+                    Text("更新于 \(formattedTime(updatedAt))")
+                        .font(VigilSettingsTypography.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(VigilSettingsTheme.metaText)
+                }
+
+                VigilActionButton(
+                    title: isAnalyzing ? "分析中…" : "刷新数据",
+                    icon: isAnalyzing ? "hourglass" : "arrow.clockwise",
+                    tone: .neutral,
+                    compact: true
+                ) {
+                    store.refreshCostAudit(days: selectedDays, sync: true)
+                }
+                .disabled(isAnalyzing)
+                .opacity(isAnalyzing ? 0.65 : 1.0)
+            }
+
+            if !agents.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        VigilFilterPill(
+                            title: "全部",
+                            isSelected: selectedAgentFilter == nil
+                        ) {
+                            selectedAgentFilter = nil
+                        }
+
+                        ForEach(agents) { row in
+                            VigilFilterPill(
+                                title: Self.agentDisplayName(for: row.agent),
+                                dotColor: AgentBrand(agentType: row.agent).accentColor,
+                                isSelected: selectedAgentFilter == row.agent
                             ) {
-                                selectedAgentFilter = nil
-                            }
-
-                            ForEach(agents) { row in
-                                agentFilterChip(
-                                    title: Self.agentDisplayName(for: row.agent),
-                                    accentColor: AgentBrand(agentType: row.agent).accentColor,
-                                    isSelected: selectedAgentFilter == row.agent
-                                ) {
-                                    selectedAgentFilter = (selectedAgentFilter == row.agent) ? nil : row.agent
-                                }
+                                selectedAgentFilter = (selectedAgentFilter == row.agent) ? nil : row.agent
                             }
                         }
                     }
-                }
-
-                if snapshot?.status == .error {
-                    HStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(PulsePalette.amber)
-                        Text(snapshot?.errorMessage ?? "耗能解剖扫描未完成，请稍后重试。")
-                            .font(.system(size: 12, weight: .regular))
-                            .foregroundStyle(PulsePalette.amber.opacity(0.95))
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(.top, 2)
+                    .padding(.vertical, 1)
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 13)
-        }
-    }
 
-    private func agentFilterChip(
-        title: String,
-        accentColor: Color,
-        isSelected: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(isSelected ? PulsePalette.sky : accentColor.opacity(0.85))
-                    .frame(width: 6, height: 6)
-                Text(title)
-                    .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
-                    .foregroundStyle(
-                        isSelected ? Color.white.opacity(0.96) : Color.white.opacity(0.70)
-                    )
-                    .lineLimit(1)
+            if snapshot?.status == .error {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(VigilSettingsTypography.controlStrong)
+                        .foregroundStyle(PulsePalette.amber)
+                    Text(snapshot?.errorMessage ?? "耗能解剖扫描未完成，请稍后重试。")
+                        .font(VigilSettingsTypography.body)
+                        .foregroundStyle(PulsePalette.amber.opacity(0.95))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.top, 2)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4.5)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(isSelected ? PulsePalette.sky.opacity(0.16) : Color.white.opacity(0.055))
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .stroke(
-                                isSelected ? PulsePalette.sky.opacity(0.42) : Color.white.opacity(0.09),
-                                lineWidth: 1
-                            )
-                    )
-            )
         }
-        .buttonStyle(.plain)
-        .focusable(false)
-        .focusEffectDisabled()
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: VigilSettingsRadius.card, style: .continuous)
+                .fill(VigilSettingsTheme.insetSurface)
+        )
+        .padding(.top, 16)
     }
 
     // MARK: - 分组 2：全景四口径核心条
@@ -332,7 +304,7 @@ struct CostAuditView: View {
                         value: formatTokens(totalBurn),
                         valueTint: VigilSettingsTheme.rowTitle,
                         badge: nil,
-                        subtitle: "未命中输入 \(formatTokens(metrics.burnInput)) · 输出 \(formatTokens(metrics.burnOutput))"
+                        subtitle: "输入 \(formatTokens(metrics.burnInput)) · 输出 \(formatTokens(metrics.burnOutput))"
                     )
 
                     verticalDivider
@@ -393,41 +365,30 @@ struct CostAuditView: View {
     ) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             Text(title)
-                .font(.system(size: 11.5, weight: .medium))
+                .font(VigilSettingsTypography.captionMedium)
                 .foregroundStyle(VigilSettingsTheme.rowDescription)
                 .lineLimit(1)
 
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(value)
-                    .font(.system(size: 20, weight: .semibold, design: .rounded))
+                    .font(VigilSettingsTypography.kpi)
                     .monospacedDigit()
                     .foregroundStyle(valueTint)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
 
                 if let badge {
-                    Text(badge.text)
-                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                    VigilSoftTag(title: badge.text, tint: badge.tint, fillOpacity: 0.14)
                         .monospacedDigit()
-                        .foregroundStyle(badge.tint)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1.5)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(badge.tint.opacity(0.14))
-                                .overlay(
-                                    Capsule(style: .continuous)
-                                        .stroke(badge.tint.opacity(0.30), lineWidth: 1)
-                                )
-                        )
                 }
             }
 
             Text(subtitle)
-                .font(.system(size: 11, weight: .regular))
-                .foregroundStyle(Color.white.opacity(0.50))
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
+                .font(VigilSettingsTypography.caption)
+                .monospacedDigit()
+                .foregroundStyle(VigilSettingsTheme.metaText)
+                .lineLimit(1)
+                .minimumScaleFactor(0.82)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 14)
@@ -436,7 +397,7 @@ struct CostAuditView: View {
     private func cacheSubtitle(cacheWrite: Int, costUsd: Double?) -> String {
         let base = "写入 \(formatTokens(cacheWrite))"
         if let costUsd, costUsd > 0 {
-            return "\(base) · 参考费用 $\(String(format: "%.2f", costUsd))"
+            return "\(base) · 约 $\(String(format: "%.2f", costUsd))"
         }
         return base
     }
@@ -446,6 +407,7 @@ struct CostAuditView: View {
             (row: row, burn: max(0, row.burnInput + row.burnOutput))
         }
         let grandTotal = items.reduce(0) { $0 + $1.burn }
+        let percentages = roundedPercentagesSummingTo100(items.map(\.burn))
 
         return VStack(alignment: .leading, spacing: 7) {
             if grandTotal > 0 {
@@ -464,20 +426,20 @@ struct CostAuditView: View {
             }
 
             HStack(spacing: 14) {
-                ForEach(items, id: \.row.id) { item in
-                    let pct = grandTotal > 0
-                        ? Int((Double(item.burn) / Double(grandTotal) * 100).rounded())
-                        : 0
+                ForEach(Array(items.enumerated()), id: \.element.row.id) { index, item in
+                    let pct = percentages[index]
                     HStack(spacing: 5) {
                         Circle()
                             .fill(AgentBrand(agentType: item.row.agent).accentColor)
                             .frame(width: 6, height: 6)
                         Text("\(Self.agentDisplayName(for: item.row.agent)) \(pct)%")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(Color.white.opacity(0.72))
+                            .font(VigilSettingsTypography.captionMedium)
+                            .monospacedDigit()
+                            .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
                         Text("(\(formatTokens(item.burn)))")
-                            .font(.system(size: 10.5, weight: .regular, design: .monospaced))
-                            .foregroundStyle(Color.white.opacity(0.45))
+                            .font(VigilSettingsTypography.code)
+                            .monospacedDigit()
+                            .foregroundStyle(VigilSettingsTheme.metaText)
                     }
                 }
                 Spacer(minLength: 0)
@@ -485,17 +447,66 @@ struct CostAuditView: View {
         }
     }
 
+    /// 最大余数法（Hamilton 方法）确保各 Agent 整数百分比在总消耗 > 0 时严格相加等于 100%。
+    private func roundedPercentagesSummingTo100(_ values: [Int]) -> [Int] {
+        let total = values.reduce(0) { $0 + max(0, $1) }
+        guard total > 0, !values.isEmpty else {
+            return Array(repeating: 0, count: values.count)
+        }
+
+        var floors = [Int](repeating: 0, count: values.count)
+        var remainders: [(index: Int, remainder: Double, value: Int)] = []
+        var floorSum = 0
+
+        for (index, raw) in values.enumerated() {
+            let value = max(0, raw)
+            let exact = Double(value) / Double(total) * 100.0
+            let floored = Int(floor(exact))
+            floors[index] = floored
+            floorSum += floored
+            if value > 0 {
+                remainders.append((index: index, remainder: exact - Double(floored), value: value))
+            }
+        }
+
+        let deficit = max(0, 100 - floorSum)
+        if deficit > 0 {
+            let sorted = remainders.sorted { lhs, rhs in
+                if abs(lhs.remainder - rhs.remainder) > 1e-9 {
+                    return lhs.remainder > rhs.remainder
+                }
+                if lhs.value != rhs.value {
+                    return lhs.value > rhs.value
+                }
+                return lhs.index < rhs.index
+            }
+            for item in sorted.prefix(deficit) {
+                floors[item.index] += 1
+            }
+        }
+
+        return floors
+    }
+
     // MARK: - 分组 3：行为启发卡区
 
     private var behaviorInsightsSection: some View {
         let insights = snapshot?.behaviorInsights ?? []
+        let primaryActionableIndex: Int = insights.firstIndex(where: { insight in
+            if insight.actionKind == "enable_playbook",
+               let resolved = resolvePlaybookAction(playbookId: insight.recommendedPlaybookId),
+               resolved.alreadyEnabledAll {
+                return false
+            }
+            return true
+        }) ?? 0
 
         return VigilSettingsSection("行为启发与省 Token 机会") {
             if insights.isEmpty {
                 HStack(alignment: .center, spacing: 10) {
                     Image(systemName: snapshot?.status == .ready ? "checkmark.seal.fill" : "waveform.path.ecg")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(snapshot?.status == .ready ? PulsePalette.emerald : Color.white.opacity(0.55))
+                        .font(VigilSettingsTypography.sectionTitle)
+                        .foregroundStyle(snapshot?.status == .ready ? PulsePalette.emerald : VigilSettingsTheme.metaText)
 
                     VStack(alignment: .leading, spacing: 3) {
                         Text(
@@ -503,7 +514,7 @@ struct CostAuditView: View {
                                 ? "当前周期内未发现显著的高耗浪费模式"
                                 : (isAnalyzing ? "正在提炼近期高耗行为启发…" : "等待生成行为启发报告")
                         )
-                        .font(.system(size: 13, weight: .medium))
+                        .font(VigilSettingsTypography.rowTitle)
                         .foregroundStyle(VigilSettingsTheme.rowTitle)
 
                         Text(
@@ -511,7 +522,7 @@ struct CostAuditView: View {
                                 ? "你的上下文控制、缓存复用与工具调用节奏很稳健。"
                                 : "扫描完成后将自动归类可落地的省 Token 策略与个人习惯优化。"
                         )
-                        .font(.system(size: 12, weight: .regular))
+                        .font(VigilSettingsTypography.body)
                         .foregroundStyle(VigilSettingsTheme.rowDescription)
                     }
                     Spacer(minLength: 0)
@@ -523,100 +534,83 @@ struct CostAuditView: View {
                     if index > 0 {
                         VigilSettingsDivider()
                     }
-                    behaviorInsightRow(insight)
+                    behaviorInsightRow(insight, isPrimaryFocus: index == primaryActionableIndex)
                 }
             }
         }
     }
 
-    private func behaviorInsightRow(_ insight: BehaviorInsightCard) -> some View {
+    private func behaviorInsightRow(_ insight: BehaviorInsightCard, isPrimaryFocus: Bool) -> some View {
         let dotColor = severityColor(insight.severity)
         let extraClue = extractExtraEvidenceClue(from: insight.evidence)
         let linkedPlaybook = insight.actionKind == "enable_playbook"
             ? resolvePlaybookAction(playbookId: insight.recommendedPlaybookId)
             : nil
 
-        return VStack(alignment: .leading, spacing: 7) {
-            // 顶行占满整宽：标题 + 影响任务数，右侧对齐「预计可省」胶囊，彻底避免被按钮挤压折行
-            HStack(alignment: .center, spacing: 8) {
-                Circle()
-                    .fill(dotColor)
-                    .frame(width: 7, height: 7)
+        return HStack(alignment: .center, spacing: 14) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .center, spacing: 8) {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 7, height: 7)
 
-                Text(insight.title)
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(VigilSettingsTheme.rowTitle)
-                    .lineLimit(1)
-
-                if insight.affectedTaskCount > 0 {
-                    Text("影响 \(insight.affectedTaskCount) 个任务")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.58))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(Color.white.opacity(0.06))
-                        )
+                    Text(insight.title)
+                        .font(VigilSettingsTypography.cardTitle)
+                        .foregroundStyle(VigilSettingsTheme.cardTitle)
                         .lineLimit(1)
-                        .fixedSize()
-                }
 
-                Spacer(minLength: 8)
-
-                if insight.estimatedSaveableBurnTokens > 0 {
-                    Text("预计可省 \(formatTokens(insight.estimatedSaveableBurnTokens))")
-                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(PulsePalette.emerald)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2.5)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(PulsePalette.emerald.opacity(0.12))
-                                .overlay(
-                                    Capsule(style: .continuous)
-                                        .stroke(PulsePalette.emerald.opacity(0.26), lineWidth: 1)
-                                )
+                    if insight.affectedTaskCount > 0 {
+                        VigilSoftTag(
+                            title: "影响 \(insight.affectedTaskCount) 个任务",
+                            tint: VigilSettingsTheme.rowDescription,
+                            fillOpacity: 0.06
                         )
-                        .lineLimit(1)
-                        .fixedSize()
-                }
-            }
-
-            // 底行：左侧精炼行动建议 + 关联策略/线索，右侧统一精干按钮
-            HStack(alignment: .center, spacing: 14) {
-                VStack(alignment: .leading, spacing: 4) {
-                    if !insight.suggestion.isEmpty {
-                        Text(humanizeBurnText(insight.suggestion))
-                            .font(.system(size: 12, weight: .regular))
-                            .foregroundStyle(Color.white.opacity(0.76))
-                            .lineSpacing(2)
-                            .fixedSize(horizontal: false, vertical: true)
+                        .monospacedDigit()
                     }
 
-                    if linkedPlaybook != nil || extraClue != nil {
-                        HStack(spacing: 8) {
-                            if let linked = linkedPlaybook {
-                                Text("关联策略：\(linked.playbookTitle)")
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(PulsePalette.sky.opacity(0.88))
-                                    .lineLimit(1)
-                            }
-                            if let clue = extraClue {
-                                Text(clue)
-                                    .font(.system(size: 11, weight: .regular, design: .monospaced))
-                                    .foregroundStyle(Color.white.opacity(0.48))
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                            }
+                    if insight.estimatedSaveableBurnTokens > 0 {
+                        VigilSoftTag(
+                            title: "预计可省 \(formatTokens(insight.estimatedSaveableBurnTokens))",
+                            tint: PulsePalette.emerald,
+                            fillOpacity: 0.14
+                        )
+                        .monospacedDigit()
+                    }
+
+                    Spacer(minLength: 0)
+                }
+
+                if !insight.suggestion.isEmpty {
+                    Text(humanizeBurnText(insight.suggestion))
+                        .font(VigilSettingsTypography.body)
+                        .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
+                        .lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if linkedPlaybook != nil || extraClue != nil {
+                    HStack(spacing: 8) {
+                        if let linked = linkedPlaybook {
+                            Text("关联策略：\(linked.playbookTitle)")
+                                .font(VigilSettingsTypography.captionMedium)
+                                .foregroundStyle(PulsePalette.sky.opacity(0.88))
+                                .lineLimit(1)
+                        }
+                        if let clue = extraClue {
+                            Text(clue)
+                                .font(VigilSettingsTypography.code)
+                                .monospacedDigit()
+                                .foregroundStyle(VigilSettingsTheme.metaText)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
                         }
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                insightActionButton(for: insight)
-                    .fixedSize()
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            insightActionButton(for: insight, isPrimaryFocus: isPrimaryFocus)
+                .fixedSize()
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 13)
@@ -630,6 +624,8 @@ struct CostAuditView: View {
             if let range = cleaned.range(of: marker) {
                 let tail = String(cleaned[range.lowerBound...])
                     .trimmingCharacters(in: CharacterSet(charactersIn: "。.,， "))
+                    .replacingOccurrences(of: "典型工具:", with: "典型工具：")
+                    .replacingOccurrences(of: "典型目标:", with: "典型目标：")
                 if !tail.isEmpty { return tail }
             }
         }
@@ -666,15 +662,14 @@ struct CostAuditView: View {
     }
 
     @ViewBuilder
-    private func playbookActionControl(playbookId: String?) -> some View {
+    private func playbookActionControl(playbookId: String?, isPrimaryFocus: Bool) -> some View {
         if let resolved = resolvePlaybookAction(playbookId: playbookId) {
             if resolved.alreadyEnabledAll {
                 HStack(spacing: 6) {
                     VigilStatusBadge(title: "策略已开启", tint: PulsePalette.emerald)
-                    VigilActionButton(
+                    VigilGhostLinkButton(
                         title: "去查看",
-                        icon: "arrow.right",
-                        tone: .neutral
+                        icon: "arrow.right"
                     ) {
                         navigation.focusPlaybook(playbookId)
                     }
@@ -683,7 +678,7 @@ struct CostAuditView: View {
                 VigilActionButton(
                     title: "去配置策略",
                     icon: "slider.horizontal.3",
-                    tone: .neutral
+                    tone: isPrimaryFocus ? .accent : .neutral
                 ) {
                     navigation.focusPlaybook(playbookId)
                 }
@@ -693,7 +688,7 @@ struct CostAuditView: View {
             VigilActionButton(
                 title: "去配置策略",
                 icon: "slider.horizontal.3",
-                tone: .neutral
+                tone: isPrimaryFocus ? .accent : .neutral
             ) {
                 navigation.focusPlaybook(playbookId)
             }
@@ -701,28 +696,28 @@ struct CostAuditView: View {
     }
 
     @ViewBuilder
-    private func insightActionButton(for insight: BehaviorInsightCard) -> some View {
+    private func insightActionButton(for insight: BehaviorInsightCard, isPrimaryFocus: Bool) -> some View {
         switch insight.actionKind {
         case "enable_playbook":
-            playbookActionControl(playbookId: insight.recommendedPlaybookId)
+            playbookActionControl(playbookId: insight.recommendedPlaybookId, isPrimaryFocus: isPrimaryFocus)
         case "distill_asset":
             VigilActionButton(
                 title: "去经验沉淀",
                 icon: "sparkles",
-                tone: .neutral
+                tone: isPrimaryFocus ? .accent : .neutral
             ) {
                 navigation.openExperienceDistill()
             }
         default:
-            viewTypicalTasksButton(for: insight)
+            viewTypicalTasksButton(for: insight, isPrimaryFocus: isPrimaryFocus)
         }
     }
 
-    private func viewTypicalTasksButton(for insight: BehaviorInsightCard) -> some View {
+    private func viewTypicalTasksButton(for insight: BehaviorInsightCard, isPrimaryFocus: Bool) -> some View {
         VigilActionButton(
             title: "查看典型任务",
             icon: "magnifyingglass",
-            tone: .neutral
+            tone: isPrimaryFocus ? .accent : .neutral
         ) {
             focusTypicalTasks(for: insight)
         }
@@ -775,21 +770,17 @@ struct CostAuditView: View {
                         } label: {
                             HStack(spacing: 5) {
                                 Text("仅看：\(filter.label)")
-                                    .font(.system(size: 11, weight: .medium))
+                                    .font(VigilSettingsTypography.captionMedium)
                                     .lineLimit(1)
                                 Image(systemName: "xmark.circle.fill")
-                                    .font(.system(size: 11, weight: .semibold))
+                                    .font(VigilSettingsTypography.captionStrong)
                             }
                             .foregroundStyle(PulsePalette.sky)
                             .padding(.horizontal, 9)
                             .padding(.vertical, 4)
                             .background(
                                 Capsule(style: .continuous)
-                                    .fill(PulsePalette.sky.opacity(0.13))
-                                    .overlay(
-                                        Capsule(style: .continuous)
-                                            .stroke(PulsePalette.sky.opacity(0.32), lineWidth: 1)
-                                    )
+                                    .fill(PulsePalette.sky.opacity(0.14))
                             )
                         }
                         .buttonStyle(.plain)
@@ -800,8 +791,9 @@ struct CostAuditView: View {
                     Spacer(minLength: 8)
 
                     Text("共 \(tasks.count) 个任务")
-                        .font(.system(size: 11.5, weight: .regular))
-                        .foregroundStyle(Color.white.opacity(0.48))
+                        .font(VigilSettingsTypography.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(VigilSettingsTheme.metaText)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 11)
@@ -813,7 +805,7 @@ struct CostAuditView: View {
                             ? "当前筛选条件下没有命中的任务，可点击上方胶囊清除筛选。"
                             : (isAnalyzing ? "正在扫描任务耗能明细…" : "当前时间窗内暂无高耗任务记录。")
                     )
-                    .font(.system(size: 12.5, weight: .regular))
+                    .font(VigilSettingsTypography.body)
                     .foregroundStyle(VigilSettingsTheme.rowDescription)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 16)
@@ -833,24 +825,26 @@ struct CostAuditView: View {
     private func taskRow(_ task: TaskCostUnit) -> some View {
         let isExpanded = expandedTaskIds.contains(task.taskId)
         let totalBurn = task.totalBurnInput + task.totalBurnOutput
+        let inlineFindings = task.findings.count <= 2 ? task.findings : []
+        let overflowFindings = task.findings.count > 2 ? Array(task.findings.prefix(4)) : []
 
         return VStack(alignment: .leading, spacing: 0) {
             Button {
                 toggleTaskExpanded(task.taskId)
             } label: {
                 VStack(alignment: .leading, spacing: 6) {
-                    // 首行：Agent 品牌小标 + 项目名 + 任务原话 + 规模/验证标签 + 子代理徽章
+                    // 首行：Agent 品牌小标 + 项目名 + 任务原话 + 规模元信息 + 子代理徽章
                     HStack(alignment: .center, spacing: 7) {
                         AgentLogoView(agentType: task.agent, isProcessing: false, size: 15)
 
                         Text(projectDisplayName(task.projectKey))
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(Color.white.opacity(0.76))
+                            .font(VigilSettingsTypography.captionStrong)
+                            .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
 
                         Text(task.intentTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "未命名任务" : task.intentTitle)
-                            .font(.system(size: 13, weight: .medium))
+                            .font(VigilSettingsTypography.rowTitle)
                             .foregroundStyle(VigilSettingsTheme.rowTitle)
                             .lineLimit(1)
                             .truncationMode(.tail)
@@ -867,21 +861,23 @@ struct CostAuditView: View {
                         }
 
                         Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(Color.white.opacity(0.45))
+                            .font(VigilSettingsTypography.captionStrong)
+                            .foregroundStyle(VigilSettingsTheme.metaText)
                     }
 
-                    // 次行：纯单行指标条（强制横向单行，严禁被右侧标签挤压折字）
+                    // 次行：纯单行指标条 + 至多 2 个内联病灶短标签（保证多数行维持整齐双行高度）
                     HStack(alignment: .center, spacing: 6) {
                         Text("未缓存 \(formatTokens(totalBurn))")
-                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                            .foregroundStyle(Color.white.opacity(0.86))
+                            .font(VigilSettingsTypography.codeMedium)
+                            .monospacedDigit()
+                            .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
 
-                        Text("(\(formatTokens(task.totalBurnInput))入/\(formatTokens(task.totalBurnOutput))出)")
-                            .font(.system(size: 10.5, weight: .regular, design: .monospaced))
-                            .foregroundStyle(Color.white.opacity(0.46))
+                        Text("(\(formatTokens(task.totalBurnInput)) 入 / \(formatTokens(task.totalBurnOutput)) 出)")
+                            .font(VigilSettingsTypography.code)
+                            .monospacedDigit()
+                            .foregroundStyle(VigilSettingsTheme.metaText)
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
 
@@ -889,8 +885,9 @@ struct CostAuditView: View {
                             .foregroundStyle(Color.white.opacity(0.25))
 
                         Text("缓存读 \(formatTokens(task.totalCacheRead))")
-                            .font(.system(size: 11, weight: .regular, design: .monospaced))
-                            .foregroundStyle(Color.white.opacity(0.56))
+                            .font(VigilSettingsTypography.code)
+                            .monospacedDigit()
+                            .foregroundStyle(VigilSettingsTheme.rowDescription)
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
 
@@ -898,7 +895,8 @@ struct CostAuditView: View {
                             Text("·")
                                 .foregroundStyle(Color.white.opacity(0.25))
                             Text("可省约 \(formatTokens(task.estimatedWastedBurnTokens))")
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .font(VigilSettingsTypography.codeMedium)
+                                .monospacedDigit()
                                 .foregroundStyle(PulsePalette.amber)
                                 .lineLimit(1)
                                 .fixedSize(horizontal: true, vertical: false)
@@ -908,18 +906,27 @@ struct CostAuditView: View {
                             .foregroundStyle(Color.white.opacity(0.25))
 
                         Text(formatDurationMs(task.durationMs))
-                            .font(.system(size: 11, weight: .regular))
-                            .foregroundStyle(Color.white.opacity(0.52))
+                            .font(VigilSettingsTypography.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(VigilSettingsTheme.metaText)
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
 
-                        Spacer(minLength: 0)
+                        Spacer(minLength: 6)
+
+                        if !inlineFindings.isEmpty {
+                            HStack(spacing: 5) {
+                                ForEach(Array(inlineFindings.enumerated()), id: \.offset) { _, finding in
+                                    findingShortTagPill(finding)
+                                }
+                            }
+                        }
                     }
 
-                    // 第三行：独立一行展示精简病灶短标签，避免挤压数值列
-                    if !task.findings.isEmpty {
+                    // 超过 2 个病灶标签时才折到第 3 行，避免普通行出现孤立 3 行
+                    if !overflowFindings.isEmpty {
                         HStack(spacing: 6) {
-                            ForEach(Array(task.findings.prefix(4).enumerated()), id: \.offset) { _, finding in
+                            ForEach(Array(overflowFindings.enumerated()), id: \.offset) { _, finding in
                                 findingShortTagPill(finding)
                             }
                             Spacer(minLength: 0)
@@ -949,66 +956,38 @@ struct CostAuditView: View {
     }
 
     private func taskScaleBadge(_ task: TaskCostUnit) -> some View {
-        let hasMutations = !task.mutatedFiles.isEmpty
-        let title: String
-        let tint: Color
-        if hasMutations {
-            title = task.verifiedPass
-                ? "改 \(task.mutatedFiles.count) 文件 ✓"
-                : "改 \(task.mutatedFiles.count) 文件"
-            tint = task.verifiedPass ? PulsePalette.emerald : Color.white.opacity(0.68)
-        } else {
-            title = "只读"
-            tint = Color.white.opacity(0.50)
-        }
+        let title = task.mutatedFiles.isEmpty
+            ? "只读"
+            : "改 \(task.mutatedFiles.count) 文件"
 
         return Text(title)
-            .font(.system(size: 10.5, weight: .medium))
-            .foregroundStyle(tint)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(hasMutations && task.verifiedPass ? PulsePalette.emerald.opacity(0.12) : Color.white.opacity(0.06))
-            )
+            .font(VigilSettingsTypography.caption)
+            .monospacedDigit()
+            .foregroundStyle(VigilSettingsTheme.metaText)
             .fixedSize()
     }
 
     private func subagentCountBadge(total: Int, failed: Int) -> some View {
         let hasFailure = failed > 0
         let label = hasFailure ? "\(total) 子代理（\(failed) 失败）" : "\(total) 子代理"
-        let tint = hasFailure ? PulsePalette.amber : Color.white.opacity(0.72)
+        let tint = hasFailure ? PulsePalette.amber : VigilSettingsTheme.bodyEmphasis
 
-        return Text(label)
-            .font(.system(size: 10.5, weight: hasFailure ? .semibold : .medium))
-            .foregroundStyle(tint)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(hasFailure ? PulsePalette.amber.opacity(0.13) : Color.white.opacity(0.06))
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .stroke(hasFailure ? PulsePalette.amber.opacity(0.28) : Color.clear, lineWidth: 1)
-                    )
-            )
-            .fixedSize()
+        return VigilSoftTag(
+            title: label,
+            tint: tint,
+            fillOpacity: hasFailure ? 0.13 : 0.06
+        )
+        .monospacedDigit()
     }
 
     private func findingShortTagPill(_ finding: CostWasteFinding) -> some View {
         let isHigh = finding.severity == "high" || finding.severity == "critical"
-        let tint = isHigh ? PulsePalette.amber : Color.white.opacity(0.64)
-        return Text(shortFindingLabel(for: finding))
-            .font(.system(size: 10, weight: .medium))
-            .foregroundStyle(tint)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 1.5)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(isHigh ? PulsePalette.amber.opacity(0.12) : Color.white.opacity(0.055))
-            )
-            .lineLimit(1)
-            .fixedSize()
+        let tint = isHigh ? PulsePalette.amber : VigilSettingsTheme.rowDescription
+        return VigilSoftTag(
+            title: shortFindingLabel(for: finding),
+            tint: tint,
+            fillOpacity: isHigh ? 0.12 : 0.06
+        )
     }
 
     // MARK: - 单任务深度解剖展开区（轻分隔线分层，无嵌套大卡片）
@@ -1060,24 +1039,27 @@ struct CostAuditView: View {
                     ForEach(topTools) { toolRow in
                         HStack(spacing: 10) {
                             Text(toolRow.tool)
-                                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                                .foregroundStyle(Color.white.opacity(0.88))
+                                .font(VigilSettingsTypography.codeMedium)
+                                .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
                                 .frame(minWidth: 110, alignment: .leading)
                                 .lineLimit(1)
 
                             Text("\(toolRow.calls) 次")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(Color.white.opacity(0.66))
+                                .font(VigilSettingsTypography.captionMedium)
+                                .monospacedDigit()
+                                .foregroundStyle(VigilSettingsTheme.rowDescription)
                                 .frame(width: 52, alignment: .trailing)
 
                             Text("均耗 \(formatTokens(toolRow.avgBurnPerCall))")
-                                .font(.system(size: 11, weight: .regular))
-                                .foregroundStyle(Color.white.opacity(0.60))
+                                .font(VigilSettingsTypography.caption)
+                                .monospacedDigit()
+                                .foregroundStyle(VigilSettingsTheme.rowDescription)
                                 .frame(width: 88, alignment: .trailing)
 
                             Text("输出 \(formatBytes(toolRow.totalResultBytes))")
-                                .font(.system(size: 11, weight: .regular))
-                                .foregroundStyle(Color.white.opacity(0.50))
+                                .font(VigilSettingsTypography.caption)
+                                .monospacedDigit()
+                                .foregroundStyle(VigilSettingsTheme.metaText)
 
                             Spacer(minLength: 0)
                         }
@@ -1102,19 +1084,21 @@ struct CostAuditView: View {
 
             if task.findings.isEmpty && task.subagents.isEmpty && topTools.isEmpty && keyTurns.isEmpty {
                 Text("该任务暂无更多拆解明细。")
-                    .font(.system(size: 11.5, weight: .regular))
+                    .font(VigilSettingsTypography.body)
                     .foregroundStyle(VigilSettingsTheme.rowDescription)
             }
         }
         .padding(.horizontal, 16)
         .padding(.bottom, 14)
-        .background(Color.white.opacity(0.02))
+        .background(VigilSettingsTheme.insetSurface)
     }
 
     private func anatomySubheader(_ title: String) -> some View {
         Text(title)
-            .font(.system(size: 11.5, weight: .semibold))
-            .foregroundStyle(Color.white.opacity(0.56))
+            .font(VigilSettingsTypography.subsectionTitle)
+            .tracking(0.3)
+            .foregroundStyle(VigilSettingsTheme.subsectionTitle)
+            .padding(.top, 4)
     }
 
     private var lightHairline: some View {
@@ -1132,33 +1116,35 @@ struct CostAuditView: View {
                         .frame(width: 6, height: 6)
 
                     Text(finding.title)
-                        .font(.system(size: 12.5, weight: .semibold))
+                        .font(VigilSettingsTypography.controlStrong)
                         .foregroundStyle(VigilSettingsTheme.rowTitle)
 
                     if finding.wastedBurnTokens > 0 {
                         Text("约浪费 \(formatTokens(finding.wastedBurnTokens))")
-                            .font(.system(size: 10.5, weight: .medium))
+                            .font(VigilSettingsTypography.captionMedium)
+                            .monospacedDigit()
                             .foregroundStyle(PulsePalette.amber)
                     }
 
                     if finding.amplifiedCacheTokens > 0 {
                         Text("缓存放大 \(formatTokens(finding.amplifiedCacheTokens))")
-                            .font(.system(size: 10.5, weight: .regular))
-                            .foregroundStyle(Color.white.opacity(0.56))
+                            .font(VigilSettingsTypography.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(VigilSettingsTheme.metaText)
                     }
                 }
 
                 if !finding.summary.isEmpty {
                     Text(humanizeBurnText(finding.summary))
-                        .font(.system(size: 11.5, weight: .regular))
-                        .foregroundStyle(Color.white.opacity(0.74))
+                        .font(VigilSettingsTypography.body)
+                        .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
                         .lineSpacing(2)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
                 if let tip = nonEmpty(finding.habitTip) {
                     Text("优化建议：\(humanizeBurnText(tip))")
-                        .font(.system(size: 11.5, weight: .regular))
+                        .font(VigilSettingsTypography.body)
                         .foregroundStyle(PulsePalette.emerald.opacity(0.90))
                         .lineSpacing(2)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1167,7 +1153,7 @@ struct CostAuditView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
             if finding.actionKind == "enable_playbook" {
-                playbookActionControl(playbookId: finding.recommendedPlaybookId)
+                playbookActionControl(playbookId: finding.recommendedPlaybookId, isPrimaryFocus: false)
             } else if finding.actionKind == "distill_asset" {
                 VigilActionButton(
                     title: "去经验沉淀",
@@ -1188,19 +1174,19 @@ struct CostAuditView: View {
         return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 8) {
                 Text(Self.agentDisplayName(for: node.agent))
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(0.88))
+                    .font(VigilSettingsTypography.captionStrong)
+                    .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
 
                 if !node.sourceKind.isEmpty {
                     Text(localizedSourceKind(node.sourceKind))
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.55))
+                        .font(VigilSettingsTypography.captionMedium)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
                 }
 
                 if let model = nonEmpty(node.model) {
                     Text(model)
-                        .font(.system(size: 10.5, weight: .regular, design: .monospaced))
-                        .foregroundStyle(Color.white.opacity(0.48))
+                        .font(VigilSettingsTypography.code)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
@@ -1208,32 +1194,31 @@ struct CostAuditView: View {
                 Spacer(minLength: 6)
 
                 Text("\(node.turns) 轮")
-                    .font(.system(size: 11, weight: .regular))
-                    .foregroundStyle(Color.white.opacity(0.62))
+                    .font(VigilSettingsTypography.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(VigilSettingsTheme.rowDescription)
 
                 Text("消耗 \(formatTokens(nodeBurn))")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.78))
+                    .font(VigilSettingsTypography.captionMedium)
+                    .monospacedDigit()
+                    .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
 
                 Text(formatDurationMs(node.durationMs))
-                    .font(.system(size: 11, weight: .regular))
-                    .foregroundStyle(Color.white.opacity(0.52))
+                    .font(VigilSettingsTypography.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(VigilSettingsTheme.metaText)
 
-                Text(statusTitle)
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(statusTint)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1.5)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(statusTint.opacity(0.13))
-                    )
+                VigilSoftTag(
+                    title: statusTitle,
+                    tint: statusTint,
+                    fillOpacity: 0.13
+                )
             }
 
             if !node.duplicateReadFiles.isEmpty {
                 let names = node.duplicateReadFiles.map { shortFileName($0) }.joined(separator: "、")
                 Text("重复读取文件：\(names)")
-                    .font(.system(size: 11, weight: .regular))
+                    .font(VigilSettingsTypography.caption)
                     .foregroundStyle(PulsePalette.amber.opacity(0.90))
                     .lineLimit(2)
             }
@@ -1246,24 +1231,27 @@ struct CostAuditView: View {
 
         return HStack(alignment: .center, spacing: 8) {
             Text("#\(turn.seq)")
-                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                .foregroundStyle(Color.white.opacity(0.75))
+                .font(VigilSettingsTypography.codeMedium)
+                .monospacedDigit()
+                .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
                 .frame(width: 34, alignment: .leading)
 
             Text("上下文 \(formatTokens(turn.contextSize)) (\(deltaPrefix)\(formatTokens(turn.contextDelta)))")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(turn.contextDelta >= 15_000 ? PulsePalette.amber : Color.white.opacity(0.72))
+                .font(VigilSettingsTypography.captionMedium)
+                .monospacedDigit()
+                .foregroundStyle(turn.contextDelta >= 15_000 ? PulsePalette.amber : VigilSettingsTheme.bodyEmphasis)
                 .fixedSize()
 
             Text("本轮 \(formatTokens(turnBurn))")
-                .font(.system(size: 11, weight: .regular))
-                .foregroundStyle(Color.white.opacity(0.60))
+                .font(VigilSettingsTypography.caption)
+                .monospacedDigit()
+                .foregroundStyle(VigilSettingsTheme.rowDescription)
                 .fixedSize()
 
             if !turn.toolNames.isEmpty {
                 Text(turn.toolNames.prefix(3).joined(separator: ", "))
-                    .font(.system(size: 10.5, weight: .regular, design: .monospaced))
-                    .foregroundStyle(Color.white.opacity(0.50))
+                    .font(VigilSettingsTypography.code)
+                    .foregroundStyle(VigilSettingsTheme.metaText)
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
@@ -1273,16 +1261,11 @@ struct CostAuditView: View {
             if !turn.flags.isEmpty {
                 HStack(spacing: 4) {
                     ForEach(Array(turn.flags.prefix(2).enumerated()), id: \.offset) { _, flag in
-                        Text(localizedTurnFlag(flag))
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(PulsePalette.amber)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(PulsePalette.amber.opacity(0.12))
-                            )
-                            .fixedSize()
+                        VigilSoftTag(
+                            title: localizedTurnFlag(flag),
+                            tint: PulsePalette.amber,
+                            fillOpacity: 0.12
+                        )
                     }
                 }
             }
@@ -1316,7 +1299,7 @@ struct CostAuditView: View {
         case "high", "critical", "warning":
             return PulsePalette.amber
         default:
-            return Color.white.opacity(0.45)
+            return VigilSettingsTheme.metaText
         }
     }
 

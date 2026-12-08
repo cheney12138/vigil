@@ -270,14 +270,14 @@ struct CompletionPeekBarView: View {
                             .frame(width: 6, height: 6)
 
                         Text(peek.title)
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(NotchTypography.compactTitle)
                             .foregroundStyle(PulsePalette.primaryText)
                             .lineLimit(1)
                             .truncationMode(.tail)
 
                         if peek.remainingBusyCount > 0 {
                             Text("· 余 \(peek.remainingBusyCount) 运行中")
-                                .font(.system(size: 10, weight: .medium))
+                                .font(NotchTypography.rowSecondary)
                                 .monospacedDigit()
                                 .foregroundStyle(PulsePalette.secondaryText)
                                 .lineLimit(1)
@@ -286,7 +286,7 @@ struct CompletionPeekBarView: View {
                     }
 
                     Text(peek.subtitle)
-                        .font(.system(size: 10.5, weight: .medium))
+                        .font(NotchTypography.rowSecondary)
                         .foregroundStyle(PulsePalette.secondaryText)
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -351,7 +351,7 @@ struct CompletionPeekBarView: View {
     ) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 9.5, weight: .semibold))
+                .font(NotchTypography.rowSecondaryStrong)
                 .lineLimit(1)
                 .foregroundStyle(foreground)
                 .padding(.horizontal, 8)

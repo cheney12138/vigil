@@ -2601,4 +2601,139 @@ describe('Carbon 审计数据质量修复', () => {
       totalTokens: 4050,
     });
   });
+
+  it('在 stripAgyOutputNoise 前判定 sandboxBlocked：纯沙箱 EPERM 标 sandboxBlocked: true，真实编译错不标', () => {
+    const sandboxNotice =
+      'There were sandbox errors that may or may not be related to the failure. If you think the failure is because of running in the sandbox, you can run the command again with `BypassSandbox` set to true.';
+
+    const { events: epermEvents } = parse([
+      userInput('修复服务并跑测试'),
+      planner(1, [{ name: 'edit_file', args: agyArgs([['Path', `${CWD}/src/server.ts`], ['Target', 'a'], ['Replacement', 'b']]) }]),
+      generic(2, 'Edited src/server.ts'),
+      planner(3, [{ name: 'run_command', args: agyArgs([['CommandLine', 'npx vitest run']]) }]),
+      generic(
+        4,
+        `Command exited with code 1.\n\n${sandboxNotice}\n\nCommand output:\nError: connect EPERM 127.0.0.1:8080`,
+        { status: 'ERROR' },
+      ),
+    ]);
+
+    const epermFinished = finished(epermEvents);
+    expect(epermFinished[1]?.isError).toBe(true);
+    expect(epermFinished[1]?.sandboxBlocked).toBe(true);
+
+    const epermEngine = new SessionEngine();
+    epermEngine.append({
+      kind: 'session_meta',
+      id: `${CONV}:meta1`,
+      parentId: null,
+      ts: Date.parse(TS),
+      sessionId: CONV,
+      cwd: CWD,
+      agentType: 'antigravity',
+    });
+    epermEngine.appendAll(epermEvents);
+    const epermReceipt = epermEngine.getProjection().turns[0]?.deliveryReceipt;
+    expect(epermReceipt?.verdict).toBe('unverified_mutation');
+    expect(epermReceipt?.sandboxBlocked).toBe(true);
+
+    // Real TS compile error with AGY sandbox wrapper must NOT set sandboxBlocked and must stay failing_exit
+    const { events: compileEvents } = parse([
+      userInput('修复类型并编译'),
+      planner(1, [{ name: 'edit_file', args: agyArgs([['Path', `${CWD}/src/a.ts`], ['Target', 'a'], ['Replacement', 'b']]) }]),
+      generic(2, 'Edited src/a.ts'),
+      planner(3, [{ name: 'run_command', args: agyArgs([['CommandLine', 'npm run typecheck']]) }]),
+      generic(
+        4,
+        `Command exited with code 1.\n\n${sandboxNotice}\n\nCommand output:\nsrc/a.ts(3,1): error TS2304: Cannot find name 'Missing'.`,
+        { status: 'ERROR' },
+      ),
+    ]);
+    const compileFinished = finished(compileEvents);
+    expect(compileFinished[1]?.isError).toBe(true);
+    expect(compileFinished[1]?.sandboxBlocked).toBeUndefined();
+
+    const compileEngine = new SessionEngine();
+    compileEngine.append({
+      kind: 'session_meta',
+      id: `${CONV}:meta2`,
+      parentId: null,
+      ts: Date.parse(TS),
+      sessionId: CONV,
+      cwd: CWD,
+      agentType: 'antigravity',
+    });
+    compileEngine.appendAll(compileEvents);
+    const compileReceipt = compileEngine.getProjection().turns[0]?.deliveryReceipt;
+    expect(compileReceipt?.verdict).toBe('failing_exit');
+    expect(compileReceipt?.sandboxBlocked).toBeUndefined();
+  });
+
+  it('AntigravityLiveTailer.resolveTargets 在 activeWindowMs 与 maxActiveConversations 裁剪时仍保留在途子代理的父会话', async () => {
+    const rootTemp = await makeTempAgy('agy-parent-aged');
+    tempRoots.push(rootTemp.root);
+    const childDir = path.join(rootTemp.root, 'brain', 'agy-child-live', '.system_generated', 'logs');
+    await mkdir(childDir, { recursive: true });
+    const childTranscript = path.join(childDir, 'transcript.jsonl');
+
+    const nowMs = Date.parse('2026-01-02T12:00:00Z');
+    const agedParentTime = agyTimestamp(new Date(nowMs - 48 * 60 * 60 * 1000)); // 48h ago (outside 1h window)
+    const activeChildTime = agyTimestamp(new Date(nowMs - 10_000));
+
+    const db = createSummariesDb(rootTemp.dbPath);
+    db.prepare(
+      `INSERT INTO conversation_summaries
+       (conversation_id, title, status, not_fully_idle, last_modified_time, workspace_uris, parent_conversation_id, killed)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'agy-parent-aged',
+      '老父会话',
+      'CASCADE_RUN_STATUS_IDLE',
+      0,
+      agedParentTime,
+      JSON.stringify([`file://${CWD}`]),
+      '',
+      0,
+    );
+    db.prepare(
+      `INSERT INTO conversation_summaries
+       (conversation_id, title, status, not_fully_idle, last_modified_time, workspace_uris, parent_conversation_id, killed)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'agy-child-live',
+      '活跃子代理',
+      'CASCADE_RUN_STATUS_RUNNING',
+      1,
+      activeChildTime,
+      JSON.stringify([`file://${CWD}-other`]),
+      'agy-parent-aged',
+      0,
+    );
+    db.close();
+
+    await writeFile(
+      rootTemp.transcriptPath,
+      toJsonl([userInput('老父会话任务', 'USER_EXPLICIT', 0)]),
+    );
+    await writeFile(
+      childTranscript,
+      toJsonl([userInput('活跃子任务', 'USER_EXPLICIT', 0)]),
+    );
+
+    const batches: LiveFactsBatch[] = [];
+    const tailer = new AntigravityLiveTailer({
+      antigravityRoot: rootTemp.root,
+      dbPath: rootTemp.dbPath,
+      activeWindowMs: 60 * 60 * 1000, // 1h window excludes agedParentTime
+      maxActiveConversations: 1, // cap 1 even if parent were in window
+      pollIntervalMs: POLL_MS,
+      now: () => nowMs,
+    });
+    await tailer.start((batch) => batches.push(batch));
+
+    const emittedIds = new Set(batches.map((b) => b.sessionId));
+    expect(emittedIds.has('agy-child-live')).toBe(true);
+    expect(emittedIds.has('agy-parent-aged')).toBe(true);
+    await tailer.stop();
+  });
 });

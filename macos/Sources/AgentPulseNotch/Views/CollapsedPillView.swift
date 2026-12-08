@@ -207,7 +207,7 @@ struct CollapsedPillView: View {
         } else if workerCount > 1 {
             let badgeColor = isAlerting ? PulsePalette.coral : PulsePalette.sky
             Text("×\(workerCount)")
-                .font(.system(size: 9, weight: .bold, design: .rounded))
+                .font(NotchTypography.microBadgeRounded)
                 .monospacedDigit()
                 .foregroundStyle(badgeColor)
                 .padding(.horizontal, 4.5)
@@ -223,11 +223,11 @@ struct CollapsedPillView: View {
                 .foregroundStyle(PulsePalette.coral)
         } else if logoIsProcessing && isWaitingUser {
             Image(systemName: "hand.raised.fill")
-                .font(.system(size: 9.5, weight: .semibold))
+                .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(PulsePalette.amber.opacity(0.95))
         } else if logoIsProcessing && isWatching {
             Image(systemName: "eye.fill")
-                .font(.system(size: 9.5, weight: .semibold))
+                .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(PulsePalette.warn.opacity(0.9))
         }
     }

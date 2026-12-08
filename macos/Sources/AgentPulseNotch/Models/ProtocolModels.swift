@@ -494,6 +494,8 @@ public struct DeliveryReceipt: Codable, Equatable, Sendable {
     public let uncoveredStacks: [String]?
     public let gitReconciled: Bool?
     public let policyViolationCount: Int?
+    public let sandboxBlocked: Bool?
+    public let sandboxBlockedCommand: String?
 
     public init(
         verdict: String,
@@ -502,7 +504,9 @@ public struct DeliveryReceipt: Codable, Equatable, Sendable {
         followUpPrompt: String? = nil,
         uncoveredStacks: [String]? = nil,
         gitReconciled: Bool? = nil,
-        policyViolationCount: Int? = nil
+        policyViolationCount: Int? = nil,
+        sandboxBlocked: Bool? = nil,
+        sandboxBlockedCommand: String? = nil
     ) {
         self.verdict = verdict
         self.summary = summary
@@ -511,11 +515,13 @@ public struct DeliveryReceipt: Codable, Equatable, Sendable {
         self.uncoveredStacks = uncoveredStacks
         self.gitReconciled = gitReconciled
         self.policyViolationCount = policyViolationCount
+        self.sandboxBlocked = sandboxBlocked
+        self.sandboxBlockedCommand = sandboxBlockedCommand
     }
 
     private enum CodingKeys: String, CodingKey {
         case verdict, summary, mutatedSourceFiles, followUpPrompt, uncoveredStacks, gitReconciled
-        case policyViolationCount
+        case policyViolationCount, sandboxBlocked, sandboxBlockedCommand
     }
 
     public init(from decoder: Decoder) throws {
@@ -527,6 +533,8 @@ public struct DeliveryReceipt: Codable, Equatable, Sendable {
         uncoveredStacks = container.tolerant([String].self, forKey: .uncoveredStacks)
         gitReconciled = container.tolerant(Bool.self, forKey: .gitReconciled)
         policyViolationCount = container.tolerant(Int.self, forKey: .policyViolationCount)
+        sandboxBlocked = container.tolerant(Bool.self, forKey: .sandboxBlocked)
+        sandboxBlockedCommand = container.tolerant(String.self, forKey: .sandboxBlockedCommand)
     }
 
     public var parsedVerdict: DeliveryVerdict {
@@ -535,6 +543,7 @@ public struct DeliveryReceipt: Codable, Equatable, Sendable {
 
     public var isVerifiedPass: Bool { verdict == "verified_pass" }
     public var isUnverifiedMutation: Bool { verdict == "unverified_mutation" }
+    public var isSandboxBlocked: Bool { sandboxBlocked == true && isUnverifiedMutation }
     public var isFailingExit: Bool { verdict == "failing_exit" }
     public var isReadOnly: Bool { verdict == "read_only" }
     public var hasUncoveredStacks: Bool { !(uncoveredStacks ?? []).isEmpty }
@@ -819,6 +828,7 @@ public struct SilentRiskFinding: Codable, Equatable, Sendable, Identifiable {
 
     public var id: String { "\(filePath)#\(code)#\(line ?? 0)" }
     public var isHigh: Bool { severity == "high" }
+    public var isUnverifiedOnlyCode: Bool { code == "unverified_source_mutation" }
 
     public init(
         code: String,
@@ -2318,13 +2328,14 @@ public struct WaveWorkerSummary: Codable, Sendable, Identifiable, Equatable {
     public let steeringGuidance: SteeringGuidance?
     public let multicaIssue: MulticaIssueContext?
     public let stalledDetail: String?
+    public let sourcePath: String?
 
     private enum CodingKeys: String, CodingKey {
         case sessionId, agentType, role, roleTitle, promptSnippet, liveState, isRunning, health
         case evidenceLevel, turnId, representativeEpisodeId, stageTitle, whatChanged
         case decisionNote, cacheHit, startedAt, endedAt, actionCount, mutationCount
         case verifyPassCount, verifyFailCount, microSteps, touchedFiles, inspectedFiles
-        case steeringGuidance, multicaIssue, stalledDetail
+        case steeringGuidance, multicaIssue, stalledDetail, sourcePath
     }
 
     public init(from decoder: Decoder) throws {
@@ -2356,6 +2367,7 @@ public struct WaveWorkerSummary: Codable, Sendable, Identifiable, Equatable {
         steeringGuidance = container.tolerant(SteeringGuidance.self, forKey: .steeringGuidance)
         multicaIssue = container.tolerant(MulticaIssueContext.self, forKey: .multicaIssue)
         stalledDetail = container.tolerant(String.self, forKey: .stalledDetail)
+        sourcePath = container.tolerant(String.self, forKey: .sourcePath)
     }
 
     public var durationSeconds: Double? {
@@ -2400,7 +2412,8 @@ public struct WaveWorkerSummary: Codable, Sendable, Identifiable, Equatable {
             inspectedFiles: inspectedFiles,
             steeringGuidance: steeringGuidance,
             multicaIssue: multicaIssue,
-            stalledDetail: liveState == .stalled ? stalledDetail : nil
+            stalledDetail: liveState == .stalled ? stalledDetail : nil,
+            sourcePath: sourcePath
         )
     }
 
@@ -2431,7 +2444,8 @@ public struct WaveWorkerSummary: Codable, Sendable, Identifiable, Equatable {
         inspectedFiles: [String],
         steeringGuidance: SteeringGuidance?,
         multicaIssue: MulticaIssueContext?,
-        stalledDetail: String? = nil
+        stalledDetail: String? = nil,
+        sourcePath: String? = nil
     ) {
         self.sessionId = sessionId
         self.agentType = agentType
@@ -2460,6 +2474,7 @@ public struct WaveWorkerSummary: Codable, Sendable, Identifiable, Equatable {
         self.steeringGuidance = steeringGuidance
         self.multicaIssue = multicaIssue
         self.stalledDetail = stalledDetail
+        self.sourcePath = sourcePath
     }
 }
 
@@ -2544,6 +2559,8 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
     public let executionSurface: ExecutionSurface?
     /// Phase 5: 无窗任务排队的在途实时纠偏摘要。旧版 daemon 不发该字段 → nil。
     public let pendingHeadlessSteering: PendingHeadlessSteeringSummary?
+    /// 来源会话本地文件路径（由 daemon 透传）。旧版 daemon 不发该字段 → nil。
+    public let primarySourcePath: String?
 
     private enum CodingKeys: String, CodingKey {
         case id, mode, title, summary, decisionNote, userPrompt, agentTypes, orchestratorAgentType
@@ -2556,7 +2573,7 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         case activeAlertBanner, liveProgressNote, planSteps, deliveryReceipt, activeGuardrail
         case fileConflicts, handoffSummary, policyViolations, historicalTrap, stopAttribution
         case multicaIssue, liveTelemetry, sessionHygiene, silentRisk, checkpoint
-        case executionSurface, pendingHeadlessSteering
+        case executionSurface, pendingHeadlessSteering, primarySourcePath
     }
 
     public init(from decoder: Decoder) throws {
@@ -2620,6 +2637,7 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         checkpoint = container.tolerant(WaveCheckpointInfo.self, forKey: .checkpoint)
         executionSurface = container.tolerant(ExecutionSurface.self, forKey: .executionSurface)
         pendingHeadlessSteering = container.tolerant(PendingHeadlessSteeringSummary.self, forKey: .pendingHeadlessSteering)
+        primarySourcePath = container.tolerant(String.self, forKey: .primarySourcePath)
     }
 
     public var isHeadlessOrchestrated: Bool {
@@ -2768,7 +2786,8 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
             silentRisk: silentRisk,
             checkpoint: checkpoint,
             executionSurface: executionSurface,
-            pendingHeadlessSteering: pendingHeadlessSteering
+            pendingHeadlessSteering: pendingHeadlessSteering,
+            primarySourcePath: primarySourcePath
         )
     }
 
@@ -2824,7 +2843,8 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         silentRisk: SilentRiskReport? = nil,
         checkpoint: WaveCheckpointInfo? = nil,
         executionSurface: ExecutionSurface? = nil,
-        pendingHeadlessSteering: PendingHeadlessSteeringSummary? = nil
+        pendingHeadlessSteering: PendingHeadlessSteeringSummary? = nil,
+        primarySourcePath: String? = nil
     ) {
         self.id = id
         self.mode = mode
@@ -2878,6 +2898,7 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         self.checkpoint = checkpoint
         self.executionSurface = executionSurface
         self.pendingHeadlessSteering = pendingHeadlessSteering
+        self.primarySourcePath = primarySourcePath
     }
 }
 
@@ -2988,11 +3009,16 @@ public struct WaveCheckpointInfo: Codable, Sendable, Equatable {
     public let canUndoRollback: Bool
     public let lastActionAt: Double?
     public let lastActionSummary: String?
+    public let baselineQuality: String?
+
+    public var isPostMutationBaseline: Bool {
+        baselineQuality == "post_mutation"
+    }
 
     private enum CodingKeys: String, CodingKey {
         case checkpointId, waveId, status, capturedAt
         case rollbackFileCount, rollbackFiles, canUndoRollback
-        case lastActionAt, lastActionSummary
+        case lastActionAt, lastActionSummary, baselineQuality
     }
 
     public init(
@@ -3004,7 +3030,8 @@ public struct WaveCheckpointInfo: Codable, Sendable, Equatable {
         rollbackFiles: [String] = [],
         canUndoRollback: Bool = false,
         lastActionAt: Double? = nil,
-        lastActionSummary: String? = nil
+        lastActionSummary: String? = nil,
+        baselineQuality: String? = nil
     ) {
         self.checkpointId = checkpointId
         self.waveId = waveId
@@ -3015,6 +3042,7 @@ public struct WaveCheckpointInfo: Codable, Sendable, Equatable {
         self.canUndoRollback = canUndoRollback
         self.lastActionAt = lastActionAt
         self.lastActionSummary = lastActionSummary
+        self.baselineQuality = baselineQuality
     }
 
     public init(from decoder: Decoder) throws {
@@ -3028,6 +3056,7 @@ public struct WaveCheckpointInfo: Codable, Sendable, Equatable {
         canUndoRollback = container.tolerant(Bool.self, forKey: .canUndoRollback) ?? false
         lastActionAt = container.tolerant(Double.self, forKey: .lastActionAt)
         lastActionSummary = container.tolerant(String.self, forKey: .lastActionSummary)
+        baselineQuality = container.tolerant(String.self, forKey: .baselineQuality)
     }
 }
 
@@ -5078,12 +5107,67 @@ public struct AgentSourceUsage: Codable, Sendable, Equatable {
     }
 }
 
+public struct ThirdPartyHookMatchEntry: Codable, Sendable, Equatable, Identifiable {
+    public let eventName: String
+    public let providerKey: String?
+    public let jsonPath: String
+    public let matcher: String?
+    public let command: String
+    public let line: Int?
+    public let endLine: Int?
+    public let snippet: String
+    public let missingPath: String?
+
+    public var id: String { "\(jsonPath)::\(command)" }
+
+    public init(
+        eventName: String,
+        providerKey: String? = nil,
+        jsonPath: String,
+        matcher: String? = nil,
+        command: String,
+        line: Int? = nil,
+        endLine: Int? = nil,
+        snippet: String,
+        missingPath: String? = nil
+    ) {
+        self.eventName = eventName
+        self.providerKey = providerKey
+        self.jsonPath = jsonPath
+        self.matcher = matcher
+        self.command = command
+        self.line = line
+        self.endLine = endLine
+        self.snippet = snippet
+        self.missingPath = missingPath
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case eventName, providerKey, jsonPath, matcher, command, line, endLine, snippet, missingPath
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        eventName = container.tolerant(String.self, forKey: .eventName) ?? ""
+        providerKey = container.tolerant(String.self, forKey: .providerKey)
+        jsonPath = container.tolerant(String.self, forKey: .jsonPath) ?? ""
+        matcher = container.tolerant(String.self, forKey: .matcher)
+        command = container.tolerant(String.self, forKey: .command) ?? ""
+        line = container.tolerant(Int.self, forKey: .line)
+        endLine = container.tolerant(Int.self, forKey: .endLine)
+        snippet = container.tolerant(String.self, forKey: .snippet) ?? ""
+        missingPath = container.tolerant(String.self, forKey: .missingPath)
+    }
+}
+
 public struct ThirdPartyHookIssue: Codable, Sendable, Equatable, Identifiable {
     public let kind: String
     public let name: String
     public let missingPath: String?
     public let events: [String]?
     public let message: String
+    public let configPath: String?
+    public let entries: [ThirdPartyHookMatchEntry]
 
     public var id: String { "\(kind):\(name)" }
     public var isBrokenBinary: Bool { kind == "broken_binary" }
@@ -5093,17 +5177,21 @@ public struct ThirdPartyHookIssue: Codable, Sendable, Equatable, Identifiable {
         name: String,
         missingPath: String? = nil,
         events: [String]? = nil,
-        message: String
+        message: String,
+        configPath: String? = nil,
+        entries: [ThirdPartyHookMatchEntry] = []
     ) {
         self.kind = kind
         self.name = name
         self.missingPath = missingPath
         self.events = events
         self.message = message
+        self.configPath = configPath
+        self.entries = entries
     }
 
     private enum CodingKeys: String, CodingKey {
-        case kind, name, missingPath, events, message
+        case kind, name, missingPath, events, message, configPath, entries
     }
 
     public init(from decoder: Decoder) throws {
@@ -5113,6 +5201,8 @@ public struct ThirdPartyHookIssue: Codable, Sendable, Equatable, Identifiable {
         missingPath = container.tolerant(String.self, forKey: .missingPath)
         events = container.lossyOptionalArray(String.self, forKey: .events)
         message = container.tolerant(String.self, forKey: .message) ?? ""
+        configPath = container.tolerant(String.self, forKey: .configPath)
+        entries = container.lossyArray(ThirdPartyHookMatchEntry.self, forKey: .entries)
     }
 }
 
@@ -5129,6 +5219,7 @@ public struct AgentSourceStatus: Codable, Sendable, Identifiable, Equatable {
     public let harnessPackPath: String?
     public let usage: AgentSourceUsage?
     public let hookIssues: [ThirdPartyHookIssue]
+    public let hookDrifted: Bool
 
     public init(
         id: String,
@@ -5142,7 +5233,8 @@ public struct AgentSourceStatus: Codable, Sendable, Identifiable, Equatable {
         harnessPackInstalled: Bool = false,
         harnessPackPath: String? = nil,
         usage: AgentSourceUsage? = nil,
-        hookIssues: [ThirdPartyHookIssue] = []
+        hookIssues: [ThirdPartyHookIssue] = [],
+        hookDrifted: Bool = false
     ) {
         self.id = id
         self.monitoringEnabled = monitoringEnabled
@@ -5156,13 +5248,14 @@ public struct AgentSourceStatus: Codable, Sendable, Identifiable, Equatable {
         self.harnessPackPath = harnessPackPath
         self.usage = usage
         self.hookIssues = hookIssues
+        self.hookDrifted = hookDrifted
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, monitoringEnabled, detectedOnDisk, activeSessionCount
         case hookSupported, hookInstalled, hookConfigPath
         case harnessPackSupported, harnessPackInstalled, harnessPackPath
-        case usage, hookIssues
+        case usage, hookIssues, hookDrifted
     }
 
     public init(from decoder: Decoder) throws {
@@ -5179,6 +5272,7 @@ public struct AgentSourceStatus: Codable, Sendable, Identifiable, Equatable {
         harnessPackPath = container.tolerant(String.self, forKey: .harnessPackPath)
         usage = container.tolerant(AgentSourceUsage.self, forKey: .usage)
         hookIssues = container.lossyArray(ThirdPartyHookIssue.self, forKey: .hookIssues)
+        hookDrifted = container.tolerant(Bool.self, forKey: .hookDrifted) ?? false
     }
 
     public var parsedSourceId: ManagedAgentSourceId? {
@@ -5193,6 +5287,8 @@ public enum SourceControlOp: String, Codable, Sendable, Equatable {
     case installHarnessPack = "install_harness_pack"
     case uninstallHarnessPack = "uninstall_harness_pack"
     case setHarnessPlaybook = "set_harness_playbook"
+    case removeThirdPartyHook = "remove_third_party_hook"
+    case dismissHookDrift = "dismiss_hook_drift"
 
     public init(from decoder: Decoder) throws {
         let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
@@ -5205,17 +5301,23 @@ public struct SourceControlAction: Codable, Sendable, Equatable {
     public let op: SourceControlOp
     public let enabled: Bool?
     public let playbookId: String?
+    public let hookName: String?
+    public let hookCommands: [String]?
 
     public init(
         sourceId: String,
         op: SourceControlOp,
         enabled: Bool? = nil,
-        playbookId: String? = nil
+        playbookId: String? = nil,
+        hookName: String? = nil,
+        hookCommands: [String]? = nil
     ) {
         self.sourceId = sourceId
         self.op = op
         self.enabled = enabled
         self.playbookId = playbookId
+        self.hookName = hookName
+        self.hookCommands = hookCommands
     }
 }
 
@@ -5387,6 +5489,7 @@ public struct HarnessPlaybookAgentState: Codable, Sendable, Equatable, Identifia
     public let abStatus: String?
     public let abVerdict: String?
     public let abSampleProgress: String?
+    public let abBeforeComplianceRate: Double?
     public let abComplianceRate: Double?
     public let abNetBenefitScore: Double?
     public let abRecommendation: String?
@@ -5399,6 +5502,7 @@ public struct HarnessPlaybookAgentState: Codable, Sendable, Equatable, Identifia
         abStatus: String? = nil,
         abVerdict: String? = nil,
         abSampleProgress: String? = nil,
+        abBeforeComplianceRate: Double? = nil,
         abComplianceRate: Double? = nil,
         abNetBenefitScore: Double? = nil,
         abRecommendation: String? = nil,
@@ -5414,6 +5518,7 @@ public struct HarnessPlaybookAgentState: Codable, Sendable, Equatable, Identifia
         self.abStatus = abStatus
         self.abVerdict = abVerdict
         self.abSampleProgress = abSampleProgress
+        self.abBeforeComplianceRate = abBeforeComplianceRate
         self.abComplianceRate = abComplianceRate
         self.abNetBenefitScore = abNetBenefitScore
         self.abRecommendation = abRecommendation
@@ -5422,7 +5527,7 @@ public struct HarnessPlaybookAgentState: Codable, Sendable, Equatable, Identifia
     private enum CodingKeys: String, CodingKey {
         case sourceId, enabled, targetPath, rulePreview
         case recommended, recommendReason
-        case abStatus, abVerdict, abSampleProgress, abComplianceRate, abNetBenefitScore, abRecommendation
+        case abStatus, abVerdict, abSampleProgress, abBeforeComplianceRate, abComplianceRate, abNetBenefitScore, abRecommendation
     }
 
     public init(from decoder: Decoder) throws {
@@ -5436,6 +5541,7 @@ public struct HarnessPlaybookAgentState: Codable, Sendable, Equatable, Identifia
         abStatus = container.tolerant(String.self, forKey: .abStatus)
         abVerdict = container.tolerant(String.self, forKey: .abVerdict)
         abSampleProgress = container.tolerant(String.self, forKey: .abSampleProgress)
+        abBeforeComplianceRate = container.tolerant(Double.self, forKey: .abBeforeComplianceRate)
         abComplianceRate = container.tolerant(Double.self, forKey: .abComplianceRate)
         abNetBenefitScore = container.tolerant(Double.self, forKey: .abNetBenefitScore)
         abRecommendation = container.tolerant(String.self, forKey: .abRecommendation)
@@ -6812,6 +6918,7 @@ public struct LlmProviderProfileView: Codable, Sendable, Identifiable, Equatable
         case "vigil-config": return "自定义"
         case "pi-models-json": return "Pi 自动发现"
         case "claude-settings": return "Claude Code"
+        case "cc-switch": return "CC Switch"
         case "codex-config": return "Codex"
         case "env": return "环境变量"
         default: return source

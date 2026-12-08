@@ -24,6 +24,7 @@ import {
 } from "../../domain/cohort-comparator.js";
 import {
   extractSessionEpisodes,
+  rollupChildSessionEpisodes,
   type DagComponentSummary,
   type HarnessEpisode,
 } from "../../domain/episode-dag.js";
@@ -135,10 +136,14 @@ export class AuditHarnessEfficacy {
       ? rawSessions.filter((s) => s.session.agent === options.agent)
       : rawSessions;
 
-    const allEpisodes: HarnessEpisode[] = [];
+    const rawEpisodes: HarnessEpisode[] = [];
     for (const { session, turns, invocations } of sessionsData) {
-      allEpisodes.push(...extractSessionEpisodes(session, turns, invocations));
+      rawEpisodes.push(...extractSessionEpisodes(session, turns, invocations));
     }
+    const allEpisodes = rollupChildSessionEpisodes(
+      sessionsData.map((s) => s.session),
+      rawEpisodes,
+    );
 
     const report = compareHarnessCohorts(allEpisodes, { minSamples });
     const abReport =

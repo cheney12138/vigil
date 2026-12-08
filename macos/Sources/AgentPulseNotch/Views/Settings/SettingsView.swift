@@ -9,7 +9,7 @@ import SwiftUI
 // 3. 所有交互与切页动效响应 `@Environment(\.accessibilityReduceMotion)`。
 // ============================================================================
 
-enum HarnessWorkshopSubtab: String, CaseIterable, Identifiable {
+enum HarnessWorkshopSubtab: String, CaseIterable, Identifiable, Sendable {
     case strategies
     case costAudit
     case experience
@@ -29,7 +29,7 @@ enum HarnessWorkshopSubtab: String, CaseIterable, Identifiable {
     }
 }
 
-enum DataSourcesSubtab: String, CaseIterable, Identifiable {
+enum DataSourcesSubtab: String, CaseIterable, Identifiable, Sendable {
     case agents
     case models
 
@@ -43,25 +43,80 @@ enum DataSourcesSubtab: String, CaseIterable, Identifiable {
     }
 }
 
+struct SettingsRoute: Equatable, Sendable {
+    var tab: SettingsTab
+    var dataSourcesSubtab: DataSourcesSubtab
+    var workshopSubtab: HarnessWorkshopSubtab
+    var rulesSubtab: ApprovalRulesSubtab
+
+    var displayLabel: String {
+        switch tab {
+        case .rulesAndAudit:
+            return "\(tab.title) · \(rulesSubtab.title)"
+        case .dataSources:
+            return "\(tab.title) · \(dataSourcesSubtab.title)"
+        case .assets:
+            return "\(tab.title) · \(workshopSubtab.title)"
+        default:
+            return tab.title
+        }
+    }
+}
+
 @MainActor
 @Observable
 final class SettingsNavigationModel {
+    private static let maxHistoryDepth = 40
+
     var selectedTab: SettingsTab
     var dataSourcesSubtab: DataSourcesSubtab
     var workshopSubtab: HarnessWorkshopSubtab
+    var rulesSubtab: ApprovalRulesSubtab
     var focusedPlaybookId: String?
     var focusedPlaybookNonce: Int = 0
+    var focusedSourceId: String?
+    var focusedSourceNonce: Int = 0
     var scrollTargetId: String?
     var scrollTargetNonce: Int = 0
+
+    private(set) var backStack: [SettingsRoute] = []
+    private(set) var forwardStack: [SettingsRoute] = []
+
+    var currentRoute: SettingsRoute {
+        SettingsRoute(
+            tab: selectedTab,
+            dataSourcesSubtab: dataSourcesSubtab,
+            workshopSubtab: workshopSubtab,
+            rulesSubtab: rulesSubtab
+        )
+    }
+
+    var canGoBack: Bool { !backStack.isEmpty }
+    var canGoForward: Bool { !forwardStack.isEmpty }
+    var previousRouteLabel: String? { backStack.last?.displayLabel }
+    var nextRouteLabel: String? { forwardStack.last?.displayLabel }
 
     init(
         initialTab: SettingsTab = .islandScreen,
         initialDataSourcesSubtab: DataSourcesSubtab = .agents,
-        initialWorkshopSubtab: HarnessWorkshopSubtab = .strategies
+        initialWorkshopSubtab: HarnessWorkshopSubtab = .strategies,
+        initialRulesSubtab: ApprovalRulesSubtab = .vigilPreGate
     ) {
         self.selectedTab = initialTab
         self.dataSourcesSubtab = initialDataSourcesSubtab
         self.workshopSubtab = initialWorkshopSubtab
+        self.rulesSubtab = initialRulesSubtab
+    }
+
+    private func pushHistoryIfChanged(from previous: SettingsRoute) {
+        guard previous != currentRoute else { return }
+        if backStack.last != previous {
+            backStack.append(previous)
+            if backStack.count > Self.maxHistoryDepth {
+                backStack.removeFirst(backStack.count - Self.maxHistoryDepth)
+            }
+        }
+        forwardStack.removeAll()
     }
 
     func requestScroll(to targetId: String) {
@@ -69,11 +124,56 @@ final class SettingsNavigationModel {
         scrollTargetNonce &+= 1
     }
 
+    func navigate(
+        to tab: SettingsTab,
+        workshopSubtab: HarnessWorkshopSubtab? = nil,
+        scrollToTop: Bool = true
+    ) {
+        let previous = currentRoute
+        selectedTab = tab
+        if let workshopSubtab {
+            self.workshopSubtab = workshopSubtab
+        }
+        focusedPlaybookId = nil
+        focusedSourceId = nil
+        pushHistoryIfChanged(from: previous)
+        if scrollToTop {
+            requestScroll(to: "settingsTopAnchor")
+        }
+    }
+
+    func selectDataSourcesSubtab(_ subtab: DataSourcesSubtab) {
+        let previous = currentRoute
+        dataSourcesSubtab = subtab
+        if subtab != .agents {
+            focusedSourceId = nil
+        }
+        pushHistoryIfChanged(from: previous)
+    }
+
+    func selectWorkshopSubtab(_ subtab: HarnessWorkshopSubtab) {
+        let previous = currentRoute
+        workshopSubtab = subtab
+        if subtab != .strategies {
+            focusedPlaybookId = nil
+        }
+        pushHistoryIfChanged(from: previous)
+    }
+
+    func selectRulesSubtab(_ subtab: ApprovalRulesSubtab) {
+        let previous = currentRoute
+        rulesSubtab = subtab
+        pushHistoryIfChanged(from: previous)
+    }
+
     func focusPlaybook(_ playbookId: String?) {
+        let previous = currentRoute
         selectedTab = .assets
         workshopSubtab = .strategies
+        focusedSourceId = nil
         focusedPlaybookId = playbookId
         focusedPlaybookNonce &+= 1
+        pushHistoryIfChanged(from: previous)
         if let id = playbookId, !id.isEmpty {
             requestScroll(to: "playbook-\(id)")
         } else {
@@ -82,14 +182,74 @@ final class SettingsNavigationModel {
     }
 
     func openExperienceDistill() {
+        let previous = currentRoute
         selectedTab = .assets
         focusedPlaybookId = nil
+        focusedSourceId = nil
         workshopSubtab = .experience
+        pushHistoryIfChanged(from: previous)
         requestScroll(to: "settingsTopAnchor")
+    }
+
+    func focusAgentSource(_ sourceId: String?) {
+        let previous = currentRoute
+        selectedTab = .dataSources
+        dataSourcesSubtab = .agents
+        focusedPlaybookId = nil
+        focusedSourceId = sourceId
+        focusedSourceNonce &+= 1
+        pushHistoryIfChanged(from: previous)
+        if let id = sourceId, !id.isEmpty {
+            requestScroll(to: "agent-source-\(id)")
+        } else {
+            requestScroll(to: "settingsTopAnchor")
+        }
+    }
+
+    func goBack() {
+        guard let target = backStack.popLast() else { return }
+        let previous = currentRoute
+        if forwardStack.last != previous {
+            forwardStack.append(previous)
+            if forwardStack.count > Self.maxHistoryDepth {
+                forwardStack.removeFirst(forwardStack.count - Self.maxHistoryDepth)
+            }
+        }
+        applyRoute(target)
+        requestScroll(to: "settingsTopAnchor")
+    }
+
+    func goForward() {
+        guard let target = forwardStack.popLast() else { return }
+        let previous = currentRoute
+        if backStack.last != previous {
+            backStack.append(previous)
+            if backStack.count > Self.maxHistoryDepth {
+                backStack.removeFirst(backStack.count - Self.maxHistoryDepth)
+            }
+        }
+        applyRoute(target)
+        requestScroll(to: "settingsTopAnchor")
+    }
+
+    private func applyRoute(_ route: SettingsRoute) {
+        selectedTab = route.tab
+        dataSourcesSubtab = route.dataSourcesSubtab
+        workshopSubtab = route.workshopSubtab
+        rulesSubtab = route.rulesSubtab
+        focusedPlaybookId = nil
+        focusedSourceId = nil
+    }
+
+    func applyTourRoute(_ route: SettingsRoute, scrollTo targetId: String? = "settingsTopAnchor") {
+        applyRoute(route)
+        if let targetId, !targetId.isEmpty {
+            requestScroll(to: targetId)
+        }
     }
 }
 
-enum SettingsTab: String, CaseIterable, Identifiable {
+enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
     case islandScreen
     case rulesAndAudit
     case assets
@@ -115,7 +275,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .rulesAndAudit: return "审批与门禁"
         case .assets: return "经验资产库"
         case .automation: return "运行与守护"
-        case .dataSources: return "Agent 接入"
+        case .dataSources: return "数据源与模型"
         case .costAudit: return "耗能透视"
         case .about: return "关于与卸载"
         }
@@ -150,6 +310,7 @@ struct SettingsView: View {
     let accessibilityMonitor: AccessibilityTrustMonitor
     let loginItemModel: LoginItemStatusModel
     let navigation: SettingsNavigationModel
+    let tourController: SettingsTourController
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.vigilEmbedInScrollView) private var embedInScrollView
@@ -157,17 +318,20 @@ struct SettingsView: View {
 
     @State private var hoveredTab: SettingsTab?
     @State private var scrollToTopNonce: Int = 0
+    @State private var tourAnchors: [SettingsTourAnchorID: CGRect] = [:]
 
     init(
         store: PulseStore,
         accessibilityMonitor: AccessibilityTrustMonitor,
         loginItemModel: LoginItemStatusModel,
-        navigation: SettingsNavigationModel
+        navigation: SettingsNavigationModel,
+        tourController: SettingsTourController? = nil
     ) {
         self.store = store
         self.accessibilityMonitor = accessibilityMonitor
         self.loginItemModel = loginItemModel
         self.navigation = navigation
+        self.tourController = tourController ?? SettingsTourController()
     }
 
     init(
@@ -175,7 +339,8 @@ struct SettingsView: View {
         accessibilityMonitor: AccessibilityTrustMonitor,
         loginItemModel: LoginItemStatusModel,
         initialTab: SettingsTab = .islandScreen,
-        initialWorkshopSubtab: HarnessWorkshopSubtab = .strategies
+        initialWorkshopSubtab: HarnessWorkshopSubtab = .strategies,
+        tourController: SettingsTourController? = nil
     ) {
         self.init(
             store: store,
@@ -184,24 +349,66 @@ struct SettingsView: View {
             navigation: SettingsNavigationModel(
                 initialTab: initialTab,
                 initialWorkshopSubtab: initialWorkshopSubtab
-            )
+            ),
+            tourController: tourController
         )
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            sidebar
-                .frame(width: 208)
+        ZStack(alignment: .topLeading) {
+            HStack(spacing: 0) {
+                sidebar
+                    .frame(width: 208)
 
-            Rectangle()
-                .fill(VigilSettingsTheme.sectionDivider)
-                .frame(width: 1)
+                Rectangle()
+                    .fill(VigilSettingsTheme.sectionDivider)
+                    .frame(width: 1)
 
-            contentPane
-                .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
-                .clipped()
+                contentPane
+                    .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
+                    .settingsTourAnchor(.contentViewport)
+            }
+
+            if embedInScrollView, let activeStep = tourController.activeStep {
+                SettingsTourOverlay(
+                    step: activeStep,
+                    anchors: tourAnchors,
+                    onSelectStep: { step in
+                        tourController.jump(to: step, navigation: navigation)
+                    },
+                    onPrevious: {
+                        tourController.goToPrevious(navigation: navigation)
+                    },
+                    onNext: {
+                        tourController.goToNext(navigation: navigation)
+                    },
+                    onSkip: {
+                        tourController.skip(navigation: navigation)
+                    },
+                    onReplayNotchGuide: {
+                        tourController.complete(navigation: navigation)
+                        store.replayOnboardingGuide()
+                    }
+                )
+            }
         }
-        .frame(minWidth: 760, minHeight: 520)
+        .coordinateSpace(name: SettingsTourCoordinateSpace.name)
+        .environment(\.vigilSettingsTourActive, tourController.isActive)
+        .onPreferenceChange(SettingsTourAnchorsPreferenceKey.self) { nextAnchors in
+            if SettingsTourPlacementEngine.anchorsDiffer(tourAnchors, nextAnchors) {
+                tourAnchors = nextAnchors
+            }
+        }
+        .onChange(of: tourController.activeStep) { _, newStep in
+            guard let newStep, newStep.scrollTargetID != "settingsTopAnchor" else { return }
+            let targetId = newStep.scrollTargetID
+            DispatchQueue.main.async {
+                guard tourController.activeStep == newStep else { return }
+                navigation.requestScroll(to: targetId)
+            }
+        }
+        .frame(minWidth: 840, minHeight: 580)
         .background(VigilSettingsTheme.contentBackground)
         .preferredColorScheme(.dark)
         .focusEffectDisabled()
@@ -230,13 +437,20 @@ struct SettingsView: View {
 
                 sidebarButton(for: .about)
             }
+            .settingsTourAnchor(.sidebarNav)
             .padding(.horizontal, 10)
 
             Spacer(minLength: 16)
 
-            VigilSidebarFooterView(store: store, reduceMotion: reduceMotion)
-                .padding(.horizontal, 16)
-                .padding(.bottom, 16)
+            VigilSidebarFooterView(
+                store: store,
+                reduceMotion: reduceMotion,
+                onStartTour: {
+                    tourController.start(navigation: navigation, resetCompletion: true)
+                }
+            )
+            .padding(.horizontal, 16)
+            .padding(.bottom, 16)
         }
         .background(VigilSettingsTheme.sidebarBackground)
     }
@@ -249,7 +463,7 @@ struct SettingsView: View {
             if navigation.selectedTab == tab {
                 scrollToTopNonce &+= 1
             } else {
-                navigation.selectedTab = tab
+                navigation.navigate(to: tab)
             }
         } label: {
             HStack(spacing: 10) {
@@ -263,26 +477,26 @@ struct SettingsView: View {
                 }
 
                 Image(systemName: tab.icon)
-                    .font(.system(size: 13.5, weight: isSelected ? .semibold : .medium))
+                    .font(isSelected ? VigilSettingsTypography.rowTitleStrong : VigilSettingsTypography.rowTitle)
                     .foregroundStyle(
                         isSelected
-                            ? PulsePalette.primaryText
+                            ? VigilSettingsTheme.pageTitle
                             : Color.white.opacity(isHovered ? 0.80 : 0.56)
                     )
                     .frame(width: 18, alignment: .center)
 
                 Text(tab.title)
-                    .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                    .font(isSelected ? VigilSettingsTypography.rowTitleStrong : VigilSettingsTypography.rowTitle)
                     .foregroundStyle(
                         isSelected
-                            ? Color.white.opacity(0.96)
-                            : Color.white.opacity(isHovered ? 0.86 : 0.66)
+                            ? VigilSettingsTheme.pageTitle
+                            : Color.white.opacity(isHovered ? 0.86 : 0.56)
                     )
 
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 8.5)
+            .padding(.vertical, 9)
             .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             .background {
                 if isSelected {
@@ -317,6 +531,7 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var contentPane: some View {
+        let showHistoryBar = navigation.canGoBack || navigation.canGoForward
         let paneContent = LazyVStack(alignment: .leading, spacing: 0) {
             switch navigation.selectedTab {
             case .islandScreen:
@@ -342,67 +557,238 @@ struct SettingsView: View {
             case .about:
                 AboutSettingsTab(
                     store: store,
-                    accessibilityMonitor: accessibilityMonitor
+                    accessibilityMonitor: accessibilityMonitor,
+                    onStartTour: {
+                        tourController.start(navigation: navigation, resetCompletion: true)
+                    }
                 )
             }
         }
         .padding(.horizontal, 28)
-        .padding(.top, 26)
+        .padding(.top, showHistoryBar ? 14 : 26)
         .padding(.bottom, 32)
-        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        .frame(minWidth: 0, maxWidth: VigilSettingsTheme.contentMaxWidth, alignment: .leading)
 
-        Group {
-            if embedInScrollView {
-                ScrollViewReader { proxy in
-                    ScrollView(.vertical, showsIndicators: true) {
-                        LazyVStack(alignment: .leading, spacing: 0) {
-                            Color.clear
-                                .frame(height: 0)
-                                .id("settingsTopAnchor")
+        VStack(alignment: .leading, spacing: 0) {
+            if showHistoryBar {
+                historyNavigationBar
+            }
 
+            Group {
+                if embedInScrollView {
+                    ScrollViewReader { proxy in
+                        ScrollView(.vertical, showsIndicators: true) {
+                            LazyVStack(alignment: .leading, spacing: 0) {
+                                Color.clear
+                                    .frame(height: 0)
+                                    .id("settingsTopAnchor")
+
+                                paneContent
+                            }
+                        }
+                        .id(navigation.selectedTab)
+                        .onAppear {
+                            guard let targetId = navigation.scrollTargetId,
+                                  targetId != "settingsTopAnchor" else {
+                                return
+                            }
+                            DispatchQueue.main.async {
+                                guard navigation.scrollTargetId == targetId else { return }
+                                proxy.scrollTo(targetId, anchor: .top)
+                            }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                                guard navigation.scrollTargetId == targetId else { return }
+                                proxy.scrollTo(targetId, anchor: .top)
+                            }
+                        }
+                        .onChange(of: scrollToTopNonce) { _, _ in
+                            proxy.scrollTo("settingsTopAnchor", anchor: .top)
+                        }
+                        .onChange(of: navigation.scrollTargetNonce) { _, _ in
+                            guard let targetId = navigation.scrollTargetId else { return }
+                            DispatchQueue.main.async {
+                                proxy.scrollTo(targetId, anchor: .top)
+                            }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                                guard navigation.scrollTargetId == targetId else { return }
+                                proxy.scrollTo(targetId, anchor: .top)
+                            }
+                        }
+                    }
+                } else {
+                    Color.clear
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .overlay(alignment: .topLeading) {
                             paneContent
+                                .id(navigation.selectedTab)
                         }
-                    }
-                    .id(navigation.selectedTab)
-                    .onChange(of: scrollToTopNonce) { _, _ in
-                        proxy.scrollTo("settingsTopAnchor", anchor: .top)
-                    }
-                    .onChange(of: navigation.scrollTargetNonce) { _, _ in
-                        guard let targetId = navigation.scrollTargetId else { return }
-                        DispatchQueue.main.async {
-                            proxy.scrollTo(targetId, anchor: .top)
-                        }
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                            guard navigation.scrollTargetId == targetId else { return }
-                            proxy.scrollTo(targetId, anchor: .top)
-                        }
-                    }
+                        .clipped()
                 }
-            } else {
-                Color.clear
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .overlay(alignment: .topLeading) {
-                        paneContent
-                            .id(navigation.selectedTab)
-                    }
-                    .clipped()
             }
         }
         .background(VigilSettingsTheme.contentBackground)
+    }
+
+    private var historyNavigationBar: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                SettingsHistoryNavButton(
+                    systemImage: "chevron.left",
+                    isEnabled: navigation.canGoBack,
+                    accessibilityTitle: "返回上一页",
+                    helpText: navigation.previousRouteLabel.map { "返回「\($0)」（⌘[）" } ?? "返回上一页（⌘[）"
+                ) {
+                    navigation.goBack()
+                }
+                .keyboardShortcut("[", modifiers: .command)
+
+                SettingsHistoryNavButton(
+                    systemImage: "chevron.right",
+                    isEnabled: navigation.canGoForward,
+                    accessibilityTitle: "前进下一页",
+                    helpText: navigation.nextRouteLabel.map { "前进至「\($0)」（⌘]）" } ?? "前进下一页（⌘]）"
+                ) {
+                    navigation.goForward()
+                }
+                .keyboardShortcut("]", modifiers: .command)
+
+                if let prevLabel = navigation.previousRouteLabel {
+                    SettingsHistoryBackLabelButton(label: prevLabel) {
+                        navigation.goBack()
+                    }
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 28)
+            .padding(.top, 10)
+            .padding(.bottom, 8)
+
+            Rectangle()
+                .fill(VigilSettingsTheme.sectionDivider)
+                .frame(height: 1)
+        }
+        .background(VigilSettingsTheme.contentBackground)
+    }
+}
+
+private struct SettingsHistoryNavButton: View {
+    let systemImage: String
+    let isEnabled: Bool
+    let accessibilityTitle: String
+    let helpText: String
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(VigilSettingsTypography.captionStrong)
+                .foregroundStyle(Color.white.opacity(isHovered && isEnabled ? 0.94 : 0.78))
+                .frame(width: 26, height: 22)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.white.opacity(isHovered && isEnabled ? 0.08 : 0.0))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .stroke(Color.white.opacity(isEnabled ? 0.10 : 0.06), lineWidth: 1)
+                        )
+                )
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
+        .disabled(!isEnabled)
+        .opacity(isEnabled ? 1.0 : 0.26)
+        .help(helpText)
+        .accessibilityLabel(accessibilityTitle)
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .animation(.easeOut(duration: 0.12), value: isHovered)
+    }
+}
+
+private struct SettingsHistoryBackLabelButton: View {
+    let label: String
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Text("返回「\(label)」")
+                .font(VigilSettingsTypography.captionMedium)
+                .foregroundStyle(isHovered ? VigilSettingsTheme.rowTitle : VigilSettingsTheme.rowDescription)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .padding(.horizontal, 4)
+                .padding(.vertical, 3)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
+        .help("返回「\(label)」（⌘[）")
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .animation(.easeOut(duration: 0.12), value: isHovered)
     }
 }
 
 private struct VigilSidebarFooterView: View {
     let store: PulseStore
     let reduceMotion: Bool
+    let onStartTour: () -> Void
+    @State private var isHoveringTour = false
+    @State private var isHoveringRepo = false
     @State private var isHoveringIssue = false
 
+    private static let githubRepoURL = URL(string: "https://github.com/cheney12138/vigil")!
     private static let githubIssueURL = URL(string: "https://github.com/cheney12138/vigil/issues/new")!
 
     var body: some View {
         let shortVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"
 
         VStack(alignment: .leading, spacing: 8) {
+            Button(action: onStartTour) {
+                HStack(spacing: 7) {
+                    Image(systemName: "map")
+                        .font(VigilSettingsTypography.captionStrong)
+                        .foregroundStyle(isHoveringTour ? PulsePalette.sky : Color.white.opacity(0.62))
+                    Text("新手导览")
+                        .font(VigilSettingsTypography.control)
+                        .foregroundStyle(isHoveringTour ? Color.white.opacity(0.90) : Color.white.opacity(0.66))
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color.white.opacity(isHoveringTour ? 0.06 : 0.028))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .stroke(
+                                    isHoveringTour
+                                        ? PulsePalette.sky.opacity(0.32)
+                                        : Color.white.opacity(0.06),
+                                    lineWidth: 1
+                                )
+                        )
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .focusEffectDisabled()
+            .onHover { hovering in
+                isHoveringTour = hovering
+            }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isHoveringTour)
+            .help("打开 10 步设置面板聚光灯导览")
+
             Rectangle()
                 .fill(Color.white.opacity(0.07))
                 .frame(height: 1)
@@ -416,7 +802,7 @@ private struct VigilSidebarFooterView: View {
                 )
 
                 Text(store.isConnected ? "Daemon 已连通" : "Daemon 重连中")
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(VigilSettingsTypography.captionMedium)
                     .foregroundStyle(Color.white.opacity(0.76))
 
                 Spacer(minLength: 0)
@@ -424,19 +810,43 @@ private struct VigilSidebarFooterView: View {
 
             HStack(spacing: 6) {
                 Text("v\(shortVersion)")
-                    .font(.system(size: 11, weight: .regular, design: .monospaced))
+                    .font(VigilSettingsTypography.code)
+                    .monospacedDigit()
                     .foregroundStyle(Color.white.opacity(0.42))
 
                 Spacer(minLength: 4)
 
                 Button {
+                    NSWorkspace.shared.open(Self.githubRepoURL)
+                } label: {
+                    Text("GitHub")
+                        .font(VigilSettingsTypography.captionMedium)
+                        .lineLimit(1)
+                        .foregroundStyle(isHoveringRepo ? PulsePalette.sky : Color.white.opacity(0.48))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .focusEffectDisabled()
+                .onHover { hovering in
+                    isHoveringRepo = hovering
+                }
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isHoveringRepo)
+                .help("在浏览器打开 Vigil GitHub 开源仓库")
+
+                Text("·")
+                    .font(VigilSettingsTypography.caption)
+                    .foregroundStyle(Color.white.opacity(0.24))
+
+                Button {
                     NSWorkspace.shared.open(Self.githubIssueURL)
                 } label: {
-                    HStack(spacing: 2.5) {
+                    HStack(spacing: 3) {
                         Text("提 Issue")
-                            .font(.system(size: 11, weight: .medium))
+                            .font(VigilSettingsTypography.captionMedium)
+                            .lineLimit(1)
                         Image(systemName: "arrow.up.right")
-                            .font(.system(size: 8.5, weight: .semibold))
+                            .font(VigilSettingsTypography.captionStrong)
                     }
                     .foregroundStyle(isHoveringIssue ? PulsePalette.sky : Color.white.opacity(0.48))
                     .contentShape(Rectangle())
@@ -488,19 +898,21 @@ struct SettingsPageHeader<Banner: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(title)
-                .font(.system(size: 20, weight: .bold))
+                .font(VigilSettingsTypography.pageTitle)
                 .foregroundStyle(VigilSettingsTheme.pageTitle)
 
             Text(subtitle)
-                .font(.system(size: 12.5, weight: .regular))
+                .font(VigilSettingsTypography.pageSubtitle)
                 .foregroundStyle(VigilSettingsTheme.pageSubtitle)
                 .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: VigilSettingsTheme.proseMaxWidth, alignment: .leading)
                 .padding(.top, 6)
-                .padding(.bottom, hasBanner ? 16 : 2)
+                .padding(.bottom, hasBanner ? 18 : 8)
 
             if hasBanner {
                 banner()
+                    .padding(.bottom, 4)
             }
         }
     }
@@ -569,11 +981,11 @@ private struct IslandScreenSettingsTab: View {
             } footer: {
                 HStack(spacing: 6) {
                     Image(systemName: "info.circle")
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(VigilSettingsTypography.captionMedium)
                         .foregroundStyle(PulsePalette.sky.opacity(0.85))
                     Text(store.screenPlacementMode.summary)
-                        .font(.system(size: 12, weight: .regular))
-                        .foregroundStyle(Color.white.opacity(0.66))
+                        .font(VigilSettingsTypography.body)
+                        .foregroundStyle(VigilSettingsTheme.rowDescription)
                         .lineSpacing(2)
                 }
                 .padding(.top, 2)
@@ -609,6 +1021,8 @@ private struct IslandScreenSettingsTab: View {
                 }
             }
         }
+        .id("tour-island-placement")
+        .settingsTourAnchor(.islandPlacement)
 
         VigilSettingsSection("展开与交互方式") {
             VigilSettingsRow(
@@ -755,9 +1169,9 @@ private struct IslandScreenSettingsTab: View {
                     if showPreviewToast {
                         HStack(spacing: 6) {
                             Image(systemName: "checkmark.circle.fill")
-                                .font(.system(size: 11.5, weight: .semibold))
+                                .font(VigilSettingsTypography.captionStrong)
                             Text("已在屏幕顶部触发微展预览")
-                                .font(.system(size: 12, weight: .medium))
+                                .font(VigilSettingsTypography.control)
                         }
                         .foregroundStyle(PulsePalette.emerald)
                         .transition(.opacity)
@@ -766,46 +1180,16 @@ private struct IslandScreenSettingsTab: View {
             }
         }
 
-        VigilSettingsSection("授权与异常提醒") {
+        VigilSettingsSection("授权提醒") {
             VigilSettingsRow(
                 title: "待确认授权自动弹开",
-                description: "当后台会话需要确认终端命令、跨目录读写或回答问题时，立即展开灵动岛置顶展示确认卡；关闭后仅在岛底显示轻量提示胶囊。"
+                description: "当后台会话需要确认终端命令、跨目录读写或回答问题时，立即展开灵动岛置顶展示确认卡；关闭后仅在收起态灵动岛亮灯提示，悬停或点击即可查看确认卡。"
             ) {
                 VigilAnimatedToggle(
                     isOn: store.autoExpandOnApproval,
                     accessibilityTitle: "待确认授权自动弹开"
                 ) { enabled in
                     store.setAutoExpandOnApproval(enabled)
-                }
-            }
-
-            VigilSettingsDivider()
-
-            VigilSettingsRow(
-                title: "异常与卡死主动冒泡",
-                description: "收起状态下若检测到命令超时卡住或连续报错循环，在灵动岛下方弹出简短告警条。"
-            ) {
-                VigilAnimatedToggle(
-                    isOn: store.alertBannerEnabled,
-                    accessibilityTitle: "异常与卡死主动冒泡"
-                ) { enabled in
-                    store.setAlertBannerEnabled(enabled)
-                }
-            }
-
-            VigilCollapsibleSubRow(isVisible: store.alertBannerEnabled) {
-                VigilSettingsRow(
-                    title: "告警条停留时长",
-                    description: "收起态告警条在自动收回前的保留秒数。"
-                ) {
-                    VigilSegmentedPicker(
-                        options: AlertDurationPreset.allCases,
-                        selection: store.alertBannerDurationPreset,
-                        titleForOption: \.title,
-                        expands: false
-                    ) { preset in
-                        store.setAlertBannerDurationPreset(preset)
-                    }
                 }
             }
         }
@@ -830,7 +1214,7 @@ private struct IslandScreenSettingsTab: View {
                 ) {
                     HStack(spacing: 8) {
                         Image(systemName: soundVolume <= 0.01 ? "speaker.slash" : "speaker.wave.2")
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(VigilSettingsTypography.captionMedium)
                             .foregroundStyle(Color.white.opacity(0.62))
                             .frame(width: 14)
 
@@ -840,7 +1224,7 @@ private struct IslandScreenSettingsTab: View {
                             .accessibilityLabel("提示音量")
 
                         Text("\(Int((soundVolume * 100).rounded()))%")
-                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                            .font(VigilSettingsTypography.codeMedium)
                             .monospacedDigit()
                             .foregroundStyle(Color.white.opacity(0.72))
                             .frame(width: 36, alignment: .trailing)
@@ -968,7 +1352,7 @@ private struct VigilSoundPreviewButton: View {
     var body: some View {
         Button(action: onPreview) {
             Image(systemName: "speaker.wave.2")
-                .font(.system(size: 11, weight: .medium))
+                .font(VigilSettingsTypography.captionMedium)
                 .foregroundStyle(Color.white.opacity(isHovered ? 0.92 : 0.62))
                 .frame(width: 26, height: 24)
                 .background(
@@ -1022,17 +1406,18 @@ private struct AutomationSettingsTab: View {
 
             VigilSettingsRow(
                 title: "审批规则、原生转发与审计账本已统一收口至「审批与门禁」",
-                description: "集中管理 Vigil 前置拦截、GUI / TUI 原生弹窗转发策略与审批拦截审计记录。"
+                description: "集中管理 Vigil 前置拦截、宿主原生弹窗转发策略与审批拦截审计记录。"
             ) {
                 VigilActionButton(
                     title: "前往管理",
                     icon: "checkmark.shield",
                     tone: .accent
                 ) {
-                    navigation.selectedTab = .rulesAndAudit
+                    navigation.navigate(to: .rulesAndAudit)
                 }
             }
         }
+        .settingsTourAnchor(.automationGuards)
 
         VigilSettingsSection("网络容错与自愈") {
             VigilSettingsRow(
@@ -1079,10 +1464,10 @@ private struct AutomationSettingsTab: View {
                 if loginItemModel.requiresApproval {
                     HStack(spacing: 10) {
                         Image(systemName: "exclamationmark.circle")
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(VigilSettingsTypography.controlStrong)
                             .foregroundStyle(PulsePalette.amber)
                         Text("系统正在等待你在「系统设置 → 通用 → 登录项」中批准 Vigil 自启。")
-                            .font(.system(size: 12, weight: .regular))
+                            .font(VigilSettingsTypography.body)
                             .foregroundStyle(PulsePalette.amber.opacity(0.92))
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 8)
@@ -1094,11 +1479,11 @@ private struct AutomationSettingsTab: View {
                 } else if let errorMessage = loginItemModel.errorMessage {
                     HStack(alignment: .top, spacing: 6) {
                         Image(systemName: "info.circle")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(VigilSettingsTypography.control)
                             .foregroundStyle(PulsePalette.warn)
-                            .padding(.top, 1.5)
+                            .padding(.top, 2)
                         Text(errorMessage)
-                            .font(.system(size: 12, weight: .regular))
+                            .font(VigilSettingsTypography.body)
                             .foregroundStyle(PulsePalette.warn.opacity(0.92))
                             .lineSpacing(2)
                             .fixedSize(horizontal: false, vertical: true)
@@ -1122,20 +1507,20 @@ struct DaemonLifecycleSettingsSection: View {
 
     var body: some View {
         VigilSettingsSection("后台守护进程与开机保活") {
-            HStack(alignment: .center, spacing: 14) {
+            HStack(alignment: .center, spacing: 18) {
                 HStack(alignment: .center, spacing: 8) {
                     Circle()
                         .fill(store.isConnected ? PulsePalette.emerald : PulsePalette.amber)
                         .frame(width: 6, height: 6)
 
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: 4) {
                         Text("Vigil 后台守护进程")
-                            .font(.system(size: 13.5, weight: .medium))
+                            .font(VigilSettingsTypography.rowTitle)
                             .foregroundStyle(VigilSettingsTheme.rowTitle)
                             .fixedSize(horizontal: false, vertical: true)
 
                         Text("\(store.isConnected ? "运行中" : "未连接") · \(store.daemonProbe.launchAgentInstalled ? "LaunchAgent 已开启" : "LaunchAgent 未开启")")
-                            .font(.system(size: 12, weight: .regular))
+                            .font(VigilSettingsTypography.body)
                             .foregroundStyle(VigilSettingsTheme.rowDescription)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -1179,18 +1564,13 @@ struct DaemonLifecycleSettingsSection: View {
                 title: "开机自启与崩溃保活（LaunchAgent）",
                 description: "随 macOS 登录自动启动并在异常退出后 3 秒内自动拉起"
             ) {
-                Toggle(
-                    "开机自启与崩溃保活（LaunchAgent）",
-                    isOn: Binding(
-                        get: { store.daemonProbe.launchAgentInstalled },
-                        set: { next in
-                            store.setLaunchAgentEnabled(next)
-                        }
-                    )
-                )
-                .toggleStyle(.switch)
-                .labelsHidden()
-                .disabled(!store.daemonProbe.canManageLocally || store.isDaemonActionInFlight)
+                VigilAnimatedToggle(
+                    isOn: store.daemonProbe.launchAgentInstalled,
+                    accessibilityTitle: "开机自启与崩溃保活（LaunchAgent）",
+                    isDisabled: !store.daemonProbe.canManageLocally || store.isDaemonActionInFlight
+                ) { next in
+                    store.setLaunchAgentEnabled(next)
+                }
             }
 
             if let notice = store.lastDaemonActionNotice?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1198,7 +1578,7 @@ struct DaemonLifecycleSettingsSection: View {
                 VigilSettingsDivider()
 
                 Text(notice)
-                    .font(.system(size: 10, weight: .regular))
+                    .font(VigilSettingsTypography.caption)
                     .foregroundStyle(Color.white.opacity(0.68))
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 16)
@@ -1346,6 +1726,7 @@ enum DataSourcesSessionGrouping {
 private struct DataSourcesSettingsTab: View {
     let store: PulseStore
     let navigation: SettingsNavigationModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @AppStorage(VigilPreferenceKeys.claudeMascotVariant)
     private var claudeVariantRaw: String = ClaudeMascotVariant.auto.rawValue
@@ -1383,7 +1764,7 @@ private struct DataSourcesSettingsTab: View {
 
     var body: some View {
         SettingsPageHeader(
-            title: "Agent 接入",
+            title: "数据源与模型",
             subtitle: pageSubtitle
         )
 
@@ -1393,7 +1774,7 @@ private struct DataSourcesSettingsTab: View {
             titleForOption: { $0.title },
             expands: false
         ) { subtab in
-            navigation.dataSourcesSubtab = subtab
+            navigation.selectDataSourcesSubtab(subtab)
         }
         .padding(.top, 14)
 
@@ -1407,13 +1788,22 @@ private struct DataSourcesSettingsTab: View {
                 }
             )
 
+            let driftedSources = sources.filter { $0.hookDrifted && !$0.hookInstalled }
+
             fleetSummaryBar(sources: sources, usageBySourceId: resolvedUsageBySourceId)
+                .id("tour-agent-fleet")
                 .padding(.top, 18)
 
+            if !driftedSources.isEmpty {
+                agentHookDriftBanner(driftedSources)
+                    .padding(.top, 12)
+            }
+
             Text("Agent 数据源与交互 Hook")
-                .font(.system(size: 13, weight: .semibold))
+                .font(VigilSettingsTypography.sectionTitle)
+                .tracking(0.2)
                 .foregroundStyle(VigilSettingsTheme.sectionTitle)
-                .padding(.top, 18)
+                .padding(.top, driftedSources.isEmpty ? 18 : 14)
                 .padding(.bottom, 8)
                 .padding(.horizontal, 2)
 
@@ -1425,10 +1815,25 @@ private struct DataSourcesSettingsTab: View {
                 alignment: .leading,
                 spacing: 12
             ) {
-                ForEach(sources, id: \.id) { source in
+                ForEach(Array(sources.enumerated()), id: \.element.id) { offset, source in
                     let usage = resolvedUsageBySourceId[source.id]
                         ?? resolvedUsage(for: source, groupedUsageByBrand: groupedUsageByBrand)
-                    gridAgentSourceCard(source, usage: usage)
+                    let card = gridAgentSourceCard(source, usage: usage)
+                        .id("agent-source-\(source.id)")
+                    if offset == 0 {
+                        card.settingsTourAnchor(.agentFleet)
+                    } else {
+                        card
+                    }
+                }
+            }
+            .task(id: navigation.focusedSourceNonce) {
+                let nonce = navigation.focusedSourceNonce
+                guard nonce > 0, navigation.focusedSourceId != nil else { return }
+                try? await Task.sleep(nanoseconds: 2_400_000_000)
+                guard !Task.isCancelled, navigation.focusedSourceNonce == nonce else { return }
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.25)) {
+                    navigation.focusedSourceId = nil
                 }
             }
 
@@ -1502,6 +1907,11 @@ private struct DataSourcesSettingsTab: View {
             return AgentSourceMetadata(
                 title: "DeepSeek Harness",
                 description: "~/.dsh/sessions 事件日志实时尾随；支持挂载 Claude 兼容 Hook 审批与双皮肤切换。"
+            )
+        case ManagedAgentSourceId.copilot.rawValue:
+            return AgentSourceMetadata(
+                title: "GitHub Copilot",
+                description: "~/.copilot/session-state 会话日志实时尾随；支持挂载 hooks/vigil.json 红线硬拦截与遥测。"
             )
         default:
             return AgentSourceMetadata(
@@ -1637,20 +2047,20 @@ private struct DataSourcesSettingsTab: View {
             return ("运行中", PulsePalette.emerald)
         }
         guard let timestamp, timestamp > 0, timestamp.isFinite else {
-            return ("--", Color.white.opacity(0.92))
+            return ("--", VigilSettingsTheme.rowDescription)
         }
         let seconds = timestamp > 1_000_000_000_000 ? timestamp / 1000.0 : timestamp
         let delta = max(0, Date().timeIntervalSince1970 - seconds)
         if delta < 60 {
-            return ("刚刚", Color.white.opacity(0.92))
+            return ("刚刚", VigilSettingsTheme.bodyEmphasis)
         }
         if delta < 3600 {
-            return ("\(Int(delta / 60))m 前", Color.white.opacity(0.92))
+            return ("\(Int(delta / 60))m 前", VigilSettingsTheme.bodyEmphasis)
         }
         if delta < 86400 {
-            return ("\(Int(delta / 3600))h 前", Color.white.opacity(0.92))
+            return ("\(Int(delta / 3600))h 前", VigilSettingsTheme.rowDescription)
         }
-        return ("\(Int(delta / 86400))d 前", Color.white.opacity(0.92))
+        return ("\(Int(delta / 86400))d 前", VigilSettingsTheme.rowDescription)
     }
 
     private func usageMetricStrip(cells: [UsageMetricCell]) -> some View {
@@ -1665,13 +2075,14 @@ private struct DataSourcesSettingsTab: View {
 
                 VStack(spacing: 2) {
                     Text(cell.value)
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .font(VigilSettingsTypography.bodyCode)
+                        .monospacedDigit()
                         .foregroundStyle(cell.valueColor)
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
                     Text(cell.label)
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.44))
+                        .font(VigilSettingsTypography.captionMedium)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
                         .lineLimit(1)
                 }
                 .frame(maxWidth: .infinity)
@@ -1697,6 +2108,7 @@ private struct DataSourcesSettingsTab: View {
         let feedback = store.lastSourceControlResult?.sourceId == source.id ? store.lastSourceControlResult : nil
         let activity = formattedRelativeTime(usage.lastActivityAt, isActive: source.activeSessionCount > 0)
         let cardShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let isFocused = navigation.focusedSourceId == source.id
 
         return VStack(alignment: .leading, spacing: 0) {
             // 上半区：绝对主角 3D 手办聚光展示台（高 128pt，手办 90pt，占整卡 ~63% 视觉比重）
@@ -1718,7 +2130,7 @@ private struct DataSourcesSettingsTab: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .center, spacing: 8) {
                     Text(meta.title)
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(VigilSettingsTypography.rowTitleStrong)
                         .foregroundStyle(VigilSettingsTheme.rowTitle)
                         .lineLimit(1)
 
@@ -1750,8 +2162,8 @@ private struct DataSourcesSettingsTab: View {
                         compactHookChip(for: source, isInFlight: isHookInFlight)
                     } else {
                         Text("无侵入日志监听")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(Color.white.opacity(0.38))
+                            .font(VigilSettingsTypography.captionMedium)
+                            .foregroundStyle(VigilSettingsTheme.metaText)
                     }
 
                     Spacer(minLength: 4)
@@ -1760,7 +2172,7 @@ private struct DataSourcesSettingsTab: View {
                         feedbackLine(feedback: feedback, message: message, lineLimit: 1)
                     } else if let model = usage.latestModel, !model.isEmpty {
                         Text(model)
-                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .font(VigilSettingsTypography.codeMedium)
                             .foregroundStyle(Color.white.opacity(0.54))
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -1772,9 +2184,22 @@ private struct DataSourcesSettingsTab: View {
             .padding(.vertical, 9)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(cardShape.fill(VigilSettingsTheme.groupBackground))
+        .background(
+            ZStack {
+                cardShape.fill(VigilSettingsTheme.groupBackground)
+                if isFocused {
+                    cardShape.fill(PulsePalette.sky.opacity(0.06))
+                }
+            }
+        )
         .clipShape(cardShape)
-        .overlay(cardShape.stroke(VigilSettingsTheme.groupBorder, lineWidth: 1))
+        .overlay(
+            cardShape.stroke(
+                isFocused ? PulsePalette.sky.opacity(0.72) : VigilSettingsTheme.groupBorder,
+                lineWidth: isFocused ? 1.5 : 1
+            )
+        )
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: isFocused)
     }
 
     @ViewBuilder
@@ -1800,11 +2225,12 @@ private struct DataSourcesSettingsTab: View {
                 if activity.text != "--" {
                     compactDotSeparator
                     Text(activity.text)
-                        .font(.system(size: 10.5, weight: .medium))
+                        .font(VigilSettingsTypography.captionMedium)
+                        .monospacedDigit()
                         .foregroundStyle(
                             source.activeSessionCount > 0
                                 ? PulsePalette.emerald.opacity(0.92)
-                                : Color.white.opacity(0.50)
+                                : VigilSettingsTheme.metaText
                         )
                         .lineLimit(1)
                 }
@@ -1813,21 +2239,22 @@ private struct DataSourcesSettingsTab: View {
             HStack(spacing: 5) {
                 if activity.text != "--" {
                     Text("最近 \(activity.text)")
-                        .font(.system(size: 10.5, weight: .medium))
+                        .font(VigilSettingsTypography.captionMedium)
+                        .monospacedDigit()
                         .foregroundStyle(Color.white.opacity(0.54))
                         .lineLimit(1)
                     if let shortPath = compactConfigPath(source.hookConfigPath) {
                         compactDotSeparator
                         Text(shortPath)
-                            .font(.system(size: 10, weight: .regular, design: .monospaced))
-                            .foregroundStyle(Color.white.opacity(0.36))
+                            .font(VigilSettingsTypography.code)
+                            .foregroundStyle(VigilSettingsTheme.metaText)
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
                 } else {
                     Text(compactConfigPath(source.hookConfigPath) ?? "暂无会话记录")
-                        .font(.system(size: 10, weight: .regular, design: .monospaced))
-                        .foregroundStyle(Color.white.opacity(0.38))
+                        .font(VigilSettingsTypography.code)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
@@ -1838,11 +2265,12 @@ private struct DataSourcesSettingsTab: View {
     private func compactMetricPair(value: String, suffix: String) -> some View {
         HStack(spacing: 2) {
             Text(value)
-                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                .foregroundStyle(Color.white.opacity(0.88))
+                .font(VigilSettingsTypography.codeMedium)
+                .monospacedDigit()
+                .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
             Text(suffix)
-                .font(.system(size: 10, weight: .regular))
-                .foregroundStyle(Color.white.opacity(0.42))
+                .font(VigilSettingsTypography.caption)
+                .foregroundStyle(VigilSettingsTheme.metaText)
         }
         .lineLimit(1)
         .fixedSize(horizontal: true, vertical: false)
@@ -1850,8 +2278,8 @@ private struct DataSourcesSettingsTab: View {
 
     private var compactDotSeparator: some View {
         Text("·")
-            .font(.system(size: 10, weight: .bold))
-            .foregroundStyle(Color.white.opacity(0.24))
+            .font(VigilSettingsTypography.captionStrong)
+            .foregroundStyle(Color.white.opacity(0.28))
     }
 
     private func compactConfigPath(_ raw: String?) -> String? {
@@ -1868,10 +2296,66 @@ private struct DataSourcesSettingsTab: View {
     private func compactHookChip(for source: AgentSourceStatus, isInFlight: Bool) -> some View {
         CompactHookActionChip(
             isInstalled: source.hookInstalled,
-            isInFlight: isInFlight
+            isInFlight: isInFlight,
+            isDrifted: source.hookDrifted && !source.hookInstalled
         ) {
             store.toggleAgentSourceHook(sourceId: source.id, install: !source.hookInstalled)
         }
+    }
+
+    private func agentHookDriftBanner(_ sources: [AgentSourceStatus]) -> some View {
+        let names = sources
+            .map { metadata(for: $0).title }
+            .joined(separator: "、")
+        let isRestoring = sources.contains { store.inFlightSourceIds.contains($0.id) }
+
+        return HStack(alignment: .center, spacing: 10) {
+            Image(systemName: "arrow.counterclockwise.circle.fill")
+                .font(VigilSettingsTypography.controlStrong)
+                .foregroundStyle(PulsePalette.amber)
+
+            Text("\(names) 的 Vigil Hook 似乎被外部配置变更移除（如 CC Switch 切源），可一键恢复且保留原 Provider 配置。")
+                .font(VigilSettingsTypography.body)
+                .foregroundStyle(VigilSettingsTheme.rowTitle)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: 6) {
+                VigilActionButton(
+                    title: isRestoring
+                        ? "恢复中…"
+                        : (sources.count == 1 ? "一键恢复" : "全部恢复（\(sources.count)）"),
+                    icon: "arrow.counterclockwise",
+                    tone: .accent,
+                    compact: true
+                ) {
+                    for source in sources where !store.inFlightSourceIds.contains(source.id) {
+                        store.toggleAgentSourceHook(sourceId: source.id, install: true)
+                    }
+                }
+                .disabled(isRestoring)
+                .opacity(isRestoring ? 0.6 : 1.0)
+
+                VigilGhostLinkButton(title: "忽略", icon: nil) {
+                    for source in sources where !store.inFlightSourceIds.contains(source.id) {
+                        store.dismissAgentSourceHookDrift(sourceId: source.id)
+                    }
+                }
+                .disabled(isRestoring)
+                .opacity(isRestoring ? 0.5 : 1.0)
+            }
+            .layoutPriority(1)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(
+            RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                .fill(PulsePalette.amber.opacity(0.08))
+                .overlay(
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                        .stroke(PulsePalette.amber.opacity(0.28), lineWidth: 1)
+                )
+        )
     }
 
     private func fleetSummaryBar(
@@ -1903,25 +2387,26 @@ private struct DataSourcesSettingsTab: View {
             // 左区：标题 + 大号等宽总 Token + 5pt 品牌占比分布条
             VStack(alignment: .leading, spacing: 5) {
                 Text("全员近期用量")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(VigilSettingsTypography.captionStrong)
                     .foregroundStyle(Color.white.opacity(0.56))
                     .lineLimit(1)
 
                 if totalFleetTokens > 0 {
                     HStack(alignment: .firstTextBaseline, spacing: 5) {
                         Text(formattedTokenCount(totalFleetTokens))
-                            .font(.system(size: 22, weight: .bold, design: .monospaced))
-                            .foregroundStyle(Color.white.opacity(0.95))
+                            .font(VigilSettingsTypography.kpi)
+                            .monospacedDigit()
+                            .foregroundStyle(VigilSettingsTheme.cardTitle)
                             .lineLimit(1)
                         Text("tokens")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(Color.white.opacity(0.46))
+                            .font(VigilSettingsTypography.captionMedium)
+                            .foregroundStyle(VigilSettingsTheme.metaText)
                             .lineLimit(1)
                     }
                 } else {
                     Text("待观测")
-                        .font(.system(size: 19, weight: .bold))
-                        .foregroundStyle(Color.white.opacity(0.46))
+                        .font(VigilSettingsTypography.kpi)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
                         .lineLimit(1)
                 }
 
@@ -1940,7 +2425,7 @@ private struct DataSourcesSettingsTab: View {
                     fleetSummaryMetric(
                         value: "\(activeTotal)",
                         label: "运行中",
-                        valueColor: activeTotal > 0 ? PulsePalette.emerald : Color.white.opacity(0.92)
+                        valueColor: activeTotal > 0 ? PulsePalette.emerald : VigilSettingsTheme.rowDescription
                     )
 
                     Rectangle()
@@ -1950,7 +2435,7 @@ private struct DataSourcesSettingsTab: View {
                     fleetSummaryMetric(
                         value: "\(readyCount)/\(sources.count)",
                         label: "已就绪",
-                        valueColor: Color.white.opacity(0.92)
+                        valueColor: VigilSettingsTheme.bodyEmphasis
                     )
 
                     Rectangle()
@@ -1962,19 +2447,21 @@ private struct DataSourcesSettingsTab: View {
                         label: "Hook",
                         valueColor: (installedHooks == supportedHooks && supportedHooks > 0)
                             ? PulsePalette.emerald
-                            : Color.white.opacity(0.92)
+                            : VigilSettingsTheme.bodyEmphasis
                     )
                 }
 
                 HStack(alignment: .center, spacing: 6) {
                     Text("累计 \(totalTurns) 轮")
-                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .font(VigilSettingsTypography.codeMedium)
+                        .monospacedDigit()
                         .foregroundStyle(Color.white.opacity(0.62))
                         .lineLimit(1)
                     if totalActions > 0 {
                         Text("· \(totalActions) 次动作")
-                            .font(.system(size: 10.5, weight: .regular))
-                            .foregroundStyle(Color.white.opacity(0.44))
+                            .font(VigilSettingsTypography.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(VigilSettingsTheme.metaText)
                             .lineLimit(1)
                     }
                     Spacer(minLength: 6)
@@ -1984,9 +2471,10 @@ private struct DataSourcesSettingsTab: View {
                         } label: {
                             HStack(alignment: .center, spacing: 4) {
                                 Image(systemName: store.isBatchHookInstallInFlight ? "arrow.triangle.2.circlepath" : "link.badge.plus")
-                                    .font(.system(size: 9, weight: .semibold))
-                                Text(store.isBatchHookInstallInFlight ? "安装中…" : "一键补齐 Hook (\(missingHooks.count))")
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(VigilSettingsTypography.captionStrong)
+                                Text(store.isBatchHookInstallInFlight ? "安装中…" : "一键补齐 Hook（\(missingHooks.count)）")
+                                    .font(VigilSettingsTypography.captionStrong)
+                                    .monospacedDigit()
                                     .lineLimit(1)
                             }
                             .foregroundStyle(store.isBatchHookInstallInFlight ? Color.white.opacity(0.65) : PulsePalette.sky)
@@ -2008,8 +2496,8 @@ private struct DataSourcesSettingsTab: View {
                         .disabled(store.isBatchHookInstallInFlight)
                     } else if supportedHooks > 0 && installedHooks == supportedHooks {
                         Text("Hook 全部就绪")
-                            .font(.system(size: 9.5, weight: .medium))
-                            .foregroundStyle(PulsePalette.emerald.opacity(0.8))
+                            .font(VigilSettingsTypography.captionMedium)
+                            .foregroundStyle(PulsePalette.emerald.opacity(0.84))
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
                     }
@@ -2032,13 +2520,14 @@ private struct DataSourcesSettingsTab: View {
     ) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(value)
-                .font(.system(size: 15, weight: .bold, design: .monospaced))
+                .font(VigilSettingsTypography.kpiCompact)
+                .monospacedDigit()
                 .foregroundStyle(valueColor)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
             Text(label)
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(Color.white.opacity(0.46))
+                .font(VigilSettingsTypography.captionMedium)
+                .foregroundStyle(VigilSettingsTheme.metaText)
                 .lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -2176,7 +2665,8 @@ private struct DataSourcesSettingsTab: View {
                         .fill(badge.tint)
                         .frame(width: 5.5, height: 5.5)
                     Text(badge.title)
-                        .font(.system(size: 10.5, weight: .medium))
+                        .font(VigilSettingsTypography.captionMedium)
+                        .monospacedDigit()
                         .foregroundStyle(
                             source.activeSessionCount > 0
                                 ? PulsePalette.emerald.opacity(0.92)
@@ -2224,10 +2714,10 @@ private struct DataSourcesSettingsTab: View {
     ) -> some View {
         HStack(alignment: .top, spacing: 6) {
             Image(systemName: feedback.ok ? "checkmark.circle" : "exclamationmark.triangle")
-                .font(.system(size: 11, weight: .medium))
+                .font(VigilSettingsTypography.captionMedium)
                 .padding(.top, 1)
             Text(message)
-                .font(.system(size: 11, weight: .regular))
+                .font(VigilSettingsTypography.caption)
                 .lineLimit(lineLimit)
                 .truncationMode(.tail)
                 .fixedSize(horizontal: false, vertical: lineLimit > 1)
@@ -2242,6 +2732,7 @@ private struct DataSourcesSettingsTab: View {
 private struct AboutSettingsTab: View {
     let store: PulseStore
     let accessibilityMonitor: AccessibilityTrustMonitor
+    let onStartTour: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isRefreshedState = false
@@ -2253,7 +2744,6 @@ private struct AboutSettingsTab: View {
         VigilAboutBrandHeroCard(
             versionText: formattedBundleVersion
         )
-        .padding(.bottom, 18)
 
         VigilSettingsSection("系统权限体检", isFirst: true) {
             VigilSettingsRow(
@@ -2275,6 +2765,8 @@ private struct AboutSettingsTab: View {
                 }
             }
         }
+        .id("tour-about-permissions")
+        .settingsTourAnchor(.aboutPermissions)
         .onAppear {
             accessibilityMonitor.startPolling()
         }
@@ -2289,7 +2781,7 @@ private struct AboutSettingsTab: View {
                 icon: "sparkles",
                 tint: PulsePalette.sky,
                 title: "戳 3D 手办触发 AI 解读",
-                description: "任务结束后直接点击 3D 手办，按需生成实质改动与关键取舍的中文交付解读。"
+                description: "运行中或结束后随时点击 3D 手办，按需让模型帮你解读当前态势、卡点或验收风险（不点不花钱，也不会生成新任务）。"
             )
 
             VigilSettingsDivider()
@@ -2297,8 +2789,8 @@ private struct AboutSettingsTab: View {
             onboardingTutorialRow(
                 icon: "arrow.up.right",
                 tint: PulsePalette.emerald,
-                title: "点击状态行 ↗ 回原窗口",
-                description: "状态耗时右侧轻点 ↗，精准切回对应终端 Tab / IDE 会话窗口。"
+                title: "点击状态行 ↗ 回到原窗口",
+                description: "状态耗时右侧轻点 ↗，精准切回对应的终端 Tab 或 IDE 会话窗口。"
             )
 
             VigilSettingsDivider()
@@ -2307,8 +2799,23 @@ private struct AboutSettingsTab: View {
                 icon: "bell.badge",
                 tint: PulsePalette.violet,
                 title: "灵动岛直批与跨应用提醒",
-                description: "悬停或点击灵动岛展开控制台；待确认审批或异常卡住时自动弹出提醒，支持直批 Hook 门禁或一键跳回原窗口处理。"
+                description: "悬停或点击灵动岛展开控制台；待确认审批或异常卡住时自动弹出提醒，支持直接在灵动岛审批或一键跳回原窗口处理。"
             )
+
+            VigilSettingsDivider()
+
+            VigilSettingsRow(
+                title: "设置面板功能导览（10 步）",
+                description: "带聚光灯高亮逐页讲解 Agent 接入、模型配置、安全门禁、耗能透视与系统权限。"
+            ) {
+                VigilActionButton(
+                    title: "开始聚光灯导览",
+                    icon: "map",
+                    tone: .accent
+                ) {
+                    onStartTour()
+                }
+            }
 
             VigilSettingsDivider()
 
@@ -2319,23 +2826,21 @@ private struct AboutSettingsTab: View {
                 VigilActionButton(
                     title: "在灵动岛重新演示气泡引导",
                     icon: "play.circle.fill",
-                    tone: .accent
+                    tone: .neutral
                 ) {
                     store.replayOnboardingGuide()
                 }
             }
         }
 
-        VigilSettingsSection("守护进程实时连接") {
-            TelemetryTopologySchematicBanner(
-                isConnected: store.isConnected,
-                isAccessibilityTrusted: accessibilityMonitor.isTrusted,
-                activeSessionCount: store.activeSessionCount
-            )
-            .padding(.horizontal, 14)
-            .padding(.top, 14)
-            .padding(.bottom, 4)
+        TelemetryTopologySchematicBanner(
+            isConnected: store.isConnected,
+            isAccessibilityTrusted: accessibilityMonitor.isTrusted,
+            activeSessionCount: store.activeSessionCount
+        )
+        .padding(.top, 20)
 
+        VigilSettingsSection("守护进程实时连接", isFirst: false) {
             VigilSettingsRow(
                 title: "Vigil Daemon 通信链路",
                 description: store.isConnected
@@ -2359,10 +2864,10 @@ private struct AboutSettingsTab: View {
             } footer: {
                 HStack(spacing: 6) {
                     Text("Socket 路径")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.48))
+                        .font(VigilSettingsTypography.captionMedium)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
                     Text(store.socketPath)
-                        .font(.system(size: 11.5, weight: .regular, design: .monospaced))
+                        .font(VigilSettingsTypography.code)
                         .foregroundStyle(Color.white.opacity(0.74))
                         .textSelection(.enabled)
                         .lineLimit(1)
@@ -2420,7 +2925,7 @@ private struct AboutSettingsTab: View {
         }
 
         if showManagedArtifacts {
-            ManagedArtifactsView(store: store)
+            ManagedArtifactsView(store: store, showPageHeader: false)
                 .padding(.top, 16)
         }
     }
@@ -2441,7 +2946,7 @@ private struct AboutSettingsTab: View {
     ) -> some View {
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: icon)
-                .font(.system(size: 12, weight: .semibold))
+                .font(VigilSettingsTypography.controlStrong)
                 .foregroundStyle(tint)
                 .frame(width: 26, height: 26)
                 .background(
@@ -2449,12 +2954,12 @@ private struct AboutSettingsTab: View {
                         .fill(tint.opacity(0.14))
                 )
 
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text(title)
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(VigilSettingsTypography.rowTitleStrong)
                     .foregroundStyle(VigilSettingsTheme.rowTitle)
                 Text(description)
-                    .font(.system(size: 12, weight: .regular))
+                    .font(VigilSettingsTypography.body)
                     .foregroundStyle(VigilSettingsTheme.rowDescription)
                     .lineSpacing(2.5)
                     .fixedSize(horizontal: false, vertical: true)
@@ -2462,7 +2967,7 @@ private struct AboutSettingsTab: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.vertical, 13)
     }
 
     private func triggerReconnectAndRefresh() {
@@ -2502,15 +3007,15 @@ private struct MascotVariantSwitchButton: View {
 
     var body: some View {
         Button(action: onToggle) {
-            HStack(spacing: 3.5) {
+            HStack(spacing: 4) {
                 Image(systemName: "arrow.triangle.2.circlepath")
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(VigilSettingsTypography.captionStrong)
                 Text(title)
-                    .font(.system(size: 10, weight: .medium))
+                    .font(VigilSettingsTypography.captionMedium)
             }
             .foregroundStyle(Color.white.opacity(isHovered ? 0.92 : 0.62))
             .padding(.horizontal, 7)
-            .padding(.vertical, 2.5)
+            .padding(.vertical, 3)
             .background(
                 Capsule(style: .continuous)
                     .fill(Color.white.opacity(isHovered ? 0.11 : 0.045))
@@ -2568,11 +3073,11 @@ private struct MascotInstructionFileButton: View {
             _ = AgentInstructionFileResolver.openInstructionFile(spec)
             existsOnDisk = FileManager.default.fileExists(atPath: spec.fileURL.path)
         } label: {
-            HStack(spacing: 3.5) {
+            HStack(spacing: 4) {
                 Image(systemName: existsOnDisk ? "doc.text" : "doc.badge.plus")
-                    .font(.system(size: 8.5, weight: .semibold))
+                    .font(VigilSettingsTypography.captionStrong)
                 Text(spec.shortLabel)
-                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                    .font(VigilSettingsTypography.codeMedium)
                     .lineLimit(1)
             }
             .foregroundStyle(
@@ -2581,7 +3086,7 @@ private struct MascotInstructionFileButton: View {
                 )
             )
             .padding(.horizontal, 7)
-            .padding(.vertical, 2.5)
+            .padding(.vertical, 3)
             .background(
                 Capsule(style: .continuous)
                     .fill(
@@ -2629,7 +3134,7 @@ private struct MascotInstructionFileButton: View {
                 existsOnDisk = FileManager.default.fileExists(atPath: spec.fileURL.path)
             }
             if let secondaryURL = spec.secondaryFileURL {
-                Button("打开 Vigil 效率规则 (\(secondaryURL.lastPathComponent))") {
+                Button("打开 Vigil 效率规则（\(secondaryURL.lastPathComponent)）") {
                     AgentInstructionFileResolver.openFileURL(secondaryURL)
                 }
             }
@@ -2637,7 +3142,7 @@ private struct MascotInstructionFileButton: View {
             Button("在 Finder 中显示") {
                 AgentInstructionFileResolver.revealInFinder(spec)
             }
-            Button("复制路径 (\(spec.displayPath))") {
+            Button("复制路径（\(spec.displayPath)）") {
                 AgentInstructionFileResolver.copyPathToPasteboard(spec)
             }
         }
@@ -2689,53 +3194,72 @@ private struct CompactSourceSwitch: View {
 private struct CompactHookActionChip: View {
     let isInstalled: Bool
     let isInFlight: Bool
+    var isDrifted: Bool = false
     let action: () -> Void
 
     @State private var isHovered = false
+
+    private var chipFillColor: Color {
+        if isInstalled {
+            return isHovered ? PulsePalette.coral.opacity(0.10) : Color.white.opacity(0.045)
+        }
+        if isDrifted {
+            return PulsePalette.amber.opacity(isHovered ? 0.18 : 0.10)
+        }
+        return PulsePalette.sky.opacity(isHovered ? 0.16 : 0.10)
+    }
+
+    private var chipBorderColor: Color {
+        if isInstalled {
+            return isHovered ? PulsePalette.coral.opacity(0.28) : Color.white.opacity(0.10)
+        }
+        if isDrifted {
+            return PulsePalette.amber.opacity(isHovered ? 0.45 : 0.30)
+        }
+        return PulsePalette.sky.opacity(isHovered ? 0.36 : 0.24)
+    }
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: 5) {
                 if isInFlight {
                     Image(systemName: "arrow.triangle.2.circlepath")
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(VigilSettingsTypography.captionStrong)
                         .foregroundStyle(Color.white.opacity(0.66))
                     Text("处理中…")
-                        .font(.system(size: 10.5, weight: .medium))
+                        .font(VigilSettingsTypography.captionMedium)
                         .foregroundStyle(Color.white.opacity(0.72))
                 } else if isInstalled {
                     Circle()
                         .fill(isHovered ? PulsePalette.coral.opacity(0.88) : PulsePalette.emerald.opacity(0.85))
                         .frame(width: 5, height: 5)
                     Text(isHovered ? "卸载 Hook" : "Hook 已挂载")
-                        .font(.system(size: 10.5, weight: .medium))
+                        .font(VigilSettingsTypography.captionMedium)
                         .foregroundStyle(isHovered ? PulsePalette.coral.opacity(0.92) : Color.white.opacity(0.72))
+                } else if isDrifted {
+                    Image(systemName: "arrow.counterclockwise")
+                        .font(VigilSettingsTypography.captionStrong)
+                        .foregroundStyle(PulsePalette.amber)
+                    Text("恢复 Hook")
+                        .font(VigilSettingsTypography.captionMedium)
+                        .foregroundStyle(PulsePalette.amber)
                 } else {
                     Image(systemName: "link")
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(VigilSettingsTypography.captionStrong)
                         .foregroundStyle(PulsePalette.sky.opacity(0.88))
                     Text("挂载 Hook")
-                        .font(.system(size: 10.5, weight: .medium))
+                        .font(VigilSettingsTypography.captionMedium)
                         .foregroundStyle(PulsePalette.sky.opacity(0.92))
                 }
             }
             .padding(.horizontal, 8)
-            .padding(.vertical, 3.5)
+            .padding(.vertical, 4)
             .background(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(
-                        isInstalled
-                            ? (isHovered ? PulsePalette.coral.opacity(0.10) : Color.white.opacity(0.045))
-                            : PulsePalette.sky.opacity(isHovered ? 0.16 : 0.10)
-                    )
+                    .fill(chipFillColor)
                     .overlay(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .stroke(
-                                isInstalled
-                                    ? (isHovered ? PulsePalette.coral.opacity(0.28) : Color.white.opacity(0.10))
-                                    : PulsePalette.sky.opacity(isHovered ? 0.36 : 0.24),
-                                lineWidth: 0.75
-                            )
+                            .stroke(chipBorderColor, lineWidth: 1)
                     )
             )
             .fixedSize(horizontal: true, vertical: false)
@@ -2761,6 +3285,10 @@ private struct CompactHookActionChip: View {
                 NSCursor.arrow.set()
             }
         }
-        .help(isInstalled ? "点击卸载审批 Hook" : "点击挂载审批 Hook")
+        .help(
+            isInstalled
+                ? "点击卸载审批 Hook"
+                : (isDrifted ? "原已开启的 Hook 似乎被外部配置移除，点击一键恢复" : "点击挂载审批 Hook")
+        )
     }
 }

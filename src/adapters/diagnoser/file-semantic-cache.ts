@@ -36,7 +36,7 @@ export function defaultPulseStateDir(): string {
  * 缓存键版本：只影响键名，不影响文件格式。
  * 叙事口径升级（长小作文 → 极简扫读版）时必须提升，让旧版缓存自然失效、重新生成。
  */
-const CACHE_KEY_VERSION = 'v2';
+const CACHE_KEY_VERSION = 'v3';
 
 /** 缓存键：三个确定性维度 + 叙事口径版本，任一变化都会产生新的 LLM 调用。 */
 export function buildTurnCacheKey(sessionId: string, targetId: string, contentHash: string): string {

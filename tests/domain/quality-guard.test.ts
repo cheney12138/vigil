@@ -799,4 +799,81 @@ describe('SessionEngine · 交付质检单与证据一致性', () => {
     expect(toolReceipt.summary).toContain('错误循环未恢复');
     expect(toolReceipt.summary).not.toContain('末次校验仍失败');
   });
+
+  it('沙箱权限受限导致测试失败（无编译/语法错）-> amber unverified_mutation + sandboxBlocked: true', () => {
+    const agySandboxNotice =
+      'There were sandbox errors that may or may not be related to the failure. If you think the failure is because of running in the sandbox, you can run the command again with `BypassSandbox` set to true.';
+    const vitestEpermFacts = new FactBuilder()
+      .edit(`${CWD}/src/server.ts`)
+      .verify('npx vitest run tests/server.test.ts', {
+        isError: true,
+        errorSummary: `${agySandboxNotice}\nError: connect EPERM 127.0.0.1:8080`,
+      })
+      .facts;
+
+    const vitestReceipt = evaluateDeliveryReceipt({ facts: vitestEpermFacts, cwd: CWD });
+    expect(vitestReceipt.verdict).toBe('unverified_mutation');
+    expect(vitestReceipt.sandboxBlocked).toBe(true);
+    expect(vitestReceipt.sandboxBlockedCommand).toBe('npx vitest run tests/server.test.ts');
+    expect(vitestReceipt.summary).toBe('改 1 文件 · 校验因沙箱受限中断（待放行重跑）');
+    expect(vitestReceipt.followUpPrompt).toContain('BypassSandbox');
+    expect(vitestReceipt.followUpPrompt).toContain('npx vitest run tests/server.test.ts');
+
+    // Also test adapter-flagged sandboxBlocked when errorSummary was denoised to a clean runtime error
+    const swiftRuntimeBuilder = new FactBuilder().edit(`${CWD}/macos/App.swift`);
+    swiftRuntimeBuilder.facts.push(
+      {
+        id: 'f-sv-1',
+        parentId: null,
+        ts: 1_735_000_010_000,
+        kind: 'action_started',
+        callId: 'call-sv-1',
+        tool: 'run_command',
+        category: 'verify',
+        command: 'swift test',
+      },
+      {
+        id: 'f-sv-2',
+        parentId: null,
+        ts: 1_735_000_012_000,
+        kind: 'action_finished',
+        callId: 'call-sv-1',
+        tool: 'run_command',
+        isError: true,
+        sandboxBlocked: true,
+        errorSummary: 'Command exited with code 1.',
+      },
+    );
+    const swiftReceipt = evaluateDeliveryReceipt({ facts: swiftRuntimeBuilder.facts, cwd: CWD });
+    expect(swiftReceipt.verdict).toBe('unverified_mutation');
+    expect(swiftReceipt.sandboxBlocked).toBe(true);
+    expect(swiftReceipt.sandboxBlockedCommand).toBe('swift test');
+  });
+
+  it('即使附带 AGY 沙箱提示，真实 TS/Swift 编译错误仍严格保持红灯 failing_exit', () => {
+    const agySandboxNotice =
+      'There were sandbox errors that may or may not be related to the failure. If you think the failure is because of running in the sandbox, you can run the command again with `BypassSandbox` set to true.';
+
+    const tsCompileFacts = new FactBuilder()
+      .edit(`${CWD}/src/a.ts`)
+      .verify('npm run typecheck', {
+        isError: true,
+        errorSummary: `${agySandboxNotice}\nsrc/a.ts(10,5): error TS2304: Cannot find name 'Foo'.`,
+      })
+      .facts;
+    const tsReceipt = evaluateDeliveryReceipt({ facts: tsCompileFacts, cwd: CWD });
+    expect(tsReceipt.verdict).toBe('failing_exit');
+    expect(tsReceipt.sandboxBlocked).toBeUndefined();
+
+    const swiftCompileFacts = new FactBuilder()
+      .edit(`${CWD}/macos/Foo.swift`)
+      .verify('swift test', {
+        isError: true,
+        errorSummary: `${agySandboxNotice}\nmacos/Foo.swift:10:5: error: cannot find 'bar' in scope`,
+      })
+      .facts;
+    const swiftReceipt = evaluateDeliveryReceipt({ facts: swiftCompileFacts, cwd: CWD });
+    expect(swiftReceipt.verdict).toBe('failing_exit');
+    expect(swiftReceipt.sandboxBlocked).toBeUndefined();
+  });
 });

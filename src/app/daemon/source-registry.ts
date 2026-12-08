@@ -71,7 +71,10 @@ import {
   readInstalledHarnessPlaybooksSync,
   setHarnessPlaybookEnabled,
 } from '../harness-pack.js';
-import { inspectThirdPartyHooksSync } from './hook-health.js';
+import {
+  inspectThirdPartyHooksSync,
+  removeThirdPartyHookFromConfig,
+} from './hook-health.js';
 import type {
   HarnessAdoptionRecordInput,
   HarnessAdoptionRecorderPort,
@@ -91,7 +94,12 @@ export interface WatchableIngestionPort extends LiveIngestionPort {
   watchFile?(filePath: string): Promise<void> | void;
 }
 
-export type SourceConfigMap = Record<ManagedAgentSourceId, { monitoringEnabled: boolean }>;
+export interface SourceConfigEntry {
+  monitoringEnabled: boolean;
+  hookExpected?: boolean;
+}
+
+export type SourceConfigMap = Record<ManagedAgentSourceId, SourceConfigEntry>;
 
 export interface SourceRegistryOptions {
   readonly tailers: Partial<Record<ManagedAgentSourceId, WatchableIngestionPort>>;
@@ -100,6 +108,7 @@ export interface SourceRegistryOptions {
   readonly sourcesFilePath?: string;
   readonly piDir?: string;
   readonly antigravityRoot?: string;
+  readonly geminiConfigDir?: string;
   readonly claudeRoot?: string;
   readonly codexRoot?: string;
   readonly workBuddyRoot?: string;
@@ -254,7 +263,12 @@ function loadSourceConfigSync(filePath: string): SourceConfigMap {
     for (const id of MANAGED_SOURCE_IDS) {
       const entry = asRecord(parsed[id]);
       if (entry !== undefined && typeof entry.monitoringEnabled === 'boolean') {
-        config[id] = { monitoringEnabled: entry.monitoringEnabled };
+        config[id] = {
+          monitoringEnabled: entry.monitoringEnabled,
+          ...(typeof entry.hookExpected === 'boolean'
+            ? { hookExpected: entry.hookExpected }
+            : {}),
+        };
       }
     }
   } catch {
@@ -270,9 +284,11 @@ function isAgyHookInstalledSync(hooksJsonPath: string): boolean {
 export class SourceRegistry implements LiveIngestionPort {
   private readonly options: SourceRegistryOptions;
   private readonly homeDir: string;
+  private readonly stateDir: string;
   private readonly sourcesFilePath: string;
   private readonly piDir: string;
   private readonly antigravityRoot: string;
+  private readonly geminiConfigDir: string;
   private readonly claudeRoot: string;
   private readonly codexRoot: string;
   private readonly workBuddyRoot: string;
@@ -297,10 +313,12 @@ export class SourceRegistry implements LiveIngestionPort {
     this.options = options;
     this.homeDir = options.homeDir ?? homedir();
     const stateDir = options.stateDir ?? defaultSourcesStateDir(this.homeDir);
+    this.stateDir = stateDir;
     this.sourcesFilePath = options.sourcesFilePath ?? join(stateDir, 'sources.json');
     this.piDir = options.piDir ?? join(this.homeDir, '.pi');
     this.antigravityRoot =
       options.antigravityRoot ?? join(this.homeDir, '.gemini', 'antigravity');
+    this.geminiConfigDir = options.geminiConfigDir ?? join(this.homeDir, '.gemini', 'config');
     this.claudeRoot = options.claudeRoot ?? defaultClaudeConfigDir(this.homeDir);
     this.codexRoot = options.codexRoot ?? defaultCodexRootDir(this.homeDir);
     this.workBuddyRoot = options.workBuddyRoot ?? defaultWorkBuddyConfigDir(this.homeDir);
@@ -310,7 +328,7 @@ export class SourceRegistry implements LiveIngestionPort {
     this.piBeaconTargetPath =
       options.piBeaconTargetPath ?? defaultPiBeaconTargetPath(this.homeDir);
     this.agyHooksJsonPath =
-      options.agyHooksJsonPath ?? join(this.homeDir, '.gemini', 'config', 'hooks.json');
+      options.agyHooksJsonPath ?? join(this.geminiConfigDir, 'hooks.json');
     this.claudeSettingsPath =
       options.claudeSettingsPath ?? defaultClaudeSettingsPath(this.claudeRoot);
     this.codexHooksPath = options.codexHooksPath ?? defaultCodexHooksPath(this.codexRoot);
@@ -363,6 +381,9 @@ export class SourceRegistry implements LiveIngestionPort {
     this.onBatch = onBatch;
 
     await this.verifyAndRepairHooks();
+    if (this.syncHookExpectedBaseline()) {
+      await writeJsonFileAtomically(this.sourcesFilePath, this.config).catch(() => undefined);
+    }
 
     const toStart: { id: ManagedAgentSourceId; tailer: WatchableIngestionPort }[] = [];
     for (const id of MANAGED_SOURCE_IDS) {
@@ -459,23 +480,36 @@ export class SourceRegistry implements LiveIngestionPort {
     activeCountsBySource: ReadonlyMap<ManagedAgentSourceId, number> = new Map(),
     usageBySource: ReadonlyMap<ManagedAgentSourceId, AgentSourceUsage> = new Map(),
   ): readonly AgentSourceStatus[] {
-    return MANAGED_SOURCE_IDS.map((id) => {
+    let learnedBaseline = false;
+    const statuses = MANAGED_SOURCE_IDS.map((id) => {
       const packSupported = isHarnessPackSupported(id);
       const packTargetPath = this.harnessPackTargetPath(id);
       const packDisplayPath = harnessPackDisplayPath(id);
       const usage = usageBySource.get(id);
+      const detectedOnDisk = this.isDetectedOnDisk(id);
+      const hookInstalled = this.isHookInstalled(id);
+      if (hookInstalled && this.config[id].hookExpected !== true) {
+        this.config[id] = {
+          ...this.config[id],
+          hookExpected: true,
+        };
+        learnedBaseline = true;
+      }
+      const hookDrifted =
+        this.config[id].hookExpected === true && detectedOnDisk && !hookInstalled;
       const hookIssues = inspectThirdPartyHooksSync({
         sourceId: id,
         configPath: this.hookConfigActualPath(id),
+        displayConfigPath: this.hookConfigDisplayPath(id),
         homeDir: this.homeDir,
       });
       return {
         id,
         monitoringEnabled: this.isMonitoringEnabled(id),
-        detectedOnDisk: this.isDetectedOnDisk(id),
+        detectedOnDisk,
         activeSessionCount: activeCountsBySource.get(id) ?? 0,
         hookSupported: true,
-        hookInstalled: this.isHookInstalled(id),
+        hookInstalled,
         hookConfigPath: this.hookConfigDisplayPath(id),
         harnessPackSupported: packSupported,
         harnessPackInstalled:
@@ -485,8 +519,15 @@ export class SourceRegistry implements LiveIngestionPort {
         ...(packDisplayPath === undefined ? {} : { harnessPackPath: packDisplayPath }),
         ...(usage === undefined ? {} : { usage }),
         ...(hookIssues.length > 0 ? { hookIssues } : {}),
+        ...(hookDrifted ? { hookDrifted: true as const } : {}),
       };
     });
+
+    if (learnedBaseline && (this.started || existsSync(dirname(this.sourcesFilePath)))) {
+      void writeJsonFileAtomically(this.sourcesFilePath, this.config).catch(() => undefined);
+    }
+
+    return statuses;
   }
 
   async applyControl(action: SourceControlAction): Promise<SourceControlResult> {
@@ -507,7 +548,10 @@ export class SourceRegistry implements LiveIngestionPort {
           : !this.isMonitoringEnabled(sourceId);
 
       this.cliDisabled.delete(sourceId);
-      this.config[sourceId] = { monitoringEnabled: nextEnabled };
+      this.config[sourceId] = {
+        ...this.config[sourceId],
+        monitoringEnabled: nextEnabled,
+      };
       try {
         await writeJsonFileAtomically(this.sourcesFilePath, this.config);
       } catch (error) {
@@ -710,8 +754,62 @@ export class SourceRegistry implements LiveIngestionPort {
       }
     }
 
+    if (op === 'remove_third_party_hook') {
+      const hookName = action.hookName?.trim();
+      if (hookName === undefined || hookName.length === 0) {
+        return {
+          sourceId,
+          op,
+          ok: false,
+          message: '缺少待清理的第三方 Hook 名称（hookName）',
+        };
+      }
+      const res = await removeThirdPartyHookFromConfig({
+        sourceId,
+        configPath: this.hookConfigActualPath(sourceId),
+        displayPath: this.hookConfigDisplayPath(sourceId),
+        hookName,
+        ...(action.hookCommands === undefined ? {} : { hookCommands: action.hookCommands }),
+        backupDir: join(this.stateDir, 'backups'),
+        homeDir: this.homeDir,
+      });
+      if (res.ok) {
+        await this.notifyExternalArtifactMutatedSafe();
+      }
+      return {
+        sourceId,
+        op,
+        ok: res.ok,
+        message: res.message,
+      };
+    }
+
+    if (op === 'dismiss_hook_drift') {
+      this.config[sourceId] = {
+        ...this.config[sourceId],
+        hookExpected: false,
+      };
+      try {
+        await writeJsonFileAtomically(this.sourcesFilePath, this.config);
+      } catch (error) {
+        return {
+          sourceId,
+          op,
+          ok: false,
+          message: `保存配置失败：${errorMessage(error)}`,
+        };
+      }
+      return {
+        sourceId,
+        op,
+        ok: true,
+        message: '已忽略该宿主的 Hook 丢失提示',
+      };
+    }
+
     const uninstall = op === 'uninstall_hook';
     try {
+      let message: string;
       switch (sourceId) {
         case 'pi': {
           await installPiBeaconFile({
@@ -720,13 +818,8 @@ export class SourceRegistry implements LiveIngestionPort {
             homeDir: this.homeDir,
             uninstall,
           });
-          await this.notifyExternalArtifactMutatedSafe();
-          return {
-            sourceId,
-            op,
-            ok: true,
-            message: uninstall ? '已卸载 Pi 心跳扩展' : '已安装 Pi 心跳扩展',
-          };
+          message = uninstall ? '已卸载 Pi 心跳扩展' : '已安装 Pi 心跳扩展';
+          break;
         }
         case 'antigravity': {
           await installAgyHook({
@@ -734,13 +827,8 @@ export class SourceRegistry implements LiveIngestionPort {
             cliDistPath: this.cliDistPath,
             uninstall,
           });
-          await this.notifyExternalArtifactMutatedSafe();
-          return {
-            sourceId,
-            op,
-            ok: true,
-            message: uninstall ? '已卸载 Antigravity Hook' : '已安装 Antigravity Hook',
-          };
+          message = uninstall ? '已卸载 Antigravity Hook' : '已安装 Antigravity Hook';
+          break;
         }
         case 'claude-code': {
           await installClaudeHook({
@@ -748,13 +836,8 @@ export class SourceRegistry implements LiveIngestionPort {
             cliDistPath: this.cliDistPath,
             uninstall,
           });
-          await this.notifyExternalArtifactMutatedSafe();
-          return {
-            sourceId,
-            op,
-            ok: true,
-            message: uninstall ? '已卸载 Claude Code Hook' : '已安装 Claude Code Hook',
-          };
+          message = uninstall ? '已卸载 Claude Code Hook' : '已安装 Claude Code Hook';
+          break;
         }
         case 'codex': {
           const wasHookInstalled = !uninstall && this.isHookInstalled('codex');
@@ -778,13 +861,8 @@ export class SourceRegistry implements LiveIngestionPort {
               preExistingState: { featuresHooksWasEnabled },
             });
           }
-          await this.notifyExternalArtifactMutatedSafe();
-          return {
-            sourceId,
-            op,
-            ok: true,
-            message: uninstall ? '已卸载 Codex Hook' : '已安装 Codex Hook',
-          };
+          message = uninstall ? '已卸载 Codex Hook' : '已安装 Codex Hook';
+          break;
         }
         case 'workbuddy': {
           await installWorkBuddyHook({
@@ -792,13 +870,8 @@ export class SourceRegistry implements LiveIngestionPort {
             cliDistPath: this.cliDistPath,
             uninstall,
           });
-          await this.notifyExternalArtifactMutatedSafe();
-          return {
-            sourceId,
-            op,
-            ok: true,
-            message: uninstall ? '已卸载 WorkBuddy Hook' : '已安装 WorkBuddy Hook',
-          };
+          message = uninstall ? '已卸载 WorkBuddy Hook' : '已安装 WorkBuddy Hook';
+          break;
         }
         case 'dsh': {
           await installDshHook({
@@ -806,13 +879,8 @@ export class SourceRegistry implements LiveIngestionPort {
             cliDistPath: this.cliDistPath,
             uninstall,
           });
-          await this.notifyExternalArtifactMutatedSafe();
-          return {
-            sourceId,
-            op,
-            ok: true,
-            message: uninstall ? '已卸载 DeepSeek Harness Hook' : '已安装 DeepSeek Harness Hook',
-          };
+          message = uninstall ? '已卸载 DeepSeek Harness Hook' : '已安装 DeepSeek Harness Hook';
+          break;
         }
         case 'copilot': {
           await installCopilotHook({
@@ -820,15 +888,19 @@ export class SourceRegistry implements LiveIngestionPort {
             cliDistPath: this.cliDistPath,
             uninstall,
           });
-          await this.notifyExternalArtifactMutatedSafe();
-          return {
-            sourceId,
-            op,
-            ok: true,
-            message: uninstall ? '已卸载 Copilot CLI Hook' : '已安装 Copilot CLI Hook',
-          };
+          message = uninstall ? '已卸载 Copilot CLI Hook' : '已安装 Copilot CLI Hook';
+          break;
         }
       }
+
+      await this.persistHookExpectedSafe(sourceId, !uninstall);
+      await this.notifyExternalArtifactMutatedSafe();
+      return {
+        sourceId,
+        op,
+        ok: true,
+        message,
+      };
     } catch (error) {
       return {
         sourceId,
@@ -927,6 +999,7 @@ export class SourceRegistry implements LiveIngestionPort {
     return defaultHarnessPackTargetPath(sourceId, {
       homeDir: this.homeDir,
       piDir: this.piDir,
+      geminiConfigDir: this.geminiConfigDir,
       claudeRoot: this.claudeRoot,
       codexRoot: this.codexRoot,
       workBuddyRoot: this.workBuddyRoot,
@@ -969,6 +1042,35 @@ export class SourceRegistry implements LiveIngestionPort {
       recorder.record(input);
     } catch (error) {
       this.log(`记录 Harness 采纳事件失败（已忽略，不影响启停）：${errorMessage(error)}`);
+    }
+  }
+
+  private syncHookExpectedBaseline(): boolean {
+    let changed = false;
+    for (const id of MANAGED_SOURCE_IDS) {
+      if (this.isHookInstalled(id) && this.config[id].hookExpected !== true) {
+        this.config[id] = {
+          ...this.config[id],
+          hookExpected: true,
+        };
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  private async persistHookExpectedSafe(
+    sourceId: ManagedAgentSourceId,
+    expected: boolean,
+  ): Promise<void> {
+    this.config[sourceId] = {
+      ...this.config[sourceId],
+      hookExpected: expected,
+    };
+    try {
+      await writeJsonFileAtomically(this.sourcesFilePath, this.config);
+    } catch {
+      /* 忽略持久化失败，避免影响 Hook 安装/卸载主流程 */
     }
   }
 

@@ -463,18 +463,41 @@ function scanDiffBasedRulesForFile(
   return findings;
 }
 
-function severityRank(severity: SilentRiskSeverity): number {
-  return severity === 'high' ? 0 : 1;
+function findingPriorityRank(finding: SilentRiskFinding): number {
+  if (finding.severity === 'high') {
+    return 0;
+  }
+  return finding.code === 'unverified_source_mutation' ? 2 : 1;
 }
 
-function buildReportSummary(highCount: number, mediumCount: number, total: number): string {
-  if (highCount > 0 && mediumCount > 0) {
-    return `含 ${highCount} 处高危静默风险（共 ${total} 处待复核）`;
+function buildReportSummary(
+  codeHighCount: number,
+  codeMediumCount: number,
+  unverifiedCount: number,
+  isSandboxBlocked: boolean,
+): string {
+  const substantiveTotal = codeHighCount + codeMediumCount;
+  let core = '';
+  if (codeHighCount > 0 && codeMediumCount > 0) {
+    core = `含 ${codeHighCount} 处高危静默风险（共 ${substantiveTotal} 处待复核）`;
+  } else if (codeHighCount > 0) {
+    core = `含 ${codeHighCount} 处高危静默风险待复核`;
+  } else if (codeMediumCount > 0) {
+    core = `含 ${codeMediumCount} 处静默风险待复核`;
   }
-  if (highCount > 0) {
-    return `含 ${highCount} 处高危静默风险待复核`;
+
+  if (unverifiedCount === 0) {
+    return core;
   }
-  return `含 ${mediumCount} 处静默风险待复核`;
+
+  const unverifiedPart = `${unverifiedCount} 个文件${isSandboxBlocked ? '待沙箱外重跑' : '待验证'}`;
+  if (core.length === 0) {
+    return unverifiedPart;
+  }
+  if (codeHighCount > 0 && codeMediumCount === 0) {
+    return `含 ${codeHighCount} 处高危静默风险 · ${unverifiedPart}`;
+  }
+  return `${core} · ${unverifiedPart}`;
 }
 
 /**
@@ -554,14 +577,34 @@ export function scanWaveSilentRisks(input: {
         receipt.uncoveredStacks.length > 0 &&
         fileStack !== undefined &&
         receipt.uncoveredStacks.includes(fileStack);
-      if (isUnverifiedVerdict || isUncoveredStack) {
-        rawFindings.push({
-          code: 'unverified_source_mutation',
-          severity: 'medium',
-          filePath: normPath,
-          label: '无验证背书',
-          detail: '本轮修改后缺少匹配的编译或测试通过记录',
-        });
+      const isCoveredByVerifiedStacks =
+        receipt.verifiedStacks !== undefined &&
+        receipt.verifiedStacks.length > 0 &&
+        (receipt.verifiedStacks.includes('all') ||
+          (fileStack !== undefined && receipt.verifiedStacks.includes(fileStack)));
+      const isAlreadyVerifiedStack =
+        receipt.verdict === 'unverified_mutation' &&
+        receipt.sandboxBlocked !== true &&
+        !isUncoveredStack &&
+        isCoveredByVerifiedStacks;
+      if (!isAlreadyVerifiedStack && (isUnverifiedVerdict || isUncoveredStack)) {
+        if (receipt.sandboxBlocked === true) {
+          rawFindings.push({
+            code: 'unverified_source_mutation',
+            severity: 'medium',
+            filePath: normPath,
+            label: '沙箱待重跑',
+            detail: '本轮校验因沙箱权限受限中断，建议在沙箱外补跑验证',
+          });
+        } else {
+          rawFindings.push({
+            code: 'unverified_source_mutation',
+            severity: 'medium',
+            filePath: normPath,
+            label: '无验证背书',
+            detail: '本轮修改后缺少匹配的编译或测试通过记录',
+          });
+        }
       }
     }
   }
@@ -582,32 +625,43 @@ export function scanWaveSilentRisks(input: {
     deduped.push(finding);
   }
 
-  // Sort high severity before medium severity (stable sort preserves wave file order)
-  deduped.sort((left, right) => severityRank(left.severity) - severityRank(right.severity));
+  // Sort high -> substantive medium -> unverified_source_mutation (stable sort preserves wave file order)
+  deduped.sort((left, right) => findingPriorityRank(left) - findingPriorityRank(right));
   const findings = deduped.slice(0, MAX_FINDINGS);
 
   let highCount = 0;
   let mediumCount = 0;
+  let codeMediumCount = 0;
+  let unverifiedCount = 0;
   const statsByFile = new Map<
     string,
-    { hasHigh: boolean; count: number; originalIndex: number }
+    { hasHigh: boolean; hasSubstantiveMedium: boolean; count: number; originalIndex: number }
   >();
 
   for (const finding of findings) {
+    const isUnverified = finding.code === 'unverified_source_mutation';
+    const isSubstantiveMedium = finding.severity === 'medium' && !isUnverified;
     if (finding.severity === 'high') {
       highCount += 1;
     } else {
       mediumCount += 1;
+      if (isUnverified) {
+        unverifiedCount += 1;
+      } else {
+        codeMediumCount += 1;
+      }
     }
     const existing = statsByFile.get(finding.filePath);
     if (existing === undefined) {
       statsByFile.set(finding.filePath, {
         hasHigh: finding.severity === 'high',
+        hasSubstantiveMedium: isSubstantiveMedium,
         count: 1,
         originalIndex: originalIndexByPath.get(finding.filePath) ?? Number.MAX_SAFE_INTEGER,
       });
     } else {
       existing.hasHigh = existing.hasHigh || finding.severity === 'high';
+      existing.hasSubstantiveMedium = existing.hasSubstantiveMedium || isSubstantiveMedium;
       existing.count += 1;
     }
   }
@@ -616,6 +670,9 @@ export function scanWaveSilentRisks(input: {
     .sort(([, left], [, right]) => {
       if (left.hasHigh !== right.hasHigh) {
         return left.hasHigh ? -1 : 1;
+      }
+      if (left.hasSubstantiveMedium !== right.hasSubstantiveMedium) {
+        return left.hasSubstantiveMedium ? -1 : 1;
       }
       if (left.count !== right.count) {
         return right.count - left.count;
@@ -629,7 +686,12 @@ export function scanWaveSilentRisks(input: {
     highCount,
     mediumCount,
     focusReviewFiles,
-    summary: buildReportSummary(highCount, mediumCount, findings.length),
+    summary: buildReportSummary(
+      highCount,
+      codeMediumCount,
+      unverifiedCount,
+      receipt?.sandboxBlocked === true,
+    ),
   };
 }
 

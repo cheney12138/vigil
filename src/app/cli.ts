@@ -156,7 +156,7 @@ const USAGE = `Vigil — 面向 Coding Agent 的离线回放诊断器
   install-workbuddy-hook [--uninstall] 安装/卸载 WorkBuddy Hooks（非阻塞心跳 + 灵动岛确认/问答）
   install-dsh-hook [--uninstall]      安装/卸载 DeepSeek Harness Hooks（非阻塞心跳 + 灵动岛确认/问答）
   install-copilot-hook [--uninstall]  安装/卸载 GitHub Copilot CLI Hooks（~/.copilot/hooks/vigil.json）
-  install-harness-pack [--agent <all|pi|claude|codex|workbuddy|copilot>] [--uninstall]  安装/卸载 Agent 阶段清单与并行协作效率约定包
+  install-harness-pack [--agent <all|pi|antigravity|claude|codex|workbuddy|copilot>] [--uninstall]  安装/卸载 Agent 阶段清单与并行协作效率约定包
   install-launch-agent [--uninstall]  安装/卸载 macOS LaunchAgent（开机自启 + 崩溃自动拉起）
   artifacts <status|migrate|uninstall> [options]  盘点、迁移或无痕卸载 Vigil 托管产出物（默认保留本地历史库）
   copilot-hook --event <name>         GitHub Copilot CLI Hook 入口：stdin 读 JSON，fail-open 输出决策
@@ -261,7 +261,15 @@ type CliCommand =
   | 'hook-dsh'
   | 'help';
 
-type ListAgentFilter = 'all' | 'pi' | 'claude' | 'codex' | 'workbuddy' | 'dsh' | 'copilot';
+type ListAgentFilter =
+  | 'all'
+  | 'pi'
+  | 'antigravity'
+  | 'claude'
+  | 'codex'
+  | 'workbuddy'
+  | 'dsh'
+  | 'copilot';
 
 interface CliOptions {
   readonly command: CliCommand;
@@ -366,12 +374,15 @@ function parseNonEmpty(flag: string, raw: string | undefined): string {
 
 function parseAgentFilter(raw: string | undefined): ListAgentFilter {
   if (raw === undefined) {
-    throw new UsageError('--agent 需要 all | pi | claude | codex | workbuddy | dsh | copilot');
+    throw new UsageError(
+      '--agent 需要 all | pi | antigravity | claude | codex | workbuddy | dsh | copilot',
+    );
   }
   const value = raw.trim().toLowerCase();
   if (
     value === 'all' ||
     value === 'pi' ||
+    value === 'antigravity' ||
     value === 'claude' ||
     value === 'codex' ||
     value === 'workbuddy' ||
@@ -379,6 +390,9 @@ function parseAgentFilter(raw: string | undefined): ListAgentFilter {
     value === 'copilot'
   ) {
     return value;
+  }
+  if (value === 'agy') {
+    return 'antigravity';
   }
   if (value === 'claude-code') {
     return 'claude';
@@ -392,7 +406,9 @@ function parseAgentFilter(raw: string | undefined): ListAgentFilter {
   if (value === 'github-copilot') {
     return 'copilot';
   }
-  throw new UsageError(`--agent 只支持 all | pi | claude | codex | workbuddy | dsh | copilot，收到：${raw}`);
+  throw new UsageError(
+    `--agent 只支持 all | pi | antigravity | claude | codex | workbuddy | dsh | copilot，收到：${raw}`,
+  );
 }
 
 function parseDurationMs(raw: string | undefined): number {
@@ -1385,7 +1401,7 @@ async function runDaemon(options: CliOptions): Promise<number> {
     usageLedger,
     lookupCachedAnnotation: (sessionId, turnId, contentHash) =>
       cache.get(buildTurnCacheKey(sessionId, turnId, contentHash)),
-    l2AutoMode: 'alerts_only',
+    l2AutoMode: 'manual_only',
     createEngine,
     traceRecorder,
     sourceRegistry,
@@ -2226,6 +2242,8 @@ function resolveHarnessPackTargets(agent: ListAgentFilter): readonly HarnessPack
   switch (agent) {
     case 'pi':
       return ['pi'];
+    case 'antigravity':
+      return ['antigravity'];
     case 'claude':
       return ['claude-code'];
     case 'codex':

@@ -146,6 +146,7 @@ describe('FileSemanticCache', () => {
     const cache = new FileSemanticCache({ filePath, maxEntries: 5 });
 
     const keyA = buildTurnCacheKey('sess-cache', 'turn-1', 'hash-a');
+    expect(keyA).toBe('sess-cache::turn-1::hash-a::v3');
     const keyB = buildTurnCacheKey('sess-cache', 'turn-2', 'hash-b');
 
     cache.set(keyA, makeAnnotation({ id: 'a', contentHash: 'hash-a' }));

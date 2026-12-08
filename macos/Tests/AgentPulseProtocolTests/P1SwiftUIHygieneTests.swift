@@ -86,10 +86,12 @@ final class P1SwiftUIHygieneTests: XCTestCase {
         XCTAssertFalse(controller.isWindowVisible)
         XCTAssertFalse(controller.isAccessibilityPollingActive)
 
-        // Show on About tab: window becomes visible and AX polling starts
+        // Show on About tab: window becomes visible and AX polling starts (without flashing native window on screen in XCTest)
         controller.showWindow(tab: .about)
         XCTAssertTrue(controller.isWindowVisible)
         XCTAssertTrue(controller.isAccessibilityPollingActive)
+        XCTAssertFalse(controller.isWindowRestorable, "设置窗口禁止 macOS 状态恢复，避免重启后自动弹到台前")
+        XCTAssertFalse(controller.isNativeWindowOnScreen, "XCTest 期间禁止真实上屏设置窗口或抢前台焦点")
 
         // Closing the window hides visibility and stops AX polling
         controller.windowWillClose(Notification(name: NSWindow.willCloseNotification))

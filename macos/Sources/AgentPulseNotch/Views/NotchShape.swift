@@ -107,22 +107,57 @@ enum PulsePalette {
 
     /// 主底色（与物理刘海同色，保证融合）
     static let island = Color.black
-    /// 一级可读白字
-    static let primaryText = Color.white.opacity(0.95)
-    /// 正文（可读性优先，不低于 0.82）
-    static let bodyText = Color.white.opacity(0.82)
-    /// 次级灰（标签 / 元数据）
-    static let secondaryText = Color.white.opacity(0.58)
-    /// 小号元数据（8.5–9pt 标签）
-    static let metaText = Color.white.opacity(0.46)
-    /// 三级灰（时间 / 编号 / 提示）
-    static let tertiaryText = Color.white.opacity(0.32)
+    /// 一级可读白字（仅用于卡片主标题 / 选中 Tab 等第一焦点）
+    static let primaryText = Color.white.opacity(0.96)
+    /// 正文与列表主行（克制退后，不与主标题 0.96 争抢亮度）
+    static let bodyText = Color.white.opacity(0.84)
+    /// 次级灰（分区头 / 副行 / 标签）
+    static let secondaryText = Color.white.opacity(0.60)
+    /// 可读元数据底线（OLED 纯黑底保证可读对比度）
+    static let metaText = Color.white.opacity(0.52)
+    /// 三级灰（仅用于 `·` 分隔符与装饰性小图标，勿用于可读文案）
+    static let tertiaryText = Color.white.opacity(0.36)
     /// 1px 细腻描边
     static let hairline = Color.white.opacity(0.085)
     /// 卡片填充（沉稳深曜石层）
     static let cardFill = Color.white.opacity(0.042)
     /// 卡片填充（选中 / 悬停）
     static let cardFillStrong = Color.white.opacity(0.09)
+}
+
+/// 灵动岛统一 6 级整数 pt 字阶（彻底消除 `.5pt` 碎片与 `<= 8pt` 不可读文字）。
+enum NotchTypography {
+    /// 14pt：Wave 主标题、审批/问答主问题
+    static let heroTitle = Font.system(size: 14, weight: .semibold)
+    /// 13pt：次级卡片 / 浮窗标题
+    static let cardTitle = Font.system(size: 13, weight: .semibold)
+    /// 12pt：微展栏 / 引导气泡 / 空态标题
+    static let compactTitle = Font.system(size: 12, weight: .semibold)
+    static let compactTitleBold = Font.system(size: 12, weight: .bold)
+    /// 11pt：顶栏 Tab（选中 vs 未选中靠字重 + 亮度拉开）
+    static let tabSelected = Font.system(size: 11, weight: .semibold)
+    static let tabIdle = Font.system(size: 11, weight: .medium)
+    /// 11pt：卡片内分区头（`代码改动 · N 文件`、`收起 N 个子任务`、状态标签）
+    static let sectionHeader = Font.system(size: 11, weight: .semibold)
+    /// 11pt：主行内容（文件名、子任务标题、审批命令/选项、交付回执摘要、进度说明）
+    static let rowPrimary = Font.system(size: 11, weight: .medium)
+    static let rowPrimaryStrong = Font.system(size: 11, weight: .semibold)
+    static let rowPrimaryRegular = Font.system(size: 11, weight: .regular)
+    static let rowPrimaryMono = Font.system(size: 11, weight: .medium, design: .monospaced)
+    static let rowPrimaryMonoRegular = Font.system(size: 11, weight: .regular, design: .monospaced)
+    /// 10pt：次级行（时间线 detail、symbols、子分组头、告警正文、遥测、横幅主按钮、展开提示）
+    static let rowSecondary = Font.system(size: 10, weight: .medium)
+    static let rowSecondaryStrong = Font.system(size: 10, weight: .semibold)
+    static let rowSecondaryRegular = Font.system(size: 10, weight: .regular)
+    static let rowSecondaryMono = Font.system(size: 10, weight: .medium, design: .monospaced)
+    static let rowSecondaryMonoStrong = Font.system(size: 10, weight: .semibold, design: .monospaced)
+    /// 9pt：微胶囊硬底线（×N、风险标、撞车、缓存、Diff 辅助栏、紧凑行内胶囊）
+    static let microBadge = Font.system(size: 9, weight: .semibold)
+    static let microBadgeBold = Font.system(size: 9, weight: .bold)
+    static let microBadgeMedium = Font.system(size: 9, weight: .medium)
+    static let microBadgeRounded = Font.system(size: 9, weight: .bold, design: .rounded)
+    static let microBadgeMono = Font.system(size: 9, weight: .medium, design: .monospaced)
+    static let microBadgeMonoStrong = Font.system(size: 9, weight: .semibold, design: .monospaced)
 }
 
 extension Color {

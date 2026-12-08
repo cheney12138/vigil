@@ -293,6 +293,87 @@ describe('Pi 解析器 · 内置 subagent 元信息', () => {
     const [finished] = factsOf(parsePiSessionJsonl(content).events).finished;
     expect(finished?.outputSummary).toBe('completed');
   });
+
+  it('批量 tasks / agents fan-out 提取可读聚合名称与首条任务摘要', () => {
+    const twoTasks = toJsonl([
+      header(),
+      assistantEntry('a1', null, [
+        toolCall('call-batch-2', 'subagent', {
+          tasks: [
+            { agent: 'scout', task: '扫描仓库目录结构\n第二行忽略' },
+            { agent: 'reviewer', task: '审查关键变更' },
+          ],
+        }),
+      ]),
+    ]);
+    const [subTwo] = factsOf(parsePiSessionJsonl(twoTasks).events).started;
+    expect(subTwo?.subagentName).toBe('scout · reviewer');
+    expect(subTwo?.subagentTask).toBe('扫描仓库目录结构');
+
+    const fourTasks = toJsonl([
+      header(),
+      assistantEntry('a1', null, [
+        toolCall('call-batch-4', 'subagent', {
+          agents: [
+            { name: 'a', prompt: '任务 A' },
+            { name: 'b', prompt: '任务 B' },
+            { name: 'c', prompt: '任务 C' },
+            { name: 'd', prompt: '任务 D' },
+          ],
+        }),
+      ]),
+    ]);
+    const [subFour] = factsOf(parsePiSessionJsonl(fourTasks).events).started;
+    expect(subFour?.subagentName).toBe('并行 4 个子任务');
+    expect(subFour?.subagentTask).toBe('任务 A');
+  });
+
+  it('buildSubagents 过滤孤立 subagent status 裸 UUID 行，并通过输出 ID 别名收敛真实子任务状态', () => {
+    const uuid = '1234abcd-1234-4567-89ab-1234567890ef';
+    const content = toJsonl([
+      header(),
+      userEntry('u1', null, '派发子任务并轮询状态'),
+      assistantEntry('a1', 'u1', [
+        toolCall('call-dispatch', 'subagent', { agent: 'worker', task: '重构聚合逻辑' }),
+      ]),
+      toolResultEntry(
+        'r1',
+        'a1',
+        'call-dispatch',
+        'subagent',
+        `started async subagent, id: ${uuid}`,
+        { details: { status: `running (id: ${uuid})` } },
+      ),
+      assistantEntry('a2', 'r1', [
+        toolCall('call-poll-match', 'subagent', { action: 'status', id: uuid }),
+        toolCall('call-poll-orphan', 'subagent', {
+          action: 'status',
+          id: 'deadbeef-0000-4000-8000-000000000000',
+        }),
+      ]),
+      toolResultEntry('r2', 'a2', 'call-poll-match', 'subagent', 'completed', {
+        details: { status: 'completed' },
+      }),
+      toolResultEntry('r3', 'r2', 'call-poll-orphan', 'subagent', 'running', {
+        details: { status: 'running' },
+      }),
+    ]);
+
+    const engine = new SessionEngine();
+    engine.appendAll(parsePiSessionJsonl(content).events);
+    const turn = engine.getProjection().turns[0]!;
+
+    expect(turn.subagents).toHaveLength(1);
+    expect(turn.subagents![0]).toMatchObject({
+      id: 'call-dispatch',
+      name: 'worker',
+      taskSnippet: '重构聚合逻辑',
+      status: 'done',
+      detail: 'completed',
+    });
+    expect(turn.timeline?.some((step) => step.label.includes('deadbeef'))).toBe(false);
+    expect(turn.timeline?.some((step) => step.label === '查询子任务状态')).toBe(true);
+  });
 });
 
 // ============================================================================

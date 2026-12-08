@@ -5,7 +5,14 @@ import type { HarnessPlaybookId, ManagedAgentSourceId } from './types.js';
 // (Zero Node I/O)
 // ============================================================================
 
-export type HarnessPackSourceId = 'claude-code' | 'codex' | 'workbuddy' | 'pi' | 'dsh' | 'copilot';
+export type HarnessPackSourceId =
+  | 'antigravity'
+  | 'claude-code'
+  | 'codex'
+  | 'workbuddy'
+  | 'pi'
+  | 'dsh'
+  | 'copilot';
 
 export const HARNESS_PACK_VERSION = 'v2';
 
@@ -26,6 +33,7 @@ export const ALL_HARNESS_PLAYBOOK_IDS: readonly HarnessPlaybookId[] = [
 
 export const HARNESS_PACK_SUPPORTED_SOURCES: readonly HarnessPackSourceId[] = [
   'pi',
+  'antigravity',
   'claude-code',
   'codex',
   'workbuddy',
@@ -89,6 +97,12 @@ interface HarnessPackProfile {
 }
 
 const HARNESS_PACK_PROFILES: Readonly<Record<HarnessPackSourceId, HarnessPackProfile>> = {
+  antigravity: {
+    displayPath: '~/.gemini/config/AGENTS.md',
+    checklistRule:
+      '≥3 步跨模块任务首轮并行用 `update_steps` 建 3~8 步清单并同步至 `done`。',
+    subagentTool: '`invoke_subagent`',
+  },
   'claude-code': {
     displayPath: '~/.claude/CLAUDE.md',
     checklistRule:

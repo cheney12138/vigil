@@ -610,22 +610,22 @@ describe('buildWorkspaceSummaries · AGY 跨天多轮各归各轮', () => {
         startedAt: day1 + 60_000,
         endedAt: day1 + 300_000,
         userPrompt: '实现三层结构',
-      }),
+      }, { parentSessionId: 'agy-main' }),
       makePiSession('pi-d1-b', {
         startedAt: day1 + 90_000,
         endedAt: day1 + 330_000,
         userPrompt: '实现工作区聚合',
-      }),
+      }, { parentSessionId: 'agy-main' }),
       makePiSession('pi-d2-a', {
         startedAt: day2 + 60_000,
         endedAt: day2 + 300_000,
         userPrompt: '调整品牌排序',
-      }),
+      }, { parentSessionId: 'agy-main' }),
       makePiSession('pi-d2-b', {
         startedAt: day2 + 120_000,
         endedAt: day2 + 360_000,
         userPrompt: '补充回归测试',
-      }),
+      }, { parentSessionId: 'agy-main' }),
     ];
 
     const workspace = buildWorkspaceSummaries(sessions)[0]!;
@@ -696,7 +696,7 @@ describe('buildWorkspaceSummaries · 主从协作 parallel_wave', () => {
           mutationCount: 2,
           userPrompt: '调整卡片间距',
         },
-        { liveState: 'executing_tool' },
+        { parentSessionId: 'agy-main', liveState: 'executing_tool' },
       ),
       makePiSession(
         'pi-tests',
@@ -708,7 +708,7 @@ describe('buildWorkspaceSummaries · 主从协作 parallel_wave', () => {
           mutationCount: 1,
           userPrompt: '补波次回归测试',
         },
-        { liveState: 'thinking' },
+        { parentSessionId: 'agy-main', liveState: 'thinking' },
       ),
     ];
 
@@ -772,7 +772,7 @@ describe('buildWorkspaceSummaries · 主从协作 parallel_wave', () => {
         startedAt: TS + 60_000,
         endedAt: TS + 300_000,
         userPrompt: '改领域层',
-      }),
+      }, { parentSessionId: 'agy-main' }),
     ];
 
     const wave = buildWorkspaceSummaries(sessions)[0]!.waves[0]!;
@@ -809,8 +809,8 @@ describe('buildWorkspaceSummaries · 主从协作 parallel_wave', () => {
           ],
         }),
       }),
-      makePiSession('pi-a', { startedAt: TS + 30_000, endedAt: TS + 200_000 }),
-      makePiSession('pi-b', { startedAt: TS + 60_000, endedAt: TS + 260_000 }),
+      makePiSession('pi-a', { startedAt: TS + 30_000, endedAt: TS + 200_000 }, { parentSessionId: 'agy-main' }),
+      makePiSession('pi-b', { startedAt: TS + 60_000, endedAt: TS + 260_000 }, { parentSessionId: 'agy-main' }),
     ];
 
     const workspace = buildWorkspaceSummaries(sessions)[0]!;
@@ -1026,8 +1026,8 @@ describe('buildWorkspaceSummaries · 独立 Pi 不与主控波次混在一起', 
           ],
         }),
       }),
-      makePiSession('pi-child-a', { startedAt: TS + 30_000, endedAt: TS + 300_000 }),
-      makePiSession('pi-child-b', { startedAt: TS + 60_000, endedAt: TS + 320_000 }),
+      makePiSession('pi-child-a', { startedAt: TS + 30_000, endedAt: TS + 300_000 }, { parentSessionId: 'agy-main' }),
+      makePiSession('pi-child-b', { startedAt: TS + 60_000, endedAt: TS + 320_000 }, { parentSessionId: 'agy-main' }),
       makePiSession('lone-pi', {
         startedAt: loneStart,
         endedAt: loneStart + 300_000,
@@ -1101,7 +1101,7 @@ describe('cleanPromptText · 编排器元信息块', () => {
           ],
         }),
       }),
-      makePiSession('pi-brand', { startedAt: TS + 60_000, endedAt: TS + 300_000 }),
+      makePiSession('pi-brand', { startedAt: TS + 60_000, endedAt: TS + 300_000 }, { parentSessionId: 'agy-main' }),
     ];
 
     const wave = buildWorkspaceSummaries(sessions)[0]!.waves[0]!;
@@ -1706,7 +1706,10 @@ describe('buildWorkspaceSummaries · 关键节点 / 代码改动透传与告警�
       }),
     });
 
-    const wave = buildWorkspaceSummaries([agy, makePiSession('pi-solo', { startedAt: TS + 60_000, endedAt: TS + 300_000 })])[0]!.waves[0]!;
+    const wave = buildWorkspaceSummaries([
+      agy,
+      makePiSession('pi-solo', { startedAt: TS + 60_000, endedAt: TS + 300_000 }, { parentSessionId: 'agy-main' }),
+    ])[0]!.waves[0]!;
     expect(wave.mode).toBe('parallel_wave');
     expect(wave.userPrompt.length).toBeGreaterThan(0);
     expect(wave.userPrompt).not.toContain('CONTEXT_SUMMARY');
@@ -2452,6 +2455,89 @@ describe('buildWorkspaceSummaries · AGY Hydrogen 子任务嵌套与标题净化
       'You are a focused implementation worker.\n\nImplement **AGY Hook Project Name** in `src/app/agy-hook.ts`.';
     expect(cleanPromptText(p2)).toBe('AGY Hook Project Name');
   });
+
+  it('cleanPromptText 剥离 Pi <skill> 展开块与 <system-reminder>，保留真实用户输入', () => {
+    const expanded =
+      '<skill name="rkn" location="/Users/dev/.pi/skills/rkn/SKILL.md">\n# rkn 语法规范\n很多正文…\n</skill>\n\n中转打包的方案创建学城文档。';
+    expect(cleanPromptText(expanded)).toBe('中转打包的方案创建学城文档。');
+
+    const bare = '<skill name="rkn">\n# rkn 语法规范\n</skill>';
+    expect(cleanPromptText(bare)).toBe('使用技能 rkn');
+
+    const truncated = '<skill name="rkn" location="/tmp/SKILL.md">\n# 未闭合的截断正文';
+    expect(cleanPromptText(truncated)).toBe('使用技能 rkn');
+
+    const withReminder = '<system-reminder>internal note</system-reminder>\n帮我修这个单测';
+    expect(cleanPromptText(withReminder)).toBe('帮我修这个单测');
+  });
+
+  it('长生命周期多轮 Pi 会话跨小时恢复时，不与空闲期间已结束的无关会话误并为 parallel_wave', () => {
+    const t1145 = TS;
+    const t1357 = TS + 132 * 60 * 1000;
+    const t1403 = t1357 + 6 * 60 * 1000;
+    const t1452 = t1403 + 49 * 60 * 1000;
+
+    const longSession = makeSession({
+      sessionId: 'pi-long',
+      agentType: 'pi',
+      cwd: '/Users/dev/train-server-reclone',
+      projectName: 'train-server-reclone',
+      liveState: 'thinking',
+      lastActivityAt: t1452 + 29_000,
+      projection: makeProjection({
+        sessionId: 'pi-long',
+        agentType: 'pi',
+        cwd: '/Users/dev/train-server-reclone',
+        lifecycleState: 'thinking',
+        turns: [
+          makeTurn({
+            id: 't-old',
+            turnIndex: 0,
+            userPrompt: '便捷购票调研',
+            startedAt: t1145,
+            endedAt: t1145 + 60_000,
+            isRunning: false,
+          }),
+          makeTurn({
+            id: 't-new',
+            turnIndex: 1,
+            userPrompt: '<skill name="rkn">\n# spec\n</skill>\n\n中转打包的方案创建学城文档。',
+            startedAt: t1452,
+            endedAt: undefined,
+            isRunning: true,
+          }),
+        ],
+      }),
+    });
+
+    const unrelatedOldSession = makePiSession(
+      'pi-unrelated-mid',
+      {
+        id: 't-mid',
+        turnIndex: 0,
+        userPrompt: '"benefitPointRichTextByProductId": { "2593": [] }',
+        startedAt: t1357,
+        endedAt: t1403,
+        isRunning: false,
+      },
+      {
+        cwd: '/Users/dev/train-server-reclone',
+        projectName: 'train-server-reclone',
+        liveState: 'idle',
+        lastActivityAt: t1403,
+      },
+    );
+
+    const workspaces = buildWorkspaceSummaries([longSession, unrelatedOldSession]);
+    expect(workspaces).toHaveLength(1);
+    const waves = workspaces[0]!.waves;
+    const runningWave = waves.find((w) => w.isRunning)!;
+    expect(runningWave).toBeDefined();
+    expect(runningWave.mode).toBe('single_turn');
+    expect(runningWave.startedAt).toBe(t1452);
+    expect(runningWave.userPrompt).toBe('中转打包的方案创建学城文档。');
+    expect(waves.some((w) => w.mode === 'parallel_wave')).toBe(false);
+  });
 });
 
 // ============================================================================
@@ -2731,14 +2817,14 @@ describe('buildWorkspaceSummaries · AGY 主控唤醒续跑与子目录归并', 
       endedAt: TS + 80_000,
       isRunning: false,
       actionCount: 5,
-    });
+    }, { parentSessionId: 'agy-wakeup' });
     const pi2 = makePiSession('pi-done-2', {
       userPrompt: '子任务 B',
       startedAt: TS + 7_000,
       endedAt: TS + 85_000,
       isRunning: false,
       actionCount: 6,
-    });
+    }, { parentSessionId: 'agy-wakeup' });
 
     const workspaces = buildWorkspaceSummaries([agy, pi1, pi2]);
     expect(workspaces).toHaveLength(1);
@@ -2789,6 +2875,16 @@ describe('buildWorkspaceSummaries · AGY 主控唤醒续跑与子目录归并', 
             endedAt: TS + 120_000,
             isRunning: false,
             actionCount: 5,
+            timeline: [
+              {
+                id: 'hc-dispatch',
+                ts: TS + 1_000,
+                kind: 'command',
+                label: 'hc run',
+                detail: 'hc run --dir snapcut',
+                status: 'ok',
+              },
+            ],
           }),
         ],
       }),
@@ -3068,6 +3164,197 @@ describe('buildWorkspaceSummaries · v1.2 跨 Agent 文件撞车雷达与 0-Toke
 
     const readOnlyWs = workspaces.find((ws) => ws.projectName === 'proj-readonly')!;
     expect(readOnlyWs.waves[0]!.handoffSummary).toBeUndefined();
+  });
+
+  it('透传 primarySourcePath 与 worker.sourcePath（单轮、主从与并发波次）并过滤 <memory>', () => {
+    const singleSession = makeSession({
+      sessionId: 'claude-single-1',
+      agentType: 'claude-code',
+      sourcePath: '/Users/dev/.claude/projects/repo/claude-single-1.jsonl',
+      cwd: '/Users/dev/proj-single',
+      projectName: 'proj-single',
+      liveState: 'idle',
+      lastActivityAt: TS + 50_000,
+      projection: makeProjection({
+        sessionId: 'claude-single-1',
+        agentType: 'claude-code',
+        cwd: '/Users/dev/proj-single',
+        lifecycleState: 'idle',
+        turns: [
+          makeTurn({
+            id: 't-single',
+            userPrompt: '修复日志解析',
+            startedAt: TS,
+            endedAt: TS + 50_000,
+            isRunning: false,
+            touchedFiles: ['src/parser.ts'],
+            codeChanges: [
+              {
+                path: 'src/parser.ts',
+                addedLines: 10,
+                removedLines: 2,
+                symbols: ['parseLine'],
+                editCount: 1,
+              },
+            ],
+            deliveryReceipt: {
+              verdict: 'verified_pass',
+              summary: '改 1 文件 · vitest 通过',
+              mutatedSourceFiles: 1,
+            },
+          }),
+        ],
+      }),
+    });
+
+    const masterSession = makeSession({
+      sessionId: 'agy-master-1',
+      agentType: 'antigravity',
+      sourcePath: '/Users/dev/.gemini/antigravity/brain/agy-master-1/transcript.jsonl',
+      cwd: '/Users/dev/proj-master',
+      projectName: 'proj-master',
+      liveState: 'idle',
+      lastActivityAt: TS + 80_000,
+      projection: makeProjection({
+        sessionId: 'agy-master-1',
+        agentType: 'antigravity',
+        cwd: '/Users/dev/proj-master',
+        lifecycleState: 'idle',
+        turns: [
+          makeTurn({
+            id: 't-master',
+            userPrompt: '并行实现子模块',
+            startedAt: TS,
+            endedAt: TS + 80_000,
+            isRunning: false,
+          }),
+        ],
+      }),
+    });
+    const childMemoryWorker = makeSession({
+      sessionId: 'child-mem-1',
+      agentType: 'pi',
+      parentSessionId: 'agy-master-1',
+      sourcePath: '<memory>',
+      cwd: '/Users/dev/proj-master',
+      projectName: 'proj-master',
+      liveState: 'idle',
+      lastActivityAt: TS + 70_000,
+      projection: makeProjection({
+        sessionId: 'child-mem-1',
+        agentType: 'pi',
+        cwd: '/Users/dev/proj-master',
+        lifecycleState: 'idle',
+        turns: [
+          makeTurn({
+            id: 't-child',
+            userPrompt: '实现子模块 A',
+            startedAt: TS + 5_000,
+            endedAt: TS + 70_000,
+            isRunning: false,
+            touchedFiles: ['src/sub.ts'],
+            codeChanges: [
+              {
+                path: 'src/sub.ts',
+                addedLines: 15,
+                removedLines: 0,
+                symbols: ['sub'],
+                editCount: 1,
+              },
+            ],
+          }),
+        ],
+      }),
+    });
+
+    const parallelA = makeSession({
+      sessionId: 'codex-par-1',
+      agentType: 'codex',
+      sourcePath: '  /Users/dev/.codex/sessions/codex-par-1.jsonl  ',
+      cwd: '/Users/dev/proj-parallel',
+      projectName: 'proj-parallel',
+      liveState: 'idle',
+      lastActivityAt: TS + 30_000,
+      projection: makeProjection({
+        sessionId: 'codex-par-1',
+        agentType: 'codex',
+        cwd: '/Users/dev/proj-parallel',
+        lifecycleState: 'idle',
+        turns: [
+          makeTurn({
+            id: 't-p1',
+            userPrompt: '任务一',
+            startedAt: TS,
+            endedAt: TS + 30_000,
+            isRunning: false,
+          }),
+        ],
+      }),
+    });
+    const parallelB = makeSession({
+      sessionId: 'pi-par-2',
+      agentType: 'pi',
+      sourcePath: '<memory>',
+      cwd: '/Users/dev/proj-parallel',
+      projectName: 'proj-parallel',
+      liveState: 'idle',
+      lastActivityAt: TS + 40_000,
+      projection: makeProjection({
+        sessionId: 'pi-par-2',
+        agentType: 'pi',
+        cwd: '/Users/dev/proj-parallel',
+        lifecycleState: 'idle',
+        turns: [
+          makeTurn({
+            id: 't-p2',
+            userPrompt: '任务二',
+            startedAt: TS + 10_000,
+            endedAt: TS + 40_000,
+            isRunning: false,
+          }),
+        ],
+      }),
+    });
+
+    const workspaces = buildWorkspaceSummaries([
+      singleSession,
+      masterSession,
+      childMemoryWorker,
+      parallelA,
+      parallelB,
+    ]);
+
+    const singleWave = workspaces.find((ws) => ws.projectName === 'proj-single')!.waves[0]!;
+    expect(singleWave.primarySourcePath).toBe(
+      '/Users/dev/.claude/projects/repo/claude-single-1.jsonl',
+    );
+    expect(singleWave.workers[0]!.sourcePath).toBe(
+      '/Users/dev/.claude/projects/repo/claude-single-1.jsonl',
+    );
+    expect(singleWave.handoffSummary).toContain(
+      '- **来源会话**：Claude Code · Session ID `claude-single-1`',
+    );
+    expect(singleWave.handoffSummary).toContain(
+      '- **会话路径**：`/Users/dev/.claude/projects/repo/claude-single-1.jsonl`',
+    );
+    expect(singleWave.handoffSummary).toContain('- **原项目目录**：`/Users/dev/proj-single`');
+
+    const masterWave = workspaces.find((ws) => ws.projectName === 'proj-master')!.waves[0]!;
+    expect(masterWave.primarySourcePath).toBe(
+      '/Users/dev/.gemini/antigravity/brain/agy-master-1/transcript.jsonl',
+    );
+    const masterWorker = masterWave.workers.find((w) => w.sessionId === 'agy-master-1')!;
+    const childWorker = masterWave.workers.find((w) => w.sessionId === 'child-mem-1')!;
+    expect(masterWorker.sourcePath).toBe(
+      '/Users/dev/.gemini/antigravity/brain/agy-master-1/transcript.jsonl',
+    );
+    expect(childWorker.sourcePath).toBeUndefined();
+
+    const parallelWave = workspaces.find((ws) => ws.projectName === 'proj-parallel')!.waves[0]!;
+    expect(parallelWave.primarySourcePath).toBe('/Users/dev/.codex/sessions/codex-par-1.jsonl');
+    expect(
+      parallelWave.workers.find((w) => w.sessionId === 'pi-par-2')!.sourcePath,
+    ).toBeUndefined();
   });
 });
 
@@ -4675,5 +4962,539 @@ describe('buildWorkspaceSummaries · Steering 插入新 Turn 与 kill 子任务�
     expect(redWave.activeGuardrail?.proactiveBanner).toBe(true);
     expect(redWave.activeAlertBanner).toBe(redWave.activeGuardrail?.reason);
     expect(redWave.health).toBe('alert');
+  });
+});
+
+// ============================================================================
+// Subagent 分组归并、防误吞与去重回归保护
+// ============================================================================
+
+describe('buildWorkspaceSummaries · Subagent 分组归并与去重回归保护', () => {
+  it('跨仓 parentSessionId（同级目录/worktree）统一折叠回根父会话 Tab，不生成独立顶层 Tab', () => {
+    const rootCwd = '/work/train-server-reclone';
+    const siblingCwdA = '/work/trade-galaxy-server';
+    const siblingCwdB = '/work/honour';
+
+    const root = makeAgySession({
+      sessionId: 'agy-root',
+      cwd: rootCwd,
+      projectName: 'train-server-reclone',
+      liveState: 'thinking',
+      lastActivityAt: TS + 120_000,
+      projection: makeProjection({
+        sessionId: 'agy-root',
+        agentType: AGY,
+        cwd: rootCwd,
+        lifecycleState: 'thinking',
+        turns: [
+          makeTurn({
+            id: 'root-t1',
+            startedAt: TS,
+            endedAt: undefined,
+            isRunning: true,
+            userPrompt: '跨仓联调交易链路',
+          }),
+        ],
+      }),
+    });
+
+    const childA = makeAgySession({
+      sessionId: 'agy-child-cross',
+      parentSessionId: 'agy-root',
+      subagentType: 'Trade Galaxy Worker',
+      cwd: siblingCwdA,
+      projectName: 'trade-galaxy-server',
+      liveState: 'executing_tool',
+      lastActivityAt: TS + 100_000,
+      projection: makeProjection({
+        sessionId: 'agy-child-cross',
+        agentType: AGY,
+        cwd: siblingCwdA,
+        lifecycleState: 'executing_tool',
+        turns: [
+          makeTurn({
+            id: 'ca-t1',
+            startedAt: TS + 10_000,
+            endedAt: undefined,
+            isRunning: true,
+            userPrompt: '排查 trade-galaxy-server 接口',
+          }),
+        ],
+      }),
+    });
+
+    const childB = makeSession({
+      sessionId: 'claude-child-cross',
+      agentType: 'claude_code',
+      parentSessionId: 'agy-root',
+      cwd: siblingCwdB,
+      projectName: 'honour',
+      liveState: 'thinking',
+      lastActivityAt: TS + 110_000,
+      projection: makeProjection({
+        sessionId: 'claude-child-cross',
+        agentType: 'claude_code',
+        cwd: siblingCwdB,
+        lifecycleState: 'thinking',
+        turns: [
+          makeTurn({
+            id: 'cb-t1',
+            startedAt: TS + 20_000,
+            endedAt: undefined,
+            isRunning: true,
+            userPrompt: '检查 honour 配置',
+          }),
+        ],
+      }),
+    });
+
+    const workspaces = buildWorkspaceSummaries([root, childA, childB], {
+      filterUnknownWorkspaces: true,
+    });
+    expect(workspaces).toHaveLength(1);
+    expect(workspaces[0]!.id).toBe(rootCwd);
+    expect(workspaces[0]!.projectName).toBe('train-server-reclone');
+    expect(workspaces[0]!.waves).toHaveLength(1);
+    const wave = workspaces[0]!.waves[0]!;
+    expect(wave.mode).toBe('parallel_wave');
+    expect(wave.totalWorkerCount).toBe(2);
+    expect(
+      wave.workers
+        .filter((w) => w.role === 'worker')
+        .map((w) => w.sessionId)
+        .sort(),
+    ).toEqual(['agy-child-cross', 'claude-child-cross']);
+  });
+
+  it('filterUnknownWorkspaces=true 时保留活跃子会话引用的空闲空壳祖先，防止子会话孤立成 Tab', () => {
+    const idleEmptyRoot = makeAgySession({
+      sessionId: 'agy-empty-root',
+      cwd: '/work/parent-repo',
+      projectName: 'parent-repo',
+      liveState: 'idle',
+      headline: '空闲',
+      lastActivityAt: TS,
+      projection: makeProjection({
+        sessionId: 'agy-empty-root',
+        agentType: AGY,
+        cwd: '/work/parent-repo',
+        lifecycleState: 'idle',
+        turns: [],
+        episodes: [],
+        currentTurnPrompt: '',
+        summary: {
+          sessionId: 'agy-empty-root',
+          totalTurns: 0,
+          totalFacts: 0,
+          totalActions: 0,
+          totalMutations: 0,
+          totalVerifyPasses: 0,
+          totalVerifyFails: 0,
+          totalProbes: 0,
+          activeAlerts: 0,
+        },
+      }),
+    });
+
+    const activeChild = makeSession({
+      sessionId: 'pi-active-child',
+      agentType: 'pi',
+      parentSessionId: 'agy-empty-root',
+      cwd: '/work/other-repo',
+      projectName: 'other-repo',
+      liveState: 'executing_tool',
+      lastActivityAt: TS + 20_000,
+      projection: makeProjection({
+        sessionId: 'pi-active-child',
+        agentType: 'pi',
+        cwd: '/work/other-repo',
+        lifecycleState: 'executing_tool',
+        turns: [
+          makeTurn({
+            id: 'c-t1',
+            startedAt: TS + 5_000,
+            endedAt: undefined,
+            isRunning: true,
+            userPrompt: '跨仓执行任务',
+          }),
+        ],
+      }),
+    });
+
+    const workspaces = buildWorkspaceSummaries([idleEmptyRoot, activeChild], {
+      filterUnknownWorkspaces: true,
+    });
+    expect(workspaces).toHaveLength(1);
+    expect(workspaces[0]!.id).toBe('/work/parent-repo');
+    expect(workspaces[0]!.waves[0]!.workers.map((w) => w.sessionId)).toEqual([
+      'agy-empty-root',
+      'pi-active-child',
+    ]);
+  });
+
+  it('三级嵌套跨仓（root → child → grandchild）统一归并进 root 工作区与对应 Turn 的 childWorkers', () => {
+    const root = makeAgySession({
+      sessionId: 'nest-root',
+      cwd: '/work/repo-root',
+      projectName: 'repo-root',
+      liveState: 'thinking',
+      lastActivityAt: TS + 90_000,
+      projection: makeProjection({
+        sessionId: 'nest-root',
+        agentType: AGY,
+        cwd: '/work/repo-root',
+        lifecycleState: 'thinking',
+        turns: [
+          makeTurn({
+            id: 'nr-t1',
+            startedAt: TS,
+            endedAt: undefined,
+            isRunning: true,
+            userPrompt: '协调三层跨仓任务',
+          }),
+        ],
+      }),
+    });
+
+    const child = makeAgySession({
+      sessionId: 'nest-child',
+      parentSessionId: 'nest-root',
+      cwd: '/work/repo-child',
+      projectName: 'repo-child',
+      liveState: 'thinking',
+      lastActivityAt: TS + 80_000,
+      projection: makeProjection({
+        sessionId: 'nest-child',
+        agentType: AGY,
+        cwd: '/work/repo-child',
+        lifecycleState: 'thinking',
+        turns: [
+          makeTurn({
+            id: 'nc-t1',
+            startedAt: TS + 10_000,
+            endedAt: undefined,
+            isRunning: true,
+            userPrompt: '在 repo-child 分派孙任务',
+          }),
+        ],
+      }),
+    });
+
+    const grandchild = makePiSession(
+      'nest-grandchild',
+      {
+        startedAt: TS + 20_000,
+        endedAt: undefined,
+        isRunning: true,
+        userPrompt: '在 repo-grandchild 改代码',
+      },
+      {
+        parentSessionId: 'nest-child',
+        cwd: '/work/repo-grandchild',
+        projectName: 'repo-grandchild',
+        liveState: 'executing_tool',
+        lastActivityAt: TS + 70_000,
+      },
+    );
+
+    const workspaces = buildWorkspaceSummaries([root, child, grandchild]);
+    expect(workspaces).toHaveLength(1);
+    expect(workspaces[0]!.id).toBe('/work/repo-root');
+    expect(workspaces[0]!.waves).toHaveLength(1);
+    const wave = workspaces[0]!.waves[0]!;
+    expect(wave.mode).toBe('parallel_wave');
+    expect(wave.primarySessionId).toBe('nest-root');
+    expect(wave.totalWorkerCount).toBe(2);
+    expect(wave.workers[0]!.sessionId).toBe('nest-root');
+    expect(wave.workers[0]!.role).toBe('orchestrator');
+    expect(
+      wave.workers
+        .filter((w) => w.role === 'worker')
+        .map((w) => w.sessionId)
+        .sort(),
+    ).toEqual(['nest-child', 'nest-grandchild']);
+  });
+
+  it('AGY 14h 长 Turn 期间同目录独立 Pi / Claude Code / Codex 会话绝不被吞并，且多轮 Pi 不受 hc 兜底影响', () => {
+    const HOUR_MS = 60 * 60 * 1000;
+    const agy = makeAgySession({
+      sessionId: 'agy-long',
+      liveState: 'thinking',
+      lastActivityAt: TS + 14 * HOUR_MS,
+      projection: makeProjection({
+        sessionId: 'agy-long',
+        agentType: AGY,
+        lifecycleState: 'thinking',
+        turns: [
+          makeTurn({
+            id: 'long-t1',
+            startedAt: TS,
+            endedAt: undefined,
+            isRunning: true,
+            actionCount: 12,
+            userPrompt: '长会话持续重构主干',
+          }),
+        ],
+      }),
+    });
+
+    const independentPi = makePiSession('pi-independent', {
+      startedAt: TS + 2 * HOUR_MS,
+      endedAt: TS + 2 * HOUR_MS + 300_000,
+      userPrompt: '独立 Pi 修一个小脚本',
+    });
+
+    const independentClaude = makeSession({
+      sessionId: 'claude-independent',
+      agentType: 'claude_code',
+      liveState: 'idle',
+      lastActivityAt: TS + 5 * HOUR_MS + 120_000,
+      projection: makeProjection({
+        sessionId: 'claude-independent',
+        agentType: 'claude_code',
+        turns: [
+          makeTurn({
+            id: 'cl-t1',
+            startedAt: TS + 5 * HOUR_MS,
+            endedAt: TS + 5 * HOUR_MS + 120_000,
+            userPrompt: '独立 Claude 查日志',
+          }),
+        ],
+      }),
+    });
+
+    const independentCodex = makeSession({
+      sessionId: 'codex-independent',
+      agentType: 'codex',
+      liveState: 'idle',
+      lastActivityAt: TS + 8 * HOUR_MS + 120_000,
+      projection: makeProjection({
+        sessionId: 'codex-independent',
+        agentType: 'codex',
+        turns: [
+          makeTurn({
+            id: 'cx-t1',
+            startedAt: TS + 8 * HOUR_MS,
+            endedAt: TS + 8 * HOUR_MS + 120_000,
+            userPrompt: '独立 Codex 跑基准',
+          }),
+        ],
+      }),
+    });
+
+    const workspace = buildWorkspaceSummaries(
+      [agy, independentPi, independentClaude, independentCodex],
+      { maxWavesPerWorkspace: 10 },
+    )[0]!;
+    expect(workspace.waves).toHaveLength(4);
+    const agyWave = workspace.waves.find((w) => w.primarySessionId === 'agy-long')!;
+    expect(agyWave.mode).toBe('single_turn');
+    expect(agyWave.workers).toHaveLength(1);
+    expect(workspace.waves.some((w) => w.primarySessionId === 'pi-independent')).toBe(true);
+    expect(workspace.waves.some((w) => w.primarySessionId === 'claude-independent')).toBe(true);
+    expect(workspace.waves.some((w) => w.primarySessionId === 'codex-independent')).toBe(true);
+
+    // 即使 AGY 带显式 hc run，多轮人工对话的 Pi（>=2 valid turns）也绝不误吞；仅单轮 Pi 走 hc 兼容归并。
+    const agyWithHc = makeAgySession({
+      sessionId: 'agy-hc',
+      liveState: 'idle',
+      lastActivityAt: TS + 600_000,
+      projection: makeProjection({
+        sessionId: 'agy-hc',
+        agentType: AGY,
+        turns: [
+          makeTurn({
+            id: 'hc-t1',
+            startedAt: TS,
+            endedAt: TS + 600_000,
+            timeline: [
+              { id: 'step-hc', ts: TS + 5_000, kind: 'command', label: 'hc run', status: 'ok' },
+            ],
+          }),
+        ],
+      }),
+    });
+    const singleTurnPi = makePiSession('pi-hc-single', {
+      startedAt: TS + 10_000,
+      endedAt: TS + 120_000,
+      userPrompt: '单轮 hc worker',
+    });
+    const multiTurnPi = makeSession({
+      sessionId: 'pi-human-multi',
+      agentType: 'pi',
+      lastActivityAt: TS + 300_000,
+      projection: makeProjection({
+        sessionId: 'pi-human-multi',
+        agentType: 'pi',
+        turns: [
+          makeTurn({ id: 'mh-1', turnIndex: 0, startedAt: TS + 20_000, endedAt: TS + 100_000 }),
+          makeTurn({ id: 'mh-2', turnIndex: 1, startedAt: TS + 150_000, endedAt: TS + 300_000 }),
+        ],
+      }),
+    });
+    const hcWs = buildWorkspaceSummaries([agyWithHc, singleTurnPi, multiTurnPi])[0]!;
+    const hcOrchWave = hcWs.waves.find((w) => w.primarySessionId === 'agy-hc')!;
+    expect(hcOrchWave.mode).toBe('parallel_wave');
+    expect(hcOrchWave.totalWorkerCount).toBe(1);
+    expect(hcOrchWave.workers.filter((w) => w.role === 'worker').map((w) => w.sessionId)).toEqual([
+      'pi-hc-single',
+    ]);
+    expect(hcWs.waves.some((w) => w.primarySessionId === 'pi-human-multi')).toBe(true);
+  });
+
+  it('非 AGY 父会话（Claude Code / Pi）带 parentSessionId 子会话时识别为主从波次且保留自然角色名', () => {
+    const claudeParent = makeSession({
+      sessionId: 'claude-parent',
+      agentType: 'claude_code',
+      liveState: 'executing_tool',
+      lastActivityAt: TS + 60_000,
+      projection: makeProjection({
+        sessionId: 'claude-parent',
+        agentType: 'claude_code',
+        lifecycleState: 'executing_tool',
+        turns: [
+          makeTurn({
+            id: 'cp-t1',
+            startedAt: TS,
+            endedAt: undefined,
+            isRunning: true,
+            userPrompt: '重构鉴权模块并委派子代理排查单测',
+          }),
+        ],
+      }),
+    });
+
+    const claudeChild = makeSession({
+      sessionId: 'claude-child',
+      agentType: 'claude_code',
+      parentSessionId: 'claude-parent',
+      subagentType: 'Auth Reviewer',
+      liveState: 'thinking',
+      lastActivityAt: TS + 50_000,
+      projection: makeProjection({
+        sessionId: 'claude-child',
+        agentType: 'claude_code',
+        lifecycleState: 'thinking',
+        turns: [
+          makeTurn({
+            id: 'cc-t1',
+            startedAt: TS + 10_000,
+            endedAt: undefined,
+            isRunning: true,
+            userPrompt: '检查 token 过期测试',
+          }),
+        ],
+      }),
+    });
+
+    const ws = buildWorkspaceSummaries([claudeParent, claudeChild])[0]!;
+    expect(ws.waves).toHaveLength(1);
+    const wave = ws.waves[0]!;
+    expect(wave.mode).toBe('parallel_wave');
+    expect(wave.orchestratorAgentType).toBe('claude_code');
+    expect(wave.totalWorkerCount).toBe(1);
+    expect(wave.workers).toHaveLength(2);
+    expect(wave.workers[0]!.sessionId).toBe('claude-parent');
+    expect(wave.workers[0]!.role).toBe('orchestrator');
+    expect(wave.workers[0]!.roleTitle).not.toBe('Antigravity 主控');
+    expect(wave.workers[1]!.sessionId).toBe('claude-child');
+    expect(wave.workers[1]!.role).toBe('worker');
+    expect(wave.workers[1]!.roleTitle).toBe('Auth Reviewer');
+  });
+
+  it('buildOrchestratedWave 对 childWorkers 与 wave.subagents 做 1 对 1 去重，消除双重计数但不误删未建会话的同名调用', () => {
+    const orch = makeAgySession({
+      sessionId: 'agy-dedup-orch',
+      liveState: 'thinking',
+      lastActivityAt: TS + 90_000,
+      projection: makeProjection({
+        sessionId: 'agy-dedup-orch',
+        agentType: AGY,
+        lifecycleState: 'thinking',
+        turns: [
+          makeTurn({
+            id: 'do-t1',
+            startedAt: TS,
+            endedAt: undefined,
+            isRunning: true,
+            userPrompt: '并行派发多个子任务',
+            subagents: [
+              {
+                id: 'deadbeef1234',
+                name: 'Codebase Researcher',
+                taskSnippet: '扫描工作区并整理目录依赖关系',
+                status: 'running',
+                startedAt: TS + 1_000,
+              },
+              {
+                id: 'call-reviewer-1',
+                name: 'reviewer',
+                taskSnippet: '审查领域层代码改动是否合规',
+                status: 'running',
+                startedAt: TS + 2_000,
+              },
+              {
+                id: 'call-reviewer-2',
+                name: 'reviewer',
+                taskSnippet: '审查适配器解析逻辑边界条件',
+                status: 'done',
+                startedAt: TS + 3_000,
+                endedAt: TS + 10_000,
+              },
+              {
+                id: 'call-other',
+                name: 'Test Runner',
+                taskSnippet: '运行全量回归测试集合',
+                status: 'done',
+                startedAt: TS + 4_000,
+                endedAt: TS + 15_000,
+              },
+            ],
+          }),
+        ],
+      }),
+    });
+
+    const childById = makeAgySession({
+      sessionId: 'deadbeef1234-5678-90ab-cdef-1234567890ab',
+      parentSessionId: 'agy-dedup-orch',
+      subagentType: 'Codebase Researcher',
+      liveState: 'executing_tool',
+      lastActivityAt: TS + 60_000,
+      projection: makeProjection({
+        sessionId: 'deadbeef1234-5678-90ab-cdef-1234567890ab',
+        agentType: AGY,
+        lifecycleState: 'executing_tool',
+        turns: [
+          makeTurn({
+            id: 'c1-t1',
+            startedAt: TS + 5_000,
+            endedAt: undefined,
+            isRunning: true,
+            userPrompt: '扫描工作区并整理目录依赖关系',
+          }),
+        ],
+      }),
+    });
+
+    const childByName = makePiSession(
+      'pi-reviewer-session',
+      {
+        startedAt: TS + 6_000,
+        endedAt: undefined,
+        isRunning: true,
+        userPrompt: '审查领域层代码改动是否合规',
+      },
+      {
+        parentSessionId: 'agy-dedup-orch',
+        subagentType: 'reviewer',
+        liveState: 'executing_tool',
+        lastActivityAt: TS + 70_000,
+      },
+    );
+
+    const wave = buildWorkspaceSummaries([orch, childById, childByName])[0]!.waves[0]!;
+    expect(wave.totalWorkerCount).toBe(2);
+    expect(wave.subagents?.map((s) => s.id)).toEqual(['call-reviewer-2', 'call-other']);
   });
 });

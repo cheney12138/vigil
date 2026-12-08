@@ -992,3 +992,277 @@ export function extractSessionEpisodes(
 ): HarnessEpisode[] {
   return extractSessionEpisodeDetails(session, turns, invocations).map((d) => d.episode);
 }
+
+type SessionParentRef = Pick<TraceSession, "sessionId" | "agent" | "parentSessionId">;
+
+function rawSessionIdOf(sessionId: string): string {
+  const idx = sessionId.indexOf(":");
+  return idx >= 0 ? sessionId.slice(idx + 1) : sessionId;
+}
+
+function pickPreferredParentCandidate(
+  candidates: readonly string[],
+  sessionById: ReadonlyMap<string, SessionParentRef>,
+  preferredAgent?: AgentKind,
+): string {
+  if (preferredAgent) {
+    const sameAgent = candidates.find((id) => sessionById.get(id)?.agent === preferredAgent);
+    if (sameAgent) return sameAgent;
+  }
+  return candidates[0]!;
+}
+
+function buildParentSessionResolver(sessions: readonly SessionParentRef[]): {
+  resolveRootAncestorId: (startSessionId: string) => string;
+} {
+  const sessionById = new Map<string, SessionParentRef>();
+  const rawIdToSessionIds = new Map<string, string[]>();
+
+  for (const s of sessions) {
+    if (sessionById.has(s.sessionId)) continue;
+    sessionById.set(s.sessionId, s);
+    const rawId = rawSessionIdOf(s.sessionId);
+    const list = rawIdToSessionIds.get(rawId) ?? [];
+    list.push(s.sessionId);
+    rawIdToSessionIds.set(rawId, list);
+  }
+
+  const resolveParentId = (
+    rawParentId: string | undefined,
+    preferredAgent?: AgentKind,
+  ): string | undefined => {
+    if (!rawParentId) return undefined;
+    if (sessionById.has(rawParentId)) return rawParentId;
+
+    const candidates = rawIdToSessionIds.get(rawParentId) ?? [];
+    if (candidates.length > 0) {
+      return pickPreferredParentCandidate(candidates, sessionById, preferredAgent);
+    }
+    if (rawParentId.includes(":")) {
+      const stripped = rawSessionIdOf(rawParentId);
+      const strippedCandidates = rawIdToSessionIds.get(stripped) ?? [];
+      if (strippedCandidates.length > 0) {
+        return pickPreferredParentCandidate(strippedCandidates, sessionById, preferredAgent);
+      }
+    }
+    return undefined;
+  };
+
+  const resolveRootAncestorId = (startSessionId: string): string => {
+    let curId = startSessionId;
+    const visited = new Set<string>([curId]);
+
+    while (true) {
+      const cur = sessionById.get(curId);
+      if (!cur?.parentSessionId) break;
+      const parentId = resolveParentId(cur.parentSessionId, cur.agent);
+      if (!parentId || visited.has(parentId)) break;
+      visited.add(parentId);
+      curId = parentId;
+    }
+    return curId;
+  };
+
+  return { resolveRootAncestorId };
+}
+
+interface IndexedEpisode {
+  index: number;
+  episode: HarnessEpisode;
+}
+
+function pickClosestStartEpisode(
+  pool: readonly IndexedEpisode[],
+  childEp: HarnessEpisode,
+): IndexedEpisode {
+  const notTooLate = pool.filter((c) => c.episode.startedAt <= childEp.startedAt + 10_000);
+  const activePool = notTooLate.length > 0 ? notTooLate : pool;
+
+  let best = activePool[0]!;
+  for (let i = 1; i < activePool.length; i++) {
+    const cur = activePool[i]!;
+    const bestDist = Math.abs(best.episode.startedAt - childEp.startedAt);
+    const curDist = Math.abs(cur.episode.startedAt - childEp.startedAt);
+    if (curDist < bestDist) {
+      best = cur;
+      continue;
+    }
+    if (curDist === bestDist) {
+      const bestBefore = best.episode.startedAt <= childEp.startedAt;
+      const curBefore = cur.episode.startedAt <= childEp.startedAt;
+      if (curBefore && !bestBefore) {
+        best = cur;
+      } else if (curBefore === bestBefore && cur.episode.startedAt > best.episode.startedAt) {
+        best = cur;
+      }
+    }
+  }
+  return best;
+}
+
+function selectBestParentEpisode(
+  candidates: readonly IndexedEpisode[],
+  childEp: HarnessEpisode,
+): IndexedEpisode {
+  const childEnd = Math.max(childEp.startedAt, childEp.endedAt);
+  const overlapping = candidates.filter(
+    (c) =>
+      childEp.startedAt <= c.episode.endedAt + 60_000 &&
+      childEnd >= c.episode.startedAt - 10_000,
+  );
+  if (overlapping.length > 0) {
+    return pickClosestStartEpisode(overlapping, childEp);
+  }
+  return pickClosestStartEpisode(candidates, childEp);
+}
+
+function mergeParentEpisodeWithChildren(
+  parent: HarnessEpisode,
+  children: readonly HarnessEpisode[],
+): HarnessEpisode {
+  const mergedFiles = new Set<string>(parent.dag.uniqueMutatedFiles);
+  let endedAt = parent.endedAt;
+  let usedPlanTool = parent.usedPlanTool;
+  let compactionCount = parent.compactionCount;
+  let totalInputTokens = parent.totalInputTokens;
+  let reworkCount = parent.reworkCount;
+  let hasUserCorrection = parent.hasUserCorrection;
+  let verifiedPass = parent.verifiedPass;
+  const mutatingChildren: HarnessEpisode[] = [];
+
+  for (const child of children) {
+    if (child.endedAt > endedAt) endedAt = child.endedAt;
+    if (child.usedPlanTool) usedPlanTool = true;
+    compactionCount += child.compactionCount;
+    totalInputTokens += child.totalInputTokens;
+    reworkCount += child.reworkCount;
+    if (child.hasUserCorrection) hasUserCorrection = true;
+    if (child.verifiedPass) verifiedPass = true;
+    for (const f of child.dag.uniqueMutatedFiles) {
+      mergedFiles.add(f);
+    }
+    if (child.dag.uniqueMutatedFiles.length > 0) {
+      mutatingChildren.push(child);
+    }
+  }
+
+  const durationMs = Math.max(parent.durationMs, endedAt - parent.startedAt);
+  const uniqueMutatedFiles = [...mergedFiles].sort();
+
+  let parallelComponentCount = parent.dag.parallelComponentCount;
+  let theoreticalSpeedup = parent.dag.theoreticalSpeedup;
+
+  if (mutatingChildren.length >= 2) {
+    const uf = new UnionFind(mutatingChildren.length);
+    const pathOwner = new Map<string, number>();
+    for (let i = 0; i < mutatingChildren.length; i++) {
+      for (const f of mutatingChildren[i]!.dag.uniqueMutatedFiles) {
+        const owner = pathOwner.get(f);
+        if (owner === undefined) pathOwner.set(f, i);
+        else uf.union(owner, i);
+      }
+    }
+
+    const groups = new Map<number, HarnessEpisode[]>();
+    for (let i = 0; i < mutatingChildren.length; i++) {
+      const root = uf.find(i);
+      const list = groups.get(root) ?? [];
+      list.push(mutatingChildren[i]!);
+      groups.set(root, list);
+    }
+
+    const disjointChildCount = groups.size;
+    if (disjointChildCount >= 2) {
+      parallelComponentCount = Math.max(parallelComponentCount, disjointChildCount);
+      if (theoreticalSpeedup < 1.5) {
+        let sumDurations = 0;
+        let maxDuration = 0;
+        for (const group of groups.values()) {
+          let groupDuration = 0;
+          for (const child of group) {
+            const d = child.durationMs > 0 ? child.durationMs : child.dag.serialDurationMs;
+            if (Number.isFinite(d) && d > 0) {
+              groupDuration += d;
+            }
+          }
+          sumDurations += groupDuration;
+          if (groupDuration > maxDuration) maxDuration = groupDuration;
+        }
+        if (maxDuration > 0) {
+          theoreticalSpeedup = Math.max(theoreticalSpeedup, sumDurations / maxDuration);
+        }
+      }
+    }
+  }
+
+  return {
+    ...parent,
+    endedAt,
+    durationMs,
+    usedPlanTool,
+    usedSubagent: true,
+    compactionCount,
+    totalInputTokens,
+    reworkCount,
+    hasUserCorrection,
+    verifiedPass,
+    dag: {
+      ...parent.dag,
+      uniqueMutatedFiles,
+      parallelComponentCount,
+      theoreticalSpeedup,
+      isParallelizable: false,
+    },
+  };
+}
+
+/**
+ * 将带 parentSessionId 的子 Agent 会话 Episode 不可变并账回其最高层根祖先会话的对应 Episode。
+ * 若父会话不在 sessions 中或无 Episode，则按孤儿降级原样保留。
+ */
+export function rollupChildSessionEpisodes(
+  sessions: readonly SessionParentRef[],
+  episodes: readonly HarnessEpisode[],
+): HarnessEpisode[] {
+  if (episodes.length === 0) return [];
+
+  const { resolveRootAncestorId } = buildParentSessionResolver(sessions);
+  const episodesBySession = new Map<string, IndexedEpisode[]>();
+  for (let i = 0; i < episodes.length; i++) {
+    const episode = episodes[i]!;
+    const list = episodesBySession.get(episode.sessionId) ?? [];
+    list.push({ index: i, episode });
+    episodesBySession.set(episode.sessionId, list);
+  }
+
+  const rolledChildrenByParentIndex = new Map<number, HarnessEpisode[]>();
+  const consumedChildIndices = new Set<number>();
+
+  for (let i = 0; i < episodes.length; i++) {
+    const ep = episodes[i]!;
+    const rootSessionId = resolveRootAncestorId(ep.sessionId);
+    if (rootSessionId === ep.sessionId) continue;
+
+    const parentCandidates = episodesBySession.get(rootSessionId);
+    if (!parentCandidates || parentCandidates.length === 0) continue;
+
+    const targetParent = selectBestParentEpisode(parentCandidates, ep);
+    const children = rolledChildrenByParentIndex.get(targetParent.index) ?? [];
+    children.push(ep);
+    rolledChildrenByParentIndex.set(targetParent.index, children);
+    consumedChildIndices.add(i);
+  }
+
+  if (consumedChildIndices.size === 0) {
+    return [...episodes];
+  }
+
+  const result: HarnessEpisode[] = [];
+  for (let i = 0; i < episodes.length; i++) {
+    if (consumedChildIndices.has(i)) continue;
+    const ep = episodes[i]!;
+    const children = rolledChildrenByParentIndex.get(i);
+    result.push(children && children.length > 0 ? mergeParentEpisodeWithChildren(ep, children) : ep);
+  }
+  return result;
+}

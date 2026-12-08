@@ -33,3 +33,10 @@
 - [ ] SwiftUI 菜单栏状态灯 + 迷你悬浮胶囊（3 级渐进式信息披露）
 - [ ] 单会话深度诊断面板 + 顶部极简多会话红绿灯切换 + 一键复制纠偏药方
 - [ ] 横向新增适配器：`ClaudeCodeAdapter`、`CodexAdapter`、`OpenCodeAdapter`、`ACPAdapter`
+
+---
+
+## 待办清单（Backlog / TODO）
+
+- [ ] **（低优先级）权限拖拽浮窗精准跳转辅助功能 TCC 列表**：新用户通过「隐私与安全性 → 仍要打开 Vigil」放行后，macOS 13+ 已打开的 `System Settings` 单窗口会吞掉 `?Privacy_Accessibility` 深链参数导致停在原页。后续统一封装 `openAccessibilityPrivacyPane()`（升级至 `com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility`，仅在用户主动点击时 `settingsApp.terminate()` 优雅退出后重开，并延长 `PermissionDragOverlay` 窗口消失宽限期），同时在 `PermissionDragPanelContentView` 补一个「直达列表 ↗」小按钮；启动首次贴窗时先温和 `open` 一次深链（不关闭用户已有窗口）。
+

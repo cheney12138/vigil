@@ -123,7 +123,7 @@ final class AntigravityWayAInteractionTests: XCTestCase {
             bridge.backgroundSynthesisDwellSeconds = 0
             bridge.mockAntigravityFrontmostForTesting = frontmost
             bridge.mockAccessibilityTrustedForTesting = trusted
-            bridge.mockScanObservationForTesting = (mountedConversationIds: [], isTurboModeDetected: false)
+            bridge.mockScanObservationForTesting = (mountedConversationIds: ["agy-other-panel"], isTurboModeDetected: false)
             bridge.mockApprovalCardsForTesting = []
 
             let session = try makeAntigravityWaitingSession(
@@ -141,6 +141,11 @@ final class AntigravityWayAInteractionTests: XCTestCase {
                 store.pendingInteractions.isEmpty,
                 "普通命令（requiresApprovalHint=false）在无物理 AX 卡时绝不得合成后台假卡 (frontmost=\(frontmost), trusted=\(trusted))"
             )
+            XCTAssertEqual(
+                store.sessions.first(where: { $0.sessionId == session.sessionId })?.liveState,
+                .executingTool,
+                "普通未提权工具在无真实 AX 弹窗时，状态应降噪为 executingTool"
+            )
         }
     }
 
@@ -149,12 +154,13 @@ final class AntigravityWayAInteractionTests: XCTestCase {
         store.autoRetryEnabled = false
         let bridge = AntigravityAXApprovalBridge(store: store)
         bridge.skipLiveAXTreeScanForTesting = true
-        bridge.backgroundSynthesisDwellSeconds = 0
+        bridge.backgroundSynthesisDwellSeconds = 0.05
         bridge.mockAccessibilityTrustedForTesting = true
         bridge.mockScanObservationForTesting = (mountedConversationIds: ["agy-main-1"], isTurboModeDetected: false)
         bridge.mockApprovalCardsForTesting = []
 
-        // 1) 主对话在前台、子代理未挂载但显式 BypassSandbox waitingUser -> 弹 .openHostOnly「去原窗口确认」
+        // 1) 主对话在前台、子代理未挂载且带 requiresApprovalHint=true：
+        //    dwell 前不抢跑，过 dwell 后弹出 .openHostOnly 提醒卡，且会话保持 waitingUser
         bridge.mockAntigravityFrontmostForTesting = true
         let subagent = try makeAntigravityWaitingSession(
             sessionId: "agy-sub-1",
@@ -166,16 +172,27 @@ final class AntigravityWayAInteractionTests: XCTestCase {
         )
         store.applySnapshot(sessions: [subagent], workspaces: [])
         await bridge.performSingleScanForTesting()
+        XCTAssertTrue(
+            store.pendingInteractions.isEmpty,
+            "未过 dwell 防抖前不得提前弹出未挂载提醒"
+        )
+
+        try await Task.sleep(nanoseconds: 80_000_000)
+        await bridge.performSingleScanForTesting()
 
         let subCard = try XCTUnwrap(
             store.pendingInteractions.first(where: { $0.sessionId == "agy-sub-1" }),
-            "未挂载的子代理显式 BypassSandbox 审批即使在主对话前台也应推送「去原窗口确认」提醒"
+            "已过 dwell 的未挂载提权子代理会话应推送 .openHostOnly 提醒卡"
         )
-        XCTAssertEqual(subCard.presentationMode, .openHostOnly)
         XCTAssertEqual(subCard.origin, .hostNativePrompt)
+        XCTAssertEqual(subCard.transport, .backgroundHint)
+        XCTAssertEqual(subCard.presentationMode, .openHostOnly)
+        XCTAssertEqual(
+            store.sessions.first(where: { $0.sessionId == "agy-sub-1" })?.liveState,
+            .waitingUser
+        )
 
-        // 2) 另一后台主会话（未挂载）在显式 BypassSandbox waitingUser 时 -> 推送 .openHostOnly 提醒；
-        //    而已挂载的主会话无物理卡时 -> 绝不误弹。
+        // 2) 用户切到 Antigravity 另一个面板（agy-main-1 在前台可见且无 AX 卡，agy-bg-tab-2 被 Electron 卸载 DOM）
         let mountedMainSession = try makeAntigravityWaitingSession(
             sessionId: "agy-main-1",
             toolName: "run_command",
@@ -185,23 +202,37 @@ final class AntigravityWayAInteractionTests: XCTestCase {
         )
         let unmountedBgMainSession = try makeAntigravityWaitingSession(
             sessionId: "agy-bg-tab-2",
-            toolName: "run_command",
-            detail: "swift test",
+            toolName: "read_file",
+            detail: "/Users/qianyuchen/.agent-pulse/usage-ledger.jsonl",
             requiresApprovalHint: true,
-            waitingPrompt: "等待你在宿主窗口确认命令执行"
+            waitingPrompt: "等待你在宿主窗口确认文件读取权限"
         )
         store.applySnapshot(sessions: [mountedMainSession, unmountedBgMainSession], workspaces: [])
-        bridge.mockAntigravityFrontmostForTesting = false
+        bridge.mockAntigravityFrontmostForTesting = true
         await bridge.performSingleScanForTesting()
         XCTAssertNil(
             store.pendingInteractions.first(where: { $0.sessionId == "agy-main-1" }),
             "已挂载的主会话无物理 AX 弹窗时，以物理 DOM 为真源不合成假卡"
         )
-        let bgMainCard = try XCTUnwrap(
-            store.pendingInteractions.first(where: { $0.sessionId == "agy-bg-tab-2" }),
-            "已确认未挂载的后台 Tab 显式 BypassSandbox waitingUser 应推送「去原窗口确认」提醒"
+        XCTAssertEqual(
+            store.sessions.first(where: { $0.sessionId == "agy-main-1" })?.liveState,
+            .executingTool,
+            "已挂载且无物理 AX 弹窗的会话应降噪回 executingTool"
         )
-        XCTAssertEqual(bgMainCard.presentationMode, .openHostOnly)
+
+        try await Task.sleep(nanoseconds: 80_000_000)
+        await bridge.performSingleScanForTesting()
+        let bgTabCard = try XCTUnwrap(
+            store.pendingInteractions.first(where: { $0.sessionId == "agy-bg-tab-2" }),
+            "即使 Antigravity 在前台，切到别的面板导致原等待确认面板 DOM 被卸载时，仍须推送 .openHostOnly 提醒卡"
+        )
+        XCTAssertEqual(bgTabCard.presentationMode, .openHostOnly)
+        XCTAssertEqual(bgTabCard.origin, .hostNativePrompt)
+        XCTAssertEqual(bgTabCard.transport, .backgroundHint)
+        XCTAssertEqual(
+            store.sessions.first(where: { $0.sessionId == "agy-bg-tab-2" })?.liveState,
+            .waitingUser
+        )
     }
 
     func testForegroundMountedCardIsSilentAndDoesNotFallbackToBackgroundSynthesis() async throws {
@@ -223,7 +254,46 @@ final class AntigravityWayAInteractionTests: XCTestCase {
         ]
 
         let session = try makeAntigravityWaitingSession(sessionId: "agy-fg-1")
-        store.applySnapshot(sessions: [session], workspaces: [])
+        let workspaceJson = """
+        {
+          "id": "ws-agy-fg-1",
+          "projectName": "projectA",
+          "cwd": "/Users/dev/projectA",
+          "agentTypes": ["antigravity"],
+          "primarySessionId": "agy-fg-1",
+          "isBusy": true,
+          "activeWorkerCount": 1,
+          "totalSessionCount": 1,
+          "health": "healthy",
+          "lastActivityAt": 1759260120000,
+          "headline": "waiting",
+          "waves": [
+            {
+              "id": "wave-fg-1",
+              "primarySessionId": "agy-fg-1",
+              "agentTypes": ["antigravity"],
+              "isRunning": true,
+              "startedAt": 1759260100000,
+              "workers": [
+                {
+                  "sessionId": "agy-fg-1",
+                  "agentType": "antigravity",
+                  "role": "worker",
+                  "roleTitle": "Agent",
+                  "promptSnippet": "run task",
+                  "liveState": "waiting_user",
+                  "isRunning": true,
+                  "health": "healthy",
+                  "evidenceLevel": "static_only",
+                  "startedAt": 1759260100000
+                }
+              ]
+            }
+          ]
+        }
+        """
+        let workspace = try JSONDecoder().decode(WorkspaceSummary.self, from: Data(workspaceJson.utf8))
+        store.applySnapshot(sessions: [session], workspaces: [workspace])
 
         await bridge.performSingleScanForTesting()
 
@@ -231,6 +301,24 @@ final class AntigravityWayAInteractionTests: XCTestCase {
             store.pendingInteractions.isEmpty,
             "AGY 在前台且审批卡已挂载在当前窗口时，灵动岛不应弹冗余卡片，也不应回落成后台合成卡"
         )
+        XCTAssertEqual(
+            store.sessions.first(where: { $0.sessionId == "agy-fg-1" })?.liveState,
+            .waitingUser,
+            "前台免打扰仅隐藏冗余弹卡，会话真实物理 AX 等待状态必须保持 waitingUser"
+        )
+        let displayedWave = try XCTUnwrap(store.workspaces.first?.waves.first)
+        XCTAssertEqual(displayedWave.workers.first?.liveState, .waitingUser)
+        XCTAssertTrue(displayedWave.hasWaitingUser, "波次状态芯片应真实显示等待确认，不能误覆写为执行工具")
+
+        // 物理 AX 卡消失（宿主已处理/放行）但面板仍挂载 -> 立即降噪回 executingTool
+        bridge.mockApprovalCardsForTesting = []
+        await bridge.performSingleScanForTesting()
+        XCTAssertTrue(store.pendingInteractions.isEmpty)
+        XCTAssertEqual(
+            store.sessions.first(where: { $0.sessionId == "agy-fg-1" })?.liveState,
+            .executingTool
+        )
+        XCTAssertEqual(store.workspaces.first?.waves.first?.workers.first?.liveState, .executingTool)
     }
 
     func testSwitchingOutOfAntigravityPushesOpenHostOnlyCardAndSwitchingBackDismissesIt() async throws {

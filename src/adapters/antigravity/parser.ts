@@ -26,12 +26,14 @@
 
 import {
   classifyAction as domainClassifyAction,
+  isSandboxBlockedFailure,
   normalizeErrorFingerprint as domainNormalizeErrorFingerprint,
 } from '../../domain/action-classifier.js';
 import {
   analyzeCodeEdit,
   extractVerificationSummary,
 } from '../../domain/code-change-analyzer.js';
+import { lookupModelSpec } from '../../domain/wave-telemetry.js';
 import type {
   ActionCategory,
   ActionFinishedFact,
@@ -49,6 +51,13 @@ import type {
 } from '../../domain/types.js';
 
 export const ANTIGRAVITY_AGENT_TYPE = 'antigravity';
+/**
+ * Antigravity Desktop / CLI harness enforces a decimal 512K (`512_000`) context
+ * window cap on larger native models (e.g. 1M Gemini Pro/Flash/Neon) without
+ * emitting a `context_window` field in `transcript.jsonl`. Automatically lifts
+ * back to the native model window if observed prompt tokens exceed `512_000`.
+ */
+export const ANTIGRAVITY_HARNESS_DEFAULT_CONTEXT_WINDOW = 512_000;
 
 const ERROR_SUMMARY_LIMIT = 240;
 const NOTE_TEXT_LIMIT = 600;
@@ -138,6 +147,7 @@ export interface AntigravityParserOptions {
   readonly cwd?: string;
   readonly classifyAction?: (tool: string, args?: Record<string, unknown>) => ActionCategory;
   readonly normalizeErrorFingerprint?: (text: string) => string;
+  readonly resolveModelContextWindow?: (model: string) => number | undefined;
 }
 
 export interface AntigravityFeedResult {
@@ -168,6 +178,12 @@ function asFiniteNumber(value: unknown): number | undefined {
   if (typeof value === 'number' && Number.isFinite(value)) return value;
   if (typeof value === 'bigint') return Number(value);
   return undefined;
+}
+
+function positiveRoundedNumber(value: number | undefined): number | undefined {
+  if (value === undefined || !Number.isFinite(value) || value <= 0) return undefined;
+  const rounded = Math.round(value);
+  return rounded > 0 ? rounded : undefined;
 }
 
 function collapseWhitespace(text: string): string {
@@ -291,7 +307,11 @@ export function isOutsideWorkspaceApprovalTarget(
     normTarget.includes('/.gemini/antigravity/brain/') ||
     normTarget.endsWith('/.gemini/antigravity/brain') ||
     normTarget.includes('/.gemini/antigravity/builtin/') ||
-    normTarget.endsWith('/.gemini/antigravity/builtin')
+    normTarget.endsWith('/.gemini/antigravity/builtin') ||
+    normTarget.includes('/.gemini/config/plugins/') ||
+    normTarget.endsWith('/.gemini/config/plugins') ||
+    normTarget.includes('/.agents/skills/') ||
+    normTarget.endsWith('/.agents/skills')
   ) {
     return false;
   }
@@ -502,8 +522,10 @@ export class AntigravityTranscriptParser {
   private readonly options: AntigravityParserOptions;
   private readonly classify: (tool: string, args?: Record<string, unknown>) => ActionCategory;
   private readonly normalizeFingerprint: (text: string) => string;
+  private readonly resolveModelContextWindow?: (model: string) => number | undefined;
 
   private readonly seenFactIds = new Set<string>();
+  private readonly modelsExceedingDefaultCap = new Set<string>();
   private readonly queue: PendingToolCall[] = [];
   /** AGY 转后台执行的命令（GENERIC status=RUNNING）：等对应 SYSTEM_MESSAGE 完成回执后再发 action_finished。 */
   private readonly backgroundTasks = new Map<string, PendingToolCall>();
@@ -524,6 +546,7 @@ export class AntigravityTranscriptParser {
     this.classify = options?.classifyAction ?? domainClassifyAction;
     this.normalizeFingerprint =
       options?.normalizeErrorFingerprint ?? domainNormalizeErrorFingerprint;
+    this.resolveModelContextWindow = options?.resolveModelContextWindow;
     this.sessionId = options?.sessionId ?? 'unknown-agy-session';
     const initialParent = options?.parentSessionId?.trim();
     this.parentSessionId =
@@ -573,6 +596,39 @@ export class AntigravityTranscriptParser {
     const normalized = parentId?.trim();
     this.parentSessionId =
       normalized !== undefined && normalized.length > 0 ? normalized : undefined;
+  }
+
+  private resolveEffectiveContextWindow(
+    model: string | undefined,
+    explicitContextWindow: number | undefined,
+    observedPromptTokens: number,
+  ): number | undefined {
+    if (explicitContextWindow !== undefined) {
+      return explicitContextWindow;
+    }
+    if (model === undefined) {
+      return undefined;
+    }
+    const customWindow = positiveRoundedNumber(this.resolveModelContextWindow?.(model));
+    if (customWindow !== undefined) {
+      return customWindow;
+    }
+    const nativeSpec = lookupModelSpec(model);
+    if (
+      nativeSpec === undefined ||
+      nativeSpec.contextWindow <= ANTIGRAVITY_HARNESS_DEFAULT_CONTEXT_WINDOW
+    ) {
+      return undefined;
+    }
+    const modelKey = model.trim().toLowerCase();
+    if (
+      observedPromptTokens > ANTIGRAVITY_HARNESS_DEFAULT_CONTEXT_WINDOW ||
+      this.modelsExceedingDefaultCap.has(modelKey)
+    ) {
+      this.modelsExceedingDefaultCap.add(modelKey);
+      return nativeSpec.contextWindow;
+    }
+    return ANTIGRAVITY_HARNESS_DEFAULT_CONTEXT_WINDOW;
   }
 
   // --------------------------------------------------------------------------
@@ -741,6 +797,7 @@ export class AntigravityTranscriptParser {
         const toolCalls = asArray(entry['tool_calls']) ?? [];
         const content = asString(entry['content']) ?? '';
         const thinking = asString(entry['thinking']);
+        const thinkingLength = thinking !== undefined ? thinking.trim().length : 0;
         const model = asString(entry['model']);
         const inputTokensRaw = asFiniteNumber(entry['input_tokens']);
         const cacheReadTokensRaw = asFiniteNumber(entry['cache_read_tokens']);
@@ -748,6 +805,23 @@ export class AntigravityTranscriptParser {
           asFiniteNumber(entry['cache_creation_input_tokens']) ??
           asFiniteNumber(entry['cache_write_tokens']);
         const outputTokensRaw = asFiniteNumber(entry['output_tokens']);
+        const observedPromptTokens = Math.max(
+          0,
+          Math.round((inputTokensRaw ?? 0) + (cacheReadTokensRaw ?? 0)),
+        );
+        const explicitContextWindow = positiveRoundedNumber(
+          asFiniteNumber(entry['model_context_window'] ?? entry['context_window']),
+        );
+        const modelContextWindow = this.resolveEffectiveContextWindow(
+          model,
+          explicitContextWindow,
+          observedPromptTokens,
+        );
+        const noteHygieneFields = {
+          timestampAnchor: 'start' as const,
+          ...(thinkingLength > 0 ? { thinkingLength } : {}),
+          ...(modelContextWindow !== undefined ? { modelContextWindow } : {}),
+        };
         const hasTokenUsage =
           inputTokensRaw !== undefined ||
           cacheReadTokensRaw !== undefined ||
@@ -810,6 +884,7 @@ export class AntigravityTranscriptParser {
               ),
               ...(model === undefined ? {} : { model }),
               ...tokenUsageFields,
+              ...noteHygieneFields,
             };
             this.register(errorNote);
             events.push(errorNote);
@@ -829,6 +904,7 @@ export class AntigravityTranscriptParser {
               stopReason: 'tool_use',
               ...(model === undefined ? {} : { model }),
               ...tokenUsageFields,
+              ...noteHygieneFields,
             };
             this.register(progressNote);
             events.push(progressNote);
@@ -869,6 +945,7 @@ export class AntigravityTranscriptParser {
           stopReason: 'stop',
           ...(model === undefined ? {} : { model }),
           ...tokenUsageFields,
+          ...noteHygieneFields,
         };
         this.register(note);
         events.push(note);
@@ -941,7 +1018,17 @@ export class AntigravityTranscriptParser {
       }
 
       case 'CHECKPOINT': {
-        const tokensBefore = asFiniteNumber(entry['tokens_before'] ?? entry['tokensBefore']);
+        let tokensBefore = asFiniteNumber(entry['tokens_before'] ?? entry['tokensBefore']);
+        if (tokensBefore === undefined) {
+          const inputTokens = asFiniteNumber(entry['input_tokens']);
+          const cacheReadTokens = asFiniteNumber(entry['cache_read_tokens']);
+          if (inputTokens !== undefined || cacheReadTokens !== undefined) {
+            const derivedTokensBefore = Math.round((inputTokens ?? 0) + (cacheReadTokens ?? 0));
+            if (derivedTokensBefore > 0) {
+              tokensBefore = derivedTokensBefore;
+            }
+          }
+        }
         const content = asString(entry['content']);
         const compaction: CompactionFact = {
           kind: 'compaction',
@@ -1271,6 +1358,11 @@ export class AntigravityTranscriptParser {
     const durationMs =
       parsedDuration ?? (ts >= pending.startedAt ? ts - pending.startedAt : undefined);
     const errorSource = errorText.length > 0 ? errorText : content;
+    const rawSandboxSource =
+      errorText.length > 0 && content.length > 0 && errorText !== content
+        ? `${errorText}\n${content}`
+        : errorSource;
+    const sandboxBlocked = isError && isSandboxBlockedFailure(rawSandboxSource);
     const cleanedErrorSource =
       errorSource.trim().length > 0 ? stripAgyOutputNoise(errorSource) : '';
     const effectiveErrorSource =
@@ -1312,6 +1404,7 @@ export class AntigravityTranscriptParser {
         ...(isError && errorFingerprint !== undefined && errorFingerprint.length > 0
           ? { errorFingerprint }
           : {}),
+        ...(sandboxBlocked ? { sandboxBlocked: true } : {}),
         ...(outputSummary === undefined ? {} : { outputSummary }),
         ...(killPlan?.killedAllSubagents === true ? { killedAllSubagents: true as const } : {}),
         ...(killPlan?.killedSubagentIds !== undefined && killPlan.killedSubagentIds.length > 0
@@ -1343,6 +1436,7 @@ export class AntigravityTranscriptParser {
       this.register(verifyStarted);
       events.push(verifyStarted);
 
+      const verifySandboxBlocked = !inlineVerify.passed && isSandboxBlockedFailure(content);
       const cleanedVerifyContent = inlineVerify.passed ? '' : stripAgyOutputNoise(content);
       const verifyErrSummary = inlineVerify.passed
         ? undefined
@@ -1360,6 +1454,7 @@ export class AntigravityTranscriptParser {
         tool: 'verify',
         isError: !inlineVerify.passed,
         ...(inlineVerify.durationMs === undefined ? {} : { durationMs: inlineVerify.durationMs }),
+        ...(verifySandboxBlocked ? { sandboxBlocked: true } : {}),
         ...(inlineVerify.passed
           ? { outputSummary: '校验通过' }
           : verifyErrSummary === undefined

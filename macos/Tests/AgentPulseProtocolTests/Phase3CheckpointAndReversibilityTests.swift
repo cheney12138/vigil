@@ -516,4 +516,252 @@ final class Phase3CheckpointAndReversibilityTests: XCTestCase {
         XCTAssertFalse(undoResult.ok)
         XCTAssertEqual(undoResult.error, "未找到可撤销的保护快照")
     }
+
+    // MARK: - Truncated Preview Count & Active Checkpoint Matching
+
+    func testWaveCheckpointInfoPreservesTotalCountWhenPreviewListTruncated() throws {
+        let previewFiles = (1...50).map { "src/file-\($0).ts" }
+        let previewJson = String(data: try JSONEncoder().encode(previewFiles), encoding: .utf8)!
+        let json = """
+        {
+          "checkpointId": "cp-large-65",
+          "waveId": "wave-large-65",
+          "status": "ready",
+          "capturedAt": 1759260005000,
+          "rollbackFileCount": 65,
+          "rollbackFiles": \(previewJson),
+          "canUndoRollback": false
+        }
+        """
+
+        let decoded = try JSONDecoder().decode(WaveCheckpointInfo.self, from: Data(json.utf8))
+        XCTAssertEqual(decoded.rollbackFileCount, 65)
+        XCTAssertEqual(decoded.rollbackFiles.count, 50)
+        XCTAssertEqual(max(decoded.rollbackFileCount, decoded.rollbackFiles.count), 65)
+    }
+
+    @MainActor
+    func testHasActiveWaveCheckpointDoesNotLeakToHistoricalWaves() throws {
+        let suiteName = "Phase3CheckpointAndReversibilityTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        func makeStore() -> PulseStore {
+            PulseStore(
+                socketPath: "/tmp/agent-pulse-cp-test-\(UUID().uuidString).sock",
+                userDefaults: defaults
+            )
+        }
+
+        func makeWorkspace(cwd: String, wavesJson: String) throws -> WorkspaceSummary {
+            let json = """
+            {
+              "id": "ws-cp-test",
+              "projectName": "agentBuild",
+              "cwd": "\(cwd)",
+              "agentTypes": ["codex"],
+              "primarySessionId": "sess-cp-test",
+              "isBusy": false,
+              "activeWorkerCount": 0,
+              "totalSessionCount": 1,
+              "health": "healthy",
+              "lastActivityAt": 1759260120000,
+              "headline": "test",
+              "waves": \(wavesJson)
+            }
+            """
+            return try JSONDecoder().decode(WorkspaceSummary.self, from: Data(json.utf8))
+        }
+
+        func waveJson(id: String, isRunning: Bool, checkpointStatus: String?) -> String {
+            let cpPart: String
+            if let checkpointStatus {
+                cpPart = """
+                ,
+                "checkpoint": {
+                  "checkpointId": "cp-\(id)",
+                  "waveId": "\(id)",
+                  "status": "\(checkpointStatus)",
+                  "capturedAt": 1759260005000,
+                  "rollbackFileCount": 3,
+                  "rollbackFiles": ["src/a.ts", "src/b.ts", "src/c.ts"],
+                  "canUndoRollback": \(checkpointStatus == "rolled_back" ? "true" : "false")
+                }
+                """
+            } else {
+                cpPart = ""
+            }
+            return """
+            {
+              "id": "\(id)",
+              "primarySessionId": "sess-cp-test",
+              "agentTypes": ["codex"],
+              "isRunning": \(isRunning ? "true" : "false"),
+              "startedAt": 1759260100000,
+              "actionCount": 2,
+              "touchedFiles": ["src/a.ts"],
+              "workers": []\(cpPart)
+            }
+            """
+        }
+
+        // 1. 当前运行波次 checkpoint == nil 时，即使历史波次有 .ready 快照，也必须返回 false
+        let store1 = makeStore()
+        let wsRunningWithoutCp = try makeWorkspace(
+            cwd: "/tmp/vigil-nonexistent-repo-1",
+            wavesJson: "[\(waveJson(id: "w-cur", isRunning: true, checkpointStatus: nil)), \(waveJson(id: "w-old", isRunning: false, checkpointStatus: "ready"))]"
+        )
+        store1.applySnapshot(sessions: [], workspaces: [wsRunningWithoutCp])
+        XCTAssertFalse(store1.hasActiveWaveCheckpoint(forCwd: "/tmp/vigil-nonexistent-repo-1"))
+        XCTAssertFalse(store1.hasActiveWaveCheckpoint(forCwd: "/private/tmp/vigil-nonexistent-repo-1"))
+
+        // 2. 无运行中波次且最新波次 (waves[0]) checkpoint == nil 时，即使更旧波次有 .ready，也必须返回 false
+        let store2 = makeStore()
+        let wsIdleLatestWithoutCp = try makeWorkspace(
+            cwd: "/tmp/vigil-nonexistent-repo-2",
+            wavesJson: "[\(waveJson(id: "w-latest", isRunning: false, checkpointStatus: nil)), \(waveJson(id: "w-older", isRunning: false, checkpointStatus: "ready"))]"
+        )
+        store2.applySnapshot(sessions: [], workspaces: [wsIdleLatestWithoutCp])
+        XCTAssertFalse(store2.hasActiveWaveCheckpoint(forCwd: "/tmp/vigil-nonexistent-repo-2"))
+
+        // 3. 运行中波次或空闲最新波次具备 .ready / .undone 时返回 true（且兼容 /tmp 与 /private/tmp）
+        let store3 = makeStore()
+        let wsRunningReady = try makeWorkspace(
+            cwd: "/tmp/vigil-nonexistent-repo-3",
+            wavesJson: "[\(waveJson(id: "w-cur-ready", isRunning: true, checkpointStatus: "ready"))]"
+        )
+        store3.applySnapshot(sessions: [], workspaces: [wsRunningReady])
+        XCTAssertTrue(store3.hasActiveWaveCheckpoint(forCwd: "/tmp/vigil-nonexistent-repo-3"))
+        XCTAssertTrue(store3.hasActiveWaveCheckpoint(forCwd: "/private/tmp/vigil-nonexistent-repo-3"))
+        XCTAssertTrue(store3.hasActiveWaveCheckpoint(forCwd: "/private/tmp/Vigil-Nonexistent-Repo-3/"))
+
+        let wsIdleUndone = try makeWorkspace(
+            cwd: "/private/tmp/vigil-nonexistent-repo-3",
+            wavesJson: "[\(waveJson(id: "w-latest-undone", isRunning: false, checkpointStatus: "undone")), \(waveJson(id: "w-older", isRunning: false, checkpointStatus: "rolled_back"))]"
+        )
+        store3.applySnapshot(sessions: [], workspaces: [wsIdleUndone])
+        XCTAssertTrue(store3.hasActiveWaveCheckpoint(forCwd: "/tmp/vigil-nonexistent-repo-3"))
+
+        let wsIdleRolledBack = try makeWorkspace(
+            cwd: "/tmp/vigil-nonexistent-repo-3",
+            wavesJson: "[\(waveJson(id: "w-latest-rb", isRunning: false, checkpointStatus: "rolled_back")), \(waveJson(id: "w-older-ready", isRunning: false, checkpointStatus: "ready"))]"
+        )
+        store3.applySnapshot(sessions: [], workspaces: [wsIdleRolledBack])
+        XCTAssertFalse(store3.hasActiveWaveCheckpoint(forCwd: "/tmp/vigil-nonexistent-repo-3"))
+    }
+
+    // MARK: - Baseline Quality Decoding & Reversibility Degradation
+
+    func testWaveCheckpointInfoBaselineQualityDecoding() throws {
+        func decodeCheckpoint(baselineQualityJson: String) throws -> WaveCheckpointInfo {
+            let json = """
+            {
+              "checkpointId": "cp-bq-1",
+              "waveId": "wave-bq-1",
+              "status": "ready",
+              "capturedAt": 1759260005000,
+              "rollbackFileCount": 1,
+              "rollbackFiles": ["src/a.ts"],
+              "canUndoRollback": false\(baselineQualityJson)
+            }
+            """
+            return try JSONDecoder().decode(WaveCheckpointInfo.self, from: Data(json.utf8))
+        }
+
+        let postMutation = try decodeCheckpoint(baselineQualityJson: #", "baselineQuality": "post_mutation""#)
+        XCTAssertEqual(postMutation.baselineQuality, "post_mutation")
+        XCTAssertTrue(postMutation.isPostMutationBaseline)
+
+        let preMutation = try decodeCheckpoint(baselineQualityJson: #", "baselineQuality": "pre_mutation""#)
+        XCTAssertEqual(preMutation.baselineQuality, "pre_mutation")
+        XCTAssertFalse(preMutation.isPostMutationBaseline)
+
+        let omitted = try decodeCheckpoint(baselineQualityJson: "")
+        XCTAssertNil(omitted.baselineQuality)
+        XCTAssertFalse(omitted.isPostMutationBaseline)
+    }
+
+    @MainActor
+    func testHasActiveWaveCheckpointExcludesPostMutationBaseline() throws {
+        let suiteName = "Phase3CheckpointAndReversibilityTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        func makeStore() -> PulseStore {
+            PulseStore(
+                socketPath: "/tmp/agent-pulse-cp-bq-test-\(UUID().uuidString).sock",
+                userDefaults: defaults
+            )
+        }
+
+        func makeWorkspace(cwd: String, isRunning: Bool, checkpointStatus: String, baselineQuality: String) throws -> WorkspaceSummary {
+            let json = """
+            {
+              "id": "ws-cp-bq-test",
+              "projectName": "agentBuild",
+              "cwd": "\(cwd)",
+              "agentTypes": ["codex"],
+              "primarySessionId": "sess-cp-bq-test",
+              "isBusy": \(isRunning ? "true" : "false"),
+              "activeWorkerCount": \(isRunning ? 1 : 0),
+              "totalSessionCount": 1,
+              "health": "healthy",
+              "lastActivityAt": 1759260120000,
+              "headline": "test",
+              "waves": [
+                {
+                  "id": "wave-bq",
+                  "primarySessionId": "sess-cp-bq-test",
+                  "agentTypes": ["codex"],
+                  "isRunning": \(isRunning ? "true" : "false"),
+                  "startedAt": 1759260100000,
+                  "actionCount": 2,
+                  "touchedFiles": ["src/a.ts"],
+                  "workers": [],
+                  "checkpoint": {
+                    "checkpointId": "cp-bq",
+                    "waveId": "wave-bq",
+                    "status": "\(checkpointStatus)",
+                    "capturedAt": 1759260005000,
+                    "rollbackFileCount": 1,
+                    "rollbackFiles": ["src/a.ts"],
+                    "canUndoRollback": false,
+                    "baselineQuality": "\(baselineQuality)"
+                  }
+                }
+              ]
+            }
+            """
+            return try JSONDecoder().decode(WorkspaceSummary.self, from: Data(json.utf8))
+        }
+
+        let store = makeStore()
+        let cwd = "/tmp/vigil-nonexistent-repo-bq"
+
+        store.applySnapshot(
+            sessions: [],
+            workspaces: [try makeWorkspace(cwd: cwd, isRunning: true, checkpointStatus: "ready", baselineQuality: "post_mutation")]
+        )
+        XCTAssertFalse(store.hasActiveWaveCheckpoint(forCwd: cwd))
+
+        store.applySnapshot(
+            sessions: [],
+            workspaces: [try makeWorkspace(cwd: cwd, isRunning: false, checkpointStatus: "ready", baselineQuality: "post_mutation")]
+        )
+        XCTAssertFalse(store.hasActiveWaveCheckpoint(forCwd: cwd))
+
+        store.applySnapshot(
+            sessions: [],
+            workspaces: [try makeWorkspace(cwd: cwd, isRunning: true, checkpointStatus: "ready", baselineQuality: "pre_mutation")]
+        )
+        XCTAssertTrue(store.hasActiveWaveCheckpoint(forCwd: cwd))
+
+        store.applySnapshot(
+            sessions: [],
+            workspaces: [try makeWorkspace(cwd: cwd, isRunning: false, checkpointStatus: "ready", baselineQuality: "pre_mutation")]
+        )
+        XCTAssertTrue(store.hasActiveWaveCheckpoint(forCwd: cwd))
+    }
 }

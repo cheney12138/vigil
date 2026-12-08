@@ -1,4 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
 
 import {
   evaluateCommandGuards,
@@ -6,6 +9,11 @@ import {
   type AgentPulsePolicy,
   type CommandGuardRule,
 } from '../../packages/policy/src/index.js';
+import {
+  loadMergedPolicySync,
+  privateProjectPolicyPath,
+} from '../../src/adapters/policy/fs-policy-loader.js';
+import { formatCommandGuardReason } from '../../src/app/guard-config.js';
 
 const MERGE_TO_MASTER_PATTERN =
   String.raw`\bgit(?:\s+-C\s+\S+)?\s+push\b[^\n]*\s+(?!\+?(?:refs/heads/)?(?:master|main):)\+?[^\s:]+:(?:refs/heads/|origin/)?(?:master|main)(?:\s|[;&|]|$)|\bgit(?:\s+-C\s+\S+)?\s+merge\s+(?:-[msSX]\s+(?:"[^"]*"|'[^']*'|[^"'\s]\S*)\s+|-(?:(?![msSX]\s)[a-zA-Z]|-[a-zA-Z0-9-]+)(?:=[^\s]+)?\s+)*(?!--(?:abort|continue|quit)\b)(?!(?:(?:origin|upstream)/)?(?:master|main)(?:\s|[;&|]|$))(?!-)(?:[^\s;&|]+)|\b(?:gh\s+pr|glab\s+mr)\s+merge\b`;
@@ -146,5 +154,167 @@ describe('BalancedGuardrailPack command guard presets', () => {
     expect(mergeFeatureHit?.rule.action).toBe('confirm');
 
     expect(evaluateCommandGuards('git merge origin/master', fullPolicy)).toBeUndefined();
+  });
+});
+
+describe('Command guard originScope formatting and 3-layer tagging', () => {
+  const tempDirs: string[] = [];
+
+  afterEach(async () => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir !== undefined) {
+        await rm(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('formats scope-specific prefix for global, private_project, repo, and undefined', () => {
+    expect(
+      formatCommandGuardReason(
+        { id: 'r1', reason: '禁止强推', originScope: 'global' },
+        'confirm',
+      ),
+    ).toBe('【全局门禁 · r1】禁止强推');
+    expect(
+      formatCommandGuardReason(
+        { id: 'r1', reason: '禁止强推', originScope: 'global' },
+        'deny',
+      ),
+    ).toBe('【全局红线拦截 · r1】禁止强推');
+
+    expect(
+      formatCommandGuardReason(
+        { id: 'r2', reason: '项目需确认', originScope: 'private_project' },
+        'confirm',
+      ),
+    ).toBe('【项目门禁 · r2】项目需确认');
+    expect(
+      formatCommandGuardReason(
+        { id: 'r2', reason: '项目红线', originScope: 'private_project' },
+        'deny',
+      ),
+    ).toBe('【项目红线拦截 · r2】项目红线');
+
+    expect(
+      formatCommandGuardReason(
+        { id: 'r3', reason: '仓库需确认', originScope: 'repo' },
+        'confirm',
+      ),
+    ).toBe('【仓库门禁 · r3】仓库需确认');
+    expect(
+      formatCommandGuardReason(
+        { id: 'r3', reason: '仓库红线', originScope: 'repo' },
+        'deny',
+      ),
+    ).toBe('【仓库红线拦截 · r3】仓库红线');
+
+    expect(
+      formatCommandGuardReason({ id: 'r4', reason: '默认兼容' }, 'confirm'),
+    ).toBe('【仓库门禁 · r4】默认兼容');
+    expect(
+      formatCommandGuardReason({ id: 'r4', reason: '默认兼容' }, 'deny'),
+    ).toBe('【仓库红线拦截 · r4】默认兼容');
+  });
+
+  it('tags originScope across 3 layers in loadMergedPolicySync and respects overrides', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'vigil-origin-scope-'));
+    tempDirs.push(root);
+
+    const homeDir = path.join(root, 'home');
+    const vigilRoot = path.join(root, 'vigil');
+    const repoDir = path.join(root, 'repo');
+    await mkdir(repoDir, { recursive: true });
+    const globalPath = path.join(homeDir, '.agentpulse', 'rules.json');
+    const privatePath = privateProjectPolicyPath(repoDir, { homeDir, vigilRoot });
+    const repoRulesPath = path.join(repoDir, '.agentpulse', 'rules.json');
+
+    await mkdir(path.dirname(globalPath), { recursive: true });
+    await mkdir(path.dirname(privatePath), { recursive: true });
+    await mkdir(path.dirname(repoRulesPath), { recursive: true });
+
+    await writeFile(
+      globalPath,
+      JSON.stringify({
+        version: 1,
+        commandGuards: [
+          {
+            id: 'global-only',
+            pattern: 'echo global',
+            action: 'confirm',
+            reason: '全局规则',
+          },
+          {
+            id: 'shared-override',
+            pattern: 'echo old',
+            action: 'deny',
+            reason: '旧全局规则',
+          },
+          {
+            id: 'protected-global-deny',
+            pattern: 'echo locked',
+            action: 'deny',
+            reason: '全局锁死红线',
+          },
+        ],
+      }),
+      'utf8',
+    );
+
+    await writeFile(
+      privatePath,
+      JSON.stringify({
+        version: 1,
+        commandGuards: [
+          {
+            id: 'shared-override',
+            pattern: 'echo private',
+            action: 'confirm',
+            reason: '私有项目覆盖',
+          },
+          {
+            id: 'private-only',
+            pattern: 'echo p-only',
+            action: 'deny',
+            reason: '私有项目红线',
+          },
+        ],
+      }),
+      'utf8',
+    );
+
+    await writeFile(
+      repoRulesPath,
+      JSON.stringify({
+        version: 1,
+        commandGuards: [
+          {
+            id: 'repo-only',
+            pattern: 'echo repo',
+            action: 'confirm',
+            reason: '仓库门禁',
+          },
+          {
+            id: 'protected-global-deny',
+            pattern: 'echo downgraded',
+            action: 'confirm',
+            reason: '试图降级全局红线',
+          },
+        ],
+      }),
+      'utf8',
+    );
+
+    const merged = loadMergedPolicySync(repoDir, globalPath, { homeDir, vigilRoot });
+    const byId = new Map(merged.commandGuards.map((r) => [r.id, r]));
+
+    expect(byId.get('global-only')?.originScope).toBe('global');
+    expect(byId.get('shared-override')?.originScope).toBe('private_project');
+    expect(byId.get('shared-override')?.action).toBe('confirm');
+    expect(byId.get('shared-override')?.reason).toBe('私有项目覆盖');
+    expect(byId.get('private-only')?.originScope).toBe('private_project');
+    expect(byId.get('repo-only')?.originScope).toBe('repo');
+    expect(byId.get('protected-global-deny')?.originScope).toBe('global');
+    expect(byId.get('protected-global-deny')?.action).toBe('deny');
   });
 });

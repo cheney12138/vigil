@@ -1,6 +1,7 @@
 import type {
   Episode,
   L2DiagnosisRequest,
+  RuleAlert,
   SemanticAnnotation,
   SessionProjection,
   TurnProjection,
@@ -18,7 +19,7 @@ import {
   type SessionRecord,
 } from './session-helpers.js';
 
-export type L2AutoMode = 'alerts_only' | 'all_turns';
+export type L2AutoMode = 'manual_only' | 'alerts_only' | 'all_turns';
 
 const RUNNING_TURN_PREVIEW_MIN_ACTIONS = 6;
 
@@ -45,7 +46,7 @@ export interface L2CoordinatorOptions {
 
 /**
  * Layer 3 语义诊断调度与统计协调器：
- * 负责自动策略门控（`alerts_only` vs `all_turns`）、手动按需诊断、
+ * 负责自动策略门控（`manual_only` / `alerts_only` / `all_turns`）、手动按需诊断、
  * 按 Turn contentHash 的零成本本地缓存回填、内核 `attachAnnotation`（`verifyAnnotation` 反查防幻觉）
  * 以及并发去重与用量汇总。
  */
@@ -183,6 +184,9 @@ export class L2Coordinator {
   }
 
   private nextTrigger(record: SessionRecord): L2DiagnosisRequest | undefined {
+    if (this.options.l2AutoMode === 'manual_only') {
+      return undefined;
+    }
     if (record.l2Issued >= this.options.maxL2PerSession) {
       return undefined;
     }
@@ -222,19 +226,31 @@ export class L2Coordinator {
    *
    * `duplicate_read` / `scope_drift` / `file_churn` / `unverified_mutation_streak`
    * 这四条启发式规则误报太多，v0.8 起完全静默：不亮灯、不弹纠偏卡、不自动烧 L2 Token。
+   * 返回确定性指纹，用于在同一 Turn 后续动作不断刷新 contentHash 时防止重复触发 `alert_review`。
    */
-  private turnHasUnresolvedRedAlert(turn: TurnProjection, projection: SessionProjection): boolean {
-    if (turn.activeAlertCount === 0) {
-      return false;
+  private unresolvedRedAlertKey(
+    turn: TurnProjection,
+    alerts: readonly RuleAlert[],
+  ): string | undefined {
+    if (alerts.length === 0) {
+      return undefined;
     }
     const episodeSet = new Set(turn.episodeIds);
-    return projection.alerts.some(
-      (alert) =>
+    const keys = new Set<string>();
+    for (const alert of alerts) {
+      if (
         !alert.resolved &&
         alert.severity === 'alert' &&
         alert.code === 'error_loop' &&
-        episodeSet.has(alert.episodeId),
-    );
+        episodeSet.has(alert.episodeId)
+      ) {
+        keys.add(`${alert.code}:${alert.episodeId}`);
+      }
+    }
+    if (keys.size === 0) {
+      return undefined;
+    }
+    return [...keys].sort().join('|');
   }
 
   private nextTurnTrigger(
@@ -260,12 +276,16 @@ export class L2Coordinator {
         continue;
       }
 
-      const isRedAlert = this.turnHasUnresolvedRedAlert(turn, projection);
+      const redAlertKey = this.unresolvedRedAlertKey(turn, projection.alerts);
+      const isRedAlert = redAlertKey !== undefined;
 
-      // Default `alerts_only` mode: 0 background tokens on healthy/watch turns.
-      // Only deterministic red `alert` anomalies auto-invoke L2; everything else is on-demand.
+      // `alerts_only` mode: 0 background tokens on healthy/watch turns.
+      // Only deterministic red `error_loop` anomalies auto-invoke L2 (at most once per unresolved alert key per turn).
       if (this.options.l2AutoMode === 'alerts_only') {
-        if (isRedAlert) {
+        if (
+          redAlertKey !== undefined &&
+          !record.autoDiagnosedAlertKeys.has(`${turn.id}::${redAlertKey}`)
+        ) {
           eligible.push({ turn, reason: 'alert_review', isRedAlert: true });
         }
         continue;
@@ -379,6 +399,12 @@ export class L2Coordinator {
       }
       if (trigger.turn !== undefined) {
         record.diagnosedTurnSignatures.add(`${trigger.turn.id}::${trigger.turn.contentHash}`);
+        if (trigger.reason === 'alert_review') {
+          const alertKey = this.unresolvedRedAlertKey(trigger.turn, trigger.alerts);
+          if (alertKey !== undefined) {
+            record.autoDiagnosedAlertKeys.add(`${trigger.turn.id}::${alertKey}`);
+          }
+        }
         if (trigger.turn.isRunning) {
           record.previewedRunningTurns.add(trigger.turn.id);
         }

@@ -7,7 +7,12 @@
  */
 
 export * from './types.js';
-export { classifyAction, normalizeErrorFingerprint } from './action-classifier.js';
+export {
+  classifyAction,
+  hasHardCompileOrSyntaxError,
+  isSandboxBlockedFailure,
+  normalizeErrorFingerprint,
+} from './action-classifier.js';
 export {
   analyzeCodeEdit,
   computeLineDelta,

@@ -23,7 +23,7 @@ import type {
   SemanticDiagnoserPort,
   SessionEnginePort,
 } from '../src/ports/index.js';
-import { LiveDaemon } from '../src/app/live-daemon.js';
+import { LiveDaemon, type L2AutoMode } from '../src/app/live-daemon.js';
 import { renderLiveWatchFrame } from '../src/app/live-watch-renderer.js';
 
 /**
@@ -338,6 +338,7 @@ function beacon(overrides: Partial<BeaconEvent> = {}): BeaconEvent {
 
 interface HarnessConfig {
   readonly maxL2PerSession?: number;
+  readonly l2AutoMode?: L2AutoMode;
   readonly stallTimeoutMs?: number;
   readonly now?: number;
   readonly seedEngine?: (engine: MockEngine) => void;
@@ -364,6 +365,7 @@ function createHarness(config: HarnessConfig = {}) {
       return engine;
     },
     ...(config.maxL2PerSession === undefined ? {} : { maxL2PerSession: config.maxL2PerSession }),
+    ...(config.l2AutoMode === undefined ? {} : { l2AutoMode: config.l2AutoMode }),
     ...(config.stallTimeoutMs === undefined ? {} : { stallTimeoutMs: config.stallTimeoutMs }),
     onWatchFile: (filePath) => {
       watched.push(filePath);
@@ -862,6 +864,7 @@ describe('LiveDaemon · 异步 L2 叙事', () => {
   it('诊断完成后 headline 自动升级为 stageTitle 并再次广播', async () => {
     const episode = makeEpisode();
     const harness = createHarness({
+      l2AutoMode: 'all_turns',
       seedEngine: (engine) => {
         engine.episodes = [episode];
         engine.plannedTriggers = [makeTrigger(episode)];
@@ -891,6 +894,7 @@ describe('LiveDaemon · 异步 L2 叙事', () => {
     const first = makeEpisode({ id: 'ep-1' });
     const second = makeEpisode({ id: 'ep-2', startedAt: TS + 10 });
     const harness = createHarness({
+      l2AutoMode: 'all_turns',
       maxL2PerSession: 1,
       seedEngine: (engine) => {
         engine.episodes = [first, second];
@@ -913,6 +917,7 @@ describe('LiveDaemon · 异步 L2 叙事', () => {
   it('内核驳回的批注不会污染 headline', async () => {
     const episode = makeEpisode();
     const harness = createHarness({
+      l2AutoMode: 'all_turns',
       respond: (request) =>
         makeAnnotation(request, {
           verificationStatus: 'rejected_hallucination',
@@ -960,6 +965,130 @@ describe('LiveDaemon · 异步 L2 叙事', () => {
     await harness.daemon.requestDiagnose('sess-1');
     expect(harness.diagnoser.calls).toHaveLength(0);
     expect(harness.logs.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('默认 manual_only 模式下即使有未解决 error_loop 也 0 次自动触发，但运行中与已结束轮次均可手动 requestDiagnose', async () => {
+    const episode = makeEpisode({ id: 'ep-1', evidenceLevel: 'failing_loop' });
+    const turn: TurnProjection = {
+      id: 'turn-1',
+      turnIndex: 0,
+      userPrompt: '修复测试失败',
+      startedAt: TS,
+      isRunning: true,
+      dominantPhase: 'recovering',
+      evidenceLevel: 'failing_loop',
+      microSteps: [
+        { phase: 'recovering', actionCount: 4, verifyPassCount: 0, verifyFailCount: 3, mutationCount: 1, probeCount: 0 },
+      ],
+      episodeIds: ['ep-1'],
+      representativeEpisodeId: 'ep-1',
+      actionCount: 4,
+      mutationCount: 1,
+      verifyPassCount: 0,
+      verifyFailCount: 3,
+      probeCount: 0,
+      toolsUsed: { bash: 3, edit: 1 },
+      touchedFiles: ['src/auth.ts'],
+      inspectedFiles: [],
+      activeAlertCount: 1,
+      contentHash: 'hash-running-1',
+    };
+    const harness = createHarness({
+      seedEngine: (engine) => {
+        engine.episodes = [episode];
+        engine.turns = [turn];
+        engine.alerts = [makeAlert({ episodeId: 'ep-1' })];
+      },
+    });
+    const { daemon, diagnoser } = harness;
+
+    daemon.handleBatch(batch([META_FACT, PROMPT_FACT, ACTION_FACT]));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(diagnoser.calls).toHaveLength(0);
+
+    // 手动诊断对运行中的 Turn 可立即执行
+    await daemon.requestDiagnose('sess-1', undefined, 'turn-1');
+    expect(diagnoser.calls).toHaveLength(1);
+    expect(diagnoser.calls[0]!.reason).toBe('manual_request');
+    expect(diagnoser.calls[0]!.turn?.isRunning).toBe(true);
+
+    // 结束后再次手动刷新同样绕过缓存与去重正常执行
+    harness.current().turns = [{ ...turn, isRunning: false, contentHash: 'hash-finished-1' }];
+    await daemon.requestDiagnose('sess-1', undefined, 'turn-1');
+    expect(diagnoser.calls).toHaveLength(2);
+    expect(diagnoser.calls[1]!.reason).toBe('manual_request');
+    expect(diagnoser.calls[1]!.turn?.isRunning).toBe(false);
+  });
+
+  it('alerts_only 模式下同一未解决 error_loop 在 Turn 后续动作不断刷新 contentHash 时最多触发 1 次 alert_review', async () => {
+    const episode = makeEpisode({ id: 'ep-1', evidenceLevel: 'failing_loop' });
+    const baseTurn: TurnProjection = {
+      id: 'turn-1',
+      turnIndex: 0,
+      userPrompt: '排查构建循环错误',
+      startedAt: TS,
+      isRunning: true,
+      dominantPhase: 'recovering',
+      evidenceLevel: 'failing_loop',
+      microSteps: [
+        { phase: 'recovering', actionCount: 4, verifyPassCount: 0, verifyFailCount: 3, mutationCount: 1, probeCount: 0 },
+      ],
+      episodeIds: ['ep-1'],
+      representativeEpisodeId: 'ep-1',
+      actionCount: 4,
+      mutationCount: 1,
+      verifyPassCount: 0,
+      verifyFailCount: 3,
+      probeCount: 0,
+      toolsUsed: { bash: 3, edit: 1 },
+      touchedFiles: ['src/auth.ts'],
+      inspectedFiles: [],
+      activeAlertCount: 1,
+      contentHash: 'hash-step-1',
+    };
+    const harness = createHarness({
+      l2AutoMode: 'alerts_only',
+      seedEngine: (engine) => {
+        engine.episodes = [episode];
+        engine.turns = [baseTurn];
+        engine.alerts = [makeAlert({ episodeId: 'ep-1' })];
+      },
+    });
+    const { daemon, diagnoser } = harness;
+
+    daemon.handleBatch(batch([META_FACT, PROMPT_FACT, ACTION_FACT]));
+    await vi.waitFor(() => {
+      expect(diagnoser.calls).toHaveLength(1);
+    });
+    expect(diagnoser.calls[0]!.reason).toBe('alert_review');
+
+    // 后续正常 read/edit 不断推进 actionCount 与 contentHash，但 error_loop 指纹未变：绝不重复烧 token
+    for (let step = 2; step <= 5; step += 1) {
+      harness.current().turns = [
+        { ...baseTurn, actionCount: 4 + step, contentHash: `hash-step-${step}` },
+      ];
+      daemon.handleBatch(
+        batch([
+          {
+            id: `f-step-${step}`,
+            parentId: 'f3',
+            ts: TS + step * 1000,
+            kind: 'action_started',
+            callId: `call-step-${step}`,
+            tool: 'read_file',
+            category: 'inspect',
+            targetPath: 'src/auth.ts',
+          },
+        ]),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    expect(diagnoser.calls).toHaveLength(1);
+
+    // 手动 requestDiagnose 仍不受 autoDiagnosedAlertKeys 拦截
+    await daemon.requestDiagnose('sess-1', undefined, 'turn-1');
+    expect(diagnoser.calls).toHaveLength(2);
+    expect(diagnoser.calls[1]!.reason).toBe('manual_request');
   });
 });
 

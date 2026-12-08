@@ -1598,7 +1598,7 @@ final class PulseStoreInteractionTests: XCTestCase {
         let store = makeStore()
         XCTAssertEqual(
             store.agentSources.map(\.id),
-            ["claude-code", "codex", "workbuddy", "antigravity", "pi", "dsh"]
+            ["claude-code", "codex", "workbuddy", "antigravity", "pi", "dsh", "copilot"]
         )
 
         let snapshotSources = [
@@ -1942,7 +1942,8 @@ final class PulseStoreInteractionTests: XCTestCase {
         )
         XCTAssertEqual(
             store.sessions.first(where: { $0.sessionId == "agy-turbo-file" })?.liveState,
-            .waitingUser
+            .executingTool,
+            "无 Hook / 无物理 AX 弹窗时，启发式文件审批 waiting_user 同样应降噪为 executingTool"
         )
 
         store.setMockAntigravityScanObservationForTesting(
@@ -1964,6 +1965,9 @@ final class PulseStoreInteractionTests: XCTestCase {
         let pendingSessionIds = Set(store.pendingInteractions.map(\.sessionId))
         XCTAssertFalse(pendingSessionIds.contains("agy-turbo-cmd"))
         XCTAssertFalse(pendingSessionIds.contains("agy-turbo-subagent-ordinary"))
+        XCTAssertFalse(pendingSessionIds.contains("agy-turbo-file"))
+        XCTAssertTrue(pendingSessionIds.contains("agy-turbo-subagent"))
+        XCTAssertTrue(pendingSessionIds.contains("agy-turbo-hinted"))
         XCTAssertTrue(store.pendingInteractions.allSatisfy { $0.presentationMode == .openHostOnly })
     }
 
@@ -2208,6 +2212,7 @@ final class PulseStoreInteractionTests: XCTestCase {
         store.updateAntigravityMountObservation(
             mountedCleanSessionIds: ["conv-clean"],
             allMountedSessionIds: ["conv-clean", "conv-busy"],
+            mountedApprovalSessionIds: ["conv-busy"],
             isTurboMode: false
         )
         XCTAssertEqual(store.mountedCleanAntigravitySessionIds, ["conv-clean"])
@@ -2217,6 +2222,84 @@ final class PulseStoreInteractionTests: XCTestCase {
             return XCTFail("expected .clientFocusState push")
         }
         XCTAssertEqual(state.mountedAntigravitySessionIds, ["conv-busy", "conv-clean"])
+    }
+
+    func testMountedApprovalSessionPreservesWaitingUserWhileForegroundSuppressesPopup() throws {
+        let store = makeStore()
+        let mountedSession = try makeAntigravitySession(
+            sessionId: "agy-fg-approval",
+            liveState: .waitingUser,
+            toolName: "read_file",
+            detail: "/Users/qianyuchen/.agent-pulse/usage-ledger.jsonl",
+            callId: "call-fg-approval",
+            requiresApprovalHint: true,
+            waitingPrompt: "等待确认文件读取权限"
+        )
+        let workspaceJson = """
+        {
+          "id": "ws-agy-fg-approval",
+          "projectName": "projectA",
+          "cwd": "/Users/dev/projectA",
+          "agentTypes": ["antigravity"],
+          "primarySessionId": "agy-fg-approval",
+          "isBusy": true,
+          "activeWorkerCount": 1,
+          "totalSessionCount": 1,
+          "health": "healthy",
+          "lastActivityAt": 1759260120000,
+          "headline": "waiting",
+          "waves": [
+            {
+              "id": "wave-fg-approval",
+              "primarySessionId": "agy-fg-approval",
+              "agentTypes": ["antigravity"],
+              "isRunning": true,
+              "startedAt": 1759260100000,
+              "workers": [
+                {
+                  "sessionId": "agy-fg-approval",
+                  "agentType": "antigravity",
+                  "role": "worker",
+                  "roleTitle": "Agent",
+                  "promptSnippet": "read file",
+                  "liveState": "waiting_user",
+                  "isRunning": true,
+                  "health": "healthy",
+                  "evidenceLevel": "static_only",
+                  "startedAt": 1759260100000
+                }
+              ]
+            }
+          ]
+        }
+        """
+        let workspace = try JSONDecoder().decode(WorkspaceSummary.self, from: Data(workspaceJson.utf8))
+        store.applySnapshot(sessions: [mountedSession], workspaces: [workspace])
+
+        // 尚未观测到物理 AX 弹窗时，启发式 waitingUser 应被降噪为 executingTool
+        XCTAssertEqual(store.sessions.first?.liveState, .executingTool)
+        XCTAssertEqual(store.workspaces.first?.waves.first?.workers.first?.liveState, .executingTool)
+
+        // 前台观测到物理 AX 审批卡（因前台免打扰未写入 pendingInteractions），但传入 mountedApprovalSessionIds -> 恢复 waitingUser 真相
+        store.updateAntigravityMountObservation(
+            mountedCleanSessionIds: [],
+            allMountedSessionIds: ["agy-fg-approval"],
+            mountedApprovalSessionIds: ["agy-fg-approval"],
+            isTurboMode: false
+        )
+        XCTAssertTrue(store.pendingInteractions.isEmpty)
+        XCTAssertEqual(store.sessions.first?.liveState, .waitingUser)
+        XCTAssertEqual(store.workspaces.first?.waves.first?.workers.first?.liveState, .waitingUser)
+
+        // 物理 AX 弹窗消失、会话仍挂载（干净）-> 恢复降噪为 executingTool
+        store.updateAntigravityMountObservation(
+            mountedCleanSessionIds: ["agy-fg-approval"],
+            allMountedSessionIds: ["agy-fg-approval"],
+            mountedApprovalSessionIds: [],
+            isTurboMode: false
+        )
+        XCTAssertEqual(store.sessions.first?.liveState, .executingTool)
+        XCTAssertEqual(store.workspaces.first?.waves.first?.workers.first?.liveState, .executingTool)
     }
 
     private final class SentRawJsonRecorder: @unchecked Sendable {
@@ -4035,7 +4118,7 @@ final class PulseStoreInteractionTests: XCTestCase {
             store.stop()
         }
 
-        XCTAssertEqual(store.backgroundSynthesisDwellSecondsForTesting(), 2.0, accuracy: 0.001)
+        XCTAssertEqual(store.backgroundSynthesisDwellSecondsForTesting(), 2.5, accuracy: 0.001)
 
         store.setBackgroundSynthesisDwellSecondsForTesting(0.05)
         store.setMockAntigravityScanObservationForTesting(

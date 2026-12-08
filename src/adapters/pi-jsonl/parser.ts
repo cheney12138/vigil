@@ -40,6 +40,7 @@ import type { IngestedSessionData } from '../../ports/index.js';
 export interface PiParserOptions {
   classifyAction?: (tool: string, args?: Record<string, unknown>) => ActionCategory;
   normalizeErrorFingerprint?: (text: string) => string;
+  resolveModelContextWindow?: (model: string, provider?: string) => number | undefined;
 }
 
 export interface PiIngestedSessionData extends IngestedSessionData {
@@ -217,6 +218,12 @@ function asString(value: unknown): string | undefined {
 
 function asNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function positiveRoundedNumber(value: number | undefined): number | undefined {
+  if (value === undefined || !Number.isFinite(value) || value <= 0) return undefined;
+  const rounded = Math.round(value);
+  return rounded > 0 ? rounded : undefined;
 }
 
 function asBoolean(value: unknown): boolean | undefined {
@@ -534,15 +541,56 @@ function extractSubagentMeta(
   if (tool.trim().toLowerCase() !== SUBAGENT_TOOL_NAME) return undefined;
 
   const action = nonEmptyString(asString(args['action']));
-  const subagentName = nonEmptyString(
+  let subagentName = nonEmptyString(
     firstString(args, ['agent', 'subagentName', 'agentName', 'subagent']),
   );
   const subagentId = nonEmptyString(firstString(args, ['id', 'subagentId', 'subagent_id']));
   const rawTask = firstString(args, ['task', 'subagentTask', 'prompt']);
-  const subagentTask =
+  let subagentTask =
     rawTask === undefined
       ? undefined
       : nonEmptyString(firstLineOf(rawTask).slice(0, SUBAGENT_TASK_LIMIT));
+
+  const batchItems = asArray(args['tasks']) ?? asArray(args['agents']);
+  if (subagentName === undefined && batchItems !== undefined && batchItems.length > 0) {
+    const names: string[] = [];
+    const seenNames = new Set<string>();
+    let firstItemTask: string | undefined;
+    for (const item of batchItems) {
+      const obj = asObject(item);
+      if (obj === undefined) {
+        const strName = nonEmptyString(asString(item));
+        if (strName !== undefined && !seenNames.has(strName)) {
+          seenNames.add(strName);
+          names.push(strName);
+        }
+        continue;
+      }
+      const itemName = nonEmptyString(
+        firstString(obj, ['agent', 'subagent', 'subagentName', 'name', 'role']),
+      );
+      if (itemName !== undefined && !seenNames.has(itemName)) {
+        seenNames.add(itemName);
+        names.push(itemName);
+      }
+      if (firstItemTask === undefined) {
+        const itemRawTask = firstString(obj, ['task', 'prompt']);
+        if (itemRawTask !== undefined) {
+          firstItemTask = nonEmptyString(firstLineOf(itemRawTask).slice(0, SUBAGENT_TASK_LIMIT));
+        }
+      }
+    }
+    if (names.length === 1) {
+      subagentName = names[0];
+    } else if (names.length >= 2 && names.length <= 3) {
+      subagentName = names.join(' · ');
+    } else {
+      subagentName = `并行 ${batchItems.length} 个子任务`;
+    }
+    if (subagentTask === undefined && firstItemTask !== undefined) {
+      subagentTask = firstItemTask;
+    }
+  }
 
   const parts: string[] = [SUBAGENT_TOOL_NAME];
   if (action !== undefined) {
@@ -929,6 +977,14 @@ export function parsePiSessionJsonl(
             : undefined;
           const cacheWriteTokens =
             cacheWriteRaw !== undefined ? Math.max(0, Math.round(cacheWriteRaw)) : undefined;
+          const explicitContextWindow = positiveRoundedNumber(
+            asNumber(message['contextWindow'] ?? message['modelContextWindow']),
+          );
+          const modelContextWindow =
+            explicitContextWindow ??
+            (model !== undefined
+              ? positiveRoundedNumber(options?.resolveModelContextWindow?.(model, provider))
+              : undefined);
           const note: AssistantNoteFact = {
             kind: 'assistant_note',
             id: `${entry.id}:note`,
@@ -947,6 +1003,7 @@ export function parsePiSessionJsonl(
             ...(uncachedInputTokens !== undefined ? { uncachedInputTokens } : {}),
             ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
             ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+            ...(modelContextWindow !== undefined ? { modelContextWindow } : {}),
           };
           pushFact(note);
           continue;

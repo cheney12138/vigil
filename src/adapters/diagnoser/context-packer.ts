@@ -19,6 +19,8 @@ import type {
   TurnProjection,
 } from '../../domain/types.js';
 
+export type DiagnosisLens = 'in_progress' | 'incident' | 'delivery';
+
 export interface PackedPrompt {
   readonly systemPrompt: string;
   readonly userPrompt: string;
@@ -32,8 +34,8 @@ const MAX_USER_REQUEST_CHARS = 400;
 const MAX_FACT_LINES = 40;
 const MAX_COMMAND_CHARS = 160;
 const MAX_PATH_CHARS = 120;
-const MAX_TEXT_CHARS = 220;
-const MAX_ERROR_CHARS = 140;
+const MAX_TEXT_CHARS = 360;
+const MAX_ERROR_CHARS = 280;
 const MAX_ALERT_DETAIL_CHARS = 160;
 const MAX_ALERT_FACT_IDS = 6;
 const MAX_ALERTS = 6;
@@ -48,13 +50,17 @@ const TRUNCATION_MARK = '\n…（已截断，Prompt 超出长度上限）';
 
 const SYSTEM_PROMPT = [
   '你是 Vigil 的「Coding Agent 认知翻译与诊断审计员」。你服务的是正在实机操作代码库的编码 Agent，',
-  '读者是想在 1 秒内扫完就懂「它刚才到底干了什么」的工程师 —— 所以输出是极简叙事，不是技术小作文。',
+  '读者是想在 1 秒内做决策的工程师 —— 输出必须有立场、有判断，不是温吞的流水账。',
   '',
   '你的两个同等重要的职责：',
-  '1) 诊断审计：判断该阶段是扎实推进、无实证猜测、报错死循环还是范围漂移，并只在确有风险时给出可执行的纠偏指令。',
-  '2) 认知翻译：即使该阶段完全 Healthy、没有触发任何规则告警，也必须给出可读的极简中文叙事 ——',
-  '   一句话讲清这个阶段达成了什么结果，或得出了什么结论。',
-  '   不要因为「一切正常」就只回一句「进展正常」。',
+  '1) 诊断审计：直指当前是扎实推进、无实证猜测、环境拦截、报错死循环还是范围漂移，只在确有风险或需要取舍时给出可复制指令。',
+  '2) 认知翻译：即使该阶段完全 Healthy、没有触发任何规则告警，也必须给出有信息量的中文结论 ——',
+  '   直接回答用户当下最关心的问题（见输入中的【本次解读视角】）。',
+  '',
+  '反废话硬约束（必须严格遵守）：',
+  '- 禁止复读时间线或统计数字（如“读取了 N 个文件”“正在执行工具”“执行了 M 次操作”），这些 UI 已经展示了。',
+  '- 禁止外交辞令（如“进展正常”“整体平稳，建议继续观察”“稳步推进中”）。',
+  '- 必须直接表态：有卡点/隐患就直说；没风险、没取舍时 `decisionNote` 与 `steeringPrompt` 必须填 `null`，绝不硬凑废话。',
   '',
   '硬性规则（违反即视为无效输出）：',
   '- 只能引用输入中真实出现过的 `[factId]`，严禁编造、猜测、拼接不存在的 ID；citedFactIds 取 1~8 个。',
@@ -64,21 +70,21 @@ const SYSTEM_PROMPT = [
   '  绝对不能写「未修改任何文件」「没有改动文件」这类判词，必须讲清改了什么。',
   '- 禁止写临时目录（如 /tmp/v033c）、命令行参数流水账、逐个 grep/diff 细节：这些是过程噪声，不是结论。',
   '- 有 mutant（修改）但零验证通过、零运行时探测时，不得判定 grounded_progress。',
-  '- 若输入包含「本轮汇总」段落，必须以整个 Turn 为叙事单位：只讲整轮达成的结果与结论，',
+  '- 若输入包含「本轮汇总」段落，必须以整个 Turn 为叙事单位：只讲整轮达成的结果、态势或结论，',
   '  不要只复述单个动作或单个文件。',
   '- 中文输出，不要出现英文长句（文件名、命令、代码标识符除外）。',
   '- 只返回一个严格 JSON 对象：不要 Markdown 代码块、不要前后解释、不要注释、不要尾随逗号。',
   '',
   '返回 JSON 结构（字段名必须完全一致）：',
   '{',
-  '  "stageTitle": string,        // 6~14 字大白话标题：直接说达成了什么结果，或正在排查什么；不堆文件名和命令参数',
-  '  "whatChanged": string,       // 严格 1 句大白话（20~48 字）：改了什么功能/逻辑，或得出了什么结论',
-  '  "decisionNote": string|null, // 大多数情况填 null；只有关键根因判断、方案取舍或疑似原地打转时，才写 1 句 ≤35 字的点睛',
+  '  "stageTitle": string,        // 6~14 字判断性标题（按【本次解读视角】给出态势判词/定性标题/验收结论）；不堆文件名和命令参数',
+  '  "whatChanged": string,       // 严格 1 句（20~56 字）：按【本次解读视角】给出思路判断、故障归因或需求闭环结果',
+  '  "decisionNote": string|null, // 没风险/没取舍就填 null；仅在发现发散、隐含风险、影响面或关键取舍时写 1 句 ≤42 字判断',
   '  "verdict": "grounded_progress" | "speculative_guessing" | "stuck_loop" | "scope_drift" | "uncertain",',
   '  "confidence": "high" | "medium" | "low",',
   '  "citedFactIds": string[],    // 1~8 个真实存在的 factId',
-  '  "oneLineSummary": string,    // 一句话高密度总结（≤40 字），不要空泛',
-  '  "steeringPrompt": string|null // 仅当存在明显风险或未验证修改时填写可直接复制给 Agent 的中文纠偏指令；正常推进填 null',
+  '  "oneLineSummary": string,    // 一句话高密度决策摘要（≤42 字），直给结论不空泛',
+  '  "steeringPrompt": string|null // 仅在需要打断/排错/补验证时给 1 句可直接复制给 Agent 的中文指令；否则必须填 null',
   '}',
   '',
   'verdict 取值口径：',
@@ -217,15 +223,115 @@ function formatTrajectory(turn: TurnProjection): string {
   return `${parts.join(' → ')}${suffix}`;
 }
 
+/** 根据确定性请求状态选择诊断视角：incident > in_progress > delivery。 */
+export function detectDiagnosisLens(request: L2DiagnosisRequest): DiagnosisLens {
+  const { alerts, turn, episode } = request;
+  const hasUnresolvedRedAlert = alerts.some((alert) => !alert.resolved && alert.severity === 'alert');
+  const verifyFailCount = turn?.verifyFailCount ?? episode.verifyFailCount;
+  const verifyPassCount = turn?.verifyPassCount ?? episode.verifyPassCount;
+  if (
+    hasUnresolvedRedAlert ||
+    turn?.evidenceLevel === 'failing_loop' ||
+    (verifyFailCount > 0 && verifyPassCount === 0)
+  ) {
+    return 'incident';
+  }
+  if (turn?.isRunning === true) {
+    return 'in_progress';
+  }
+  return 'delivery';
+}
+
+function lensInstructionSection(lens: DiagnosisLens): string {
+  switch (lens) {
+    case 'in_progress':
+      return [
+        '【本次解读视角】in_progress（运行中态势判断）',
+        '- 必须回答：在正轨还是在绕圈/发散？现在盯着什么假设/卡在哪？用户要不要打断？',
+        '- stageTitle：6~14 字态势判词（如「正轨推进 · 补规则编辑」/「探索过宽 · 尚未落笔」）。',
+        '- whatChanged：1 句讲清当前思路与推进判断。',
+        '- decisionNote：仅在发现发散、耗时偏长或关键假设取舍时写 1 句提醒，否则填 null。',
+        '- steeringPrompt：仅建议现在打断/纠偏时写 1 句可直接复制的话术，继续等则填 null。',
+      ].join('\n');
+
+    case 'incident':
+      return [
+        '【本次解读视角】incident（异常 / 报错排障）',
+        '- 必须回答：是代码真改坏、沙箱/权限环境拦截（如 EPERM / operation not permitted / sandbox）、还是参数笔误？在原地重复踩坑还是已换方案？',
+        '- stageTitle：6~14 字定性标题（直接点明故障性质）。',
+        '- whatChanged：1 句人话归因 + 是否已换方案。',
+        '- decisionNote：写影响面或最省事的救场动作。',
+        '- steeringPrompt：给 1 句可直接复制的精准排错指令。',
+      ].join('\n');
+
+    case 'delivery':
+      return [
+        '【本次解读视角】delivery（已结束验收评审）',
+        '- 必须回答：对照用户原始需求是否真正闭环？最值得人眼盯的 1~2 处改动/风险在哪？能直接过还是缺最后一步验证？',
+        '- stageTitle：6~14 字验收结论。',
+        '- whatChanged：1 句需求闭环度 + 实质改动结果（mutationCount > 0 时绝不写未改文件）。',
+        '- decisionNote：写最值得复核的 1~2 处风险/取舍（无风险则填 null）。',
+        '- steeringPrompt：仅缺验证/漏需求/有明显隐患时给追问指令，可直接过则填 null。',
+      ].join('\n');
+  }
+}
+
 /** 整轮视角的汇总段：让模型基于 Turn 而非单条动作输出高密度叙事。 */
 function turnSummaryLines(turn: TurnProjection): string[] {
-  return [
+  const lines = [
     `- 本轮 turnId=${turn.id}｜turnIndex=${turn.turnIndex}｜dominantPhase=${turn.dominantPhase}｜evidenceLevel=${turn.evidenceLevel}｜state=${turn.isRunning ? '进行中' : '已结束'}`,
     `- 阶段轨迹：${formatTrajectory(turn)}`,
     `- 本轮合计：actionCount=${turn.actionCount}｜mutationCount=${turn.mutationCount}｜verifyPass=${turn.verifyPassCount}｜verifyFail=${turn.verifyFailCount}｜probeCount=${turn.probeCount}｜activeAlerts=${turn.activeAlertCount}`,
     `- 本轮修改文件（${turn.touchedFiles.length}）：${formatFileList(turn.touchedFiles)}`,
     `- 本轮阅读文件（${turn.inspectedFiles.length}）：${formatFileList(turn.inspectedFiles)}`,
   ];
+
+  if (turn.planSteps !== undefined && turn.planSteps.length > 0) {
+    const doneCount = turn.planSteps.filter((step) => step.status === 'done').length;
+    const inProgress = turn.planSteps.find((step) => step.status === 'in_progress');
+    const failed = turn.planSteps.find((step) => step.status === 'failed');
+    const extras: string[] = [];
+    if (inProgress !== undefined) extras.push(`当前=${truncate(inProgress.title, 60)}`);
+    if (failed !== undefined) extras.push(`失败=${truncate(failed.title, 60)}`);
+    lines.push(
+      `- 计划进度：${doneCount}/${turn.planSteps.length}${extras.length > 0 ? `｜${extras.join('｜')}` : ''}`,
+    );
+  }
+
+  if (turn.subagents !== undefined && turn.subagents.length > 0) {
+    let running = 0;
+    let done = 0;
+    let fail = 0;
+    for (const sub of turn.subagents) {
+      if (sub.status === 'running') running += 1;
+      else if (sub.status === 'done') done += 1;
+      else fail += 1;
+    }
+    const brief = turn.subagents
+      .slice(-3)
+      .map((sub) => `${truncate(sub.name, 24)}(${sub.status}:${truncate(sub.taskSnippet, 36)})`)
+      .join('; ');
+    lines.push(`- 子代理：共 ${turn.subagents.length}（运行 ${running} / 完成 ${done} / 失败 ${fail}）｜${brief}`);
+  }
+
+  if (turn.deliveryReceipt !== undefined) {
+    const dr = turn.deliveryReceipt;
+    const parts = [`verdict=${dr.verdict}`, truncate(dr.summary, 140)];
+    if (dr.uncoveredStacks !== undefined && dr.uncoveredStacks.length > 0) {
+      parts.push(`未验证栈=${dr.uncoveredStacks.join(',')}`);
+    }
+    if (dr.policyViolationCount !== undefined && dr.policyViolationCount > 0) {
+      parts.push(`策略违规=${dr.policyViolationCount}`);
+    }
+    lines.push(`- 交付回执：${parts.join('｜')}`);
+  }
+
+  if (!turn.isRunning && turn.stopAttribution !== undefined) {
+    const sa = turn.stopAttribution;
+    lines.push(`- 结束归因：${sa.kind}（${sa.blame}/${truncate(sa.label, 40)}）：${truncate(sa.reason, 120)}`);
+  }
+
+  return lines;
 }
 
 function episodeStatsLines(episode: Episode, reason: L2DiagnosisRequest['reason']): string[] {
@@ -272,7 +378,10 @@ export function packDiagnosisPrompt(request: L2DiagnosisRequest): PackedPrompt {
       ? ['【本轮汇总（Turn 视角）】', ...turnSummaryLines(request.turn), '']
       : [];
 
+  const lens = detectDiagnosisLens(request);
   const header = [
+    lensInstructionSection(lens),
+    '',
     '【用户原始需求】',
     `"""${userRequest}"""`,
     '',

@@ -556,7 +556,7 @@ describe('scanWaveSilentRisks · 波次隔离与 5 条静默风险规则', () =>
         detail: '本轮修改后缺少匹配的编译或测试通过记录',
       },
     ]);
-    expect(report!.summary).toBe('含 2 处静默风险待复核');
+    expect(report!.summary).toBe('含 1 处静默风险待复核 · 1 个文件待验证');
   });
 });
 
@@ -607,7 +607,7 @@ describe('scanWaveSilentRisks & reconcileWaveWithSilentRisk · 排序、20/80 �
     expect(report).toBeDefined();
     expect(report!.highCount).toBe(4);
     expect(report!.mediumCount).toBe(5);
-    expect(report!.summary).toBe('含 4 处高危静默风险（共 9 处待复核）');
+    expect(report!.summary).toBe('含 4 处高危静默风险（共 5 处待复核） · 4 个文件待验证');
     // high findings must precede medium findings
     expect(report!.findings.slice(0, 4).every((f) => f.severity === 'high')).toBe(true);
     expect(report!.findings.slice(4).every((f) => f.severity === 'medium')).toBe(true);
@@ -759,5 +759,116 @@ describe('buildWorkspaceSummaries · silentRiskInputByCwd 集成', () => {
     expect(headWave.deliveryReceipt?.summary).toContain('含 1 处高危静默风险（共 2 处待复核）');
     // 历史波次不被跨波次 diff 污染
     expect(workspaces[0]!.waves[1]!.silentRisk).toBeUndefined();
+  });
+
+  it('已验证技术栈（verifiedStacks: ["ts"]）不标 无验证背书，仅未覆盖栈（uncoveredStacks: ["swift"]）标出', () => {
+    const wave = makeWave({
+      isRunning: false,
+      codeChanges: [
+        makeFileChange('src/domain/a.ts'),
+        makeFileChange('src/domain/b.ts'),
+        makeFileChange('macos/Sources/View.swift'),
+      ],
+      deliveryReceipt: {
+        verdict: 'unverified_mutation',
+        summary: '改 3 文件 · 改动含 Swift，但未跑 Swift/Xcode 校验',
+        mutatedSourceFiles: 3,
+        verifiedStacks: ['ts'],
+        uncoveredStacks: ['swift'],
+      },
+    });
+
+    const report = scanWaveSilentRisks({ wave });
+    expect(report).toBeDefined();
+    expect(report!.findings).toEqual([
+      {
+        code: 'unverified_source_mutation',
+        severity: 'medium',
+        filePath: 'macos/Sources/View.swift',
+        label: '无验证背书',
+        detail: '本轮修改后缺少匹配的编译或测试通过记录',
+      },
+    ]);
+    expect(report!.summary).toBe('1 个文件待验证');
+  });
+
+  it('1 处高危 + 12 个未验证文件汇总清晰区分为 含 1 处高危静默风险 · 12 个文件待验证，且排序为 high -> 实质 medium -> unverified', () => {
+    const codeChanges: FileChangeSummary[] = [];
+    for (let i = 0; i < 11; i += 1) {
+      codeChanges.push(makeFileChange(`src/unverified-${i}.ts`));
+    }
+    codeChanges.push(makeFileChange('src/api.ts'));
+    codeChanges.push(makeFileChange('package.json'));
+
+    const wave = makeWave({
+      isRunning: false,
+      codeChanges,
+      deliveryReceipt: {
+        verdict: 'unverified_mutation',
+        summary: '改 13 文件 · 未跑测试',
+        mutatedSourceFiles: 13,
+      },
+    });
+
+    const reportWithoutConfig = scanWaveSilentRisks({
+      wave: { ...wave, codeChanges: codeChanges.slice(0, 12) },
+      fileDiffs: [
+        {
+          filePath: 'src/api.ts',
+          unifiedDiff: '@@ -1,1 +1,1 @@\n-export function run(): void {}\n+export function run(id: string): void {}\n',
+        },
+      ],
+    });
+    expect(reportWithoutConfig).toBeDefined();
+    expect(reportWithoutConfig!.highCount).toBe(1);
+    expect(reportWithoutConfig!.summary).toBe('含 1 处高危静默风险 · 12 个文件待验证');
+
+    const reportWithConfig = scanWaveSilentRisks({
+      wave,
+      fileDiffs: [
+        {
+          filePath: 'src/api.ts',
+          unifiedDiff: '@@ -1,1 +1,1 @@\n-export function run(): void {}\n+export function run(id: string): void {}\n',
+        },
+      ],
+    });
+    expect(reportWithConfig).toBeDefined();
+    // high (api.ts) -> substantive medium (package.json) -> unverified-only files
+    expect(reportWithConfig!.focusReviewFiles[0]).toBe('src/api.ts');
+    expect(reportWithConfig!.focusReviewFiles[1]).toBe('package.json');
+  });
+
+  it('sandboxBlocked 回执产出 沙箱待重跑 标签与 待沙箱外重跑 摘要', () => {
+    const wave = makeWave({
+      isRunning: false,
+      codeChanges: [makeFileChange('src/api.ts'), makeFileChange('src/worker.ts')],
+      deliveryReceipt: {
+        verdict: 'unverified_mutation',
+        sandboxBlocked: true,
+        sandboxBlockedCommand: 'npx vitest run',
+        summary: '改 2 文件 · 校验因沙箱受限中断（待放行重跑）',
+        mutatedSourceFiles: 2,
+      },
+    });
+
+    const report = scanWaveSilentRisks({
+      wave,
+      fileDiffs: [
+        {
+          filePath: 'src/api.ts',
+          unifiedDiff: '@@ -1,1 +1,1 @@\n-export const A = 1;\n+export const A = 2;\n',
+        },
+      ],
+    });
+    expect(report).toBeDefined();
+    const unverifiedFindings = report!.findings.filter(
+      (f) => f.code === 'unverified_source_mutation',
+    );
+    expect(unverifiedFindings).toHaveLength(2);
+    expect(unverifiedFindings[0]).toMatchObject({
+      label: '沙箱待重跑',
+      detail: '本轮校验因沙箱权限受限中断，建议在沙箱外补跑验证',
+    });
+    expect(report!.summary).toBe('含 1 处高危静默风险 · 2 个文件待沙箱外重跑');
   });
 });

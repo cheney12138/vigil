@@ -172,15 +172,28 @@ export interface WaveCheckpointRollbackResult {
   readonly checkpointId: string;
   readonly restoredFiles: readonly string[];
   readonly removedNewFiles: readonly string[];
+  readonly skippedIgnoredFiles?: readonly string[];
   readonly safetyCheckpointId?: string;
   readonly summary: string;
   readonly error?: string;
+}
+
+export interface WaveCheckpointPersistedSummary {
+  readonly checkpointId: string;
+  readonly waveId: string;
+  readonly cwd: string;
+  readonly capturedAt: number;
+  readonly status: 'ready' | 'rolled_back';
+  readonly rollbackFiles: readonly string[];
+  readonly canUndoRollback: boolean;
+  readonly lastActionAt?: number;
 }
 
 export interface WaveCheckpointPort {
   capture(cwd: string, waveId: string): Promise<WaveCheckpointCaptureResult | null>;
   rollback(request: WaveCheckpointRollbackRequest): Promise<WaveCheckpointRollbackResult>;
   undoRollback(checkpointId: string, cwd: string): Promise<WaveCheckpointRollbackResult>;
+  listForRepo?(cwd: string): Promise<readonly WaveCheckpointPersistedSummary[]>;
 }
 
 export interface OrchestratorCommentRequest {

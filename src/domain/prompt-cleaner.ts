@@ -42,16 +42,26 @@ const SCREENSHOT_ONLY_PATTERN = /^[\s\p{P}\p{S}]*$/u;
 const CJK_PATTERN = /[\u3400-\u9fff]/u;
 
 /**
- * Antigravity / 外部编排器塞进 prompt 的元信息块：`<CONTEXT_SUMMARY>…</CONTEXT_SUMMARY>`、
- * `<ADDITIONAL_METADATA>…</ADDITIONAL_METADATA>`。整块都是机器上下文，不是用户原话。
+ * 编排器 / CLI 注入的元信息与技能展开块：
+ * - Antigravity：`<CONTEXT_SUMMARY>…</CONTEXT_SUMMARY>`、`<ADDITIONAL_METADATA>…</ADDITIONAL_METADATA>`
+ * - Pi：`/skill:foo` 展开的 `<skill name="foo" ...>…</skill>`
+ * - Claude / Codex：`<system-reminder>…</system-reminder>`、`<skills_instructions>…</skills_instructions>`
+ * 整块都是机器上下文，不是用户原话。
  */
 const METADATA_BLOCK_PATTERNS: readonly RegExp[] = [
   /<CONTEXT_SUMMARY>[\s\S]*?<\/CONTEXT_SUMMARY>/giu,
   /<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/giu,
-  // 未闭合（被上游截断）时剥到文末，避免半截元信息漏到卡片标题。
+  /<skill(?:\s[^>]*)?>[\s\S]*?<\/skill>/giu,
+  /<system-reminder(?:\s[^>]*)?>[\s\S]*?<\/system-reminder>/giu,
+  /<skills_instructions(?:\s[^>]*)?>[\s\S]*?<\/skills_instructions>/giu,
+  // 未闭合（被上游截断）时剥到文末，避免半截元信息或技能正文漏到卡片标题。
   /<CONTEXT_SUMMARY>[\s\S]*$/giu,
   /<ADDITIONAL_METADATA>[\s\S]*$/giu,
+  /<skill(?:\s[^>]*)?>[\s\S]*$/giu,
+  /<system-reminder(?:\s[^>]*)?>[\s\S]*$/giu,
+  /<skills_instructions(?:\s[^>]*)?>[\s\S]*$/giu,
 ];
+const SKILL_TAG_NAME_PATTERN = /<skill\b[^>]*\bname\s*=\s*["']([^"'\n]{1,64})["'][^>]*>/iu;
 /** 只包一层壳的标签：内容有用（用户原话），标签本身没用。 */
 const WRAPPER_TAG_PATTERN = /<\/?USER_REQUEST>/giu;
 
@@ -111,13 +121,21 @@ function stripListPrefix(text: string): string {
   return out.trim();
 }
 
-/** 剥掉编排器元信息块，保留 `<USER_REQUEST>` 内的用户原话。 */
+/** 剥掉编排器元信息与技能展开块，保留 `<USER_REQUEST>` 内的用户原话。 */
 function stripPromptMetadata(text: string): string {
+  const skillNameMatch = SKILL_TAG_NAME_PATTERN.exec(text);
   let out = text;
   for (const pattern of METADATA_BLOCK_PATTERNS) {
     out = out.replace(pattern, '\n');
   }
-  return out.replace(WRAPPER_TAG_PATTERN, ' ');
+  const unwrapped = out.replace(WRAPPER_TAG_PATTERN, ' ');
+  if (unwrapped.trim().length === 0 && skillNameMatch !== null) {
+    const skillName = (skillNameMatch[1] ?? '').trim();
+    if (skillName.length > 0) {
+      return `使用技能 ${skillName}`;
+    }
+  }
+  return unwrapped;
 }
 
 function sanitizePromptImages(text: string): string {

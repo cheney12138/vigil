@@ -67,7 +67,7 @@ struct HarnessWorkshopView: View {
 
         VStack(alignment: .leading, spacing: 0) {
             SettingsPageHeader(
-                title: "能效工坊",
+                title: "经验资产库",
                 subtitle: pageSubtitle
             )
 
@@ -88,16 +88,14 @@ struct HarnessWorkshopView: View {
                 },
                 expands: false
             ) { subtab in
-                if subtab != .strategies {
-                    navigation.focusedPlaybookId = nil
-                }
-                navigation.workshopSubtab = subtab
+                navigation.selectWorkshopSubtab(subtab)
             }
             .padding(.top, 14)
 
             switch navigation.workshopSubtab {
             case .strategies:
                 analysisStatusSection
+                    .settingsTourAnchor(.workshopSummary)
 
                 if !abWarnings.isEmpty {
                     abWarningsSection(abWarnings)
@@ -159,7 +157,8 @@ struct HarnessWorkshopView: View {
                             ProgressView()
                                 .controlSize(.small)
                             Text("后台正在分析近 \(workshop?.days ?? 14) 天编码轨迹…")
-                                .font(.system(size: 13, weight: .medium))
+                                .font(VigilSettingsTypography.rowTitle)
+                                .monospacedDigit()
                                 .foregroundStyle(VigilSettingsTheme.rowTitle)
                         }
 
@@ -171,14 +170,14 @@ struct HarnessWorkshopView: View {
                     case .error:
                         VigilStatusBadge(title: "体检异常", tint: PulsePalette.amber)
                         Text(workshop?.errorMessage ?? "轨迹体检未完成，请稍后重试。")
-                            .font(.system(size: 12, weight: .regular))
+                            .font(VigilSettingsTypography.body)
                             .foregroundStyle(PulsePalette.warn.opacity(0.94))
                             .lineSpacing(2)
                             .fixedSize(horizontal: false, vertical: true)
 
                     case .idle:
                         Text("等待后台完成首次轨迹体检，或点击右侧立即扫描近期的编码记录。")
-                            .font(.system(size: 12.5, weight: .regular))
+                            .font(VigilSettingsTypography.body)
                             .foregroundStyle(VigilSettingsTheme.rowDescription)
                             .lineSpacing(2)
                             .fixedSize(horizontal: false, vertical: true)
@@ -224,9 +223,9 @@ struct HarnessWorkshopView: View {
         recommendations: [HarnessPlaybookBatchTarget]
     ) -> some View {
         if w.mutatingEpisodes == 0 {
-            VigilStatusBadge(title: "样本积累中", tint: Color.white.opacity(0.56))
+            VigilStatusBadge(title: "样本积累中", tint: VigilSettingsTheme.rowDescription)
             Text("暂未采集到足够的代码修改记录，先正常使用 Agent 积累数据，下方基础策略仍可提前预览。")
-                .font(.system(size: 12, weight: .regular))
+                .font(VigilSettingsTypography.body)
                 .foregroundStyle(VigilSettingsTheme.rowDescription)
                 .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -239,13 +238,14 @@ struct HarnessWorkshopView: View {
                         .frame(width: 6, height: 6)
 
                     Text("发现 \(recommendations.count) 项优先优化")
-                        .font(.system(size: 13.5, weight: .semibold))
+                        .font(VigilSettingsTypography.rowTitleStrong)
+                        .monospacedDigit()
                         .foregroundStyle(VigilSettingsTheme.rowTitle)
 
                     if (1...2).contains(uniqueAgents.count) {
                         Text("建议应用于 \(uniqueAgents.joined(separator: "、"))")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(Color.white.opacity(0.56))
+                            .font(VigilSettingsTypography.captionMedium)
+                            .foregroundStyle(VigilSettingsTheme.rowDescription)
                             .lineLimit(1)
                     }
                 }
@@ -259,12 +259,13 @@ struct HarnessWorkshopView: View {
                         .frame(width: 6, height: 6)
 
                     Text("当前效率策略状态良好")
-                        .font(.system(size: 13.5, weight: .semibold))
+                        .font(VigilSettingsTypography.rowTitleStrong)
                         .foregroundStyle(VigilSettingsTheme.rowTitle)
 
                     if enabledCount > 0 {
                         Text("已启用 \(enabledCount) 项")
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(VigilSettingsTypography.captionMedium)
+                            .monospacedDigit()
                             .foregroundStyle(PulsePalette.emerald.opacity(0.88))
                             .lineLimit(1)
                     }
@@ -272,7 +273,8 @@ struct HarnessWorkshopView: View {
             }
 
             Text("上次体检 \(formattedTime(w.lastAnalyzedAt)) · 基于近 \(w.days) 天 \(w.scannedSessions) 次会话、\(w.mutatingEpisodes) 个代码修改任务")
-                .font(.system(size: 11.5, weight: .regular))
+                .font(VigilSettingsTypography.caption)
+                .monospacedDigit()
                 .foregroundStyle(VigilSettingsTheme.rowDescription)
                 .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -300,7 +302,7 @@ struct HarnessWorkshopView: View {
                 HStack(alignment: .center, spacing: 12) {
                     HStack(alignment: .top, spacing: 10) {
                         Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(VigilSettingsTypography.rowTitleStrong)
                             .foregroundStyle(PulsePalette.amber)
                             .frame(width: 18, alignment: .center)
                             .padding(.top, 2)
@@ -309,18 +311,18 @@ struct HarnessWorkshopView: View {
                             HStack(spacing: 6) {
                                 if let agent = warning.agent, !agent.isEmpty {
                                     Text(displayAgentName(for: agent))
-                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .font(VigilSettingsTypography.captionStrong)
                                         .foregroundStyle(PulsePalette.amber)
                                 }
                                 Text(warning.title)
-                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .font(VigilSettingsTypography.rowTitleStrong)
                                     .foregroundStyle(VigilSettingsTheme.rowTitle)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
 
                             if !warning.summary.isEmpty {
                                 Text(warning.summary)
-                                    .font(.system(size: 12, weight: .regular))
+                                    .font(VigilSettingsTypography.body)
                                     .foregroundStyle(VigilSettingsTheme.rowDescription)
                                     .lineSpacing(2)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -377,43 +379,20 @@ struct HarnessWorkshopView: View {
         let key = "\(spec.sourceId):\(spec.playbookId)"
         let isInFlight = store.inFlightPlaybookKeys.contains(key)
 
-        return Button {
+        return VigilActionButton(
+            title: isInFlight ? "处理中…" : spec.title,
+            icon: isInFlight ? "hourglass" : spec.icon,
+            tone: spec.enabled ? .emerald : .destructive,
+            compact: true
+        ) {
             store.setHarnessPlaybook(
                 sourceId: spec.sourceId,
                 playbookId: spec.playbookId,
                 enabled: spec.enabled
             )
-        } label: {
-            HStack(spacing: 5) {
-                if isInFlight {
-                    ProgressView()
-                        .controlSize(.mini)
-                } else {
-                    Image(systemName: spec.icon)
-                        .font(.system(size: 11, weight: .semibold))
-                }
-                Text(spec.title)
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .lineLimit(1)
-            }
-            .foregroundStyle(spec.tint)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5.5)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(spec.tint.opacity(0.13))
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .stroke(spec.tint.opacity(0.36), lineWidth: 1)
-                    )
-            )
         }
-        .buttonStyle(.plain)
-        .fixedSize(horizontal: true, vertical: false)
         .disabled(isInFlight)
         .opacity(isInFlight ? 0.65 : 1.0)
-        .focusable(false)
-        .focusEffectDisabled()
     }
 
     // MARK: - 分组 2：证据驱动的策略工作台
@@ -428,10 +407,10 @@ struct HarnessWorkshopView: View {
             VigilSettingsSection("效率策略") {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(store.isConnected ? "正在等待守护进程同步策略目录…" : "尚未连接守护进程")
-                        .font(.system(size: 13, weight: .medium))
+                        .font(VigilSettingsTypography.rowTitle)
                         .foregroundStyle(VigilSettingsTheme.rowTitle)
                     Text("连接 Vigil Daemon 或点击上方「重新体检」后，将加载本地可预览、可启停的效率策略清单。")
-                        .font(.system(size: 12, weight: .regular))
+                        .font(VigilSettingsTypography.body)
                         .foregroundStyle(VigilSettingsTheme.rowDescription)
                         .lineSpacing(2.5)
                         .fixedSize(horizontal: false, vertical: true)
@@ -492,9 +471,9 @@ struct HarnessWorkshopView: View {
             VigilSettingsDivider()
             HStack(spacing: 8) {
                 Image(systemName: isError ? "exclamationmark.triangle" : "checkmark.circle.fill")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(VigilSettingsTypography.controlStrong)
                 Text(feedback)
-                    .font(.system(size: 12, weight: .medium))
+                    .font(VigilSettingsTypography.control)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
             }
@@ -511,7 +490,7 @@ struct HarnessWorkshopView: View {
     private func priorityPlaybookRow(_ item: HarnessPlaybookItem, rank: Int) -> some View {
         let isRuleExpanded = expandedPlaybookIds.contains(item.id)
         let recommendedAgents = item.agents.filter { $0.recommended == true && !$0.enabled }
-        let otherAgents = item.agents.filter { !($0.recommended == true && !$0.enabled) }
+        let recommendSummary = priorityRecommendSummary(for: recommendedAgents)
         let trackedAgents = item.agents.filter {
             $0.enabled && ($0.abStatus ?? "untracked") != "untracked"
         }
@@ -521,24 +500,21 @@ struct HarnessWorkshopView: View {
             // 顶部行：序号 + 策略标题 + 极简中性规则链接
             VStack(alignment: .leading, spacing: 5) {
                 HStack(alignment: .center, spacing: 8) {
-                    Text(String(format: "%02d", rank))
-                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(Color.white.opacity(0.75))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .fill(Color.white.opacity(0.08))
-                        )
+                    VigilSoftTag(
+                        title: String(format: "%02d", rank),
+                        tint: VigilSettingsTheme.metaText,
+                        fillOpacity: 0.05
+                    )
+                    .monospacedDigit()
 
                     Text(item.title)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(VigilSettingsTheme.rowTitle)
+                        .font(VigilSettingsTypography.cardTitle)
+                        .foregroundStyle(VigilSettingsTheme.cardTitle)
                         .fixedSize(horizontal: false, vertical: true)
 
                     Spacer(minLength: 8)
 
-                    NeutralDisclosureLink(
+                    VigilDisclosureLink(
                         title: isRuleExpanded ? "收起规则" : "查看规则",
                         isExpanded: isRuleExpanded
                     ) {
@@ -548,8 +524,8 @@ struct HarnessWorkshopView: View {
 
                 if !painPoint.isEmpty {
                     Text(painPoint)
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.88))
+                        .font(VigilSettingsTypography.bodyEmphasis)
+                        .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
                         .lineSpacing(2)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -558,32 +534,25 @@ struct HarnessWorkshopView: View {
             // 证据与真实项目案例
             evidenceAndCasesBlock(for: item)
 
-            // 优先行动栏（视觉核心落点）
-            if !recommendedAgents.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(recommendedAgents) { agent in
-                        priorityAgentActionStrip(agent: agent, playbookId: item.id)
-                    }
-                }
-            }
-
-            // 其他 Agent 紧凑列表
-            if !otherAgents.isEmpty {
-                HStack(alignment: .top, spacing: 8) {
-                    Text("其他 Agent")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.46))
-                        .padding(.top, 7)
-                        .fixedSize(horizontal: true, vertical: false)
-
+            // 统一平铺全部 Agent 胶囊（开关时不跳行或重组）
+            if !item.agents.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
                     LazyVGrid(
-                        columns: [GridItem(.adaptive(minimum: 124, maximum: 175), spacing: 6)],
+                        columns: [GridItem(.adaptive(minimum: 132, maximum: 185), spacing: 8)],
                         alignment: .leading,
-                        spacing: 6
+                        spacing: 8
                     ) {
-                        ForEach(otherAgents) { agent in
+                        ForEach(item.agents) { agent in
                             agentPlaybookButton(agent: agent, playbookId: item.id)
                         }
+                    }
+
+                    if let recommendSummary {
+                        Text(recommendSummary)
+                            .font(VigilSettingsTypography.caption)
+                            .foregroundStyle(VigilSettingsTheme.metaText)
+                            .lineSpacing(1.5)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
@@ -603,67 +572,23 @@ struct HarnessWorkshopView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.leading, 14)
-        .overlay(alignment: .leading) {
-            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                .fill(PulsePalette.sky.opacity(0.82))
-                .frame(width: 2.5)
-                .padding(.vertical, 2)
-        }
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
     }
 
-    private func priorityAgentActionStrip(agent: HarnessPlaybookAgentState, playbookId: String) -> some View {
-        let key = "\(agent.sourceId):\(playbookId)"
-        let isInFlight = store.inFlightPlaybookKeys.contains(key)
-        let displayName = displayAgentName(for: agent.sourceId)
-
-        return HStack(alignment: .center, spacing: 12) {
-            HStack(alignment: .center, spacing: 10) {
-                AgentLogoView(agentType: agent.sourceId, isProcessing: false, size: 16)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("建议优先开启：\(displayName)")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.95))
-
-                    if let reason = nonEmpty(agent.recommendReason) {
-                        Text(reason)
-                            .font(.system(size: 11.5, weight: .regular))
-                            .foregroundStyle(Color.white.opacity(0.68))
-                            .lineSpacing(1.5)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            VigilActionButton(
-                title: isInFlight ? "开启中…" : "为 \(displayName) 开启",
-                icon: isInFlight ? "hourglass" : "plus.circle.fill",
-                tone: .primary
-            ) {
-                store.setHarnessPlaybook(
-                    sourceId: agent.sourceId,
-                    playbookId: playbookId,
-                    enabled: true
-                )
-            }
-            .disabled(isInFlight || store.isBatchApplyingPlaybooks)
-            .opacity((isInFlight || store.isBatchApplyingPlaybooks) ? 0.65 : 1.0)
-            .layoutPriority(1)
+    private func priorityRecommendSummary(for recommendedAgents: [HarnessPlaybookAgentState]) -> String? {
+        guard !recommendedAgents.isEmpty else { return nil }
+        guard recommendedAgents.contains(where: { nonEmpty($0.recommendReason) != nil }) else {
+            return nil
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(PulsePalette.sky.opacity(0.07))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .stroke(PulsePalette.sky.opacity(0.22), lineWidth: 1)
-                )
-        )
+        let parts: [String] = recommendedAgents.map { agent in
+            let name = displayAgentName(for: agent.sourceId)
+            if let reason = nonEmpty(agent.recommendReason) {
+                return "\(name)（\(reason)）"
+            }
+            return name
+        }
+        return "建议优先开启：" + parts.joined(separator: "、")
     }
 
     private func optionalPlaybookRow(_ item: HarnessPlaybookItem) -> some View {
@@ -677,27 +602,19 @@ struct HarnessWorkshopView: View {
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 8) {
                 Text(item.title)
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(VigilSettingsTheme.rowTitle)
+                    .font(VigilSettingsTypography.cardTitle)
+                    .foregroundStyle(VigilSettingsTheme.cardTitle)
                     .fixedSize(horizontal: false, vertical: true)
 
                 if hasAnyEnabled {
                     VigilStatusBadge(title: "已启用", tint: PulsePalette.emerald)
                 } else {
-                    Text("按需")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.48))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(Color.white.opacity(0.06))
-                        )
+                    VigilSoftTag(title: "按需", tint: VigilSettingsTheme.metaText, fillOpacity: 0.06)
                 }
 
                 Spacer(minLength: 8)
 
-                NeutralDisclosureLink(
+                VigilDisclosureLink(
                     title: isDetailExpanded ? "收起详情" : "依据与规则",
                     isExpanded: isDetailExpanded
                 ) {
@@ -707,8 +624,8 @@ struct HarnessWorkshopView: View {
 
             if !painPoint.isEmpty {
                 Text(painPoint)
-                    .font(.system(size: 12, weight: .regular))
-                    .foregroundStyle(Color.white.opacity(0.72))
+                    .font(VigilSettingsTypography.bodyEmphasis)
+                    .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
                     .lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -758,12 +675,13 @@ struct HarnessWorkshopView: View {
         return VStack(alignment: .leading, spacing: 9) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("我们怎么发现的")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(0.52))
+                    .font(VigilSettingsTypography.subsectionTitle)
+                    .tracking(0.3)
+                    .foregroundStyle(VigilSettingsTheme.subsectionTitle)
 
                 Text(causalText)
-                    .font(.system(size: 12, weight: .regular))
-                    .foregroundStyle(Color.white.opacity(0.78))
+                    .font(VigilSettingsTypography.body)
+                    .foregroundStyle(VigilSettingsTheme.rowDescription)
                     .lineSpacing(2.5)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -784,21 +702,12 @@ struct HarnessWorkshopView: View {
                     }
 
                     if cases.count > 1 {
-                        Button {
+                        VigilDisclosureLink(
+                            title: isCasesExpanded ? "收起案例" : "查看其余 \(cases.count - 1) 个案例",
+                            isExpanded: isCasesExpanded
+                        ) {
                             togglePlaybookCases(item.id)
-                        } label: {
-                            HStack(spacing: 4) {
-                                Text(isCasesExpanded ? "收起案例" : "查看其余 \(cases.count - 1) 个案例")
-                                    .font(.system(size: 11, weight: .medium))
-                                Image(systemName: isCasesExpanded ? "chevron.up" : "chevron.down")
-                                    .font(.system(size: 9.5, weight: .semibold))
-                            }
-                            .foregroundStyle(Color.white.opacity(0.58))
-                            .padding(.vertical, 2)
                         }
-                        .buttonStyle(.plain)
-                        .focusable(false)
-                        .focusEffectDisabled()
                     }
                 }
             }
@@ -807,8 +716,8 @@ struct HarnessWorkshopView: View {
         .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.white.opacity(0.032))
+            RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                .fill(VigilSettingsTheme.insetSurface)
         )
     }
 
@@ -820,65 +729,45 @@ struct HarnessWorkshopView: View {
                     .frame(width: 5, height: 5)
 
                 Text(c.projectName.isEmpty ? "本地项目" : c.projectName)
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(0.90))
+                    .font(VigilSettingsTypography.captionStrong)
+                    .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
                     .lineLimit(1)
 
                 let dateLabel = relativeDateLabel(c.occurredAt)
                 if !dateLabel.isEmpty {
                     Text(dateLabel)
-                        .font(.system(size: 11, weight: .regular))
-                        .foregroundStyle(Color.white.opacity(0.48))
+                        .font(VigilSettingsTypography.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(VigilSettingsTheme.metaText)
                         .lineLimit(1)
                 }
 
                 Spacer(minLength: 6)
 
                 if let saved = nonEmpty(c.estimatedSavedLabel) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "clock.arrow.2.circlepath")
-                            .font(.system(size: 9.5, weight: .semibold))
-                        Text(saved)
-                            .font(.system(size: 10.5, weight: .medium))
-                    }
-                    .foregroundStyle(PulsePalette.emerald)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(PulsePalette.emerald.opacity(0.11))
-                            .overlay(
-                                Capsule(style: .continuous)
-                                    .stroke(PulsePalette.emerald.opacity(0.24), lineWidth: 1)
-                            )
+                    VigilSoftTag(
+                        title: saved,
+                        tint: PulsePalette.emerald,
+                        fillOpacity: 0.12,
+                        icon: "clock.arrow.2.circlepath"
                     )
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .monospacedDigit()
                 }
 
                 if let tag = c.highlightTag, !tag.isEmpty {
                     let style = caseTagStyle(for: tag)
-                    Text(tag)
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(style.foreground)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(style.fill)
-                                .overlay(
-                                    Capsule(style: .continuous)
-                                        .stroke(style.stroke, lineWidth: 1)
-                                )
-                        )
-                        .lineLimit(1)
+                    VigilSoftTag(
+                        title: tag,
+                        tint: style.foreground,
+                        fillOpacity: 0.10
+                    )
                 }
             }
 
             if !c.summary.isEmpty {
                 Text(c.summary)
-                    .font(.system(size: 11.5, weight: .regular))
-                    .foregroundStyle(Color.white.opacity(0.72))
+                    .font(VigilSettingsTypography.caption)
+                    .foregroundStyle(VigilSettingsTheme.rowDescription)
                     .lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -886,25 +775,21 @@ struct HarnessWorkshopView: View {
             if let groups = c.fileGroups, !groups.isEmpty {
                 HStack(alignment: .center, spacing: 6) {
                     Text("彼此无读写交叉")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.52))
+                        .font(VigilSettingsTypography.captionMedium)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
                         .fixedSize(horizontal: true, vertical: false)
 
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
                             ForEach(Array(groups.enumerated()), id: \.offset) { _, group in
                                 Text(group.joined(separator: ", "))
-                                    .font(.system(size: 10.5, weight: .regular, design: .monospaced))
-                                    .foregroundStyle(Color.white.opacity(0.84))
+                                    .font(VigilSettingsTypography.code)
+                                    .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 3)
                                     .background(
-                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                            .fill(Color.white.opacity(0.05))
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                                    .stroke(Color.white.opacity(0.12), lineWidth: 1)
-                                            )
+                                        RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                            .fill(VigilSettingsTheme.codeSurface)
                                     )
                                     .lineLimit(1)
                             }
@@ -923,13 +808,22 @@ struct HarnessWorkshopView: View {
         let isInFlight = store.inFlightPlaybookKeys.contains(key)
         let compactName = Self.compactAgentName(for: agent.sourceId)
         let displayName = displayAgentName(for: agent.sourceId)
+        let isRecommended = agent.recommended == true && !agent.enabled
+        let recommendHelp = isRecommended ? (nonEmpty(agent.recommendReason) ?? "") : ""
 
-        let fillColor: Color = agent.enabled
-            ? PulsePalette.emerald.opacity(0.13)
-            : Color.white.opacity(0.05)
-        let strokeColor: Color = agent.enabled
-            ? PulsePalette.emerald.opacity(0.36)
-            : Color.white.opacity(0.10)
+        let fillColor: Color = {
+            if agent.enabled {
+                return PulsePalette.emerald.opacity(0.14)
+            }
+            if isRecommended {
+                return PulsePalette.sky.opacity(0.10)
+            }
+            return VigilSettingsTheme.insetSurface
+        }()
+
+        let borderColor: Color = isRecommended
+            ? PulsePalette.sky.opacity(0.38)
+            : Color.clear
 
         return Button {
             store.setHarnessPlaybook(
@@ -942,14 +836,14 @@ struct HarnessWorkshopView: View {
                 AgentLogoView(agentType: agent.sourceId, isProcessing: false, size: 14)
 
                 Text(compactName)
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(VigilSettingsTypography.controlStrong)
                     .foregroundStyle(
                         agent.enabled
-                            ? Color.white.opacity(0.95)
-                            : Color.white.opacity(0.76)
+                            ? VigilSettingsTheme.rowTitle
+                            : (isRecommended ? VigilSettingsTheme.rowTitle : VigilSettingsTheme.rowTitleMuted)
                     )
                     .lineLimit(1)
-                    .minimumScaleFactor(0.88)
+                    .minimumScaleFactor(0.85)
 
                 Spacer(minLength: 2)
 
@@ -958,53 +852,65 @@ struct HarnessWorkshopView: View {
                         .controlSize(.mini)
                 } else if agent.enabled {
                     Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 12.5, weight: .semibold))
+                        .font(VigilSettingsTypography.controlStrong)
                         .foregroundStyle(PulsePalette.emerald)
                 } else {
+                    if isRecommended {
+                        Text("推荐")
+                            .font(VigilSettingsTypography.captionMedium)
+                            .foregroundStyle(PulsePalette.sky.opacity(0.95))
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+
                     Image(systemName: "plus.circle")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.48))
+                        .font(VigilSettingsTypography.controlStrong)
+                        .foregroundStyle(
+                            isRecommended
+                                ? PulsePalette.sky.opacity(0.90)
+                                : VigilSettingsTheme.metaText
+                        )
                 }
             }
-            .padding(.horizontal, 9)
+            .padding(.horizontal, 10)
             .padding(.vertical, 7)
             .background(
                 Capsule(style: .continuous)
                     .fill(fillColor)
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .stroke(strokeColor, lineWidth: 1)
-                    )
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .stroke(borderColor, lineWidth: 1)
             )
         }
         .buttonStyle(.plain)
+        .help(recommendHelp)
         .disabled(isInFlight || store.isBatchApplyingPlaybooks)
         .opacity((isInFlight || store.isBatchApplyingPlaybooks) ? 0.65 : 1.0)
         .focusable(false)
         .focusEffectDisabled()
-        .accessibilityLabel("\(displayName) \(agent.enabled ? "已开启" : "未开启")")
+        .accessibilityLabel("\(displayName) \(agent.enabled ? "已开启" : (isRecommended ? "推荐开启" : "未开启"))")
     }
 
     private func abStatusRow(agent: HarnessPlaybookAgentState, playbookId: String) -> some View {
         let displayName = displayAgentName(for: agent.sourceId)
-        let presentation = abStatusPresentation(for: agent)
+        let presentation = abStatusPresentation(for: agent, playbookId: playbookId)
         let key = "\(agent.sourceId):\(playbookId)"
         let isInFlight = store.inFlightPlaybookKeys.contains(key)
 
         return HStack(alignment: .center, spacing: 8) {
-            Rectangle()
+            Circle()
                 .fill(presentation.barColor)
-                .frame(width: 2)
-                .padding(.vertical, 2)
+                .frame(width: 6, height: 6)
 
             HStack(spacing: 6) {
                 Text(displayName)
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(0.88))
+                    .font(VigilSettingsTypography.captionStrong)
+                    .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
                     .fixedSize(horizontal: true, vertical: false)
 
                 Text(presentation.message)
-                    .font(.system(size: 11.5, weight: .regular))
+                    .font(VigilSettingsTypography.caption)
+                    .monospacedDigit()
                     .foregroundStyle(presentation.textColor)
                     .lineSpacing(1.5)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1015,7 +921,8 @@ struct HarnessWorkshopView: View {
                 VigilActionButton(
                     title: isInFlight ? "撤回中…" : "一键撤回",
                     icon: "arrow.uturn.backward",
-                    tone: .destructive
+                    tone: .destructive,
+                    compact: true
                 ) {
                     store.setHarnessPlaybook(
                         sourceId: agent.sourceId,
@@ -1027,8 +934,12 @@ struct HarnessWorkshopView: View {
                 .opacity(isInFlight ? 0.65 : 1.0)
             }
         }
-        .padding(.leading, 4)
-        .padding(.vertical, 2)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                .fill(VigilSettingsTheme.insetSurface)
+        )
     }
 
     private struct ABStatusPresentation {
@@ -1038,15 +949,28 @@ struct HarnessWorkshopView: View {
         let showRollbackButton: Bool
     }
 
-    private func abStatusPresentation(for agent: HarnessPlaybookAgentState) -> ABStatusPresentation {
+    private func abStatusPresentation(
+        for agent: HarnessPlaybookAgentState,
+        playbookId: String
+    ) -> ABStatusPresentation {
         let abStatus = agent.abStatus ?? "untracked"
         let verdict = agent.abVerdict ?? ""
         let pct = agent.abComplianceRate.map { "\(Int(($0 * 100).rounded()))%" } ?? "--"
+        let beforePct = agent.abBeforeComplianceRate.map { "\(Int(($0 * 100).rounded()))%" }
+        let rateText: String = {
+            if let beforePct, agent.abComplianceRate != nil {
+                return "开启前 \(beforePct) → \(pct)"
+            }
+            return pct
+        }()
         let sampleProgress = nonEmpty(agent.abSampleProgress) ?? "0/5"
 
         if abStatus == "insufficient_samples" || verdict == "insufficient_samples" {
+            let insufficientMessage = playbookId == "small-task-fast-path"
+                ? "观察中 · 已完成 \(sampleProgress) 个小改动（1~2 文件），满 5 个后对比效果"
+                : "观察中 · 已完成 \(sampleProgress) 个多文件任务（≥3 文件），满 5 个后对比效果"
             return ABStatusPresentation(
-                message: "观察中 · 已完成 \(sampleProgress) 个中大型任务，满 5 个后自动评估效果",
+                message: insufficientMessage,
                 barColor: Color.white.opacity(0.24),
                 textColor: Color.white.opacity(0.66),
                 showRollbackButton: false
@@ -1055,7 +979,7 @@ struct HarnessWorkshopView: View {
 
         if verdict == "low_compliance" {
             return ABStatusPresentation(
-                message: "模型很少遵守（\(pct)）· 建议调整规则位置",
+                message: "模型较少遵守（\(rateText)）· 建议调整规则位置",
                 barColor: PulsePalette.amber,
                 textColor: PulsePalette.warn.opacity(0.95),
                 showRollbackButton: false
@@ -1066,7 +990,7 @@ struct HarnessWorkshopView: View {
             return ABStatusPresentation(
                 message: "已启用 · 遵循率 \(pct)（暂无开启前对照数据）",
                 barColor: Color.white.opacity(0.32),
-                textColor: Color.white.opacity(0.74),
+                textColor: VigilSettingsTheme.bodyEmphasis,
                 showRollbackButton: false
             )
         }
@@ -1074,7 +998,7 @@ struct HarnessWorkshopView: View {
         switch verdict {
         case "effective":
             return ABStatusPresentation(
-                message: "实测有效 · 模型遵循率 \(pct)，返工与纠偏下降",
+                message: "实测有效 · 遵循率 \(rateText)，返工与纠偏下降",
                 barColor: PulsePalette.emerald,
                 textColor: PulsePalette.emerald.opacity(0.95),
                 showRollbackButton: false
@@ -1090,7 +1014,7 @@ struct HarnessWorkshopView: View {
 
         case "rollback_recommended":
             return ABStatusPresentation(
-                message: "开启后返工或耗时上升 · 建议撤回",
+                message: "效果变差（\(rateText)）· 返工或耗时上升，建议撤回",
                 barColor: PulsePalette.coral,
                 textColor: PulsePalette.coral.opacity(0.95),
                 showRollbackButton: true
@@ -1098,42 +1022,15 @@ struct HarnessWorkshopView: View {
 
         default:
             return ABStatusPresentation(
-                message: "已启用 · 遵循率 \(pct)，效果平稳，继续观察",
+                message: "效果平稳 · 遵循率 \(rateText)，继续观察",
                 barColor: Color.white.opacity(0.28),
-                textColor: Color.white.opacity(0.76),
+                textColor: VigilSettingsTheme.bodyEmphasis,
                 showRollbackButton: false
             )
         }
     }
 
     // MARK: - 层 4：写入规则明文预览
-
-    private func previewAgentTabButton(sourceId: String, playbookId: String, isSelected: Bool) -> some View {
-        let textColor = isSelected ? Color.white.opacity(0.95) : Color.white.opacity(0.60)
-        let fillColor = isSelected ? Color.white.opacity(0.11) : Color.white.opacity(0.03)
-        let strokeColor = isSelected ? Color.white.opacity(0.18) : Color.white.opacity(0.07)
-
-        return Button {
-            selectedPreviewAgentByPlaybook[playbookId] = sourceId
-        } label: {
-            Text(displayAgentName(for: sourceId))
-                .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
-                .foregroundStyle(textColor)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(fillColor)
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .stroke(strokeColor, lineWidth: 1)
-                        )
-                )
-        }
-        .buttonStyle(.plain)
-        .focusable(false)
-        .focusEffectDisabled()
-    }
 
     private func playbookRulePreview(_ item: HarnessPlaybookItem) -> some View {
         let selectedSourceId = selectedPreviewAgentByPlaybook[item.id] ?? item.agents.first?.sourceId ?? ""
@@ -1146,11 +1043,12 @@ struct HarnessWorkshopView: View {
 
             HStack(spacing: 6) {
                 ForEach(item.agents) { agent in
-                    previewAgentTabButton(
-                        sourceId: agent.sourceId,
-                        playbookId: item.id,
+                    VigilFilterPill(
+                        title: displayAgentName(for: agent.sourceId),
                         isSelected: agent.sourceId == activeAgent?.sourceId
-                    )
+                    ) {
+                        selectedPreviewAgentByPlaybook[item.id] = agent.sourceId
+                    }
                 }
                 Spacer(minLength: 0)
             }
@@ -1158,35 +1056,31 @@ struct HarnessWorkshopView: View {
             if let agent = activeAgent {
                 HStack(spacing: 6) {
                     Text("写入路径")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.48))
+                        .font(VigilSettingsTypography.captionMedium)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
                     Text(agent.targetPath.isEmpty ? "未配置" : agent.targetPath)
-                        .font(.system(size: 11, weight: .regular, design: .monospaced))
-                        .foregroundStyle(Color.white.opacity(0.82))
+                        .font(VigilSettingsTypography.code)
+                        .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
                         .textSelection(.enabled)
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer(minLength: 4)
                     Text("仅管理围栏区间，卸载无痕")
-                        .font(.system(size: 10.5, weight: .regular))
+                        .font(VigilSettingsTypography.caption)
                         .foregroundStyle(PulsePalette.emerald.opacity(0.82))
                 }
 
                 Text(agent.rulePreview.isEmpty ? "（当前策略暂无预览文本）" : agent.rulePreview)
-                    .font(.system(size: 11.5, weight: .regular, design: .monospaced))
-                    .foregroundStyle(Color.white.opacity(0.84))
+                    .font(VigilSettingsTypography.code)
+                    .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
                     .lineSpacing(3)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(10)
                     .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(Color.black.opacity(0.30))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .stroke(Color.white.opacity(0.08), lineWidth: 1)
-                            )
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                            .fill(VigilSettingsTheme.codeSurface)
                     )
             }
         }
@@ -1204,21 +1098,22 @@ struct HarnessWorkshopView: View {
             } label: {
                 HStack(spacing: 10) {
                     Image(systemName: "tablecells")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.56))
+                        .font(VigilSettingsTypography.control)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
                     Text("展开查看各 Agent 按任务规模（1~2 / 3~5 / 6+ 文件）的原始统计明细")
-                        .font(.system(size: 12.5, weight: .medium))
+                        .font(VigilSettingsTypography.rowTitle)
                         .foregroundStyle(VigilSettingsTheme.rowTitle)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 8)
                     if !rows.isEmpty {
                         Text("\(rows.count) 行")
-                            .font(.system(size: 11, weight: .regular, design: .monospaced))
-                            .foregroundStyle(Color.white.opacity(0.46))
+                            .font(VigilSettingsTypography.code)
+                            .monospacedDigit()
+                            .foregroundStyle(VigilSettingsTheme.metaText)
                     }
                     Image(systemName: showMatrix ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.56))
+                        .font(VigilSettingsTypography.captionStrong)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
                 }
                 .contentShape(Rectangle())
                 .padding(.horizontal, 16)
@@ -1233,7 +1128,7 @@ struct HarnessWorkshopView: View {
 
                 if rows.isEmpty {
                     Text("当前尚未生成原始统计明细（需至少采集到代码修改样本）。")
-                        .font(.system(size: 12, weight: .regular))
+                        .font(VigilSettingsTypography.body)
                         .foregroundStyle(VigilSettingsTheme.rowDescription)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 13)
@@ -1299,14 +1194,16 @@ struct HarnessWorkshopView: View {
                 HStack(spacing: 10) {
                     if let passRate = row.verifiedPassRate {
                         Text("验真 \(Int((passRate * 100).rounded()))%")
-                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .font(VigilSettingsTypography.codeMedium)
+                            .monospacedDigit()
                             .foregroundStyle(PulsePalette.emerald.opacity(0.88))
                     }
 
                     if let tok = row.medianTokensPerFile, tok > 0 {
                         Text("单文件 \(formatTokenCount(tok))")
-                            .font(.system(size: 10.5, weight: .regular, design: .monospaced))
-                            .foregroundStyle(Color.white.opacity(0.60))
+                            .font(VigilSettingsTypography.code)
+                            .monospacedDigit()
+                            .foregroundStyle(VigilSettingsTheme.rowDescription)
                     }
                 }
                 .padding(.leading, 94)
@@ -1322,8 +1219,9 @@ struct HarnessWorkshopView: View {
         isHeader: Bool = false
     ) -> some View {
         Text(text)
-            .font(.system(size: isHeader ? 11 : 11.5, weight: isHeader ? .semibold : .regular, design: .monospaced))
-            .foregroundStyle(isHeader ? Color.white.opacity(0.56) : Color.white.opacity(0.84))
+            .font(isHeader ? VigilSettingsTypography.captionStrong : VigilSettingsTypography.code)
+            .monospacedDigit()
+            .foregroundStyle(isHeader ? VigilSettingsTheme.metaText : VigilSettingsTheme.rowTitleMuted)
             .lineLimit(1)
             .frame(width: width, alignment: alignment)
     }
@@ -1362,7 +1260,7 @@ struct HarnessWorkshopView: View {
             )
         }
         return CaseTagStyle(
-            foreground: Color.white.opacity(0.76),
+            foreground: VigilSettingsTheme.bodyEmphasis,
             fill: Color.white.opacity(0.06),
             stroke: Color.white.opacity(0.14)
         )
@@ -1416,6 +1314,9 @@ struct HarnessWorkshopView: View {
         }
         if lowered == "copilot" || lowered == "github-copilot" || lowered == "github_copilot" || lowered == "gh-copilot" {
             return "Copilot"
+        }
+        if lowered == "antigravity" || lowered == "agy" {
+            return "Antigravity"
         }
         return AgentBrand.displayName(for: sourceId)
     }
@@ -1478,34 +1379,5 @@ struct HarnessWorkshopView: View {
         tok >= 1000
             ? String(format: "%.1fk tok", tok / 1000)
             : "\(Int(tok.rounded())) tok"
-    }
-}
-
-private struct NeutralDisclosureLink: View {
-    let title: String
-    let isExpanded: Bool
-    let action: () -> Void
-
-    @State private var isHovered = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 4) {
-                Text(title)
-                    .font(.system(size: 11.5, weight: .medium))
-                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                    .font(.system(size: 9.5, weight: .semibold))
-            }
-            .foregroundStyle(Color.white.opacity(isHovered ? 0.85 : 0.50))
-            .padding(.vertical, 2)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .focusable(false)
-        .focusEffectDisabled()
-        .onHover { hovering in
-            isHovered = hovering
-        }
-        .animation(.easeOut(duration: 0.14), value: isHovered)
     }
 }

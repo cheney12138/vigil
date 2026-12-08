@@ -1,3 +1,4 @@
+import { hasHardCompileOrSyntaxError, isSandboxBlockedFailure } from './action-classifier.js';
 import { isNoiseFilePath, isVerificationOutputFeature } from './code-change-analyzer.js';
 import type {
   ActionStartedFact,
@@ -536,6 +537,7 @@ export function buildCrossStackUncoveredReceipt(
   uncoveredStacks: readonly TechStack[],
   uncoveredFiles: readonly string[],
   gitReconciled = false,
+  verifiedStacks?: readonly (TechStack | 'all')[],
 ): DeliveryReceipt {
   const isSwiftOnly = uncoveredStacks.length === 1 && uncoveredStacks[0] === 'swift';
   const stackNames = uncoveredStacks.map(formatTechStackName).join('、');
@@ -543,11 +545,16 @@ export function buildCrossStackUncoveredReceipt(
   const verifyTarget = isSwiftOnly ? 'Swift/Xcode' : stackNames;
   const topUncovered = formatTopFileNames(uncoveredFiles, 3);
   const hints = uncoveredStacks.map(formatTechStackVerifyHint).join(' / ');
+  const preservedVerifiedStacks =
+    verifiedStacks?.filter(
+      (stack): stack is TechStack => stack !== 'all' && !uncoveredStacks.includes(stack),
+    ) ?? [];
   return {
     verdict: 'unverified_mutation',
     summary: `改 ${mutatedSourceFiles} 文件 · 改动含 ${displayStack}，但未跑 ${verifyTarget} 校验`,
     mutatedSourceFiles,
     uncoveredStacks: [...uncoveredStacks],
+    ...(preservedVerifiedStacks.length > 0 ? { verifiedStacks: preservedVerifiedStacks } : {}),
     followUpPrompt: `你修改了 ${topUncovered}，但尚未运行 ${verifyTarget} 相关校验。请补跑 ${hints} 确认无回归后再交付。`,
     ...(gitReconciled ? { gitReconciled: true } : {}),
   };
@@ -581,6 +588,8 @@ export function evaluateDeliveryReceipt(input: DeliveryReceiptInput): DeliveryRe
   let lastVerifyFailTs = 0;
   let lastVerifyFailOrder = -1;
   let lastVerifyFailSummary: string | undefined;
+  let lastVerifyFailSandboxBlocked = false;
+  let lastVerifyFailCommand: string | undefined;
   let lastErrorTs = 0;
   let lastErrorOrder = -1;
   let lastRecoveryOrder = -1;
@@ -710,7 +719,14 @@ export function evaluateDeliveryReceipt(input: DeliveryReceiptInput): DeliveryRe
       } else {
         lastVerifyFailTs = fact.ts;
         lastVerifyFailOrder = order;
-        lastVerifyFailSummary = firstCleanErrorLine(fact.errorSummary ?? fact.outputSummary);
+        const rawFailText = fact.errorSummary ?? fact.outputSummary;
+        lastVerifyFailSummary = firstCleanErrorLine(rawFailText);
+        lastVerifyFailSandboxBlocked =
+          (fact.sandboxBlocked === true && !hasHardCompileOrSyntaxError(rawFailText)) ||
+          isSandboxBlockedFailure(rawFailText);
+        const trimmedCmd = started.command?.trim();
+        lastVerifyFailCommand =
+          trimmedCmd !== undefined && trimmedCmd.length > 0 ? trimmedCmd : undefined;
       }
     }
   }
@@ -751,6 +767,24 @@ export function evaluateDeliveryReceipt(input: DeliveryReceiptInput): DeliveryRe
   }
 
   const topFiles = formatTopFileNames(mutatedSourceFiles);
+
+  if (verifyFailedAfterPass && !hasUnrecoveredErrorLoop && lastVerifyFailSandboxBlocked) {
+    const shortCmd =
+      lastVerifyFailCommand !== undefined && lastVerifyFailCommand.length > 0
+        ? clipText(lastVerifyFailCommand, 80)
+        : undefined;
+    return {
+      verdict: 'unverified_mutation',
+      sandboxBlocked: true,
+      ...(shortCmd !== undefined ? { sandboxBlockedCommand: shortCmd } : {}),
+      summary: `改 ${mutatedCount} 文件 · 校验因沙箱受限中断（待放行重跑）`,
+      mutatedSourceFiles: mutatedCount,
+      followUpPrompt:
+        shortCmd !== undefined
+          ? `本轮修改了 ${topFiles}，校验命令 \`${shortCmd}\` 因沙箱权限受限中断。请在沙箱外放行（BypassSandbox）后重跑该校验命令，确认全绿后再交付。`
+          : `本轮修改了 ${topFiles}，末次校验因沙箱权限受限中断。请在沙箱外放行（BypassSandbox）后重跑编译/测试校验，确认全绿后再交付。`,
+    };
+  }
 
   if (verifyFailedAfterPass || hasUnrecoveredErrorLoop) {
     const isVerifyFail = verifyFailedAfterPass || lastVerifyFailOrder >= 0;
@@ -798,7 +832,13 @@ export function evaluateDeliveryReceipt(input: DeliveryReceiptInput): DeliveryRe
     }
 
     if (uncoveredStacks.length > 0) {
-      return buildCrossStackUncoveredReceipt(mutatedCount, uncoveredStacks, uncoveredFiles);
+      return buildCrossStackUncoveredReceipt(
+        mutatedCount,
+        uncoveredStacks,
+        uncoveredFiles,
+        false,
+        verifiedStacksAfterLastMutation,
+      );
     }
 
     const detail = lastVerifyPassSummary ?? '末次改动后验证通过';

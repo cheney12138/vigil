@@ -35,6 +35,7 @@ private enum WaveStatusKind {
     case aborted
     case failingLoop
     case verifiedPass
+    case sandboxBlocked
     case unverifiedMutation
     case failingExit
     case llmStopError
@@ -45,7 +46,7 @@ private enum WaveStatusKind {
         switch self {
         case .executingTool, .thinking, .compacting, .running: return true
         case .stalled, .waitingUser, .aborted, .failingLoop,
-             .verifiedPass, .unverifiedMutation, .failingExit,
+             .verifiedPass, .sandboxBlocked, .unverifiedMutation, .failingExit,
              .llmStopError, .llmSilentStop, .done:
             return false
         }
@@ -125,6 +126,7 @@ struct WaveCard: View {
         if let attr = wave.stopAttribution, attr.isLlmFault {
             return attr.isRed ? .llmStopError : .llmSilentStop
         }
+        if wave.deliveryReceipt?.isSandboxBlocked == true { return .sandboxBlocked }
         if wave.deliveryReceipt?.isUnverifiedMutation == true { return .unverifiedMutation }
         if wave.deliveryReceipt?.isVerifiedPass == true { return .verifiedPass }
         if wave.stopAttribution?.kind == "user_aborted" { return .aborted }
@@ -146,6 +148,7 @@ struct WaveCard: View {
         case .aborted: return "已中断"
         case .failingLoop: return "报错循环"
         case .verifiedPass: return "已实测通过"
+        case .sandboxBlocked: return "沙箱受限"
         case .unverifiedMutation: return "未跑编译/测试"
         case .failingExit: return "带伤停机"
         case .llmStopError:
@@ -169,6 +172,7 @@ struct WaveCard: View {
         case .aborted: return "xmark.circle.fill"
         case .failingLoop: return "arrow.triangle.2.circlepath"
         case .verifiedPass: return "checkmark.seal.fill"
+        case .sandboxBlocked: return "lock.shield.fill"
         case .unverifiedMutation: return "clock.badge.questionmark"
         case .failingExit: return "xmark.octagon.fill"
         case .llmStopError: return "bolt.slash.fill"
@@ -183,7 +187,7 @@ struct WaveCard: View {
         case .thinking: return PulsePalette.violet
         case .compacting, .running: return PulsePalette.sky
         case .waitingUser: return PulsePalette.amber
-        case .unverifiedMutation, .llmSilentStop: return PulsePalette.warn
+        case .sandboxBlocked, .unverifiedMutation, .llmSilentStop: return PulsePalette.warn
         case .stalled, .aborted, .failingLoop, .failingExit, .llmStopError: return PulsePalette.coral
         case .done: return PulsePalette.secondaryText
         }
@@ -252,7 +256,7 @@ struct WaveCard: View {
         switch statusKind {
         case .stalled, .aborted, .failingLoop, .failingExit, .llmStopError: return true
         case .executingTool, .thinking, .compacting, .running, .waitingUser,
-             .verifiedPass, .unverifiedMutation, .llmSilentStop, .done:
+             .verifiedPass, .sandboxBlocked, .unverifiedMutation, .llmSilentStop, .done:
             return false
         }
     }
@@ -279,7 +283,7 @@ struct WaveCard: View {
         case .failingLoop: return repeatedFailureText
         case .aborted: return "任务已中断"
         case .executingTool, .thinking, .compacting, .running,
-             .verifiedPass, .unverifiedMutation, .failingExit,
+             .verifiedPass, .sandboxBlocked, .unverifiedMutation, .failingExit,
              .llmStopError, .llmSilentStop, .done:
             return nil
         }
@@ -374,9 +378,11 @@ struct WaveCard: View {
         }
     }
 
-    /// 代码改动是否展开：运行中默认收起，结束后焦点卡或存在静默风险的已结束卡默认展开。
+    /// 代码改动是否展开：运行中默认收起，结束后焦点卡或存在实质性静默风险的已结束卡默认展开。
     private var isCodeChangesExpanded: Bool {
-        codeChangesOverride ?? ((isFocusCard && !wave.isRunning) || (!wave.isRunning && (wave.silentRisk?.hasFindings == true)))
+        let hasSubstantiveRisk = wave.silentRisk?.hasHighRisk == true
+            || (wave.silentRisk?.findings.contains(where: { !$0.isUnverifiedOnlyCode }) == true)
+        return codeChangesOverride ?? ((isFocusCard && !wave.isRunning) || (!wave.isRunning && hasSubstantiveRisk))
     }
 
     private var isVerifiedDeliveryForChanges: Bool {
@@ -398,8 +404,10 @@ struct WaveCard: View {
     var body: some View {
         let changes = sourceChanges
         let steps = allTimelineSteps
-        let canDiagnose = !wave.isRunning
-            && (wave.hasRealAiNarrative || !changes.isEmpty || steps.count >= 2)
+        let canDiagnose = wave.hasRealAiNarrative
+            || !changes.isEmpty
+            || !steps.isEmpty
+            || wave.actionCount >= 1
         let narrativeFingerprint = "\(wave.hasRealAiNarrative)|\(wave.summary.count)|\(wave.decisionNote?.count ?? 0)"
 
         let hasEvidenceSection = !steps.isEmpty
@@ -494,6 +502,7 @@ struct WaveCard: View {
                         preferredAgentType: headerAgentType,
                         silentRisk: wave.silentRisk,
                         isVerifiedDelivery: isVerifiedDeliveryForChanges,
+                        isSandboxBlocked: wave.deliveryReceipt?.isSandboxBlocked == true,
                         onFileOpened: { fileName, appName in
                             store.showToast("已在 \(appName) 打开 \(fileName)")
                         }
@@ -679,20 +688,9 @@ struct WaveCard: View {
                 || activeDeliveryReceipt?.isFailingExit == true
                 || activeDeliveryReceipt?.hasUncoveredStacks == true
                 || trimmedHandoffSummary != nil
-            let handoffBundle: String? = hasMutationsOrNeedsHandoff
-                ? CrossAgentHandoffBuilder.build(wave: wave, workspace: owningWorkspace)
+            let handoffMarker: String? = hasMutationsOrNeedsHandoff
+                ? (trimmedHandoffSummary ?? "ready")
                 : trimmedHandoffSummary
-
-            let toggleDiffAction: (() -> Void)? = changes.isEmpty ? nil : {
-                withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.88)) {
-                    if selectedDiffPath != nil {
-                        selectedDiffPath = nil
-                    } else {
-                        codeChangesOverride = true
-                        selectedDiffPath = changes.first?.path
-                    }
-                }
-            }
 
             let acknowledgeAction: (() -> Void)? = (isFocusCard && isCleanPass)
                 ? { store.acknowledgeCompletedWave() }
@@ -700,18 +698,20 @@ struct WaveCard: View {
 
             let workspaceCwd = owningWorkspace?.cwd ?? store.selectedWorkspace?.cwd ?? ""
             let canTriggerCheckpoint = !workspaceCwd.isEmpty
-            let checkpointFiles = wave.checkpoint?.rollbackFiles
 
             DeliveryReceiptStrip(
                 receipt: activeDeliveryReceipt,
-                handoffSummary: handoffBundle,
+                handoffSummary: handoffMarker,
                 lineDelta: lineDelta,
-                isDiffActive: selectedDiffPath != nil,
-                onToggleDiff: toggleDiffAction,
                 onCopyFollowUp: { prompt in
                     store.copyToClipboard(prompt, toast: "追问指令已复制 ✓")
                 },
-                onCopyHandoff: { handoff in
+                onCopyHandoff: { _ in
+                    let handoff = CrossAgentHandoffBuilder.build(
+                        wave: wave,
+                        workspace: owningWorkspace,
+                        sessions: store.sessions
+                    )
                     store.copyToClipboard(handoff, toast: "交接包已复制 ✓")
                 },
                 onAcknowledge: acknowledgeAction,
@@ -723,7 +723,7 @@ struct WaveCard: View {
                         cwd: workspaceCwd,
                         waveId: wave.id,
                         checkpointId: wave.checkpoint?.checkpointId,
-                        filePaths: (checkpointFiles?.isEmpty == false) ? checkpointFiles : nil
+                        filePaths: nil
                     )
                 } : nil,
                 onUndoRollback: canTriggerCheckpoint ? {
@@ -795,9 +795,39 @@ struct WaveCard: View {
     private var budgetAlertStrip: some View {
         if wave.isRunning,
            wave.sessionHygiene?.isRolloverRecommended != true,
-           let alert = wave.liveTelemetry?.budgetAlert {
-            let reason = alert.reason.trimmingCharacters(in: .whitespacesAndNewlines)
+           let telemetry = wave.liveTelemetry,
+           let alert = telemetry.budgetAlert {
+            let rawReason = alert.reason.trimmingCharacters(in: .whitespacesAndNewlines)
+            let reason: String = {
+                if let latest = telemetry.latestContextTokens,
+                   latest > 0,
+                   let window = telemetry.contextWindowTokens,
+                   window > 0,
+                   let ratio = telemetry.contextFillRatio,
+                   ratio.isFinite {
+                    let pct = Int(round(ratio * 100))
+                    let usedLabel = WaveTelemetryFormatter.compactTokenLabel(latest)
+                    let windowLabel = WaveTelemetryFormatter.compactTokenLabel(window)
+                    let prefix = wave.isOrchestrated ? "主会话上下文估算" : "上下文估算"
+                    return "\(prefix) \(pct)%（\(usedLabel)/\(windowLabel)）"
+                }
+                return rawReason
+            }()
             let suggestion = alert.suggestion.trimmingCharacters(in: .whitespacesAndNewlines)
+            let tooltipText: String = {
+                var lines: [String] = []
+                if !reason.isEmpty {
+                    let modelSuffix = telemetry.model
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .flatMap { $0.isEmpty ? nil : " · \($0)" } ?? ""
+                    lines.append("\(reason)\(modelSuffix)")
+                }
+                lines.append("口径：最近一次请求输入 + 缓存读取 token ÷ 估算窗口上限（不含独立子任务的临时上下文；与宿主自身 UI 统计口径可能略有差异）")
+                if !suggestion.isEmpty {
+                    lines.append(suggestion)
+                }
+                return lines.joined(separator: "\n")
+            }()
             if !reason.isEmpty || !suggestion.isEmpty {
                 let hasUrgentRedPanel = unifiedRunningAlertEntries.contains(where: \.isRed)
                 let tint = alert.isRed ? PulsePalette.coral : PulsePalette.warn
@@ -816,7 +846,8 @@ struct WaveCard: View {
                     HStack(alignment: .center, spacing: 4) {
                         if !reason.isEmpty {
                             Text(reason)
-                                .font(.system(size: 9.5, weight: .medium))
+                                .font(NotchTypography.rowSecondary)
+                                .monospacedDigit()
                                 .foregroundStyle(PulsePalette.bodyText)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
@@ -825,13 +856,13 @@ struct WaveCard: View {
 
                         if !suggestion.isEmpty {
                             Text(reason.isEmpty ? suggestion : "· \(suggestion)")
-                                .font(.system(size: 9.5, weight: .regular))
+                                .font(NotchTypography.rowSecondaryRegular)
                                 .foregroundStyle(PulsePalette.secondaryText)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                         }
                     }
-                    .help(suggestion.isEmpty ? reason : "\(reason)\n\(suggestion)")
+                    .help(tooltipText)
 
                     Spacer(minLength: 4)
 
@@ -839,15 +870,16 @@ struct WaveCard: View {
                         let handoff = CrossAgentHandoffBuilder.buildStopLossHandoff(
                             wave: wave,
                             workspaceName: owningWorkspace?.projectName,
-                            workspaceCwd: owningWorkspace?.cwd
+                            workspaceCwd: owningWorkspace?.cwd,
+                            sessions: store.sessions
                         )
                         store.copyToClipboard(handoff, toast: "止损交接包已复制 ✓（可直接贴入新会话）")
                     } label: {
                         HStack(alignment: .center, spacing: 3) {
                             Image(systemName: "doc.on.doc")
-                                .font(.system(size: 7.5, weight: .bold))
+                                .font(.system(size: 8, weight: .bold))
                             Text("止损交接")
-                                .font(.system(size: 8.5, weight: .semibold))
+                                .font(NotchTypography.microBadge)
                                 .lineLimit(1)
                         }
                         .foregroundStyle(tint)
@@ -902,7 +934,7 @@ struct WaveCard: View {
                         .frame(width: 6, height: 6)
 
                     Text(resolvedHeadline)
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(NotchTypography.sectionHeader)
                         .foregroundStyle(PulsePalette.primaryText)
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -910,7 +942,7 @@ struct WaveCard: View {
 
                     if !summaryText.isEmpty {
                         Text(summaryText)
-                            .font(.system(size: 9.5, weight: .regular))
+                            .font(NotchTypography.rowSecondary)
                             .foregroundStyle(PulsePalette.secondaryText)
                             .lineLimit(1)
                             .truncationMode(.tail)
@@ -925,7 +957,8 @@ struct WaveCard: View {
                         let handoff = CrossAgentHandoffBuilder.buildCleanRolloverHandoff(
                             wave: wave,
                             workspace: owningWorkspace,
-                            hygiene: hygiene
+                            hygiene: hygiene,
+                            sessions: store.sessions
                         )
                         store.copyToClipboard(handoff, toast: "净身交接包已复制（可直接贴入新会话）")
                     } label: {
@@ -933,7 +966,7 @@ struct WaveCard: View {
                             Image(systemName: "doc.on.doc")
                                 .font(.system(size: 8, weight: .bold))
                             Text("一键净身交接")
-                                .font(.system(size: 9, weight: .semibold))
+                                .font(NotchTypography.microBadge)
                                 .lineLimit(1)
                         }
                         .foregroundStyle(tint)
@@ -959,7 +992,7 @@ struct WaveCard: View {
                                 Image(systemName: "folder")
                                     .font(.system(size: 8, weight: .semibold))
                                 Text("打开目录")
-                                    .font(.system(size: 8.5, weight: .medium))
+                                    .font(NotchTypography.microBadge)
                                     .lineLimit(1)
                             }
                             .foregroundStyle(PulsePalette.bodyText)
@@ -993,7 +1026,7 @@ struct WaveCard: View {
                         }
                     } label: {
                         Text("稍后")
-                            .font(.system(size: 8.5, weight: .medium))
+                            .font(NotchTypography.microBadgeMedium)
                             .foregroundStyle(PulsePalette.metaText)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 3)
@@ -1102,11 +1135,11 @@ struct WaveCard: View {
 
             HStack(alignment: .center, spacing: 8) {
                 Image(systemName: "macwindow.on.rectangle")
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(PulsePalette.sky)
 
                 Text(reason)
-                    .font(.system(size: 10, weight: .medium))
+                    .font(NotchTypography.rowSecondary)
                     .foregroundStyle(PulsePalette.bodyText)
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1316,9 +1349,9 @@ struct WaveCard: View {
             if isDiagnosingThisWave {
                 HStack(spacing: 3) {
                     Image(systemName: "sparkles")
-                        .font(.system(size: 8.5, weight: .semibold))
+                        .font(.system(size: 9, weight: .semibold))
                     Text("解读中…")
-                        .font(.system(size: 9.5, weight: .medium))
+                        .font(NotchTypography.rowSecondary)
                 }
                 .foregroundStyle(PulsePalette.sky.opacity(0.88))
                 .lineLimit(1)
@@ -1353,11 +1386,11 @@ struct WaveCard: View {
     @ViewBuilder
     private func headlineBlock(headlineText: String?, triggerLine: String?) -> some View {
         if let headlineText {
-            VStack(alignment: .leading, spacing: 2.5) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(headlineText)
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(NotchTypography.heroTitle)
                     .foregroundStyle(PulsePalette.primaryText)
-                    .lineSpacing(2)
+                    .lineSpacing(3)
                     .lineLimit(2)
                     .truncationMode(.tail)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1365,7 +1398,7 @@ struct WaveCard: View {
 
                 if let triggerLine {
                     Text(triggerLine)
-                        .font(.system(size: 10))
+                        .font(NotchTypography.rowSecondary)
                         .foregroundStyle(PulsePalette.secondaryText)
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -1379,6 +1412,7 @@ struct WaveCard: View {
         InteractiveMascotNarrateButton(
             agentType: headerAgentType,
             isProcessing: wave.isRunning || isDiagnosingThisWave,
+            isRunning: wave.isRunning,
             isVisible: store.isExpanded,
             size: size,
             canDiagnose: canDiagnose,
@@ -1407,7 +1441,7 @@ struct WaveCard: View {
         HStack(spacing: 4) {
             if let identifier, !identifier.isEmpty {
                 Text(identifier)
-                    .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                    .font(NotchTypography.microBadgeMonoStrong)
                     .foregroundStyle(PulsePalette.sky)
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1.5)
@@ -1420,7 +1454,7 @@ struct WaveCard: View {
 
             if let trigger, !trigger.isEmpty {
                 Text(trigger)
-                    .font(.system(size: 8.5, weight: .medium))
+                    .font(NotchTypography.microBadgeMedium)
                     .foregroundStyle(PulsePalette.secondaryText)
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1.5)
@@ -1434,9 +1468,9 @@ struct WaveCard: View {
             if let repo, !repo.isEmpty {
                 HStack(spacing: 2.5) {
                     Image(systemName: "folder")
-                        .font(.system(size: 7.5, weight: .medium))
+                        .font(.system(size: 8, weight: .medium))
                     Text(repo)
-                        .font(.system(size: 8.5, weight: .medium))
+                        .font(NotchTypography.microBadgeMedium)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
@@ -1479,14 +1513,14 @@ struct WaveCard: View {
                 .foregroundStyle(tint)
 
             Text(statusLabel)
-                .font(.system(size: 10.5, weight: .semibold))
+                .font(NotchTypography.sectionHeader)
                 .foregroundStyle(tint)
                 .lineLimit(1)
                 .fixedSize()
 
             if statusKind.isActiveRunning, totalStartedAt > 0 {
                 Text("·")
-                    .font(.system(size: 9.5, weight: .bold))
+                    .font(.system(size: 10, weight: .bold))
                     .foregroundStyle(PulsePalette.tertiaryText)
                 LiveElapsedText(
                     startedAtMs: totalStartedAt,
@@ -1496,10 +1530,10 @@ struct WaveCard: View {
                 )
             } else if let duration = wave.durationSeconds {
                 Text("·")
-                    .font(.system(size: 9.5, weight: .bold))
+                    .font(.system(size: 10, weight: .bold))
                     .foregroundStyle(PulsePalette.tertiaryText)
                 Text(compactDurationText(duration))
-                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                    .font(NotchTypography.rowSecondaryMono)
                     .monospacedDigit()
                     .foregroundStyle(PulsePalette.secondaryText)
                     .fixedSize()
@@ -1517,17 +1551,17 @@ struct WaveCard: View {
                showSessionTokenUsage: store.showSessionTokenUsage
            ) {
             let tint: Color = {
-                guard wave.isRunning, let alert = telemetry.budgetAlert else { return PulsePalette.tertiaryText }
+                guard wave.isRunning, let alert = telemetry.budgetAlert else { return PulsePalette.metaText }
                 return alert.isRed ? PulsePalette.coral : PulsePalette.warn
             }()
 
             HStack(alignment: .center, spacing: 5) {
                 Text("·")
-                    .font(.system(size: 9.5, weight: .bold))
+                    .font(.system(size: 10, weight: .bold))
                     .foregroundStyle(PulsePalette.tertiaryText)
 
                 Text(summary)
-                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                    .font(NotchTypography.rowSecondaryMono)
                     .monospacedDigit()
                     .foregroundStyle(tint)
                     .lineLimit(1)
@@ -1566,7 +1600,7 @@ struct WaveCard: View {
            let hygiene = wave.sessionHygiene,
            let pillText = Self.sessionHygieneLivePillText(for: hygiene) {
             Text(pillText)
-                .font(.system(size: 8.5, weight: .medium))
+                .font(NotchTypography.microBadge)
                 .foregroundStyle(PulsePalette.coral)
                 .lineLimit(1)
                 .padding(.horizontal, 5)
@@ -1587,7 +1621,7 @@ struct WaveCard: View {
            !store.isSessionHygieneSnoozed(sessionId: hygiene.sessionId, currentTurnCount: hygiene.turnCount),
            let inlineText = Self.sessionHygieneWatchInlineText(for: hygiene) {
             Text(inlineText)
-                .font(.system(size: 9.5, weight: .regular))
+                .font(NotchTypography.rowSecondaryRegular)
                 .foregroundStyle(PulsePalette.secondaryText)
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -1640,9 +1674,9 @@ struct WaveCard: View {
         } label: {
             HStack(alignment: .center, spacing: compact ? 2.5 : 3) {
                 Image(systemName: "trash")
-                    .font(.system(size: compact ? 7.5 : 8, weight: .semibold))
+                    .font(.system(size: compact ? 8 : 9, weight: .semibold))
                 Text("清理临时(\(paths.count))")
-                    .font(.system(size: compact ? 8 : 8.5, weight: .medium))
+                    .font(NotchTypography.microBadgeMedium)
                     .lineLimit(1)
             }
             .foregroundStyle(compact ? PulsePalette.secondaryText : PulsePalette.bodyText)
@@ -1687,9 +1721,9 @@ struct WaveCard: View {
     private var headlessOrchestratedPill: some View {
         HStack(spacing: 3) {
             Image(systemName: "cloud.fill")
-                .font(.system(size: 7.5, weight: .semibold))
+                .font(.system(size: 8, weight: .semibold))
             Text("无窗托管")
-                .font(.system(size: 8.5, weight: .semibold))
+                .font(NotchTypography.microBadge)
                 .lineLimit(1)
         }
         .foregroundStyle(PulsePalette.sky.opacity(0.90))
@@ -1728,7 +1762,7 @@ struct WaveCard: View {
                         .foregroundStyle(tint)
 
                     Text("已排队\(modeTitle)（下次工具调用自动生效）：\(pending.message)")
-                        .font(.system(size: 9.5, weight: .medium))
+                        .font(NotchTypography.rowSecondary)
                         .foregroundStyle(PulsePalette.bodyText)
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -1745,7 +1779,7 @@ struct WaveCard: View {
                                     .frame(width: 8, height: 8)
                             }
                             Text("撤回")
-                                .font(.system(size: 8.5, weight: .semibold))
+                                .font(NotchTypography.microBadge)
                                 .lineLimit(1)
                         }
                         .foregroundStyle(tint)
@@ -1780,11 +1814,11 @@ struct WaveCard: View {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(alignment: .center, spacing: 6) {
                         Image(systemName: "terminal.fill")
-                            .font(.system(size: 8.5, weight: .semibold))
+                            .font(.system(size: 9, weight: .semibold))
                             .foregroundStyle(PulsePalette.sky.opacity(0.88))
 
                         Text("无窗托管 · 下次工具调用实时介入")
-                            .font(.system(size: 9.5, weight: .medium))
+                            .font(NotchTypography.rowSecondary)
                             .foregroundStyle(PulsePalette.secondaryText)
                             .lineLimit(1)
                             .truncationMode(.tail)
@@ -1800,9 +1834,9 @@ struct WaveCard: View {
                         } label: {
                             HStack(spacing: 3) {
                                 Image(systemName: "arrow.turn.down.right")
-                                    .font(.system(size: 7.5, weight: .semibold))
+                                    .font(.system(size: 8, weight: .semibold))
                                 Text("单句纠偏")
-                                    .font(.system(size: 8.5, weight: .semibold))
+                                    .font(NotchTypography.microBadge)
                                     .lineLimit(1)
                             }
                             .foregroundStyle(isEditingSoftSteering ? PulsePalette.amber : PulsePalette.sky)
@@ -1842,10 +1876,10 @@ struct WaveCard: View {
                                         .frame(width: 8, height: 8)
                                 } else {
                                     Image(systemName: "hand.raised.fill")
-                                        .font(.system(size: 7.5, weight: .semibold))
+                                        .font(.system(size: 8, weight: .semibold))
                                 }
                                 Text("急停")
-                                    .font(.system(size: 8.5, weight: .semibold))
+                                    .font(NotchTypography.microBadge)
                                     .lineLimit(1)
                             }
                             .foregroundStyle(PulsePalette.coral)
@@ -1953,11 +1987,11 @@ struct WaveCard: View {
                     if isConfirmingHardBrake {
                         HStack(spacing: 6) {
                             Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.system(size: 8.5, weight: .semibold))
+                                .font(.system(size: 9, weight: .semibold))
                                 .foregroundStyle(PulsePalette.coral)
 
                             Text("确认排队急停？下次工具调用立即阻断并要求模型汇报现状")
-                                .font(.system(size: 9, weight: .medium))
+                                .font(NotchTypography.rowSecondary)
                                 .foregroundStyle(PulsePalette.bodyText)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
@@ -1974,7 +2008,7 @@ struct WaveCard: View {
                                 isConfirmingHardBrake = false
                             } label: {
                                 Text("确认急停")
-                                    .font(.system(size: 8.5, weight: .semibold))
+                                    .font(NotchTypography.microBadge)
                                     .foregroundStyle(PulsePalette.coral)
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 3)
@@ -1995,7 +2029,7 @@ struct WaveCard: View {
                                 }
                             } label: {
                                 Text("取消")
-                                    .font(.system(size: 8.5, weight: .medium))
+                                    .font(NotchTypography.microBadgeMedium)
                                     .foregroundStyle(PulsePalette.secondaryText)
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 3)
@@ -2039,11 +2073,11 @@ struct WaveCard: View {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(alignment: .center, spacing: 6) {
                         Image(systemName: "bubble.left.and.text.bubble.right")
-                            .font(.system(size: 8.5, weight: .semibold))
+                            .font(.system(size: 9, weight: .semibold))
                             .foregroundStyle(PulsePalette.sky.opacity(0.88))
 
                         Text("无窗任务已停机 · 写歪可直接回写平台唤醒返工")
-                            .font(.system(size: 9.5, weight: .medium))
+                            .font(NotchTypography.rowSecondary)
                             .foregroundStyle(PulsePalette.secondaryText)
                             .lineLimit(1)
                             .truncationMode(.tail)
@@ -2062,10 +2096,10 @@ struct WaveCard: View {
                                         .frame(width: 8, height: 8)
                                 } else {
                                     Image(systemName: "arrow.uturn.forward")
-                                        .font(.system(size: 7.5, weight: .semibold))
+                                        .font(.system(size: 8, weight: .semibold))
                                 }
                                 Text("评论重跑")
-                                    .font(.system(size: 8.5, weight: .semibold))
+                                    .font(NotchTypography.microBadge)
                                     .lineLimit(1)
                             }
                             .foregroundStyle(PulsePalette.sky)
@@ -2195,13 +2229,14 @@ struct WaveCard: View {
             let canExpand = rawNote.count > 70
             let content = HStack(alignment: .top, spacing: 6) {
                 Image(systemName: "text.bubble")
-                    .font(.system(size: 9, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.50))
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(PulsePalette.metaText)
                     .padding(.top, 2)
 
                 Text(rawNote)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(PulsePalette.bodyText)
+                    .font(NotchTypography.rowPrimaryRegular)
+                    .foregroundStyle(Color.white.opacity(0.78))
+                    .lineSpacing(2)
                     .lineLimit(isProgressExpanded ? nil : 2)
                     .truncationMode(.tail)
                     .fixedSize(horizontal: false, vertical: true)
@@ -2284,24 +2319,24 @@ private struct JumpToHostInlineButton: View {
         Button(action: action) {
             HStack(spacing: 3) {
                 Text("·")
-                    .font(.system(size: 9.5, weight: .bold))
+                    .font(.system(size: 10, weight: .bold))
                     .foregroundStyle(
                         isHovered ? Color.white.opacity(0.65) : Color.white.opacity(0.42)
                     )
 
                 if isHovered {
                     Text("回窗口")
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.92))
+                        .font(NotchTypography.rowSecondaryStrong)
+                        .foregroundStyle(Color.white.opacity(0.86))
                         .lineLimit(1)
                         .fixedSize()
                         .transition(.opacity)
                 }
 
                 Image(systemName: "arrow.up.right")
-                    .font(.system(size: 9.5, weight: isHovered ? .semibold : .medium))
+                    .font(.system(size: 10, weight: isHovered ? .semibold : .medium))
                     .foregroundStyle(
-                        isHovered ? Color.white.opacity(0.92) : Color.white.opacity(0.42)
+                        isHovered ? Color.white.opacity(0.86) : Color.white.opacity(0.42)
                     )
             }
             .padding(.vertical, 2)
@@ -2336,6 +2371,7 @@ private struct JumpToHostInlineButton: View {
 private struct InteractiveMascotNarrateButton: View {
     let agentType: String
     let isProcessing: Bool
+    var isRunning: Bool = false
     var isVisible: Bool = true
     let size: CGFloat
     let canDiagnose: Bool
@@ -2356,13 +2392,13 @@ private struct InteractiveMascotNarrateButton: View {
             return ("sparkles", "解读中…")
         }
         if showUnavailableTapHint {
-            return (nil, "结束后戳我解读")
+            return (nil, "暂无动作可解读")
         }
         if isHovered {
             if canDiagnose {
-                return ("sparkles", isInterpreted ? "重新解读" : "点我解读")
+                return ("sparkles", isInterpreted ? "重新解读" : (isRunning ? "解读态势" : "点我解读"))
             }
-            return (nil, "结束后可解读")
+            return (nil, "等待首个动作")
         }
         return nil
     }
@@ -2381,12 +2417,17 @@ private struct InteractiveMascotNarrateButton: View {
     }
 
     private var helpText: String {
+        if canDiagnose && isRunning {
+            return isInterpreted
+                ? "点击 3D 手办重新解读当前态势与卡点（右键回原窗口）"
+                : "点击 3D 手办实时解读当前态势与卡点（直连外部模型，不产生新任务；右键回原窗口）"
+        }
         if canDiagnose {
             return isInterpreted
-                ? "点击 3D 手办重新用 DeepSeek 生成大白话解读（右键可回原窗口）"
-                : "点击 3D 手办按需用 DeepSeek 生成大白话解读（右键可回原窗口）"
+                ? "点击 3D 手办重新生成验收解读与风险点（右键回原窗口）"
+                : "点击 3D 手办按需生成验收解读与风险点（右键回原窗口）"
         }
-        return "任务结束后点击 3D 手办触发 AI 解读（右键可回原窗口）"
+        return "产生工具动作后即可随时点击 3D 手办触发 AI 解读（右键回原窗口）"
     }
 
     var body: some View {
@@ -2412,10 +2453,10 @@ private struct InteractiveMascotNarrateButton: View {
                         HStack(spacing: 2.5) {
                             if let icon = hintSpec.icon {
                                 Image(systemName: icon)
-                                    .font(.system(size: 7.5, weight: .semibold))
+                                    .font(.system(size: 8, weight: .semibold))
                             }
                             Text(hintSpec.text)
-                                .font(.system(size: 8.5, weight: .medium))
+                                .font(NotchTypography.microBadgeMedium)
                                 .lineLimit(1)
                         }
                         .foregroundStyle(hintColor)

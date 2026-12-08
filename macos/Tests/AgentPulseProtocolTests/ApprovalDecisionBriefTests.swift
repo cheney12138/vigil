@@ -609,6 +609,151 @@ final class ApprovalDecisionBriefTests: XCTestCase {
         renderer.scale = 2.0
         XCTAssertNotNil(renderer.cgImage)
     }
+    func testApprovalCommandExcerptFocusesOnMatchedDangerousFragmentInLongScript() {
+        let longCommand = """
+        sleep 60; cd /tmp && mtskills fetchdata detail 165887 2>/dev/null | python3 -c "
+        import sys, json
+        raw = sys.stdin.read()
+        print(raw[:80])
+        "; echo "=== 隔离安装核对"; rm -rf /tmp/esd-verify && mtskills install exp-strategy-dashboard --target-dir /tmp/esd-verify
+        """
+        let req = InteractionRequest(
+            requestId: "req-excerpt-1",
+            kind: .permission,
+            agentType: "pi",
+            sessionId: "sess-1",
+            cwd: "/Users/dev/proj",
+            projectName: "proj",
+            toolName: "bash",
+            createdAt: 1000,
+            expiresAt: 61000,
+            command: longCommand,
+            reason: "Vigil 高危拦截（非 Pi 原生弹窗）",
+            origin: .vigilPolicyHook,
+            presentationMode: .policyGate,
+            policyRuleLabel: "内置高危命令门禁"
+        )
+        let noisyBrief = ApprovalDecisionBrief(
+            riskLevel: .medium,
+            headline: "执行工作区命令",
+            riskHighlights: ["sleep 60", "mtskills fetchdata detail 165887 2>/dev/null"]
+        )
+
+        let excerpt = ApprovalCommandExcerptBuilder.build(
+            command: longCommand,
+            request: req,
+            persistedRules: [],
+            brief: noisyBrief
+        )
+        XCTAssertTrue(excerpt.isExcerpted)
+        XCTAssertEqual(excerpt.segments.count, 1)
+        let seg = excerpt.segments[0]
+        XCTAssertTrue(seg.hasLeadingEllipsis)
+        XCTAssertTrue(seg.hasTrailingEllipsis)
+        XCTAssertTrue(seg.text.contains("rm -rf /tmp/esd-verify"))
+        XCTAssertFalse(seg.text.contains("sleep 60"))
+        XCTAssertEqual(seg.startLine, 5)
+        let nsSeg = seg.text as NSString
+        let highlightedTexts = seg.highlightRanges.map { nsSeg.substring(with: $0) }
+        XCTAssertEqual(highlightedTexts, ["rm -rf /tmp/esd-verify"])
+    }
+
+    func testApprovalCommandExcerptUsesPersistedPolicyRuleRegexAndKeepsShortCommandFull() {
+        let rule = PersistedCommandGuardSummary(
+            id: "vigil-preset-confirm-git-push",
+            scope: .global,
+            filePath: "/Users/dev/.agentpulse/rules.json",
+            pattern: #"\bgit\s+push\b"#,
+            action: "confirm",
+            reason: "推送代码到远程仓库前需人工确认",
+            enabled: true,
+            hitCount: 0
+        )
+        let longPush = "cd /Users/dev/work/very-long-repository-name && npm run check:purity && npm run typecheck && git push origin feature/awesome-tour && echo done-all-checks"
+        let longReq = InteractionRequest(
+            requestId: "req-excerpt-2",
+            kind: .permission,
+            agentType: "antigravity",
+            sessionId: "sess-1",
+            cwd: "/Users/dev/work/repo",
+            projectName: "repo",
+            toolName: "run_command",
+            createdAt: 1000,
+            expiresAt: 61000,
+            command: longPush,
+            reason: "【全局门禁 · vigil-preset-confirm-git-push】推送代码到远程仓库前需人工确认",
+            origin: .vigilPolicyHook,
+            presentationMode: .policyGate,
+            policyRuleLabel: "vigil-preset-confirm-git-push"
+        )
+        let excerpt = ApprovalCommandExcerptBuilder.build(
+            command: longPush,
+            request: longReq,
+            persistedRules: [rule],
+            brief: nil
+        )
+        XCTAssertTrue(excerpt.isExcerpted)
+        XCTAssertEqual(excerpt.segments.count, 1)
+        let seg = excerpt.segments[0]
+        XCTAssertTrue(seg.hasLeadingEllipsis)
+        XCTAssertTrue(seg.text.contains("git push"))
+        let nsSeg = seg.text as NSString
+        XCTAssertEqual(seg.highlightRanges.map { nsSeg.substring(with: $0) }, ["git push"])
+
+        let shortReq = InteractionRequest(
+            requestId: "req-excerpt-3",
+            kind: .permission,
+            agentType: "antigravity",
+            sessionId: "sess-1",
+            cwd: "/Users/dev/work/repo",
+            projectName: "repo",
+            toolName: "run_command",
+            createdAt: 1000,
+            expiresAt: 61000,
+            command: "git push origin main",
+            reason: "【全局门禁 · vigil-preset-confirm-git-push】推送代码到远程仓库前需人工确认",
+            origin: .vigilPolicyHook,
+            presentationMode: .policyGate,
+            policyRuleLabel: "vigil-preset-confirm-git-push"
+        )
+        let shortExcerpt = ApprovalCommandExcerptBuilder.build(
+            command: "git push origin main",
+            request: shortReq,
+            persistedRules: [rule],
+            brief: nil
+        )
+        XCTAssertFalse(shortExcerpt.isExcerpted)
+        XCTAssertEqual(shortExcerpt.segments.first?.text, "git push origin main")
+        XCTAssertEqual(shortExcerpt.fullHighlightRanges.count, 1)
+    }
+
+    func testApprovalCommandExcerptSplitsMultipleDistantHitsWithoutHidingSecond() {
+        let filler = String(repeating: "echo step && ", count: 14)
+        let cmd = "git reset --hard HEAD~1 && \(filler)rm -rf ./dist && echo end"
+        let req = InteractionRequest(
+            requestId: "req-excerpt-4",
+            kind: .permission,
+            agentType: "pi",
+            sessionId: "sess-1",
+            cwd: "/Users/dev/proj",
+            projectName: "proj",
+            toolName: "bash",
+            createdAt: 1000,
+            expiresAt: 61000,
+            command: cmd,
+            reason: "高危终端命令确认"
+        )
+        let excerpt = ApprovalCommandExcerptBuilder.build(
+            command: cmd,
+            request: req,
+            persistedRules: [],
+            brief: nil
+        )
+        XCTAssertTrue(excerpt.isExcerpted)
+        XCTAssertEqual(excerpt.segments.count, 2)
+        XCTAssertTrue(excerpt.segments[0].text.contains("git reset --hard HEAD~1"))
+        XCTAssertTrue(excerpt.segments[1].text.contains("rm -rf ./dist"))
+    }
 }
 
 private final class SentJsonRecorder: @unchecked Sendable {

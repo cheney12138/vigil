@@ -881,6 +881,260 @@ describe('extractSessionHygieneTelemetry', () => {
     expect(telemetry.recentMedianLatencyMs).toBe(16_000);
     expect(telemetry.latencyDegradationRatio).toBe(8);
   });
+
+  it('handles start-anchored assistant notes, background lifecycle handoff, parallel tools, and resets', () => {
+    const facts: FactEvent[] = [
+      {
+        id: 'm1',
+        parentId: null,
+        ts: TS,
+        kind: 'session_meta',
+        sessionId: 'sess-start-anchor',
+        cwd: CWD,
+        agentType: 'antigravity',
+      },
+      // Previous tool finished 20s earlier — start-anchored note must NOT sample (note.ts - prevActionFinished.ts)
+      {
+        id: 'as-prev',
+        parentId: 'm1',
+        ts: TS + 1_000,
+        kind: 'action_started',
+        callId: 'prev-1',
+        tool: 'read_file',
+        category: 'inspect',
+      },
+      {
+        id: 'af-prev',
+        parentId: 'as-prev',
+        ts: TS + 2_000,
+        kind: 'action_finished',
+        callId: 'prev-1',
+        tool: 'read_file',
+        isError: false,
+      },
+      // 1) Start-anchored tool_use with 2 parallel tools: samples first action_finished only
+      {
+        id: 'n-start-1',
+        parentId: 'af-prev',
+        ts: TS + 22_000,
+        kind: 'assistant_note',
+        text: 'Running two tools',
+        hasThinking: false,
+        stopReason: 'tool_use',
+        model: 'gemini-3-flash',
+        outputTokens: 150, // 1000ms output -> 4000 - 1000 = 3000ms effective
+        timestampAnchor: 'start',
+      },
+      {
+        id: 'as-p1',
+        parentId: 'n-start-1',
+        ts: TS + 26_000,
+        kind: 'action_started',
+        callId: 'p1',
+        tool: 'read_file',
+        category: 'inspect',
+      },
+      {
+        id: 'as-p2',
+        parentId: 'n-start-1',
+        ts: TS + 26_000,
+        kind: 'action_started',
+        callId: 'p2',
+        tool: 'read_file',
+        category: 'inspect',
+      },
+      {
+        id: 'af-p1',
+        parentId: 'as-p1',
+        ts: TS + 26_000,
+        kind: 'action_finished',
+        callId: 'p1',
+        tool: 'read_file',
+        isError: false,
+      },
+      {
+        id: 'af-p2',
+        parentId: 'as-p2',
+        ts: TS + 35_000, // 2nd parallel tool finish MUST NOT double-sample
+        kind: 'action_finished',
+        callId: 'p2',
+        tool: 'read_file',
+        isError: false,
+      },
+      // 2) Start-anchored tool_use resolved by lifecycle executing_tool (background handoff)
+      {
+        id: 'n-start-bg',
+        parentId: 'af-p2',
+        ts: TS + 40_000,
+        kind: 'assistant_note',
+        text: 'Starting background task',
+        hasThinking: false,
+        stopReason: 'tool_use',
+        outputTokens: 75, // 500ms output -> 5500 - 500 = 5000ms effective
+        timestampAnchor: 'start',
+      },
+      {
+        id: 'lc-bg',
+        parentId: 'n-start-bg',
+        ts: TS + 45_500,
+        kind: 'lifecycle',
+        state: 'executing_tool',
+        approvedCallIds: ['bg-1'],
+      },
+      {
+        id: 'af-bg',
+        parentId: 'lc-bg',
+        ts: TS + 60_000, // Must NOT double-sample after lifecycle already sampled
+        kind: 'action_finished',
+        callId: 'bg-1',
+        tool: 'run_command',
+        isError: false,
+      },
+      // 3) High thinkingLength (> 3000) and high outputTokens (> 1500) must be excluded
+      {
+        id: 'n-high-think',
+        parentId: 'af-bg',
+        ts: TS + 65_000,
+        kind: 'assistant_note',
+        text: 'Deep thinking',
+        hasThinking: true,
+        thinkingLength: 3_500,
+        stopReason: 'tool_use',
+        outputTokens: 100,
+        timestampAnchor: 'start',
+      },
+      {
+        id: 'af-high-think',
+        parentId: 'n-high-think',
+        ts: TS + 70_000,
+        kind: 'action_finished',
+        callId: 'c-ht',
+        tool: 'read_file',
+        isError: false,
+      },
+      {
+        id: 'n-high-out',
+        parentId: 'af-high-think',
+        ts: TS + 75_000,
+        kind: 'assistant_note',
+        text: 'Long codegen',
+        hasThinking: false,
+        stopReason: 'tool_use',
+        outputTokens: 1_600,
+        timestampAnchor: 'start',
+      },
+      {
+        id: 'af-high-out',
+        parentId: 'n-high-out',
+        ts: TS + 85_000,
+        kind: 'action_finished',
+        callId: 'c-ho',
+        tool: 'write_file',
+        isError: false,
+      },
+      // 4) stopReason: 'stop' with timestampAnchor: 'start' must NOT arm pending sampling
+      {
+        id: 'n-stop',
+        parentId: 'af-high-out',
+        ts: TS + 90_000,
+        kind: 'assistant_note',
+        text: 'Done for now',
+        hasThinking: false,
+        stopReason: 'stop',
+        outputTokens: 75,
+        timestampAnchor: 'start',
+      },
+      {
+        id: 'af-after-stop',
+        parentId: 'n-stop',
+        ts: TS + 95_000,
+        kind: 'action_finished',
+        callId: 'c-stop',
+        tool: 'read_file',
+        isError: false,
+      },
+      // 5) Reset cleanly on user_prompt and real compaction
+      {
+        id: 'n-before-prompt',
+        parentId: 'af-after-stop',
+        ts: TS + 100_000,
+        kind: 'assistant_note',
+        text: 'Interrupted before tool',
+        hasThinking: false,
+        stopReason: 'tool_use',
+        outputTokens: 75,
+        timestampAnchor: 'start',
+      },
+      {
+        id: 'u-reset',
+        parentId: 'n-before-prompt',
+        ts: TS + 102_000,
+        kind: 'user_prompt',
+        text: 'Actually do this instead',
+      },
+      {
+        id: 'af-after-prompt',
+        parentId: 'u-reset',
+        ts: TS + 106_000,
+        kind: 'action_finished',
+        callId: 'c-rst-1',
+        tool: 'read_file',
+        isError: false,
+      },
+      {
+        id: 'n-before-compact',
+        parentId: 'af-after-prompt',
+        ts: TS + 110_000,
+        kind: 'assistant_note',
+        text: 'Interrupted by compaction',
+        hasThinking: false,
+        stopReason: 'tool_use',
+        outputTokens: 75,
+        timestampAnchor: 'start',
+      },
+      {
+        id: 'c-real',
+        parentId: 'n-before-compact',
+        ts: TS + 112_000,
+        kind: 'compaction',
+        tokensBefore: 160_000,
+      },
+      {
+        id: 'af-after-compact',
+        parentId: 'c-real',
+        ts: TS + 116_000,
+        kind: 'action_finished',
+        callId: 'c-rst-2',
+        tool: 'read_file',
+        isError: false,
+      },
+      // 6) Explicit responseDurationMs sampled directly (+6 more samples to reach minLatencySamples=8)
+      ...Array.from({ length: 6 }, (_, idx): FactEvent => ({
+        id: `n-explicit-${idx}`,
+        parentId: 'af-after-compact',
+        ts: TS + 120_000 + idx * 10_000,
+        kind: 'assistant_note',
+        text: `Explicit ${idx}`,
+        hasThinking: false,
+        stopReason: 'stop',
+        outputTokens: 150, // 1000ms output -> 11_000 - 1000 = 10_000ms effective
+        responseDurationMs: 11_000,
+      })),
+    ];
+
+    const telemetry = extractSessionHygieneTelemetry({
+      facts,
+      turns: [makeTurn(0)],
+      alerts: [],
+    });
+
+    // Only 2 valid start-anchored samples (3_000ms, 5_000ms) + 6 explicit responseDurationMs samples (10_000ms each) = 8
+    expect(telemetry.latencySampleCount).toBe(8);
+    // Early 4: [3_000, 5_000, 10_000, 10_000] -> median 7_500
+    expect(telemetry.earlyMedianLatencyMs).toBe(7_500);
+    // Recent 4: [10_000, 10_000, 10_000, 10_000] -> median 10_000
+    expect(telemetry.recentMedianLatencyMs).toBe(10_000);
+  });
 });
 
 describe('evaluateSessionHygiene', () => {
@@ -1445,12 +1699,41 @@ describe('evaluateSessionHygiene', () => {
     expect(imgWithWatchLatency.reasons.find((r) => r.code === 'multimodal_bloat')?.severity).toBe('watch');
     expect(imgWithWatchLatency.reasons.find((r) => r.code === 'latency_degraded')?.severity).toBe('watch');
 
-    const imgAlert = evaluateSessionHygiene({
-      sessionId: 'sess-img-alert',
+    // Recoverable pre-/compact state (412K on 1M window, 6 images, 99% cache, 7.3s latency, 42K clean floor)
+    // must stay watch (recoverable via /compact) rather than triggering a red /new banner.
+    const recoverableImagesHighCtx = evaluateSessionHygiene({
+      sessionId: 'sess-img-recoverable-412k',
+      telemetry: {
+        compactionCount: 2,
+        latestContextTokens: 412_000,
+        contextWindowTokens: 1_000_000,
+        contextFillRatio: 0.412,
+        postCompactionFloorTokens: 42_000,
+        postCompactionFloorRatio: 0.042,
+        recentCacheHitRatio: 0.99,
+        recentUncachedTokens: 4_000,
+        cacheMissStreak: 0,
+        activeWindowImageCount: 6,
+        sessionAgeHours: 1.5,
+        turnCount: 24,
+        latencySampleCount: 12,
+        recentMedianLatencyMs: 7_300,
+        latencyDegradationRatio: 2.8,
+        hasMemoryDriftAlert: false,
+      },
+    });
+    expect(recoverableImagesHighCtx.level).toBe('watch');
+    expect(recoverableImagesHighCtx.reasons.find((r) => r.code === 'multimodal_bloat')?.severity).toBe('watch');
+    expect(recoverableImagesHighCtx.reasons.find((r) => r.code === 'multimodal_bloat')?.detail).toContain('/compact');
+
+    // Objective cache degradation (<50% hit) or extreme image burst (>=20) escalates multimodal_bloat to alert.
+    const imgCacheBrokenAlert = evaluateSessionHygiene({
+      sessionId: 'sess-img-cache-broken',
       telemetry: {
         compactionCount: 0,
         latestContextTokens: 160_000,
         contextFillRatio: 0.80,
+        recentCacheHitRatio: 0.42,
         activeWindowImageCount: 6,
         sessionAgeHours: 0.5,
         turnCount: 6,
@@ -1458,10 +1741,30 @@ describe('evaluateSessionHygiene', () => {
         hasMemoryDriftAlert: false,
       },
     });
-    expect(imgAlert.level).toBe('rollover_recommended');
-    expect(imgAlert.reasons.some((r) => r.code === 'multimodal_bloat' && r.severity === 'alert')).toBe(
-      true,
-    );
+    expect(imgCacheBrokenAlert.level).toBe('rollover_recommended');
+    expect(
+      imgCacheBrokenAlert.reasons.some((r) => r.code === 'multimodal_bloat' && r.severity === 'alert'),
+    ).toBe(true);
+
+    const imgExtremeAlert = evaluateSessionHygiene({
+      sessionId: 'sess-img-extreme-burst',
+      telemetry: {
+        compactionCount: 1,
+        latestContextTokens: 220_000,
+        contextWindowTokens: 1_000_000,
+        contextFillRatio: 0.22,
+        recentCacheHitRatio: 0.92,
+        activeWindowImageCount: 20,
+        sessionAgeHours: 1.0,
+        turnCount: 12,
+        latencySampleCount: 0,
+        hasMemoryDriftAlert: false,
+      },
+    });
+    expect(imgExtremeAlert.level).toBe('rollover_recommended');
+    expect(
+      imgExtremeAlert.reasons.some((r) => r.code === 'multimodal_bloat' && r.severity === 'alert'),
+    ).toBe(true);
   });
 
   it('separates irreversible disk bytes from tempFileBytes so temp files alone never trigger watch/rollover', () => {

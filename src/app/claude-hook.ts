@@ -61,6 +61,13 @@ import {
 } from './config-file-editor.js';
 import { captureTerminalRoutingHint } from './terminal-env.js';
 import {
+  DANGEROUS_COMMAND_REASON,
+  DANGEROUS_COMMAND_RULE_LABEL,
+  formatCommandGuardReason,
+  isDangerousCommandGuardEnabledSync,
+  shouldPromptDangerousCommand,
+} from './guard-config.js';
+import {
   evaluateFileMutationPreToolGuard,
   isFileMutationToolName,
 } from './policy-pretool-guard.js';
@@ -662,6 +669,7 @@ export interface ClaudeHookDeps {
   readonly policyDbPath?: string;
   readonly steeringDir?: string;
   readonly guardConfigPath?: string;
+  readonly dangerousCommandGuardEnabled?: boolean;
   readonly env?: NodeJS.ProcessEnv;
 }
 
@@ -1440,8 +1448,22 @@ export async function handleClaudeCompatibleHook(
       isHeadlessGitGuardEnabledSync(deps.homeDir, deps.guardConfigPath)
         ? matchHeadlessGitWriteGuard(command)
         : undefined;
+    const dangerousGuardEnabled =
+      command !== undefined && guardHit === undefined && headlessGitMatch === undefined
+        ? (deps.dangerousCommandGuardEnabled ??
+            isDangerousCommandGuardEnabledSync({
+              ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
+              ...(deps.guardConfigPath === undefined ? {} : { configPath: deps.guardConfigPath }),
+              ...(deps.env === undefined ? {} : { env: deps.env }),
+            }))
+        : false;
+    const isDangerousCommandGate =
+      command !== undefined && dangerousGuardEnabled && shouldPromptDangerousCommand(command);
 
-    if (command !== undefined && (guardHit !== undefined || headlessGitMatch !== undefined)) {
+    if (
+      command !== undefined &&
+      (guardHit !== undefined || headlessGitMatch !== undefined || isDangerousCommandGate)
+    ) {
       if (guardHit !== undefined && guardHit.rule.action === 'deny') {
         recordClaudeDecision(deps, {
           agentType: profile.agentType,
@@ -1469,17 +1491,24 @@ export async function handleClaudeCompatibleHook(
             hookSpecificOutput: {
               hookEventName: 'PreToolUse',
               permissionDecision: 'deny',
-              permissionDecisionReason: `【仓库红线拦截 · ${guardHit.rule.id}】${guardHit.rule.reason}`,
+              permissionDecisionReason: formatCommandGuardReason(guardHit.rule, 'deny'),
             },
           },
         };
       }
 
-      const gateRuleLabel = guardHit !== undefined ? guardHit.rule.id : '无窗防乱推护栏';
+      const gateRuleLabel =
+        guardHit !== undefined
+          ? guardHit.rule.id
+          : headlessGitMatch !== undefined
+            ? '无窗防乱推护栏'
+            : DANGEROUS_COMMAND_RULE_LABEL;
       const reason =
         guardHit !== undefined
-          ? `【仓库门禁 · ${guardHit.rule.id}】${guardHit.rule.reason}`
-          : headlessGitMatch!.reason;
+          ? formatCommandGuardReason(guardHit.rule, 'confirm')
+          : headlessGitMatch !== undefined
+            ? headlessGitMatch.reason
+            : DANGEROUS_COMMAND_REASON;
       const createdAt = nowFn();
       const request: InteractionRequest = {
         requestId: randomUUID(),

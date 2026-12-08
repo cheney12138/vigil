@@ -41,7 +41,8 @@ describe('domain/managed-artifacts pure helpers', () => {
 });
 
 describe('domain/harness-playbooks L0 telegraphic rendering & packVersion', () => {
-  it('renders 4 L0 rule lines under 180 tokens per supported source including dsh', () => {
+  it('renders 4 L0 rule lines under 180 tokens per supported source including antigravity and dsh', () => {
+    expect(HARNESS_PACK_SUPPORTED_SOURCES).toContain('antigravity');
     expect(HARNESS_PACK_SUPPORTED_SOURCES).toContain('dsh');
 
     for (const sourceId of HARNESS_PACK_SUPPORTED_SOURCES) {
@@ -54,6 +55,12 @@ describe('domain/harness-playbooks L0 telegraphic rendering & packVersion', () =
       expect(estimateMarkdownTokens(lines.join('\n'))).toBeLessThan(240);
     }
 
+    expect(buildHarnessPlaybookRuleLine('antigravity', 'checklist-anchoring')).toContain(
+      '`update_steps`',
+    );
+    expect(buildHarnessPlaybookRuleLine('antigravity', 'disjoint-parallel-subagents')).toContain(
+      '`invoke_subagent`',
+    );
     expect(buildHarnessPlaybookRuleLine('dsh', 'disjoint-parallel-subagents')).toContain(
       '并行子任务',
     );

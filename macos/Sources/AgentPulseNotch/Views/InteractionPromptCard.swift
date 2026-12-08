@@ -90,9 +90,15 @@ struct InteractionPromptCard: View {
         origin != .vigilPolicyHook && mode != .openHostOnly
     }
 
-    nonisolated static func openHostOnlyNoticeText(isAccessibilityTrusted: Bool) -> String {
-        isAccessibilityTrusted
-            ? "Antigravity 原生权限请求，请点下方按钮切回原窗口确认"
+    nonisolated static func openHostOnlyNoticeText(
+        isAccessibilityTrusted: Bool,
+        hostName: String = "Antigravity"
+    ) -> String {
+        let resolvedHost = hostName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "宿主"
+            : hostName
+        return isAccessibilityTrusted
+            ? "\(resolvedHost) 原生权限请求，请点下方按钮切回原窗口确认"
             : "未开启辅助功能，无法读取原窗口确认状态，请切回原窗口查看"
     }
 }
@@ -282,9 +288,9 @@ private struct InteractionCardBody: View {
         let spec = originBadgeSpec
         return HStack(spacing: 3.5) {
             Image(systemName: spec.symbol)
-                .font(.system(size: 8.5, weight: .semibold))
-            Text(spec.title)
                 .font(.system(size: 9, weight: .semibold))
+            Text(spec.title)
+                .font(NotchTypography.microBadge)
                 .lineLimit(1)
         }
         .foregroundStyle(spec.tint)
@@ -309,7 +315,7 @@ private struct InteractionCardBody: View {
                 StatusDot(color: PulsePalette.amber, size: 6, glowing: true)
 
                 Text(request.displayProjectName)
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(NotchTypography.rowPrimaryStrong)
                     .foregroundStyle(PulsePalette.primaryText)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -318,7 +324,7 @@ private struct InteractionCardBody: View {
 
                 if !headerStatusSuffix.isEmpty {
                     Text(headerStatusSuffix)
-                        .font(.system(size: 10, weight: .regular))
+                        .font(NotchTypography.rowSecondaryRegular)
                         .foregroundStyle(PulsePalette.secondaryText)
                         .lineLimit(1)
                         .fixedSize()
@@ -358,7 +364,7 @@ private struct InteractionCardBody: View {
                 stepQuestion(-1)
             }
             Text("\(clampedQuestionIndex + 1)/\(questions.count)")
-                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                .font(NotchTypography.rowSecondaryMono)
                 .monospacedDigit()
                 .foregroundStyle(PulsePalette.secondaryText)
             pagerArrow("chevron.right", enabled: clampedQuestionIndex < questions.count - 1) {
@@ -372,7 +378,7 @@ private struct InteractionCardBody: View {
         HStack(spacing: 2) {
             pagerArrow("chevron.left", enabled: total > 1) { onStep(-1) }
             Text("\(position)/\(total)")
-                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                .font(NotchTypography.rowSecondaryMono)
                 .monospacedDigit()
                 .foregroundStyle(PulsePalette.metaText)
                 .fixedSize()
@@ -384,8 +390,8 @@ private struct InteractionCardBody: View {
     private func pagerArrow(_ symbol: String, enabled: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 8, weight: .semibold))
-                .foregroundStyle(enabled ? PulsePalette.secondaryText : PulsePalette.tertiaryText.opacity(0.6))
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(enabled ? PulsePalette.secondaryText : PulsePalette.tertiaryText)
                 .frame(width: 14, height: 14)
                 .contentShape(Rectangle())
         }
@@ -437,7 +443,7 @@ private struct InteractionCardBody: View {
         func appendSeparator() {
             guard !result.characters.isEmpty else { return }
             var sep = AttributedString(" · ")
-            sep.font = .system(size: 10.5, weight: .regular)
+            sep.font = .system(size: 10, weight: .regular)
             sep.foregroundColor = mutedColor
             result.append(sep)
         }
@@ -445,7 +451,7 @@ private struct InteractionCardBody: View {
         for factor in factors {
             appendSeparator()
             var part = AttributedString(factor)
-            part.font = .system(size: 10.5, weight: .regular)
+            part.font = .system(size: 10, weight: .regular)
             part.foregroundColor = mutedColor
             result.append(part)
             plainParts.append(factor)
@@ -454,7 +460,7 @@ private struct InteractionCardBody: View {
         for target in targets {
             appendSeparator()
             var part = AttributedString(target)
-            part.font = .system(size: 10.5, weight: .regular, design: .monospaced)
+            part.font = .system(size: 10, weight: .regular, design: .monospaced)
             part.foregroundColor = mutedColor
             result.append(part)
             plainParts.append(target)
@@ -617,9 +623,9 @@ private struct InteractionCardBody: View {
     private func reversibilityBadge(_ spec: ReversibilityBadgeSpec) -> some View {
         HStack(spacing: 4.5) {
             Image(systemName: spec.symbol)
-                .font(.system(size: 8.5, weight: .semibold))
+                .font(.system(size: 9, weight: .semibold))
             Text(spec.text)
-                .font(.system(size: 9.5, weight: .medium))
+                .font(NotchTypography.microBadgeMedium)
                 .lineLimit(1)
                 .truncationMode(.tail)
         }
@@ -642,7 +648,7 @@ private struct InteractionCardBody: View {
             Image(systemName: "shield.lefthalf.filled")
                 .font(.system(size: 9, weight: .semibold))
             Text("命中规则: \(ruleLabel)")
-                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                .font(NotchTypography.microBadgeMono)
                 .lineLimit(1)
                 .truncationMode(.middle)
         }
@@ -663,16 +669,20 @@ private struct InteractionCardBody: View {
         let isTrusted = AXIsProcessTrusted()
         let tint = isTrusted ? PulsePalette.sky : PulsePalette.amber
         let icon = isTrusted ? "macwindow.on.rectangle" : "hand.raised.circle"
-        let message = InteractionPromptCard.openHostOnlyNoticeText(isAccessibilityTrusted: isTrusted)
+        let resolvedHostName = AgentBrand.displayName(for: request.agentType)
+        let message = InteractionPromptCard.openHostOnlyNoticeText(
+            isAccessibilityTrusted: isTrusted,
+            hostName: resolvedHostName.isEmpty ? "宿主" : resolvedHostName
+        )
 
         return HStack(alignment: .top, spacing: 6) {
             Image(systemName: icon)
-                .font(.system(size: 10.5, weight: .semibold))
+                .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(tint)
                 .padding(.top, 1.5)
 
             Text(message)
-                .font(.system(size: 10.5, weight: .regular))
+                .font(NotchTypography.rowSecondaryRegular)
                 .lineSpacing(2)
                 .foregroundStyle(PulsePalette.bodyText)
                 .lineLimit(nil)
@@ -711,7 +721,7 @@ private struct InteractionCardBody: View {
 
     private var headlineTextView: Text {
         var base = Text(permissionHeadlineText)
-            .font(.system(size: 12, weight: .semibold))
+            .font(NotchTypography.cardTitle)
             .foregroundStyle(PulsePalette.primaryText)
 
         let isHigh = effectiveBrief?.riskLevel == .high
@@ -720,17 +730,17 @@ private struct InteractionCardBody: View {
         if rev == .irreversibleExternal {
             let label = isHigh ? "  高危 · 不可撤回" : "  不可撤回"
             let badge = Text(label)
-                .font(.system(size: 10.5, weight: .semibold))
+                .font(NotchTypography.rowSecondaryStrong)
                 .foregroundStyle(PulsePalette.coral)
             base = base + badge
         } else if isHigh {
             let badge = Text("  高危")
-                .font(.system(size: 10.5, weight: .semibold))
+                .font(NotchTypography.rowSecondaryStrong)
                 .foregroundStyle(PulsePalette.coral)
             base = base + badge
         } else if rev == .reversibleSnapshot {
             let badge = Text("  可一键回退")
-                .font(.system(size: 10.5, weight: .semibold))
+                .font(NotchTypography.rowSecondaryStrong)
                 .foregroundStyle(PulsePalette.emerald)
             base = base + badge
         }
@@ -777,7 +787,7 @@ private struct InteractionCardBody: View {
                 .foregroundStyle(PulsePalette.coral)
 
             Text(message)
-                .font(.system(size: 10, weight: .medium))
+                .font(NotchTypography.rowSecondary)
                 .foregroundStyle(PulsePalette.coral)
                 .lineLimit(1)
                 .truncationMode(.middle)
@@ -800,11 +810,11 @@ private struct InteractionCardBody: View {
     private func reasonRow(_ reason: String) -> some View {
         HStack(alignment: .top, spacing: 5) {
             Image(systemName: "info.circle")
-                .font(.system(size: 9.5, weight: .medium))
+                .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(PulsePalette.secondaryText)
                 .padding(.top, 2)
             Text(reason)
-                .font(.system(size: 10.5))
+                .font(NotchTypography.rowSecondaryRegular)
                 .lineSpacing(2)
                 .foregroundStyle(PulsePalette.secondaryText)
                 .lineLimit(nil)
@@ -818,17 +828,17 @@ private struct InteractionCardBody: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 5) {
                 Image(systemName: "doc.text")
-                    .font(.system(size: 9.5, weight: .semibold))
+                    .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(PulsePalette.sky.opacity(0.85))
                 Text("执行计划预览")
-                    .font(.system(size: 9.5, weight: .semibold))
+                    .font(NotchTypography.rowSecondaryStrong)
                     .foregroundStyle(PulsePalette.secondaryText)
                 Spacer(minLength: 0)
             }
 
             ScrollView(.vertical, showsIndicators: true) {
                 Text(planText)
-                    .font(.system(size: 11.5, weight: .regular))
+                    .font(NotchTypography.rowPrimaryRegular)
                     .lineSpacing(3.5)
                     .foregroundStyle(PulsePalette.primaryText)
                     .textSelection(.enabled)
@@ -866,7 +876,7 @@ private struct InteractionCardBody: View {
             HStack(spacing: 6) {
                 TextField("可选：告诉 Agent 为什么拒绝或如何修改…", text: $denyReasonText)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 10.5))
+                    .font(NotchTypography.rowSecondaryRegular)
                     .foregroundStyle(PulsePalette.primaryText)
                     .focused($isDenyReasonFocused)
                     .onSubmit {
@@ -930,13 +940,13 @@ private struct InteractionCardBody: View {
                     )
                     .overlay(
                         Image(systemName: "checkmark")
-                            .font(.system(size: 7.5, weight: .bold))
+                            .font(.system(size: 8, weight: .bold))
                             .foregroundStyle(Color.black.opacity(0.88))
                             .opacity(persistDenyRuleChecked ? 1 : 0)
                     )
 
                 Text("拒绝并写入拦截底线（以后自动拦 \(suggestion.displayLabel)）")
-                    .font(.system(size: 10.5, weight: .regular))
+                    .font(NotchTypography.rowSecondaryRegular)
                     .foregroundStyle(persistDenyRuleChecked ? PulsePalette.primaryText : PulsePalette.secondaryText)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -948,15 +958,45 @@ private struct InteractionCardBody: View {
         .help(suggestion.reason)
     }
 
-    /// 深色等宽命令块：完整可选择文本，支持风险子句智能高亮与低危长命令折叠。
+    /// 深色等宽命令块：长命令默认仅展示命中拦截片段及前后少量上下文并高亮，支持一键展开完整命令审计。
     private var commandBlock: some View {
         let command = cleanText(request.command) ?? "（这条请求没有附带命令文本）"
-        let highlighted = Self.highlightedCommandAttributedString(command, brief: effectiveBrief)
-        let lineCount = command.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count
-        let isLowRiskFoldable = effectiveBrief?.riskLevel == .low && (lineCount > 3 || command.count > 220)
+        let excerpt = ApprovalCommandExcerptBuilder.build(
+            command: command,
+            request: request,
+            persistedRules: store.approvalAudit.persistedRules,
+            brief: effectiveBrief
+        )
+        let isHighRisk = effectiveBrief?.riskLevel == .high
+        let showFocusedExcerpt = excerpt.isExcerpted && !isCommandExpanded
+        let isLowRiskFoldable = !excerpt.isExcerpted
+            && effectiveBrief?.riskLevel == .low
+            && (excerpt.totalLineCount > 3 || command.count > 220)
+        let showToggleFooter = excerpt.isExcerpted || isLowRiskFoldable
 
-        return VStack(alignment: .leading, spacing: 5) {
-            if isLowRiskFoldable && !isCommandExpanded {
+        return VStack(alignment: .leading, spacing: 6) {
+            if showFocusedExcerpt {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(Array(excerpt.segments.enumerated()), id: \.offset) { index, segment in
+                        if index > 0 {
+                            Rectangle()
+                                .fill(Color.white.opacity(0.07))
+                                .frame(height: 1)
+                        }
+                        Text(Self.attributedExcerptSegment(segment, isHighRisk: isHighRisk))
+                            .lineSpacing(2)
+                            .textSelection(.enabled)
+                            .lineLimit(3)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            } else if isLowRiskFoldable && !isCommandExpanded {
+                let highlighted = Self.attributedCommand(
+                    command,
+                    highlightRanges: excerpt.fullHighlightRanges,
+                    isHighRisk: isHighRisk
+                )
                 Text(highlighted)
                     .lineSpacing(2)
                     .textSelection(.enabled)
@@ -964,6 +1004,11 @@ private struct InteractionCardBody: View {
                     .truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
+                let highlighted = Self.attributedCommand(
+                    command,
+                    highlightRanges: excerpt.fullHighlightRanges,
+                    isHighRisk: isHighRisk
+                )
                 ScrollView(.vertical, showsIndicators: true) {
                     Text(highlighted)
                         .lineSpacing(2)
@@ -985,18 +1030,39 @@ private struct InteractionCardBody: View {
                 }
             }
 
-            if isLowRiskFoldable {
-                HStack(spacing: 0) {
+            if showToggleFooter {
+                HStack(spacing: 8) {
+                    if let metaText = ApprovalCommandExcerptBuilder.footerSummary(
+                        for: excerpt,
+                        isExpanded: isCommandExpanded
+                    ) {
+                        Text(metaText)
+                            .font(NotchTypography.rowSecondary)
+                            .monospacedDigit()
+                            .foregroundStyle(Color.white.opacity(0.46))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+
                     Spacer(minLength: 0)
+
                     Button {
                         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
                             isCommandExpanded.toggle()
                         }
                     } label: {
-                        Text(isCommandExpanded ? "收起" : "展开完整命令")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(PulsePalette.secondaryText)
-                            .contentShape(Rectangle())
+                        HStack(spacing: 3) {
+                            Text(
+                                isCommandExpanded
+                                    ? (excerpt.isExcerpted ? "收起为命中片段" : "收起")
+                                    : "展开完整命令"
+                            )
+                            Image(systemName: isCommandExpanded ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 9, weight: .semibold))
+                        }
+                        .font(NotchTypography.rowSecondary)
+                        .foregroundStyle(excerpt.isExcerpted ? PulsePalette.sky.opacity(0.88) : PulsePalette.secondaryText)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
@@ -1015,35 +1081,72 @@ private struct InteractionCardBody: View {
         )
     }
 
-    static func highlightedCommandAttributedString(
+    private static func attributedCommand(
         _ command: String,
-        brief: ApprovalDecisionBrief?
+        highlightRanges: [NSRange],
+        isHighRisk: Bool
     ) -> AttributedString {
         var attributed = AttributedString(command)
         attributed.font = .system(size: 11, weight: .regular, design: .monospaced)
         attributed.foregroundColor = PulsePalette.primaryText
 
-        guard let brief, !brief.riskHighlights.isEmpty else {
-            return attributed
-        }
+        let highlightForeground = isHighRisk ? PulsePalette.coral : PulsePalette.amber
+        let highlightBackground = isHighRisk
+            ? PulsePalette.coral.opacity(0.20)
+            : PulsePalette.amber.opacity(0.18)
 
-        let highlightForeground = brief.riskLevel == .high ? PulsePalette.coral : PulsePalette.amber
-        let highlightBackground = brief.riskLevel == .high
-            ? PulsePalette.coral.opacity(0.18)
-            : PulsePalette.amber.opacity(0.16)
-
-        for rawSnippet in brief.riskHighlights {
-            let snippet = rawSnippet.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !snippet.isEmpty else { continue }
-            var searchStart = attributed.startIndex
-            while searchStart < attributed.endIndex,
-                  let range = attributed[searchStart..<attributed.endIndex].range(of: snippet) {
-                attributed[range].foregroundColor = highlightForeground
-                attributed[range].backgroundColor = highlightBackground
-                searchStart = range.upperBound
+        for nsRange in highlightRanges {
+            guard let stringRange = Range(nsRange, in: command),
+                  let attrRange = Range(stringRange, in: attributed) else {
+                continue
             }
+            attributed[attrRange].font = .system(size: 11, weight: .semibold, design: .monospaced)
+            attributed[attrRange].foregroundColor = highlightForeground
+            attributed[attrRange].backgroundColor = highlightBackground
         }
         return attributed
+    }
+
+    private static func attributedExcerptSegment(
+        _ segment: ApprovalCommandExcerptSegment,
+        isHighRisk: Bool
+    ) -> AttributedString {
+        var result = AttributedString()
+        if segment.hasLeadingEllipsis {
+            var prefix = AttributedString("… ")
+            prefix.font = .system(size: 11, weight: .regular, design: .monospaced)
+            prefix.foregroundColor = Color.white.opacity(0.40)
+            result.append(prefix)
+        }
+        result.append(
+            attributedCommand(
+                segment.text,
+                highlightRanges: segment.highlightRanges,
+                isHighRisk: isHighRisk
+            )
+        )
+        if segment.hasTrailingEllipsis {
+            var suffix = AttributedString(" …")
+            suffix.font = .system(size: 11, weight: .regular, design: .monospaced)
+            suffix.foregroundColor = Color.white.opacity(0.40)
+            result.append(suffix)
+        }
+        return result
+    }
+
+    static func highlightedCommandAttributedString(
+        _ command: String,
+        brief: ApprovalDecisionBrief?
+    ) -> AttributedString {
+        let ranges = ApprovalCommandExcerptBuilder.literalSnippetRanges(
+            in: command,
+            snippets: brief?.riskHighlights ?? []
+        )
+        return attributedCommand(
+            command,
+            highlightRanges: ranges,
+            isHighRisk: brief?.riskLevel == .high
+        )
     }
 
     private func shortcutBadge(for action: VigilHotKeyAction) -> String? {
@@ -1203,7 +1306,7 @@ private struct InteractionCardBody: View {
             VStack(alignment: .leading, spacing: 9) {
                 HStack(alignment: .top, spacing: 6) {
                     Text(cleanText(item.question) ?? "请选择一个选项")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(NotchTypography.cardTitle)
                         .lineSpacing(2)
                         .foregroundStyle(PulsePalette.primaryText)
                         .lineLimit(nil)
@@ -1218,7 +1321,7 @@ private struct InteractionCardBody: View {
 
                 if item.isMultiSelect {
                     Text(multiSelectionSummary(questionIndex: index))
-                        .font(.system(size: 9.5, weight: .medium))
+                        .font(NotchTypography.rowSecondary)
                         .foregroundStyle(PulsePalette.secondaryText)
                 }
 
@@ -1230,7 +1333,7 @@ private struct InteractionCardBody: View {
     private func selectionKindPill(isMultiSelect: Bool) -> some View {
         let tint = isMultiSelect ? PulsePalette.emerald : PulsePalette.sky
         return Text(isMultiSelect ? "多选" : "单选")
-            .font(.system(size: 9, weight: .semibold))
+            .font(NotchTypography.microBadge)
             .foregroundStyle(tint)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
@@ -1247,7 +1350,8 @@ private struct InteractionCardBody: View {
 
     private var noQuestionFallback: some View {
         Text("这条请求没有可展示的选项，点击右上角「去原窗口」处理。")
-            .font(.system(size: 10.5))
+            .font(NotchTypography.rowSecondaryRegular)
+            .lineSpacing(2)
             .foregroundStyle(PulsePalette.secondaryText)
             .fixedSize(horizontal: false, vertical: true)
     }
@@ -1295,7 +1399,7 @@ private struct InteractionCardBody: View {
                     .padding(.top, 2)
 
                 Text(split.text)
-                    .font(.system(size: 11, weight: selected ? .medium : .regular))
+                    .font(selected ? NotchTypography.rowPrimary : NotchTypography.rowPrimaryRegular)
                     .lineSpacing(2.5)
                     .foregroundStyle(selected ? PulsePalette.primaryText : PulsePalette.bodyText)
                     .lineLimit(nil)
@@ -1305,7 +1409,7 @@ private struct InteractionCardBody: View {
 
                 if split.isRecommended {
                     Text("推荐")
-                        .font(.system(size: 8.5, weight: .semibold))
+                        .font(NotchTypography.microBadge)
                         .foregroundStyle(PulsePalette.secondaryText)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 2)
@@ -1377,7 +1481,7 @@ private struct InteractionCardBody: View {
         return HStack(spacing: 8) {
             TextField("补充说明（可选）…", text: customTextBinding(questionIndex))
                 .textFieldStyle(.plain)
-                .font(.system(size: 10.5))
+                .font(NotchTypography.rowSecondaryRegular)
                 .foregroundStyle(PulsePalette.primaryText)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 5.5)
@@ -1395,7 +1499,7 @@ private struct InteractionCardBody: View {
                 skipCurrent()
             } label: {
                 Text("跳过")
-                    .font(.system(size: 10.5, weight: .medium))
+                    .font(NotchTypography.rowSecondary)
                     .foregroundStyle(PulsePalette.secondaryText)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 5)
@@ -1454,9 +1558,9 @@ private struct InteractionCardBody: View {
         } label: {
             HStack(spacing: 3) {
                 Image(systemName: "slider.horizontal.3")
-                    .font(.system(size: 8.5, weight: .medium))
+                    .font(.system(size: 9, weight: .medium))
                 Text("规则")
-                    .font(.system(size: 9.5, weight: .medium))
+                    .font(NotchTypography.rowSecondary)
                     .lineLimit(1)
             }
             .foregroundStyle(PulsePalette.secondaryText.opacity(0.86))
@@ -1474,7 +1578,7 @@ private struct InteractionCardBody: View {
             .fixedSize()
         }
         .buttonStyle(.plain)
-        .help("打开 Vigil「规则与审计」")
+        .help("打开 Vigil「审批与门禁」")
     }
 
     /// 一键退让：把这条请求交回原窗口处理，并立即直达对应终端或宿主应用窗口。
@@ -1483,7 +1587,7 @@ private struct InteractionCardBody: View {
             openHostPanel()
         } label: {
             Text("去原窗口")
-                .font(.system(size: 9.5, weight: .medium))
+                .font(NotchTypography.rowSecondary)
                 .lineLimit(1)
                 .foregroundStyle(PulsePalette.secondaryText)
                 .padding(.horizontal, 7)
@@ -1680,12 +1784,12 @@ struct InteractionActionButton: View {
         Button(action: action) {
             HStack(spacing: 5) {
                 Text(title)
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(NotchTypography.rowSecondaryStrong)
                     .lineLimit(1)
 
                 if let shortcutBadge, !shortcutBadge.isEmpty {
                     Text(shortcutBadge)
-                        .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                        .font(NotchTypography.microBadgeMono)
                         .foregroundStyle(badgeForeground)
                         .padding(.horizontal, 4)
                         .padding(.vertical, 1)
@@ -1764,7 +1868,7 @@ private struct InteractionCountdownText: View {
         TimelineView(.animation(minimumInterval: 1.0, paused: effectivelyPaused)) { context in
             let remaining = Self.remainingSeconds(expiresAtMs: expiresAtMs, now: context.date)
             Text(remaining > 0 ? "\(remaining)s" : "已超时")
-                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                .font(NotchTypography.rowSecondaryMono)
                 .monospacedDigit()
                 .foregroundStyle(remaining <= 10 ? PulsePalette.coral : PulsePalette.secondaryText)
                 .lineLimit(1)
@@ -1775,5 +1879,439 @@ private struct InteractionCountdownText: View {
     private static func remainingSeconds(expiresAtMs: Double, now: Date) -> Int {
         let remainingMs = expiresAtMs - now.timeIntervalSince1970 * 1000
         return max(0, Int((remainingMs / 1000).rounded(.up)))
+    }
+}
+
+// MARK: - Focused Command Excerpt Builder
+
+struct ApprovalCommandExcerptSegment: Equatable, Sendable {
+    let text: String
+    let hasLeadingEllipsis: Bool
+    let hasTrailingEllipsis: Bool
+    let startLine: Int
+    /// 相对 `text` 的 UTF-16 高亮范围。
+    let highlightRanges: [NSRange]
+}
+
+struct ApprovalCommandExcerpt: Equatable, Sendable {
+    let segments: [ApprovalCommandExcerptSegment]
+    /// 展开查看完整命令时使用的 UTF-16 高亮范围。
+    let fullHighlightRanges: [NSRange]
+    let isExcerpted: Bool
+    let totalLineCount: Int
+    let totalMatchCount: Int
+    let hasHiddenMatches: Bool
+}
+
+enum ApprovalCommandExcerptBuilder {
+    private static let reasonRuleIdRegex = try? NSRegularExpression(
+        pattern: #"【(?:仓库|全局|项目)(?:门禁|红线拦截)\s*·\s*([^】]+)】"#,
+        options: []
+    )
+
+    private static let headlessGitPatterns: [NSRegularExpression] = [
+        #"\bgit(?:\s+-[^\n;&|]*)?\s+(?:push|commit)\b[^\n;&|]*"#,
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: []) }
+
+    private static let builtInDangerousPatterns: [NSRegularExpression] = [
+        #"\brm\s+(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\b[^\n;&|]*"#,
+        #"\bsudo\s+[^\n;&|]*"#,
+        #"\bchmod\s+(?:-[A-Za-z-]+\s+)*(?:0?777)\b[^\n;&|]*"#,
+        #"\bchown\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*R\b[^\n;&|]*"#,
+        #"\bgit\s+push\b[^\n;&|]*?(?:--force(?:-with-lease|-if-includes)?\b|(?:^|\s)-[a-zA-Z]*f[a-zA-Z]*\b)[^\n;&|]*"#,
+        #"\bgit\s+reset\b[^\n;&|]*--hard\b[^\n;&|]*"#,
+        #"\bmkfs(?:\.[A-Za-z0-9]+)?\b[^\n;&|]*"#,
+        #"\bdd\s+[^\n;&|]*\bif=[^\n;&|]*"#,
+        #"\bkill\s+(?:-\S+\s+)*-9\b[^\n;&|]*"#,
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: []) }
+
+    static func build(
+        command: String,
+        request: InteractionRequest,
+        persistedRules: [PersistedCommandGuardSummary],
+        brief: ApprovalDecisionBrief?,
+        beforeContext: Int = 24,
+        afterContext: Int = 32,
+        maxSegments: Int = 3
+    ) -> ApprovalCommandExcerpt {
+        let ns = command as NSString
+        let totalLineCount = max(
+            1,
+            command.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count
+        )
+        let matches = resolveTriggerRanges(
+            in: command,
+            request: request,
+            persistedRules: persistedRules,
+            brief: brief
+        )
+        let fullSegment = ApprovalCommandExcerptSegment(
+            text: command,
+            hasLeadingEllipsis: false,
+            hasTrailingEllipsis: false,
+            startLine: 1,
+            highlightRanges: matches
+        )
+
+        guard !matches.isEmpty, ns.length > 100 || totalLineCount > 2 else {
+            return ApprovalCommandExcerpt(
+                segments: [fullSegment],
+                fullHighlightRanges: matches,
+                isExcerpted: false,
+                totalLineCount: totalLineCount,
+                totalMatchCount: matches.count,
+                hasHiddenMatches: false
+            )
+        }
+
+        // 将距离较近的命中点归并为同一连续上下文窗口，避免重复片段。
+        let mergeGap = beforeContext + afterContext + 16
+        var clusters: [(start: Int, end: Int, hits: [NSRange])] = []
+        for hit in matches {
+            let hitEnd = hit.location + hit.length
+            if let last = clusters.last, hit.location <= last.end + mergeGap {
+                clusters[clusters.count - 1].end = max(last.end, hitEnd)
+                clusters[clusters.count - 1].hits.append(hit)
+            } else {
+                clusters.append((start: hit.location, end: hitEnd, hits: [hit]))
+            }
+        }
+
+        let visibleClusters = Array(clusters.prefix(max(1, maxSegments)))
+        var builtSegments: [ApprovalCommandExcerptSegment] = []
+        var totalExcerptLength = 0
+
+        for cluster in visibleClusters {
+            let rawStart = max(0, cluster.start - beforeContext)
+            let rawEnd = min(ns.length, cluster.end + afterContext)
+            let snappedStart = snapWindowStart(in: ns, candidate: rawStart, limit: cluster.start)
+            let snappedEnd = snapWindowEnd(in: ns, candidate: rawEnd, limit: cluster.end)
+            guard snappedEnd > snappedStart else { continue }
+
+            let collapsed = collapseNewlinesAndRemap(
+                in: ns,
+                window: NSRange(location: snappedStart, length: snappedEnd - snappedStart),
+                absoluteHits: cluster.hits
+            )
+            let trimmed = trimEdgeSpacesAndRemap(collapsed.text, highlights: collapsed.highlights)
+            guard !trimmed.text.isEmpty else { continue }
+
+            totalExcerptLength += (trimmed.text as NSString).length
+            builtSegments.append(
+                ApprovalCommandExcerptSegment(
+                    text: trimmed.text,
+                    hasLeadingEllipsis: snappedStart > 0,
+                    hasTrailingEllipsis: snappedEnd < ns.length,
+                    startLine: lineNumber(atUTF16Offset: cluster.start, in: ns),
+                    highlightRanges: trimmed.highlights
+                )
+            )
+        }
+
+        let actuallySavesContent =
+            !builtSegments.isEmpty
+            && (totalExcerptLength + 18 < ns.length
+                || totalLineCount > 2
+                || builtSegments.contains { $0.hasLeadingEllipsis || $0.hasTrailingEllipsis })
+
+        guard actuallySavesContent else {
+            return ApprovalCommandExcerpt(
+                segments: [fullSegment],
+                fullHighlightRanges: matches,
+                isExcerpted: false,
+                totalLineCount: totalLineCount,
+                totalMatchCount: matches.count,
+                hasHiddenMatches: false
+            )
+        }
+
+        return ApprovalCommandExcerpt(
+            segments: builtSegments,
+            fullHighlightRanges: matches,
+            isExcerpted: true,
+            totalLineCount: totalLineCount,
+            totalMatchCount: matches.count,
+            hasHiddenMatches: clusters.count > visibleClusters.count
+        )
+    }
+
+    static func footerSummary(for excerpt: ApprovalCommandExcerpt, isExpanded: Bool) -> String? {
+        guard excerpt.isExcerpted else {
+            return excerpt.totalLineCount > 3 ? "共 \(excerpt.totalLineCount) 行" : nil
+        }
+        let lineSuffix = excerpt.totalLineCount > 1 ? " · 共 \(excerpt.totalLineCount) 行" : ""
+        if isExpanded {
+            return excerpt.totalMatchCount > 1
+                ? "已展开全部（高亮 \(excerpt.totalMatchCount) 处命中）\(lineSuffix)"
+                : "已展开完整命令\(lineSuffix)"
+        }
+        if excerpt.hasHiddenMatches {
+            return "共 \(excerpt.totalMatchCount) 处命中（仅显示前 \(excerpt.segments.count) 处）\(lineSuffix)"
+        }
+        if excerpt.segments.count == 1, let only = excerpt.segments.first {
+            if excerpt.totalLineCount > 1 {
+                return "命中第 \(only.startLine) 行\(lineSuffix)"
+            }
+            return "仅显示命中片段"
+        }
+        if excerpt.totalLineCount > 1 {
+            let lineTags = excerpt.segments.map { "L\($0.startLine)" }.joined(separator: "、")
+            return "命中 \(excerpt.segments.count) 处（\(lineTags)）\(lineSuffix)"
+        }
+        return "命中 \(excerpt.segments.count) 处片段"
+    }
+
+    static func literalSnippetRanges(in command: String, snippets: [String]) -> [NSRange] {
+        let ns = command as NSString
+        guard ns.length > 0, !snippets.isEmpty else { return [] }
+        var found: [NSRange] = []
+        for raw in snippets {
+            let snippet = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !snippet.isEmpty else { continue }
+            var location = 0
+            while location < ns.length {
+                let searchRange = NSRange(location: location, length: ns.length - location)
+                let match = ns.range(of: snippet, options: [], range: searchRange)
+                if match.location == NSNotFound || match.length == 0 {
+                    break
+                }
+                found.append(match)
+                location = match.location + match.length
+            }
+        }
+        return mergeSortedRanges(found)
+    }
+
+    private static func resolveTriggerRanges(
+        in command: String,
+        request: InteractionRequest,
+        persistedRules: [PersistedCommandGuardSummary],
+        brief: ApprovalDecisionBrief?
+    ) -> [NSRange] {
+        let ns = command as NSString
+        guard ns.length > 0 else { return [] }
+
+        // 1) 优先按命中的显式策略规则正则精准定位
+        let candidateIds = extractRuleIds(from: request)
+        for ruleId in candidateIds {
+            if let rule = persistedRules.first(where: { $0.id == ruleId }),
+               let regex = try? NSRegularExpression(pattern: rule.pattern, options: []) {
+                let ranges = regexMatchRanges(regex, in: ns)
+                if !ranges.isEmpty {
+                    return ranges
+                }
+            }
+        }
+
+        // 2) 内置高危门禁 / 无窗防乱推护栏（含旧版 Pi 扩展文案「高危终端命令确认」）
+        let label = request.policyRuleLabel ?? ""
+        let reason = request.reason ?? ""
+        let isHeadlessGit = label.contains("无窗")
+            || reason.contains("无窗")
+            || reason.contains("防乱推")
+            || reason.contains("防乱提交")
+        if isHeadlessGit {
+            let ranges = headlessGitPatterns.flatMap { regexMatchRanges($0, in: ns, trimTrailingWhitespace: true) }
+            if !ranges.isEmpty {
+                return mergeSortedRanges(ranges)
+            }
+        }
+
+        let isBuiltInDangerous = label == "内置高危命令门禁"
+            || reason.contains("高危拦截")
+            || reason.contains("高危终端")
+            || request.origin == .vigilPolicyHook
+            || request.presentationMode == .policyGate
+        if isBuiltInDangerous {
+            let ranges = builtInDangerousPatterns.flatMap {
+                regexMatchRanges($0, in: ns, trimTrailingWhitespace: true)
+            }
+            if !ranges.isEmpty {
+                return mergeSortedRanges(ranges)
+            }
+        }
+
+        // 3) 兜底复用 LocalApprovalBriefAnalyzer / 服务端 brief 的风险高亮片段
+        return literalSnippetRanges(in: command, snippets: brief?.riskHighlights ?? [])
+    }
+
+    private static func extractRuleIds(from request: InteractionRequest) -> [String] {
+        var ids: [String] = []
+        if let label = request.policyRuleLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !label.isEmpty {
+            ids.append(label)
+        }
+        if let reason = request.reason, let regex = reasonRuleIdRegex {
+            let nsReason = reason as NSString
+            let full = NSRange(location: 0, length: nsReason.length)
+            if let match = regex.firstMatch(in: reason, options: [], range: full),
+               match.numberOfRanges > 1 {
+                let capture = nsReason.substring(with: match.range(at: 1))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !capture.isEmpty, !ids.contains(capture) {
+                    ids.append(capture)
+                }
+            }
+        }
+        return ids
+    }
+
+    private static func regexMatchRanges(
+        _ regex: NSRegularExpression,
+        in ns: NSString,
+        trimTrailingWhitespace: Bool = false
+    ) -> [NSRange] {
+        let full = NSRange(location: 0, length: ns.length)
+        var found: [NSRange] = []
+        for match in regex.matches(in: ns as String, options: [], range: full) {
+            var r = match.range
+            if trimTrailingWhitespace {
+                while r.length > 0 {
+                    let ch = ns.character(at: r.location + r.length - 1)
+                    if ch == 0x20 || ch == 0x09 || ch == 0x0D || ch == 0x0A {
+                        r.length -= 1
+                    } else {
+                        break
+                    }
+                }
+            }
+            if r.length > 0 {
+                found.append(r)
+            }
+        }
+        return mergeSortedRanges(found)
+    }
+
+    private static func mergeSortedRanges(_ ranges: [NSRange]) -> [NSRange] {
+        let sorted = ranges
+            .filter { $0.length > 0 }
+            .sorted {
+                if $0.location != $1.location { return $0.location < $1.location }
+                return $0.length > $1.length
+            }
+        var merged: [NSRange] = []
+        for r in sorted {
+            if let last = merged.last, r.location <= last.location + last.length {
+                let newEnd = max(last.location + last.length, r.location + r.length)
+                merged[merged.count - 1] = NSRange(location: last.location, length: newEnd - last.location)
+            } else {
+                merged.append(r)
+            }
+        }
+        return merged
+    }
+
+    private static func snapWindowStart(in ns: NSString, candidate: Int, limit: Int) -> Int {
+        guard candidate > 0, candidate < ns.length else { return candidate }
+        var pos = ns.rangeOfComposedCharacterSequence(at: candidate).location
+        let maxShift = min(limit, pos + 8)
+        while pos < maxShift {
+            let prev = ns.character(at: pos - 1)
+            if isBoundaryUnit(prev) {
+                return pos
+            }
+            let seq = ns.rangeOfComposedCharacterSequence(at: pos)
+            if seq.location + seq.length > maxShift { break }
+            pos = seq.location + seq.length
+        }
+        return ns.rangeOfComposedCharacterSequence(at: candidate).location
+    }
+
+    private static func snapWindowEnd(in ns: NSString, candidate: Int, limit: Int) -> Int {
+        guard candidate > 0, candidate < ns.length else { return candidate }
+        let seq = ns.rangeOfComposedCharacterSequence(at: candidate - 1)
+        var pos = min(ns.length, seq.location + seq.length)
+        let minShift = max(limit, pos - 8)
+        while pos > minShift {
+            let unit = ns.character(at: pos - 1)
+            if isBoundaryUnit(unit) {
+                return pos - 1
+            }
+            let prevSeq = ns.rangeOfComposedCharacterSequence(at: pos - 1)
+            if prevSeq.location < minShift { break }
+            pos = prevSeq.location
+        }
+        return min(ns.length, seq.location + seq.length)
+    }
+
+    private static func isBoundaryUnit(_ unit: unichar) -> Bool {
+        unit == 0x20 || unit == 0x09 || unit == 0x0A || unit == 0x0D || unit == 0x3B || unit == 0x7C
+    }
+
+    private static func collapseNewlinesAndRemap(
+        in ns: NSString,
+        window: NSRange,
+        absoluteHits: [NSRange]
+    ) -> (text: String, highlights: [NSRange]) {
+        var outUnits: [unichar] = []
+        outUnits.reserveCapacity(window.length)
+        var mapOldToNew = [Int](repeating: 0, count: window.length + 1)
+        var inNewlineRun = false
+
+        for offset in 0..<window.length {
+            mapOldToNew[offset] = outUnits.count
+            let unit = ns.character(at: window.location + offset)
+            if unit == 0x0A || unit == 0x0D {
+                if !inNewlineRun {
+                    if outUnits.last != 0x20 {
+                        outUnits.append(0x20)
+                    }
+                    inNewlineRun = true
+                }
+            } else if inNewlineRun && (unit == 0x20 || unit == 0x09) {
+                continue
+            } else {
+                inNewlineRun = false
+                outUnits.append(unit)
+            }
+        }
+        mapOldToNew[window.length] = outUnits.count
+
+        let text = String(utf16CodeUnits: outUnits, count: outUnits.count)
+        var remapped: [NSRange] = []
+        for hit in absoluteHits {
+            let relStart = max(0, hit.location - window.location)
+            let relEnd = min(window.length, hit.location + hit.length - window.location)
+            guard relEnd > relStart else { continue }
+            let newStart = mapOldToNew[relStart]
+            let newEnd = mapOldToNew[relEnd]
+            if newEnd > newStart {
+                remapped.append(NSRange(location: newStart, length: newEnd - newStart))
+            }
+        }
+        return (text, mergeSortedRanges(remapped))
+    }
+
+    private static func trimEdgeSpacesAndRemap(
+        _ text: String,
+        highlights: [NSRange]
+    ) -> (text: String, highlights: [NSRange]) {
+        let ns = text as NSString
+        var start = 0
+        var end = ns.length
+        while start < end, ns.character(at: start) == 0x20 || ns.character(at: start) == 0x09 {
+            start += 1
+        }
+        while end > start, ns.character(at: end - 1) == 0x20 || ns.character(at: end - 1) == 0x09 {
+            end -= 1
+        }
+        guard end > start else { return ("", []) }
+        let sliced = ns.substring(with: NSRange(location: start, length: end - start))
+        let newLen = end - start
+        let shifted: [NSRange] = highlights.compactMap { r in
+            let s = max(0, r.location - start)
+            let e = min(newLen, r.location + r.length - start)
+            return e > s ? NSRange(location: s, length: e - s) : nil
+        }
+        return (sliced, shifted)
+    }
+
+    private static func lineNumber(atUTF16Offset offset: Int, in ns: NSString) -> Int {
+        let clamped = min(max(0, offset), ns.length)
+        var line = 1
+        for i in 0..<clamped where ns.character(at: i) == 0x0A {
+            line += 1
+        }
+        return line
     }
 }

@@ -795,4 +795,111 @@ final class SessionHygieneTests: XCTestCase {
             "14.15M tok · ~$12.10"
         )
     }
+
+    func testBuildCleanRolloverHandoffEmitsSessionContextAndArtifactDirectory() throws {
+        let home = try makeTempDir(prefix: "vigil-clean-rollover-home")
+        let agyId = "agy-rollover-9"
+        let brainDir = home.appendingPathComponent(".gemini/antigravity/brain/\(agyId)", isDirectory: true)
+        let transcript = brainDir.appendingPathComponent(".system_generated/logs/transcript.jsonl")
+        try FileManager.default.createDirectory(
+            at: transcript.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try Data("{}\n".utf8).write(to: transcript)
+
+        let cwd = "/Users/dev/work/agentBuild"
+        let workspace = WorkspaceSummary(
+            id: "ws-agy",
+            projectName: "Vigil",
+            cwd: cwd,
+            agentTypes: ["antigravity"],
+            primarySessionId: agyId,
+            isBusy: false,
+            activeWorkerCount: 0,
+            totalSessionCount: 1,
+            health: .healthy,
+            lastActivityAt: 1_759_260_045_000,
+            headline: "净身换窗测试",
+            waves: []
+        )
+        let hygiene = SessionHygieneReport(
+            sessionId: agyId,
+            level: "rollover_recommended",
+            headline: "建议趁现在切换新会话",
+            summary: "上下文体积偏大",
+            compactionCount: 2,
+            sessionAgeHours: 1.5,
+            turnCount: 10,
+            inspectPath: brainDir.path
+        )
+        let wave = WorkWave(
+            id: "wave-agy-rollover",
+            mode: .singleTurn,
+            title: "完成路径注入",
+            summary: "已验证",
+            decisionNote: nil,
+            userPrompt: "补齐净身交接会话路径",
+            agentTypes: ["antigravity"],
+            orchestratorAgentType: nil,
+            startedAt: 1_759_260_000_000,
+            endedAt: 1_759_260_045_000,
+            isRunning: false,
+            runningWorkerCount: 0,
+            totalWorkerCount: 1,
+            health: .healthy,
+            evidenceLevel: .verifiedPass,
+            actionCount: 6,
+            mutationCount: 1,
+            verifyPassCount: 1,
+            verifyFailCount: 0,
+            touchedFiles: ["macos/Sources/AgentPulseNotch/State/DeliveryHandoffEngine.swift"],
+            inspectedFiles: [],
+            primarySessionId: agyId,
+            primaryTurnId: "t1",
+            turnNumber: 1,
+            dominantPhase: .verifying,
+            microSteps: [],
+            cacheHit: nil,
+            workers: [],
+            steeringGuidance: nil,
+            timeline: nil,
+            codeChanges: nil,
+            subagents: nil,
+            currentStepStartedAt: nil,
+            currentStepLabel: nil,
+            activeAlertBanner: nil,
+            liveProgressNote: nil,
+            planSteps: nil,
+            deliveryReceipt: nil,
+            activeGuardrail: nil,
+            fileConflicts: nil,
+            handoffSummary: nil,
+            policyViolations: nil,
+            historicalTrap: nil,
+            stopAttribution: nil,
+            multicaIssue: nil,
+            hasAiNarrative: false,
+            liveTelemetry: nil,
+            sessionHygiene: hygiene
+        )
+
+        let handoff = CrossAgentHandoffBuilder.buildCleanRolloverHandoff(
+            wave: wave,
+            workspace: workspace,
+            hygiene: hygiene,
+            sessions: [],
+            probeDisk: true,
+            homeDirectory: home.path,
+            environment: [:]
+        )
+
+        XCTAssertTrue(handoff.contains("## 来源会话与路径"))
+        XCTAssertTrue(handoff.contains("- **来源会话**：Antigravity · Session ID `\(agyId)`"))
+        XCTAssertTrue(handoff.contains("- **会话路径**：`\(transcript.standardizedFileURL.path)`"))
+        XCTAssertTrue(handoff.contains("- **会话产物目录**：`\(brainDir.standardizedFileURL.path)`"))
+        XCTAssertTrue(handoff.contains("- **原项目目录**：`\(cwd)`"))
+        let sourceRange = try XCTUnwrap(handoff.range(of: "## 来源会话与路径"))
+        let reasonRange = try XCTUnwrap(handoff.range(of: "## 换窗原因（已体检）"))
+        XCTAssertLessThan(sourceRange.lowerBound, reasonRange.lowerBound)
+    }
 }

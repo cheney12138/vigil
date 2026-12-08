@@ -18,6 +18,7 @@ import SwiftUI
 
 struct ManagedArtifactsView: View {
     let store: PulseStore
+    var showPageHeader: Bool = true
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var expandedItemIds: Set<String> = []
@@ -33,10 +34,12 @@ struct ManagedArtifactsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            SettingsPageHeader(
-                title: "托管与卸载",
-                subtitle: "实时盘点 Vigil 写入本机的全部 Hook、效率策略、规范手册、脚本工具流与物理拦截。所有注入均明文可见、可单条撤回，也支持一键无痕卸载。"
-            )
+            if showPageHeader {
+                SettingsPageHeader(
+                    title: "托管与卸载",
+                    subtitle: "实时盘点 Vigil 写入本机的全部 Hook、效率策略、规范手册、脚本工具流与物理拦截。所有注入均明文可见、可单条撤回，也支持一键无痕卸载。"
+                )
+            }
 
             overviewSection
 
@@ -67,24 +70,24 @@ struct ManagedArtifactsView: View {
                             ProgressView()
                                 .controlSize(.small)
                             Text("正在扫描本机 Vigil 托管与外部注入状态…")
-                                .font(.system(size: 13, weight: .medium))
+                                .font(VigilSettingsTypography.rowTitle)
                                 .foregroundStyle(VigilSettingsTheme.rowTitle)
                         }
                     } else if !store.isConnected {
                         Text("尚未连接守护进程")
-                            .font(.system(size: 13, weight: .medium))
+                            .font(VigilSettingsTypography.rowTitle)
                             .foregroundStyle(VigilSettingsTheme.rowTitle)
                         Text("连接 Vigil Daemon 后将自动盘点本机全部外部注入、规范手册与物理拦截规则。")
-                            .font(.system(size: 12, weight: .regular))
+                            .font(VigilSettingsTypography.body)
                             .foregroundStyle(VigilSettingsTheme.rowDescription)
                             .lineSpacing(2)
                             .fixedSize(horizontal: false, vertical: true)
                     } else {
                         Text("等待扫描托管清单")
-                            .font(.system(size: 13, weight: .medium))
+                            .font(VigilSettingsTypography.rowTitle)
                             .foregroundStyle(VigilSettingsTheme.rowTitle)
                         Text("点击右侧「重新扫描」，实时盘点本机全部 Hook、效率策略与规范手册。")
-                            .font(.system(size: 12, weight: .regular))
+                            .font(VigilSettingsTypography.body)
                             .foregroundStyle(VigilSettingsTheme.rowDescription)
                             .lineSpacing(2)
                             .fixedSize(horizontal: false, vertical: true)
@@ -112,14 +115,14 @@ struct ManagedArtifactsView: View {
                 HStack(alignment: .center, spacing: 14) {
                     HStack(alignment: .top, spacing: 10) {
                         Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(VigilSettingsTypography.rowTitleStrong)
                             .foregroundStyle(PulsePalette.amber)
                             .frame(width: 18, alignment: .center)
                             .padding(.top, 2)
 
                         Text("检测到旧版围栏或直接写在 AGENTS.md 中的历史沉淀，可一键自动迁回 ~/.vigil/handbook/ 并清理原文件（保留手写内容且自动备份）")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(PulsePalette.warn.opacity(0.95))
+                            .font(VigilSettingsTypography.body)
+                            .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
                             .lineSpacing(2.5)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -150,10 +153,10 @@ struct ManagedArtifactsView: View {
                             ? "exclamationmark.triangle"
                             : "checkmark.circle.fill"
                     )
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(VigilSettingsTypography.controlStrong)
 
                     Text(feedback)
-                        .font(.system(size: 12, weight: .medium))
+                        .font(VigilSettingsTypography.control)
                         .fixedSize(horizontal: false, vertical: true)
 
                     Spacer(minLength: 0)
@@ -185,17 +188,18 @@ struct ManagedArtifactsView: View {
                     .frame(width: 6.5, height: 6.5)
 
                 Text("已生效 \(summary.activeCount) 项")
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(VigilSettingsTypography.rowTitleStrong)
+                    .monospacedDigit()
                     .foregroundStyle(VigilSettingsTheme.rowTitle)
                     .lineLimit(1)
 
                 if effectiveCount > 0 {
                     Text("·")
-                        .font(.system(size: 12, weight: .regular))
+                        .font(VigilSettingsTypography.body)
                         .foregroundStyle(VigilSettingsTheme.rowDescription)
 
                     Text("已验证有效 \(effectiveCount)")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(VigilSettingsTypography.controlStrong)
                         .monospacedDigit()
                         .foregroundStyle(PulsePalette.emerald)
                         .lineLimit(1)
@@ -203,11 +207,11 @@ struct ManagedArtifactsView: View {
 
                 if attentionCount > 0 {
                     Text("·")
-                        .font(.system(size: 12, weight: .regular))
+                        .font(VigilSettingsTypography.body)
                         .foregroundStyle(VigilSettingsTheme.rowDescription)
 
                     Text("待优化 \(attentionCount)")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(VigilSettingsTypography.controlStrong)
                         .monospacedDigit()
                         .foregroundStyle(PulsePalette.amber)
                         .lineLimit(1)
@@ -216,7 +220,8 @@ struct ManagedArtifactsView: View {
             }
 
             Text("首轮常驻 ~\(summary.totalEstimatedTokens) tok（仅含 L0 效率策略与手册索引）\(scanSuffix)")
-                .font(.system(size: 11.5, weight: .regular))
+                .font(VigilSettingsTypography.caption)
+                .monospacedDigit()
                 .foregroundStyle(VigilSettingsTheme.rowDescription)
                 .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -311,16 +316,16 @@ struct ManagedArtifactsView: View {
         VigilSettingsSection("托管清单") {
             HStack(alignment: .center, spacing: 12) {
                 Image(systemName: "checkmark.shield.fill")
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(VigilSettingsTypography.cardTitle)
                     .foregroundStyle(PulsePalette.emerald)
                     .frame(width: 22, alignment: .center)
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text("当前无任何外部注入（零残留状态）")
-                        .font(.system(size: 13.5, weight: .semibold))
+                        .font(VigilSettingsTypography.rowTitleStrong)
                         .foregroundStyle(PulsePalette.emerald)
                     Text("Vigil 未向任何 Agent 配置文件、规范手册、脚本目录或后台服务写入外部托管项。")
-                        .font(.system(size: 12, weight: .regular))
+                        .font(VigilSettingsTypography.body)
                         .foregroundStyle(VigilSettingsTheme.rowDescription)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -346,7 +351,8 @@ struct ManagedArtifactsView: View {
             if let categoryForBatchClear, removableItems.count > 1 {
                 HStack(spacing: 10) {
                     Text("共 \(items.count) 项托管记录，其中 \(removableItems.count) 项可单条或整类撤回")
-                        .font(.system(size: 11.5, weight: .regular))
+                        .font(VigilSettingsTypography.caption)
+                        .monospacedDigit()
                         .foregroundStyle(VigilSettingsTheme.rowDescription)
 
                     Spacer(minLength: 0)
@@ -395,7 +401,7 @@ struct ManagedArtifactsView: View {
                         }
 
                         Text(item.title.isEmpty ? item.id : item.title)
-                            .font(.system(size: 13.5, weight: .semibold))
+                            .font(VigilSettingsTypography.rowTitleStrong)
                             .foregroundStyle(VigilSettingsTheme.rowTitle)
                             .fixedSize(horizontal: false, vertical: true)
 
@@ -404,7 +410,7 @@ struct ManagedArtifactsView: View {
 
                     if !item.description.isEmpty {
                         Text(item.description)
-                            .font(.system(size: 12, weight: .regular))
+                            .font(VigilSettingsTypography.body)
                             .foregroundStyle(VigilSettingsTheme.rowDescription)
                             .lineSpacing(2)
                             .fixedSize(horizontal: false, vertical: true)
@@ -414,57 +420,51 @@ struct ManagedArtifactsView: View {
                         effectivenessBar(eff)
                     }
 
-                    HStack(alignment: .center, spacing: 6) {
-                        if let metaPrefix {
-                            Text(metaPrefix)
-                                .font(.system(size: 11, weight: .regular))
-                                .foregroundStyle(VigilSettingsTheme.rowDescription)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                                .layoutPriority(0.4)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(alignment: .center, spacing: 8) {
+                            if let metaPrefix {
+                                Text(metaPrefix)
+                                    .font(VigilSettingsTypography.caption)
+                                    .foregroundStyle(VigilSettingsTheme.rowDescription)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+
+                            if let tok = item.estimatedTokens, tok > 0 {
+                                Text("~\(tok) tok")
+                                    .font(VigilSettingsTypography.codeMedium)
+                                    .monospacedDigit()
+                                    .foregroundStyle(PulsePalette.warn)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+
+                            if let lines = item.lineCount, lines > 0 {
+                                Text("\(lines) 行")
+                                    .font(VigilSettingsTypography.code)
+                                    .monospacedDigit()
+                                    .foregroundStyle(VigilSettingsTheme.metaText)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+
+                            if canPreview {
+                                VigilDisclosureLink(
+                                    title: isScriptFlow
+                                        ? (isExpanded ? "收起脚本" : "查看脚本")
+                                        : (isExpanded ? "收起原文" : "查看原文"),
+                                    isExpanded: isExpanded
+                                ) {
+                                    togglePreview(item.id)
+                                }
+                            }
                         }
 
                         if !shownPath.isEmpty {
-                            if metaPrefix != nil {
-                                Text("·")
-                                    .font(.system(size: 11, weight: .regular))
-                                    .foregroundStyle(Color.white.opacity(0.36))
-                            }
-
                             Text(shownPath)
-                                .font(.system(size: 11, weight: .regular, design: .monospaced))
-                                .foregroundStyle(Color.white.opacity(0.56))
+                                .font(VigilSettingsTypography.code)
+                                .foregroundStyle(VigilSettingsTheme.metaText)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                                 .textSelection(.enabled)
-                        }
-
-                        if let tok = item.estimatedTokens, tok > 0 {
-                            Text("~\(tok) tok")
-                                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                                .foregroundStyle(PulsePalette.warn)
-                                .fixedSize(horizontal: true, vertical: false)
-                                .layoutPriority(1)
-                        }
-
-                        if let lines = item.lineCount, lines > 0 {
-                            Text("\(lines) 行")
-                                .font(.system(size: 11, weight: .regular, design: .monospaced))
-                                .foregroundStyle(Color.white.opacity(0.48))
-                                .fixedSize(horizontal: true, vertical: false)
-                                .layoutPriority(1)
-                        }
-
-                        if canPreview {
-                            ArtifactDisclosureLink(
-                                title: isScriptFlow
-                                    ? (isExpanded ? "收起脚本" : "查看脚本")
-                                    : (isExpanded ? "收起原文" : "查看原文"),
-                                isExpanded: isExpanded
-                            ) {
-                                togglePreview(item.id)
-                            }
-                            .layoutPriority(1)
                         }
                     }
                 }
@@ -483,7 +483,7 @@ struct ManagedArtifactsView: View {
                     .layoutPriority(1)
                 } else {
                     Text("只读托管")
-                        .font(.system(size: 11.5, weight: .regular))
+                        .font(VigilSettingsTypography.caption)
                         .foregroundStyle(VigilSettingsTheme.rowDescription)
                         .fixedSize(horizontal: true, vertical: false)
                         .layoutPriority(1)
@@ -494,17 +494,9 @@ struct ManagedArtifactsView: View {
                 artifactPreviewBlock(item, shownPath: shownPath)
             }
         }
-        .padding(.leading, item.category == .legacyRule ? 12 : 0)
-        .overlay(alignment: .leading) {
-            if item.category == .legacyRule {
-                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                    .fill(PulsePalette.amber.opacity(0.85))
-                    .frame(width: 2.5)
-                    .padding(.vertical, 2)
-            }
-        }
         .padding(.horizontal, 16)
         .padding(.vertical, 13)
+        .background(item.category == .legacyRule ? PulsePalette.amber.opacity(0.035) : Color.clear)
     }
 
     private func artifactPreviewBlock(_ item: ManagedArtifactItem, shownPath: String) -> some View {
@@ -513,12 +505,12 @@ struct ManagedArtifactsView: View {
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Text("目标位置")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.46))
+                    .font(VigilSettingsTypography.captionMedium)
+                    .foregroundStyle(VigilSettingsTheme.metaText)
 
                 Text(shownPath.isEmpty ? "未知路径" : shownPath)
-                    .font(.system(size: 11, weight: .regular, design: .monospaced))
-                    .foregroundStyle(Color.white.opacity(0.80))
+                    .font(VigilSettingsTypography.code)
+                    .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .textSelection(.enabled)
@@ -527,26 +519,23 @@ struct ManagedArtifactsView: View {
 
                 if let updatedAt = item.updatedAt, updatedAt > 0 {
                     Text("更新于 \(formattedTime(updatedAt))")
-                        .font(.system(size: 10.5, weight: .regular, design: .monospaced))
-                        .foregroundStyle(Color.white.opacity(0.46))
+                        .font(VigilSettingsTypography.code)
+                        .monospacedDigit()
+                        .foregroundStyle(VigilSettingsTheme.metaText)
                 }
             }
 
             Text(previewText)
-                .font(.system(size: 11.5, weight: .regular, design: .monospaced))
-                .foregroundStyle(Color.white.opacity(0.86))
+                .font(VigilSettingsTypography.code)
+                .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
                 .lineSpacing(3)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(10)
                 .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.black.opacity(0.30))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .stroke(Color.white.opacity(0.08), lineWidth: 1)
-                        )
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                        .fill(VigilSettingsTheme.codeSurface)
                 )
         }
         .padding(.top, 2)
@@ -565,7 +554,7 @@ struct ManagedArtifactsView: View {
                     .frame(width: 5.5, height: 5.5)
 
                 Text(badgeText)
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(VigilSettingsTypography.captionStrong)
                     .foregroundStyle(statusColor)
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
@@ -573,8 +562,8 @@ struct ManagedArtifactsView: View {
 
             if !eff.detail.isEmpty {
                 Text(eff.detail)
-                    .font(.system(size: 11, weight: .regular))
-                    .foregroundStyle(Color.white.opacity(0.76))
+                    .font(VigilSettingsTypography.caption)
+                    .foregroundStyle(VigilSettingsTheme.rowDescription)
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -584,26 +573,18 @@ struct ManagedArtifactsView: View {
 
             if let suggestion {
                 Text(suggestion.title)
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(VigilSettingsTypography.captionStrong)
                     .foregroundStyle(suggestion.tint)
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
             }
         }
-        .padding(.leading, 11)
-        .padding(.trailing, 9)
+        .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .background(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(Color.white.opacity(0.03))
+            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                .fill(VigilSettingsTheme.insetSurface)
         )
-        .overlay(alignment: .leading) {
-            RoundedRectangle(cornerRadius: 1, style: .continuous)
-                .fill(statusColor.opacity(0.85))
-                .frame(width: 2)
-                .padding(.vertical, 4)
-                .padding(.leading, 1)
-        }
     }
 
     private func effectivenessStatusColor(_ status: ArtifactEffectivenessStatus) -> Color {
@@ -615,7 +596,7 @@ struct ManagedArtifactsView: View {
         case .highNoise:
             return PulsePalette.amber
         case .dormant:
-            return Color.white.opacity(0.55)
+            return VigilSettingsTheme.metaText
         case .observing:
             return PulsePalette.sky
         }
@@ -638,7 +619,7 @@ struct ManagedArtifactsView: View {
         case "narrow_or_remove":
             return ("↗ 建议收窄", PulsePalette.amber)
         case "uninstall_dormant":
-            return ("可卸载减负", Color.white.opacity(0.62))
+            return ("可卸载减负", VigilSettingsTheme.rowDescription)
         default:
             return nil
         }
@@ -701,18 +682,18 @@ struct ManagedArtifactsView: View {
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.52))
+                        .font(VigilSettingsTypography.control)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
 
                     Text(showAdvancedPurge ? "收起高级清理选项" : "展开高级清理选项")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.76))
+                        .font(VigilSettingsTypography.control)
+                        .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
 
                     Spacer(minLength: 0)
 
                     Image(systemName: showAdvancedPurge ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.50))
+                        .font(VigilSettingsTypography.captionStrong)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
                 }
                 .contentShape(Rectangle())
                 .padding(.horizontal, 16)
@@ -805,36 +786,6 @@ struct ManagedArtifactsView: View {
 }
 
 // MARK: - 轻量行内控件
-
-private struct ArtifactDisclosureLink: View {
-    let title: String
-    let isExpanded: Bool
-    let action: () -> Void
-
-    @State private var isHovered = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 4) {
-                Text(title)
-                    .font(.system(size: 11.5, weight: .medium))
-                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                    .font(.system(size: 9.5, weight: .semibold))
-            }
-            .foregroundStyle(Color.white.opacity(isHovered ? 0.85 : 0.54))
-            .fixedSize(horizontal: true, vertical: false)
-            .padding(.vertical, 2)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .focusable(false)
-        .focusEffectDisabled()
-        .onHover { hovering in
-            isHovered = hovering
-        }
-        .animation(.easeOut(duration: 0.14), value: isHovered)
-    }
-}
 
 private struct TwoStepDangerousActionControl: View {
     let idleTitle: String

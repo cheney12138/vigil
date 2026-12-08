@@ -297,7 +297,7 @@ describe('P1-13B: GitWaveCheckpointAdapter locks full critical section & cleans 
 
     // Only the original baseline ref should remain; no safety-* orphan ref may leak
     const refsOut = (await git(repoDir, ['for-each-ref', '--format=%(refname)', 'refs/vigil/checkpoints'])).trim();
-    expect(refsOut).toBe(`refs/vigil/checkpoints/${captured!.checkpointId}`);
+    expect(refsOut).toMatch(new RegExp(`^refs/vigil/checkpoints/[0-9a-f]{16}/${captured!.checkpointId}$`));
   });
 
   it('cleans up orphan checkpoint ref if capture fails during metadata persistence', async () => {

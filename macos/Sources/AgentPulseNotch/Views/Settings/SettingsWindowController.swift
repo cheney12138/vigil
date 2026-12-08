@@ -149,6 +149,9 @@ final class LoginItemStatusModel {
 }
 
 final class SettingsPanelWindow: NSWindow {
+    var onTourKeyEvent: ((NSEvent) -> Bool)?
+    var onTourCancel: (() -> Bool)?
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 
@@ -169,7 +172,17 @@ final class SettingsPanelWindow: NSWindow {
         super.sendEvent(event)
     }
 
+    override func keyDown(with event: NSEvent) {
+        if let onTourKeyEvent, onTourKeyEvent(event) {
+            return
+        }
+        super.keyDown(with: event)
+    }
+
     override func cancelOperation(_ sender: Any?) {
+        if let onTourCancel, onTourCancel() {
+            return
+        }
         performClose(sender)
     }
 
@@ -180,6 +193,9 @@ final class SettingsPanelWindow: NSWindow {
         }
         if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "w" {
             performClose(nil)
+            return true
+        }
+        if let onTourKeyEvent, onTourKeyEvent(event) {
             return true
         }
         if flags.isEmpty, event.keyCode == 53 {
@@ -201,6 +217,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     let accessibilityMonitor = AccessibilityTrustMonitor()
     private let loginItemModel = LoginItemStatusModel()
     private let navigation = SettingsNavigationModel()
+    let tourController = SettingsTourController()
     let visibilityModel = SettingsWindowVisibilityModel()
 
     private var window: SettingsPanelWindow?
@@ -224,7 +241,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let key = ObjectIdentifier(store)
         if let existingFallback = Self.fallbackControllers.removeValue(forKey: key) {
             navigation.selectedTab = existingFallback.navigation.selectedTab
+            navigation.dataSourcesSubtab = existingFallback.navigation.dataSourcesSubtab
             navigation.workshopSubtab = existingFallback.navigation.workshopSubtab
+            navigation.rulesSubtab = existingFallback.navigation.rulesSubtab
             existingFallback.window?.close()
         }
         Self.activeController = self
@@ -242,23 +261,78 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         controller.showWindow(tab: tab)
     }
 
+    @MainActor
+    static func openTour(store: PulseStore) {
+        if let activeController {
+            activeController.startTour(resetCompletion: true)
+            return
+        }
+        let key = ObjectIdentifier(store)
+        let controller = fallbackControllers[key] ?? SettingsWindowController(store: store)
+        fallbackControllers[key] = controller
+        controller.startTour(resetCompletion: true)
+    }
+
     deinit {
         if let appBecomeActiveObserver {
             NotificationCenter.default.removeObserver(appBecomeActiveObserver)
         }
     }
 
+    private static var isRunningTests: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            || NSClassFromString("XCTestCase") != nil
+    }
+
+    var isWindowRestorable: Bool {
+        window?.isRestorable ?? false
+    }
+
+    var isNativeWindowOnScreen: Bool {
+        window?.isVisible ?? false
+    }
+
+    func closeSilently() {
+        visibilityModel.isVisible = false
+        accessibilityMonitor.stopPolling()
+        window?.orderOut(nil)
+    }
+
+    func startTour(resetCompletion: Bool = true) {
+        showWindow(tab: nil, suppressAutoTour: true)
+        tourController.start(navigation: navigation, resetCompletion: resetCompletion)
+    }
+
     func show(tab: SettingsTab? = nil, workshopSubtab: HarnessWorkshopSubtab? = nil) {
         showWindow(tab: tab, workshopSubtab: workshopSubtab)
     }
 
-    func showWindow(tab: SettingsTab? = nil, workshopSubtab: HarnessWorkshopSubtab? = nil) {
+    func showWindow(
+        tab: SettingsTab? = nil,
+        workshopSubtab: HarnessWorkshopSubtab? = nil,
+        suppressAutoTour: Bool = false
+    ) {
         Self.activeController = self
-        if let tab {
-            navigation.selectedTab = tab
+        if visibilityModel.isVisible {
+            if let tab {
+                navigation.navigate(to: tab, workshopSubtab: workshopSubtab)
+            } else if let workshopSubtab {
+                navigation.selectWorkshopSubtab(workshopSubtab)
+            }
+        } else {
+            if let tab {
+                navigation.selectedTab = tab
+            }
+            if let workshopSubtab {
+                navigation.workshopSubtab = workshopSubtab
+            }
         }
-        if let workshopSubtab {
-            navigation.workshopSubtab = workshopSubtab
+        if !Self.isRunningTests,
+           !suppressAutoTour,
+           !tourController.isActive,
+           (tab == nil || tab == .islandScreen),
+           workshopSubtab == nil {
+            _ = tourController.triggerIfEligible(navigation: navigation)
         }
         let targetWindow = ensureWindow()
         visibilityModel.isVisible = true
@@ -270,10 +344,13 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         }
         loginItemModel.refresh()
 
-        NSApp?.activate(ignoringOtherApps: true)
-        targetWindow.makeKeyAndOrderFront(nil)
-        targetWindow.orderFrontRegardless()
-        _ = targetWindow.makeFirstResponder(nil)
+        // 单元测试环境下不抢占前台焦点、不上屏真实设置窗口，避免每次跑 swift test 弹出设置面板。
+        if !Self.isRunningTests {
+            NSApp?.activate(ignoringOtherApps: true)
+            targetWindow.makeKeyAndOrderFront(nil)
+            targetWindow.orderFrontRegardless()
+            _ = targetWindow.makeFirstResponder(nil)
+        }
     }
 
     static func openLogsDirectory() {
@@ -296,6 +373,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        if tourController.isActive {
+            tourController.skip(navigation: navigation, restorePreviousRoute: true)
+        }
         visibilityModel.isVisible = false
         accessibilityMonitor.stopPolling()
     }
@@ -321,6 +401,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         newWindow.titlebarAppearsTransparent = true
         newWindow.isMovableByWindowBackground = false
         newWindow.isReleasedWhenClosed = false
+        newWindow.isRestorable = false
         newWindow.autorecalculatesKeyViewLoop = false
         newWindow.initialFirstResponder = nil
         newWindow.backgroundColor = NSColor(
@@ -335,8 +416,32 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             store: store,
             accessibilityMonitor: accessibilityMonitor,
             loginItemModel: loginItemModel,
-            navigation: navigation
+            navigation: navigation,
+            tourController: tourController
         )
+        newWindow.onTourCancel = { [weak self] in
+            guard let self, self.tourController.isActive else { return false }
+            self.tourController.skip(navigation: self.navigation)
+            return true
+        }
+        newWindow.onTourKeyEvent = { [weak self] event in
+            guard let self, self.tourController.isActive else { return false }
+            let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            guard flags.isEmpty else { return false }
+            switch event.keyCode {
+            case 53:
+                self.tourController.skip(navigation: self.navigation)
+                return true
+            case 124, 36, 76:
+                self.tourController.goToNext(navigation: self.navigation)
+                return true
+            case 123:
+                self.tourController.goToPrevious(navigation: self.navigation)
+                return true
+            default:
+                return false
+            }
+        }
         let rootView = SettingsWindowVisibilityHost(visibilityModel: visibilityModel) {
             settingsView
         }

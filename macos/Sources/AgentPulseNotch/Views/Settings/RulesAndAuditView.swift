@@ -12,7 +12,7 @@ import SwiftUI
 // 4. 所有动效响应 `@Environment(\.accessibilityReduceMotion)`。
 // ============================================================================
 
-enum ApprovalRulesSubtab: String, CaseIterable, Identifiable {
+enum ApprovalRulesSubtab: String, CaseIterable, Identifiable, Sendable {
     case vigilPreGate
     case hostNativeForward
     case auditLedger
@@ -22,7 +22,7 @@ enum ApprovalRulesSubtab: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .vigilPreGate: return "Vigil 前置拦截"
-        case .hostNativeForward: return "GUI / TUI 原生转发"
+        case .hostNativeForward: return "原生弹窗与 Hook"
         case .auditLedger: return "审计记录"
         }
     }
@@ -157,6 +157,440 @@ enum CommandGuardRegexValidator {
     }
 }
 
+enum CommandGuardPatternHelper {
+    struct CommandChipOption: Identifiable, Equatable, Hashable, Sendable {
+        let id: String
+        let label: String
+        let regexFragment: String
+        let isPreset: Bool
+    }
+
+    enum CommandSandboxStatus: Equatable, Sendable {
+        case empty
+        case invalidRegex
+        case matched
+        case allowed
+    }
+
+    struct ParsedChipState: Equatable, Sendable {
+        let options: [CommandChipOption]
+        let selectedIds: Set<String>
+    }
+
+    private static let releaseDeployPresetChips: [CommandChipOption] = [
+        CommandChipOption(id: "npm publish", label: "npm publish", regexFragment: #"npm\s+publish"#, isPreset: true),
+        CommandChipOption(id: "pnpm publish", label: "pnpm publish", regexFragment: #"pnpm\s+publish"#, isPreset: true),
+        CommandChipOption(id: "yarn publish", label: "yarn publish", regexFragment: #"yarn\s+publish"#, isPreset: true),
+        CommandChipOption(id: "mcak release", label: "mcak release", regexFragment: #"mcak\s+release"#, isPreset: true),
+        CommandChipOption(id: "vercel --prod", label: "vercel --prod", regexFragment: #"vercel\s+--prod"#, isPreset: true),
+        CommandChipOption(id: "kubectl apply/delete", label: "kubectl apply/delete", regexFragment: #"kubectl\s+(?:apply|delete)\b"#, isPreset: true),
+        CommandChipOption(id: "terraform apply/destroy", label: "terraform apply/destroy", regexFragment: #"terraform\s+(?:apply|destroy)\b"#, isPreset: true),
+    ]
+
+    private static let destructiveGitPresetChips: [CommandChipOption] = [
+        CommandChipOption(id: "git reset --hard", label: "git reset --hard", regexFragment: #"git\s+reset\s+--hard\b"#, isPreset: true),
+        CommandChipOption(id: "git clean -f", label: "git clean -f", regexFragment: #"git\s+clean\s+-[^\n]*f"#, isPreset: true),
+        CommandChipOption(id: "git checkout -- .", label: "git checkout -- .", regexFragment: #"git\s+checkout\s+--\s+\."#, isPreset: true),
+    ]
+
+    static func parseToChips(pattern: String, ruleId: String? = nil) -> ParsedChipState? {
+        let trimmed = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return ParsedChipState(options: [], selectedIds: [])
+        }
+        guard (try? NSRegularExpression(pattern: trimmed)) != nil else {
+            return nil
+        }
+
+        let extracted = extractTopLevelBranches(from: trimmed)
+        let branches = extracted.branches
+        guard !branches.isEmpty else { return nil }
+
+        let presetPack = detectPresetPack(
+            branches: branches,
+            ruleId: ruleId,
+            wasGitPrefixedGroup: extracted.wasGitPrefixedGroup
+        )
+
+        if let presetChips = presetPack {
+            var selectedIds: Set<String> = []
+            var customOptions: [CommandChipOption] = []
+            var seenCustomIds: Set<String> = []
+
+            for branch in branches {
+                if let matchedPreset = matchPresetChip(branch: branch, in: presetChips) {
+                    selectedIds.insert(matchedPreset.id)
+                } else if let plainPhrase = parseSimpleBranchToPlainPhrase(branch) {
+                    let frag = compileFragment(forPlainPhrase: plainPhrase)
+                    guard !frag.isEmpty else { continue }
+                    let customId = "custom:\(frag)"
+                    if seenCustomIds.insert(customId).inserted {
+                        customOptions.append(
+                            CommandChipOption(
+                                id: customId,
+                                label: plainPhrase,
+                                regexFragment: frag,
+                                isPreset: false
+                            )
+                        )
+                    }
+                    selectedIds.insert(customId)
+                } else {
+                    return nil
+                }
+            }
+
+            return ParsedChipState(options: presetChips + customOptions, selectedIds: selectedIds)
+        }
+
+        var options: [CommandChipOption] = []
+        var selectedIds: Set<String> = []
+        var seenIds: Set<String> = []
+
+        for branch in branches {
+            guard let plainPhrase = parseSimpleBranchToPlainPhrase(branch) else {
+                return nil
+            }
+            let frag = compileFragment(forPlainPhrase: plainPhrase)
+            guard !frag.isEmpty else { continue }
+            let optionId = "custom:\(frag)"
+            if seenIds.insert(optionId).inserted {
+                options.append(
+                    CommandChipOption(
+                        id: optionId,
+                        label: plainPhrase,
+                        regexFragment: frag,
+                        isPreset: false
+                    )
+                )
+            }
+            selectedIds.insert(optionId)
+        }
+
+        return options.isEmpty ? nil : ParsedChipState(options: options, selectedIds: selectedIds)
+    }
+
+    static func compileFragment(forPlainPhrase raw: String) -> String {
+        let tokens = raw
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+        guard !tokens.isEmpty else { return "" }
+        return tokens
+            .map { NSRegularExpression.escapedPattern(for: $0) }
+            .joined(separator: #"\s+"#)
+    }
+
+    static func compilePattern(from state: ParsedChipState) -> String {
+        var seenFragments: Set<String> = []
+        var selected: [CommandChipOption] = []
+        for option in state.options where state.selectedIds.contains(option.id) {
+            let frag = option.regexFragment.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !frag.isEmpty, seenFragments.insert(frag).inserted else { continue }
+            selected.append(option)
+        }
+        guard !selected.isEmpty else { return "" }
+
+        if selected.count == 1 {
+            let frag = selected[0].regexFragment
+            let prefix = shouldAddLeadingBoundary(to: frag) ? #"\b"# : ""
+            let suffix = shouldAddTrailingBoundary(to: frag) ? #"\b"# : ""
+            return "\(prefix)\(frag)\(suffix)"
+        }
+
+        let allCanLead = selected.allSatisfy { shouldAddLeadingBoundary(to: $0.regexFragment) }
+        let allCanTrail = selected.allSatisfy { canSafelyShareOuterTrailingBoundary(for: $0.regexFragment) }
+
+        if allCanLead && allCanTrail {
+            let joined = selected.map(\.regexFragment).joined(separator: "|")
+            return "\\b(?:\(joined))\\b"
+        }
+
+        let formattedBranches = selected.map { option -> String in
+            let frag = option.regexFragment
+            let lead = (!allCanLead && shouldAddLeadingBoundary(to: frag)) ? #"\b"# : ""
+            let trail = (!allCanTrail && shouldAddTrailingBoundary(to: frag)) ? #"\b"# : ""
+            return "\(lead)\(frag)\(trail)"
+        }
+        let leadPrefix = allCanLead ? #"\b"# : ""
+        let trailSuffix = allCanTrail ? #"\b"# : ""
+        return "\(leadPrefix)(?:\(formattedBranches.joined(separator: "|")))\(trailSuffix)"
+    }
+
+    static func humanSummary(for pattern: String, ruleId: String? = nil) -> String? {
+        guard let parsed = parseToChips(pattern: pattern, ruleId: ruleId) else {
+            return nil
+        }
+        let labels = parsed.options
+            .filter { parsed.selectedIds.contains($0.id) }
+            .map(\.label)
+        guard !labels.isEmpty else { return nil }
+        if labels.count <= 3 {
+            return "命中：\(labels.joined(separator: " · "))"
+        }
+        let head = labels.prefix(3).joined(separator: " · ")
+        return "命中：\(head) 等 \(labels.count) 项"
+    }
+
+    static func testCommand(_ sample: String, against pattern: String) -> CommandSandboxStatus {
+        let trimmedSample = sample.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSample.isEmpty else { return .empty }
+
+        let trimmedPattern = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPattern.isEmpty,
+              let regex = try? NSRegularExpression(pattern: trimmedPattern) else {
+            return .invalidRegex
+        }
+        let range = NSRange(sample.startIndex..<sample.endIndex, in: sample)
+        return regex.firstMatch(in: sample, range: range) != nil ? .matched : .allowed
+    }
+
+    private static func detectPresetPack(
+        branches: [String],
+        ruleId: String?,
+        wasGitPrefixedGroup: Bool
+    ) -> [CommandChipOption]? {
+        if ruleId == "vigil-preset-confirm-release-deploy" {
+            return releaseDeployPresetChips
+        }
+        if ruleId == "vigil-preset-confirm-destructive-git" {
+            return destructiveGitPresetChips
+        }
+
+        let releaseMatches = branches.filter { matchPresetChip(branch: $0, in: releaseDeployPresetChips) != nil }
+        let hasExclusiveRelease = releaseMatches.contains {
+            $0.contains(#"kubectl\s+"#) || $0.contains(#"terraform\s+"#)
+        }
+        if releaseMatches.count >= 2 || hasExclusiveRelease {
+            return releaseDeployPresetChips
+        }
+
+        let gitMatches = branches.filter { matchPresetChip(branch: $0, in: destructiveGitPresetChips) != nil }
+        let hasExclusiveGit = gitMatches.contains { $0.contains(#"clean\s+"#) }
+        if gitMatches.count >= 2 || hasExclusiveGit || (wasGitPrefixedGroup && !gitMatches.isEmpty) {
+            return destructiveGitPresetChips
+        }
+
+        return nil
+    }
+
+    private static func matchPresetChip(
+        branch: String,
+        in presetChips: [CommandChipOption]
+    ) -> CommandChipOption? {
+        let trimmed = branch.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stripped = stripOuterWordBoundaries(trimmed)
+        for chip in presetChips {
+            if trimmed == chip.regexFragment || stripped == chip.regexFragment {
+                return chip
+            }
+            if stripOuterWordBoundaries(chip.regexFragment) == stripped {
+                return chip
+            }
+        }
+        return nil
+    }
+
+    private static func extractTopLevelBranches(from pattern: String) -> (branches: [String], wasGitPrefixedGroup: Bool) {
+        var current = pattern
+        if current.hasPrefix(#"\b"#) {
+            current = String(current.dropFirst(2))
+        }
+
+        if let inner = unwrapSingleNonCapturingGroup(from: current) {
+            return (splitTopLevelAlternations(inner), false)
+        }
+
+        let gitPrefix = #"git\s+"#
+        if current.hasPrefix(gitPrefix) {
+            let afterGit = String(current.dropFirst(gitPrefix.count))
+            if let inner = unwrapSingleNonCapturingGroup(from: afterGit) {
+                let subBranches = splitTopLevelAlternations(inner).map { "\(gitPrefix)\($0)" }
+                return (subBranches, true)
+            }
+        }
+
+        return (splitTopLevelAlternations(current), false)
+    }
+
+    private static func unwrapSingleNonCapturingGroup(from candidate: String) -> String? {
+        let body = candidate
+        if body.hasPrefix("(?:") {
+            if body.hasSuffix(#")\b"#) {
+                let withoutTrail = String(body.dropLast(2))
+                if let closeIdx = closingParenIndex(in: withoutTrail, openingIndex: withoutTrail.startIndex),
+                   withoutTrail.index(after: closeIdx) == withoutTrail.endIndex {
+                    let innerStart = withoutTrail.index(withoutTrail.startIndex, offsetBy: 3)
+                    return String(withoutTrail[innerStart..<closeIdx])
+                }
+            }
+            if body.hasSuffix(")"),
+               let closeIdx = closingParenIndex(in: body, openingIndex: body.startIndex),
+               body.index(after: closeIdx) == body.endIndex {
+                let innerStart = body.index(body.startIndex, offsetBy: 3)
+                return String(body[innerStart..<closeIdx])
+            }
+        }
+        _ = body
+        return nil
+    }
+
+    private static func closingParenIndex(in str: String, openingIndex: String.Index) -> String.Index? {
+        var idx = openingIndex
+        var depth = 0
+        var escaped = false
+        var inCharClass = false
+
+        while idx < str.endIndex {
+            let ch = str[idx]
+            if escaped {
+                escaped = false
+            } else if ch == "\\" {
+                escaped = true
+            } else if inCharClass {
+                if ch == "]" {
+                    inCharClass = false
+                }
+            } else if ch == "[" {
+                inCharClass = true
+            } else if ch == "(" {
+                depth += 1
+            } else if ch == ")" {
+                depth -= 1
+                if depth == 0 {
+                    return idx
+                }
+            }
+            idx = str.index(after: idx)
+        }
+        return nil
+    }
+
+    private static func splitTopLevelAlternations(_ str: String) -> [String] {
+        var result: [String] = []
+        var current = ""
+        var depth = 0
+        var escaped = false
+        var inCharClass = false
+
+        for ch in str {
+            if escaped {
+                current.append(ch)
+                escaped = false
+                continue
+            }
+            if ch == "\\" {
+                current.append(ch)
+                escaped = true
+                continue
+            }
+            if inCharClass {
+                current.append(ch)
+                if ch == "]" {
+                    inCharClass = false
+                }
+                continue
+            }
+            if ch == "[" {
+                inCharClass = true
+                current.append(ch)
+            } else if ch == "(" {
+                depth += 1
+                current.append(ch)
+            } else if ch == ")" {
+                depth = max(0, depth - 1)
+                current.append(ch)
+            } else if ch == "|" && depth == 0 {
+                result.append(current)
+                current = ""
+            } else {
+                current.append(ch)
+            }
+        }
+        result.append(current)
+        return result.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    }
+
+    private static func stripOuterWordBoundaries(_ str: String) -> String {
+        var result = str
+        if result.hasPrefix(#"\b"#) {
+            result = String(result.dropFirst(2))
+        }
+        if result.hasSuffix(#"\b"#) {
+            result = String(result.dropLast(2))
+        }
+        return result
+    }
+
+    private static func parseSimpleBranchToPlainPhrase(_ rawBranch: String) -> String? {
+        let branch = stripOuterWordBoundaries(rawBranch.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard !branch.isEmpty else { return nil }
+
+        let metacharacters: Set<Character> = [".", "*", "+", "?", "[", "]", "(", ")", "{", "}", "^", "$", "|"]
+        var output = ""
+        var idx = branch.startIndex
+
+        while idx < branch.endIndex {
+            let ch = branch[idx]
+            if ch == "\\" {
+                let nextIdx = branch.index(after: idx)
+                guard nextIdx < branch.endIndex else { return nil }
+                let nextCh = branch[nextIdx]
+                if nextCh == "s" {
+                    let plusIdx = branch.index(after: nextIdx)
+                    guard plusIdx < branch.endIndex, branch[plusIdx] == "+" else {
+                        return nil
+                    }
+                    if !output.isEmpty && output.last != " " {
+                        output.append(" ")
+                    }
+                    idx = branch.index(after: plusIdx)
+                    continue
+                }
+                if nextCh.isLetter || nextCh.isNumber {
+                    return nil
+                }
+                output.append(nextCh)
+                idx = branch.index(after: nextIdx)
+                continue
+            }
+
+            if metacharacters.contains(ch) {
+                return nil
+            }
+            if ch.isWhitespace {
+                if !output.isEmpty && output.last != " " {
+                    output.append(" ")
+                }
+            } else {
+                output.append(ch)
+            }
+            idx = branch.index(after: idx)
+        }
+
+        let cleaned = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
+    private static func shouldAddLeadingBoundary(to frag: String) -> Bool {
+        guard !frag.hasPrefix(#"\b"#), let first = frag.first else { return false }
+        return first.isASCII && (first.isLetter || first.isNumber || first == "_")
+    }
+
+    private static func shouldAddTrailingBoundary(to frag: String) -> Bool {
+        guard !frag.hasSuffix(#"\b"#),
+              !frag.contains(#"[^\n]"#),
+              !frag.contains("["),
+              let last = frag.last else {
+            return false
+        }
+        return last.isASCII && (last.isLetter || last.isNumber || last == "_")
+    }
+
+    private static func canSafelyShareOuterTrailingBoundary(for frag: String) -> Bool {
+        frag.hasSuffix(#"\b"#) || shouldAddTrailingBoundary(to: frag)
+    }
+}
+
 struct BalancedGuardrailRule: Identifiable, Equatable, Sendable {
     let id: String
     let shortTitle: String
@@ -224,15 +658,51 @@ private enum RuleAddScopeOption: String, CaseIterable, Hashable {
     var title: String {
         switch self {
         case .global: return "全部仓库（全局）"
-        case .privateProject: return "仅当前项目"
+        case .privateProject: return "仅指定项目"
         }
     }
+
+    var compactTitle: String {
+        switch self {
+        case .global: return "全局"
+        case .privateProject: return "仅指定项目"
+        }
+    }
+}
+
+private enum RulePatternEditorMode: String, CaseIterable, Hashable {
+    case visualChips
+    case advancedRegex
+
+    var title: String {
+        switch self {
+        case .visualChips: return "命令勾选"
+        case .advancedRegex: return "高级正则"
+        }
+    }
+}
+
+private struct KnownProjectOption: Identifiable, Hashable {
+    let cwd: String
+    let name: String
+    var id: String { cwd }
 }
 
 private enum RuleActionOption: String, CaseIterable, Hashable {
     case confirm
     case deny
     case allow
+
+    init(rawAction: String) {
+        switch rawAction.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "deny":
+            self = .deny
+        case "allow":
+            self = .allow
+        default:
+            self = .confirm
+        }
+    }
 
     var title: String {
         switch self {
@@ -302,28 +772,68 @@ struct RulesAndAuditView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var selectedSubtab: ApprovalRulesSubtab
+    @State private var localSubtab: ApprovalRulesSubtab
+    private let usesExplicitInitialSubtab: Bool
     @State private var isAddingRule = false
     @State private var selectedPresetId: String?
     @State private var addScope: RuleAddScopeOption = .global
+    @State private var addProjectCwd: String?
     @State private var addAction: RuleActionOption = .confirm
     @State private var newPattern = ""
     @State private var newReason = ""
+    @State private var addPatternMode: RulePatternEditorMode = .visualChips
+    @State private var addChipState = CommandGuardPatternHelper.ParsedChipState(options: [], selectedIds: [])
+    @State private var addChipInput = ""
+    @State private var addTestCommand = ""
+    @State private var addAdvancedModeNotice = false
+
+    @State private var editingRuleKey: String?
+    @State private var editingRule: PersistedCommandGuardSummary?
+    @State private var editScope: RuleAddScopeOption = .global
+    @State private var editProjectCwd: String?
+    @State private var editAction: RuleActionOption = .confirm
+    @State private var editPattern = ""
+    @State private var editReason = ""
+    @State private var editPatternMode: RulePatternEditorMode = .visualChips
+    @State private var editChipState = CommandGuardPatternHelper.ParsedChipState(options: [], selectedIds: [])
+    @State private var editChipInput = ""
+    @State private var editTestCommand = ""
+    @State private var editAdvancedModeNotice = false
+
+    @State private var packScope: RuleAddScopeOption = .global
+    @State private var packProjectCwd: String?
+    @State private var deselectedPackRuleIds: Set<String> = []
+    @State private var customProjects: [KnownProjectOption] = []
 
     @State private var sourceFilter: ApprovalAuditSourceFilter = .all
     @State private var riskFilter: ApprovalAuditRiskFilter = .all
     @State private var outcomeFilter: ApprovalAuditOutcomeFilter = .all
 
+    @State private var expandedHookIssueKeys: Set<String> = []
+    @State private var confirmingRemoveHookKey: String?
+    @State private var confirmingBatchCleanBroken = false
+    @State private var copiedHookPromptKey: String?
+    @State private var dismissedHookResultKey: String?
+    @State private var copyFeedbackResetTask: Task<Void, Never>?
+
     init(
         store: PulseStore,
         navigation: SettingsNavigationModel? = nil,
         accessibilityMonitor: AccessibilityTrustMonitor? = nil,
-        initialSubtab: ApprovalRulesSubtab = .vigilPreGate
+        initialSubtab: ApprovalRulesSubtab? = nil
     ) {
         self.store = store
         self.navigation = navigation
         self.accessibilityMonitor = accessibilityMonitor
-        self._selectedSubtab = State(initialValue: initialSubtab)
+        self.usesExplicitInitialSubtab = initialSubtab != nil
+        self._localSubtab = State(initialValue: initialSubtab ?? navigation?.rulesSubtab ?? .vigilPreGate)
+    }
+
+    private var activeSubtab: ApprovalRulesSubtab {
+        if usesExplicitInitialSubtab {
+            return localSubtab
+        }
+        return navigation?.rulesSubtab ?? localSubtab
     }
 
     private var activeWorkspace: WorkspaceSummary? {
@@ -335,10 +845,47 @@ struct RulesAndAuditView: View {
     }
 
     private var availableScopeOptions: [RuleAddScopeOption] {
-        if activeWorkspace != nil {
-            return [.global, .privateProject]
+        [.global, .privateProject]
+    }
+
+    private var knownProjects: [KnownProjectOption] {
+        var seenCwds: Set<String> = []
+        var result: [KnownProjectOption] = []
+
+        func appendIfValid(cwd rawCwd: String?, name rawName: String?) {
+            guard let rawCwd else { return }
+            let normalized = Self.normalizedProjectPath(rawCwd)
+            guard !normalized.isEmpty, seenCwds.insert(normalized).inserted else { return }
+            let trimmedName = rawName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let fallbackName = URL(fileURLWithPath: normalized).lastPathComponent
+            let resolvedName = trimmedName.isEmpty ? (fallbackName.isEmpty ? normalized : fallbackName) : trimmedName
+            result.append(KnownProjectOption(cwd: normalized, name: resolvedName))
         }
-        return [.global]
+
+        if let active = activeWorkspace {
+            appendIfValid(cwd: active.cwd, name: active.projectName)
+        }
+        for workspace in store.workspaces {
+            appendIfValid(cwd: workspace.cwd, name: workspace.projectName)
+        }
+        for session in store.sessions {
+            appendIfValid(cwd: session.cwd, name: session.projectName)
+        }
+        for rule in persistedRules {
+            appendIfValid(cwd: rule.cwd, name: rule.projectName)
+        }
+        for custom in customProjects {
+            appendIfValid(cwd: custom.cwd, name: custom.name)
+        }
+        return result
+    }
+
+    private var defaultProjectCwd: String? {
+        if let activeCwd = activeWorkspace?.cwd {
+            let normalized = Self.normalizedProjectPath(activeCwd)
+            if !normalized.isEmpty { return normalized }
+        }
+        return knownProjects.first?.cwd
     }
 
     private var persistedRules: [PersistedCommandGuardSummary] {
@@ -367,16 +914,47 @@ struct RulesAndAuditView: View {
         accessibilityMonitor?.isTrusted ?? AXIsProcessTrusted()
     }
 
-    private var tuiHookSources: [AgentSourceStatus] {
-        store.agentSources.filter {
-            $0.hookSupported && $0.id != ManagedAgentSourceId.antigravity.rawValue
+    private static let canonicalHookOrder: [String] = [
+        ManagedAgentSourceId.claudeCode.rawValue,
+        ManagedAgentSourceId.codex.rawValue,
+        ManagedAgentSourceId.workbuddy.rawValue,
+        ManagedAgentSourceId.antigravity.rawValue,
+        ManagedAgentSourceId.pi.rawValue,
+        ManagedAgentSourceId.dsh.rawValue,
+        ManagedAgentSourceId.copilot.rawValue,
+    ]
+
+    private var orderedHookSources: [AgentSourceStatus] {
+        let hookSources = store.agentSources.filter(\.hookSupported)
+        let byId = Dictionary(hookSources.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var result: [AgentSourceStatus] = []
+        for id in Self.canonicalHookOrder {
+            if let source = byId[id] {
+                result.append(source)
+            }
         }
+        for source in hookSources where !Self.canonicalHookOrder.contains(source.id) {
+            result.append(source)
+        }
+        return result
     }
 
     private var allHookIssues: [(source: AgentSourceStatus, issue: ThirdPartyHookIssue)] {
         store.agentSources.flatMap { source in
             source.hookIssues.map { (source: source, issue: $0) }
         }
+    }
+
+    private var brokenHookIssueCount: Int {
+        allHookIssues.filter { HookHealthDisplayHelper.coexistenceLevel(for: $0.issue) == .broken }.count
+    }
+
+    private var approvalOverlapHookIssueCount: Int {
+        allHookIssues.filter { HookHealthDisplayHelper.coexistenceLevel(for: $0.issue) == .approvalOverlap }.count
+    }
+
+    private var driftedHookSources: [AgentSourceStatus] {
+        orderedHookSources.filter { $0.hookDrifted && !$0.hookInstalled }
     }
 
     private var filteredAuditRecords: [ApprovalAuditRecord] {
@@ -394,16 +972,16 @@ struct RulesAndAuditView: View {
         VStack(alignment: .leading, spacing: 0) {
             SettingsPageHeader(
                 title: "审批与门禁",
-                subtitle: "分清「Vigil 前置拦截」与「宿主原生弹窗转发」，一眼看清当前生效的规则与接入状态。"
+                subtitle: "管理 Vigil 前置拦截规则、宿主 Hook 接入、弹窗退让策略与审批审计记录。"
             )
 
-            pipelineOverviewSection
-                .padding(.top, 16)
+            statusSummaryStrip
+                .padding(.top, 14)
 
             subtabPickerBar
-                .padding(.top, 16)
+                .padding(.top, 14)
 
-            switch selectedSubtab {
+            switch activeSubtab {
             case .vigilPreGate:
                 vigilPreGateContent
             case .hostNativeForward:
@@ -418,139 +996,113 @@ struct RulesAndAuditView: View {
         }
         .onDisappear {
             isAddingRule = false
+            resetEditRuleForm()
+            confirmingRemoveHookKey = nil
+            confirmingBatchCleanBroken = false
+            copyFeedbackResetTask?.cancel()
+            copyFeedbackResetTask = nil
             accessibilityMonitor?.stopPolling()
         }
         .onChange(of: isAddingRule) { _, isShowing in
-            if !isShowing {
+            if isShowing {
+                resetEditRuleForm()
+            } else {
                 resetAddRuleForm()
             }
         }
-        .onChange(of: selectedSubtab) { _, next in
-            if next != .vigilPreGate && isAddingRule {
-                isAddingRule = false
-            }
-        }
-    }
-
-    // MARK: - Top Pipeline Overview (2-Gate Mental Model)
-
-    private var pipelineOverviewSection: some View {
-        HStack(alignment: .center, spacing: 12) {
-            pipelineGateCard(
-                icon: "shield.lefthalf.filled",
-                title: "Vigil 前置增强拦截",
-                statusTitle: "已生效 \(activePreGateCount) 项",
-                statusTint: activePreGateCount > 0 ? PulsePalette.emerald : Color.white.opacity(0.60),
-                accentTint: PulsePalette.amber,
-                isActive: selectedSubtab == .vigilPreGate,
-                explanation: "命中以下规则时，无论宿主是否开启 Auto / YOLO，都会由 Vigil 提前拦下（硬拒绝或弹灵动岛确认）。",
-                examples: ["git commit / push", "pkill -9", "无窗防乱推"]
-            ) {
-                selectSubtab(.vigilPreGate)
-            }
-
-            pipelineGateCard(
-                icon: "macwindow.on.rectangle",
-                title: "宿主原生弹窗转发",
-                statusTitle: "\(installedHookCount) 个 Hook · \(isAccessibilityTrusted ? "AGY 已授权" : "AGY 未授权")",
-                statusTint: (installedHookCount > 0 && isAccessibilityTrusted) ? PulsePalette.emerald : PulsePalette.sky,
-                accentTint: PulsePalette.sky,
-                isActive: selectedSubtab == .hostNativeForward,
-                explanation: "Claude / Codex 通过 Hook 直接在灵动岛审批；AGY 在切出或后台卡住时推送提醒并一键回原窗口。",
-                examples: ["AGY 沙盒提权", "Claude/Codex 命令确认", "多选问答"]
-            ) {
-                selectSubtab(.hostNativeForward)
-            }
-        }
-        .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func pipelineGateCard(
-        icon: String,
-        title: String,
-        statusTitle: String,
-        statusTint: Color,
-        accentTint: Color,
-        isActive: Bool,
-        explanation: String,
-        examples: [String],
-        onTap: @escaping () -> Void
-    ) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-
-        return Button(action: onTap) {
-            VStack(alignment: .leading, spacing: 9) {
-                HStack(alignment: .center, spacing: 7) {
-                    Image(systemName: icon)
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(accentTint)
-                        .frame(width: 20, height: 20)
-                        .background(
-                            Circle()
-                                .fill(accentTint.opacity(0.16))
-                                .overlay(
-                                    Circle()
-                                        .stroke(accentTint.opacity(0.38), lineWidth: 1)
-                                )
-                        )
-
-                    Text(title)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(VigilSettingsTheme.rowTitle)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.84)
-
-                    Spacer(minLength: 4)
-
-                    statusPill(title: statusTitle, tint: statusTint)
+        .onChange(of: activeSubtab) { _, next in
+            if next != .vigilPreGate {
+                if isAddingRule {
+                    isAddingRule = false
                 }
+                if editingRuleKey != nil {
+                    resetEditRuleForm()
+                }
+            }
+            if next != .hostNativeForward {
+                confirmingRemoveHookKey = nil
+                confirmingBatchCleanBroken = false
+            }
+        }
+        .onChange(of: store.lastSourceControlResult) { _, next in
+            if next?.op == .removeThirdPartyHook {
+                dismissedHookResultKey = nil
+            }
+        }
+        .onChange(of: brokenHookIssueCount) { _, nextCount in
+            if nextCount < 2 {
+                confirmingBatchCleanBroken = false
+            }
+        }
+    }
 
-                Text(explanation)
-                    .font(.system(size: 11.5, weight: .regular))
+    // MARK: - Top Status Summary Strip
+
+    private var statusSummaryStrip: some View {
+        let trusted = isAccessibilityTrusted
+
+        return HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(activePreGateCount > 0 ? PulsePalette.emerald : PulsePalette.amber)
+                    .frame(width: 6, height: 6)
+                Text("前置拦截已生效 \(activePreGateCount) 项")
+                    .font(VigilSettingsTypography.captionMedium)
+                    .monospacedDigit()
                     .foregroundStyle(VigilSettingsTheme.rowDescription)
-                    .lineSpacing(2.5)
-                    .lineLimit(3)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                Spacer(minLength: 0)
-
-                VigilFlowChipLayout(spacing: 6, lineSpacing: 5) {
-                    ForEach(examples, id: \.self) { example in
-                        Text(example)
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(Color.white.opacity(0.70))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(
-                                RoundedRectangle(cornerRadius: 5.5, style: .continuous)
-                                    .fill(Color.white.opacity(0.05))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 5.5, style: .continuous)
-                                            .stroke(Color.white.opacity(0.08), lineWidth: 1)
-                                    )
-                            )
-                            .fixedSize()
-                    }
-                }
             }
-            .padding(14)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .background(
-                shape.fill(VigilSettingsTheme.groupBackground)
-            )
-            .clipShape(shape)
-            .overlay(
-                shape.stroke(
-                    accentTint.opacity(isActive ? 0.36 : 0.18),
-                    lineWidth: isActive ? 1.2 : 1
+
+            Text("·")
+                .font(VigilSettingsTypography.caption)
+                .foregroundStyle(VigilSettingsTheme.metaText)
+
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(installedHookCount > 0 ? PulsePalette.emerald : Color.white.opacity(0.32))
+                    .frame(width: 6, height: 6)
+                Text("已开 \(installedHookCount) 个 Hook")
+                    .font(VigilSettingsTypography.captionMedium)
+                    .monospacedDigit()
+                    .foregroundStyle(VigilSettingsTheme.rowDescription)
+            }
+
+            Text("·")
+                .font(VigilSettingsTypography.caption)
+                .foregroundStyle(VigilSettingsTheme.metaText)
+
+            if trusted {
+                VigilSoftTag(
+                    title: "辅助功能已授权",
+                    tint: PulsePalette.emerald,
+                    fillOpacity: 0.14,
+                    icon: "checkmark.shield"
                 )
-            )
-            .contentShape(shape)
+            } else {
+                Button {
+                    selectSubtab(.hostNativeForward)
+                } label: {
+                    VigilSoftTag(
+                        title: "辅助功能未授权",
+                        tint: PulsePalette.amber,
+                        fillOpacity: 0.16,
+                        icon: "exclamationmark.triangle.fill"
+                    )
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .focusEffectDisabled()
+                .help("前往「原生弹窗与 Hook」开启辅助功能权限")
+            }
+
+            Spacer(minLength: 0)
         }
-        .buttonStyle(.plain)
-        .focusable(false)
-        .focusEffectDisabled()
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                .fill(VigilSettingsTheme.insetSurface)
+        )
     }
 
     // MARK: - Subtab Picker
@@ -558,16 +1110,25 @@ struct RulesAndAuditView: View {
     private var subtabPickerBar: some View {
         VigilSegmentedPicker(
             options: ApprovalRulesSubtab.allCases,
-            selection: selectedSubtab,
+            selection: activeSubtab,
             titleForOption: { subtab in
                 switch subtab {
                 case .vigilPreGate:
-                    return "\(subtab.title) (\(activePreGateCount))"
+                    return "\(subtab.title)（\(activePreGateCount)）"
                 case .hostNativeForward:
+                    if brokenHookIssueCount > 0 {
+                        return "\(subtab.title)（\(brokenHookIssueCount) 失效）"
+                    }
+                    if !driftedHookSources.isEmpty {
+                        return "\(subtab.title)（\(driftedHookSources.count) 丢失）"
+                    }
+                    if approvalOverlapHookIssueCount > 0 {
+                        return "\(subtab.title)（\(approvalOverlapHookIssueCount) 待确认）"
+                    }
                     return subtab.title
                 case .auditLedger:
                     let count = store.approvalAudit.records.count
-                    return count > 0 ? "\(subtab.title) (\(count))" : subtab.title
+                    return count > 0 ? "\(subtab.title)（\(count)）" : subtab.title
                 }
             },
             expands: false
@@ -576,13 +1137,16 @@ struct RulesAndAuditView: View {
         }
     }
 
+    private var expandCollapseAnimation: Animation {
+        reduceMotion
+            ? .easeOut(duration: 0.14)
+            : .spring(response: 0.24, dampingFraction: 0.84)
+    }
+
     private func selectSubtab(_ subtab: ApprovalRulesSubtab) {
-        withAnimation(
-            reduceMotion
-                ? .easeOut(duration: 0.14)
-                : .spring(response: 0.24, dampingFraction: 0.84)
-        ) {
-            selectedSubtab = subtab
+        withAnimation(expandCollapseAnimation) {
+            localSubtab = subtab
+            navigation?.selectRulesSubtab(subtab)
         }
     }
 
@@ -604,17 +1168,17 @@ struct RulesAndAuditView: View {
                     VStack(alignment: .leading, spacing: 5) {
                         HStack(spacing: 8) {
                             Text("无窗运行时防乱推门禁")
-                                .font(.system(size: 13.5, weight: .medium))
+                                .font(VigilSettingsTypography.rowTitle)
                                 .foregroundStyle(VigilSettingsTheme.rowTitle)
                                 .fixedSize(horizontal: false, vertical: true)
 
-                            statusPill(title: "仅限无窗托管", tint: PulsePalette.sky)
+                            VigilSoftTag(title: "仅限无窗托管", tint: PulsePalette.sky, fillOpacity: 0.14)
                         }
 
-                        Text("对 Multica 等无窗编排会话生效：模型尝试 git commit / git push 时强转灵动岛确认，拒绝理由直注模型纠偏。对本地 GUI / TUI 零影响。")
-                            .font(.system(size: 12, weight: .regular))
+                        Text("对 Multica 等无窗编排会话生效：模型尝试 git commit / git push 时强转灵动岛确认，拒绝理由直注模型纠偏。对本地桌面端与终端会话零影响。")
+                            .font(VigilSettingsTypography.body)
                             .foregroundStyle(VigilSettingsTheme.rowDescription)
-                            .lineSpacing(2.5)
+                            .lineSpacing(3)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -634,17 +1198,18 @@ struct RulesAndAuditView: View {
             VigilSettingsDivider()
 
             VigilSettingsRow(
-                title: "全宿主高危终端命令二次确认",
-                description: "开启后，对 Pi / Antigravity 的 rm -rf（自动豁免 /tmp）、git push -f、git reset --hard、sudo 弹出「Vigil 高危拦截」确认卡。"
+                title: "全宿主高危命令二次确认",
+                description: "开启后，对已装 Hook 的交互宿主（Claude / Codex / WorkBuddy / DeepSeek / Pi / Antigravity，含 Multica 无窗运行时）的高危命令（rm -rf 自动豁免 /tmp、git push -f、git reset --hard、sudo 等）弹出「Vigil 高危拦截」确认卡；Copilot CLI 仅支持下方硬拦截规则。"
             ) {
                 VigilAnimatedToggle(
                     isOn: store.dangerousCommandGuardEnabled,
-                    accessibilityTitle: "全宿主高危终端命令二次确认"
+                    accessibilityTitle: "全宿主高危命令二次确认"
                 ) { enabled in
                     store.setDangerousCommandGuardEnabled(enabled)
                 }
             }
         }
+        .settingsTourAnchor(.rulesPreGate)
     }
 
     private var userRulesSection: some View {
@@ -655,7 +1220,8 @@ struct RulesAndAuditView: View {
                         ? "支持按常用场景一键添加规则，修改立即热生效。"
                         : "共 \(userRules.count) 条个人前置规则（启用 \(userRules.filter(\.enabled).count) 条 · 修改即热生效）"
                 )
-                .font(.system(size: 12, weight: .regular))
+                .font(VigilSettingsTypography.body)
+                .monospacedDigit()
                 .foregroundStyle(VigilSettingsTheme.rowDescription)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -667,12 +1233,12 @@ struct RulesAndAuditView: View {
                         icon: isAddingRule ? "chevron.up" : "plus",
                         tone: isAddingRule ? .neutral : .primary
                     ) {
-                        withAnimation(
-                            reduceMotion
-                                ? .easeOut(duration: 0.14)
-                                : .spring(response: 0.24, dampingFraction: 0.84)
-                        ) {
-                            isAddingRule.toggle()
+                        withAnimation(expandCollapseAnimation) {
+                            let nextAdding = !isAddingRule
+                            if nextAdding {
+                                resetEditRuleForm()
+                            }
+                            isAddingRule = nextAdding
                         }
                     }
 
@@ -707,9 +1273,9 @@ struct RulesAndAuditView: View {
                         .frame(width: 28, height: 28)
 
                     Text("暂未添加个人自定义前置规则。点击右上角「+ 添加前置规则」即可 1 键套用常用防误操作模板。")
-                        .font(.system(size: 12, weight: .regular))
+                        .font(VigilSettingsTypography.body)
                         .foregroundStyle(VigilSettingsTheme.rowDescription)
-                        .lineSpacing(2.5)
+                        .lineSpacing(3)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -722,6 +1288,10 @@ struct RulesAndAuditView: View {
                             VigilSettingsDivider()
                         }
                         humanFirstRuleRow(rule, isReadOnlyRepo: false)
+                        if editingRuleKey == Self.ruleEditKey(for: rule), let editingRule {
+                            VigilSettingsDivider()
+                            inlineEditRuleForm(for: editingRule, liveRule: rule)
+                        }
                     }
                 }
             }
@@ -729,95 +1299,218 @@ struct RulesAndAuditView: View {
     }
 
     private var balancedPresetPackStrip: some View {
-        let missing = BalancedGuardrailPack.missingRules(from: userRules)
-
-        return HStack(alignment: .center, spacing: 14) {
-            Image(systemName: "wand.and.stars")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(PulsePalette.sky)
-                .frame(width: 28, height: 28)
-                .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(PulsePalette.sky.opacity(0.14))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .stroke(PulsePalette.sky.opacity(0.28), lineWidth: 1)
-                        )
-                )
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("日常稳妥护栏（推荐折中模板）")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(VigilSettingsTheme.rowTitle)
-
-                Text("默认不拦截日常开发，仅对强推、非主干合入 master、推送远端、硬重置与发版部署兜底，写入全局配置且随时可单条增删。")
-                    .font(.system(size: 11.5, weight: .regular))
-                    .foregroundStyle(VigilSettingsTheme.rowDescription)
-                    .lineSpacing(2)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                VigilFlowChipLayout(spacing: 6, lineSpacing: 5) {
-                    ForEach(BalancedGuardrailPack.rules) { preset in
-                        let chipTint = preset.action == "deny" ? PulsePalette.coral : PulsePalette.amber
-                        Text(preset.shortTitle)
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(chipTint)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2.5)
-                            .background(
-                                RoundedRectangle(cornerRadius: 5.5, style: .continuous)
-                                    .fill(chipTint.opacity(0.12))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 5.5, style: .continuous)
-                                            .stroke(chipTint.opacity(0.26), lineWidth: 1)
-                                    )
-                            )
-                            .fixedSize()
-                    }
+        let resolvedPackCwd = Self.resolvedTargetCwd(packProjectCwd, fallback: defaultProjectCwd)
+        let scopedExistingRules: [PersistedCommandGuardSummary] = {
+            switch packScope {
+            case .global:
+                return userRules.filter { $0.scope == .global }
+            case .privateProject:
+                guard let resolvedPackCwd else { return [] }
+                let target = Self.normalizedProjectPath(resolvedPackCwd)
+                return userRules.filter {
+                    $0.scope == .privateProject && Self.normalizedProjectPath($0.cwd ?? "") == target
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+        }()
+        let missing = BalancedGuardrailPack.missingRules(from: scopedExistingRules)
+        let missingIds = Set(missing.map(\.id))
+        let selectedToInstall = missing.filter { !deselectedPackRuleIds.contains($0.id) }
+        let totalPresetCount = BalancedGuardrailPack.rules.count
+        let installedCount = totalPresetCount - missing.count
+        let canInstallPack = !selectedToInstall.isEmpty && (packScope == .global || resolvedPackCwd != nil)
 
-            Group {
-                if missing.isEmpty {
-                    statusPill(title: "已配置推荐模板", tint: PulsePalette.emerald)
-                } else {
-                    VigilActionButton(
-                        title: missing.count == BalancedGuardrailPack.rules.count ? "一键配置 \(BalancedGuardrailPack.rules.count) 条" : "补齐剩余 \(missing.count) 条",
-                        icon: "wand.and.stars",
-                        tone: .primary
-                    ) {
-                        for preset in missing {
-                            store.upsertPolicyRule(
-                                scope: .global,
-                                cwd: nil,
-                                ruleId: preset.id,
-                                pattern: preset.pattern,
-                                action: preset.action,
-                                reason: preset.reason,
-                                enabled: true
+        return VStack(alignment: .leading, spacing: 11) {
+            HStack(alignment: .center, spacing: 12) {
+                Image(systemName: "wand.and.stars")
+                    .font(VigilSettingsTypography.cardTitle)
+                    .foregroundStyle(PulsePalette.sky)
+                    .frame(width: 28, height: 28)
+                    .background(
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                            .fill(PulsePalette.sky.opacity(0.14))
+                    )
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Text("日常稳妥护栏（按条勾选推荐模板）")
+                            .font(VigilSettingsTypography.rowTitleStrong)
+                            .foregroundStyle(VigilSettingsTheme.rowTitle)
+
+                        Text("当前范围已装 \(installedCount)/\(totalPresetCount)")
+                            .font(VigilSettingsTypography.captionMedium)
+                            .monospacedDigit()
+                            .foregroundStyle(missing.isEmpty ? PulsePalette.emerald : VigilSettingsTheme.metaText)
+                    }
+
+                    Text("默认不拦截日常开发，按需勾选要启用的护栏条并自选全局或指定项目写入。")
+                        .font(VigilSettingsTypography.body)
+                        .foregroundStyle(VigilSettingsTheme.rowDescription)
+                        .lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                Group {
+                    if missing.isEmpty {
+                        VigilSoftTag(
+                            title: "已配置全部模板",
+                            tint: PulsePalette.emerald,
+                            fillOpacity: 0.14,
+                            icon: "checkmark.circle.fill"
+                        )
+                    } else {
+                        VigilActionButton(
+                            title: "安装所选（\(selectedToInstall.count) 条）",
+                            icon: "wand.and.stars",
+                            tone: .accent
+                        ) {
+                            guard canInstallPack else { return }
+                            let targetScope: PolicyRuleScope = packScope == .privateProject ? .privateProject : .global
+                            let targetCwd: String? = targetScope == .privateProject ? resolvedPackCwd : nil
+                            for preset in selectedToInstall {
+                                store.upsertPolicyRule(
+                                    scope: targetScope,
+                                    cwd: targetCwd,
+                                    ruleId: preset.id,
+                                    pattern: preset.pattern,
+                                    action: preset.action,
+                                    reason: preset.reason,
+                                    enabled: true
+                                )
+                            }
+                            let scopeLabel = targetScope == .global
+                                ? "全局"
+                                : (knownProjects.first(where: { $0.cwd == targetCwd })?.name ?? "指定项目")
+                            store.showToast("已写入\(scopeLabel)推荐护栏（\(selectedToInstall.count) 条），修改即热生效")
+                        }
+                        .disabled(!canInstallPack)
+                        .opacity(canInstallPack ? 1.0 : 0.45)
+                    }
+                }
+                .layoutPriority(1)
+            }
+
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: 150, maximum: 220), spacing: 6)],
+                alignment: .leading,
+                spacing: 6
+            ) {
+                ForEach(BalancedGuardrailPack.rules) { preset in
+                    let isInstalled = !missingIds.contains(preset.id)
+                    let isSelected = !deselectedPackRuleIds.contains(preset.id)
+                    if isInstalled {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(VigilSettingsTypography.captionStrong)
+                                .foregroundStyle(PulsePalette.emerald)
+                            Text(preset.shortTitle)
+                                .font(VigilSettingsTypography.captionMedium)
+                                .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
+                                .lineLimit(1)
+                            Spacer(minLength: 2)
+                            Text("已装")
+                                .font(VigilSettingsTypography.captionMedium)
+                                .foregroundStyle(PulsePalette.emerald)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                .fill(PulsePalette.emerald.opacity(0.08))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                .stroke(PulsePalette.emerald.opacity(0.22), lineWidth: 1)
+                        )
+                        .help(preset.reason)
+                    } else {
+                        Button {
+                            if isSelected {
+                                deselectedPackRuleIds.insert(preset.id)
+                            } else {
+                                deselectedPackRuleIds.remove(preset.id)
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                    .font(VigilSettingsTypography.captionStrong)
+                                    .foregroundStyle(isSelected ? PulsePalette.sky : VigilSettingsTheme.metaText)
+                                Text(preset.shortTitle)
+                                    .font(VigilSettingsTypography.captionMedium)
+                                    .foregroundStyle(isSelected ? VigilSettingsTheme.rowTitle : VigilSettingsTheme.rowDescription)
+                                    .lineLimit(1)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(
+                                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                    .fill(isSelected ? PulsePalette.sky.opacity(0.14) : Color.white.opacity(0.04))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                    .stroke(isSelected ? PulsePalette.sky.opacity(0.36) : Color.white.opacity(0.08), lineWidth: 1)
                             )
                         }
-                        store.showToast("已一键配置推荐护栏模板（\(missing.count) 条），修改即热生效")
+                        .buttonStyle(.plain)
+                        .focusable(false)
+                        .focusEffectDisabled()
+                        .help(preset.reason)
                     }
                 }
             }
-            .layoutPriority(1)
+
+            HStack(spacing: 8) {
+                Text("写入范围")
+                    .font(VigilSettingsTypography.captionMedium)
+                    .foregroundStyle(VigilSettingsTheme.metaText)
+
+                VigilSegmentedPicker(
+                    options: availableScopeOptions,
+                    selection: packScope,
+                    titleForOption: \.compactTitle,
+                    expands: false
+                ) { next in
+                    packScope = next
+                    if next == .privateProject && packProjectCwd == nil {
+                        packProjectCwd = defaultProjectCwd
+                    }
+                }
+
+                if packScope == .privateProject {
+                    projectScopeMenu(
+                        selectedCwd: Binding(
+                            get: { resolvedPackCwd },
+                            set: { packProjectCwd = $0 }
+                        )
+                    )
+                }
+
+                Spacer(minLength: 0)
+            }
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 14)
         .padding(.vertical, 12)
+        .background(
+            RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                .fill(VigilSettingsTheme.insetSurface)
+        )
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
     }
 
     private var repoRulesSection: some View {
         VigilSettingsSection("项目仓库自带红线（只读 · 已自动生效）") {
             HStack(spacing: 8) {
                 Image(systemName: "folder.badge.gearshape")
-                    .font(.system(size: 12, weight: .medium))
+                    .font(VigilSettingsTypography.control)
                     .foregroundStyle(PulsePalette.sky.opacity(0.85))
                 Text("以下规则来自项目仓库的 .agentpulse/rules.json，随仓库版本控制自动生效；如需修改请点击右侧打开源文件。")
-                    .font(.system(size: 12, weight: .regular))
+                    .font(VigilSettingsTypography.body)
                     .foregroundStyle(VigilSettingsTheme.rowDescription)
-                    .lineSpacing(2.5)
+                    .lineSpacing(3)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.horizontal, 16)
@@ -842,12 +1535,14 @@ struct RulesAndAuditView: View {
         let trimmedReason = newReason.trimmingCharacters(in: .whitespacesAndNewlines)
         let regexValidation = CommandGuardRegexValidator.validate(newPattern)
         let hasInvalidRegex = !trimmedPattern.isEmpty && !regexValidation.isValid
-        let canSave = !trimmedPattern.isEmpty && regexValidation.isValid && !trimmedReason.isEmpty
+        let resolvedAddCwd = Self.resolvedTargetCwd(addProjectCwd, fallback: defaultProjectCwd)
+        let missingProjectTarget = addScope == .privateProject && resolvedAddCwd == nil
+        let canSave = !trimmedPattern.isEmpty && regexValidation.isValid && !trimmedReason.isEmpty && !missingProjectTarget
 
         return VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 8) {
                 Text("快速场景模板（点一下自动填好，不用手写正则）")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(VigilSettingsTypography.controlStrong)
                     .foregroundStyle(VigilSettingsTheme.rowTitle)
 
                 LazyVGrid(
@@ -864,20 +1559,28 @@ struct RulesAndAuditView: View {
                             newReason = preset.reason
                             newPattern = preset.pattern
                             addAction = preset.action
+                            addChipInput = ""
+                            syncChipEditorState(
+                                for: preset.pattern,
+                                ruleId: nil,
+                                mode: $addPatternMode,
+                                chipState: $addChipState,
+                                advancedNotice: $addAdvancedModeNotice
+                            )
                         } label: {
                             HStack(spacing: 8) {
                                 Image(systemName: preset.icon)
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(isSelected ? PulsePalette.sky : Color.white.opacity(0.72))
+                                    .font(VigilSettingsTypography.controlStrong)
+                                    .foregroundStyle(isSelected ? PulsePalette.sky : VigilSettingsTheme.bodyEmphasis)
                                     .frame(width: 18)
 
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(preset.title)
-                                        .font(.system(size: 12, weight: .semibold))
+                                        .font(VigilSettingsTypography.controlStrong)
                                         .foregroundStyle(VigilSettingsTheme.rowTitle)
                                         .lineLimit(1)
                                     Text(preset.action == .deny ? "直接拦截" : "弹窗确认")
-                                        .font(.system(size: 10.5, weight: .medium))
+                                        .font(VigilSettingsTypography.captionMedium)
                                         .foregroundStyle(preset.action == .deny ? PulsePalette.coral.opacity(0.88) : PulsePalette.amber.opacity(0.88))
                                 }
 
@@ -887,13 +1590,13 @@ struct RulesAndAuditView: View {
                             .padding(.vertical, 8)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(isSelected ? PulsePalette.sky.opacity(0.12) : Color.white.opacity(0.04))
+                                RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                                    .fill(isSelected ? PulsePalette.sky.opacity(0.14) : VigilSettingsTheme.insetSurface)
                             )
                             .overlay(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
                                     .stroke(
-                                        isSelected ? PulsePalette.sky.opacity(0.40) : Color.white.opacity(0.09),
+                                        isSelected ? PulsePalette.sky.opacity(0.36) : Color.clear,
                                         lineWidth: 1
                                     )
                             )
@@ -905,129 +1608,56 @@ struct RulesAndAuditView: View {
                 }
             }
 
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .center, spacing: 10) {
-                    Text("人话说明")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(VigilSettingsTheme.rowDescription)
-                        .frame(width: 78, alignment: .leading)
-
-                    TextField("必填，例如：部署生产前必须确认", text: $newReason)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12.5, weight: .regular))
-                        .foregroundStyle(VigilSettingsTheme.rowTitle)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(Color.black.opacity(0.28))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .stroke(Color.white.opacity(0.12), lineWidth: 1)
-                        )
-                }
-
-                HStack(alignment: .center, spacing: 10) {
-                    Text("命中动作")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(VigilSettingsTheme.rowDescription)
-                        .frame(width: 78, alignment: .leading)
-
-                    VigilSegmentedPicker(
-                        options: RuleActionOption.allCases,
-                        selection: addAction,
-                        titleForOption: \.title,
-                        expands: false
-                    ) { next in
-                        addAction = next
-                    }
-
-                    Spacer(minLength: 0)
-                }
-
-                HStack(alignment: .center, spacing: 10) {
-                    Text("生效范围")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(VigilSettingsTheme.rowDescription)
-                        .frame(width: 78, alignment: .leading)
-
-                    VigilSegmentedPicker(
-                        options: availableScopeOptions,
-                        selection: availableScopeOptions.contains(addScope) ? addScope : .global,
-                        titleForOption: { option in
-                            if option == .privateProject, let project = activeWorkspace?.projectName, !project.isEmpty {
-                                return "仅当前项目（\(project)）"
-                            }
-                            return option.title
-                        },
-                        expands: false
-                    ) { next in
+            ruleEditorFields(
+                ruleId: nil,
+                reason: $newReason,
+                pattern: $newPattern,
+                action: $addAction,
+                scope: Binding(
+                    get: { addScope },
+                    set: { next in
                         addScope = next
-                    }
-
-                    Spacer(minLength: 0)
-                }
-
-                HStack(alignment: .center, spacing: 10) {
-                    Text("匹配命令正则")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(VigilSettingsTheme.rowDescription)
-                        .frame(width: 78, alignment: .leading)
-
-                    TextField(#"例如：\bgit\s+push\b[^\n]*--force"#, text: $newPattern)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12, weight: .medium, design: .monospaced))
-                        .foregroundStyle(Color.white.opacity(0.84))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(Color.black.opacity(0.28))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .stroke(
-                                    hasInvalidRegex
-                                        ? PulsePalette.coral.opacity(0.68)
-                                        : Color.white.opacity(0.10),
-                                    lineWidth: 1
-                                )
-                        )
-                }
-
-                if hasInvalidRegex, let errorMessage = regexValidation.errorMessage {
-                    HStack(alignment: .center, spacing: 6) {
-                        Color.clear
-                            .frame(width: 78, height: 1)
-
-                        HStack(spacing: 5) {
-                            Image(systemName: "exclamationmark.triangle")
-                                .font(.system(size: 11, weight: .semibold))
-                            Text(errorMessage)
-                                .font(.system(size: 11, weight: .medium))
+                        if next == .privateProject && addProjectCwd == nil {
+                            addProjectCwd = defaultProjectCwd
                         }
-                        .foregroundStyle(PulsePalette.coral.opacity(0.92))
                     }
-                }
-            }
+                ),
+                selectedProjectCwd: Binding(
+                    get: { resolvedAddCwd },
+                    set: { addProjectCwd = $0 }
+                ),
+                scopeOptions: availableScopeOptions,
+                patternMode: $addPatternMode,
+                chipState: $addChipState,
+                chipInput: $addChipInput,
+                testCommand: $addTestCommand,
+                advancedModeNotice: $addAdvancedModeNotice,
+                regexValidation: regexValidation,
+                hasInvalidRegex: hasInvalidRegex
+            )
 
             HStack(spacing: 8) {
                 if hasInvalidRegex {
                     Text("请先修正上方的正则表达式语法错误")
-                        .font(.system(size: 11, weight: .medium))
+                        .font(VigilSettingsTypography.captionMedium)
                         .foregroundStyle(PulsePalette.coral.opacity(0.88))
+                } else if missingProjectTarget {
+                    Text("请先在「生效范围」中选择一个项目目录")
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
                 } else if !canSave {
-                    Text("请先选择上方模板，或填写「人话说明」与「匹配命令正则」")
-                        .font(.system(size: 11, weight: .regular))
-                        .foregroundStyle(Color.white.opacity(0.46))
+                    Text("请先选择上方模板，或填写「人话说明」并勾选/添加拦截命令")
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
                 }
 
                 Spacer(minLength: 0)
 
                 VigilActionButton(title: "取消", tone: .neutral) {
-                    resetAddRuleForm()
-                    isAddingRule = false
+                    withAnimation(expandCollapseAnimation) {
+                        resetAddRuleForm()
+                        isAddingRule = false
+                    }
                 }
 
                 VigilActionButton(
@@ -1036,10 +1666,10 @@ struct RulesAndAuditView: View {
                     tone: .emerald
                 ) {
                     guard canSave else { return }
-                    let resolvedScope: PolicyRuleScope = (addScope == .privateProject && activeWorkspace != nil)
+                    let resolvedScope: PolicyRuleScope = (addScope == .privateProject && resolvedAddCwd != nil)
                         ? .privateProject
                         : .global
-                    let resolvedCwd = resolvedScope == .privateProject ? activeWorkspace?.cwd : nil
+                    let resolvedCwd = resolvedScope == .privateProject ? resolvedAddCwd : nil
                     store.upsertPolicyRule(
                         scope: resolvedScope,
                         cwd: resolvedCwd,
@@ -1049,16 +1679,597 @@ struct RulesAndAuditView: View {
                         reason: trimmedReason,
                         enabled: true
                     )
-                    resetAddRuleForm()
-                    isAddingRule = false
+                    withAnimation(expandCollapseAnimation) {
+                        resetAddRuleForm()
+                        isAddingRule = false
+                    }
                 }
                 .disabled(!canSave)
                 .opacity(canSave ? 1.0 : 0.45)
             }
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 14)
         .padding(.vertical, 14)
-        .background(Color.white.opacity(0.02))
+        .background(
+            RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                .fill(VigilSettingsTheme.insetSurface)
+        )
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+    }
+
+    private func inlineEditRuleForm(
+        for originalRule: PersistedCommandGuardSummary,
+        liveRule: PersistedCommandGuardSummary
+    ) -> some View {
+        let trimmedPattern = editPattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedReason = editReason.trimmingCharacters(in: .whitespacesAndNewlines)
+        let regexValidation = CommandGuardRegexValidator.validate(editPattern)
+        let hasInvalidRegex = !trimmedPattern.isEmpty && !regexValidation.isValid
+
+        let originalScopeOption: RuleAddScopeOption = originalRule.scope == .privateProject ? .privateProject : .global
+        let originalAction = RuleActionOption(rawAction: originalRule.action)
+        let originalProjectCwd = originalRule.cwd.map(Self.normalizedProjectPath).flatMap { $0.isEmpty ? nil : $0 }
+
+        let editScopeOptions: [RuleAddScopeOption] = [.global, .privateProject]
+        let selectedScopeOption: RuleAddScopeOption = editScopeOptions.contains(editScope) ? editScope : .global
+        let resolvedScope: PolicyRuleScope = selectedScopeOption == .privateProject ? .privateProject : .global
+        let resolvedCwd: String? = resolvedScope == .privateProject
+            ? Self.resolvedTargetCwd(editProjectCwd, fallback: originalProjectCwd ?? defaultProjectCwd)
+            : nil
+
+        let normalizedOriginalCwd = originalProjectCwd ?? ""
+        let normalizedResolvedCwd = resolvedCwd.map(Self.normalizedProjectPath) ?? ""
+        let cwdChanged = resolvedScope == .privateProject && normalizedResolvedCwd != normalizedOriginalCwd
+        let missingProjectTarget = resolvedScope == .privateProject && normalizedResolvedCwd.isEmpty
+
+        let hasChanges =
+            trimmedReason != originalRule.reason.trimmingCharacters(in: .whitespacesAndNewlines)
+            || trimmedPattern != originalRule.pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+            || editAction != originalAction
+            || selectedScopeOption != originalScopeOption
+            || cwdChanged
+        let canSave = !trimmedPattern.isEmpty && regexValidation.isValid && !trimmedReason.isEmpty && hasChanges && !missingProjectTarget
+
+        return VStack(alignment: .leading, spacing: 14) {
+            ruleEditorFields(
+                ruleId: originalRule.id,
+                reason: $editReason,
+                pattern: $editPattern,
+                action: $editAction,
+                scope: Binding(
+                    get: { selectedScopeOption },
+                    set: { next in
+                        editScope = next
+                        if next == .privateProject && editProjectCwd == nil {
+                            editProjectCwd = originalProjectCwd ?? defaultProjectCwd
+                        }
+                    }
+                ),
+                selectedProjectCwd: Binding(
+                    get: { resolvedCwd },
+                    set: { editProjectCwd = $0 }
+                ),
+                scopeOptions: editScopeOptions,
+                patternMode: $editPatternMode,
+                chipState: $editChipState,
+                chipInput: $editChipInput,
+                testCommand: $editTestCommand,
+                advancedModeNotice: $editAdvancedModeNotice,
+                regexValidation: regexValidation,
+                hasInvalidRegex: hasInvalidRegex
+            )
+
+            HStack(spacing: 8) {
+                if hasInvalidRegex {
+                    Text("请先修正上方的正则表达式语法错误")
+                        .font(VigilSettingsTypography.captionMedium)
+                        .foregroundStyle(PulsePalette.coral.opacity(0.88))
+                } else if missingProjectTarget {
+                    Text("请先在「生效范围」中选择一个项目目录")
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
+                } else if trimmedReason.isEmpty || trimmedPattern.isEmpty {
+                    Text("请填写「人话说明」并勾选/添加拦截命令")
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
+                } else if !hasChanges {
+                    Text("未修改内容")
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
+                }
+
+                Spacer(minLength: 0)
+
+                VigilActionButton(title: "取消", tone: .neutral) {
+                    withAnimation(expandCollapseAnimation) {
+                        resetEditRuleForm()
+                    }
+                }
+
+                VigilActionButton(
+                    title: "保存修改",
+                    icon: "checkmark",
+                    tone: .emerald
+                ) {
+                    guard canSave else { return }
+                    let scopeChanged = resolvedScope != originalRule.scope
+                        || (resolvedScope == .privateProject && normalizedResolvedCwd != normalizedOriginalCwd)
+                    store.upsertPolicyRule(
+                        scope: resolvedScope,
+                        cwd: resolvedCwd,
+                        ruleId: originalRule.id,
+                        pattern: trimmedPattern,
+                        action: editAction.rawValue,
+                        reason: trimmedReason,
+                        enabled: liveRule.enabled
+                    )
+                    if scopeChanged, !originalRule.filePath.isEmpty {
+                        store.deletePolicyRule(filePath: originalRule.filePath, ruleId: originalRule.id)
+                    }
+                    withAnimation(expandCollapseAnimation) {
+                        resetEditRuleForm()
+                    }
+                }
+                .disabled(!canSave)
+                .opacity(canSave ? 1.0 : 0.45)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 14)
+        .background(
+            RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                .fill(VigilSettingsTheme.insetSurface)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                .stroke(PulsePalette.sky.opacity(0.22), lineWidth: 1)
+        )
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+    }
+
+    private func ruleEditorFields(
+        ruleId: String?,
+        reason: Binding<String>,
+        pattern: Binding<String>,
+        action: Binding<RuleActionOption>,
+        scope: Binding<RuleAddScopeOption>,
+        selectedProjectCwd: Binding<String?>,
+        scopeOptions: [RuleAddScopeOption],
+        patternMode: Binding<RulePatternEditorMode>,
+        chipState: Binding<CommandGuardPatternHelper.ParsedChipState>,
+        chipInput: Binding<String>,
+        testCommand: Binding<String>,
+        advancedModeNotice: Binding<Bool>,
+        regexValidation: CommandGuardRegexValidator.ValidationResult,
+        hasInvalidRegex: Bool
+    ) -> some View {
+        let sandboxStatus = CommandGuardPatternHelper.testCommand(testCommand.wrappedValue, against: pattern.wrappedValue)
+        let trimmedPattern = pattern.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 10) {
+                Text("人话说明")
+                    .font(VigilSettingsTypography.control)
+                    .foregroundStyle(VigilSettingsTheme.rowDescription)
+                    .frame(width: 78, alignment: .leading)
+
+                TextField("必填，例如：部署生产前必须确认", text: reason)
+                    .textFieldStyle(.plain)
+                    .font(VigilSettingsTypography.body)
+                    .foregroundStyle(VigilSettingsTheme.rowTitle)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                            .fill(VigilSettingsTheme.codeSurface)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                            .stroke(Color.white.opacity(0.10), lineWidth: 1)
+                    )
+            }
+
+            HStack(alignment: .center, spacing: 10) {
+                Text("命中动作")
+                    .font(VigilSettingsTypography.control)
+                    .foregroundStyle(VigilSettingsTheme.rowDescription)
+                    .frame(width: 78, alignment: .leading)
+
+                VigilSegmentedPicker(
+                    options: RuleActionOption.allCases,
+                    selection: action.wrappedValue,
+                    titleForOption: \.title,
+                    expands: false
+                ) { next in
+                    action.wrappedValue = next
+                }
+
+                Spacer(minLength: 0)
+            }
+
+            HStack(alignment: .center, spacing: 10) {
+                Text("生效范围")
+                    .font(VigilSettingsTypography.control)
+                    .foregroundStyle(VigilSettingsTheme.rowDescription)
+                    .frame(width: 78, alignment: .leading)
+
+                VigilSegmentedPicker(
+                    options: scopeOptions,
+                    selection: scope.wrappedValue,
+                    titleForOption: \.title,
+                    expands: false
+                ) { next in
+                    scope.wrappedValue = next
+                }
+
+                if scope.wrappedValue == .privateProject {
+                    projectScopeMenu(selectedCwd: selectedProjectCwd)
+                }
+
+                Spacer(minLength: 0)
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .center, spacing: 10) {
+                    Text("拦截命令")
+                        .font(VigilSettingsTypography.control)
+                        .foregroundStyle(VigilSettingsTheme.rowDescription)
+                        .frame(width: 78, alignment: .leading)
+
+                    VigilSegmentedPicker(
+                        options: RulePatternEditorMode.allCases,
+                        selection: patternMode.wrappedValue,
+                        titleForOption: \.title,
+                        expands: false
+                    ) { next in
+                        if next == .visualChips {
+                            if let parsed = CommandGuardPatternHelper.parseToChips(
+                                pattern: pattern.wrappedValue,
+                                ruleId: ruleId
+                            ) {
+                                chipState.wrappedValue = parsed
+                                advancedModeNotice.wrappedValue = false
+                                patternMode.wrappedValue = .visualChips
+                            } else {
+                                advancedModeNotice.wrappedValue = true
+                                patternMode.wrappedValue = .advancedRegex
+                            }
+                        } else {
+                            advancedModeNotice.wrappedValue = false
+                            patternMode.wrappedValue = .advancedRegex
+                        }
+                    }
+
+                    Spacer(minLength: 0)
+                }
+
+                HStack(alignment: .top, spacing: 10) {
+                    Color.clear
+                        .frame(width: 78, height: 1)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        if patternMode.wrappedValue == .visualChips {
+                            if !chipState.wrappedValue.options.isEmpty {
+                                LazyVGrid(
+                                    columns: [GridItem(.adaptive(minimum: 122, maximum: 220), spacing: 6)],
+                                    alignment: .leading,
+                                    spacing: 6
+                                ) {
+                                    ForEach(chipState.wrappedValue.options) { option in
+                                        let isSelected = chipState.wrappedValue.selectedIds.contains(option.id)
+                                        HStack(spacing: 5) {
+                                            Button {
+                                                var nextSelected = chipState.wrappedValue.selectedIds
+                                                if isSelected {
+                                                    nextSelected.remove(option.id)
+                                                } else {
+                                                    nextSelected.insert(option.id)
+                                                }
+                                                let updated = CommandGuardPatternHelper.ParsedChipState(
+                                                    options: chipState.wrappedValue.options,
+                                                    selectedIds: nextSelected
+                                                )
+                                                chipState.wrappedValue = updated
+                                                pattern.wrappedValue = CommandGuardPatternHelper.compilePattern(from: updated)
+                                            } label: {
+                                                HStack(spacing: 5) {
+                                                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                                        .font(VigilSettingsTypography.captionStrong)
+                                                        .foregroundStyle(isSelected ? PulsePalette.sky : VigilSettingsTheme.metaText)
+
+                                                    Text(option.label)
+                                                        .font(VigilSettingsTypography.captionMedium)
+                                                        .foregroundStyle(isSelected ? VigilSettingsTheme.rowTitle : VigilSettingsTheme.rowDescription)
+                                                        .lineLimit(1)
+                                                        .truncationMode(.middle)
+                                                }
+                                            }
+                                            .buttonStyle(.plain)
+                                            .focusable(false)
+                                            .focusEffectDisabled()
+
+                                            if !option.isPreset {
+                                                Spacer(minLength: 2)
+                                                Button {
+                                                    let remainingOptions = chipState.wrappedValue.options.filter { $0.id != option.id }
+                                                    var nextSelected = chipState.wrappedValue.selectedIds
+                                                    nextSelected.remove(option.id)
+                                                    let updated = CommandGuardPatternHelper.ParsedChipState(
+                                                        options: remainingOptions,
+                                                        selectedIds: nextSelected
+                                                    )
+                                                    chipState.wrappedValue = updated
+                                                    pattern.wrappedValue = CommandGuardPatternHelper.compilePattern(from: updated)
+                                                } label: {
+                                                    Image(systemName: "xmark")
+                                                        .font(VigilSettingsTypography.caption)
+                                                        .foregroundStyle(VigilSettingsTheme.metaText)
+                                                }
+                                                .buttonStyle(.plain)
+                                                .focusable(false)
+                                                .focusEffectDisabled()
+                                                .help("移除此命令")
+                                            }
+                                        }
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 5)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                                .fill(isSelected ? PulsePalette.sky.opacity(0.14) : Color.white.opacity(0.04))
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                                .stroke(isSelected ? PulsePalette.sky.opacity(0.36) : Color.white.opacity(0.08), lineWidth: 1)
+                                        )
+                                    }
+                                }
+                            } else {
+                                Text("在下方输入要匹配的命令关键词，点「添加」或按回车加入勾选列表。")
+                                    .font(VigilSettingsTypography.caption)
+                                    .foregroundStyle(VigilSettingsTheme.metaText)
+                            }
+
+                            HStack(spacing: 8) {
+                                TextField("输入命令关键词（逗号分隔，回车加入），如 mcak release", text: chipInput)
+                                    .textFieldStyle(.plain)
+                                    .font(VigilSettingsTypography.body)
+                                    .foregroundStyle(VigilSettingsTheme.rowTitle)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                            .fill(VigilSettingsTheme.codeSurface)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                            .stroke(Color.white.opacity(0.10), lineWidth: 1)
+                                    )
+                                    .onSubmit {
+                                        commitChipInput(
+                                            chipInput: chipInput,
+                                            chipState: chipState,
+                                            pattern: pattern
+                                        )
+                                    }
+
+                                let hasInputText = !chipInput.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                VigilActionButton(
+                                    title: "添加",
+                                    icon: "plus",
+                                    tone: .accent,
+                                    compact: true
+                                ) {
+                                    commitChipInput(
+                                        chipInput: chipInput,
+                                        chipState: chipState,
+                                        pattern: pattern
+                                    )
+                                }
+                                .disabled(!hasInputText)
+                                .opacity(hasInputText ? 1.0 : 0.45)
+                            }
+
+                            if !trimmedPattern.isEmpty {
+                                Text("正则：\(trimmedPattern)")
+                                    .font(VigilSettingsTypography.code)
+                                    .foregroundStyle(VigilSettingsTheme.regexText)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .help(trimmedPattern)
+                            }
+                        } else {
+                            TextField(#"例如：\bgit\s+push\b[^\n]*--force"#, text: pattern)
+                                .textFieldStyle(.plain)
+                                .font(VigilSettingsTypography.bodyCode)
+                                .foregroundStyle(VigilSettingsTheme.rowTitle)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(
+                                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                        .fill(VigilSettingsTheme.codeSurface)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                        .stroke(
+                                            hasInvalidRegex
+                                                ? PulsePalette.coral.opacity(0.68)
+                                                : Color.white.opacity(0.10),
+                                            lineWidth: 1
+                                        )
+                                )
+
+                            if advancedModeNotice.wrappedValue {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "info.circle")
+                                        .font(VigilSettingsTypography.captionStrong)
+                                    Text("当前正则含高级语法（如前瞻/通配），请直接在此编辑")
+                                        .font(VigilSettingsTypography.captionMedium)
+                                }
+                                .foregroundStyle(PulsePalette.sky.opacity(0.90))
+                            }
+
+                            if hasInvalidRegex, let errorMessage = regexValidation.errorMessage {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "exclamationmark.triangle")
+                                        .font(VigilSettingsTypography.captionStrong)
+                                    Text(errorMessage)
+                                        .font(VigilSettingsTypography.captionMedium)
+                                }
+                                .foregroundStyle(PulsePalette.coral.opacity(0.92))
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+
+            HStack(alignment: .center, spacing: 10) {
+                Text("试测命令")
+                    .font(VigilSettingsTypography.control)
+                    .foregroundStyle(VigilSettingsTheme.rowDescription)
+                    .frame(width: 78, alignment: .leading)
+
+                TextField("试测一条命令，例如 mcak release 0.7.0.1", text: testCommand)
+                    .textFieldStyle(.plain)
+                    .font(VigilSettingsTypography.bodyCode)
+                    .foregroundStyle(VigilSettingsTheme.rowTitle)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                            .fill(VigilSettingsTheme.codeSurface)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                            .stroke(Color.white.opacity(0.10), lineWidth: 1)
+                    )
+
+                sandboxStatusBadge(status: sandboxStatus, action: action.wrappedValue)
+                    .layoutPriority(1)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func sandboxStatusBadge(
+        status: CommandGuardPatternHelper.CommandSandboxStatus,
+        action: RuleActionOption
+    ) -> some View {
+        switch status {
+        case .empty:
+            EmptyView()
+        case .invalidRegex:
+            VigilSoftTag(
+                title: "正则无效",
+                tint: PulsePalette.coral,
+                fillOpacity: 0.14,
+                icon: "exclamationmark.triangle"
+            )
+        case .allowed:
+            VigilSoftTag(
+                title: "放行",
+                tint: PulsePalette.emerald,
+                fillOpacity: 0.14,
+                icon: "checkmark.circle"
+            )
+        case .matched:
+            switch action {
+            case .confirm:
+                VigilSoftTag(
+                    title: "会弹窗确认",
+                    tint: PulsePalette.amber,
+                    fillOpacity: 0.16,
+                    icon: "exclamationmark.shield"
+                )
+            case .deny:
+                VigilSoftTag(
+                    title: "会直接拦截",
+                    tint: PulsePalette.coral,
+                    fillOpacity: 0.16,
+                    icon: "xmark.octagon"
+                )
+            case .allow:
+                VigilSoftTag(
+                    title: "会静默放行",
+                    tint: PulsePalette.sky,
+                    fillOpacity: 0.16,
+                    icon: "checkmark.circle.fill"
+                )
+            }
+        }
+    }
+
+    private func projectScopeMenu(selectedCwd: Binding<String?>) -> some View {
+        let normalizedSelected = selectedCwd.wrappedValue.map(Self.normalizedProjectPath) ?? ""
+        let matchedOption = knownProjects.first { $0.cwd == normalizedSelected }
+        let displayName: String = {
+            if let matchedOption { return matchedOption.name }
+            if !normalizedSelected.isEmpty {
+                let last = URL(fileURLWithPath: normalizedSelected).lastPathComponent
+                return last.isEmpty ? normalizedSelected : last
+            }
+            return "选择项目…"
+        }()
+        let hasSelection = !normalizedSelected.isEmpty
+
+        return Menu {
+            ForEach(knownProjects) { project in
+                Button {
+                    selectedCwd.wrappedValue = project.cwd
+                } label: {
+                    let isSelected = project.cwd == normalizedSelected
+                    Label {
+                        Text("\(project.name)（\(Self.abbreviatedPath(project.cwd))）")
+                    } icon: {
+                        if isSelected {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
+            if !knownProjects.isEmpty {
+                Divider()
+            }
+            Button {
+                pickProjectDirectory(initialPath: selectedCwd.wrappedValue) { picked in
+                    selectedCwd.wrappedValue = picked.cwd
+                }
+            } label: {
+                Label("选择其他文件夹…", systemImage: "folder.badge.plus")
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "folder")
+                    .font(VigilSettingsTypography.captionMedium)
+                    .foregroundStyle(PulsePalette.sky)
+                Text(displayName)
+                    .font(VigilSettingsTypography.control)
+                    .foregroundStyle(hasSelection ? VigilSettingsTheme.rowTitle : VigilSettingsTheme.metaText)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(VigilSettingsTypography.caption)
+                    .foregroundStyle(VigilSettingsTheme.metaText)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                    .fill(VigilSettingsTheme.codeSurface)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                    .stroke(Color.white.opacity(0.12), lineWidth: 1)
+            )
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .focusable(false)
+        .focusEffectDisabled()
+        .help(hasSelection ? normalizedSelected : "选择该规则生效的项目文件夹")
     }
 
     private func humanFirstRuleRow(
@@ -1066,6 +2277,8 @@ struct RulesAndAuditView: View {
         isReadOnlyRepo: Bool
     ) -> some View {
         let actionMeta = Self.ruleActionMeta(rule.action)
+        let editKey = Self.ruleEditKey(for: rule)
+        let isEditing = !isReadOnlyRepo && editingRuleKey == editKey
         let trimmedReason = rule.reason.trimmingCharacters(in: .whitespacesAndNewlines)
         let primaryHeadline = trimmedReason.isEmpty ? rule.pattern : trimmedReason
         let projectLabel = rule.projectName?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1085,38 +2298,50 @@ struct RulesAndAuditView: View {
                 return "仓库红线"
             }
         }()
-        let scopeTint: Color = {
-            switch rule.scope {
-            case .global: return PulsePalette.sky
-            case .privateProject: return PulsePalette.emerald
-            case .repo: return Color.white.opacity(0.72)
-            }
-        }()
 
         return HStack(alignment: .center, spacing: 14) {
             VStack(alignment: .leading, spacing: 6) {
                 Text(primaryHeadline)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(rule.enabled ? VigilSettingsTheme.rowTitle : Color.white.opacity(0.45))
+                    .font(VigilSettingsTypography.rowTitle)
+                    .foregroundStyle(rule.enabled ? VigilSettingsTheme.rowTitle : VigilSettingsTheme.metaText)
                     .fixedSize(horizontal: false, vertical: true)
 
                 HStack(spacing: 7) {
-                    statusPill(title: actionMeta.title, tint: actionMeta.tint)
-                    statusPill(title: scopeBadgeTitle, tint: scopeTint)
+                    VigilSoftTag(
+                        title: actionMeta.title,
+                        tint: actionMeta.tint,
+                        fillOpacity: 0.14
+                    )
+
+                    VigilSoftTag(
+                        title: scopeBadgeTitle,
+                        tint: VigilSettingsTheme.rowDescription,
+                        fillOpacity: 0.06
+                    )
 
                     if rule.hitCount > 0 {
                         Text("命中 \(rule.hitCount) 次")
-                            .font(.system(size: 11, weight: .medium))
+                            .font(VigilSettingsTypography.captionMedium)
                             .monospacedDigit()
-                            .foregroundStyle(PulsePalette.sky.opacity(0.88))
+                            .foregroundStyle(PulsePalette.sky.opacity(0.84))
                             .fixedSize()
                     }
 
-                    Text(rule.pattern)
-                        .font(.system(size: 11, weight: .regular, design: .monospaced))
-                        .foregroundStyle(Color.white.opacity(rule.enabled ? 0.46 : 0.30))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                    if let friendlySummary = CommandGuardPatternHelper.humanSummary(for: rule.pattern, ruleId: rule.id) {
+                        Text(friendlySummary)
+                            .font(VigilSettingsTypography.caption)
+                            .foregroundStyle(rule.enabled ? VigilSettingsTheme.rowDescription : VigilSettingsTheme.metaText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .help("正则：\(rule.pattern)")
+                    } else {
+                        Text(rule.pattern)
+                            .font(VigilSettingsTypography.code)
+                            .foregroundStyle(rule.enabled ? VigilSettingsTheme.regexText : Color.white.opacity(0.24))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help("正则：\(rule.pattern)")
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1124,7 +2349,7 @@ struct RulesAndAuditView: View {
             HStack(spacing: 10) {
                 if isReadOnlyRepo {
                     if !rule.filePath.isEmpty {
-                        VigilActionButton(title: "打开源文件", icon: "arrow.up.forward.square", tone: .neutral) {
+                        VigilGhostLinkButton(title: "打开源文件", icon: "arrow.up.right.square") {
                             AgentInstructionFileResolver.openFileURL(URL(fileURLWithPath: rule.filePath))
                         }
                     }
@@ -1144,26 +2369,18 @@ struct RulesAndAuditView: View {
                         )
                     }
 
-                    Button {
-                        store.deletePolicyRule(filePath: rule.filePath, ruleId: rule.id)
-                    } label: {
-                        Image(systemName: "trash")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(PulsePalette.coral.opacity(0.88))
-                            .frame(width: 28, height: 28)
-                            .background(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .fill(PulsePalette.coral.opacity(0.10))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .stroke(PulsePalette.coral.opacity(0.24), lineWidth: 1)
-                            )
+                    RuleEditIconButton(isActive: isEditing) {
+                        toggleEditRule(rule)
                     }
-                    .buttonStyle(.plain)
-                    .focusable(false)
-                    .focusEffectDisabled()
-                    .help("删除此规则")
+
+                    RuleDeleteIconButton {
+                        if editingRuleKey == editKey {
+                            withAnimation(expandCollapseAnimation) {
+                                resetEditRuleForm()
+                            }
+                        }
+                        store.deletePolicyRule(filePath: rule.filePath, ruleId: rule.id)
+                    }
                 }
             }
             .layoutPriority(1)
@@ -1172,24 +2389,240 @@ struct RulesAndAuditView: View {
         .padding(.vertical, 12)
     }
 
-    // MARK: - Subtab 2: GUI / TUI 原生转发
+    // MARK: - Subtab 2: 原生弹窗与 Hook
 
     @ViewBuilder
     private var hostNativeForwardContent: some View {
         let issues = allHookIssues
+        let drifted = driftedHookSources
+        if let result = store.lastSourceControlResult,
+           result.op == .removeThirdPartyHook {
+            let resultKey = Self.hookCleanupResultKey(for: result)
+            if dismissedHookResultKey != resultKey {
+                hookCleanupResultBanner(result: result, resultKey: resultKey)
+                    .padding(.top, 14)
+            }
+        }
+        if !drifted.isEmpty {
+            hookDriftBanner(sources: drifted)
+                .padding(.top, 14)
+        }
         if !issues.isEmpty {
             hookIssuesHealthSection(issues: issues, isFirst: true)
         }
-        hostNativeSetupSection(isFirst: issues.isEmpty)
+        hookOverviewSection(isFirst: issues.isEmpty)
+            .id("tour-rules-native-forward")
+            .settingsTourAnchor(.rulesNativeForward)
         forwardingPolicySection
         sessionAllowlistSection
+    }
+
+    private func hookDriftBanner(sources: [AgentSourceStatus]) -> some View {
+        let names = sources
+            .map { HarnessWorkshopView.displayAgentName(for: $0.id) }
+            .joined(separator: "、")
+        let title = sources.count == 1
+            ? "\(names) Hook 已被外部配置移除"
+            : "检测到 \(sources.count) 个宿主 Hook 被外部配置移除"
+        let isRestoring = sources.contains { store.inFlightSourceIds.contains($0.id) }
+
+        return HStack(alignment: .center, spacing: 12) {
+            Image(systemName: "arrow.counterclockwise.circle.fill")
+                .font(VigilSettingsTypography.cardTitle)
+                .foregroundStyle(PulsePalette.amber)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(VigilSettingsTypography.rowTitleStrong)
+                    .foregroundStyle(VigilSettingsTheme.rowTitle)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Text("\(names) 原先已开启的 Vigil Hook 当前缺失（常见于 CC Switch 等工具切换或覆写配置），一键恢复不会改动原有 Provider 设置。")
+                    .font(VigilSettingsTypography.body)
+                    .foregroundStyle(VigilSettingsTheme.rowDescription)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: 6) {
+                VigilActionButton(
+                    title: isRestoring
+                        ? "恢复中…"
+                        : (sources.count == 1 ? "一键恢复 Hook" : "一键全部恢复（\(sources.count)）"),
+                    icon: "arrow.counterclockwise",
+                    tone: .accent,
+                    compact: true
+                ) {
+                    for source in sources where !store.inFlightSourceIds.contains(source.id) {
+                        store.toggleAgentSourceHook(sourceId: source.id, install: true)
+                    }
+                }
+                .disabled(isRestoring)
+                .opacity(isRestoring ? 0.6 : 1.0)
+
+                VigilGhostLinkButton(title: "忽略", icon: nil) {
+                    for source in sources where !store.inFlightSourceIds.contains(source.id) {
+                        store.dismissAgentSourceHookDrift(sourceId: source.id)
+                    }
+                }
+                .disabled(isRestoring)
+                .opacity(isRestoring ? 0.5 : 1.0)
+            }
+            .layoutPriority(1)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .background(
+            RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                .fill(PulsePalette.amber.opacity(0.08))
+                .overlay(
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                        .stroke(PulsePalette.amber.opacity(0.28), lineWidth: 1)
+                )
+        )
+    }
+
+    private func hookCleanupResultBanner(
+        result: SourceControlResult,
+        resultKey: String
+    ) -> some View {
+        let tint = result.ok ? PulsePalette.emerald : PulsePalette.coral
+        let icon = result.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+        let trimmed = result.message?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let message = (trimmed?.isEmpty == false ? trimmed! : nil)
+            ?? (result.ok ? "已完成第三方 Hook 清理，原配置已自动备份。" : "第三方 Hook 清理失败，请打开配置文件查看。")
+
+        return HStack(spacing: 10) {
+            Image(systemName: icon)
+                .font(VigilSettingsTypography.controlStrong)
+                .foregroundStyle(tint)
+
+            Text(message)
+                .font(VigilSettingsTypography.body)
+                .foregroundStyle(VigilSettingsTheme.rowTitle)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button {
+                withAnimation(expandCollapseAnimation) {
+                    dismissedHookResultKey = resultKey
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(VigilSettingsTypography.captionMedium)
+                    .foregroundStyle(VigilSettingsTheme.metaText)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .focusEffectDisabled()
+            .accessibilityLabel("关闭清理结果提示")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(
+            RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                .fill(tint.opacity(0.10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                        .stroke(tint.opacity(0.28), lineWidth: 1)
+                )
+        )
     }
 
     private func hookIssuesHealthSection(
         issues: [(source: AgentSourceStatus, issue: ThirdPartyHookIssue)],
         isFirst: Bool
     ) -> some View {
-        VigilSettingsSection("第三方 Hook 健康体检", isFirst: isFirst) {
+        let brokenItems = issues.filter {
+            HookHealthDisplayHelper.coexistenceLevel(for: $0.issue) == .broken
+        }
+        let brokenCount = brokenItems.count
+        let approvalOverlapCount = issues.filter {
+            HookHealthDisplayHelper.coexistenceLevel(for: $0.issue) == .approvalOverlap
+        }.count
+        let serialInfoCount = issues.filter {
+            HookHealthDisplayHelper.coexistenceLevel(for: $0.issue) == .serialInfo
+        }.count
+        let summaryParts: [String] = {
+            var parts: [String] = []
+            if brokenCount > 0 {
+                parts.append("发现 \(brokenCount) 项失效 Hook（可直接一键清理）")
+            }
+            if approvalOverlapCount > 0 {
+                parts.append("\(approvalOverlapCount) 项可能重复弹窗")
+            }
+            if serialInfoCount > 0 {
+                parts.append("\(serialInfoCount) 项正常并存 Hook（非冲突，默认可保留）")
+            }
+            return parts
+        }()
+
+        return VigilSettingsSection("第三方 Hook 健康体检", isFirst: isFirst) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .center, spacing: 10) {
+                    Text(summaryParts.joined(separator: " · "))
+                        .font(VigilSettingsTypography.body)
+                        .monospacedDigit()
+                        .foregroundStyle(VigilSettingsTheme.rowDescription)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    if brokenCount >= 2 {
+                        HStack(spacing: 6) {
+                            if confirmingBatchCleanBroken {
+                                VigilActionButton(
+                                    title: "确认清理 \(brokenCount) 项",
+                                    icon: "checkmark",
+                                    tone: .destructive,
+                                    compact: true
+                                ) {
+                                    for item in brokenItems {
+                                        store.removeThirdPartyHook(
+                                            sourceId: item.source.id,
+                                            hookName: item.issue.name,
+                                            commands: Self.uniqueCommands(for: item.issue)
+                                        )
+                                    }
+                                    confirmingBatchCleanBroken = false
+                                    confirmingRemoveHookKey = nil
+                                }
+
+                                VigilActionButton(
+                                    title: "取消",
+                                    tone: .neutral,
+                                    compact: true
+                                ) {
+                                    confirmingBatchCleanBroken = false
+                                }
+                            } else {
+                                VigilActionButton(
+                                    title: "清理全部失效（\(brokenCount)）",
+                                    icon: "trash",
+                                    tone: .destructive,
+                                    compact: true
+                                ) {
+                                    confirmingRemoveHookKey = nil
+                                    confirmingBatchCleanBroken = true
+                                }
+                            }
+                        }
+                        .layoutPriority(1)
+                    }
+                }
+
+                if confirmingBatchCleanBroken && brokenCount >= 2 {
+                    Text("原配置会自动备份至 ~/.agentpulse/backups")
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+
+            VigilSettingsDivider()
+
             LazyVStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(issues.enumerated()), id: \.offset) { index, entry in
                     if index > 0 {
@@ -1202,216 +2635,474 @@ struct RulesAndAuditView: View {
     }
 
     private func hookIssueRow(source: AgentSourceStatus, issue: ThirdPartyHookIssue) -> some View {
-        let sourceName = AgentBrand.displayName(for: source.id)
-        let isBroken = issue.isBrokenBinary
-        let tint = isBroken ? PulsePalette.coral : PulsePalette.amber
-        let iconName = isBroken ? "exclamationmark.triangle.fill" : "exclamationmark.circle"
-        let pillTitle = isBroken ? "程序已失效" : "并存冲突提示"
+        let sourceName = HarnessWorkshopView.displayAgentName(for: source.id)
+        let coexistenceLevel = HookHealthDisplayHelper.coexistenceLevel(for: issue)
+        let isBroken = coexistenceLevel == .broken
+        let tint: Color = switch coexistenceLevel {
+        case .broken: PulsePalette.coral
+        case .approvalOverlap: PulsePalette.amber
+        case .serialInfo: PulsePalette.sky
+        }
+        let iconName: String = switch coexistenceLevel {
+        case .broken: "exclamationmark.triangle.fill"
+        case .approvalOverlap: "exclamationmark.circle"
+        case .serialInfo: "info.circle"
+        }
+        let pillTitle = HookHealthDisplayHelper.coexistingPillTitle(for: coexistenceLevel)
+        let descriptionText = HookHealthDisplayHelper.coexistingDescription(for: issue)
+        let rowKey = Self.hookIssueRowKey(sourceId: source.id, issue: issue)
+        let cleanupKey = PulseStore.hookCleanupKey(sourceId: source.id, hookName: issue.name)
+        let isCleaning = store.inFlightHookCleanupKeys.contains(cleanupKey)
+        let isExpanded = expandedHookIssueKeys.contains(rowKey)
+        let isConfirmingThisRow = confirmingRemoveHookKey == rowKey
         let trimmedMissingPath = issue.missingPath?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedConfigPath = source.hookConfigPath?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedConfigPath = Self.resolvedConfigPath(issue: issue, source: source)
+        let locationBadge = HookHealthDisplayHelper.locationSummary(for: issue)
+        let commands = Self.uniqueCommands(for: issue)
+        let isCopied = copiedHookPromptKey == rowKey
 
-        return HStack(alignment: .center, spacing: 14) {
-            Image(systemName: iconName)
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(tint)
-                .frame(width: 28, height: 28)
-                .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(tint.opacity(0.14))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .stroke(tint.opacity(0.28), lineWidth: 1)
-                        )
-                )
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: iconName)
+                    .font(VigilSettingsTypography.cardTitle)
+                    .foregroundStyle(tint)
+                    .frame(width: 28, height: 28)
+                    .background(
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                            .fill(tint.opacity(0.14))
+                    )
 
-            VStack(alignment: .leading, spacing: 5) {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 7) {
+                        Text("\(sourceName) · 「\(issue.name)」")
+                            .font(VigilSettingsTypography.rowTitleStrong)
+                            .foregroundStyle(VigilSettingsTheme.rowTitle)
+                            .lineLimit(1)
+
+                        VigilSoftTag(title: pillTitle, tint: tint, fillOpacity: 0.14)
+
+                        if let locationBadge {
+                            Text(locationBadge)
+                                .font(VigilSettingsTypography.code)
+                                .foregroundStyle(VigilSettingsTheme.metaText)
+                                .lineLimit(1)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                        .fill(Color.white.opacity(0.05))
+                                )
+                        }
+                    }
+
+                    Text(descriptionText)
+                        .font(VigilSettingsTypography.body)
+                        .foregroundStyle(VigilSettingsTheme.rowDescription)
+                        .lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if isBroken, let missingPath = trimmedMissingPath, !missingPath.isEmpty {
+                        Text(missingPath)
+                            .font(VigilSettingsTypography.code)
+                            .foregroundStyle(VigilSettingsTheme.metaText)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
                 HStack(spacing: 8) {
-                    Text("\(sourceName) · 第三方 Hook「\(issue.name)」")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(VigilSettingsTheme.rowTitle)
+                    if isBroken {
+                        if isCleaning {
+                            VigilActionButton(
+                                title: "清理中…",
+                                icon: "arrow.triangle.2.circlepath",
+                                tone: .neutral,
+                                compact: true
+                            ) {}
+                            .disabled(true)
+                            .opacity(0.55)
+                        } else if isConfirmingThisRow {
+                            VigilActionButton(
+                                title: "确认删除",
+                                icon: "checkmark",
+                                tone: .destructive,
+                                compact: true
+                            ) {
+                                confirmingRemoveHookKey = nil
+                                store.removeThirdPartyHook(
+                                    sourceId: source.id,
+                                    hookName: issue.name,
+                                    commands: commands
+                                )
+                            }
 
-                    statusPill(title: pillTitle, tint: tint)
-                }
+                            VigilActionButton(
+                                title: "取消",
+                                tone: .neutral,
+                                compact: true
+                            ) {
+                                confirmingRemoveHookKey = nil
+                            }
+                        } else {
+                            VigilActionButton(
+                                title: "一键清理",
+                                icon: "trash",
+                                tone: .destructive,
+                                compact: true
+                            ) {
+                                withAnimation(expandCollapseAnimation) {
+                                    confirmingBatchCleanBroken = false
+                                    confirmingRemoveHookKey = rowKey
+                                    expandedHookIssueKeys.insert(rowKey)
+                                }
+                            }
+                        }
+                    }
 
-                Text(issue.message)
-                    .font(.system(size: 12, weight: .regular))
-                    .foregroundStyle(VigilSettingsTheme.rowDescription)
-                    .lineSpacing(2)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                if let missingPath = trimmedMissingPath, !missingPath.isEmpty {
-                    Text(missingPath)
-                        .font(.system(size: 11, weight: .regular, design: .monospaced))
-                        .foregroundStyle(Color.white.opacity(0.56))
-                        .lineLimit(2)
-                        .truncationMode(.middle)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            if let configPath = trimmedConfigPath, !configPath.isEmpty {
-                VigilActionButton(
-                    title: "打开配置文件",
-                    icon: "doc.text",
-                    tone: .neutral
-                ) {
-                    let expanded = (configPath as NSString).expandingTildeInPath
-                    NSWorkspace.shared.open(URL(fileURLWithPath: expanded))
+                    VigilDisclosureLink(
+                        title: isExpanded ? "收起片段" : (isBroken ? "待删片段" : "查看位置"),
+                        isExpanded: isExpanded
+                    ) {
+                        withAnimation(expandCollapseAnimation) {
+                            if isExpanded {
+                                expandedHookIssueKeys.remove(rowKey)
+                                if confirmingRemoveHookKey == rowKey {
+                                    confirmingRemoveHookKey = nil
+                                }
+                            } else {
+                                expandedHookIssueKeys.insert(rowKey)
+                            }
+                        }
+                    }
                 }
                 .layoutPriority(1)
             }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-    }
 
-    private func hostNativeSetupSection(isFirst: Bool) -> some View {
-        VigilSettingsSection("各宿主原生审批接入一览（怎么配、哪些已生效）", isFirst: isFirst) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("TUI / 协议 Hook 宿主")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(VigilSettingsTheme.rowTitle)
-                Text("Claude Code / Codex / Pi：通过 Hook 管道直接在灵动岛内点击放行或拒绝，无需切换焦点窗口。")
-                    .font(.system(size: 11.5, weight: .regular))
-                    .foregroundStyle(VigilSettingsTheme.rowDescription)
+            if isBroken && isConfirmingThisRow {
+                Text("确认后将仅移除下方列出的失效条目，并自动备份原配置至 ~/.agentpulse/backups")
+                    .font(VigilSettingsTypography.caption)
+                    .foregroundStyle(VigilSettingsTheme.metaText)
+                    .padding(.leading, 40)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 11)
-            .frame(maxWidth: .infinity, alignment: .leading)
 
-            VigilSettingsDivider()
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .center, spacing: 8) {
+                        Text(resolvedConfigPath ?? "未提供配置文件路径")
+                            .font(VigilSettingsTypography.code)
+                            .foregroundStyle(VigilSettingsTheme.metaText)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(maxWidth: .infinity, alignment: .leading)
 
-            if tuiHookSources.isEmpty {
-                Text("暂未读取到 Hook 宿主状态；你也可以前往「Agent 接入」查看并挂载各宿主 Hook。")
-                    .font(.system(size: 12, weight: .regular))
-                    .foregroundStyle(VigilSettingsTheme.rowDescription)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(tuiHookSources.enumerated()), id: \.element.id) { index, source in
-                        if index > 0 {
-                            VigilSettingsDivider()
+                        HStack(spacing: 6) {
+                            VigilActionButton(
+                                title: isCopied ? "已复制提示词" : "复制给 Agent 解读",
+                                icon: isCopied ? "checkmark" : "doc.on.doc",
+                                tone: isCopied ? .emerald : .accent,
+                                compact: true
+                            ) {
+                                let prompt = HookHealthDisplayHelper.buildAgentPrompt(
+                                    sourceName: sourceName,
+                                    configPath: resolvedConfigPath,
+                                    issue: issue
+                                )
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(prompt, forType: .string)
+                                scheduleCopyPromptReset(for: rowKey)
+                            }
+
+                            if let configPath = resolvedConfigPath {
+                                VigilGhostLinkButton(
+                                    title: "打开配置文件",
+                                    icon: "arrow.up.right.square"
+                                ) {
+                                    let expanded = (configPath as NSString).expandingTildeInPath
+                                    NSWorkspace.shared.open(URL(fileURLWithPath: expanded))
+                                }
+                            }
+
+                            if !isBroken {
+                                if isCleaning {
+                                    VigilActionButton(
+                                        title: "移除中…",
+                                        icon: "arrow.triangle.2.circlepath",
+                                        tone: .neutral,
+                                        compact: true
+                                    ) {}
+                                    .disabled(true)
+                                    .opacity(0.55)
+                                } else if isConfirmingThisRow {
+                                    VigilActionButton(
+                                        title: "确认移除",
+                                        icon: "checkmark",
+                                        tone: .destructive,
+                                        compact: true
+                                    ) {
+                                        confirmingRemoveHookKey = nil
+                                        store.removeThirdPartyHook(
+                                            sourceId: source.id,
+                                            hookName: issue.name,
+                                            commands: commands
+                                        )
+                                    }
+
+                                    VigilActionButton(
+                                        title: "取消",
+                                        tone: .neutral,
+                                        compact: true
+                                    ) {
+                                        confirmingRemoveHookKey = nil
+                                    }
+                                } else {
+                                    VigilGhostLinkButton(
+                                        title: "移除此 Hook",
+                                        icon: "trash",
+                                        tint: PulsePalette.coral
+                                    ) {
+                                        confirmingBatchCleanBroken = false
+                                        confirmingRemoveHookKey = rowKey
+                                    }
+                                }
+                            }
                         }
-                        hookHostRow(source)
+                        .layoutPriority(1)
+                    }
+
+                    Rectangle()
+                        .fill(VigilSettingsTheme.rowDivider)
+                        .frame(height: 1)
+
+                    if !issue.entries.isEmpty {
+                        VStack(alignment: .leading, spacing: 10) {
+                            ForEach(issue.entries) { entry in
+                                hookMatchEntryBlock(entry, isBroken: isBroken)
+                            }
+                        }
+                    } else {
+                        VStack(alignment: .leading, spacing: 5) {
+                            if let events = issue.events, !events.isEmpty {
+                                Text("涉及事件：\(events.joined(separator: ", "))")
+                                    .font(VigilSettingsTypography.code)
+                                    .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
+                            }
+                            if let missingPath = trimmedMissingPath, !missingPath.isEmpty {
+                                Text("缺失路径：\(missingPath)")
+                                    .font(VigilSettingsTypography.code)
+                                    .foregroundStyle(VigilSettingsTheme.metaText)
+                            }
+                            Text("重启 Vigil 后台服务后可展示精确行号与 JSON 片段。")
+                                .font(VigilSettingsTypography.caption)
+                                .foregroundStyle(VigilSettingsTheme.metaText)
+                        }
                     }
                 }
+                .padding(12)
+                .background(
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                        .fill(VigilSettingsTheme.insetSurface)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                                .stroke(Color.white.opacity(0.08), lineWidth: 1)
+                        )
+                )
             }
-
-            VigilSettingsDivider()
-
-            antigravityGuiHostBlock
-        }
-    }
-
-    private func hookHostRow(_ source: AgentSourceStatus) -> some View {
-        let displayName = AgentBrand.displayName(for: source.id)
-        let isInFlight = store.inFlightSourceIds.contains(source.id)
-        let statusMeta: (title: String, tint: Color) = {
-            if source.hookInstalled {
-                return ("Hook 已生效 · 后台静默转发", PulsePalette.emerald)
-            }
-            if source.detectedOnDisk {
-                return ("未安装 Hook · 仅宿主原窗弹出", PulsePalette.amber)
-            }
-            return ("未检测到本机安装", Color.white.opacity(0.48))
-        }()
-
-        return HStack(alignment: .center, spacing: 14) {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 8) {
-                    Text(displayName)
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(VigilSettingsTheme.rowTitle)
-
-                    statusPill(title: statusMeta.title, tint: statusMeta.tint)
-                }
-
-                Text(Self.hookForwardSummary(for: source))
-                    .font(.system(size: 12, weight: .regular))
-                    .foregroundStyle(VigilSettingsTheme.rowDescription)
-                    .lineSpacing(2)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            Group {
-                if !source.hookInstalled && source.detectedOnDisk {
-                    VigilActionButton(
-                        title: isInFlight ? "安装中…" : "一键安装 Hook",
-                        icon: isInFlight ? "arrow.triangle.2.circlepath" : "link.badge.plus",
-                        tone: .accent
-                    ) {
-                        store.toggleAgentSourceHook(sourceId: source.id, install: true)
-                    }
-                    .disabled(isInFlight)
-                    .opacity(isInFlight ? 0.55 : 1.0)
-                } else {
-                    VigilActionButton(
-                        title: "查看配置",
-                        icon: "slider.horizontal.3",
-                        tone: .neutral
-                    ) {
-                        navigation?.dataSourcesSubtab = .agents
-                        navigation?.selectedTab = .dataSources
-                    }
-                }
-            }
-            .layoutPriority(1)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
     }
 
-    private var antigravityGuiHostBlock: some View {
+    private func hookMatchEntryBlock(
+        _ entry: ThirdPartyHookMatchEntry,
+        isBroken: Bool
+    ) -> some View {
+        let lineBadge = HookHealthDisplayHelper.lineRangeLabel(line: entry.line, endLine: entry.endLine)
+        let lines = entry.snippet.components(separatedBy: "\n")
+        let showGutterLineNumbers: Bool = {
+            guard let startLine = entry.line, startLine > 0 else { return false }
+            let endLine = entry.endLine ?? startLine
+            return endLine >= startLine && (endLine - startLine + 1) == lines.count
+        }()
+        let maxDisplayLines = 14
+        let visibleLines = Array(lines.prefix(maxDisplayLines))
+        let hiddenLineCount = max(0, lines.count - maxDisplayLines)
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(entry.jsonPath)
+                    .font(VigilSettingsTypography.codeMedium)
+                    .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                if let lineBadge {
+                    Text(lineBadge)
+                        .font(VigilSettingsTypography.code)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(Color.white.opacity(0.06))
+                        )
+                }
+
+                if let matcher = entry.matcher?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !matcher.isEmpty {
+                    VigilSoftTag(
+                        title: "matcher: \(matcher)",
+                        tint: VigilSettingsTheme.rowDescription,
+                        fillOpacity: 0.08
+                    )
+                }
+
+                Spacer(minLength: 0)
+            }
+
+            VStack(alignment: .leading, spacing: 1) {
+                ForEach(Array(visibleLines.enumerated()), id: \.offset) { offset, lineText in
+                    HStack(alignment: .top, spacing: 8) {
+                        if showGutterLineNumbers, let startLine = entry.line {
+                            Text("\(startLine + offset)")
+                                .font(VigilSettingsTypography.code)
+                                .monospacedDigit()
+                                .foregroundStyle(VigilSettingsTheme.metaText)
+                                .frame(minWidth: 28, alignment: .trailing)
+                        }
+
+                        if isBroken {
+                            Text("- ")
+                                .font(VigilSettingsTypography.code)
+                                .foregroundStyle(PulsePalette.coral.opacity(0.85))
+                        }
+
+                        Text(lineText.isEmpty ? " " : lineText)
+                            .font(VigilSettingsTypography.code)
+                            .foregroundStyle(isBroken ? Color.white.opacity(0.88) : VigilSettingsTheme.rowTitleMuted)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2)
+                    .background(isBroken ? PulsePalette.coral.opacity(0.07) : Color.clear)
+                }
+
+                if hiddenLineCount > 0 {
+                    Text("… 其余 \(hiddenLineCount) 行已折叠，可打开文件或复制给 Agent 查看")
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
+                        .padding(.horizontal, 8)
+                        .padding(.top, 4)
+                }
+            }
+            .textSelection(.enabled)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                    .fill(VigilSettingsTheme.codeSurface)
+            )
+        }
+    }
+
+    private func hookOverviewSection(isFirst: Bool) -> some View {
+        let sources = orderedHookSources
         let trusted = isAccessibilityTrusted
 
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 14) {
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 8) {
-                        Text("GUI 桌面宿主（Antigravity）")
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundStyle(VigilSettingsTheme.rowTitle)
-
-                        statusPill(
-                            title: trusted
-                                ? "辅助功能已授权 · 后台/切出自动提醒"
-                                : "未授权辅助功能 · 仅提醒去原窗口",
-                            tint: trusted ? PulsePalette.emerald : PulsePalette.amber
-                        )
-                    }
-
-                    Text("Antigravity GUI（原生确认）：你在 AGY 当前窗口时不打扰；切去其他 App 或后台会话卡住时，灵动岛推送提醒并支持一键切回原窗口确认。")
-                        .font(.system(size: 12, weight: .regular))
+        return VigilSettingsSection("Hook 接入", isFirst: isFirst) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .center, spacing: 10) {
+                    Text("标注已开启的宿主会在后台同步状态或弹窗；点击任意宿主前往「Agent 接入」手办页调整。")
+                        .font(VigilSettingsTypography.body)
                         .foregroundStyle(VigilSettingsTheme.rowDescription)
-                        .lineSpacing(2.5)
                         .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    HStack(spacing: 8) {
+                        Text("已开启 \(installedHookCount)/\(sources.count)")
+                            .font(VigilSettingsTypography.captionMedium)
+                            .monospacedDigit()
+                            .foregroundStyle(installedHookCount > 0 ? PulsePalette.emerald : VigilSettingsTheme.metaText)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill((installedHookCount > 0 ? PulsePalette.emerald : Color.white).opacity(installedHookCount > 0 ? 0.14 : 0.06))
+                            )
+
+                        VigilGhostLinkButton(
+                            title: "前往手办页",
+                            icon: "arrow.up.right"
+                        ) {
+                            navigation?.focusAgentSource(nil)
+                        }
+                    }
+                    .layoutPriority(1)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 132, maximum: 185), spacing: 8)],
+                    alignment: .leading,
+                    spacing: 8
+                ) {
+                    ForEach(sources) { source in
+                        HookSourcePillButton(
+                            source: source,
+                            compactName: HarnessWorkshopView.compactAgentName(for: source.id),
+                            tooltip: Self.hookOverviewTooltip(for: source)
+                        ) {
+                            navigation?.focusAgentSource(source.id)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 13)
+
+            VigilSettingsDivider()
+
+            HStack(spacing: 10) {
+                Image(systemName: "lock.shield")
+                    .font(VigilSettingsTypography.control)
+                    .foregroundStyle(trusted ? PulsePalette.emerald : PulsePalette.amber)
+
+                Text("辅助功能权限")
+                    .font(VigilSettingsTypography.rowTitle)
+                    .foregroundStyle(VigilSettingsTheme.rowTitle)
+
+                VigilSoftTag(
+                    title: trusted ? "已授权" : "未授权",
+                    tint: trusted ? PulsePalette.emerald : PulsePalette.amber,
+                    fillOpacity: 0.14
+                )
+
+                Text("用于桌面端窗口识别、一键切回原窗与 Antigravity 原生确认提醒")
+                    .font(VigilSettingsTypography.caption)
+                    .foregroundStyle(VigilSettingsTheme.metaText)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                 if !trusted {
                     VigilActionButton(
                         title: "开启辅助功能",
                         icon: "lock.shield",
-                        tone: .accent
+                        tone: .accent,
+                        compact: true
                     ) {
                         PermissionDragOverlay.shared.openAccessibilitySettingsAndShow()
                     }
                     .layoutPriority(1)
                 }
             }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 13)
     }
 
     private var forwardingPolicySection: some View {
         VigilSettingsSection("弹窗转发与防打扰策略") {
             VigilSettingsRow(
                 title: "前台宿主交互退让",
-                description: "正停留在发起请求的 GUI 面板或 TUI 焦点窗口时，0ms 退让给宿主原生弹窗；在其他面板或后台窗口工作时才由灵动岛接管，绝不漏弹窗。"
+                description: "正停留在发起请求的桌面端面板（Antigravity / Codex / WorkBuddy）或终端焦点窗口时，0ms 退让给宿主原生弹窗；切去其他面板或后台时由灵动岛接管，避免漏弹。"
             ) {
                 VigilSegmentedPicker(
                     options: ForegroundDeferralMode.allCases,
@@ -1424,11 +3115,11 @@ struct RulesAndAuditView: View {
             } footer: {
                 HStack(spacing: 6) {
                     Image(systemName: "info.circle")
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(VigilSettingsTypography.captionMedium)
                         .foregroundStyle(PulsePalette.sky.opacity(0.85))
                     Text(store.foregroundDeferralMode.summary)
-                        .font(.system(size: 11.5, weight: .regular))
-                        .foregroundStyle(Color.white.opacity(0.62))
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(VigilSettingsTheme.rowDescription)
                         .lineSpacing(2)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -1445,11 +3136,11 @@ struct RulesAndAuditView: View {
                !notice.isEmpty {
                 HStack(spacing: 7) {
                     Image(systemName: "checkmark.circle")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(VigilSettingsTypography.control)
                         .foregroundStyle(PulsePalette.emerald)
                     Text(notice)
-                        .font(.system(size: 12, weight: .regular))
-                        .foregroundStyle(Color.white.opacity(0.84))
+                        .font(VigilSettingsTypography.body)
+                        .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(.horizontal, 16)
@@ -1460,9 +3151,9 @@ struct RulesAndAuditView: View {
             }
 
             Text("仅展示通过 Vigil 记住的会话级同类放行；你在 AGY / Claude / Codex 原生弹窗点的 Always Allow 由对应宿主自行管理。")
-                .font(.system(size: 11.5, weight: .regular))
+                .font(VigilSettingsTypography.body)
                 .foregroundStyle(VigilSettingsTheme.rowDescription)
-                .lineSpacing(2.5)
+                .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 11)
@@ -1473,20 +3164,17 @@ struct RulesAndAuditView: View {
 
                 HStack(spacing: 8) {
                     Text("共 \(audit.activeRules.count) 条生效中的会话白名单")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(VigilSettingsTypography.control)
+                        .monospacedDigit()
                         .foregroundStyle(VigilSettingsTheme.rowDescription)
                     Spacer(minLength: 8)
-                    Button {
+                    VigilGhostLinkButton(
+                        title: "全部清空",
+                        icon: nil,
+                        tint: PulsePalette.coral
+                    ) {
                         store.clearAllAlwaysAllowRules()
-                    } label: {
-                        Text("全部清空")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(PulsePalette.coral.opacity(0.92))
-                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
-                    .focusable(false)
-                    .focusEffectDisabled()
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
@@ -1499,26 +3187,28 @@ struct RulesAndAuditView: View {
                             VigilSettingsDivider()
                         }
                         HStack(spacing: 10) {
-                            statusPill(
+                            VigilSoftTag(
                                 title: AgentBrand.displayName(for: rule.agentType),
-                                tint: PulsePalette.sky
+                                tint: PulsePalette.sky,
+                                fillOpacity: 0.14
                             )
 
                             Text(rule.displayLabel.isEmpty ? rule.pattern : rule.displayLabel)
-                                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                .font(VigilSettingsTypography.bodyCode)
                                 .foregroundStyle(VigilSettingsTheme.rowTitle)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
 
                             Text("· \(rule.projectName) · 自动放行 \(rule.hitCount) 次")
-                                .font(.system(size: 11.5, weight: .regular))
+                                .font(VigilSettingsTypography.caption)
+                                .monospacedDigit()
                                 .foregroundStyle(VigilSettingsTheme.rowDescription)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
 
                             Spacer(minLength: 8)
 
-                            VigilActionButton(title: "撤销", tone: .neutral) {
+                            VigilActionButton(title: "撤销", tone: .neutral, compact: true) {
                                 store.revokeAlwaysAllowRule(sessionId: rule.sessionId, ruleKey: rule.ruleKey)
                             }
                         }
@@ -1540,7 +3230,8 @@ struct RulesAndAuditView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 10) {
                     Text("最近 \(records.count) 条（总计 \(totalCount) 条）")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(VigilSettingsTypography.control)
+                        .monospacedDigit()
                         .foregroundStyle(VigilSettingsTheme.rowDescription)
 
                     Spacer(minLength: 8)
@@ -1550,8 +3241,8 @@ struct RulesAndAuditView: View {
                     }
                 }
 
-                VigilFlowChipLayout(spacing: 12, lineSpacing: 8) {
-                    filterPillGroup(
+                VStack(alignment: .leading, spacing: 8) {
+                    auditFilterRow(
                         label: "来源",
                         options: ApprovalAuditSourceFilter.allCases,
                         selection: sourceFilter,
@@ -1560,20 +3251,36 @@ struct RulesAndAuditView: View {
                         sourceFilter = next
                     }
 
-                    filterPillGroup(
+                    auditFilterRow(
                         label: "风险",
                         options: ApprovalAuditRiskFilter.allCases,
                         selection: riskFilter,
-                        title: \.title
+                        title: \.title,
+                        dotColor: { option in
+                            switch option {
+                            case .all: return nil
+                            case .high: return PulsePalette.coral
+                            case .medium: return PulsePalette.amber
+                            case .low: return PulsePalette.emerald
+                            }
+                        }
                     ) { next in
                         riskFilter = next
                     }
 
-                    filterPillGroup(
+                    auditFilterRow(
                         label: "结果",
                         options: ApprovalAuditOutcomeFilter.allCases,
                         selection: outcomeFilter,
-                        title: \.title
+                        title: \.title,
+                        dotColor: { option in
+                            switch option {
+                            case .all: return nil
+                            case .allow: return PulsePalette.emerald
+                            case .denyOrBlock: return PulsePalette.coral
+                            case .timeout: return Color.white.opacity(0.42)
+                            }
+                        }
                     ) { next in
                         outcomeFilter = next
                     }
@@ -1591,7 +3298,7 @@ struct RulesAndAuditView: View {
                             ? "暂无近期审批或拦截记录。后台触发权限确认或命中规则后会实时显示在这里。"
                             : "当前筛选条件下没有匹配记录。"
                     )
-                    .font(.system(size: 12, weight: .regular))
+                    .font(VigilSettingsTypography.body)
                     .foregroundStyle(Color.white.opacity(0.54))
                     .fixedSize(horizontal: false, vertical: true)
 
@@ -1631,31 +3338,31 @@ struct RulesAndAuditView: View {
                     .fill(outcomeColor)
                     .frame(width: 6, height: 6)
 
-                statusPill(
-                    title: isVigilRule ? "Vigil 规则" : "宿主原生",
-                    tint: isVigilRule ? PulsePalette.amber : PulsePalette.sky
-                )
+                Text(isVigilRule ? "Vigil 规则" : "宿主原生")
+                    .font(VigilSettingsTypography.captionMedium)
+                    .foregroundStyle(VigilSettingsTheme.metaText)
+                    .fixedSize()
 
                 Text(record.headline.isEmpty ? record.toolName : record.headline)
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(VigilSettingsTypography.controlStrong)
                     .foregroundStyle(VigilSettingsTheme.rowTitle)
                     .lineLimit(1)
                     .truncationMode(.tail)
 
-                statusPill(title: riskMeta.title, tint: riskMeta.tint)
-                statusPill(title: record.outcome.label, tint: outcomeColor)
+                VigilSoftTag(title: riskMeta.title, tint: riskMeta.tint, fillOpacity: 0.14)
+                VigilSoftTag(title: record.outcome.label, tint: outcomeColor, fillOpacity: 0.14)
 
                 Spacer(minLength: 8)
 
                 Text(Self.relativeTimeLabel(for: record.ts))
-                    .font(.system(size: 11, weight: .regular))
+                    .font(VigilSettingsTypography.caption)
                     .monospacedDigit()
-                    .foregroundStyle(Color.white.opacity(0.46))
+                    .foregroundStyle(VigilSettingsTheme.metaText)
                     .lineLimit(1)
             }
 
             Text(Self.auditDetailLine(for: record))
-                .font(.system(size: 11, weight: .regular, design: .monospaced))
+                .font(VigilSettingsTypography.code)
                 .foregroundStyle(Color.white.opacity(0.54))
                 .lineLimit(1)
                 .truncationMode(.middle)
@@ -1667,75 +3374,82 @@ struct RulesAndAuditView: View {
 
     // MARK: - Helpers
 
-    private func statusPill(title: String, tint: Color) -> some View {
-        Text(title)
-            .font(.system(size: 10.5, weight: .semibold))
-            .foregroundStyle(tint)
-            .padding(.horizontal, 6.5)
-            .padding(.vertical, 2)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(tint.opacity(0.13))
-            )
-            .overlay(
-                Capsule(style: .continuous)
-                    .stroke(tint.opacity(0.28), lineWidth: 1)
-            )
-            .fixedSize()
-    }
-
-    private func filterPillGroup<Option: Hashable>(
+    private func auditFilterRow<Option: Hashable>(
         label: String,
         options: [Option],
         selection: Option,
         title: @escaping (Option) -> String,
+        dotColor: ((Option) -> Color?)? = nil,
         onSelect: @escaping (Option) -> Void
     ) -> some View {
-        HStack(spacing: 5) {
+        HStack(alignment: .center, spacing: 8) {
             Text(label)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(Color.white.opacity(0.48))
+                .font(VigilSettingsTypography.captionMedium)
+                .foregroundStyle(VigilSettingsTheme.metaText)
+                .frame(width: 28, alignment: .leading)
 
-            HStack(spacing: 3) {
+            VigilFlowChipLayout(spacing: 6, lineSpacing: 6) {
                 ForEach(options, id: \.self) { option in
-                    let isSelected = option == selection
-                    Button {
+                    VigilFilterPill(
+                        title: title(option),
+                        dotColor: dotColor?(option),
+                        isSelected: option == selection
+                    ) {
                         onSelect(option)
-                    } label: {
-                        Text(title(option))
-                            .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
-                            .foregroundStyle(
-                                isSelected
-                                    ? Color.white.opacity(0.96)
-                                    : Color.white.opacity(0.60)
-                            )
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(isSelected ? Color.white.opacity(0.13) : Color.clear)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .stroke(isSelected ? Color.white.opacity(0.18) : Color.clear, lineWidth: 1)
-                            )
                     }
-                    .buttonStyle(.plain)
-                    .focusable(false)
-                    .focusEffectDisabled()
                 }
             }
-            .padding(2)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.black.opacity(0.28))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(Color.white.opacity(0.07), lineWidth: 1)
-            )
         }
-        .fixedSize()
+    }
+
+    private static func ruleEditKey(for rule: PersistedCommandGuardSummary) -> String {
+        "\(rule.filePath)::\(rule.id)"
+    }
+
+    private func toggleEditRule(_ rule: PersistedCommandGuardSummary) {
+        let key = Self.ruleEditKey(for: rule)
+        withAnimation(expandCollapseAnimation) {
+            if editingRuleKey == key {
+                resetEditRuleForm()
+            } else {
+                if isAddingRule {
+                    isAddingRule = false
+                    resetAddRuleForm()
+                }
+                editingRuleKey = key
+                editingRule = rule
+                editReason = rule.reason
+                editPattern = rule.pattern
+                editAction = RuleActionOption(rawAction: rule.action)
+                editScope = rule.scope == .privateProject ? .privateProject : .global
+                let normalizedRuleCwd = rule.cwd.map(Self.normalizedProjectPath).flatMap { $0.isEmpty ? nil : $0 }
+                editProjectCwd = rule.scope == .privateProject ? (normalizedRuleCwd ?? defaultProjectCwd) : defaultProjectCwd
+                editChipInput = ""
+                editTestCommand = ""
+                syncChipEditorState(
+                    for: rule.pattern,
+                    ruleId: rule.id,
+                    mode: $editPatternMode,
+                    chipState: $editChipState,
+                    advancedNotice: $editAdvancedModeNotice
+                )
+            }
+        }
+    }
+
+    private func resetEditRuleForm() {
+        editingRuleKey = nil
+        editingRule = nil
+        editPattern = ""
+        editReason = ""
+        editAction = .confirm
+        editScope = .global
+        editProjectCwd = nil
+        editPatternMode = .visualChips
+        editChipState = CommandGuardPatternHelper.ParsedChipState(options: [], selectedIds: [])
+        editChipInput = ""
+        editTestCommand = ""
+        editAdvancedModeNotice = false
     }
 
     private func resetAddRuleForm() {
@@ -1744,6 +3458,139 @@ struct RulesAndAuditView: View {
         newReason = ""
         addAction = .confirm
         addScope = .global
+        addProjectCwd = nil
+        addPatternMode = .visualChips
+        addChipState = CommandGuardPatternHelper.ParsedChipState(options: [], selectedIds: [])
+        addChipInput = ""
+        addTestCommand = ""
+        addAdvancedModeNotice = false
+    }
+
+    private func syncChipEditorState(
+        for pattern: String,
+        ruleId: String?,
+        mode: Binding<RulePatternEditorMode>,
+        chipState: Binding<CommandGuardPatternHelper.ParsedChipState>,
+        advancedNotice: Binding<Bool>
+    ) {
+        if let parsed = CommandGuardPatternHelper.parseToChips(pattern: pattern, ruleId: ruleId) {
+            chipState.wrappedValue = parsed
+            mode.wrappedValue = .visualChips
+            advancedNotice.wrappedValue = false
+        } else {
+            chipState.wrappedValue = CommandGuardPatternHelper.ParsedChipState(options: [], selectedIds: [])
+            mode.wrappedValue = .advancedRegex
+            advancedNotice.wrappedValue = false
+        }
+    }
+
+    private func commitChipInput(
+        chipInput: Binding<String>,
+        chipState: Binding<CommandGuardPatternHelper.ParsedChipState>,
+        pattern: Binding<String>
+    ) {
+        let rawParts = chipInput.wrappedValue
+            .replacingOccurrences(of: "，", with: ",")
+            .split(separator: ",")
+            .map { String($0) }
+
+        var options = chipState.wrappedValue.options
+        var selectedIds = chipState.wrappedValue.selectedIds
+        var addedAny = false
+
+        for rawPart in rawParts {
+            let tokens = rawPart
+                .components(separatedBy: .whitespacesAndNewlines)
+                .filter { !$0.isEmpty }
+            guard !tokens.isEmpty else { continue }
+            let normalizedLabel = tokens.joined(separator: " ")
+            let frag = CommandGuardPatternHelper.compileFragment(forPlainPhrase: normalizedLabel)
+            guard !frag.isEmpty else { continue }
+
+            if let existing = options.first(where: {
+                $0.regexFragment == frag || $0.label.caseInsensitiveCompare(normalizedLabel) == .orderedSame
+            }) {
+                selectedIds.insert(existing.id)
+                addedAny = true
+            } else {
+                let option = CommandGuardPatternHelper.CommandChipOption(
+                    id: "custom:\(frag)",
+                    label: normalizedLabel,
+                    regexFragment: frag,
+                    isPreset: false
+                )
+                options.append(option)
+                selectedIds.insert(option.id)
+                addedAny = true
+            }
+        }
+
+        if addedAny {
+            let updated = CommandGuardPatternHelper.ParsedChipState(
+                options: options,
+                selectedIds: selectedIds
+            )
+            chipState.wrappedValue = updated
+            pattern.wrappedValue = CommandGuardPatternHelper.compilePattern(from: updated)
+        }
+        chipInput.wrappedValue = ""
+    }
+
+    private func pickProjectDirectory(
+        initialPath: String? = nil,
+        onSelect: (KnownProjectOption) -> Void
+    ) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "选择项目目录"
+        panel.message = "选择该规则生效的项目仓库文件夹"
+        if let initialPath, !initialPath.isEmpty {
+            panel.directoryURL = URL(fileURLWithPath: initialPath, isDirectory: true)
+        }
+        if panel.runModal() == .OK, let url = panel.url {
+            let normalized = Self.normalizedProjectPath(url.path)
+            guard !normalized.isEmpty else { return }
+            let name = url.lastPathComponent.isEmpty ? normalized : url.lastPathComponent
+            let option = KnownProjectOption(cwd: normalized, name: name)
+            if !customProjects.contains(where: { $0.cwd == normalized }) {
+                customProjects.append(option)
+            }
+            onSelect(option)
+        }
+    }
+
+    private static func normalizedProjectPath(_ rawPath: String) -> String {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        let standardized = URL(fileURLWithPath: expanded).standardizedFileURL.path
+        if standardized.count > 1 && standardized.hasSuffix("/") {
+            return String(standardized.dropLast())
+        }
+        return standardized
+    }
+
+    private static func resolvedTargetCwd(_ selected: String?, fallback: String?) -> String? {
+        if let selected {
+            let normalized = normalizedProjectPath(selected)
+            if !normalized.isEmpty { return normalized }
+        }
+        if let fallback {
+            let normalized = normalizedProjectPath(fallback)
+            if !normalized.isEmpty { return normalized }
+        }
+        return nil
+    }
+
+    private static func abbreviatedPath(_ path: String) -> String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        if path == home { return "~" }
+        if path.hasPrefix(home + "/") {
+            return "~/" + String(path.dropFirst(home.count + 1))
+        }
+        return path
     }
 
     private func openGlobalRulesFile() {
@@ -1768,21 +3615,82 @@ struct RulesAndAuditView: View {
         AgentInstructionFileResolver.openFileURL(fileURL)
     }
 
-    private static func hookForwardSummary(for source: AgentSourceStatus) -> String {
-        switch source.id {
-        case ManagedAgentSourceId.claudeCode.rawValue:
-            return "接管 Default/Auto 模式下的原生命令确认与 AskUserQuestion 问答，无需切窗。"
-        case ManagedAgentSourceId.codex.rawValue:
-            return "接管 Codex CLI 与桌面端 hooks.json 原生命令确认与问答，无需切窗。"
-        case ManagedAgentSourceId.workbuddy.rawValue:
-            return "接管 WorkBuddy settings.json 原生命令授权与问答弹窗，无需切窗。"
-        case ManagedAgentSourceId.pi.rawValue:
-            return "通过 Pi Vigil 扩展转发命令授权并联动前置高危拦截，无需切窗。"
-        case ManagedAgentSourceId.dsh.rawValue:
-            return "通过 Claude 兼容 Hook 转发 DeepSeek Harness 原生授权与问答，无需切窗。"
-        default:
-            return "接管该宿主原生命令确认与问答交互，后台静默同步至灵动岛。"
+    private func scheduleCopyPromptReset(for rowKey: String) {
+        copyFeedbackResetTask?.cancel()
+        copiedHookPromptKey = rowKey
+        copyFeedbackResetTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled, copiedHookPromptKey == rowKey else { return }
+            copiedHookPromptKey = nil
         }
+    }
+
+    private static func hookIssueRowKey(sourceId: String, issue: ThirdPartyHookIssue) -> String {
+        "\(sourceId)::\(issue.id)"
+    }
+
+    private static func hookCleanupResultKey(for result: SourceControlResult) -> String {
+        "\(result.sourceId)::\(result.ok)::\(result.message ?? "")"
+    }
+
+    private static func resolvedConfigPath(
+        issue: ThirdPartyHookIssue,
+        source: AgentSourceStatus
+    ) -> String? {
+        if let path = issue.configPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !path.isEmpty {
+            return path
+        }
+        if let path = source.hookConfigPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !path.isEmpty {
+            return path
+        }
+        return nil
+    }
+
+    private static func uniqueCommands(for issue: ThirdPartyHookIssue) -> [String]? {
+        var seen: Set<String> = []
+        var result: [String] = []
+        for entry in issue.entries {
+            let trimmed = entry.command.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && seen.insert(trimmed).inserted {
+                result.append(trimmed)
+            }
+        }
+        return result.isEmpty ? nil : result
+    }
+
+    private static func hookOverviewTooltip(for source: AgentSourceStatus) -> String {
+        let base: String = switch source.id {
+        case ManagedAgentSourceId.claudeCode.rawValue:
+            "Claude Code：接管原生命令确认与 AskUserQuestion 问答 · 点击前往手办页"
+        case ManagedAgentSourceId.codex.rawValue:
+            "Codex（CLI 与桌面端）：通过 hooks.json 接管原生命令确认与问答 · 点击前往手办页"
+        case ManagedAgentSourceId.workbuddy.rawValue:
+            "WorkBuddy（桌面端）：通过 settings.json 接管原生授权与问答 · 点击前往手办页"
+        case ManagedAgentSourceId.antigravity.rawValue:
+            "Antigravity（桌面端）：PreToolUse Hook 问答与高危拦截（配合下方辅助功能镜像）· 点击前往手办页"
+        case ManagedAgentSourceId.pi.rawValue:
+            "Pi：通过 Vigil 扩展转发命令授权并联动高危拦截 · 点击前往手办页"
+        case ManagedAgentSourceId.dsh.rawValue:
+            "DeepSeek Harness：通过 Claude 兼容 Hook 转发授权与问答 · 点击前往手办页"
+        case ManagedAgentSourceId.copilot.rawValue:
+            "GitHub Copilot CLI：通过 hooks/vigil.json 采集遥测与红线硬拦截（无交互弹窗转发）· 点击前往手办页"
+        default:
+            "\(AgentBrand.displayName(for: source.id))：Hook 接入配置 · 点击前往手办页"
+        }
+
+        var notes: [String] = []
+        if source.hookDrifted && !source.hookInstalled {
+            notes.append("原已开启的 Hook 似乎被外部配置移除 · 点击前往手办页恢复")
+        }
+        if !source.hookIssues.isEmpty {
+            notes.append("注意：检测到 \(source.hookIssues.count) 项第三方 Hook 问题（见下方健康体检）")
+        }
+        if notes.isEmpty {
+            return base
+        }
+        return "\(base)\n\(notes.joined(separator: "\n"))"
     }
 
     private static func ruleActionMeta(_ rawAction: String) -> (title: String, tint: Color) {
@@ -1923,5 +3831,361 @@ private struct VigilFlowChipLayout: Layout {
             cursorX += size.width + spacing
             rowHeight = max(rowHeight, size.height)
         }
+    }
+}
+
+private struct RuleEditIconButton: View {
+    let isActive: Bool
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "pencil")
+                .font(VigilSettingsTypography.control)
+                .foregroundStyle(
+                    (isActive || isHovered)
+                        ? PulsePalette.sky
+                        : Color.white.opacity(0.42)
+                )
+                .frame(width: 28, height: 28)
+                .background(
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                        .fill(
+                            isActive
+                                ? PulsePalette.sky.opacity(0.18)
+                                : (isHovered ? PulsePalette.sky.opacity(0.14) : Color.white.opacity(0.04))
+                        )
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                        .stroke(
+                            isActive ? PulsePalette.sky.opacity(0.36) : Color.clear,
+                            lineWidth: 1
+                        )
+                )
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
+        .onHover { isHovered = $0 }
+        .animation(.easeOut(duration: 0.12), value: isHovered)
+        .help("编辑此规则")
+        .accessibilityLabel(isActive ? "收起编辑此规则" : "编辑此规则")
+    }
+}
+
+private struct RuleDeleteIconButton: View {
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "trash")
+                .font(VigilSettingsTypography.control)
+                .foregroundStyle(
+                    isHovered
+                        ? PulsePalette.coral
+                        : Color.white.opacity(0.42)
+                )
+                .frame(width: 28, height: 28)
+                .background(
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                        .fill(
+                            isHovered
+                                ? PulsePalette.coral.opacity(0.14)
+                                : Color.white.opacity(0.04)
+                        )
+                )
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
+        .onHover { isHovered = $0 }
+        .animation(.easeOut(duration: 0.12), value: isHovered)
+        .help("删除此规则")
+    }
+}
+
+private struct HookSourcePillButton: View {
+    let source: AgentSourceStatus
+    let compactName: String
+    let tooltip: String
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    private var highestIssueLevel: HookHealthDisplayHelper.HookCoexistenceLevel? {
+        let levels = source.hookIssues.map { HookHealthDisplayHelper.coexistenceLevel(for: $0) }
+        if levels.contains(.broken) { return .broken }
+        if levels.contains(.approvalOverlap) { return .approvalOverlap }
+        if levels.contains(.serialInfo) { return .serialInfo }
+        return nil
+    }
+    private var isHookDrifted: Bool { source.hookDrifted && !source.hookInstalled }
+
+    private var fillColor: Color {
+        if source.hookInstalled {
+            return PulsePalette.emerald.opacity(0.14)
+        }
+        if isHookDrifted {
+            return PulsePalette.amber.opacity(0.08)
+        }
+        if source.detectedOnDisk {
+            return VigilSettingsTheme.insetSurface
+        }
+        return Color.white.opacity(0.03)
+    }
+
+    private var borderColor: Color {
+        if source.hookInstalled {
+            return PulsePalette.emerald.opacity(isHovered ? 0.45 : 0.28)
+        }
+        if isHookDrifted {
+            return PulsePalette.amber.opacity(isHovered ? 0.56 : 0.42)
+        }
+        return Color.white.opacity(isHovered ? 0.18 : 0.08)
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                AgentLogoView(agentType: source.id, isProcessing: false, size: 14)
+
+                Text(compactName)
+                    .font(VigilSettingsTypography.controlStrong)
+                    .foregroundStyle(
+                        source.hookInstalled || source.detectedOnDisk || isHookDrifted
+                            ? VigilSettingsTheme.rowTitle
+                            : VigilSettingsTheme.metaText
+                    )
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+
+                Spacer(minLength: 2)
+
+                if let issueLevel = highestIssueLevel {
+                    let dotTint: Color = switch issueLevel {
+                    case .broken: PulsePalette.coral
+                    case .approvalOverlap: PulsePalette.amber
+                    case .serialInfo: PulsePalette.sky
+                    }
+                    Circle()
+                        .fill(dotTint)
+                        .frame(width: 6, height: 6)
+                }
+
+                if source.hookInstalled {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(VigilSettingsTypography.controlStrong)
+                        .foregroundStyle(PulsePalette.emerald)
+                } else if isHookDrifted {
+                    Text("已丢失")
+                        .font(VigilSettingsTypography.captionMedium)
+                        .foregroundStyle(PulsePalette.amber)
+                        .fixedSize(horizontal: true, vertical: false)
+                } else if source.detectedOnDisk {
+                    Text("未开")
+                        .font(VigilSettingsTypography.captionMedium)
+                        .foregroundStyle(PulsePalette.amber.opacity(0.88))
+                        .fixedSize(horizontal: true, vertical: false)
+                } else {
+                    Text("未安装")
+                        .font(VigilSettingsTypography.captionMedium)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                    .fill(fillColor)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                            .stroke(borderColor, lineWidth: 1)
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
+        .onHover { isHovered = $0 }
+        .animation(.easeOut(duration: 0.12), value: isHovered)
+        .help(tooltip)
+    }
+}
+
+enum HookHealthDisplayHelper {
+    enum HookCoexistenceLevel: Equatable, Sendable {
+        case broken
+        case approvalOverlap
+        case serialInfo
+    }
+
+    static func coexistenceLevel(for issue: ThirdPartyHookIssue) -> HookCoexistenceLevel {
+        if issue.isBrokenBinary {
+            return .broken
+        }
+        var allEvents: [String] = issue.entries.map(\.eventName)
+        if let fallbackEvents = issue.events {
+            allEvents.append(contentsOf: fallbackEvents)
+        }
+        let hasApprovalOverlap = allEvents.contains { rawEvent in
+            let lower = rawEvent.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return lower == "permissionrequest" || lower == "askuserquestion"
+        }
+        return hasApprovalOverlap ? .approvalOverlap : .serialInfo
+    }
+
+    static func coexistingPillTitle(for level: HookCoexistenceLevel) -> String {
+        switch level {
+        case .broken:
+            return "程序已失效"
+        case .approvalOverlap:
+            return "可能重复弹窗"
+        case .serialInfo:
+            return "正常并存"
+        }
+    }
+
+    static func coexistingDescription(for issue: ThirdPartyHookIssue) -> String {
+        let level = coexistenceLevel(for: issue)
+        switch level {
+        case .broken:
+            return "目标程序已不存在，会阻断工具调用，建议删除对应配置条目。"
+        case .approvalOverlap:
+            let events = uniqueEventNames(for: issue)
+            let eventsText = events.isEmpty ? "授权事件" : events.joined(separator: "、")
+            return "与 Vigil 同挂在 \(eventsText)，请求授权时会同时触发，可能出现重复审批弹窗或互相抢占。"
+        case .serialInfo:
+            let events = uniqueEventNames(for: issue)
+            let eventsText = events.isEmpty ? "工具调用前事件" : events.joined(separator: "、")
+            let matchers = uniqueMatcherTokens(for: issue)
+            if !matchers.isEmpty {
+                let matchersText = matchers.joined(separator: "、")
+                return "与 Vigil 同挂在 \(eventsText)（仅作用于 \(matchersText)），调用前按顺序执行，并非报错；若它只做上下文增强或代码检查，可安心保留。"
+            }
+            return "与 Vigil 同挂在 \(eventsText)（全部工具），调用前按顺序执行，并非报错；只有当它也弹审批或拦截同类命令时才需要排查。"
+        }
+    }
+
+    private static func uniqueEventNames(for issue: ThirdPartyHookIssue) -> [String] {
+        var seen: Set<String> = []
+        var result: [String] = []
+        let candidates: [String] = if !issue.entries.isEmpty {
+            issue.entries.map(\.eventName)
+        } else {
+            issue.events ?? []
+        }
+        for raw in candidates {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+            result.append(trimmed)
+        }
+        return result
+    }
+
+    private static func uniqueMatcherTokens(for issue: ThirdPartyHookIssue) -> [String] {
+        var seen: Set<String> = []
+        var result: [String] = []
+        for entry in issue.entries {
+            guard let rawMatcher = entry.matcher?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawMatcher.isEmpty else { continue }
+            for token in rawMatcher.split(separator: "|") {
+                let cleaned = token.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cleaned.isEmpty, seen.insert(cleaned).inserted else { continue }
+                result.append(cleaned)
+            }
+        }
+        return result
+    }
+
+    static func lineRangeLabel(line: Int?, endLine: Int?) -> String? {
+        guard let line, line > 0 else { return nil }
+        if let endLine, endLine > line {
+            return "L\(line)-L\(endLine)"
+        }
+        return "L\(line)"
+    }
+
+    static func locationSummary(for issue: ThirdPartyHookIssue) -> String? {
+        if !issue.entries.isEmpty {
+            let first = issue.entries[0]
+            let lineLabel = lineRangeLabel(line: first.line, endLine: first.endLine)
+            if issue.entries.count == 1 {
+                if let lineLabel {
+                    return "\(first.eventName) · \(lineLabel)"
+                }
+                return first.eventName
+            }
+            if let lineLabel {
+                return "\(first.eventName) 等 \(issue.entries.count) 处 · \(lineLabel)"
+            }
+            return "\(first.eventName) 等 \(issue.entries.count) 处"
+        }
+
+        if let events = issue.events?.filter({ !$0.isEmpty }), !events.isEmpty {
+            if events.count == 1 {
+                return events[0]
+            }
+            return "\(events[0]) 等 \(events.count) 个事件"
+        }
+
+        return nil
+    }
+
+    static func buildAgentPrompt(
+        sourceName: String,
+        configPath: String?,
+        issue: ThirdPartyHookIssue
+    ) -> String {
+        let resolvedPath = [configPath, issue.configPath]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty } ?? "未提供配置文件路径"
+        let kindLabel = issue.isBrokenBinary ? "程序已失效（broken_binary）" : "并存 Hook 提示（coexisting_hook）"
+
+        var lines: [String] = [
+            "请帮我检查以下宿主 Hook 配置问题，并在确认后再做精准修改：",
+            "- 宿主：\(sourceName)",
+            "- Hook 名称：\(issue.name)",
+            "- 问题类型：\(kindLabel)",
+            "- 配置文件：\(resolvedPath)",
+        ]
+
+        if let missingPath = issue.missingPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !missingPath.isEmpty {
+            lines.append("- 缺失可执行文件：\(missingPath)")
+        }
+
+        if !issue.entries.isEmpty {
+            lines.append("- 命中条目：")
+            for (index, entry) in issue.entries.enumerated() {
+                let lineText = lineRangeLabel(line: entry.line, endLine: entry.endLine) ?? "未知行号"
+                var header = "  \(index + 1). 事件 \(entry.eventName)（\(lineText)）· JSON 路径：\(entry.jsonPath)"
+                if let matcher = entry.matcher?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !matcher.isEmpty {
+                    header += " · matcher: \(matcher)"
+                }
+                lines.append(header)
+                lines.append("     command：\(entry.command)")
+                lines.append("     JSON 片段：")
+                lines.append("```json")
+                lines.append(entry.snippet)
+                lines.append("```")
+            }
+        } else if let events = issue.events, !events.isEmpty {
+            lines.append("- 涉及事件：\(events.joined(separator: ", "))")
+        }
+
+        lines.append("")
+        lines.append("请完成以下两步：")
+        lines.append("1. 解读该 Hook 的用途，结合当前状态说明是否安全可删或建议保留；")
+        lines.append("2. 在征得我确认后，仅删除或修复上述列出的条目，务必保留同文件内的其他配置与 Vigil 自身的 Hook 条目。")
+        return lines.joined(separator: "\n")
     }
 }

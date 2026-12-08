@@ -10,12 +10,14 @@ import type {
   L2DiagnosisRequest,
   RuleAlert,
   SemanticAnnotation,
+  TurnProjection,
 } from '../src/domain/types.js';
 import {
   OpenAICompatibleDiagnoserAdapter,
   packDiagnosisPrompt,
   resolveLlmConfig,
 } from '../src/adapters/diagnoser/index.js';
+import { detectDiagnosisLens } from '../src/adapters/diagnoser/context-packer.js';
 import type { SemanticDiagnoserPort } from '../src/ports/index.js';
 
 // ============================================================================
@@ -253,6 +255,145 @@ describe('packDiagnosisPrompt', () => {
   it('is deterministic', () => {
     const request = makeRequest({ alerts: [makeAlert()] });
     expect(packDiagnosisPrompt(request)).toEqual(packDiagnosisPrompt(request));
+  });
+
+  it('selects incident / in_progress / delivery lenses and includes mode instructions + anti-bland rules', () => {
+    const baseTurn: TurnProjection = {
+      id: 'turn-lens',
+      turnIndex: 1,
+      userPrompt: '补全 L2 诊断视角并加单测',
+      startedAt: TS,
+      isRunning: true,
+      dominantPhase: 'mutating',
+      evidenceLevel: 'unverified_mutation',
+      microSteps: [
+        { phase: 'exploring', actionCount: 2, verifyPassCount: 0, verifyFailCount: 0, mutationCount: 0, probeCount: 0 },
+        { phase: 'mutating', actionCount: 3, verifyPassCount: 0, verifyFailCount: 0, mutationCount: 2, probeCount: 0 },
+      ],
+      episodeIds: ['ep-1'],
+      representativeEpisodeId: 'ep-1',
+      actionCount: 5,
+      mutationCount: 2,
+      verifyPassCount: 0,
+      verifyFailCount: 0,
+      probeCount: 0,
+      toolsUsed: { read_file: 2, edit_file: 3 },
+      touchedFiles: ['src/adapters/diagnoser/context-packer.ts'],
+      inspectedFiles: ['src/domain/types.ts'],
+      activeAlertCount: 0,
+      contentHash: 'h-lens',
+    };
+
+    const inProgressReq = makeRequest({
+      episode: makeEpisode({ verifyFailCount: 0, verifyPassCount: 0 }),
+      turn: baseTurn,
+      alerts: [],
+    });
+    expect(detectDiagnosisLens(inProgressReq)).toBe('in_progress');
+    const inProgressPacked = packDiagnosisPrompt(inProgressReq);
+    expect(inProgressPacked.userPrompt).toContain('【本次解读视角】in_progress');
+    expect(inProgressPacked.systemPrompt).toContain('禁止复读时间线或统计数字');
+    expect(inProgressPacked.systemPrompt).toContain('禁止外交辞令');
+
+    const incidentReq = makeRequest({
+      episode: makeEpisode({ verifyFailCount: 1, verifyPassCount: 0 }),
+      turn: { ...baseTurn, isRunning: false, verifyFailCount: 1, evidenceLevel: 'failing_loop' },
+      alerts: [makeAlert({ code: 'error_loop', severity: 'alert' })],
+    });
+    expect(detectDiagnosisLens(incidentReq)).toBe('incident');
+    const incidentPacked = packDiagnosisPrompt(incidentReq);
+    expect(incidentPacked.userPrompt).toContain('【本次解读视角】incident');
+
+    const deliveryReq = makeRequest({
+      episode: makeEpisode({ verifyFailCount: 0, verifyPassCount: 1, evidenceLevel: 'verified_pass' }),
+      turn: {
+        ...baseTurn,
+        isRunning: false,
+        verifyFailCount: 0,
+        verifyPassCount: 1,
+        evidenceLevel: 'verified_pass',
+      },
+      alerts: [],
+    });
+    expect(detectDiagnosisLens(deliveryReq)).toBe('delivery');
+    const deliveryPacked = packDiagnosisPrompt(deliveryReq);
+    expect(deliveryPacked.userPrompt).toContain('【本次解读视角】delivery');
+  });
+
+  it('enriches turn summary with planSteps, subagents, deliveryReceipt, and stopAttribution within 6000 chars', () => {
+    const richTurn: TurnProjection = {
+      id: 'turn-rich',
+      turnIndex: 2,
+      userPrompt: '完成三视角诊断并跑通全量测试',
+      startedAt: TS,
+      endedAt: TS + 50_000,
+      isRunning: false,
+      dominantPhase: 'verifying',
+      evidenceLevel: 'verified_pass',
+      microSteps: [
+        { phase: 'mutating', actionCount: 4, verifyPassCount: 0, verifyFailCount: 0, mutationCount: 2, probeCount: 0 },
+        { phase: 'verifying', actionCount: 2, verifyPassCount: 2, verifyFailCount: 0, mutationCount: 0, probeCount: 0 },
+      ],
+      episodeIds: ['ep-1'],
+      representativeEpisodeId: 'ep-1',
+      actionCount: 6,
+      mutationCount: 2,
+      verifyPassCount: 2,
+      verifyFailCount: 0,
+      probeCount: 0,
+      toolsUsed: { edit_file: 4, bash: 2 },
+      touchedFiles: ['src/adapters/diagnoser/context-packer.ts'],
+      inspectedFiles: ['src/domain/types.ts'],
+      activeAlertCount: 0,
+      contentHash: 'h-rich',
+      planSteps: [
+        { title: '修改 coordinator', status: 'done' },
+        { title: '升级 context-packer', status: 'in_progress' },
+        { title: '跑 vitest 验证', status: 'pending' },
+      ],
+      subagents: [
+        {
+          id: 'sub-1',
+          name: 'research',
+          taskSnippet: '调研 L2 触发链路',
+          status: 'done',
+          startedAt: TS + 100,
+          endedAt: TS + 2000,
+        },
+      ],
+      deliveryReceipt: {
+        verdict: 'unverified_mutation',
+        summary: '改 1 文件 · 仍有 ts 栈未补跑 typecheck',
+        mutatedSourceFiles: 1,
+        uncoveredStacks: ['ts'],
+        policyViolationCount: 1,
+      },
+      stopAttribution: {
+        kind: 'llm_max_tokens',
+        blame: 'llm',
+        severity: 'amber',
+        label: '达到输出上限',
+        reason: '单轮回复达到 max_tokens 截断',
+      },
+    };
+
+    const packed = packDiagnosisPrompt(
+      makeRequest({
+        episode: makeEpisode({ verifyPassCount: 2, verifyFailCount: 0, evidenceLevel: 'verified_pass' }),
+        turn: richTurn,
+        recentFacts: [SESSION_META, USER_PROMPT_FACT, MUTATE_STARTED, MUTATE_FINISHED],
+      }),
+    );
+
+    expect(packed.userPrompt.length).toBeLessThanOrEqual(6000);
+    expect(packed.userPrompt).toContain('计划进度：1/3｜当前=升级 context-packer');
+    expect(packed.userPrompt).toContain('子代理：共 1（运行 0 / 完成 1 / 失败 0）｜research(done:调研 L2 触发链路)');
+    expect(packed.userPrompt).toContain('交付回执：verdict=unverified_mutation｜改 1 文件 · 仍有 ts 栈未补跑 typecheck｜未验证栈=ts｜策略违规=1');
+    expect(packed.userPrompt).toContain('结束归因：llm_max_tokens（llm/达到输出上限）：单轮回复达到 max_tokens 截断');
+    expect(packed.allowedFactIds).toContain('f3');
+    for (const factId of packed.allowedFactIds) {
+      expect(packed.userPrompt).toContain(`[${factId}]`);
+    }
   });
 });
 

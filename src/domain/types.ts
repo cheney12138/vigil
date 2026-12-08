@@ -66,8 +66,12 @@ export interface AssistantNoteFact extends FactBase {
   readonly cacheReadTokens?: number;
   /** Prompt tokens written into provider KV/prompt cache (`cache_creation_input_tokens` / `cacheWrite`). */
   readonly cacheWriteTokens?: number;
-  /** Explicit model context window reported by the host (e.g. Codex `model_context_window`). */
+  /** Explicit model context window reported by the host (e.g. Codex `model_context_window` or Pi `models.json`). */
   readonly modelContextWindow?: number;
+  /** Explicit end-to-end LLM response duration in ms when measured directly by the adapter. */
+  readonly responseDurationMs?: number;
+  /** Whether `ts` marks the start or completion of the LLM step (defaults to `'end'`). */
+  readonly timestampAnchor?: 'start' | 'end';
 }
 
 export interface ActionStartedFact extends FactBase {
@@ -101,6 +105,8 @@ export interface ActionFinishedFact extends FactBase {
   readonly errorSummary?: string;
   readonly errorFingerprint?: string;
   readonly diffLines?: number;
+  /** True when the tool failed specifically due to sandbox/permission restrictions (without hard compile/syntax errors). */
+  readonly sandboxBlocked?: boolean;
   /** Concise deterministic 1-line digest of verify/build/subagent output (0-Token). */
   readonly outputSummary?: string;
 }
@@ -279,6 +285,10 @@ export interface DeliveryReceipt {
   readonly gitReconciled?: boolean;
   /** Count of declarative repository policy violations (code redlines / missing delivery contracts). */
   readonly policyViolationCount?: number;
+  /** True when the latest verification failed specifically due to sandbox/permission restrictions. */
+  readonly sandboxBlocked?: boolean;
+  /** Clipped command line of the sandbox-blocked verification command, when available. */
+  readonly sandboxBlockedCommand?: string;
 }
 
 export type GuardrailCode =
@@ -389,6 +399,7 @@ export interface TurnTelemetry {
   readonly llmCalls: number;
   readonly latestContextTokens?: number;
   readonly latestModel?: string;
+  readonly modelContextWindow?: number;
 }
 
 export interface WaveBudgetAlert {
@@ -548,6 +559,8 @@ export type WaveCheckpointStatus =
   | 'undone'
   | 'unavailable';
 
+export type WaveCheckpointBaselineQuality = 'pre_mutation' | 'post_mutation';
+
 export interface WaveCheckpointInfo {
   readonly checkpointId: string;
   readonly waveId: string;
@@ -556,6 +569,7 @@ export interface WaveCheckpointInfo {
   readonly rollbackFileCount: number;
   readonly rollbackFiles: readonly string[];
   readonly canUndoRollback: boolean;
+  readonly baselineQuality?: WaveCheckpointBaselineQuality;
   readonly lastActionAt?: number;
   readonly lastActionSummary?: string;
 }
@@ -766,6 +780,8 @@ export type WorkWaveMode = 'single_turn' | 'parallel_wave';
 export interface WaveWorkerSummary {
   readonly sessionId: string;
   readonly agentType: string;
+  /** Session log/transcript absolute path when known (omitted when absent or `<memory>`). */
+  readonly sourcePath?: string;
   /**
    * 主从协作波次里的角色：`orchestrator` = 派活的主控（Antigravity / Gemini 长会话），
    * `worker` = 被 hc 派发的短会话子任务。独立运行的会话保持 undefined。
@@ -820,6 +836,7 @@ export interface WorkWave {
   readonly inspectedFiles: readonly string[];
   /** Primary session/turn metadata for single-turn cards & manual re-diagnose */
   readonly primarySessionId: string;
+  readonly primarySourcePath?: string;
   readonly primaryTurnId?: string;
   readonly turnNumber?: number;
   /**

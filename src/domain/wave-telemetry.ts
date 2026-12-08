@@ -172,6 +172,7 @@ export function aggregateTurnTelemetry(facts: readonly FactEvent[]): TurnTelemet
   let llmCalls = 0;
   let latestContextTokens: number | undefined;
   let latestModel: string | undefined;
+  let latestModelContextWindow: number | undefined;
 
   for (const fact of facts) {
     if (fact.kind === 'compaction') {
@@ -182,9 +183,20 @@ export function aggregateTurnTelemetry(facts: readonly FactEvent[]): TurnTelemet
       continue;
     }
 
+    const prevModel = latestModel;
     const model = nonEmptyText(fact.model);
     if (model !== undefined) {
+      if (prevModel !== undefined && model !== prevModel) {
+        latestModelContextWindow = undefined;
+      }
       latestModel = model;
+    }
+    if (
+      fact.modelContextWindow !== undefined &&
+      Number.isFinite(fact.modelContextWindow) &&
+      fact.modelContextWindow > 0
+    ) {
+      latestModelContextWindow = Math.round(fact.modelContextWindow);
     }
 
     const out = toNonNegativeInt(fact.outputTokens);
@@ -215,6 +227,9 @@ export function aggregateTurnTelemetry(facts: readonly FactEvent[]): TurnTelemet
     llmCalls,
     ...(latestContextTokens === undefined ? {} : { latestContextTokens }),
     ...(latestModel === undefined ? {} : { latestModel }),
+    ...(latestModelContextWindow === undefined
+      ? {}
+      : { modelContextWindow: latestModelContextWindow }),
   };
 }
 
@@ -240,6 +255,18 @@ function evaluateWaveBudgetAlert(
   return undefined;
 }
 
+export interface BuildWaveLiveTelemetryOptions {
+  /**
+   * Optional subset of turns used to evaluate `latestContextTokens`,
+   * `contextWindowTokens`, `contextFillRatio`, and `budgetAlert` (e.g. only the
+   * orchestrator's master turn in an orchestrated wave so ephemeral isolated
+   * child subagent context windows cannot trigger false main-session rollover
+   * alerts). Total token counts, LLM calls, and estimated cost always roll up
+   * across all `turns`.
+   */
+  readonly contextTurns?: readonly TurnProjection[];
+}
+
 /**
  * Roll up turn-level telemetry across all turns participating in a WorkWave,
  * compute estimated cost & context fill ratio when the model is known, and
@@ -247,13 +274,14 @@ function evaluateWaveBudgetAlert(
  */
 export function buildWaveLiveTelemetry(
   turns: readonly TurnProjection[],
+  options?: BuildWaveLiveTelemetryOptions,
 ): WaveLiveTelemetry | undefined {
   let inputTokens = 0;
   let outputTokens = 0;
   let totalTokens = 0;
   let llmCalls = 0;
-  let maxRawContextTokens: number | undefined;
   let latestModel: string | undefined;
+  let latestModelContextWindow: number | undefined;
   let latestModelSortKey = Number.NEGATIVE_INFINITY;
 
   for (const turn of turns) {
@@ -266,20 +294,23 @@ export function buildWaveLiveTelemetry(
     totalTokens += telemetry.totalTokens;
     llmCalls += telemetry.llmCalls;
 
-    if (
-      telemetry.latestContextTokens !== undefined &&
-      (maxRawContextTokens === undefined || telemetry.latestContextTokens > maxRawContextTokens)
-    ) {
-      maxRawContextTokens = telemetry.latestContextTokens;
-    }
-
     const turnModel = nonEmptyText(telemetry.latestModel);
+    const turnWindow =
+      telemetry.modelContextWindow !== undefined &&
+      Number.isFinite(telemetry.modelContextWindow) &&
+      telemetry.modelContextWindow > 0
+        ? Math.round(telemetry.modelContextWindow)
+        : undefined;
+    const sortKey = turn.endedAt ?? turn.startedAt;
     if (turnModel !== undefined) {
-      const sortKey = turn.endedAt ?? turn.startedAt;
       if (sortKey >= latestModelSortKey) {
         latestModelSortKey = sortKey;
+        latestModelContextWindow =
+          turnModel === latestModel ? (turnWindow ?? latestModelContextWindow) : turnWindow;
         latestModel = turnModel;
       }
+    } else if (turnWindow !== undefined && sortKey >= latestModelSortKey) {
+      latestModelContextWindow = turnWindow;
     }
   }
 
@@ -290,15 +321,6 @@ export function buildWaveLiveTelemetry(
   const latestSpec = latestModel === undefined ? undefined : lookupModelSpec(latestModel);
   let costSum = 0;
   let hasKnownCost = false;
-  let bottleneck:
-    | {
-        readonly contextTokens: number;
-        readonly windowTokens: number;
-        readonly model: string;
-        readonly rawRatio: number;
-        readonly sortKey: number;
-      }
-    | undefined;
 
   for (const turn of turns) {
     const telemetry = turn.telemetry;
@@ -313,16 +335,85 @@ export function buildWaveLiveTelemetry(
         1_000_000;
       hasKnownCost = true;
     }
+  }
 
+  const hasExplicitContextScope = options?.contextTurns !== undefined;
+  const watermarkTurns = options?.contextTurns ?? turns;
+  let maxRawContextTokens: number | undefined;
+  let contextLatestModel: string | undefined;
+  let contextLatestModelWindow: number | undefined;
+  let contextLatestModelSortKey = Number.NEGATIVE_INFINITY;
+
+  for (const turn of watermarkTurns) {
+    const telemetry = turn.telemetry;
+    if (telemetry === undefined) {
+      continue;
+    }
+    if (
+      telemetry.latestContextTokens !== undefined &&
+      (maxRawContextTokens === undefined || telemetry.latestContextTokens > maxRawContextTokens)
+    ) {
+      maxRawContextTokens = telemetry.latestContextTokens;
+    }
+    const turnModel = nonEmptyText(telemetry.latestModel);
+    const turnWindow =
+      telemetry.modelContextWindow !== undefined &&
+      Number.isFinite(telemetry.modelContextWindow) &&
+      telemetry.modelContextWindow > 0
+        ? Math.round(telemetry.modelContextWindow)
+        : undefined;
+    const sortKey = turn.endedAt ?? turn.startedAt;
+    if (turnModel !== undefined) {
+      if (sortKey >= contextLatestModelSortKey) {
+        contextLatestModelSortKey = sortKey;
+        contextLatestModelWindow =
+          turnModel === contextLatestModel
+            ? (turnWindow ?? contextLatestModelWindow)
+            : turnWindow;
+        contextLatestModel = turnModel;
+      }
+    } else if (turnWindow !== undefined && sortKey >= contextLatestModelSortKey) {
+      contextLatestModelWindow = turnWindow;
+    }
+  }
+
+  const fallbackWatermarkModel = hasExplicitContextScope ? contextLatestModel : latestModel;
+  const fallbackWatermarkSpec =
+    fallbackWatermarkModel === undefined ? undefined : lookupModelSpec(fallbackWatermarkModel);
+
+  let bottleneck:
+    | {
+        readonly contextTokens: number;
+        readonly windowTokens: number;
+        readonly model?: string;
+        readonly rawRatio: number;
+        readonly sortKey: number;
+      }
+    | undefined;
+
+  for (const turn of watermarkTurns) {
+    const telemetry = turn.telemetry;
+    if (telemetry === undefined) {
+      continue;
+    }
+    const turnModel = nonEmptyText(telemetry.latestModel) ?? fallbackWatermarkModel;
+    const turnSpec =
+      (turnModel === undefined ? undefined : lookupModelSpec(turnModel)) ?? fallbackWatermarkSpec;
+    const explicitTurnWindow =
+      telemetry.modelContextWindow !== undefined &&
+      Number.isFinite(telemetry.modelContextWindow) &&
+      telemetry.modelContextWindow > 0
+        ? Math.round(telemetry.modelContextWindow)
+        : undefined;
+    const turnWindowTokens = explicitTurnWindow ?? turnSpec?.contextWindow;
     const ctxTokens = telemetry.latestContextTokens;
     if (
       ctxTokens !== undefined &&
       ctxTokens > 0 &&
-      turnModel !== undefined &&
-      turnSpec !== undefined &&
-      turnSpec.contextWindow > 0
+      turnWindowTokens !== undefined &&
+      turnWindowTokens > 0
     ) {
-      const rawRatio = ctxTokens / turnSpec.contextWindow;
+      const rawRatio = ctxTokens / turnWindowTokens;
       const sortKey = turn.endedAt ?? turn.startedAt;
       const isHigherRatio =
         bottleneck === undefined ||
@@ -333,8 +424,8 @@ export function buildWaveLiveTelemetry(
       if (isHigherRatio) {
         bottleneck = {
           contextTokens: ctxTokens,
-          windowTokens: turnSpec.contextWindow,
-          model: turnModel,
+          windowTokens: turnWindowTokens,
+          ...(turnModel === undefined ? {} : { model: turnModel }),
           rawRatio,
           sortKey,
         };
@@ -344,12 +435,14 @@ export function buildWaveLiveTelemetry(
 
   const estimatedCostUsd = hasKnownCost ? Number(costSum.toFixed(4)) : undefined;
   const latestContextTokens = bottleneck?.contextTokens ?? maxRawContextTokens;
-  const contextWindowTokens = bottleneck?.windowTokens ?? latestSpec?.contextWindow;
+  const contextWindowTokens = hasExplicitContextScope
+    ? (bottleneck?.windowTokens ?? contextLatestModelWindow ?? fallbackWatermarkSpec?.contextWindow)
+    : (bottleneck?.windowTokens ?? latestModelContextWindow ?? latestSpec?.contextWindow);
   const contextFillRatio =
     bottleneck !== undefined
       ? Math.min(1, Number(bottleneck.rawRatio.toFixed(4)))
       : undefined;
-  const model = bottleneck?.model ?? latestModel;
+  const model = bottleneck?.model ?? contextLatestModel ?? latestModel;
 
   const budgetAlert = evaluateWaveBudgetAlert(contextFillRatio);
 

@@ -87,6 +87,8 @@ export interface SessionRecord {
   diagnosedEpisodes: Set<string>;
   /** `${turn.id}::${turn.contentHash}` keys already diagnosed (completed or alert). */
   diagnosedTurnSignatures: Set<string>;
+  /** `${turn.id}::${alertKey}` keys already auto-diagnosed via `alert_review` in `alerts_only`. */
+  readonly autoDiagnosedAlertKeys: Set<string>;
   /** Turn IDs that already received one in-progress preview narrative. */
   previewedRunningTurns: Set<string>;
   inFlightEpisodes: Set<string>;

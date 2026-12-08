@@ -151,12 +151,12 @@ struct DrawerHeaderView: View {
             HStack(spacing: 4.5) {
                 StatusDot(color: dotColor, size: 5, glowing: isWorkspaceRunning || isRed || isWaiting)
                 Text(workspace.projectName)
-                    .font(.system(size: 10, weight: isSelected ? .semibold : .medium))
-                    .foregroundStyle(isSelected ? PulsePalette.primaryText : PulsePalette.secondaryText)
+                    .font(isSelected ? NotchTypography.tabSelected : NotchTypography.tabIdle)
+                    .foregroundStyle(isSelected ? PulsePalette.primaryText : Color.white.opacity(0.50))
                     .lineLimit(1)
                 if running > 1 {
                     Text("×\(running)")
-                        .font(.system(size: 8.5, weight: .semibold, design: .rounded))
+                        .font(NotchTypography.microBadge)
                         .monospacedDigit()
                         .foregroundStyle(isRed ? PulsePalette.coral : PulsePalette.sky)
                         .fixedSize()
@@ -280,14 +280,14 @@ struct DrawerHeaderView: View {
             HStack(spacing: 4) {
                 StatusDot(color: tint, size: 5.5, glowing: false)
                 Text(title)
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(isSelected ? PulsePalette.primaryText : PulsePalette.secondaryText)
+                    .font(NotchTypography.rowSecondary)
+                    .foregroundStyle(isSelected ? PulsePalette.primaryText : Color.white.opacity(0.50))
                     .lineLimit(1)
                 if childCount > 0 {
                     Text("+\(childCount)")
-                        .font(.system(size: 8, weight: .bold, design: .rounded))
+                        .font(NotchTypography.microBadge)
                         .monospacedDigit()
-                        .foregroundStyle(PulsePalette.tertiaryText)
+                        .foregroundStyle(PulsePalette.metaText)
                 }
             }
             .padding(.horizontal, 7)
@@ -342,7 +342,7 @@ private struct ClearCompletedWorkspacesButton: View {
             }
         } label: {
             Image(systemName: "eraser")
-                .font(.system(size: 9.5, weight: .medium))
+                .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(isHovered ? PulsePalette.primaryText : PulsePalette.tertiaryText)
                 .frame(width: 20, height: 20)
                 .background(

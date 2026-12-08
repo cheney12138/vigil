@@ -399,6 +399,12 @@ describe('Harness Efficacy Pack (reversible per-agent instruction packs)', () =>
       usesImport?: boolean;
     }> = [
       {
+        sourceId: 'antigravity',
+        expectedRelPath: path.join('.gemini', 'config', 'AGENTS.md'),
+        expectedDisplayPath: '~/.gemini/config/AGENTS.md',
+        expectedTokens: ['`update_steps`', '`invoke_subagent`'],
+      },
+      {
         sourceId: 'claude-code',
         expectedRelPath: path.join('.claude', 'CLAUDE.md'),
         expectedDisplayPath: '~/.claude/CLAUDE.md',
@@ -430,8 +436,6 @@ describe('Harness Efficacy Pack (reversible per-agent instruction packs)', () =>
         expectedTokens: ['精简清单', '并行子任务'],
       },
     ];
-
-    expect(isHarnessPackSupported('antigravity')).toBe(false);
 
     for (const item of cases) {
       expect(isHarnessPackSupported(item.sourceId)).toBe(true);
@@ -689,8 +693,9 @@ describe('SourceRegistry + LiveDaemon + AssetWorkbench integration', () => {
 
     const agyInit = snapshot.agentSources?.find((s) => s.id === 'antigravity');
     const piInit = snapshot.agentSources?.find((s) => s.id === 'pi');
-    expect(agyInit?.harnessPackSupported).toBe(false);
+    expect(agyInit?.harnessPackSupported).toBe(true);
     expect(agyInit?.harnessPackInstalled).toBe(false);
+    expect(agyInit?.harnessPackPath).toBe('~/.gemini/config/AGENTS.md');
     expect(piInit?.harnessPackSupported).toBe(true);
     expect(piInit?.harnessPackInstalled).toBe(false);
     expect(piInit?.harnessPackPath).toBe('~/.pi/agent/AGENTS.md');
@@ -738,12 +743,17 @@ describe('SourceRegistry + LiveDaemon + AssetWorkbench integration', () => {
       false,
     );
 
-    // Antigravity harness pack returns ok=false cleanly
+    // Antigravity harness pack install/uninstall roundtrip preserves user text in ~/.gemini/config/AGENTS.md
+    const agyAgentsPath = path.join(home, '.gemini', 'config', 'AGENTS.md');
+    const agyUserPrelude = '# Antigravity User Rules\n\n- Keep workspace clean.\n';
+    await mkdir(path.dirname(agyAgentsPath), { recursive: true });
+    await writeFile(agyAgentsPath, agyUserPrelude, 'utf8');
+
     client.send({
       type: 'source_control',
       control: { sourceId: 'antigravity', op: 'install_harness_pack' },
     });
-    const agyRes = await waitFor(
+    const agyInstallRes = await waitFor(
       () =>
         messages.find(
           (m): m is Extract<IpcServerMessage, { type: 'agent_sources_update' }> =>
@@ -751,9 +761,38 @@ describe('SourceRegistry + LiveDaemon + AssetWorkbench integration', () => {
             m.lastResult?.sourceId === 'antigravity' &&
             m.lastResult?.op === 'install_harness_pack',
         ),
-      'antigravity unsupported install_harness_pack',
+      'antigravity install_harness_pack',
     );
-    expect(agyRes.lastResult?.ok).toBe(false);
+    expect(agyInstallRes.lastResult?.ok).toBe(true);
+    expect(agyInstallRes.agentSources.find((s) => s.id === 'antigravity')?.harnessPackInstalled).toBe(
+      true,
+    );
+    const agyContentAfterInstall = await readFile(agyAgentsPath, 'utf8');
+    expect(agyContentAfterInstall).toContain(agyUserPrelude.trim());
+    expect(agyContentAfterInstall).toContain('<!-- vigil-managed:start v=2');
+    expect(agyContentAfterInstall).toContain('`update_steps`');
+    expect(agyContentAfterInstall).toContain('`invoke_subagent`');
+    expect(agyContentAfterInstall).toContain(VIGIL_MANAGED_END);
+
+    client.send({
+      type: 'source_control',
+      control: { sourceId: 'antigravity', op: 'uninstall_harness_pack' },
+    });
+    const agyUninstallRes = await waitFor(
+      () =>
+        messages.find(
+          (m): m is Extract<IpcServerMessage, { type: 'agent_sources_update' }> =>
+            m.type === 'agent_sources_update' &&
+            m.lastResult?.sourceId === 'antigravity' &&
+            m.lastResult?.op === 'uninstall_harness_pack',
+        ),
+      'antigravity uninstall_harness_pack',
+    );
+    expect(agyUninstallRes.lastResult?.ok).toBe(true);
+    expect(agyUninstallRes.agentSources.find((s) => s.id === 'antigravity')?.harnessPackInstalled).toBe(
+      false,
+    );
+    expect(await readFile(agyAgentsPath, 'utf8')).toBe(agyUserPrelude);
 
     // Live plan_updated beacon roundtrip: seed user prompt turn, then send plan_updated beacon
     const sessionId = 'pi-live-plan-1';

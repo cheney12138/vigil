@@ -123,16 +123,16 @@ public enum ForegroundDeferralMode: String, CaseIterable, Equatable, Sendable, C
     public var title: String {
         switch self {
         case .all: return "全部前台退让"
-        case .guiOnly: return "仅 GUI 退让"
+        case .guiOnly: return "仅桌面端退让"
         case .off: return "始终灵动岛"
         }
     }
 
     public var summary: String {
         switch self {
-        case .all: return "当前聚焦在发起请求的 GUI 面板或 TUI 窗口时，0ms 退让给原生弹窗；在其他面板或后台窗口时由灵动岛接管"
-        case .guiOnly: return "仅 Antigravity / 桌面宿主聚焦当前面板时退让；终端 TUI 始终由灵动岛便捷弹出"
-        case .off: return "无论宿主是否在前台，统一在灵动岛弹出便捷直答与授权卡片"
+        case .all: return "停留在发起请求的桌面端面板（Antigravity / Codex / WorkBuddy）或终端焦点窗口时，0ms 退让给原生弹窗；切去其他面板或后台时由灵动岛接管"
+        case .guiOnly: return "仅 Antigravity / Codex 桌面端 / WorkBuddy 聚焦当前面板时退让给原生弹窗；终端 CLI（TUI）始终由灵动岛便捷弹出"
+        case .off: return "无论桌面端还是终端是否在前台，统一在灵动岛弹出便捷直答与授权卡片"
         }
     }
 }
@@ -309,20 +309,20 @@ public enum OnboardingGuideStep: Int, CaseIterable, Identifiable, Equatable, Sen
 
     public var title: String {
         switch self {
-        case .mascotNarrate: return "戳 3D 手办触发 AI 解读"
-        case .jumpToHost: return "点状态行 ↗ 回原窗口"
-        case .keyboardShortcuts: return "灵动岛直批与跨应用提醒"
+        case .mascotNarrate: return "戳 3D 手办，让 AI 帮你看局势"
+        case .jumpToHost: return "点状态行 ↗，秒回原窗口"
+        case .keyboardShortcuts: return "切去忙别的，也不漏审批"
         }
     }
 
     public var message: String {
         switch self {
         case .mascotNarrate:
-            return "任务结束后直接点击 3D 手办，按需用外部模型总结实质改动与关键取舍。"
+            return "任务跑着或跑完都能点它，立刻告诉你现在卡在哪、改完值不值得直接验收。你不点，它绝不偷偷花 Token。"
         case .jumpToHost:
-            return "状态耗时末尾的 ↗ 平时保持极简，悬停显「回窗口」，轻点精准切回对应终端或 IDE。"
+            return "悬停状态耗时末尾会亮出「回窗口」，点一下精准切回发起任务的终端 Tab 或 IDE，不用在一堆窗口里翻。"
         case .keyboardShortcuts:
-            return "悬停或点击灵动岛即可展开控制台；遇到 Hook 门禁可在岛内直接审批，宿主原生待确认时会自动弹出跨应用提醒，一键跳回原窗口处理。"
+            return "高危命令和 Hook 审批可以直接在灵动岛点「允许 / 拒绝」；宿主原生弹窗卡住时也会自动冒头提醒。"
         }
     }
 }
@@ -354,5 +354,6 @@ public enum VigilPreferenceKeys {
     public static let copilotMascotVariant = "AgentPulse.copilotMascotVariant"
     public static let waveHeaderMascotLayout = "vigil.waveHeaderMascotLayout"
     public static let hasCompletedOnboardingGuide = "vigil.hasCompletedOnboardingGuide"
+    public static let hasCompletedSettingsTour = "vigil.hasCompletedSettingsTour"
     public static let showSessionTokenUsage = "vigil.showSessionTokenUsage"
 }

@@ -240,6 +240,7 @@ describe('LiveDaemon 接线集成验证', () => {
       facts: [],
       diagnosedEpisodes: new Set<string>(),
       diagnosedTurnSignatures: new Set<string>(),
+      autoDiagnosedAlertKeys: new Set<string>(),
       previewedRunningTurns: new Set<string>(),
       inFlightEpisodes: new Set<string>(),
       l2Issued: 0,

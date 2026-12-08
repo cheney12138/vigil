@@ -174,6 +174,7 @@ describe('harness-adoption wiring & SqliteHarnessAdoptionRecorder', () => {
 
     expect(normalizeSmartflowAgent(' Claude-Code ')).toBe('claude');
     expect(normalizeSmartflowAgent('pi')).toBe('pi');
+    expect(normalizeSmartflowAgent('antigravity')).toBe('antigravity');
 
     const t0 = 1_764_740_000_000;
     recorder.record({
@@ -332,6 +333,18 @@ describe('harness-adoption wiring & SqliteHarnessAdoptionRecorder', () => {
     // 2. Open same trace.db with SqliteTraceStore and inspect normalized adoption event
     const store = new SqliteTraceStore(dbPath);
     try {
+      const agyInstallRes = await registry.applyControl({
+        sourceId: 'antigravity',
+        op: 'install_harness_pack',
+      });
+      expect(agyInstallRes.ok).toBe(true);
+      const agyAdoptions = store.listHarnessAdoptions({ agent: 'antigravity' });
+      expect(agyAdoptions).toHaveLength(1);
+      expect(agyAdoptions[0]?.agent).toBe('antigravity');
+      expect(agyAdoptions[0]?.action).toBe('enabled');
+      expect(agyAdoptions[0]?.targetPath).toBe('~/.gemini/config/AGENTS.md');
+      expect(agyAdoptions[0]?.packVersion).toBe(formatHarnessPackVersion(ALL_HARNESS_PLAYBOOK_IDS));
+
       const adoptions = store.listHarnessAdoptions({ agent: 'claude-code' });
       expect(adoptions).toHaveLength(1);
       const adoptedAt = adoptions[0]!.adoptedAt;

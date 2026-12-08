@@ -653,14 +653,23 @@ export class AnomalyEngine {
     factEpisode: ReadonlyMap<string, string>,
   ): AlertDraft[] {
     const limit = this.thresholds.errorLoopAlert;
-    const peaks = new Map<string, { metric: number; factIds: string[]; detectedAt: number }>();
-    const callInfo = new Map<string, { category: string; tool: string; command?: string }>();
-    for (const fact of facts) {
-      if (fact.kind === 'action_started') {
+    const peaks = new Map<
+      string,
+      { metric: number; factIds: string[]; detectedAt: number; resolved: boolean }
+    >();
+    const activePeakEpisodes = new Set<string>();
+    const callInfo = new Map<
+      string,
+      { category: string; tool: string; command?: string; startedOrder: number }
+    >();
+    for (let index = 0; index < facts.length; index += 1) {
+      const fact = facts[index];
+      if (fact?.kind === 'action_started') {
         callInfo.set(fact.callId, {
           category: fact.category,
           tool: fact.tool,
           ...(fact.command === undefined ? {} : { command: fact.command }),
+          startedOrder: index,
         });
       }
     }
@@ -669,17 +678,24 @@ export class AnomalyEngine {
     let lastErrorTool: string | undefined;
     let lastErrorCategory: string | undefined;
     let lastErrorWasShellOrVerify = false;
+    let currentStepFirstFinishedOrder = -1;
     let count = 0;
     let group: string[] = [];
 
-    for (const fact of facts) {
+    for (let order = 0; order < facts.length; order += 1) {
+      const fact = facts[order];
+      if (fact === undefined) {
+        continue;
+      }
       if (fact.kind === 'user_prompt' || fact.kind === 'compaction') {
         lastFingerprint = undefined;
         lastErrorTool = undefined;
         lastErrorCategory = undefined;
         lastErrorWasShellOrVerify = false;
+        currentStepFirstFinishedOrder = -1;
         count = 0;
         group = [];
+        activePeakEpisodes.clear();
         continue;
       }
       if (fact.kind !== 'action_finished') {
@@ -716,8 +732,16 @@ export class AnomalyEngine {
           lastErrorTool = undefined;
           lastErrorCategory = undefined;
           lastErrorWasShellOrVerify = false;
+          currentStepFirstFinishedOrder = -1;
           count = 0;
           group = [];
+          for (const epId of activePeakEpisodes) {
+            const peak = peaks.get(epId);
+            if (peak !== undefined) {
+              peak.resolved = true;
+            }
+          }
+          activePeakEpisodes.clear();
         }
         continue;
       }
@@ -742,16 +766,27 @@ export class AnomalyEngine {
           : baseFingerprint;
       const errorIsShellOrVerify = isShellExecToolName(fact.tool) || info?.category === 'verify';
       if (fingerprint !== lastFingerprint) {
+        activePeakEpisodes.clear();
         lastFingerprint = fingerprint;
         lastErrorTool = fact.tool;
         lastErrorCategory = info?.category;
         lastErrorWasShellOrVerify = errorIsShellOrVerify;
+        currentStepFirstFinishedOrder = order;
         count = 1;
         group = [fact.id];
+      } else if (
+        info !== undefined &&
+        currentStepFirstFinishedOrder >= 0 &&
+        info.startedOrder < currentStepFirstFinishedOrder
+      ) {
+        // Same-batch parallel call dispatched before the model observed the previous error:
+        // keep it in evidence, but count the whole parallel batch as 1 attempt.
+        group.push(fact.id);
       } else {
         lastErrorTool = fact.tool;
         lastErrorCategory = info?.category;
         lastErrorWasShellOrVerify = errorIsShellOrVerify;
+        currentStepFirstFinishedOrder = order;
         count += 1;
         group.push(fact.id);
       }
@@ -764,7 +799,13 @@ export class AnomalyEngine {
       }
       const previous = peaks.get(episodeId);
       if (previous === undefined || count >= previous.metric) {
-        peaks.set(episodeId, { metric: count, factIds: [...group], detectedAt: fact.ts });
+        peaks.set(episodeId, {
+          metric: count,
+          factIds: [...group],
+          detectedAt: fact.ts,
+          resolved: false,
+        });
+        activePeakEpisodes.add(episodeId);
       }
     }
 
@@ -780,6 +821,7 @@ export class AnomalyEngine {
         metricValue: peak.metric,
         threshold: limit,
         detectedAt: peak.detectedAt,
+        ...(peak.resolved ? { resolved: true } : {}),
       });
     }
     return drafts;

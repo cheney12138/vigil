@@ -25,6 +25,26 @@ export interface GuardConfigOptions {
 }
 
 export const DANGEROUS_COMMAND_GUARD_ENV = 'VIGIL_DANGEROUS_COMMAND_GUARD';
+export const DANGEROUS_COMMAND_RULE_LABEL = '内置高危命令门禁';
+export const DANGEROUS_COMMAND_REASON = 'Vigil 高危拦截（非宿主原生弹窗）';
+
+export function formatCommandGuardReason(
+  rule: {
+    readonly id: string;
+    readonly reason: string;
+    readonly originScope?: 'global' | 'private_project' | 'repo';
+  },
+  kind: 'confirm' | 'deny',
+): string {
+  const scopeLabel =
+    rule.originScope === 'global'
+      ? '全局'
+      : rule.originScope === 'private_project'
+        ? '项目'
+        : '仓库';
+  const actionLabel = kind === 'deny' ? '红线拦截' : '门禁';
+  return `【${scopeLabel}${actionLabel} · ${rule.id}】${rule.reason}`;
+}
 
 const SAFE_TMPDIR_SENTINEL = '__VIGIL_SAFE_TMPDIR__';
 const UNSAFE_VAR_SENTINEL = '__VIGIL_UNSAFE_VAR__';
@@ -43,6 +63,34 @@ const NON_RM_DANGEROUS_PATTERNS: readonly RegExp[] = [
 
 const RECURSIVE_RM_PATTERN = /\brm\s+(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\b/;
 
+/**
+ * 高危命令模式（与 Pi 心跳扩展保持同一套语义）。
+ * 刻意避开 `npm test` / `git status` / `hc run` 这类日常命令。
+ */
+export const DANGEROUS_COMMAND_PATTERNS: readonly RegExp[] = [
+  RECURSIVE_RM_PATTERN,
+  ...NON_RM_DANGEROUS_PATTERNS,
+];
+
+/**
+ * 判断一条终端命令是否属于需要 Vigil 高危拦截确认的高危操作。
+ * 纯函数、无 I/O：供 AGY / Claude / WorkBuddy / DSH / Codex 等 Hook 共用。
+ */
+export function isDangerousCommand(command: string): boolean {
+  if (typeof command !== 'string') return false;
+  const trimmed = command.trim();
+  if (trimmed.length === 0) return false;
+  return DANGEROUS_COMMAND_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
+
+/**
+ * 判断一条终端命令在开启内置高危拦截时是否应触发灵动岛确认
+ * （命中高危命令模式且不属于安全 /tmp / $TMPDIR 子目录清理）。
+ */
+export function shouldPromptDangerousCommand(command: string): boolean {
+  return isDangerousCommand(command) && !isSafeTempCleanupCommand(command);
+}
+
 export function defaultGuardConfigPath(homeDir?: string): string {
   return join(homeDir ?? homedir(), '.agentpulse', 'guard-config.json');
 }
@@ -60,6 +108,15 @@ export function isDangerousCommandGuardEnabledSync(options: GuardConfigOptions =
   const fromEnv = parseEnvToggle(env[DANGEROUS_COMMAND_GUARD_ENV]);
   if (fromEnv !== undefined) {
     return fromEnv;
+  }
+
+  // VITEST 隔离：单测未显式指定 homeDir / configPath 时，不读取宿主真实 ~/.agentpulse/guard-config.json。
+  if (
+    options.homeDir === undefined &&
+    options.configPath === undefined &&
+    (process.env['VITEST'] === 'true' || process.env['NODE_ENV'] === 'test')
+  ) {
+    return false;
   }
 
   const configPath = options.configPath ?? defaultGuardConfigPath(options.homeDir);
@@ -439,6 +496,67 @@ function stripRedirectionTokens(tokens: readonly ShellToken[]): ShellToken[] {
   return out;
 }
 
+const QUOTED_HEREDOC_OP_PATTERN =
+  /<<(-?)\s*(?:'([A-Za-z_][A-Za-z0-9_-]*)'|"([A-Za-z_][A-Za-z0-9_-]*)"|\\([A-Za-z_][A-Za-z0-9_-]*))/gu;
+
+/**
+ * 跳过严格带引号的字面量 heredoc（`<<'EOF'` / `<<"EOF"` / `<<\EOF`）正文，
+ * 避免 `python3 - <<'EOF'\nfoo()\n# don't\nEOF\nrm -rf /tmp/r1` 因正文里的括号或撇号误判为不可解析。
+ * Fail-closed：未闭合、或正文内含 `rm -rf` / 其他高危模式时一律返回 `undefined`。
+ */
+function stripSafeQuotedHeredocBodies(command: string): string | undefined {
+  if (!command.includes('<<')) {
+    return command;
+  }
+  const lines = command.split('\n');
+  const kept: string[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i]!;
+    const pending: Array<{ readonly stripTabs: boolean; readonly delim: string }> = [];
+    QUOTED_HEREDOC_OP_PATTERN.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = QUOTED_HEREDOC_OP_PATTERN.exec(line)) !== null) {
+      const delim = match[2] ?? match[3] ?? match[4];
+      if (delim) {
+        pending.push({ stripTabs: match[1] === '-', delim });
+      }
+    }
+    if (pending.length === 0) {
+      kept.push(line);
+      i += 1;
+      continue;
+    }
+    kept.push(line.replace(QUOTED_HEREDOC_OP_PATTERN, ' '));
+    i += 1;
+    for (const spec of pending) {
+      let closed = false;
+      const bodyLines: string[] = [];
+      while (i < lines.length) {
+        const candidate = lines[i]!;
+        const normalized = spec.stripTabs ? candidate.replace(/^\t+/u, '') : candidate;
+        i += 1;
+        if (normalized === spec.delim) {
+          closed = true;
+          break;
+        }
+        bodyLines.push(candidate);
+      }
+      if (!closed) {
+        return undefined;
+      }
+      const body = bodyLines.join('\n');
+      if (
+        RECURSIVE_RM_PATTERN.test(body) ||
+        NON_RM_DANGEROUS_PATTERNS.some((pattern) => pattern.test(body))
+      ) {
+        return undefined;
+      }
+    }
+  }
+  return kept.join('\n');
+}
+
 export function isSafeTempCleanupCommand(command: string): boolean {
   if (typeof command !== 'string') return false;
   const trimmed = command.trim();
@@ -450,7 +568,11 @@ export function isSafeTempCleanupCommand(command: string): boolean {
     return false;
   }
 
-  const segments = splitShellSegments(trimmed);
+  const sanitized = stripSafeQuotedHeredocBodies(trimmed);
+  if (sanitized === undefined) {
+    return false;
+  }
+  const segments = splitShellSegments(sanitized);
   if (segments === undefined || segments.length === 0) {
     return false;
   }

@@ -101,6 +101,12 @@ struct ExpandedDrawerView: View {
                                 withAnimation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.88)) {
                                     store.advanceOnboardingStep()
                                 }
+                            },
+                            onOpenSettingsTour: {
+                                withAnimation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.88)) {
+                                    store.dismissOnboardingGuide()
+                                }
+                                NotificationCenter.default.post(name: .vigilOpenSettingsTour, object: nil)
                             }
                         )
                         .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
@@ -364,16 +370,16 @@ struct ExpandedDrawerView: View {
     private func openConflictFile(_ filePath: String, in workspace: WorkspaceSummary) {
         let trimmedPath = filePath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedPath.isEmpty else { return }
-        if let safe = FileDiffReader.resolveSafeFileURL(cwd: workspace.cwd, filePath: trimmedPath) {
-            guard FileManager.default.fileExists(atPath: safe.url.path) else {
-                store.showToast("未找到文件：\(safe.url.lastPathComponent)")
+        if let target = FileDiffReader.resolveInspectableFileURL(cwd: workspace.cwd, filePath: trimmedPath) {
+            guard FileManager.default.fileExists(atPath: target.url.path) else {
+                store.showToast("未找到文件：\(target.url.lastPathComponent)")
                 return
             }
             if let appName = FileEditorLauncher.openFile(
-                safe.url,
+                target.url,
                 preferredAgentType: workspace.agentTypes.first
             ) {
-                store.showToast("已在 \(appName) 打开 \(safe.url.lastPathComponent)")
+                store.showToast("已在 \(appName) 打开 \(target.url.lastPathComponent)")
             }
             return
         }
@@ -453,10 +459,11 @@ struct ExpandedDrawerView: View {
     private var emptyWavesHint: some View {
         HStack(spacing: 6) {
             Image(systemName: "hourglass")
-                .font(.system(size: 9, weight: .medium))
+                .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(PulsePalette.tertiaryText)
             Text("这个项目刚接入，还没有形成任务。Agent 动起来后这里会长出具体任务卡。")
-                .font(.system(size: 9.5))
+                .font(NotchTypography.rowSecondaryRegular)
+                .lineSpacing(2)
                 .foregroundStyle(PulsePalette.secondaryText)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
@@ -491,19 +498,19 @@ struct ExpandedDrawerView: View {
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 5) {
                 Text("最近任务轮次")
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(NotchTypography.sectionHeader)
                     .foregroundStyle(PulsePalette.primaryText)
                 Spacer(minLength: 6)
                 if !turns.isEmpty {
                     Text("展示最新 \(visibleTurns.count) / 共 \(turns.count) 轮")
-                        .font(.system(size: 8.5, weight: .medium))
-                        .foregroundStyle(PulsePalette.tertiaryText)
+                        .font(NotchTypography.rowSecondary)
+                        .foregroundStyle(PulsePalette.metaText)
                         .lineLimit(1)
                         .fixedSize()
                 } else if !episodes.isEmpty {
                     Text("展示最新 \(visibleEpisodes.count) / 共 \(episodes.count) 个阶段")
-                        .font(.system(size: 8.5, weight: .medium))
-                        .foregroundStyle(PulsePalette.tertiaryText)
+                        .font(NotchTypography.rowSecondary)
+                        .foregroundStyle(PulsePalette.metaText)
                         .lineLimit(1)
                         .fixedSize()
                 }
@@ -532,10 +539,11 @@ struct ExpandedDrawerView: View {
             } else {
                 HStack(spacing: 6) {
                     Image(systemName: "hourglass")
-                        .font(.system(size: 9, weight: .medium))
+                        .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(PulsePalette.tertiaryText)
                     Text("会话刚接入，还没有形成任务轮次。Agent 动起来后这里会长出 R01、R02 …")
-                        .font(.system(size: 9.5))
+                        .font(NotchTypography.rowSecondaryRegular)
+                        .lineSpacing(2)
                         .foregroundStyle(PulsePalette.secondaryText)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
@@ -549,8 +557,8 @@ struct ExpandedDrawerView: View {
 
     private func foldedHint(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 8.5, weight: .medium))
-            .foregroundStyle(PulsePalette.tertiaryText)
+            .font(NotchTypography.rowSecondary)
+            .foregroundStyle(PulsePalette.metaText)
             .frame(maxWidth: .infinity, alignment: .center)
             .padding(.top, 1)
     }
@@ -573,13 +581,14 @@ struct ExpandedDrawerView: View {
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(PulsePalette.secondaryText)
                 Text("Daemon 已连接，暂无活跃会话")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(NotchTypography.compactTitle)
                     .foregroundStyle(PulsePalette.primaryText)
                 Spacer(minLength: 0)
             }
 
             Text("在任意项目目录里跑一次 Agent（或重放一段历史），会话会自动出现在这里。")
-                .font(.system(size: 9.5))
+                .font(NotchTypography.rowSecondaryRegular)
+                .lineSpacing(2)
                 .foregroundStyle(PulsePalette.secondaryText)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -597,13 +606,14 @@ struct ExpandedDrawerView: View {
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(PulsePalette.warn)
                 Text("未连接到 Vigil Daemon")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(NotchTypography.compactTitle)
                     .foregroundStyle(PulsePalette.primaryText)
                 Spacer(minLength: 0)
             }
 
             Text("无需手动敲命令，点击下方按钮即可自动拉起本地守护进程并接入 Unix Socket。")
-                .font(.system(size: 9.5))
+                .font(NotchTypography.rowSecondaryRegular)
+                .lineSpacing(2)
                 .foregroundStyle(PulsePalette.secondaryText)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -613,9 +623,9 @@ struct ExpandedDrawerView: View {
                 } label: {
                     HStack(alignment: .center, spacing: 4) {
                         Image(systemName: store.isDaemonActionInFlight ? "hourglass" : "play.fill")
-                            .font(.system(size: 8.5, weight: .bold))
+                            .font(.system(size: 9, weight: .bold))
                         Text(store.isDaemonActionInFlight ? "正在启动…" : "一键启动守护进程")
-                            .font(.system(size: 9.5, weight: .semibold))
+                            .font(NotchTypography.rowSecondaryStrong)
                     }
                     .foregroundStyle(Color(agentPulseHex: 0x071018))
                     .padding(.horizontal, 10)
@@ -634,9 +644,9 @@ struct ExpandedDrawerView: View {
                 } label: {
                     HStack(alignment: .center, spacing: 4) {
                         Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 8.5, weight: .bold))
+                            .font(.system(size: 9, weight: .bold))
                         Text("重新连接")
-                            .font(.system(size: 9.5, weight: .semibold))
+                            .font(NotchTypography.rowSecondaryStrong)
                     }
                     .foregroundStyle(PulsePalette.primaryText)
                     .padding(.horizontal, 9)
@@ -651,7 +661,7 @@ struct ExpandedDrawerView: View {
                         store.setLaunchAgentEnabled(true)
                     } label: {
                         Text("开启开机自启")
-                            .font(.system(size: 9.5, weight: .medium))
+                            .font(NotchTypography.rowSecondary)
                             .foregroundStyle(PulsePalette.sky.opacity(store.isDaemonActionInFlight ? 0.45 : 0.90))
                             .padding(.horizontal, 4)
                             .padding(.vertical, 4)
@@ -667,7 +677,8 @@ struct ExpandedDrawerView: View {
             if let notice = store.lastDaemonActionNotice?.trimmingCharacters(in: .whitespacesAndNewlines),
                !notice.isEmpty {
                 Text(notice)
-                    .font(.system(size: 9.5))
+                    .font(NotchTypography.rowSecondaryRegular)
+                    .lineSpacing(2)
                     .foregroundStyle(PulsePalette.warn)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -680,11 +691,11 @@ struct ExpandedDrawerView: View {
                 } label: {
                     HStack(alignment: .center, spacing: 4) {
                         Image(systemName: showManualDaemonCommand ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 8, weight: .semibold))
+                            .font(.system(size: 9, weight: .semibold))
                         Text("手动命令")
-                            .font(.system(size: 9.5, weight: .medium))
+                            .font(NotchTypography.rowSecondary)
                     }
-                    .foregroundStyle(PulsePalette.tertiaryText)
+                    .foregroundStyle(PulsePalette.metaText)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -692,7 +703,7 @@ struct ExpandedDrawerView: View {
                 if showManualDaemonCommand {
                     HStack(alignment: .center, spacing: 6) {
                         Text(Self.drawerCommand)
-                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .font(NotchTypography.rowSecondaryMono)
                             .foregroundStyle(PulsePalette.bodyText)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -702,9 +713,9 @@ struct ExpandedDrawerView: View {
                         } label: {
                             HStack(alignment: .center, spacing: 3) {
                                 Image(systemName: "doc.on.doc")
-                                    .font(.system(size: 7.5, weight: .bold))
+                                    .font(.system(size: 9, weight: .bold))
                                 Text("复制")
-                                    .font(.system(size: 9, weight: .semibold))
+                                    .font(NotchTypography.microBadge)
                             }
                             .foregroundStyle(PulsePalette.sky)
                             .padding(.horizontal, 6)
@@ -727,14 +738,14 @@ struct ExpandedDrawerView: View {
 
                     HStack(alignment: .center, spacing: 5) {
                         Image(systemName: "network")
-                            .font(.system(size: 8, weight: .medium))
+                            .font(.system(size: 9, weight: .medium))
                         Text(store.socketPath)
-                            .font(.system(size: 8.5, design: .monospaced))
+                            .font(NotchTypography.rowSecondaryMono)
                             .lineLimit(1)
                             .truncationMode(.middle)
                         Spacer(minLength: 0)
                     }
-                    .foregroundStyle(PulsePalette.tertiaryText)
+                    .foregroundStyle(PulsePalette.metaText)
                 }
             }
 
@@ -752,7 +763,7 @@ struct ExpandedDrawerView: View {
     private var toastLayer: some View {
         if let message = store.toastMessage, !message.isEmpty {
             Text(message)
-                .font(.system(size: 10.5, weight: .semibold))
+                .font(NotchTypography.rowPrimaryStrong)
                 .foregroundStyle(PulsePalette.primaryText)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
@@ -866,14 +877,14 @@ private struct MulticaRequirementStrip: View {
             HStack(spacing: 6) {
                 let badgeLabel = HStack(spacing: 4) {
                     Image(systemName: "square.stack.3d.up.fill")
-                        .font(.system(size: 8.5, weight: .semibold))
+                        .font(.system(size: 9, weight: .semibold))
                     if let displayIdentifier {
                         Text(displayIdentifier)
-                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                            .font(NotchTypography.microBadgeMonoStrong)
                     }
                     if targetURL != nil {
                         Image(systemName: "arrow.up.forward")
-                            .font(.system(size: 7, weight: .bold))
+                            .font(.system(size: 8, weight: .bold))
                     }
                 }
                 .foregroundStyle(PulsePalette.sky)
@@ -903,7 +914,7 @@ private struct MulticaRequirementStrip: View {
                 }
 
                 Text(displayTitle)
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(NotchTypography.sectionHeader)
                     .foregroundStyle(PulsePalette.primaryText)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -934,9 +945,9 @@ private struct MulticaRequirementStrip: View {
                     } label: {
                         HStack(spacing: 2.5) {
                             Text("看板")
-                                .font(.system(size: 9, weight: .semibold))
+                                .font(NotchTypography.microBadge)
                             Image(systemName: "arrow.up.forward")
-                                .font(.system(size: 7.5, weight: .bold))
+                                .font(.system(size: 8, weight: .bold))
                         }
                         .foregroundStyle(PulsePalette.sky)
                         .padding(.horizontal, 6.5)
@@ -990,7 +1001,7 @@ private struct MulticaRequirementStrip: View {
             }
         } label: {
             Text("全部")
-                .font(.system(size: 9, weight: isSelected ? .semibold : .medium))
+                .font(isSelected ? NotchTypography.microBadge : NotchTypography.microBadgeMedium)
                 .foregroundStyle(isSelected ? PulsePalette.primaryText : PulsePalette.secondaryText)
                 .lineLimit(1)
                 .padding(.horizontal, 7)
@@ -1040,7 +1051,7 @@ private struct MulticaRequirementStrip: View {
             HStack(spacing: 4) {
                 issueNodeStatusIndicator(liveStatus)
                 Text(pillLabel)
-                    .font(.system(size: 9, weight: isSelected ? .semibold : .medium))
+                    .font(isSelected ? NotchTypography.microBadge : NotchTypography.microBadgeMedium)
                     .foregroundStyle(textColor)
                     .lineLimit(1)
             }
@@ -1071,11 +1082,11 @@ private struct MulticaRequirementStrip: View {
             StatusDot(color: dotColor, size: 5, glowing: true)
         case .localDone:
             Image(systemName: "checkmark")
-                .font(.system(size: 7.5, weight: .semibold))
+                .font(.system(size: 8, weight: .semibold))
                 .foregroundStyle(Color.white.opacity(0.55))
         case .completed:
             Image(systemName: "checkmark")
-                .font(.system(size: 7.5, weight: .semibold))
+                .font(.system(size: 8, weight: .semibold))
                 .foregroundStyle(PulsePalette.emerald.opacity(0.80))
         case .pending:
             Circle()
@@ -1142,7 +1153,7 @@ private struct MulticaIssueEmptyCard: View {
             HStack(spacing: 6) {
                 if let cleanIdentifier {
                     Text(cleanIdentifier)
-                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .font(NotchTypography.rowSecondaryMonoStrong)
                         .foregroundStyle(PulsePalette.sky)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
@@ -1157,7 +1168,7 @@ private struct MulticaIssueEmptyCard: View {
                         .fill(statusColor)
                         .frame(width: 5, height: 5)
                     Text(statusText)
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(NotchTypography.microBadge)
                         .foregroundStyle(statusColor)
                 }
                 .padding(.horizontal, 6)
@@ -1174,7 +1185,7 @@ private struct MulticaIssueEmptyCard: View {
                         Image(systemName: "person.fill")
                             .font(.system(size: 8, weight: .medium))
                         Text(cleanAssignee)
-                            .font(.system(size: 9, weight: .medium))
+                            .font(NotchTypography.microBadgeMedium)
                     }
                     .foregroundStyle(PulsePalette.secondaryText)
                     .lineLimit(1)
@@ -1182,15 +1193,15 @@ private struct MulticaIssueEmptyCard: View {
             }
 
             Text(node.title.isEmpty ? "未命名需求节点" : node.title)
-                .font(.system(size: 11, weight: .semibold))
+                .font(NotchTypography.sectionHeader)
                 .foregroundStyle(PulsePalette.primaryText)
                 .fixedSize(horizontal: false, vertical: true)
 
             HStack(spacing: 5) {
                 Image(systemName: "info.circle")
-                    .font(.system(size: 8.5, weight: .medium))
+                    .font(.system(size: 9, weight: .medium))
                 Text("该 Issue 暂无本机执行记录，点击上方看板可查看线上详情")
-                    .font(.system(size: 9.5))
+                    .font(NotchTypography.rowSecondaryRegular)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .foregroundStyle(PulsePalette.secondaryText)

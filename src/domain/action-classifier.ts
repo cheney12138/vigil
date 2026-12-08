@@ -601,3 +601,56 @@ export function normalizeErrorFingerprint(text: string): string {
   }
   return value.length > 96 ? `${value.slice(0, 93).trimEnd()}...` : value;
 }
+
+// ---------------------------------------------------------------------------
+// Sandbox vs. hard compile/syntax error classification
+// ---------------------------------------------------------------------------
+
+const HARD_COMPILE_OR_SYNTAX_PATTERNS: readonly RegExp[] = [
+  /\berror\s+TS\d{3,5}:/i,
+  /\bTS\d{4,5}:\s/,
+  /\.(?:swift|c|cc|cpp|m|mm|h|hpp|rs|go|java|kt):\d+(?::\d+)?:\s*error:/i,
+  /\berror\[E\d{4}\]:/,
+  /\b(?:SyntaxError|IndentationError|ParseError|CompileError)\b/,
+  /\blinker command failed\b/i,
+  /\bUndefined symbols for architecture\b/i,
+  /\bcannot find (?:type|module|symbol)\b/i,
+];
+
+const SANDBOX_BLOCKED_PATTERNS: readonly RegExp[] = [
+  /there were sandbox errors that may or may not be related to the failure/i,
+  /if you think the failure is because of running in the sandbox/i,
+  /\b(?:connect|listen|bind)\s+EPERM\b/i,
+  /\boperation not permitted\b/i,
+  /\bsandbox[- ]exec\b/i,
+  /\bnot permitted in sandbox\b/i,
+  /\berrSecInteractionNotAllowed\b/i,
+  /\bRead-only file system\b/i,
+];
+
+/**
+ * Returns `true` when output contains unambiguous compiler, typechecker, syntax,
+ * parse, or linker errors. Used so real code errors are never downgraded to
+ * sandbox-blocked warnings even when wrapped in AGY sandbox boilerplate.
+ */
+export function hasHardCompileOrSyntaxError(text: string | undefined): boolean {
+  if (text === undefined || text.trim().length === 0) {
+    return false;
+  }
+  return HARD_COMPILE_OR_SYNTAX_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+/**
+ * Returns `true` when failure output reflects sandbox or OS permission restrictions
+ * (EPERM, sandbox-exec, read-only FS, errSecInteractionNotAllowed, AGY sandbox notice)
+ * and contains NO hard compiler/type/syntax/linker errors.
+ */
+export function isSandboxBlockedFailure(text: string | undefined): boolean {
+  if (text === undefined || text.trim().length === 0) {
+    return false;
+  }
+  if (hasHardCompileOrSyntaxError(text)) {
+    return false;
+  }
+  return SANDBOX_BLOCKED_PATTERNS.some((pattern) => pattern.test(text));
+}

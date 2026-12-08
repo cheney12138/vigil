@@ -7,6 +7,7 @@
 //      - ~/.pi/agent/models.json（全量 provider + 模型级 apiFormat 覆盖）
 //      - ~/.claude/settings.json
 //      - ~/.codex/config.toml
+//      - ~/.cc-switch/cc-switch.db（本地代理网关 + 已保存 providers）
 //      - 环境变量（AGENT_PULSE_LLM_* / DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY）
 //   3. 双角色路由解析（diagnosis / assetReview 独立绑定或继承），支持开箱打分优选。
 //   4. 安全红线：对外快照（LlmConfigSnapshot）严禁透出明文 apiKey。
@@ -23,6 +24,7 @@ import {
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 import {
   defaultAuthHeaderMode,
@@ -66,6 +68,7 @@ export interface LlmConfigManagerOptions {
   readonly piModelsJsonPath?: string;
   readonly claudeSettingsPath?: string;
   readonly codexConfigPath?: string;
+  readonly ccSwitchDbPath?: string;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly fetchImpl?: typeof fetch;
   readonly defaultEnabled?: boolean;
@@ -347,6 +350,204 @@ function parseCodexToml(raw: string): CodexParsedToml {
   };
 }
 
+type CcSwitchTableName = 'providers' | 'proxy_config';
+
+interface CcSwitchExtractedProvider {
+  readonly baseUrl: string;
+  readonly secret: string;
+  readonly apiFormat: LlmApiFormat;
+  readonly defaultModel: string;
+  readonly models: readonly LlmModelOption[];
+}
+
+function ccSwitchTableExists(db: DatabaseSync, tableName: CcSwitchTableName): boolean {
+  const row = db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
+    .get(tableName) as { name?: unknown } | undefined;
+  return typeof row?.name === 'string';
+}
+
+function ccSwitchTableColumns(db: DatabaseSync, tableName: CcSwitchTableName): Set<string> {
+  if (tableName !== 'providers' && tableName !== 'proxy_config') {
+    return new Set();
+  }
+  const rows = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name?: unknown }>;
+  const cols = new Set<string>();
+  for (const row of rows) {
+    if (typeof row.name === 'string' && row.name.length > 0) {
+      cols.add(row.name);
+    }
+  }
+  return cols;
+}
+
+function extractCcSwitchModels(rawModels: unknown): LlmModelOption[] {
+  const out: LlmModelOption[] = [];
+  if (Array.isArray(rawModels)) {
+    for (const item of rawModels) {
+      if (typeof item === 'string') {
+        const id = readNonEmpty(item);
+        if (id !== undefined) out.push({ id });
+        continue;
+      }
+      const mRec = asRecord(item);
+      if (mRec === undefined) continue;
+      const id = readNonEmpty(mRec['id']);
+      if (id === undefined) continue;
+      const name = readNonEmpty(mRec['name']);
+      const rawApi = readNonEmpty(mRec['api']) ?? readNonEmpty(mRec['apiFormat']);
+      out.push({
+        id,
+        ...(name !== undefined ? { name } : {}),
+        ...(rawApi !== undefined ? { apiFormat: normalizeLlmApiFormat(rawApi) } : {}),
+      });
+    }
+    return out;
+  }
+
+  const mapRec = asRecord(rawModels);
+  if (mapRec !== undefined) {
+    for (const [modelId, rawVal] of Object.entries(mapRec)) {
+      const id = readNonEmpty(modelId);
+      if (id === undefined) continue;
+      const mRec = asRecord(rawVal);
+      const name = readNonEmpty(mRec?.['name']);
+      const rawApi = readNonEmpty(mRec?.['api']) ?? readNonEmpty(mRec?.['apiFormat']);
+      out.push({
+        id,
+        ...(name !== undefined ? { name } : {}),
+        ...(rawApi !== undefined ? { apiFormat: normalizeLlmApiFormat(rawApi) } : {}),
+      });
+    }
+  }
+  return out;
+}
+
+function extractCcSwitchClaudeProvider(
+  rec: Record<string, unknown>,
+): CcSwitchExtractedProvider | undefined {
+  const envRec = asRecord(rec['env']);
+  if (envRec === undefined) return undefined;
+
+  const envBaseUrl = readNonEmpty(envRec['ANTHROPIC_BASE_URL']);
+  const secret =
+    readNonEmpty(envRec['ANTHROPIC_AUTH_TOKEN']) ?? readNonEmpty(envRec['ANTHROPIC_API_KEY']) ?? '';
+  if (envBaseUrl === undefined && secret.length === 0) {
+    return undefined;
+  }
+
+  const modelEnvKeys = [
+    'ANTHROPIC_MODEL',
+    'ANTHROPIC_SMALL_FAST_MODEL',
+    'ANTHROPIC_DEFAULT_SONNET_MODEL',
+    'ANTHROPIC_DEFAULT_HAIKU_MODEL',
+    'ANTHROPIC_DEFAULT_OPUS_MODEL',
+  ] as const;
+
+  const modelIds: string[] = [];
+  const seen = new Set<string>();
+  for (const key of modelEnvKeys) {
+    const val = readNonEmpty(envRec[key]);
+    if (val !== undefined && !seen.has(val)) {
+      seen.add(val);
+      modelIds.push(val);
+    }
+  }
+  if (modelIds.length === 0) {
+    modelIds.push('claude-haiku-4-5');
+  }
+
+  const apiFormat: LlmApiFormat = 'anthropic-messages';
+  return {
+    baseUrl: envBaseUrl ?? 'https://api.anthropic.com',
+    secret,
+    apiFormat,
+    defaultModel: modelIds[0]!,
+    models: modelIds.map((id) => ({ id, apiFormat })),
+  };
+}
+
+function extractCcSwitchCodexProvider(
+  rec: Record<string, unknown>,
+  appType: string,
+  env: Readonly<Record<string, string | undefined>>,
+): CcSwitchExtractedProvider | undefined {
+  if (typeof rec['config'] !== 'string') return undefined;
+  const parsed = parseCodexToml(rec['config']);
+  const provider =
+    (parsed.modelProvider !== undefined
+      ? parsed.providers.find((p) => p.key === parsed.modelProvider)
+      : undefined) ?? parsed.providers[0];
+  const auth = asRecord(rec['auth']);
+  const authKey =
+    readNonEmpty(auth?.['OPENAI_API_KEY']) ??
+    (provider?.envKey !== undefined ? readNonEmpty(env[provider.envKey]) : undefined) ??
+    '';
+  const baseUrl = provider?.baseUrl ?? (authKey.length > 0 ? 'https://api.openai.com/v1' : undefined);
+  if (baseUrl === undefined) return undefined;
+
+  const apiFormat = normalizeLlmApiFormat(
+    provider?.wireApi ?? (appType === 'codex' ? 'openai-responses' : undefined),
+  );
+  const defaultModel = parsed.model ?? 'gpt-4.1-mini';
+  return {
+    baseUrl,
+    secret: authKey,
+    apiFormat,
+    defaultModel,
+    models: [{ id: defaultModel, apiFormat }],
+  };
+}
+
+function extractCcSwitchGenericProvider(
+  rec: Record<string, unknown>,
+  appType: string,
+): CcSwitchExtractedProvider | undefined {
+  const options = asRecord(rec['options']);
+  const baseUrl =
+    readNonEmpty(options?.['baseURL']) ??
+    readNonEmpty(options?.['baseUrl']) ??
+    readNonEmpty(options?.['base_url']) ??
+    readNonEmpty(rec['baseUrl']) ??
+    readNonEmpty(rec['baseURL']) ??
+    readNonEmpty(rec['base_url']);
+  const secret =
+    readNonEmpty(options?.['apiKey']) ??
+    readNonEmpty(options?.['api_key']) ??
+    readNonEmpty(rec['apiKey']) ??
+    readNonEmpty(rec['api_key']) ??
+    readNonEmpty(rec['token']) ??
+    '';
+
+  if (appType === 'gemini' && (baseUrl === undefined || secret.length === 0)) {
+    return undefined;
+  }
+  if (baseUrl === undefined) {
+    return undefined;
+  }
+
+  const extractedModels = extractCcSwitchModels(rec['models']);
+  const defaultModel =
+    readNonEmpty(rec['defaultModel']) ??
+    readNonEmpty(rec['model']) ??
+    extractedModels[0]?.id ??
+    '';
+  const apiFormat = normalizeLlmApiFormat(
+    readNonEmpty(rec['api']) ??
+      readNonEmpty(rec['apiFormat']) ??
+      readNonEmpty(rec['wire_api']) ??
+      extractedModels[0]?.apiFormat,
+  );
+  const models = normalizeModelOptions(extractedModels, defaultModel, apiFormat);
+  return {
+    baseUrl,
+    secret,
+    apiFormat,
+    defaultModel,
+    models,
+  };
+}
+
 function scorePiCandidate(profile: InternalProfile, modelId: string): number {
   let score = 0;
   const lowerId = modelId.toLowerCase();
@@ -410,6 +611,7 @@ export class LlmConfigManager {
   private readonly piModelsJsonPath: string;
   private readonly claudeSettingsPath: string;
   private readonly codexConfigPath: string;
+  private readonly ccSwitchDbPath: string;
   private readonly env: Readonly<Record<string, string | undefined>>;
   private readonly fetchImpl?: typeof fetch;
   private readonly defaultEnabled: boolean;
@@ -436,6 +638,8 @@ export class LlmConfigManager {
     this.claudeSettingsPath =
       options?.claudeSettingsPath ?? path.join(homeDir, '.claude', 'settings.json');
     this.codexConfigPath = options?.codexConfigPath ?? path.join(homeDir, '.codex', 'config.toml');
+    this.ccSwitchDbPath =
+      options?.ccSwitchDbPath ?? path.join(homeDir, '.cc-switch', 'cc-switch.db');
     this.env = options?.env ?? process.env;
     this.fetchImpl = options?.fetchImpl;
     this.defaultEnabled = options?.defaultEnabled ?? true;
@@ -565,6 +769,19 @@ export class LlmConfigManager {
     );
     if (anyCodexOrPi !== undefined) {
       return this.buildEndpointFromProfile(anyCodexOrPi, anyCodexOrPi.defaultModel);
+    }
+
+    const ccSwitchCandidates = allProfiles.filter(
+      (p) => p.source === 'cc-switch' && p.defaultModel.length > 0,
+    );
+    if (ccSwitchCandidates.length > 0) {
+      const preferred =
+        ccSwitchCandidates.find((p) => {
+          const hasKey = (this.getSecret(p.id) ?? '').trim().length > 0;
+          const isLocalProxy = LOCAL_HOST_PATTERN.test(p.baseUrl);
+          return hasKey || isLocalProxy;
+        }) ?? ccSwitchCandidates[0]!;
+      return this.buildEndpointFromProfile(preferred, preferred.defaultModel);
     }
 
     return undefined;
@@ -1146,7 +1363,10 @@ export class LlmConfigManager {
       }
     }
 
-    // 4) 环境变量发现
+    // 4) ~/.cc-switch/cc-switch.db（只读发现本地代理与已保存 providers）
+    order = this.discoverCcSwitchProfiles(order);
+
+    // 5) 环境变量发现
     const envBaseUrl = readNonEmpty(this.env['AGENT_PULSE_LLM_BASE_URL']);
     const envModel = readNonEmpty(this.env['AGENT_PULSE_LLM_MODEL']);
     if (envBaseUrl !== undefined && envModel !== undefined) {
@@ -1242,6 +1462,227 @@ export class LlmConfigManager {
         readOnly: true,
         discoveryOrder: order++,
       });
+    }
+  }
+
+  private discoverCcSwitchProfiles(startOrder: number): number {
+    if (!existsSync(this.ccSwitchDbPath)) return startOrder;
+
+    let order = startOrder;
+    let db: DatabaseSync | undefined;
+    try {
+      db = new DatabaseSync(this.ccSwitchDbPath, { readOnly: true });
+      const usedIds = new Set<string>(this.discoveredProfiles.map((p) => p.id));
+
+      // A) 本地代理网关（proxy_config 表，可选）
+      if (ccSwitchTableExists(db, 'proxy_config')) {
+        const proxyCols = ccSwitchTableColumns(db, 'proxy_config');
+        const wantedCols = [
+          'app_type',
+          'enabled',
+          'proxy_enabled',
+          'listen_address',
+          'listen_port',
+        ].filter((col) => proxyCols.has(col));
+
+        if (wantedCols.length > 0 && (proxyCols.has('enabled') || proxyCols.has('proxy_enabled'))) {
+          const rows = db
+            .prepare(`SELECT ${wantedCols.join(', ')} FROM proxy_config`)
+            .all() as Record<string, unknown>[];
+          const seenProxyEndpoints = new Set<string>();
+
+          for (const row of rows) {
+            const enabled = row['enabled'];
+            const proxyEnabled = row['proxy_enabled'];
+            if (
+              enabled !== 1 &&
+              enabled !== true &&
+              proxyEnabled !== 1 &&
+              proxyEnabled !== true
+            ) {
+              continue;
+            }
+
+            const appType =
+              readNonEmpty(
+                typeof row['app_type'] === 'string'
+                  ? row['app_type']
+                  : String(row['app_type'] ?? 'claude'),
+              )?.toLowerCase() ?? 'claude';
+            const rawHost =
+              readNonEmpty(
+                typeof row['listen_address'] === 'string' ? row['listen_address'] : undefined,
+              ) ?? '127.0.0.1';
+            const host = rawHost === '0.0.0.0' || rawHost === '::' ? '127.0.0.1' : rawHost;
+            const rawPort =
+              typeof row['listen_port'] === 'number'
+                ? row['listen_port']
+                : Number(row['listen_port']);
+            const port =
+              Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 15721;
+
+            let apiFormat: LlmApiFormat;
+            let baseUrl: string;
+            let defaultModel: string;
+            let label: string;
+
+            if (appType === 'claude') {
+              apiFormat = 'anthropic-messages';
+              baseUrl = `http://${host}:${port}`;
+              defaultModel = 'claude-haiku-4-5';
+              label = 'Claude';
+            } else if (appType === 'codex') {
+              apiFormat = 'openai-responses';
+              baseUrl = `http://${host}:${port}/v1`;
+              defaultModel = 'gpt-4.1-mini';
+              label = 'Codex';
+            } else if (appType === 'opencode' || appType === 'pi') {
+              apiFormat = 'openai-completions';
+              baseUrl = `http://${host}:${port}/v1`;
+              defaultModel = '';
+              label = appType === 'opencode' ? 'OpenCode' : 'Pi';
+            } else {
+              continue;
+            }
+
+            const proxyKey = `${baseUrl}\0${apiFormat}`;
+            if (seenProxyEndpoints.has(proxyKey)) continue;
+            seenProxyEndpoints.add(proxyKey);
+
+            const baseId = `discovered:cc-switch:proxy:${slugifyName(appType)}`;
+            let profileId = baseId;
+            let suffix = 2;
+            while (usedIds.has(profileId)) {
+              profileId = `${baseId}-${suffix}`;
+              suffix += 1;
+            }
+            usedIds.add(profileId);
+
+            this.discoveredProfiles.push({
+              id: profileId,
+              name: `CC Switch 本地代理（${label}）`,
+              source: 'cc-switch',
+              sourceDetail: '~/.cc-switch/cc-switch.db（本地代理）',
+              apiFormat,
+              authHeaderMode: defaultAuthHeaderMode(apiFormat),
+              baseUrl,
+              defaultModel,
+              models: defaultModel.length > 0 ? [{ id: defaultModel, apiFormat }] : [],
+              readOnly: true,
+              discoveryOrder: order++,
+            });
+          }
+        }
+      }
+
+      // B) 已保存 providers（providers 表）
+      if (ccSwitchTableExists(db, 'providers')) {
+        const providerCols = ccSwitchTableColumns(db, 'providers');
+        if (
+          providerCols.has('id') &&
+          providerCols.has('app_type') &&
+          providerCols.has('name') &&
+          providerCols.has('settings_config')
+        ) {
+          const hasIsCurrent = providerCols.has('is_current');
+          const sql = `SELECT id, app_type, name, settings_config${hasIsCurrent ? ', is_current' : ''} FROM providers${hasIsCurrent ? ' ORDER BY is_current DESC, rowid ASC' : ''} LIMIT 48`;
+          const rows = db.prepare(sql).all() as Record<string, unknown>[];
+          const seenFingerprints = new Set<string>();
+          let emittedCount = 0;
+
+          for (const row of rows) {
+            if (emittedCount >= 24) break;
+
+            const rawId = readNonEmpty(
+              row['id'] !== undefined && row['id'] !== null ? String(row['id']) : undefined,
+            );
+            const appType = readNonEmpty(
+              row['app_type'] !== undefined && row['app_type'] !== null
+                ? String(row['app_type'])
+                : undefined,
+            )?.toLowerCase();
+            const rawName = readNonEmpty(
+              row['name'] !== undefined && row['name'] !== null ? String(row['name']) : undefined,
+            );
+            const rawSettings = readNonEmpty(
+              typeof row['settings_config'] === 'string' ? row['settings_config'] : undefined,
+            );
+            if (
+              rawId === undefined ||
+              appType === undefined ||
+              rawName === undefined ||
+              rawSettings === undefined
+            ) {
+              continue;
+            }
+
+            let parsedJson: unknown;
+            try {
+              parsedJson = JSON.parse(rawSettings);
+            } catch {
+              continue;
+            }
+            const rec = asRecord(parsedJson);
+            if (rec === undefined) continue;
+
+            let extracted: CcSwitchExtractedProvider | undefined;
+            if (asRecord(rec['env']) !== undefined) {
+              extracted = extractCcSwitchClaudeProvider(rec);
+            } else if (typeof rec['config'] === 'string') {
+              extracted = extractCcSwitchCodexProvider(rec, appType, this.env);
+            } else {
+              extracted = extractCcSwitchGenericProvider(rec, appType);
+            }
+            if (extracted === undefined) continue;
+
+            const fingerprint = `${extracted.apiFormat}\0${extracted.baseUrl}\0${extracted.secret}`;
+            if (seenFingerprints.has(fingerprint)) continue;
+            seenFingerprints.add(fingerprint);
+
+            const baseId = `discovered:cc-switch:${slugifyName(appType)}:${slugifyName(rawId)}`;
+            let profileId = baseId;
+            let suffix = 2;
+            while (usedIds.has(profileId)) {
+              profileId = `${baseId}-${suffix}`;
+              suffix += 1;
+            }
+            usedIds.add(profileId);
+
+            if (extracted.secret.length > 0) {
+              this.discoveredSecrets.set(profileId, extracted.secret);
+            }
+
+            const isCurrent =
+              hasIsCurrent && (row['is_current'] === 1 || row['is_current'] === true);
+            const name = isCurrent ? `${rawName}（CC Switch · 当前）` : `${rawName}（CC Switch）`;
+
+            this.discoveredProfiles.push({
+              id: profileId,
+              name,
+              source: 'cc-switch',
+              sourceDetail: `~/.cc-switch/cc-switch.db · ${appType}`,
+              apiFormat: extracted.apiFormat,
+              authHeaderMode: defaultAuthHeaderMode(extracted.apiFormat),
+              baseUrl: extracted.baseUrl,
+              defaultModel: extracted.defaultModel,
+              models: extracted.models,
+              readOnly: true,
+              discoveryOrder: order++,
+            });
+            emittedCount += 1;
+          }
+        }
+      }
+
+      return order;
+    } catch {
+      return order;
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        /* ignore */
+      }
     }
   }
 }

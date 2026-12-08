@@ -61,12 +61,20 @@
   <img src="assets/readme/notch-qa-and-hygiene.png" width="760" alt="Vigil 交付验真回执与会话体检" />
 </p>
 
-### 3. 耗能透视与跨会话经验沉淀
+### 3. 耗能透视：透明看清多 Agent Token 与花费
 
-无需外接云端，首次启动自动在本地建立 SQLite（`~/.smartflow/trace.db`）汇总多 Agent 历史会话：看清近 7/30 天 Token 与美元消耗、缓存命中效率、高耗任务拆解，并将高频踩坑自动沉淀为可复用的经验规则。
+无需外接云端，首次启动自动在本地建立 SQLite（`~/.smartflow/trace.db`）汇总多 Agent 历史会话：按 7/30 天解剖 Token 与美元消耗、缓存命中效率、Agent 占比与高耗任务拆解。
 
 <p align="center">
   <img src="assets/readme/settings-cost-audit.png" width="840" alt="Vigil 耗能透视面板" />
+</p>
+
+### 4. 经验资产库：把踩过的坑自动沉淀为规则、Skill 与 AGENTS.md
+
+Vigil 会把你在灵动岛上的高频实时纠偏、跨会话重复踩坑与交付验真聚类结果自动蒸馏为候选资产，支持按类型（物理拦截门禁 / 可执行 Skill / 规范手册）与项目筛选，一键沉淀到 `.agentpulse/rules.json`、`SKILL.md` 或 `AGENTS.md`，让所有 Agent 越用越懂你的团队规范。
+
+<p align="center">
+  <img src="assets/readme/settings-experience-assets.png" width="840" alt="Vigil 经验资产库与经验沉淀" />
 </p>
 
 ---

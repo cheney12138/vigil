@@ -24,6 +24,7 @@ import {
   type AgentPulsePolicy,
   type ExecutedVerifyCommand,
   type MutatedFileContent,
+  type PolicyRuleOriginScope,
 } from '@agentpulse/policy';
 
 import type { WorkWave, WorkspacePolicyEvaluation } from '../../domain/types.js';
@@ -67,6 +68,18 @@ function readPolicyFileSync(filePath: string): AgentPulsePolicy | undefined {
   }
 }
 
+function tagPolicyOriginScope(
+  policy: AgentPulsePolicy | undefined,
+  scope: PolicyRuleOriginScope,
+): AgentPulsePolicy | undefined {
+  if (policy === undefined) return undefined;
+  if (policy.commandGuards.length === 0) return policy;
+  return {
+    ...policy,
+    commandGuards: policy.commandGuards.map((rule) => ({ ...rule, originScope: scope })),
+  };
+}
+
 function mergeThreeLayerPolicies(
   globalPolicy: AgentPulsePolicy | undefined,
   privateProjectPolicy: AgentPulsePolicy | undefined,
@@ -106,7 +119,11 @@ export function loadMergedPolicySync(
       : undefined;
   const repoPolicy =
     trimmedCwd.length > 0 ? readPolicyFileSync(repoPolicyPath(trimmedCwd)) : undefined;
-  return mergeThreeLayerPolicies(globalPolicy, privateProjectPolicy, repoPolicy);
+  return mergeThreeLayerPolicies(
+    tagPolicyOriginScope(globalPolicy, 'global'),
+    tagPolicyOriginScope(privateProjectPolicy, 'private_project'),
+    tagPolicyOriginScope(repoPolicy, 'repo'),
+  );
 }
 
 function resolveExistingAncestorSync(targetPath: string): string {
@@ -243,7 +260,11 @@ export class FsPolicyEvaluator {
         ? this.readCachedPolicy(repoPolicyPath(trimmed))
         : Promise.resolve(undefined),
     ]);
-    return mergeThreeLayerPolicies(globalPolicy, privateProjectPolicy, repoPolicy);
+    return mergeThreeLayerPolicies(
+      tagPolicyOriginScope(globalPolicy, 'global'),
+      tagPolicyOriginScope(privateProjectPolicy, 'private_project'),
+      tagPolicyOriginScope(repoPolicy, 'repo'),
+    );
   }
 
   async evaluateWave(cwd: string, wave: WorkWave): Promise<WorkspacePolicyEvaluation | undefined> {

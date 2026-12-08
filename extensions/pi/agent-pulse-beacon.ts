@@ -753,6 +753,62 @@ function stripRedirectionTokens(tokens) {
   return out;
 }
 
+const QUOTED_HEREDOC_OP_PATTERN =
+  /<<(-?)\s*(?:'([A-Za-z_][A-Za-z0-9_-]*)'|"([A-Za-z_][A-Za-z0-9_-]*)"|\\([A-Za-z_][A-Za-z0-9_-]*))/gu;
+
+function stripSafeQuotedHeredocBodies(command) {
+  if (!command.includes('<<')) {
+    return command;
+  }
+  const lines = command.split('\n');
+  const kept = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    const pending = [];
+    QUOTED_HEREDOC_OP_PATTERN.lastIndex = 0;
+    let match;
+    while ((match = QUOTED_HEREDOC_OP_PATTERN.exec(line)) !== null) {
+      const delim = match[2] ?? match[3] ?? match[4];
+      if (delim) {
+        pending.push({ stripTabs: match[1] === '-', delim });
+      }
+    }
+    if (pending.length === 0) {
+      kept.push(line);
+      i += 1;
+      continue;
+    }
+    kept.push(line.replace(QUOTED_HEREDOC_OP_PATTERN, ' '));
+    i += 1;
+    for (const spec of pending) {
+      let closed = false;
+      const bodyLines = [];
+      while (i < lines.length) {
+        const candidate = lines[i];
+        const normalized = spec.stripTabs ? candidate.replace(/^\t+/u, '') : candidate;
+        i += 1;
+        if (normalized === spec.delim) {
+          closed = true;
+          break;
+        }
+        bodyLines.push(candidate);
+      }
+      if (!closed) {
+        return undefined;
+      }
+      const body = bodyLines.join('\n');
+      if (
+        RECURSIVE_RM_PATTERN.test(body) ||
+        NON_RM_DANGEROUS_PATTERNS.some((pattern) => pattern.test(body))
+      ) {
+        return undefined;
+      }
+    }
+  }
+  return kept.join('\n');
+}
+
 export function isSafeTempCleanupCommand(command) {
   if (typeof command !== 'string') return false;
   const trimmed = command.trim();
@@ -760,7 +816,9 @@ export function isSafeTempCleanupCommand(command) {
   if (NON_RM_DANGEROUS_PATTERNS.some((pattern) => pattern.test(trimmed))) return false;
   if (!RECURSIVE_RM_PATTERN.test(trimmed)) return false;
 
-  const segments = splitShellSegments(trimmed);
+  const sanitized = stripSafeQuotedHeredocBodies(trimmed);
+  if (sanitized === undefined) return false;
+  const segments = splitShellSegments(sanitized);
   if (!segments || segments.length === 0) return false;
 
   const envVars = new Map();
@@ -1062,7 +1120,7 @@ export function computeVigilProjectSlug(repoRoot) {
   return `${base}-${hash8}`;
 }
 
-function readCommandGuardFileSync(rulesPath) {
+function readCommandGuardFileSync(rulesPath, originScope) {
   try {
     const info = statSync(rulesPath);
     if (!info.isFile() || info.size > MAX_POLICY_FILE_BYTES) return [];
@@ -1086,12 +1144,30 @@ function readCommandGuardFileSync(rulesPath) {
       } catch {
         continue;
       }
-      rules.push({ id, pattern, action, reason, enabled: obj.enabled !== false });
+      rules.push({
+        id,
+        pattern,
+        action,
+        reason,
+        enabled: obj.enabled !== false,
+        ...(originScope === undefined ? {} : { originScope }),
+      });
     }
     return rules;
   } catch {
     return [];
   }
+}
+
+export function formatCommandGuardReason(rule, kind) {
+  const scopeLabel =
+    rule?.originScope === 'global'
+      ? '全局'
+      : rule?.originScope === 'private_project'
+        ? '项目'
+        : '仓库';
+  const actionLabel = kind === 'deny' ? '红线拦截' : '门禁';
+  return `【${scopeLabel}${actionLabel} · ${rule.id}】${rule.reason}`;
 }
 
 /**
@@ -1107,13 +1183,13 @@ export function loadRepoCommandGuardsSync(cwd, options) {
   const globalPath = nonEmptyTrimmed(options?.globalPolicyPath) ?? join(home, '.agentpulse', 'rules.json');
   const trimmedCwd = nonEmptyTrimmed(cwd);
 
-  const layers = [readCommandGuardFileSync(globalPath)];
+  const layers = [readCommandGuardFileSync(globalPath, 'global')];
   if (trimmedCwd !== undefined) {
     const slug = computeVigilProjectSlug(trimmedCwd);
     const privatePath = join(resolveVigilRoot(options), 'projects', slug, 'rules.json');
     const repoPath = join(trimmedCwd, '.agentpulse', 'rules.json');
-    layers.push(readCommandGuardFileSync(privatePath));
-    layers.push(readCommandGuardFileSync(repoPath));
+    layers.push(readCommandGuardFileSync(privatePath, 'private_project'));
+    layers.push(readCommandGuardFileSync(repoPath, 'repo'));
   }
 
   const byId = new Map();
@@ -2432,7 +2508,7 @@ export default function agentPulseBeacon(pi) {
       if (guardHit && guardHit.rule.action === 'deny') {
         return {
           block: true,
-          reason: `【仓库红线拦截 · ${guardHit.rule.id}】${guardHit.rule.reason}`,
+          reason: formatCommandGuardReason(guardHit.rule, 'deny'),
         };
       }
 
@@ -2469,17 +2545,15 @@ export default function agentPulseBeacon(pi) {
       if (!socketIsOwnedByUser(socketPath)) return undefined;
 
       const reasonText = guardHit
-        ? `【仓库门禁 · ${guardHit.rule.id}】${guardHit.rule.reason}`
+        ? formatCommandGuardReason(guardHit.rule, 'confirm')
         : headlessGitMatch
           ? headlessGitMatch.reason
           : 'Vigil 高危拦截（非 Pi 原生弹窗）';
-      const extraRequestFields = isPolicyGate
-        ? {
-            origin: 'vigil_policy_hook',
-            presentationMode: 'policy_gate',
-            policyRuleLabel,
-          }
-        : {};
+      const extraRequestFields = {
+        origin: 'vigil_policy_hook',
+        presentationMode: 'policy_gate',
+        policyRuleLabel: policyRuleLabel ?? '内置高危命令门禁',
+      };
       return await requestBashPermission(
         event,
         ctx,

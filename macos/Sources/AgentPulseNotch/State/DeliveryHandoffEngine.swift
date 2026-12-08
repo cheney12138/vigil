@@ -213,6 +213,75 @@ public enum FileDiffReader {
         return nil
     }
 
+    private static let blockedExternalPrefixes: [String] = [
+        "/etc",
+        "/private/etc",
+        "/System",
+        "/usr",
+        "/sbin",
+        "/bin",
+        "/dev",
+        "/var/root",
+        "/private/var/root",
+        "/Library/Keychains",
+    ]
+
+    /// 解析允许只读预览与在编辑器中打开的文件 URL：
+    /// 1. 优先匹配当前 `cwd` 子树内文件（复用严格 `resolveSafeFileURL`）；
+    /// 2. 若 Agent 跨仓库修改了本机其他项目的绝对路径（或 `cwd` 内软链指向外部正常文件），
+    ///    在拦截相对路径 `..` 穿越与系统敏感目录的前提下放行，供 `loadDiff` 自动定位其所属 Git 仓库。
+    public static func resolveInspectableFileURL(
+        cwd: String,
+        filePath: String
+    ) -> (url: URL, displayPath: String, isExternal: Bool)? {
+        if let safe = resolveSafeFileURL(cwd: cwd, filePath: filePath) {
+            return (safe.url, safe.relativePath, false)
+        }
+
+        let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedFilePath = filePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedFilePath.isEmpty, !trimmedFilePath.contains("\0") else {
+            return nil
+        }
+
+        let expandedPath: String
+        if trimmedFilePath == "~" {
+            return nil
+        } else if trimmedFilePath.hasPrefix("~/") {
+            let home = stripTrailingSlash(FileManager.default.homeDirectoryForCurrentUser.path)
+            expandedPath = home + String(trimmedFilePath.dropFirst())
+        } else {
+            expandedPath = trimmedFilePath
+        }
+
+        let rawComponents = expandedPath.split(separator: "/", omittingEmptySubsequences: true)
+        if rawComponents.contains("..") {
+            return nil
+        }
+
+        let candidateURL: URL
+        if expandedPath.hasPrefix("/") {
+            candidateURL = URL(fileURLWithPath: expandedPath).standardizedFileURL
+        } else if !trimmedCwd.isEmpty {
+            let cwdURL = URL(fileURLWithPath: trimmedCwd, isDirectory: true).standardizedFileURL
+            candidateURL = cwdURL.appendingPathComponent(expandedPath).standardizedFileURL
+            // 相对路径（如符号链接指向外部文件）必须词法上位于 cwd 之内。
+            guard isPath(stripTrailingSlash(candidateURL.path), insideOrEqualTo: stripTrailingSlash(cwdURL.path)) else {
+                return nil
+            }
+        } else {
+            return nil
+        }
+
+        let lexicalPath = stripTrailingSlash(candidateURL.path)
+        let resolvedPath = stripTrailingSlash(resolvePathPreservingMissingTail(candidateURL).path)
+        guard !isBlockedExternalPath(lexicalPath), !isBlockedExternalPath(resolvedPath) else {
+            return nil
+        }
+
+        return (candidateURL, abbreviateHomePath(lexicalPath), true)
+    }
+
     public static func loadDiff(
         cwd: String,
         filePath: String,
@@ -220,7 +289,8 @@ public enum FileDiffReader {
     ) async -> FileDiffPreview {
         await Task.detached(priority: .userInitiated) {
             let fallbackPath = filePath.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let safe = resolveSafeFileURL(cwd: cwd, filePath: filePath) else {
+            guard let target = resolveInspectableFileURL(cwd: cwd, filePath: filePath) else {
+                let isSystemPath = fallbackPath.hasPrefix("/") && !fallbackPath.split(separator: "/").contains("..")
                 return FileDiffPreview(
                     relativePath: fallbackPath,
                     lines: [],
@@ -228,11 +298,13 @@ public enum FileDiffReader {
                     removedCount: 0,
                     isTruncated: false,
                     isUntracked: false,
-                    emptyReason: "文件路径不在当前项目目录内"
+                    emptyReason: isSystemPath
+                        ? "系统敏感路径暂不支持直接预览"
+                        : "文件路径不在当前项目目录内"
                 )
             }
 
-            if safe.relativePath.isEmpty {
+            if target.displayPath.isEmpty {
                 return FileDiffPreview(
                     relativePath: "",
                     lines: [],
@@ -245,9 +317,53 @@ public enum FileDiffReader {
             }
 
             let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+            let gitRoot: String?
+            let gitRelativePath: String
+            let labelPath: String
+            let externalRepoName: String?
+
+            if !target.isExternal {
+                gitRoot = trimmedCwd
+                gitRelativePath = target.displayPath
+                labelPath = target.displayPath
+                externalRepoName = nil
+            } else if let discovered = await discoverGitRepoAndRelativePath(for: target.url) {
+                gitRoot = discovered.repoRoot
+                gitRelativePath = discovered.relativePath
+                let repoName = URL(fileURLWithPath: discovered.repoRoot).lastPathComponent
+                externalRepoName = repoName.isEmpty ? nil : repoName
+                labelPath = repoName.isEmpty ? discovered.relativePath : "\(repoName)/\(discovered.relativePath)"
+            } else {
+                gitRoot = nil
+                gitRelativePath = ""
+                labelPath = target.displayPath
+                externalRepoName = nil
+            }
+
+            guard let gitRoot, !gitRelativePath.isEmpty else {
+                var isDir: ObjCBool = false
+                if FileManager.default.fileExists(atPath: target.url.path, isDirectory: &isDir), !isDir.boolValue {
+                    return buildUntrackedPreview(
+                        fileURL: target.url,
+                        relativePath: labelPath,
+                        maxLines: maxLines,
+                        treatAsUntracked: false
+                    )
+                }
+                return FileDiffPreview(
+                    relativePath: labelPath,
+                    lines: [],
+                    addedCount: 0,
+                    removedCount: 0,
+                    isTruncated: false,
+                    isUntracked: false,
+                    emptyReason: "文件不存在或不在 Git 仓库内"
+                )
+            }
+
             let headResult = await runGit(
-                cwd: trimmedCwd,
-                arguments: ["diff", "--no-color", "-U2", "HEAD", "--", safe.relativePath]
+                cwd: gitRoot,
+                arguments: ["diff", "--no-color", "-U2", "HEAD", "--", gitRelativePath]
             )
 
             let effectiveDiffOutput: String
@@ -256,8 +372,8 @@ public enum FileDiffReader {
             } else {
                 // 例如初始空仓库尚无 HEAD，降级执行不带 HEAD 的只读 diff。
                 let fallbackResult = await runGit(
-                    cwd: trimmedCwd,
-                    arguments: ["diff", "--no-color", "-U2", "--", safe.relativePath]
+                    cwd: gitRoot,
+                    arguments: ["diff", "--no-color", "-U2", "--", gitRelativePath]
                 )
                 effectiveDiffOutput = fallbackResult.stdout
             }
@@ -265,37 +381,138 @@ public enum FileDiffReader {
             if !effectiveDiffOutput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return GitDiffParser.parse(
                     effectiveDiffOutput,
-                    relativePath: safe.relativePath,
+                    relativePath: labelPath,
                     maxLines: maxLines
                 )
             }
 
             // Diff 为空时检查是否为未追踪新文件（??）。
             let statusResult = await runGit(
-                cwd: trimmedCwd,
-                arguments: ["status", "--porcelain", "--", safe.relativePath]
+                cwd: gitRoot,
+                arguments: ["status", "--porcelain", "--", gitRelativePath]
             )
             let isUntracked = statusResult.exitCode == 0 && statusResult.stdout
                 .split(separator: "\n", omittingEmptySubsequences: true)
                 .contains { $0.hasPrefix("?? ") || $0.hasPrefix("??\t") }
 
             if isUntracked {
-                return buildUntrackedPreview(fileURL: safe.url, relativePath: safe.relativePath, maxLines: maxLines)
+                return buildUntrackedPreview(fileURL: target.url, relativePath: labelPath, maxLines: maxLines)
             }
 
+            // 当前 cwd 不是 Git 仓库时，也允许直接只读预览文件内容。
+            if statusResult.exitCode != 0 {
+                var isDir: ObjCBool = false
+                if FileManager.default.fileExists(atPath: target.url.path, isDirectory: &isDir), !isDir.boolValue {
+                    return buildUntrackedPreview(
+                        fileURL: target.url,
+                        relativePath: labelPath,
+                        maxLines: maxLines,
+                        treatAsUntracked: false
+                    )
+                }
+            }
+
+            let cleanReason = externalRepoName.map {
+                "所在仓库（\($0)）无未提交的 Git 差异（可能已提交或已还原）"
+            } ?? "当前工作区无未提交的 Git 差异（可能已提交或已还原）"
+
             return FileDiffPreview(
-                relativePath: safe.relativePath,
+                relativePath: labelPath,
                 lines: [],
                 addedCount: 0,
                 removedCount: 0,
                 isTruncated: false,
                 isUntracked: false,
-                emptyReason: "当前工作区无未提交的 Git 差异（可能已提交或已还原）"
+                emptyReason: cleanReason
             )
         }.value
     }
 
     // MARK: - Private Helpers
+
+    private static func isBlockedExternalPath(_ path: String) -> Bool {
+        let normalized = stripTrailingSlash(path)
+        if normalized == "/" {
+            return true
+        }
+        return blockedExternalPrefixes.contains { prefix in
+            isPath(normalized, insideOrEqualTo: prefix)
+        }
+    }
+
+    private static func abbreviateHomePath(_ path: String) -> String {
+        let home = stripTrailingSlash(FileManager.default.homeDirectoryForCurrentUser.path)
+        guard !home.isEmpty, path.hasPrefix(home + "/") else {
+            return path
+        }
+        return "~" + String(path.dropFirst(home.count))
+    }
+
+    private static func resolvePathPreservingMissingTail(_ url: URL) -> URL {
+        let fm = FileManager.default
+        var current = url.standardizedFileURL
+        var tail: [String] = []
+        while !fm.fileExists(atPath: current.path) {
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path {
+                return url.standardizedFileURL
+            }
+            tail.append(current.lastPathComponent)
+            current = parent
+        }
+        var resolved = current.resolvingSymlinksInPath()
+        for component in tail.reversed() {
+            resolved.appendPathComponent(component)
+        }
+        return resolved.standardizedFileURL
+    }
+
+    private static func nearestExistingDirectory(for fileURL: URL) -> String? {
+        let fm = FileManager.default
+        var current = fileURL.standardizedFileURL.deletingLastPathComponent()
+        while true {
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: current.path, isDirectory: &isDir), isDir.boolValue {
+                return current.resolvingSymlinksInPath().path
+            }
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path {
+                return nil
+            }
+            current = parent
+        }
+    }
+
+    private static func discoverGitRepoAndRelativePath(
+        for fileURL: URL
+    ) async -> (repoRoot: String, relativePath: String)? {
+        guard let searchDir = nearestExistingDirectory(for: fileURL) else {
+            return nil
+        }
+        let result = await runGit(
+            cwd: searchDir,
+            arguments: ["rev-parse", "--show-toplevel"]
+        )
+        guard result.exitCode == 0 else {
+            return nil
+        }
+        let rawRoot = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawRoot.isEmpty else {
+            return nil
+        }
+        let resolvedRoot = stripTrailingSlash(
+            URL(fileURLWithPath: rawRoot, isDirectory: true).resolvingSymlinksInPath().path
+        )
+        let resolvedTarget = stripTrailingSlash(resolvePathPreservingMissingTail(fileURL).path)
+        guard isPath(resolvedTarget, insideOrEqualTo: resolvedRoot) else {
+            return nil
+        }
+        let rel = makeRelativePath(targetPath: resolvedTarget, basePath: resolvedRoot)
+        guard !rel.isEmpty else {
+            return nil
+        }
+        return (resolvedRoot, rel)
+    }
 
     private static func stripTrailingSlash(_ path: String) -> String {
         if path.count > 1 && path.hasSuffix("/") {
@@ -329,7 +546,8 @@ public enum FileDiffReader {
     private static func buildUntrackedPreview(
         fileURL: URL,
         relativePath: String,
-        maxLines: Int
+        maxLines: Int,
+        treatAsUntracked: Bool = true
     ) -> FileDiffPreview {
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: fileURL.path, isDirectory: &isDirectory),
@@ -416,6 +634,24 @@ public enum FileDiffReader {
         let lineLimit = max(0, maxLines)
         let totalCount = rawLines.count
         let isTruncated = totalCount > lineLimit
+        if !treatAsUntracked {
+            var previewLines: [GitDiffLine] = [
+                GitDiffLine(id: 0, kind: .meta, text: "非 Git 仓库文件 · 只读内容预览（\(relativePath)）"),
+            ]
+            for (idx, content) in rawLines.prefix(lineLimit).enumerated() {
+                previewLines.append(GitDiffLine(id: idx + 1, kind: .context, text: " \(content)"))
+            }
+            return FileDiffPreview(
+                relativePath: relativePath,
+                lines: previewLines,
+                addedCount: 0,
+                removedCount: 0,
+                isTruncated: isTruncated,
+                isUntracked: false,
+                emptyReason: rawLines.isEmpty ? "空文件，暂无文本内容" : nil
+            )
+        }
+
         let visibleLines = rawLines.prefix(lineLimit).enumerated().map { idx, content in
             GitDiffLine(id: idx, kind: .added, text: "+\(content)")
         }
@@ -761,20 +997,39 @@ public enum WaveTelemetryFormatter {
 
 public enum CrossAgentHandoffBuilder {
     private static let maxListedFiles = 12
+    private static let maxChildSessions = 4
 
-    public static func build(wave: WorkWave, workspace: WorkspaceSummary?) -> String {
+    public static func build(
+        wave: WorkWave,
+        workspace: WorkspaceSummary?,
+        sessions: [LiveSessionSnapshot] = [],
+        probeDisk: Bool = true,
+        homeDirectory: String = NSHomeDirectory(),
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        fileManager: FileManager = .default
+    ) -> String {
         buildBody(
             wave: wave,
             workspaceName: workspace?.projectName,
             workspaceCwd: workspace?.cwd,
-            workspaceHeadline: workspace?.headline
+            workspaceHeadline: workspace?.headline,
+            sessions: sessions,
+            probeDisk: probeDisk,
+            homeDirectory: homeDirectory,
+            environment: environment,
+            fileManager: fileManager
         )
     }
 
     public static func buildCleanRolloverHandoff(
         wave: WorkWave,
         workspace: WorkspaceSummary?,
-        hygiene: SessionHygieneReport
+        hygiene: SessionHygieneReport,
+        sessions: [LiveSessionSnapshot] = [],
+        probeDisk: Bool = true,
+        homeDirectory: String = NSHomeDirectory(),
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        fileManager: FileManager = .default
     ) -> String {
         let rawCwd = workspace?.cwd.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let rawProject = workspace?.projectName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -788,6 +1043,24 @@ public enum CrossAgentHandoffBuilder {
             lines.append("# 净身换窗交接包 · \(projectName) (`\(rawCwd)`)")
         } else {
             lines.append("# 净身换窗交接包 · \(projectName)")
+        }
+
+        var sessionLines: [String] = []
+        appendSessionContextLines(
+            into: &sessionLines,
+            wave: wave,
+            workspaceCwd: workspace?.cwd,
+            hygiene: hygiene,
+            sessions: sessions,
+            probeDisk: probeDisk,
+            homeDirectory: homeDirectory,
+            environment: environment,
+            fileManager: fileManager
+        )
+        if !sessionLines.isEmpty {
+            lines.append("")
+            lines.append("## 来源会话与路径")
+            lines.append(contentsOf: sessionLines)
         }
 
         // Section 1: 换窗原因（已体检）
@@ -863,7 +1136,12 @@ public enum CrossAgentHandoffBuilder {
     public static func buildStopLossHandoff(
         wave: WorkWave,
         workspaceName: String? = nil,
-        workspaceCwd: String? = nil
+        workspaceCwd: String? = nil,
+        sessions: [LiveSessionSnapshot] = [],
+        probeDisk: Bool = true,
+        homeDirectory: String = NSHomeDirectory(),
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        fileManager: FileManager = .default
     ) -> String {
         var intro: [String] = [
             "> **上下文/预算止损接力说明**",
@@ -908,7 +1186,12 @@ public enum CrossAgentHandoffBuilder {
             wave: wave,
             workspaceName: workspaceName,
             workspaceCwd: workspaceCwd,
-            workspaceHeadline: nil
+            workspaceHeadline: nil,
+            sessions: sessions,
+            probeDisk: probeDisk,
+            homeDirectory: homeDirectory,
+            environment: environment,
+            fileManager: fileManager
         )
         return intro.joined(separator: "\n") + "\n\n" + body
     }
@@ -917,7 +1200,12 @@ public enum CrossAgentHandoffBuilder {
         wave: WorkWave,
         workspaceName: String?,
         workspaceCwd: String?,
-        workspaceHeadline: String?
+        workspaceHeadline: String?,
+        sessions: [LiveSessionSnapshot],
+        probeDisk: Bool,
+        homeDirectory: String,
+        environment: [String: String],
+        fileManager: FileManager
     ) -> String {
         let rawCwd = workspaceCwd?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let rawProject = workspaceName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -938,6 +1226,17 @@ public enum CrossAgentHandoffBuilder {
             ?? nonEmptyTrimmed(workspaceHeadline)
             ?? "未记录"
         lines.append("")
+        appendSessionContextLines(
+            into: &lines,
+            wave: wave,
+            workspaceCwd: workspaceCwd,
+            hygiene: wave.sessionHygiene,
+            sessions: sessions,
+            probeDisk: probeDisk,
+            homeDirectory: homeDirectory,
+            environment: environment,
+            fileManager: fileManager
+        )
         lines.append("- **上一轮目标**：\(singleLine(goal))")
 
         // 改动文件清单（最多 12 个）
@@ -1017,6 +1316,174 @@ public enum CrossAgentHandoffBuilder {
         lines.append("- **建议下一步**：\(singleLine(nextStep))")
 
         return lines.joined(separator: "\n")
+    }
+
+    private static func appendSessionContextLines(
+        into lines: inout [String],
+        wave: WorkWave,
+        workspaceCwd: String?,
+        hygiene: SessionHygieneReport?,
+        sessions: [LiveSessionSnapshot],
+        probeDisk: Bool,
+        homeDirectory: String,
+        environment: [String: String],
+        fileManager: FileManager
+    ) {
+        let primarySessionId: String? = {
+            if let hygiene {
+                return nonEmptyTrimmed(hygiene.sessionId)
+                    ?? nonEmptyTrimmed(wave.primarySessionId)
+                    ?? nonEmptyTrimmed(wave.workers.first?.sessionId)
+            }
+            return nonEmptyTrimmed(wave.primarySessionId)
+                ?? nonEmptyTrimmed(wave.sessionHygiene?.sessionId)
+                ?? nonEmptyTrimmed(wave.workers.first?.sessionId)
+        }()
+
+        let matchedSession: LiveSessionSnapshot? = {
+            if let primarySessionId,
+               let direct = sessions.first(where: { $0.sessionId == primarySessionId }) {
+                return direct
+            }
+            if let waveSid = nonEmptyTrimmed(wave.primarySessionId) {
+                return sessions.first(where: { $0.sessionId == waveSid })
+            }
+            return nil
+        }()
+
+        let matchedWorker: WaveWorkerSummary? = {
+            if let primarySessionId,
+               let direct = wave.workers.first(where: { $0.sessionId == primarySessionId }) {
+                return direct
+            }
+            return wave.workers.first(where: { $0.role == "orchestrator" })
+        }()
+
+        let primaryAgentType = nonEmptyTrimmed(matchedSession?.agentType)
+            ?? nonEmptyTrimmed(wave.orchestratorAgentType)
+            ?? nonEmptyTrimmed(matchedWorker?.agentType)
+            ?? nonEmptyTrimmed(wave.agentTypes.first)
+
+        let daemonSourcePath = nonEmptyTrimmed(wave.primarySourcePath)
+            ?? nonEmptyTrimmed(matchedSession?.sourcePath)
+            ?? nonEmptyTrimmed(matchedWorker?.sourcePath)
+
+        let probeCwd = nonEmptyTrimmed(matchedSession?.cwd)
+            ?? nonEmptyTrimmed(workspaceCwd)
+
+        let fallbackInspectPath = nonEmptyTrimmed(hygiene?.inspectPath)
+            ?? nonEmptyTrimmed(wave.sessionHygiene?.inspectPath)
+
+        let resolved = AgentSessionLocator.resolve(
+            agentType: primaryAgentType,
+            sessionId: primarySessionId,
+            cwd: probeCwd,
+            daemonSourcePath: daemonSourcePath,
+            fallbackInspectPath: fallbackInspectPath,
+            probeDisk: probeDisk,
+            homeDirectory: homeDirectory,
+            environment: environment,
+            fileManager: fileManager
+        )
+
+        if let resolved {
+            if !resolved.displayName.isEmpty, let sid = resolved.sessionId {
+                lines.append("- **来源会话**：\(resolved.displayName) · Session ID `\(sid)`")
+            } else if let sid = resolved.sessionId {
+                lines.append("- **来源会话**：Session ID `\(sid)`")
+            } else if !resolved.displayName.isEmpty, resolved.sessionFilePath != nil {
+                lines.append("- **来源会话**：\(resolved.displayName)")
+            }
+
+            if let sessionFilePath = resolved.sessionFilePath {
+                lines.append("- **会话路径**：`\(sessionFilePath)`")
+            } else if let rootHint = resolved.storageRootHint {
+                lines.append("- **会话存放目录**：`\(rootHint)`（未自动定位到对应会话文件，可按 Session ID 检索）")
+            }
+
+            if let artifactDir = resolved.artifactDirectoryPath,
+               artifactDir != resolved.sessionFilePath {
+                lines.append("- **会话产物目录**：`\(artifactDir)`")
+            }
+        }
+
+        let rawCwd = workspaceCwd?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let effectiveCwd = !rawCwd.isEmpty
+            ? rawCwd
+            : (nonEmptyTrimmed(matchedSession?.cwd) ?? "")
+        if !effectiveCwd.isEmpty {
+            if resolved?.sessionFilePath != nil {
+                lines.append("- **原项目目录**：`\(effectiveCwd)`（若当前不在该目录，下文相对路径均以此目录为基准；如需完整历史可直接读取上述会话路径）")
+            } else if resolved?.sessionId != nil, resolved?.storageRootHint != nil {
+                lines.append("- **原项目目录**：`\(effectiveCwd)`（若当前不在该目录，下文相对路径均以此目录为基准；如需完整历史可按 Session ID 在存放目录检索）")
+            } else {
+                lines.append("- **原项目目录**：`\(effectiveCwd)`（若当前不在该目录，下文相对路径均以此目录为基准）")
+            }
+        }
+
+        if wave.mode == .parallelWave {
+            let excludedPrimaryId = resolved?.sessionId ?? AgentSessionLocator.normalizedSessionId(primarySessionId)
+            var seenIds = Set<String>()
+            var distinctWorkers: [(worker: WaveWorkerSummary, sid: String)] = []
+            for worker in wave.workers {
+                guard let sid = AgentSessionLocator.normalizedSessionId(worker.sessionId) else {
+                    continue
+                }
+                if sid == excludedPrimaryId {
+                    continue
+                }
+                if seenIds.insert(sid).inserted {
+                    distinctWorkers.append((worker, sid))
+                }
+            }
+
+            if !distinctWorkers.isEmpty {
+                lines.append("- **关联子会话（\(distinctWorkers.count) 个）**：")
+                for item in distinctWorkers.prefix(maxChildSessions) {
+                    let worker = item.worker
+                    let sid = item.sid
+                    let matchingSession = sessions.first(where: { $0.sessionId == sid })
+                    let childResolved = AgentSessionLocator.resolve(
+                        agentType: nonEmptyTrimmed(matchingSession?.agentType) ?? nonEmptyTrimmed(worker.agentType),
+                        sessionId: sid,
+                        cwd: nonEmptyTrimmed(matchingSession?.cwd) ?? probeCwd,
+                        daemonSourcePath: nonEmptyTrimmed(worker.sourcePath) ?? nonEmptyTrimmed(matchingSession?.sourcePath),
+                        fallbackInspectPath: nil,
+                        probeDisk: probeDisk,
+                        homeDirectory: homeDirectory,
+                        environment: environment,
+                        fileManager: fileManager
+                    )
+                    let agentLabel: String = {
+                        if let childResolved, !childResolved.displayName.isEmpty {
+                            return childResolved.displayName
+                        }
+                        return AgentSessionLocator.displayName(for: worker.agentType)
+                    }()
+                    let roleTitle = nonEmptyTrimmed(worker.roleTitle)
+                    let label: String
+                    if let roleTitle, !agentLabel.isEmpty,
+                       roleTitle.caseInsensitiveCompare(agentLabel) != .orderedSame {
+                        label = "\(roleTitle)（\(agentLabel)）"
+                    } else if let roleTitle {
+                        label = roleTitle
+                    } else if !agentLabel.isEmpty {
+                        label = agentLabel
+                    } else {
+                        label = "子会话"
+                    }
+
+                    if let path = childResolved?.sessionFilePath {
+                        lines.append("  - \(label) · `\(sid)` · `\(path)`")
+                    } else {
+                        lines.append("  - \(label) · `\(sid)`")
+                    }
+                }
+                if distinctWorkers.count > maxChildSessions {
+                    lines.append("  - … 其余 \(distinctWorkers.count - maxChildSessions) 个子会话未展开")
+                }
+            }
+        }
     }
 
     private static func collectPassedVerifyCommands(from wave: WorkWave) -> [String] {

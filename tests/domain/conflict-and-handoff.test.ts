@@ -370,4 +370,104 @@ describe('buildWaveHandoffSummary', () => {
     });
     expect(buildWaveHandoffSummary(failing)).toContain('❌ 带伤停机');
   });
+
+  it('包含来源会话（Agent + Session ID）、会话路径与原项目目录，且正确过滤占位 ID 与 <memory>', () => {
+    const traceableWave = makeWave({
+      mode: 'parallel_wave',
+      orchestratorAgentType: 'antigravity',
+      agentTypes: ['antigravity', 'claude-code'],
+      primarySessionId: 'conv-agy-123',
+      primarySourcePath: '/Users/dev/.gemini/antigravity/brain/conv-agy-123/transcript.jsonl',
+      deliveryReceipt: {
+        verdict: 'verified_pass',
+        summary: '改 1 文件 · vitest 通过',
+        mutatedSourceFiles: 1,
+      },
+      codeChanges: [
+        {
+          path: 'src/domain/work-wave.ts',
+          addedLines: 12,
+          removedLines: 3,
+          symbols: ['buildSingleTurnWave'],
+          editCount: 1,
+        },
+      ],
+    });
+
+    const traceableMd = buildWaveHandoffSummary(traceableWave, {
+      workspaceCwd: '/Users/dev/agentBuild',
+    })!;
+    expect(traceableMd).toContain('- **来源会话**：Antigravity · Session ID `conv-agy-123`');
+    expect(traceableMd).toContain(
+      '- **会话路径**：`/Users/dev/.gemini/antigravity/brain/conv-agy-123/transcript.jsonl`',
+    );
+    expect(traceableMd).toContain('- **原项目目录**：`/Users/dev/agentBuild`');
+    expect(traceableMd).not.toContain('Antigravity 主控');
+
+    const statusIdx = traceableMd.indexOf('- **验收状态**：');
+    const sourceIdx = traceableMd.indexOf('- **来源会话**：');
+    const pathIdx = traceableMd.indexOf('- **会话路径**：');
+    const cwdIdx = traceableMd.indexOf('- **原项目目录**：');
+    const filesIdx = traceableMd.indexOf('- **改动文件');
+    expect(statusIdx).toBeGreaterThan(-1);
+    expect(sourceIdx).toBeGreaterThan(statusIdx);
+    expect(pathIdx).toBeGreaterThan(sourceIdx);
+    expect(cwdIdx).toBeGreaterThan(pathIdx);
+    expect(filesIdx).toBeGreaterThan(cwdIdx);
+
+    const placeholderAndMemory = makeWave({
+      agentTypes: ['claude-code'],
+      primarySessionId: 'unknown-claude-session',
+      primarySourcePath: '<memory>',
+      workers: [
+        makeWorker({
+          sessionId: 'unknown-claude-session',
+          agentType: 'claude-code',
+          sourcePath: '<memory>',
+        }),
+      ],
+      codeChanges: [
+        {
+          path: 'src/a.ts',
+          addedLines: 4,
+          removedLines: 1,
+          symbols: [],
+          editCount: 1,
+        },
+      ],
+    });
+
+    const filteredMd = buildWaveHandoffSummary(placeholderAndMemory)!;
+    expect(filteredMd).not.toContain('来源会话');
+    expect(filteredMd).not.toContain('unknown-claude-session');
+    expect(filteredMd).not.toContain('会话路径');
+    expect(filteredMd).not.toContain('<memory>');
+    expect(filteredMd).not.toContain('原项目目录');
+
+    const fallbackAgentWithPath = makeWave({
+      agentTypes: ['codex'],
+      primarySessionId: 'unknown-codex-session',
+      primarySourcePath: undefined,
+      workers: [
+        makeWorker({
+          sessionId: 'unknown-codex-session',
+          agentType: 'codex',
+          sourcePath: '/Users/dev/.codex/sessions/rollout-1.jsonl',
+        }),
+      ],
+      codeChanges: [
+        {
+          path: 'src/a.ts',
+          addedLines: 4,
+          removedLines: 1,
+          symbols: [],
+          editCount: 1,
+        },
+      ],
+    });
+    const fallbackMd = buildWaveHandoffSummary(fallbackAgentWithPath)!;
+    expect(fallbackMd).toContain('- **来源会话**：Codex\n');
+    expect(fallbackMd).not.toContain('Session ID');
+    expect(fallbackMd).toContain('- **会话路径**：`/Users/dev/.codex/sessions/rollout-1.jsonl`');
+  });
 });

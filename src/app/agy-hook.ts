@@ -44,9 +44,14 @@ import {
   writeTextFilePreservingSymlink,
 } from './config-file-editor.js';
 import {
+  DANGEROUS_COMMAND_REASON,
+  DANGEROUS_COMMAND_RULE_LABEL,
+  formatCommandGuardReason,
+  isDangerousCommand,
   isDangerousCommandGuardEnabledSync,
-  isSafeTempCleanupCommand,
+  shouldPromptDangerousCommand,
 } from './guard-config.js';
+export { isDangerousCommand } from './guard-config.js';
 
 // ============================================================================
 // 常量
@@ -71,46 +76,6 @@ const QUESTION_TOOL_NAMES = new Set([ASK_QUESTION_TOOL, 'askQuestion', 'ask-ques
 const COMMAND_TOOL_NAMES = new Set([RUN_COMMAND_TOOL, 'runCommand', 'run-command', 'run_terminal_cmd']);
 /** 从工具名集合直接派生的 PreToolUse matcher，覆盖全部别名避免漏拦截。 */
 export const HOOK_MATCHER = [...QUESTION_TOOL_NAMES, ...COMMAND_TOOL_NAMES].join('|');
-
-/**
- * 高危命令模式（与 Pi 心跳扩展保持同一套语义）。
- * 刻意避开 `npm test` / `git status` / `hc run` 这类日常命令。
- */
-const DANGEROUS_PATTERNS: readonly RegExp[] = [
-  // rm -rf / rm -fr / rm -R / rm --recursive
-  /\brm\s+(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\b/,
-  // sudo <任意命令>
-  /\bsudo\s+/,
-  // chmod 777 / chmod -R 777
-  /\bchmod\s+(?:-[A-Za-z-]+\s+)*(?:0?777)\b/,
-  // chown -R ...
-  /\bchown\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*R\b/,
-  // git push --force / git push -f / --force-with-lease
-  /\bgit\s+push\b[^\n]*?(?:--force(?:-with-lease|-if-includes)?\b|(?:^|\s)-[a-zA-Z]*f[a-zA-Z]*\b)/,
-  // git reset --hard
-  /\bgit\s+reset\b[^\n]*--hard\b/,
-  // 格式化文件系统
-  /\bmkfs(?:\.[A-Za-z0-9]+)?\b/,
-  // dd if=/dev/zero ...
-  /\bdd\s+[^\n]*\bif=/,
-  // kill -9
-  /\bkill\s+(?:-\S+\s+)*-9\b/,
-];
-
-// ============================================================================
-// 危险命令判定
-// ============================================================================
-
-/**
- * 判断一条终端命令是否属于"需要用户在灵动岛里点头"的高危操作。
- * 纯函数、无 I/O：既供 AGY hook 使用，也供测试逐条核对误伤面。
- */
-export function isDangerousCommand(command: string): boolean {
-  if (typeof command !== 'string') return false;
-  const trimmed = command.trim();
-  if (trimmed.length === 0) return false;
-  return DANGEROUS_PATTERNS.some((pattern) => pattern.test(trimmed));
-}
 
 // ============================================================================
 // 问答结果 → 中文反馈（回灌给 AGY 的 deny reason）
@@ -660,8 +625,8 @@ async function handleDangerousCommand(
   parsed: ParsedToolCall,
   command: string,
   deps: AgyHookDeps,
-  reason = 'Vigil 高危拦截（非宿主原生弹窗）',
-  policyRuleLabel = '内置高危命令门禁',
+  reason = DANGEROUS_COMMAND_REASON,
+  policyRuleLabel = DANGEROUS_COMMAND_RULE_LABEL,
 ): Promise<AgyHookDecision> {
   const request = resolveRequestor(deps);
   const built = buildRequest(payload, deps, parsed, 'permission', PERMISSION_TIMEOUT_MS, {
@@ -787,7 +752,7 @@ export async function handleAgyPreToolUse(
       isDangerousCommandGuardEnabledSync(
         deps.guardConfigPath === undefined ? undefined : { configPath: deps.guardConfigPath },
       );
-    if (dangerousGuardEnabled && isDangerousCommand(command) && !isSafeTempCleanupCommand(command)) {
+    if (dangerousGuardEnabled && shouldPromptDangerousCommand(command)) {
       // AGY 原生对 BypassSandbox: true 强制弹出 GUI 确认框，外部 Hook 放行也无法跳过；
       // 避免先弹 Vigil 卡片、再弹 AGY GUI 的双重确认，直接交回 AGY 单次确认。
       if (bypassSandboxRequested) {
@@ -799,7 +764,7 @@ export async function handleAgyPreToolUse(
           parsed,
           command,
           deps,
-          'Vigil 高危拦截（非宿主原生弹窗）',
+          DANGEROUS_COMMAND_REASON,
         );
       } catch {
         return { decision: 'ask' };
@@ -832,7 +797,7 @@ export async function handleAgyPreToolUse(
     );
     return {
       decision: 'deny',
-      reason: `【仓库红线拦截 · ${guardHit.rule.id}】${guardHit.rule.reason}`,
+      reason: formatCommandGuardReason(guardHit.rule, 'deny'),
     };
   }
 
@@ -868,7 +833,7 @@ export async function handleAgyPreToolUse(
       parsed,
       command,
       deps,
-      `【仓库门禁 · ${guardHit.rule.id}】${guardHit.rule.reason}`,
+      formatCommandGuardReason(guardHit.rule, 'confirm'),
       guardHit.rule.id,
     );
     if (result.decision === 'allow') {

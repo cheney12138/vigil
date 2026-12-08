@@ -87,6 +87,7 @@ export interface WorkWaveActiveToolInput {
 export interface WorkWaveSessionInput {
   readonly sessionId: string;
   readonly agentType: string;
+  readonly sourcePath?: string;
   readonly cwd: string;
   readonly projectName: string;
   readonly parentSessionId?: string;
@@ -133,6 +134,8 @@ export interface WorkWaveOptions {
   readonly silentRiskInputByCwd?: ReadonlyMap<string, WorkspaceSilentRiskInput>;
   /** 可选：由外部只读 Checkpoint 状态源注入的按 cwd 归类的本轮 Wave 快照状态（纯数据，无 I/O）。 */
   readonly checkpointInputByCwd?: ReadonlyMap<string, WorkspaceCheckpointInput>;
+  /** 可选：由外部只读 Checkpoint 状态源注入的按 waveId 归类的多波次快照状态（纯数据，无 I/O）。 */
+  readonly checkpointInputByWaveId?: ReadonlyMap<string, WorkspaceCheckpointInput>;
   /** 可选：按 cwd 归类的无窗托管运行时待消费实时纠偏指令（纯数据，无 I/O）。 */
   readonly pendingSteeringByCwd?: ReadonlyMap<string, PendingHeadlessSteeringSummary>;
 }
@@ -214,6 +217,14 @@ function nonEmpty(value: string | undefined): string | undefined {
   }
   const trimmed = value.trim();
   return trimmed.length === 0 ? undefined : trimmed;
+}
+
+function validSourcePath(raw: string | undefined): string | undefined {
+  const trimmed = raw?.trim();
+  if (trimmed === undefined || trimmed.length === 0 || trimmed === '<memory>') {
+    return undefined;
+  }
+  return trimmed;
 }
 
 function addUnique(target: string[], values: readonly string[]): void {
@@ -518,18 +529,32 @@ interface SessionCluster {
   end: number;
 }
 
+function clusterIntervalOf(session: WorkWaveSessionInput): SessionInterval {
+  const turn = representativeTurn(session);
+  if (turn === undefined) {
+    return intervalOf(session);
+  }
+  const start = turn.startedAt;
+  const isRunning = turn.isRunning || isRunningState(session.liveState);
+  const rawEnd = turn.endedAt ?? (isRunning ? session.lastActivityAt : turn.startedAt);
+  return {
+    start: Math.min(start, rawEnd),
+    end: Math.max(start, rawEnd),
+  };
+}
+
 function clusterByTime(
   sessions: readonly WorkWaveSessionInput[],
   waveGapMs: number,
 ): SessionCluster[] {
   const ordered = [...sessions].sort((left, right) => {
-    const delta = intervalOf(left).start - intervalOf(right).start;
+    const delta = clusterIntervalOf(left).start - clusterIntervalOf(right).start;
     return delta !== 0 ? delta : left.sessionId.localeCompare(right.sessionId);
   });
 
   const clusters: SessionCluster[] = [];
   for (const session of ordered) {
-    const interval = intervalOf(session);
+    const interval = clusterIntervalOf(session);
     const current = clusters[clusters.length - 1];
     // 启动间隔 <= waveGapMs 或者执行区间有重叠 => 同一波次。
     if (current !== undefined && interval.start <= current.end + waveGapMs) {
@@ -827,9 +852,12 @@ function buildWorker(
     timeline: turn?.timeline ?? [],
   });
 
+  const sourcePath = validSourcePath(session.sourcePath);
+
   const baseWorker: WaveWorkerSummary = {
     sessionId: session.sessionId,
     agentType: session.agentType,
+    ...(sourcePath === undefined ? {} : { sourcePath }),
     roleTitle,
     promptSnippet,
     liveState,
@@ -1554,6 +1582,82 @@ function mergeCodeChanges(entries: readonly WorkerEntry[]): FileChangeSummary[] 
     });
 }
 
+const GENERIC_SUBAGENT_ACTIVITY_NAMES = new Set(['并行子任务', '子任务']);
+
+function subagentIdsOverlap(activityId: string, childSessionId: string): boolean {
+  const left = activityId.trim().toLowerCase();
+  const right = childSessionId.trim().toLowerCase();
+  if (left.length === 0 || right.length === 0) {
+    return false;
+  }
+  if (left === right) {
+    return true;
+  }
+  return Math.min(left.length, right.length) >= 8 && (left.startsWith(right) || right.startsWith(left));
+}
+
+function deduplicateSubagentsAgainstChildWorkers(
+  activities: readonly SubagentActivity[],
+  children: readonly WorkerEntry[],
+): SubagentActivity[] {
+  if (activities.length === 0 || children.length === 0) {
+    return [...activities];
+  }
+  const consumedChildIndices = new Set<number>();
+  const droppedActivityIndices = new Set<number>();
+
+  // 第一轮：优先按 ID（相等或 >=8 字符前缀）1 对 1 抵消，避免同名子任务错位消费。
+  for (let aIdx = 0; aIdx < activities.length; aIdx += 1) {
+    const activity = activities[aIdx];
+    if (activity === undefined) continue;
+    for (let cIdx = 0; cIdx < children.length; cIdx += 1) {
+      if (consumedChildIndices.has(cIdx)) continue;
+      const child = children[cIdx];
+      if (child === undefined) continue;
+      if (subagentIdsOverlap(activity.id, child.worker.sessionId)) {
+        consumedChildIndices.add(cIdx);
+        droppedActivityIndices.add(aIdx);
+        break;
+      }
+    }
+  }
+
+  // 第二轮：按非泛化名称或长任务摘要前缀 1 对 1 抵消（每个 childWorker 最多抵消 1 条）。
+  for (let aIdx = 0; aIdx < activities.length; aIdx += 1) {
+    if (droppedActivityIndices.has(aIdx)) continue;
+    const activity = activities[aIdx];
+    if (activity === undefined) continue;
+    const activityName = activity.name.trim().toLowerCase();
+    const hasSpecificName =
+      activityName.length > 0 && !GENERIC_SUBAGENT_ACTIVITY_NAMES.has(activityName);
+    const activityTask = activity.taskSnippet.trim().toLowerCase();
+
+    for (let cIdx = 0; cIdx < children.length; cIdx += 1) {
+      if (consumedChildIndices.has(cIdx)) continue;
+      const child = children[cIdx];
+      if (child === undefined) continue;
+      const childRole = child.worker.roleTitle.trim().toLowerCase();
+      const childSubagentType = (child.session.subagentType ?? '').trim().toLowerCase();
+      const nameMatched =
+        hasSpecificName && (activityName === childRole || (childSubagentType.length > 0 && activityName === childSubagentType));
+      const childPrompt = child.worker.promptSnippet.trim().toLowerCase();
+      const taskMatched =
+        activityTask.length >= 8 &&
+        childPrompt.length >= 8 &&
+        (activityTask === childPrompt ||
+          activityTask.startsWith(childPrompt) ||
+          childPrompt.startsWith(activityTask));
+      if (nameMatched || taskMatched) {
+        consumedChildIndices.add(cIdx);
+        droppedActivityIndices.add(aIdx);
+        break;
+      }
+    }
+  }
+
+  return activities.filter((_, index) => !droppedActivityIndices.has(index));
+}
+
 function mergeSubagents(entries: readonly WorkerEntry[]): SubagentActivity[] {
   const seen = new Set<string>();
   const activities: SubagentActivity[] = [];
@@ -1977,6 +2081,24 @@ function mergeDeliveryReceipts(entries: readonly WorkerEntry[]): DeliveryReceipt
         }
       }
     }
+  } else if (winningVerdict === 'unverified_mutation' && offending.receipt.sandboxBlocked !== true) {
+    const union: TechStack[] = [];
+    for (const item of withReceipts) {
+      if (item.receipt.sandboxBlocked === true || item.receipt.verifiedStacks === undefined) {
+        continue;
+      }
+      if (item.receipt.verdict !== 'verified_pass' && item.receipt.verdict !== 'unverified_mutation') {
+        continue;
+      }
+      for (const stack of item.receipt.verifiedStacks) {
+        if (stack !== 'all' && !uncoveredStacks.includes(stack) && !union.includes(stack)) {
+          union.push(stack);
+        }
+      }
+    }
+    if (union.length > 0) {
+      verifiedStacks = union;
+    }
   }
 
   const passedVerifyCommands: string[] = [];
@@ -1995,6 +2117,9 @@ function mergeDeliveryReceipts(entries: readonly WorkerEntry[]): DeliveryReceipt
     }
   }
 
+  const preserveSandboxBlocked =
+    winningVerdict === 'unverified_mutation' && offending.receipt.sandboxBlocked === true;
+
   return {
     verdict: winningVerdict,
     summary,
@@ -2006,6 +2131,10 @@ function mergeDeliveryReceipts(entries: readonly WorkerEntry[]): DeliveryReceipt
     ...(verifiedStacks !== undefined && verifiedStacks.length > 0 ? { verifiedStacks } : {}),
     ...(passedVerifyCommands.length > 0 ? { passedVerifyCommands } : {}),
     ...(gitReconciled ? { gitReconciled: true } : {}),
+    ...(preserveSandboxBlocked ? { sandboxBlocked: true } : {}),
+    ...(preserveSandboxBlocked && offending.receipt.sandboxBlockedCommand !== undefined
+      ? { sandboxBlockedCommand: offending.receipt.sandboxBlockedCommand }
+      : {}),
   };
 }
 
@@ -2387,6 +2516,8 @@ function buildParallelWave(
   const completed = workers.filter((worker) => !worker.isRunning).length;
   const primaryWorker = primary?.worker;
   const primaryTurn = primary?.turn;
+  const primarySourcePath =
+    primaryWorker?.sourcePath ?? validSourcePath(sessions[0]?.sourcePath);
   const waveMultica =
     primary?.session.multicaIssue ??
     pickBestMulticaContext(entries.map((entry) => entry.session.multicaIssue));
@@ -2413,10 +2544,18 @@ function buildParallelWave(
   const planSteps = pickPlanSteps(primaryTurn, entries);
   const deliveryReceipt = mergeDeliveryReceipts(entries);
   const stopAttribution = mergeStopAttribution(entries, counts.isRunning);
+  const parallelTurns = entries
+    .map((entry) => entry.turn)
+    .filter((entryTurn): entryTurn is TurnProjection => entryTurn !== undefined);
+  const activeParallelTurns = counts.isRunning
+    ? entries
+        .filter((entry) => workerIsRunning(entry))
+        .map((entry) => entry.turn)
+        .filter((entryTurn): entryTurn is TurnProjection => entryTurn !== undefined)
+    : [];
   const liveTelemetry = buildWaveLiveTelemetry(
-    entries
-      .map((entry) => entry.turn)
-      .filter((turn): turn is TurnProjection => turn !== undefined),
+    parallelTurns,
+    activeParallelTurns.length > 0 ? { contextTurns: activeParallelTurns } : undefined,
   );
   // 已结束的波次不挂告警横幅：昨天的 red 告警不能冒泡到今天。
   const { activeGuardrail, activeAlertBanner } = resolveWaveGuardrailAndBanner(
@@ -2459,6 +2598,7 @@ function buildParallelWave(
     touchedFiles: totals.touchedFiles,
     inspectedFiles: totals.inspectedFiles,
     primarySessionId: primaryWorker?.sessionId ?? sessions[0]?.sessionId ?? '',
+    ...(primarySourcePath === undefined ? {} : { primarySourcePath }),
     ...(primaryWorker?.turnId === undefined ? {} : { primaryTurnId: primaryWorker.turnId }),
     ...(primaryTurn === undefined ? {} : { turnNumber: primaryTurn.turnIndex + 1 }),
     dominantPhase: dominantPhaseOf(primaryTurn),
@@ -2545,6 +2685,8 @@ function buildSingleTurnWave(
       `第 ${turnNumber ?? 1} 轮`,
     ]) ?? '未命名任务';
 
+  const primarySourcePath = validSourcePath(session.sourcePath);
+
   return {
     id: `wave:single:${session.sessionId}:${turn?.id ?? 'latest'}`,
     mode: 'single_turn',
@@ -2568,6 +2710,7 @@ function buildSingleTurnWave(
     touchedFiles: worker.touchedFiles,
     inspectedFiles: worker.inspectedFiles,
     primarySessionId: session.sessionId,
+    ...(primarySourcePath === undefined ? {} : { primarySourcePath }),
     ...(worker.turnId === undefined ? {} : { primaryTurnId: worker.turnId }),
     ...(turnNumber === undefined ? {} : { turnNumber }),
     dominantPhase: dominantPhaseOf(turn),
@@ -2827,13 +2970,96 @@ function windowTemporallyMatchesInterval(
   );
 }
 
-function windowMatchesWorker(
+const EXPLICIT_HC_DISPATCH_PATTERN = /\bhc\s+(?:run|spawn|start|dispatch|wait)\b/iu;
+
+function resolveRootAncestor(
+  session: WorkWaveSessionInput,
+  sessionById: ReadonlyMap<string, WorkWaveSessionInput>,
+): WorkWaveSessionInput {
+  let current = session;
+  const visited = new Set<string>([current.sessionId]);
+  while (true) {
+    const parentId = nonEmpty(current.parentSessionId);
+    if (parentId === undefined || visited.has(parentId)) {
+      break;
+    }
+    const parent = sessionById.get(parentId);
+    if (parent === undefined) {
+      break;
+    }
+    visited.add(parentId);
+    current = parent;
+  }
+  return current;
+}
+
+function resolveRootParentId(
+  session: WorkWaveSessionInput,
+  sessionById: ReadonlyMap<string, WorkWaveSessionInput>,
+): string | undefined {
+  const directParentId = nonEmpty(session.parentSessionId);
+  if (directParentId === undefined) {
+    return undefined;
+  }
+  const visited = new Set<string>([session.sessionId]);
+  let currentId = directParentId;
+  while (!visited.has(currentId)) {
+    visited.add(currentId);
+    const parent = sessionById.get(currentId);
+    if (parent === undefined) {
+      return currentId;
+    }
+    const nextParentId = nonEmpty(parent.parentSessionId);
+    if (nextParentId === undefined) {
+      return parent.sessionId;
+    }
+    currentId = nextParentId;
+  }
+  return currentId;
+}
+
+function windowHasExplicitHcDispatch(window: OrchestratorWindow): boolean {
+  const { turn } = window;
+  if (
+    turn.currentStepLabel !== undefined &&
+    EXPLICIT_HC_DISPATCH_PATTERN.test(turn.currentStepLabel)
+  ) {
+    return true;
+  }
+  for (const step of turn.timeline ?? []) {
+    if (EXPLICIT_HC_DISPATCH_PATTERN.test(step.label)) {
+      return true;
+    }
+    if (step.detail !== undefined && EXPLICIT_HC_DISPATCH_PATTERN.test(step.detail)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function canWorkerFallbackToTemporalWindow(
   window: OrchestratorWindow,
   worker: WorkWaveSessionInput,
 ): boolean {
-  const parentId = nonEmpty(worker.parentSessionId);
+  return (
+    isOrchestratorAgent(window.orchestrator.agentType) &&
+    worker.agentType.toLowerCase() === 'pi' &&
+    windowHasExplicitHcDispatch(window) &&
+    validTurnsOf(worker, false).length <= 1
+  );
+}
+
+function windowMatchesWorker(
+  window: OrchestratorWindow,
+  worker: WorkWaveSessionInput,
+  sessionById: ReadonlyMap<string, WorkWaveSessionInput>,
+): boolean {
+  const parentId = resolveRootParentId(worker, sessionById);
   if (parentId !== undefined) {
     return parentId === window.orchestrator.sessionId;
+  }
+  if (!canWorkerFallbackToTemporalWindow(window, worker)) {
+    return false;
   }
   const workerTurns = validTurnsOf(worker, false);
   if (workerTurns.length > 0) {
@@ -2878,13 +3104,18 @@ function pickWindowForTurnStart(
   turnStart: number,
   turnEnd: number,
   windows: readonly OrchestratorWindow[],
-  isRunning = false,
+  isRunning: boolean,
+  sessionById: ReadonlyMap<string, WorkWaveSessionInput>,
 ): OrchestratorWindow | undefined {
-  const parentId = nonEmpty(worker.parentSessionId);
+  const parentId = resolveRootParentId(worker, sessionById);
   const pool =
     parentId !== undefined
       ? windows.filter((window) => window.orchestrator.sessionId === parentId)
-      : windows.filter((window) => windowTemporallyMatchesInterval(window, turnStart, turnEnd));
+      : windows.filter(
+          (window) =>
+            canWorkerFallbackToTemporalWindow(window, worker) &&
+            windowTemporallyMatchesInterval(window, turnStart, turnEnd),
+        );
   if (pool.length === 0) {
     return undefined;
   }
@@ -2919,17 +3150,19 @@ function pickLatestActiveWindowForActivity(
   activityAt: number,
   windows: readonly OrchestratorWindow[],
   excludedWindow: OrchestratorWindow,
+  sessionById: ReadonlyMap<string, WorkWaveSessionInput>,
 ): OrchestratorWindow | undefined {
-  const direct = pickWindowForTurnStart(worker, activityAt, activityAt, windows, true);
+  const direct = pickWindowForTurnStart(worker, activityAt, activityAt, windows, true, sessionById);
   if (direct !== undefined && direct !== excludedWindow && windowIsRunning(direct)) {
     return direct;
   }
-  const parentId = nonEmpty(worker.parentSessionId);
+  const parentId = resolveRootParentId(worker, sessionById);
   const candidates = windows.filter(
     (window) =>
       window !== excludedWindow &&
       window.orchestrator.sessionId === excludedWindow.orchestrator.sessionId &&
       window.start >= excludedWindow.start &&
+      (parentId !== undefined || canWorkerFallbackToTemporalWindow(window, worker)) &&
       (windowIsRunning(window) ||
         (window.isLatestTurn &&
           (parentId !== undefined || activityAt >= window.start - ORCHESTRATOR_START_TOLERANCE_MS))),
@@ -2999,13 +3232,19 @@ function buildOrchestratorFinishedSummary(children: readonly WaveWorkerSummary[]
   return body.length === 0 ? prefix.replace(/[：:]$/u, '') : `${prefix}${body}`;
 }
 
-/** 主控行的公共形态：主控永远排第一，且角色标题固定为「Antigravity 主控」。 */
+/** 主控行的公共形态：主控永远排第一；AGY 家族标「Antigravity 主控」，其余保留自然角色标题。 */
 function orchestratorEntry(window: OrchestratorWindow, nowMs?: number): WorkerEntry {
   const worker = buildWorker(window.orchestrator, window.turn, nowMs);
   return {
     session: window.orchestrator,
     turn: window.turn,
-    worker: { ...worker, role: 'orchestrator', roleTitle: ORCHESTRATOR_ROLE_TITLE },
+    worker: {
+      ...worker,
+      role: 'orchestrator',
+      roleTitle: isOrchestratorAgent(window.orchestrator.agentType)
+        ? ORCHESTRATOR_ROLE_TITLE
+        : worker.roleTitle,
+    },
   };
 }
 
@@ -3146,7 +3385,7 @@ function buildOrchestratedWave(
   const steeringGuidance = pickSteering(entries);
   const timeline = mergeTimelines(entries);
   const codeChanges = mergeCodeChanges(entries);
-  const subagents = mergeSubagents(entries);
+  const subagents = deduplicateSubagentsAgainstChildWorkers(mergeSubagents(entries), children);
   const currentStep = mergeCurrentStep(entries);
   const liveProgressNote = isRunning ? pickLiveProgressNote(entries) : undefined;
   const planSteps = pickPlanSteps(turn, entries);
@@ -3155,7 +3394,8 @@ function buildOrchestratedWave(
   const liveTelemetry = buildWaveLiveTelemetry(
     entries
       .map((entry) => entry.turn)
-      .filter((turn): turn is TurnProjection => turn !== undefined),
+      .filter((entryTurn): entryTurn is TurnProjection => entryTurn !== undefined),
+    { contextTurns: master.turn === undefined ? [] : [master.turn] },
   );
   const { activeGuardrail, activeAlertBanner } = resolveWaveGuardrailAndBanner(
     entries,
@@ -3178,6 +3418,8 @@ function buildOrchestratedWave(
       clip(title, MAX_PROMPT_SNIPPET_CHARS),
       `协作推进 ${childWorkers.length} 个子任务`,
     ]) ?? '协作推进任务';
+
+  const primarySourcePath = validSourcePath(orchestrator.sourcePath);
 
   return {
     id: `wave:orchestrated:${orchestrator.sessionId}:${turn.id}`,
@@ -3206,6 +3448,7 @@ function buildOrchestratedWave(
     touchedFiles: totals.touchedFiles,
     inspectedFiles: totals.inspectedFiles,
     primarySessionId: orchestrator.sessionId,
+    ...(primarySourcePath === undefined ? {} : { primarySourcePath }),
     primaryTurnId: turn.id,
     turnNumber: turn.turnIndex + 1,
     orchestratorAgentType: orchestrator.agentType,
@@ -3256,11 +3499,12 @@ function shouldReplaceWindowWorkerEntry(
 function buildOrchestratorWaves(
   orchestrators: readonly WorkWaveSessionInput[],
   workers: readonly WorkWaveSessionInput[],
+  sessionById: ReadonlyMap<string, WorkWaveSessionInput>,
   nowMs?: number,
 ): OrchestratorWavesResult {
   const linkedOrchestratorIds = new Set<string>();
   for (const worker of workers) {
-    const parentId = nonEmpty(worker.parentSessionId);
+    const parentId = resolveRootParentId(worker, sessionById);
     if (parentId !== undefined) {
       linkedOrchestratorIds.add(parentId);
     }
@@ -3333,6 +3577,7 @@ function buildOrchestratorWaves(
           turnEnd,
           windows,
           turnRunning,
+          sessionById,
         );
         let reassignedFromHistorical = false;
         if (
@@ -3346,6 +3591,7 @@ function buildOrchestratorWaves(
             worker.lastActivityAt,
             windows,
             window,
+            sessionById,
           );
           if (activityWindow !== undefined) {
             window = activityWindow;
@@ -3370,7 +3616,7 @@ function buildOrchestratorWaves(
       if (anyMatched) {
         claimed.add(worker.sessionId);
       } else {
-        const parentId = nonEmpty(worker.parentSessionId);
+        const parentId = resolveRootParentId(worker, sessionById);
         const latestOrchStart = parentId === undefined ? undefined : latestWindowStartByOrch.get(parentId);
         if (
           worker.liveState === 'stalled' &&
@@ -3392,7 +3638,14 @@ function buildOrchestratorWaves(
         ? (onlyTurn.endedAt ?? (workerRunning ? worker.lastActivityAt : onlyTurn.startedAt))
         : worker.lastActivityAt;
 
-    let window = pickWindowForTurnStart(worker, matchStart, matchEnd, windows, workerRunning);
+    let window = pickWindowForTurnStart(
+      worker,
+      matchStart,
+      matchEnd,
+      windows,
+      workerRunning,
+      sessionById,
+    );
     let reassignedFromHistorical = false;
     if (
       onlyTurn !== undefined &&
@@ -3406,6 +3659,7 @@ function buildOrchestratorWaves(
         worker.lastActivityAt,
         windows,
         window,
+        sessionById,
       );
       if (activityWindow !== undefined) {
         window = activityWindow;
@@ -3413,7 +3667,7 @@ function buildOrchestratorWaves(
       }
     }
     if (window === undefined) {
-      const parentId = nonEmpty(worker.parentSessionId);
+      const parentId = resolveRootParentId(worker, sessionById);
       const latestOrchStart = parentId === undefined ? undefined : latestWindowStartByOrch.get(parentId);
       if (
         worker.liveState === 'stalled' &&
@@ -3761,18 +4015,19 @@ export function reconcileWaveWithCheckpoint(
     return wave;
   }
 
-  const rawPaths =
-    wave.codeChanges !== undefined && wave.codeChanges.length > 0
-      ? wave.codeChanges.map((change) => change.path)
-      : wave.touchedFiles;
+  const rawPaths = [
+    ...(wave.codeChanges?.map((change) => change.path) ?? []),
+    ...wave.touchedFiles,
+  ];
 
   const waveRollbackFiles: string[] = [];
+  const seenWaveFiles = new Set<string>();
   for (const rawPath of rawPaths) {
     const normalized = normalizeCheckpointRollbackPath(rawPath, cwd);
-    if (normalized !== undefined && !waveRollbackFiles.includes(normalized)) {
-      waveRollbackFiles.push(normalized);
-      if (waveRollbackFiles.length >= MAX_CHECKPOINT_ROLLBACK_FILES) {
-        break;
+    if (normalized !== undefined && !seenWaveFiles.has(normalized)) {
+      seenWaveFiles.add(normalized);
+      if (waveRollbackFiles.length < MAX_CHECKPOINT_ROLLBACK_FILES) {
+        waveRollbackFiles.push(normalized);
       }
     }
   }
@@ -3783,10 +4038,14 @@ export function reconcileWaveWithCheckpoint(
       waveRollbackFiles.length > 0
         ? waveRollbackFiles
         : input.checkpoint.rollbackFiles.slice(0, MAX_CHECKPOINT_ROLLBACK_FILES);
+    const totalRollbackFileCount =
+      seenWaveFiles.size > 0
+        ? seenWaveFiles.size
+        : Math.max(input.checkpoint.rollbackFileCount, input.checkpoint.rollbackFiles.length);
     checkpoint = {
       ...input.checkpoint,
       rollbackFiles: mergedFiles,
-      rollbackFileCount: mergedFiles.length,
+      rollbackFileCount: totalRollbackFileCount,
     };
   } else {
     checkpoint = input.checkpoint;
@@ -3856,6 +4115,7 @@ function buildWorkspaceSummary(
   checkpointInputByCwd?: ReadonlyMap<string, WorkspaceCheckpointInput>,
   pendingSteeringByCwd?: ReadonlyMap<string, PendingHeadlessSteeringSummary>,
   allSessions: readonly WorkWaveSessionInput[] = sessions,
+  checkpointInputByWaveId?: ReadonlyMap<string, WorkspaceCheckpointInput>,
 ): WorkspaceSummary {
   const isMulticaGroup =
     workspaceId.startsWith('multica:') ||
@@ -3863,16 +4123,22 @@ function buildWorkspaceSummary(
       (session) =>
         session.multicaIssue !== undefined || parseMulticaWorkdirPath(session.cwd) !== undefined,
     );
-  const orchestrators = sessions
-    .filter(
-      (session) =>
-        isOrchestratorAgent(session.agentType) && nonEmpty(session.parentSessionId) === undefined,
-    )
-    .sort(compareSessionPriority);
-  const workers = sessions.filter(
-    (session) =>
-      !isOrchestratorAgent(session.agentType) || nonEmpty(session.parentSessionId) !== undefined,
+  const sessionById = new Map<string, WorkWaveSessionInput>(
+    sessions.map((session) => [session.sessionId, session]),
   );
+  const parentIdsWithChildren = new Set<string>();
+  for (const session of sessions) {
+    const rootParentId = resolveRootParentId(session, sessionById);
+    if (rootParentId !== undefined) {
+      parentIdsWithChildren.add(rootParentId);
+    }
+  }
+  const isOrchestrator = (session: WorkWaveSessionInput): boolean =>
+    nonEmpty(session.parentSessionId) === undefined &&
+    (isOrchestratorAgent(session.agentType) ||
+      (!isMulticaGroup && parentIdsWithChildren.has(session.sessionId)));
+  const orchestrators = sessions.filter(isOrchestrator).sort(compareSessionPriority);
+  const workers = sessions.filter((session) => !isOrchestrator(session));
 
   const waves: WorkWave[] = [];
   if (orchestrators.length === 0) {
@@ -3902,7 +4168,7 @@ function buildWorkspaceSummary(
     }
   } else {
     // 有主控：波次宿主是主控的单轮 Turn，只收编落在该 Turn 时间窗内的子任务。
-    const orchestrated = buildOrchestratorWaves(orchestrators, workers, nowMs);
+    const orchestrated = buildOrchestratorWaves(orchestrators, workers, sessionById, nowMs);
     waves.push(...orchestrated.waves);
     // 没被任何主控 Turn 认领的（独立跑的 Pi）照常聚类，绝不吞并；
     // 但已明确早于主控新 Turn 停滞的旧子任务，按已终止收口以免孤立标红。
@@ -3963,9 +4229,18 @@ function buildWorkspaceSummary(
   const workspaceConflicts = detectFileConflicts(conflictParticipants, workspaceOwner.cwd);
   const workspaceConflictGuardrail = buildFileConflictGuardrail(workspaceConflicts);
 
+  const sessionCwdById = new Map<string, string>(
+    sessions.map((session) => [session.sessionId, session.cwd]),
+  );
+
   const enrichedWaves: WorkWave[] = trimmedWaves.map((wave) => {
     if (!wave.isRunning) {
-      const handoffSummary = buildWaveHandoffSummary(wave);
+      const waveCwd =
+        nonEmpty(sessionCwdById.get(wave.primarySessionId)) ?? nonEmpty(workspaceOwner.cwd);
+      const handoffSummary = buildWaveHandoffSummary(
+        wave,
+        waveCwd === undefined ? undefined : { workspaceCwd: waveCwd },
+      );
       return handoffSummary === undefined ? wave : { ...wave, handoffSummary };
     }
     if (workspaceConflicts.length === 0) {
@@ -3999,9 +4274,6 @@ function buildWorkspaceSummary(
     };
   });
 
-  const sessionCwdById = new Map<string, string>(
-    sessions.map((session) => [session.sessionId, session.cwd]),
-  );
   const gitInput = lookupByCwd(gitTruthByCwd, workspaceOwner.cwd, workspaceId);
   if (isMulticaGroup) {
     const reconciledCwds = new Set<string>();
@@ -4010,6 +4282,10 @@ function buildWorkspaceSummary(
       const waveCwd = sessionCwdById.get(wave.primarySessionId) ?? workspaceOwner.cwd;
       const normWaveCwd = normalizeCwdKey(waveCwd) || waveCwd;
       if (reconciledCwds.has(normWaveCwd)) {
+        const byWaveId = checkpointInputByWaveId?.get(wave.id);
+        if (byWaveId !== undefined) {
+          enrichedWaves[i] = reconcileWaveWithCheckpoint(wave, byWaveId, waveCwd);
+        }
         continue;
       }
       reconciledCwds.add(normWaveCwd);
@@ -4030,7 +4306,7 @@ function buildWorkspaceSummary(
         workspaceId,
       );
       if (wavePolicyMatch !== undefined) {
-        nextWave = reconcileWaveWithPolicy(nextWave, wavePolicyMatch.value);
+        nextWave = reconcileWaveWithPolicy(nextWave, wavePolicyMatch.value, waveCwd);
       }
       const waveSilentRiskMatch = lookupWaveByCwdWithFallback(
         silentRiskInputByCwd,
@@ -4039,15 +4315,19 @@ function buildWorkspaceSummary(
         workspaceId,
       );
       nextWave = reconcileWaveWithSilentRisk(nextWave, waveSilentRiskMatch?.value);
-      const waveCheckpointMatch = lookupWaveByCwdWithFallback(
-        checkpointInputByCwd,
-        waveCwd,
-        workspaceOwner.cwd,
-        workspaceId,
-      );
+      const byWaveId = checkpointInputByWaveId?.get(nextWave.id);
+      const waveCheckpointMatch =
+        byWaveId === undefined
+          ? lookupWaveByCwdWithFallback(
+              checkpointInputByCwd,
+              waveCwd,
+              workspaceOwner.cwd,
+              workspaceId,
+            )
+          : undefined;
       nextWave = reconcileWaveWithCheckpoint(
         nextWave,
-        waveCheckpointMatch?.value,
+        byWaveId ?? waveCheckpointMatch?.value,
         waveCheckpointMatch?.cwd ?? waveCwd,
       );
       enrichedWaves[i] = nextWave;
@@ -4076,7 +4356,11 @@ function buildWorkspaceSummary(
         workspaceId,
       );
       if (policyMatch !== undefined) {
-        enrichedWaves[0] = reconcileWaveWithPolicy(enrichedWaves[0]!, policyMatch.value);
+        enrichedWaves[0] = reconcileWaveWithPolicy(
+          enrichedWaves[0]!,
+          policyMatch.value,
+          nonEmpty(headWaveCwd) ?? workspaceOwner.cwd,
+        );
       }
       const silentRiskMatch = lookupWaveByCwdWithFallback(
         silentRiskInputByCwd,
@@ -4085,17 +4369,29 @@ function buildWorkspaceSummary(
         workspaceId,
       );
       enrichedWaves[0] = reconcileWaveWithSilentRisk(enrichedWaves[0]!, silentRiskMatch?.value);
-      const checkpointMatch = lookupWaveByCwdWithFallback(
-        checkpointInputByCwd,
-        workspaceOwner.cwd,
-        headWaveCwd,
-        workspaceId,
-      );
+      const headByWaveId = checkpointInputByWaveId?.get(enrichedWaves[0]!.id);
+      const checkpointMatch =
+        headByWaveId === undefined
+          ? lookupWaveByCwdWithFallback(
+              checkpointInputByCwd,
+              workspaceOwner.cwd,
+              headWaveCwd,
+              workspaceId,
+            )
+          : undefined;
       enrichedWaves[0] = reconcileWaveWithCheckpoint(
         enrichedWaves[0]!,
-        checkpointMatch?.value,
-        checkpointMatch?.cwd ?? workspaceOwner.cwd,
+        headByWaveId ?? checkpointMatch?.value,
+        checkpointMatch?.cwd ?? (headByWaveId !== undefined ? headWaveCwd : workspaceOwner.cwd),
       );
+      for (let i = 1; i < enrichedWaves.length; i += 1) {
+        const wave = enrichedWaves[i]!;
+        const byWaveId = checkpointInputByWaveId?.get(wave.id);
+        if (byWaveId !== undefined) {
+          const waveCwd = sessionCwdById.get(wave.primarySessionId) ?? workspaceOwner.cwd;
+          enrichedWaves[i] = reconcileWaveWithCheckpoint(wave, byWaveId, waveCwd);
+        }
+      }
     }
   }
   const trapInput = lookupByCwd(historicalTrapByCwd, workspaceOwner.cwd, workspaceId);
@@ -4406,10 +4702,11 @@ function normalizeCwdKey(cwd: string): string {
 
 function buildOrchestratorWindowsByCwd(
   sessions: readonly WorkWaveSessionInput[],
+  sessionById: ReadonlyMap<string, WorkWaveSessionInput>,
 ): ReadonlyMap<string, readonly OrchestratorWindow[]> {
   const linkedOrchestratorIds = new Set<string>();
   for (const session of sessions) {
-    const parentId = nonEmpty(session.parentSessionId);
+    const parentId = resolveRootParentId(session, sessionById);
     if (parentId !== undefined) {
       linkedOrchestratorIds.add(parentId);
     }
@@ -4441,6 +4738,7 @@ function findParentOrchestratorWorkspaceId(
   session: WorkWaveSessionInput,
   windowsByCwd: ReadonlyMap<string, readonly OrchestratorWindow[]>,
   sortedOrchCwds: readonly string[],
+  sessionById: ReadonlyMap<string, WorkWaveSessionInput>,
 ): string | undefined {
   if (isOrchestratorAgent(session.agentType) && nonEmpty(session.parentSessionId) === undefined) {
     return undefined;
@@ -4455,7 +4753,10 @@ function findParentOrchestratorWorkspaceId(
       continue;
     }
     const windows = windowsByCwd.get(orchCwd);
-    if (windows !== undefined && windows.some((window) => windowMatchesWorker(window, session))) {
+    if (
+      windows !== undefined &&
+      windows.some((window) => windowMatchesWorker(window, session, sessionById))
+    ) {
       return orchCwd;
     }
   }
@@ -4482,25 +4783,53 @@ export function buildWorkspaceSummaries(
   const idleWindowMs = resolveIdleWindowMs(options);
   const maxWorkspaces = resolveMaxWorkspaces(options);
 
-  const filteredSessions = filterUnknown
-    ? sessions.filter(
-        (session) => !isUnknownWorkspace(session) && !isIdleEmptyShellSession(session),
-      )
-    : sessions;
+  let filteredSessions: readonly WorkWaveSessionInput[];
+  if (filterUnknown) {
+    const rawById = new Map<string, WorkWaveSessionInput>(
+      sessions.map((session) => [session.sessionId, session]),
+    );
+    const retainedAncestorIds = new Set<string>();
+    const keptFlags = sessions.map(
+      (session) => !isUnknownWorkspace(session) && !isIdleEmptyShellSession(session),
+    );
+    for (let index = 0; index < sessions.length; index += 1) {
+      if (!keptFlags[index]) {
+        continue;
+      }
+      const visited = new Set<string>([sessions[index]!.sessionId]);
+      let parentId = nonEmpty(sessions[index]!.parentSessionId);
+      while (parentId !== undefined && !visited.has(parentId)) {
+        visited.add(parentId);
+        const parent = rawById.get(parentId);
+        if (parent === undefined) {
+          break;
+        }
+        retainedAncestorIds.add(parent.sessionId);
+        parentId = nonEmpty(parent.parentSessionId);
+      }
+    }
+    filteredSessions = sessions.filter(
+      (session, index) => keptFlags[index] === true || retainedAncestorIds.has(session.sessionId),
+    );
+  } else {
+    filteredSessions = sessions;
+  }
   const enrichedSessions = filteredSessions.map((session) => {
     const multicaCtx = resolveSessionMulticaContext(session);
     return multicaCtx === undefined ? session : { ...session, multicaIssue: multicaCtx };
   });
-  const windowsByCwd = buildOrchestratorWindowsByCwd(enrichedSessions);
+  const sessionById = new Map<string, WorkWaveSessionInput>(
+    enrichedSessions.map((session) => [session.sessionId, session]),
+  );
+  const windowsByCwd = buildOrchestratorWindowsByCwd(enrichedSessions, sessionById);
   const sortedOrchCwds = [...windowsByCwd.keys()].sort(
     (left, right) => right.length - left.length || left.localeCompare(right),
   );
 
-  const grouped = new Map<string, WorkWaveSessionInput[]>();
-  for (const session of enrichedSessions) {
+  const workspaceIdBySessionId = new Map<string, string>();
+  const computeOwnWorkspaceId = (session: WorkWaveSessionInput): string => {
     const multicaCtx = session.multicaIssue;
     const pathInfo = parseMulticaWorkdirPath(session.cwd);
-    let workspaceId: string;
     if (multicaCtx !== undefined || pathInfo !== undefined) {
       const rootKey =
         nonEmpty(multicaCtx?.rootIdentifier) ??
@@ -4509,12 +4838,30 @@ export function buildWorkspaceSummaries(
         nonEmpty(multicaCtx?.issueId) ??
         pathInfo?.taskShortId ??
         session.sessionId;
-      workspaceId = `multica:${rootKey}`;
-    } else {
-      workspaceId =
-        findParentOrchestratorWorkspaceId(session, windowsByCwd, sortedOrchCwds) ??
-        normalizeWorkspaceId(session.cwd, session.sessionId);
+      return `multica:${rootKey}`;
     }
+    return (
+      findParentOrchestratorWorkspaceId(session, windowsByCwd, sortedOrchCwds, sessionById) ??
+      normalizeWorkspaceId(session.cwd, session.sessionId)
+    );
+  };
+  const workspaceIdOf = (session: WorkWaveSessionInput): string => {
+    const cached = workspaceIdBySessionId.get(session.sessionId);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const root = resolveRootAncestor(session, sessionById);
+    const resolved =
+      root.sessionId !== session.sessionId
+        ? workspaceIdOf(root)
+        : computeOwnWorkspaceId(session);
+    workspaceIdBySessionId.set(session.sessionId, resolved);
+    return resolved;
+  };
+
+  const grouped = new Map<string, WorkWaveSessionInput[]>();
+  for (const session of enrichedSessions) {
+    const workspaceId = workspaceIdOf(session);
     const bucket = grouped.get(workspaceId);
     if (bucket === undefined) {
       grouped.set(workspaceId, [session]);
@@ -4540,6 +4887,7 @@ export function buildWorkspaceSummaries(
         options?.checkpointInputByCwd,
         options?.pendingSteeringByCwd,
         enrichedSessions,
+        options?.checkpointInputByWaveId,
       ),
     );
   }
