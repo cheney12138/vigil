@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import Observation
 import SwiftUI
 
@@ -160,12 +161,19 @@ final class NotchPanelController {
 
     private var globalClickMonitor: Any?
     private var localClickMonitor: Any?
+    private var localTabKeyMonitor: Any?
     private var globalMouseMoveMonitor: Any?
     private var localMouseMoveMonitor: Any?
     private var hoverExpandTask: Task<Void, Never>?
     private var hoverCollapseTask: Task<Void, Never>?
     /// 手动收起或交互结束后若光标仍在刘海内，需等光标离开一次再允许悬停展开。
     private var suppressHoverExpandUntilExit = false
+    /// 展开态下鼠标是否位于灵动岛交互区内（常驻钉住时用于避免劫持背后编辑器的 Tab 键）。
+    private var isPointerInsideExpandedPanel = false
+    /// 展开态纯 `Tab` 键切项目热键管理器（仅展开且满足安全边界时临时注册，收起即注销）。
+    private var expandedTabHotKey: ExpandedTabHotKeyBridge?
+    private var windowKeyBecomeObserver: NSObjectProtocol?
+    private var windowKeyResignObserver: NSObjectProtocol?
     private var screenParametersObserver: NSObjectProtocol?
     private var workspaceObserver: NSObjectProtocol?
     private var screensDidWakeObserver: NSObjectProtocol?
@@ -277,8 +285,10 @@ final class NotchPanelController {
         startScreenObservation()
         startExpansionObservation()
         startHoverObservation()
+        installWindowKeyObservers()
         syncFullscreenPollerState()
         syncFullscreenVisibility()
+        syncTabSwitchHotKey()
         if !isHiddenForFullscreen {
             panel.orderFrontRegardless()
         }
@@ -288,6 +298,7 @@ final class NotchPanelController {
     func hide() {
         isVisible = false
         isHiddenForFullscreen = false
+        isPointerInsideExpandedPanel = false
         deferredRepositionTask?.cancel()
         deferredRepositionTask = nil
         collapseWindowTask?.cancel()
@@ -305,6 +316,8 @@ final class NotchPanelController {
         stopHoverObservation()
         stopExpansionObservation()
         stopScreenObservation()
+        removeWindowKeyObservers()
+        teardownTabSwitchHotKey()
         removeOutsideClickMonitors()
         panel.orderOut(nil)
     }
@@ -608,9 +621,12 @@ final class NotchPanelController {
         guard isWatchingExpansion else { return }
         withObservationTracking {
             _ = self.store.isExpanded
+            _ = self.store.isPinned
             _ = self.store.completionPeek != nil
             _ = self.store.pendingInteractions.isEmpty
             _ = self.store.isInlineInputActive
+            _ = self.store.workspaces.count
+            _ = self.store.sessions.count
         } onChange: { [weak self] in
             Task { @MainActor in
                 guard let self, self.isWatchingExpansion else { return }
@@ -624,6 +640,7 @@ final class NotchPanelController {
                     self.handlePresentationChange(from: previous, to: nextPresentation)
                 }
                 self.syncFullscreenVisibility()
+                self.syncTabSwitchHotKey()
                 self.observeExpansionChanges()
             }
         }
@@ -825,20 +842,25 @@ final class NotchPanelController {
             hoverExpandTask?.cancel()
             hoverExpandTask = nil
 
-            if shouldHoldExpanded() {
-                hoverCollapseTask?.cancel()
-                hoverCollapseTask = nil
-                return
-            }
-
             let hoverRect = NotchGeometry.expandedHoverRect(
                 for: metrics,
                 expandedHeight: store.desiredExpandedHeight,
                 cushion: Self.expandedHoverCushion,
                 horizontalOffset: horizontalAvoidanceOffset
             )
+            let insideExpanded = hoverRect.contains(mouseLocation)
+            if insideExpanded != isPointerInsideExpandedPanel {
+                isPointerInsideExpandedPanel = insideExpanded
+                syncTabSwitchHotKey()
+            }
 
-            if hoverRect.contains(mouseLocation) {
+            if shouldHoldExpanded() {
+                hoverCollapseTask?.cancel()
+                hoverCollapseTask = nil
+                return
+            }
+
+            if insideExpanded {
                 hoverCollapseTask?.cancel()
                 hoverCollapseTask = nil
                 return
@@ -1142,6 +1164,280 @@ final class NotchPanelController {
         syncFullscreenVisibility()
         if !isHiddenForFullscreen {
             panel.orderFrontRegardless()
+        }
+    }
+
+    // MARK: Expanded Tab Switch Shortcut (Pure `Tab` only)
+
+    /// 展开态纯 `Tab` 切项目快捷键的安全判定（纯函数，便于测试）：
+    /// - 仅在面板可见、展开、且可切项目 >= 2 时启用；
+    /// - 正在编辑输入框或本 App 其他窗口（如设置窗）获焦时严禁抢占；
+    /// - 开启「常驻钉住」时仅当鼠标位于展开的灵动岛区域内才启用，移开立刻释放给底层编辑器。
+    static func shouldEnableExpandedTabSwitchHotKey(
+        isVisible: Bool,
+        isHiddenForFullscreen: Bool,
+        isExpanded: Bool,
+        isPinned: Bool,
+        isPointerInsideExpandedPanel: Bool,
+        isInlineInputActive: Bool,
+        hasOtherKeyWindow: Bool,
+        isPanelEditingText: Bool,
+        switchableTabCount: Int
+    ) -> Bool {
+        guard isVisible,
+              !isHiddenForFullscreen,
+              isExpanded,
+              switchableTabCount >= 2,
+              !isInlineInputActive,
+              !hasOtherKeyWindow,
+              !isPanelEditingText else {
+            return false
+        }
+        if isPinned {
+            return isPointerInsideExpandedPanel
+        }
+        return true
+    }
+
+    private func installWindowKeyObservers() {
+        guard windowKeyBecomeObserver == nil else { return }
+        let nc = NotificationCenter.default
+        windowKeyBecomeObserver = nc.addObserver(
+            forName: NSWindow.didBecomeKeyNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.syncTabSwitchHotKey()
+            }
+        }
+        windowKeyResignObserver = nc.addObserver(
+            forName: NSWindow.didResignKeyNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.syncTabSwitchHotKey()
+            }
+        }
+    }
+
+    private func removeWindowKeyObservers() {
+        let nc = NotificationCenter.default
+        if let observer = windowKeyBecomeObserver {
+            nc.removeObserver(observer)
+            windowKeyBecomeObserver = nil
+        }
+        if let observer = windowKeyResignObserver {
+            nc.removeObserver(observer)
+            windowKeyResignObserver = nil
+        }
+    }
+
+    private func syncTabSwitchHotKey() {
+        if !store.isExpanded {
+            isPointerInsideExpandedPanel = false
+        } else if !isPointerInsideExpandedPanel {
+            let hoverRect = NotchGeometry.expandedHoverRect(
+                for: metrics,
+                expandedHeight: store.desiredExpandedHeight,
+                cushion: Self.expandedHoverCushion,
+                horizontalOffset: horizontalAvoidanceOffset
+            )
+            if hoverRect.contains(NSEvent.mouseLocation) {
+                isPointerInsideExpandedPanel = true
+            }
+        }
+
+        let keyWindow = NSApp.keyWindow
+        let hasOtherKeyWindow = (keyWindow != nil && keyWindow !== panel)
+        let isPanelEditingText = panel.isKeyWindow && (panel.firstResponder is NSTextView || panel.firstResponder is NSTextField)
+        let shouldEnable = Self.shouldEnableExpandedTabSwitchHotKey(
+            isVisible: isVisible,
+            isHiddenForFullscreen: isHiddenForFullscreen,
+            isExpanded: store.isExpanded,
+            isPinned: store.isPinned,
+            isPointerInsideExpandedPanel: isPointerInsideExpandedPanel,
+            isInlineInputActive: store.isInlineInputActive,
+            hasOtherKeyWindow: hasOtherKeyWindow,
+            isPanelEditingText: isPanelEditingText,
+            switchableTabCount: store.switchableHeaderTabCount
+        )
+
+        // 当本面板自身获得 key 焦点时走本地 monitor（实时感知 firstResponder 避免拦截输入框）；
+        // 当无焦点抢占态（常态看灵动岛）时走 Carbon 纯 Tab 热键，干净吞掉按键不穿透到底层编辑器。
+        let shouldRegisterCarbon = shouldEnable && !panel.isKeyWindow
+        if shouldRegisterCarbon {
+            if expandedTabHotKey == nil {
+                let bridge = ExpandedTabHotKeyBridge { [weak self] in
+                    self?.handleExpandedTabShortcut()
+                }
+                expandedTabHotKey = bridge
+            }
+            expandedTabHotKey?.register()
+        } else {
+            expandedTabHotKey?.unregister()
+        }
+
+        if shouldEnable && panel.isKeyWindow {
+            installLocalTabKeyMonitorIfNeeded()
+        } else {
+            removeLocalTabKeyMonitor()
+        }
+    }
+
+    private func handleExpandedTabShortcut() {
+        let keyWindow = NSApp.keyWindow
+        let hasOtherKeyWindow = (keyWindow != nil && keyWindow !== panel)
+        let isPanelEditingText = panel.isKeyWindow && (panel.firstResponder is NSTextView || panel.firstResponder is NSTextField)
+        guard Self.shouldEnableExpandedTabSwitchHotKey(
+            isVisible: isVisible,
+            isHiddenForFullscreen: isHiddenForFullscreen,
+            isExpanded: store.isExpanded,
+            isPinned: store.isPinned,
+            isPointerInsideExpandedPanel: isPointerInsideExpandedPanel,
+            isInlineInputActive: store.isInlineInputActive,
+            hasOtherKeyWindow: hasOtherKeyWindow,
+            isPanelEditingText: isPanelEditingText,
+            switchableTabCount: store.switchableHeaderTabCount
+        ) else {
+            return
+        }
+        _ = store.cycleWorkspaceTab()
+    }
+
+    private func installLocalTabKeyMonitorIfNeeded() {
+        guard localTabKeyMonitor == nil else { return }
+        localTabKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
+            guard let self else { return event }
+            var consumed = false
+            MainActor.assumeIsolated {
+                guard event.window === self.panel,
+                      event.keyCode == UInt16(kVK_Tab) else { return }
+                let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                guard flags.isEmpty else { return }
+                let isEditingText = self.panel.firstResponder is NSTextView || self.panel.firstResponder is NSTextField
+                guard !isEditingText, !self.store.isInlineInputActive else { return }
+                consumed = self.store.cycleWorkspaceTab()
+            }
+            return consumed ? nil : event
+        }
+    }
+
+    private func removeLocalTabKeyMonitor() {
+        if let localTabKeyMonitor {
+            NSEvent.removeMonitor(localTabKeyMonitor)
+            self.localTabKeyMonitor = nil
+        }
+    }
+
+    private func teardownTabSwitchHotKey() {
+        expandedTabHotKey?.unregister()
+        expandedTabHotKey = nil
+        removeLocalTabKeyMonitor()
+    }
+}
+
+/// 仅供展开态灵动岛临时占用的纯 `Tab` 键 Carbon 热键桥（修饰键 = 0，不碰 `⌘Tab`/`⌃Tab`/`⌥Tab`）。
+@MainActor
+private final class ExpandedTabHotKeyBridge {
+    private static let signature: OSType = 0x56475442 // "VGTB"
+    private static let hotKeyNumericID: UInt32 = 1
+
+    private final class CallbackBox: @unchecked Sendable {
+        weak var owner: ExpandedTabHotKeyBridge?
+    }
+
+    private let onTrigger: @MainActor () -> Void
+    private let box = CallbackBox()
+    private var hotKeyRef: EventHotKeyRef?
+    private var eventHandlerRef: EventHandlerRef?
+
+    init(onTrigger: @escaping @MainActor () -> Void) {
+        self.onTrigger = onTrigger
+        self.box.owner = self
+    }
+
+    func register() {
+        guard hotKeyRef == nil else { return }
+        installHandlerIfNeeded()
+        let hotKeyID = EventHotKeyID(signature: Self.signature, id: Self.hotKeyNumericID)
+        var ref: EventHotKeyRef?
+        let status = RegisterEventHotKey(
+            UInt32(kVK_Tab),
+            0,
+            hotKeyID,
+            GetApplicationEventTarget(),
+            0,
+            &ref
+        )
+        if status == noErr, let ref {
+            hotKeyRef = ref
+        }
+    }
+
+    func unregister() {
+        if let ref = hotKeyRef {
+            UnregisterEventHotKey(ref)
+            hotKeyRef = nil
+        }
+        if let handler = eventHandlerRef {
+            RemoveEventHandler(handler)
+            eventHandlerRef = nil
+        }
+    }
+
+    private func installHandlerIfNeeded() {
+        guard eventHandlerRef == nil else { return }
+        var eventSpec = EventTypeSpec(
+            eventClass: OSType(kEventClassKeyboard),
+            eventKind: UInt32(kEventHotKeyPressed)
+        )
+        let userData = Unmanaged.passUnretained(box).toOpaque()
+        var handler: EventHandlerRef?
+        let status = InstallEventHandler(
+            GetApplicationEventTarget(),
+            { _, event, userData in
+                guard let event, let userData else { return OSStatus(eventNotHandledErr) }
+                var hotKeyID = EventHotKeyID()
+                let err = GetEventParameter(
+                    event,
+                    EventParamName(kEventParamDirectObject),
+                    EventParamType(typeEventHotKeyID),
+                    nil,
+                    MemoryLayout<EventHotKeyID>.size,
+                    nil,
+                    &hotKeyID
+                )
+                guard err == noErr,
+                      hotKeyID.signature == ExpandedTabHotKeyBridge.signature,
+                      hotKeyID.id == ExpandedTabHotKeyBridge.hotKeyNumericID else {
+                    return OSStatus(eventNotHandledErr)
+                }
+                let callbackBox = Unmanaged<CallbackBox>.fromOpaque(userData).takeUnretainedValue()
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        callbackBox.owner?.onTrigger()
+                    }
+                }
+                return noErr
+            },
+            1,
+            &eventSpec,
+            userData,
+            &handler
+        )
+        if status == noErr {
+            eventHandlerRef = handler
+        }
+    }
+
+    deinit {
+        if let ref = hotKeyRef {
+            UnregisterEventHotKey(ref)
+        }
+        if let handler = eventHandlerRef {
+            RemoveEventHandler(handler)
         }
     }
 }

@@ -78,6 +78,9 @@ final class SettingsNavigationModel {
     var focusedSourceNonce: Int = 0
     var scrollTargetId: String?
     var scrollTargetNonce: Int = 0
+    var pendingPolicyRuleDraft: PolicyRulePrefillDraft?
+    var pendingInspectPolicyArtifact: ManagedArtifactItem?
+    var policyRuleHandoffNonce: Int = 0
 
     private(set) var backStack: [SettingsRoute] = []
     private(set) var forwardStack: [SettingsRoute] = []
@@ -166,6 +169,42 @@ final class SettingsNavigationModel {
         pushHistoryIfChanged(from: previous)
     }
 
+    func openPolicyRuleDraft(_ draft: PolicyRulePrefillDraft) {
+        let previous = currentRoute
+        selectedTab = .rulesAndAudit
+        rulesSubtab = .vigilPreGate
+        focusedPlaybookId = nil
+        focusedSourceId = nil
+        pendingPolicyRuleDraft = draft
+        pendingInspectPolicyArtifact = nil
+        policyRuleHandoffNonce &+= 1
+        pushHistoryIfChanged(from: previous)
+        requestScroll(to: "vigil-add-rule-form")
+    }
+
+    func inspectPolicyGuardArtifact(_ item: ManagedArtifactItem) {
+        let previous = currentRoute
+        selectedTab = .rulesAndAudit
+        rulesSubtab = .vigilPreGate
+        focusedPlaybookId = nil
+        focusedSourceId = nil
+        pendingPolicyRuleDraft = nil
+        pendingInspectPolicyArtifact = item
+        policyRuleHandoffNonce &+= 1
+        pushHistoryIfChanged(from: previous)
+        requestScroll(to: "user-rules-section")
+    }
+
+    func consumePendingPolicyRuleDraft() -> PolicyRulePrefillDraft? {
+        defer { pendingPolicyRuleDraft = nil }
+        return pendingPolicyRuleDraft
+    }
+
+    func consumePendingInspectPolicyArtifact() -> ManagedArtifactItem? {
+        defer { pendingInspectPolicyArtifact = nil }
+        return pendingInspectPolicyArtifact
+    }
+
     func focusPlaybook(_ playbookId: String?) {
         let previous = currentRoute
         selectedTab = .assets
@@ -239,6 +278,8 @@ final class SettingsNavigationModel {
         rulesSubtab = route.rulesSubtab
         focusedPlaybookId = nil
         focusedSourceId = nil
+        pendingPolicyRuleDraft = nil
+        pendingInspectPolicyArtifact = nil
     }
 
     func applyTourRoute(_ route: SettingsRoute, scrollTo targetId: String? = "settingsTopAnchor") {
@@ -558,6 +599,7 @@ struct SettingsView: View {
                 AboutSettingsTab(
                     store: store,
                     accessibilityMonitor: accessibilityMonitor,
+                    navigation: navigation,
                     onStartTour: {
                         tourController.start(navigation: navigation, resetCompletion: true)
                     }
@@ -2732,6 +2774,7 @@ private struct DataSourcesSettingsTab: View {
 private struct AboutSettingsTab: View {
     let store: PulseStore
     let accessibilityMonitor: AccessibilityTrustMonitor
+    let navigation: SettingsNavigationModel
     let onStartTour: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -2945,8 +2988,17 @@ private struct AboutSettingsTab: View {
         }
 
         if showManagedArtifacts {
-            ManagedArtifactsView(store: store, showPageHeader: false)
-                .padding(.top, 16)
+            ManagedArtifactsView(
+                store: store,
+                showPageHeader: false,
+                onUpgradeToL3: { draft in
+                    navigation.openPolicyRuleDraft(draft)
+                },
+                onNarrowPolicyGuard: { item in
+                    navigation.inspectPolicyGuardArtifact(item)
+                }
+            )
+            .padding(.top, 16)
         }
     }
 

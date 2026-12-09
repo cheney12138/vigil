@@ -4,6 +4,18 @@ import {
   SmartFlowBackgroundSyncer,
   type SmartFlowSyncSummary,
 } from '../src/app/daemon/smartflow-syncer.js';
+import { LiveDaemon } from '../src/app/live-daemon.js';
+import { SessionEngine } from '../src/domain/index.js';
+import type {
+  IpcServerHandlers,
+  IpcServerMessage,
+  IpcServerPort,
+  L2DiagnosisRequest,
+  LiveFactsBatch,
+  LiveIngestionPort,
+  SemanticAnnotation,
+  SemanticDiagnoserPort,
+} from '../src/ports/index.js';
 
 describe('SmartFlowBackgroundSyncer', () => {
   it('runs mine --json and calls onSynced when sync reports new files or invocations', async () => {
@@ -134,5 +146,157 @@ describe('SmartFlowBackgroundSyncer', () => {
     expect(callCount).toBe(2);
     expect(onError).toHaveBeenCalledTimes(1);
     expect(onError).toHaveBeenCalledWith('sqlite busy');
+  });
+
+  it('scheduleSettledSync coalesces bursts, enforces minCooldownMs after completion, ignores in-flight/stopped, and does not run concurrently', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-08T00:00:00.000Z'));
+      let calls = 0;
+      let resolveInFlight: ((value: string) => void) | undefined;
+
+      const syncer = new SmartFlowBackgroundSyncer({
+        minCooldownMs: 300_000,
+        runner: async (args) => {
+          if (args[0] === 'sync') {
+            calls += 1;
+            if (calls === 2) {
+              return await new Promise<string>((resolve) => {
+                resolveInFlight = resolve;
+              });
+            }
+          }
+          return JSON.stringify({
+            totals: { syncedFiles: 0, newTurns: 0, newInvocations: 0 },
+            byAgent: [],
+          });
+        },
+      });
+
+      // 1) 首次触发：无历史完成时间，按 delayMs 防抖合并多次调用
+      syncer.scheduleSettledSync(60_000);
+      syncer.scheduleSettledSync(1_000);
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(calls).toBe(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(calls).toBe(1);
+
+      // 2) 刚刚完成同步，立刻再次触发：应按剩余冷却时间 (300_000ms) 节流
+      await vi.advanceTimersByTimeAsync(10_000);
+      syncer.scheduleSettledSync(60_000);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(calls).toBe(1);
+      await vi.advanceTimersByTimeAsync(229_999);
+      expect(calls).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(calls).toBe(2);
+
+      // 3) inFlightPromise 进行中时调用 scheduleSettledSync，不重复排队也不并发
+      syncer.scheduleSettledSync(1_000);
+      resolveInFlight!(
+        JSON.stringify({
+          totals: { syncedFiles: 0, newTurns: 0, newInvocations: 0 },
+          byAgent: [],
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(500_000);
+      expect(calls).toBe(2);
+
+      // 4) 冷却期已过，再次触发按 delayMs 正常调度
+      syncer.scheduleSettledSync(1_000);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(calls).toBe(3);
+
+      // 5) stop() 后不再调度
+      syncer.stop();
+      syncer.scheduleSettledSync(0);
+      await vi.advanceTimersByTimeAsync(400_000);
+      expect(calls).toBe(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('LiveDaemon onSessionSettled fires once per real busy->idle transition and isolates callback errors', async () => {
+    class StubIngestion implements LiveIngestionPort {
+      onBatch: ((batch: LiveFactsBatch) => void) | undefined;
+      async start(onBatch: (batch: LiveFactsBatch) => void): Promise<void> {
+        this.onBatch = onBatch;
+      }
+      async stop(): Promise<void> {
+        this.onBatch = undefined;
+      }
+    }
+    class StubIpc implements IpcServerPort {
+      readonly socketPath = '/tmp/stub-settled.sock';
+      async start(_handlers: IpcServerHandlers): Promise<void> {}
+      broadcast(_message: IpcServerMessage): void {}
+      async stop(): Promise<void> {}
+    }
+    class StubDiagnoser implements SemanticDiagnoserPort {
+      readonly name = 'stub';
+      async diagnose(request: L2DiagnosisRequest): Promise<SemanticAnnotation> {
+        return {
+          id: `stub:${request.sessionId}`,
+          targetEpisodeId: request.episode.id,
+          verdict: 'uncertain',
+          confidence: 'low',
+          citedFactIds: [],
+          verificationStatus: 'degraded_offline',
+          oneLineSummary: 'noop',
+          createdAt: 1,
+        };
+      }
+    }
+
+    const settledKeys: string[] = [];
+    const logs: string[] = [];
+    const ingestion = new StubIngestion();
+    const daemon = new LiveDaemon({
+      ingestion,
+      ipc: new StubIpc(),
+      diagnoser: new StubDiagnoser(),
+      createEngine: () => new SessionEngine(),
+      onSessionSettled: (sessionKey) => {
+        settledKeys.push(sessionKey);
+        throw new Error('syncer boom');
+      },
+      onLog: (msg) => logs.push(msg),
+    });
+    await daemon.start();
+
+    try {
+      // 1) busy -> idle transition triggers callback once with sessionKey and catches errors
+      daemon.handleBeacon({
+        kind: 'user_prompt_submit',
+        agentType: 'claude-code',
+        sessionId: 'sess-settle-1',
+        sessionPath: '/tmp/sess-settle-1.jsonl',
+        cwd: '/repo',
+        ts: 1_000,
+      });
+      daemon.handleBeacon({
+        kind: 'agent_settled',
+        agentType: 'claude-code',
+        sessionId: 'sess-settle-1',
+        sessionPath: '/tmp/sess-settle-1.jsonl',
+        cwd: '/repo',
+        ts: 2_000,
+      });
+      // 2) Duplicate agent_settled while already idle should not re-trigger
+      daemon.handleBeacon({
+        kind: 'agent_settled',
+        agentType: 'claude-code',
+        sessionId: 'sess-settle-1',
+        sessionPath: '/tmp/sess-settle-1.jsonl',
+        cwd: '/repo',
+        ts: 3_000,
+      });
+
+      expect(settledKeys).toEqual(['sess:sess-settle-1:0']);
+      expect(logs.some((line) => line.includes('onSessionSettled failed: syncer boom'))).toBe(true);
+    } finally {
+      await daemon.stop();
+    }
   });
 });

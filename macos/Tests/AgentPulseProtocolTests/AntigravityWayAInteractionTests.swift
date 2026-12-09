@@ -782,4 +782,77 @@ final class AntigravityWayAInteractionTests: XCTestCase {
         store.respondToInteraction(InteractionResponse(requestId: "req-codex-way-a", action: .deny))
         XCTAssertTrue(store.pendingInteractions.isEmpty)
     }
+
+    func testUnsafeFlaggedAdvisorySubtitleIsFilteredAndRealCommandExtracted() async throws {
+        // 1) normalizeCodePreview 过滤掉 AGY 风险副标题，不与命令拼成一行
+        let cleaned = AntigravityAXApprovalBridge.normalizeCodePreview([
+            "This action has been flagged as potentially unsafe.",
+            "rm", " -rf ", "/var/folders/db/C/com.apple.dock.iconcache",
+        ])
+        XCTAssertEqual(cleaned, "rm -rf /var/folders/db/C/com.apple.dock.iconcache")
+
+        // 2) 当 codePreview 仅抓到副标题时，回落到 session activeTool.detail 或选项中的长单引号命令
+        let store = makeStore()
+        store.autoRetryEnabled = false
+        let bridge = AntigravityAXApprovalBridge(store: store)
+        bridge.skipLiveAXTreeScanForTesting = true
+        bridge.mockAccessibilityTrustedForTesting = true
+        bridge.backgroundSynthesisDwellSeconds = 0
+        bridge.mockAntigravityFrontmostForTesting = false
+        bridge.mockScanObservationForTesting = (mountedConversationIds: ["agy-unsafe-1"], isTurboModeDetected: false)
+        let longCmd = "rm -rf /var/folders/db/gsfg658n5j959075my3bdwjw0000gn/C/com.apple.dock.iconcache /tmp/test.png"
+        bridge.mockApprovalCardsForTesting = [
+            .init(
+                headline: "Allow clear macOS user icon cache and temp files?",
+                codePreview: "This action has been flagged as potentially unsafe.",
+                radioTitles: [
+                    "1 Yes, allow this time",
+                    "2 Yes, and always allow '\(longCmd)'",
+                    "4 No (tell the agent what to do instead)",
+                ],
+                webAreaURLs: ["antigravity://workspace/c/agy-unsafe-1"]
+            )
+        ]
+
+        let session = try makeAntigravityWaitingSession(
+            sessionId: "agy-unsafe-1",
+            toolName: "run_command",
+            detail: longCmd
+        )
+        store.applySnapshot(sessions: [session], workspaces: [])
+        await bridge.performSingleScanForTesting()
+
+        let card = try XCTUnwrap(store.pendingInteractions.first(where: { $0.sessionId == "agy-unsafe-1" }))
+        XCTAssertEqual(card.command, longCmd, "灵动岛审批卡应展示真实 rm -rf 命令，绝不把警示副标题当命令")
+
+        // 3) 即使没有 matchedSession.detail，也能从选项长单引号中兜底抽出完整命令
+        let store2 = makeStore()
+        store2.autoRetryEnabled = false
+        let bridge2 = AntigravityAXApprovalBridge(store: store2)
+        bridge2.skipLiveAXTreeScanForTesting = true
+        bridge2.mockAccessibilityTrustedForTesting = true
+        bridge2.mockAntigravityFrontmostForTesting = false
+        bridge2.mockScanObservationForTesting = (mountedConversationIds: ["agy-unsafe-2"], isTurboModeDetected: false)
+        bridge2.mockApprovalCardsForTesting = [
+            .init(
+                headline: "Allow clear macOS user icon cache and temp files?",
+                codePreview: "This action has been flagged as potentially unsafe.",
+                radioTitles: [
+                    "1 Yes, allow this time",
+                    "2 Yes, and always allow '\(longCmd)'",
+                    "4 No",
+                ],
+                webAreaURLs: ["antigravity://workspace/c/agy-unsafe-2"]
+            )
+        ]
+        let sessionNoDetail = try makeAntigravityWaitingSession(
+            sessionId: "agy-unsafe-2",
+            toolName: "run_command",
+            detail: ""
+        )
+        store2.applySnapshot(sessions: [sessionNoDetail], workspaces: [])
+        await bridge2.performSingleScanForTesting()
+        let card2 = try XCTUnwrap(store2.pendingInteractions.first(where: { $0.sessionId == "agy-unsafe-2" }))
+        XCTAssertEqual(card2.command, longCmd, "无 activeTool.detail 时应从 always allow 单引号长命令兜底")
+    }
 }

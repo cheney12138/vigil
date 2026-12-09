@@ -457,6 +457,9 @@ struct WaveCodeChangesSection: View {
     var silentRisk: SilentRiskReport? = nil
     var isVerifiedDelivery: Bool = true
     var isSandboxBlocked: Bool = false
+    var canRollbackFiles: Bool = false
+    var isCheckpointBusy: Bool = false
+    var onRollbackFile: ((String) -> Void)? = nil
     var onOpenFile: ((URL) -> Void)? = nil
     var onFileOpened: ((String, String) -> Void)? = nil
 
@@ -464,6 +467,7 @@ struct WaveCodeChangesSection: View {
     @State private var diffCache: [String: FileDiffPreview] = [:]
     @State private var loadingDiffPath: String? = nil
     @State private var hoveredPath: String? = nil
+    @State private var confirmingRollbackPath: String? = nil
     @State private var unverifiedBucketExpanded: Bool = false
     @State private var routineBucketExpanded: Bool = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -520,6 +524,39 @@ struct WaveCodeChangesSection: View {
             && sourceChanges.count > Self.focusCodeChangePreview
     }
 
+    /// 判断路径是否属于临时目录或空路径（此类文件不提供单文件回退）。
+    static func isTemporaryPath(_ path: String) -> Bool {
+        let lowered = path.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lowered.isEmpty else { return true }
+        return lowered.hasPrefix("/tmp")
+            || lowered.contains("/tmp/")
+            || lowered.hasPrefix("/private/tmp")
+    }
+
+    /// 判断单个改动文件是否满足展示单文件回退入口的资格。
+    static func isFileRollbackEligible(
+        path: String,
+        canRollbackFiles: Bool,
+        hasRollbackHandler: Bool
+    ) -> Bool {
+        guard canRollbackFiles, hasRollbackHandler else { return false }
+        return !isTemporaryPath(path)
+    }
+
+    /// 判断当前是否允许实际触发单文件回退（在资格满足基础上排除忙碌态）。
+    static func canTriggerFileRollback(
+        path: String,
+        canRollbackFiles: Bool,
+        isCheckpointBusy: Bool,
+        hasRollbackHandler: Bool
+    ) -> Bool {
+        !isCheckpointBusy && isFileRollbackEligible(
+            path: path,
+            canRollbackFiles: canRollbackFiles,
+            hasRollbackHandler: hasRollbackHandler
+        )
+    }
+
     private func runAnimatedChange(_ updates: () -> Void) {
         if reduceMotion {
             updates()
@@ -542,7 +579,12 @@ struct WaveCodeChangesSection: View {
             VStack(alignment: .leading, spacing: 3) {
                 Button {
                     runAnimatedChange {
-                        overrideExpanded = !isExpanded
+                        let nextExpanded = !isExpanded
+                        overrideExpanded = nextExpanded
+                        if !nextExpanded {
+                            setActiveDiffPath(nil)
+                            confirmingRollbackPath = nil
+                        }
                     }
                 } label: {
                     HStack(alignment: .center, spacing: 5) {
@@ -581,12 +623,7 @@ struct WaveCodeChangesSection: View {
                             focusReviewBucketsView(partitioned)
                         } else {
                             ForEach(visibleCodeChanges) { change in
-                                VStack(alignment: .leading, spacing: 3) {
-                                    codeChangeRow(change)
-                                    if canInspectDiff && activeDiffPath == change.path {
-                                        inlineDiffPanel(for: change)
-                                    }
-                                }
+                                codeChangeEntry(change)
                             }
                             if canExpandRemainingChanges {
                                 expandRemainingChangesButton(sourceChanges.count - Self.focusCodeChangePreview)
@@ -602,6 +639,16 @@ struct WaveCodeChangesSection: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.top, 4)
+            .onChange(of: canRollbackFiles) { _, canRollback in
+                if !canRollback {
+                    confirmingRollbackPath = nil
+                }
+            }
+            .onChange(of: sourceChanges.map(\.path)) { _, paths in
+                if let target = confirmingRollbackPath, !paths.contains(target) {
+                    confirmingRollbackPath = nil
+                }
+            }
             .task(id: activeDiffPath) {
                 guard let targetPath = activeDiffPath,
                       canInspectDiff,
@@ -729,12 +776,7 @@ struct WaveCodeChangesSection: View {
 
                 ForEach(visibleFocusFiles) { change in
                     let fileFindings = findings(for: change, in: partitioned)
-                    VStack(alignment: .leading, spacing: 3) {
-                        codeChangeRow(change, findings: fileFindings)
-                        if canInspectDiff && activeDiffPath == change.path {
-                            inlineDiffPanel(for: change, findings: fileFindings)
-                        }
-                    }
+                    codeChangeEntry(change, findings: fileFindings)
                 }
 
                 if partitioned.focusFiles.count > Self.maxCodeChangeRows {
@@ -770,12 +812,7 @@ struct WaveCodeChangesSection: View {
                         let visibleUnverifiedFiles = Array(partitioned.unverifiedFiles.prefix(Self.maxCodeChangeRows))
                         ForEach(visibleUnverifiedFiles) { change in
                             let fileFindings = findings(for: change, in: partitioned)
-                            VStack(alignment: .leading, spacing: 3) {
-                                codeChangeRow(change, findings: fileFindings, showRiskTags: false)
-                                if canInspectDiff && activeDiffPath == change.path {
-                                    inlineDiffPanel(for: change, findings: fileFindings)
-                                }
-                            }
+                            codeChangeEntry(change, findings: fileFindings, showRiskTags: false)
                         }
                         if partitioned.unverifiedFiles.count > Self.maxCodeChangeRows {
                             Text("另有 \(partitioned.unverifiedFiles.count - Self.maxCodeChangeRows) 个待验证文件未展开")
@@ -801,12 +838,7 @@ struct WaveCodeChangesSection: View {
 
                 ForEach(visibleUnverifiedFiles) { change in
                     let fileFindings = findings(for: change, in: partitioned)
-                    VStack(alignment: .leading, spacing: 3) {
-                        codeChangeRow(change, findings: fileFindings, showRiskTags: false)
-                        if canInspectDiff && activeDiffPath == change.path {
-                            inlineDiffPanel(for: change, findings: fileFindings)
-                        }
-                    }
+                    codeChangeEntry(change, findings: fileFindings, showRiskTags: false)
                 }
 
                 if partitioned.unverifiedFiles.count > Self.maxCodeChangeRows {
@@ -844,12 +876,7 @@ struct WaveCodeChangesSection: View {
                 if routineBucketExpanded {
                     let visibleRoutineFiles = Array(partitioned.routineFiles.prefix(Self.maxCodeChangeRows))
                     ForEach(visibleRoutineFiles) { change in
-                        VStack(alignment: .leading, spacing: 3) {
-                            codeChangeRow(change)
-                            if canInspectDiff && activeDiffPath == change.path {
-                                inlineDiffPanel(for: change)
-                            }
-                        }
+                        codeChangeEntry(change)
                     }
                     if partitioned.routineFiles.count > Self.maxCodeChangeRows {
                         Text("另有 \(partitioned.routineFiles.count - Self.maxCodeChangeRows) 个常规文件未展开")
@@ -902,6 +929,28 @@ struct WaveCodeChangesSection: View {
         }.joined(separator: "\n")
     }
 
+    @ViewBuilder
+    private func codeChangeEntry(
+        _ change: FileChangeSummary,
+        findings: [SilentRiskFinding] = [],
+        showRiskTags: Bool = true
+    ) -> some View {
+        let canConfirmRollback = Self.isFileRollbackEligible(
+            path: change.path,
+            canRollbackFiles: canRollbackFiles,
+            hasRollbackHandler: onRollbackFile != nil
+        )
+        VStack(alignment: .leading, spacing: 3) {
+            codeChangeRow(change, findings: findings, showRiskTags: showRiskTags)
+            if canConfirmRollback && confirmingRollbackPath == change.path {
+                inlineRollbackConfirmStrip(for: change)
+            }
+            if canInspectDiff && activeDiffPath == change.path {
+                inlineDiffPanel(for: change, findings: findings)
+            }
+        }
+    }
+
     private func codeChangeRow(
         _ change: FileChangeSummary,
         findings: [SilentRiskFinding] = [],
@@ -911,6 +960,13 @@ struct WaveCodeChangesSection: View {
         let safeURL = existingFileURL(for: change.path)
         let isHovered = hoveredPath == change.path
         let showOpenButton = safeURL != nil && (isHovered || isRowExpanded)
+        let isRollbackEligible = Self.isFileRollbackEligible(
+            path: change.path,
+            canRollbackFiles: canRollbackFiles,
+            hasRollbackHandler: onRollbackFile != nil
+        )
+        let isConfirmingThisFile = isRollbackEligible && confirmingRollbackPath == change.path
+        let showRollbackButton = isRollbackEligible && (isHovered || isConfirmingThisFile)
         let riskTags = showRiskTags ? compactRiskTags(for: findings) : []
 
         return HStack(alignment: .center, spacing: 5) {
@@ -975,6 +1031,42 @@ struct WaveCodeChangesSection: View {
             .buttonStyle(.plain)
             .help(findings.isEmpty ? change.path : riskHelpText(for: findings))
 
+            if isRollbackEligible {
+                Button {
+                    runAnimatedChange {
+                        if confirmingRollbackPath == change.path {
+                            confirmingRollbackPath = nil
+                        } else {
+                            confirmingRollbackPath = change.path
+                        }
+                    }
+                } label: {
+                    Group {
+                        if isCheckpointBusy && isConfirmingThisFile {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .scaleEffect(0.55)
+                        } else {
+                            Image(systemName: "arrow.uturn.backward")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(isConfirmingThisFile ? PulsePalette.amber : (isHovered ? PulsePalette.amber : PulsePalette.secondaryText))
+                        }
+                    }
+                    .frame(width: 20, height: 20)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(isConfirmingThisFile ? PulsePalette.amber.opacity(0.16) : Color.clear)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(isCheckpointBusy)
+                .opacity(showRollbackButton ? 0.92 : 0.0)
+                .allowsHitTesting(showRollbackButton && !isCheckpointBusy)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: showRollbackButton)
+                .help("仅撤回此文件改动")
+            }
+
             if let url = safeURL {
                 Button {
                     openFile(url)
@@ -1007,6 +1099,97 @@ struct WaveCodeChangesSection: View {
                 hoveredPath = nil
             }
         }
+    }
+
+    private func inlineRollbackConfirmStrip(for change: FileChangeSummary) -> some View {
+        let baseName = fileName(change.path.trimmingCharacters(in: .whitespacesAndNewlines))
+
+        return HStack(alignment: .center, spacing: 6) {
+            if isCheckpointBusy {
+                ProgressView()
+                    .controlSize(.mini)
+                    .scaleEffect(0.6)
+                    .frame(width: 11, height: 11)
+            } else {
+                Image(systemName: "arrow.uturn.backward.circle.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(PulsePalette.amber)
+            }
+
+            Text("撤回 \(baseName)？不影响其他文件")
+                .font(NotchTypography.rowSecondary)
+                .foregroundStyle(Color.white.opacity(0.9))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button {
+                runAnimatedChange {
+                    confirmingRollbackPath = nil
+                }
+            } label: {
+                Text("取消")
+                    .font(NotchTypography.rowSecondary)
+                    .foregroundStyle(PulsePalette.secondaryText)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(Color.white.opacity(0.055))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .stroke(PulsePalette.hairline, lineWidth: 1)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    .fixedSize()
+            }
+            .buttonStyle(.plain)
+            .disabled(isCheckpointBusy)
+
+            Button {
+                confirmingRollbackPath = nil
+                onRollbackFile?(change.path)
+            } label: {
+                HStack(spacing: 3) {
+                    if isCheckpointBusy {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.55)
+                            .frame(width: 9, height: 9)
+                    }
+                    Text("确认撤回")
+                        .font(NotchTypography.rowSecondaryStrong)
+                        .lineLimit(1)
+                }
+                .foregroundStyle(PulsePalette.amber)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(PulsePalette.amber.opacity(0.16))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .stroke(PulsePalette.amber.opacity(0.38), lineWidth: 1)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                .fixedSize()
+            }
+            .buttonStyle(.plain)
+            .disabled(isCheckpointBusy)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(Color.black.opacity(0.32))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .stroke(PulsePalette.amber.opacity(0.32), lineWidth: 1)
+        )
     }
 
     @ViewBuilder

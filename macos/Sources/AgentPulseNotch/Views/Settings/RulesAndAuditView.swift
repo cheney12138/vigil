@@ -74,6 +74,764 @@ enum ApprovalAuditOutcomeFilter: String, CaseIterable, Hashable, Sendable {
     }
 }
 
+struct PolicyRulePrefillDraft: Equatable, Sendable {
+    let pattern: String
+    let action: String
+    let reason: String
+    let scope: PolicyRuleScope
+    let workspaceCwd: String?
+    let ruleIdHint: String?
+    let sampleCommand: String?
+
+    init(
+        pattern: String,
+        action: String = "confirm",
+        reason: String,
+        scope: PolicyRuleScope = .global,
+        workspaceCwd: String? = nil,
+        ruleIdHint: String? = nil,
+        sampleCommand: String? = nil
+    ) {
+        self.pattern = pattern
+        self.action = action
+        self.reason = reason
+        self.scope = scope
+        self.workspaceCwd = workspaceCwd
+        self.ruleIdHint = ruleIdHint
+        self.sampleCommand = sampleCommand
+    }
+}
+
+enum PolicyRulePrefillBuilder {
+    private static let genericShellTools: Set<String> = [
+        "bash", "sh", "zsh", "fish", "shell",
+        "run_command", "exec_command", "execute_command",
+        "terminal", "command", "cmd",
+    ]
+
+    private static let fileOperationTools: Set<String> = [
+        "write_file", "edit_file", "read_file", "delete_file",
+        "multi_edit", "apply_patch", "replace_file_content",
+        "write", "edit", "read", "delete",
+    ]
+
+    private static let subcommandTools: Set<String> = [
+        "git", "npm", "pnpm", "yarn", "npx", "bun", "cargo", "go",
+        "docker", "kubectl", "helm", "terraform", "gh", "glab",
+        "mcak", "brew", "launchctl", "systemctl", "pip", "pip3",
+        "uv", "poetry", "aws", "gcloud", "az", "vercel", "netlify",
+        "firebase", "supabase", "swift",
+    ]
+
+    private static let valueTakingFlags: Set<String> = [
+        "-C", "-c", "-n", "--namespace", "--context", "--kubeconfig",
+        "-f", "--file", "-m", "--message", "-t", "--tag", "-o", "--output",
+    ]
+
+    private static let highSignalFlags: Set<String> = [
+        "--force", "--force-with-lease", "-f", "--hard",
+        "--prod", "--production", "--no-verify", "--delete",
+        "-D", "--purge", "--privileged", "--allow-root",
+    ]
+
+    private static let knownCommandsForProse: [String] = [
+        "git", "rm", "mcak", "npm", "pnpm", "yarn", "npx",
+        "kubectl", "terraform", "docker", "gh", "glab",
+        "vercel", "curl", "sudo", "chmod", "chown", "swift", "vitest",
+    ]
+
+    static func fromAuditRecord(_ record: ApprovalAuditRecord) -> PolicyRulePrefillDraft? {
+        let trimmedCommand = nonEmpty(record.command)
+        let trimmedMatched = nonEmpty(record.matchedPattern)
+        let trimmedHeadline = nonEmpty(record.headline)
+        let trimmedTool = nonEmpty(record.toolName)
+
+        let action = defaultAction(for: record)
+        let normalizedCwd = nonEmpty(record.cwd).flatMap { raw -> String? in
+            let expanded = (raw as NSString).expandingTildeInPath
+            let standardized = URL(fileURLWithPath: expanded).standardizedFileURL.path
+            return standardized.isEmpty ? nil : standardized
+        }
+
+        let pattern: String?
+        let sampleCommand: String?
+
+        if let cmd = trimmedCommand {
+            let singleLine = collapsedWhitespace(cmd)
+            sampleCommand = singleLine
+            if looksLikeFilePath(singleLine, toolName: trimmedTool) {
+                pattern = filePathPattern(from: singleLine) ?? toolFallbackPattern(trimmedTool)
+            } else {
+                pattern = shellCommandPattern(from: singleLine)
+            }
+        } else if let matched = trimmedMatched, isValidRegex(matched) {
+            pattern = matched
+            sampleCommand = nil
+        } else if let headline = trimmedHeadline {
+            if let extractedBacktick = firstBacktickCodeSpan(in: headline) {
+                sampleCommand = extractedBacktick
+                if looksLikeFilePath(extractedBacktick, toolName: trimmedTool) {
+                    pattern = filePathPattern(from: extractedBacktick)
+                } else {
+                    pattern = shellCommandPattern(from: extractedBacktick)
+                }
+            } else if let inlinePattern = inlineCommandPattern(in: headline) {
+                pattern = inlinePattern
+                sampleCommand = nil
+            } else if let toolPattern = toolFallbackPattern(trimmedTool) {
+                pattern = toolPattern
+                sampleCommand = nil
+            } else {
+                pattern = safePhrasePattern(from: headline)
+                sampleCommand = nil
+            }
+        } else if let toolPattern = toolFallbackPattern(trimmedTool) {
+            pattern = toolPattern
+            sampleCommand = nil
+        } else {
+            pattern = nil
+            sampleCommand = nil
+        }
+
+        guard let resolvedPattern = nonEmpty(pattern), isValidRegex(resolvedPattern) else {
+            return nil
+        }
+
+        let summarySubject = conciseSubject(
+            command: trimmedCommand,
+            headline: trimmedHeadline,
+            toolName: trimmedTool
+        )
+        let reason: String
+        if let existingReason = nonEmpty(record.reason), existingReason.count >= 4 {
+            reason = existingReason
+        } else if action == "deny" {
+            reason = "来自审计记录：禁止高危操作「\(summarySubject)」"
+        } else {
+            reason = "来自审计记录：执行「\(summarySubject)」前需人工确认"
+        }
+
+        return PolicyRulePrefillDraft(
+            pattern: resolvedPattern,
+            action: action,
+            reason: reason,
+            scope: .global,
+            workspaceCwd: normalizedCwd,
+            ruleIdHint: nonEmpty(record.ruleId),
+            sampleCommand: sampleCommand
+        )
+    }
+
+    static func fromManagedArtifact(_ item: ManagedArtifactItem) -> PolicyRulePrefillDraft? {
+        let title = nonEmpty(item.title)
+        let desc = nonEmpty(item.description)
+        let preview = nonEmpty(item.preview)
+        guard title != nil || desc != nil || preview != nil else {
+            return nil
+        }
+
+        let normalizedCwd = nonEmpty(item.projectCwd).flatMap { raw -> String? in
+            let expanded = (raw as NSString).expandingTildeInPath
+            let standardized = URL(fileURLWithPath: expanded).standardizedFileURL.path
+            return standardized.isEmpty ? nil : standardized
+        }
+        let scope: PolicyRuleScope = (item.scope == .project && normalizedCwd != nil) ? .privateProject : .global
+
+        if item.category == .policyGuard,
+           let preview,
+           let jsonDraft = extractFirstRuleFromPolicyJsonPreview(
+               preview,
+               fallbackTitle: title,
+               scope: scope,
+               workspaceCwd: normalizedCwd,
+               ruleIdHint: item.id
+           ) {
+            return jsonDraft
+        }
+
+        let searchSources = [title, desc, preview].compactMap { $0 }
+        var extractedPattern: String?
+        var sampleCommand: String?
+
+        for source in searchSources {
+            if let codeSpan = firstCommandOrFlagCodeSpan(in: source) {
+                sampleCommand = codeSpan
+                extractedPattern = shellCommandPattern(from: codeSpan)
+                if extractedPattern != nil { break }
+            }
+        }
+
+        if extractedPattern == nil {
+            for source in searchSources {
+                if let inline = inlineCommandPattern(in: source) {
+                    extractedPattern = inline
+                    break
+                }
+            }
+        }
+
+        if extractedPattern == nil {
+            let combined = searchSources.joined(separator: " ")
+            extractedPattern = semanticFallbackPattern(for: combined)
+        }
+
+        guard let finalPattern = nonEmpty(extractedPattern), isValidRegex(finalPattern) else {
+            return nil
+        }
+
+        let combinedLower = searchSources.joined(separator: " ").lowercased()
+        let isStrongProhibition = combinedLower.contains("禁止")
+            || combinedLower.contains("严禁")
+            || combinedLower.contains("绝不")
+            || combinedLower.contains("deny")
+            || combinedLower.contains("block")
+        let action = (isStrongProhibition && item.effectiveness?.status == .violated) ? "deny" : "confirm"
+
+        let displayTitle = title ?? desc ?? item.id
+        let originLabel: String = switch item.category {
+        case .handbookRule: "规范手册"
+        case .handbookSkill: "脚本工具流"
+        case .efficiencyFence: "效率策略"
+        case .policyGuard: "硬门禁策略"
+        default: "托管规则"
+        }
+        let reason = "升级自\(originLabel)「\(displayTitle)」：转为 L3 前置拦截确认"
+
+        return PolicyRulePrefillDraft(
+            pattern: finalPattern,
+            action: action,
+            reason: reason,
+            scope: scope,
+            workspaceCwd: normalizedCwd,
+            ruleIdHint: "l3-\(item.id)",
+            sampleCommand: sampleCommand
+        )
+    }
+
+    static func shellCommandPattern(from rawCommand: String) -> String? {
+        let segment = primaryCommandSegment(from: rawCommand)
+        let tokens = tokenizeShell(segment)
+        guard !tokens.isEmpty else { return nil }
+
+        var index = 0
+        var prefixTokens: [String] = []
+        if tokens[index] == "env" {
+            index += 1
+            while index < tokens.count && isEnvAssignment(tokens[index]) {
+                index += 1
+            }
+        } else {
+            while index < tokens.count && isEnvAssignment(tokens[index]) {
+                index += 1
+            }
+        }
+        guard index < tokens.count else { return nil }
+
+        if tokens[index] == "sudo", index + 1 < tokens.count {
+            prefixTokens.append("sudo")
+            index += 1
+        }
+
+        let rawExec = tokens[index]
+        let executable = normalizedExecutableName(rawExec)
+        guard !executable.isEmpty, !isEphemeralOrPathToken(executable) else {
+            return nil
+        }
+
+        var coreTokens = prefixTokens + [executable]
+        var cursor = index + 1
+        var skippedIntermediateArgs = false
+
+        if subcommandTools.contains(executable.lowercased()) {
+            while cursor < tokens.count {
+                let tok = tokens[cursor]
+                if tok.hasPrefix("-") {
+                    skippedIntermediateArgs = true
+                    if valueTakingFlags.contains(tok), cursor + 1 < tokens.count {
+                        cursor += 2
+                    } else {
+                        cursor += 1
+                    }
+                    continue
+                }
+                if !isEphemeralOrPathToken(tok), !isNoiseArgument(tok) {
+                    coreTokens.append(tok)
+                    cursor += 1
+                }
+                break
+            }
+        } else if cursor < tokens.count {
+            let nextTok = tokens[cursor]
+            if !nextTok.hasPrefix("-"),
+               !isEphemeralOrPathToken(nextTok),
+               !isNoiseArgument(nextTok),
+               isWordLikeIdentifier(nextTok) {
+                coreTokens.append(nextTok)
+                cursor += 1
+            }
+        }
+
+        var flagSuffix: String?
+        let remaining = Array(tokens[cursor...])
+        if executable.lowercased() == "rm" {
+            let hasCombinedRF = remaining.contains { isRmRecursiveForceFlag($0) }
+            let hasSeparateRF = remaining.contains(where: { $0 == "-r" || $0 == "-R" || $0 == "--recursive" })
+                && remaining.contains(where: { $0 == "-f" || $0 == "--force" })
+            if hasCombinedRF {
+                flagSuffix = #"[^\n]*\s-(?:[^\s]*[rR][^\s]*f|[^\s]*f[^\s]*[rR])"#
+            } else if hasSeparateRF {
+                flagSuffix = #"[^\n]*\s-[rRfF]"#
+            }
+        }
+
+        if flagSuffix == nil {
+            for tok in remaining {
+                if highSignalFlags.contains(tok) {
+                    let escapedFlag = NSRegularExpression.escapedPattern(for: tok)
+                    let trail = shouldAddTrailingBoundary(to: tok) ? #"\b"# : ""
+                    flagSuffix = #"[^\n]*\s"# + escapedFlag + trail
+                    break
+                }
+            }
+        }
+
+        let basePattern: String
+        if skippedIntermediateArgs && coreTokens.count >= 2 {
+            let first = boundaryWrapped(coreTokens[0])
+            let last = coreTokens.dropFirst().map { boundaryWrapped($0) }.joined(separator: #"\s+"#)
+            basePattern = "\(first)[^\\n]*\(last)"
+        } else {
+            let joined = coreTokens.map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: #"\s+"#)
+            let lead = shouldAddLeadingBoundary(to: coreTokens.first ?? "") ? #"\b"# : ""
+            let trail = shouldAddTrailingBoundary(to: coreTokens.last ?? "") ? #"\b"# : ""
+            basePattern = "\(lead)\(joined)\(trail)"
+        }
+
+        let candidate = basePattern + (flagSuffix ?? "")
+        if matchesOriginal(candidate, text: rawCommand) {
+            return candidate
+        }
+
+        let fallback = boundaryWrapped(executable)
+        return matchesOriginal(fallback, text: rawCommand) ? fallback : nil
+    }
+
+    private static func defaultAction(for record: ApprovalAuditRecord) -> String {
+        if record.outcome == .policyBlock {
+            return "deny"
+        }
+        if record.riskLevel == .high,
+           record.outcome == .deny || record.outcome == .denyAndRule {
+            return "deny"
+        }
+        return "confirm"
+    }
+
+    private static func primaryCommandSegment(from rawCommand: String) -> String {
+        let normalizedNewlines = rawCommand
+            .replacingOccurrences(of: "\\\n", with: " ")
+            .replacingOccurrences(of: "\r\n", with: "\n")
+        let firstLine = normalizedNewlines
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty }) ?? rawCommand
+
+        let separators = ["&&", "||", ";"]
+        var segments: [String] = [firstLine]
+        for sep in separators {
+            segments = segments.flatMap { $0.components(separatedBy: sep) }
+        }
+        let trimmedSegments = segments
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        for segment in trimmedSegments {
+            let head = tokenizeShell(segment).first?.lowercased() ?? ""
+            if head == "cd" || head == "pushd" || head == "export" || head == "source" || head == "." {
+                continue
+            }
+            return segment
+        }
+        return trimmedSegments.first ?? firstLine
+    }
+
+    private static func tokenizeShell(_ command: String) -> [String] {
+        var result: [String] = []
+        var current = ""
+        var quote: Character?
+        var escaping = false
+
+        for ch in command {
+            if escaping {
+                current.append(ch)
+                escaping = false
+                continue
+            }
+            if ch == "\\" && quote != "'" {
+                escaping = true
+                continue
+            }
+            if let q = quote {
+                if ch == q {
+                    quote = nil
+                } else {
+                    current.append(ch)
+                }
+                continue
+            }
+            if ch == "\"" || ch == "'" {
+                quote = ch
+                continue
+            }
+            if ch.isWhitespace {
+                if !current.isEmpty {
+                    result.append(current)
+                    current = ""
+                }
+            } else {
+                current.append(ch)
+            }
+        }
+        if !current.isEmpty {
+            result.append(current)
+        }
+        return result
+    }
+
+    private static func normalizedExecutableName(_ raw: String) -> String {
+        if raw.contains("/") {
+            return URL(fileURLWithPath: raw).lastPathComponent
+        }
+        return raw
+    }
+
+    private static func looksLikeFilePath(_ text: String, toolName: String?) -> Bool {
+        let lowerTool = toolName?.lowercased() ?? ""
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains(" ") else { return false }
+        if fileOperationTools.contains(lowerTool) {
+            return true
+        }
+        return trimmed.hasPrefix("/")
+            || trimmed.hasPrefix("~/")
+            || trimmed.hasPrefix("./")
+            || trimmed.hasPrefix("../")
+    }
+
+    private static func filePathPattern(from rawPath: String) -> String? {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let url = URL(fileURLWithPath: trimmed)
+        let filename = url.lastPathComponent
+        guard !filename.isEmpty, !looksLikeRandomHash(filename) else { return nil }
+        let escaped = NSRegularExpression.escapedPattern(for: filename)
+        let suffix = shouldAddTrailingBoundary(to: filename) ? #"\b"# : ""
+        let candidate = "\(escaped)\(suffix)"
+        return matchesOriginal(candidate, text: rawPath) ? candidate : escaped
+    }
+
+    private static func toolFallbackPattern(_ toolName: String?) -> String? {
+        guard let tool = nonEmpty(toolName) else { return nil }
+        guard !genericShellTools.contains(tool.lowercased()) else { return nil }
+        return boundaryWrapped(tool)
+    }
+
+    private static func safePhrasePattern(from text: String) -> String? {
+        let cleaned = collapsedWhitespace(text)
+        let words = cleaned.split(separator: " ").map(String.init).filter { !isEphemeralOrPathToken($0) && !isNoiseArgument($0) }
+        let slice = Array(words.prefix(3))
+        guard !slice.isEmpty else { return nil }
+        let joined = slice.map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: #"\s+"#)
+        let lead = shouldAddLeadingBoundary(to: slice.first ?? "") ? #"\b"# : ""
+        let trail = shouldAddTrailingBoundary(to: slice.last ?? "") ? #"\b"# : ""
+        return "\(lead)\(joined)\(trail)"
+    }
+
+    private static func inlineCommandPattern(in text: String) -> String? {
+        let tokens = tokenizeShell(collapsedWhitespace(text))
+        for (idx, tok) in tokens.enumerated() {
+            let normalized = normalizedExecutableName(tok).lowercased()
+            if knownCommandsForProse.contains(normalized) {
+                let tail = tokens[idx...].prefix(4).joined(separator: " ")
+                if let extracted = shellCommandPattern(from: tail) {
+                    return extracted
+                }
+            }
+            if tok.hasPrefix("--"), tok.count > 3, highSignalFlags.contains(tok) {
+                let escaped = NSRegularExpression.escapedPattern(for: tok)
+                return shouldAddTrailingBoundary(to: tok) ? "\(escaped)\\b" : escaped
+            }
+        }
+        return nil
+    }
+
+    private static func firstBacktickCodeSpan(in text: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: #"`([^`\n]{2,120})`"#) else {
+            return nil
+        }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        for match in regex.matches(in: text, range: range) {
+            if let r = Range(match.range(at: 1), in: text) {
+                let candidate = String(text[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !candidate.isEmpty {
+                    return candidate
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func firstCommandOrFlagCodeSpan(in text: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: #"`([^`\n]{2,120})`"#) else {
+            return nil
+        }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        for match in regex.matches(in: text, range: range) {
+            if let r = Range(match.range(at: 1), in: text) {
+                let candidate = String(text[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !candidate.isEmpty else { continue }
+                let firstWord = tokenizeShell(candidate).first.map(normalizedExecutableName)?.lowercased() ?? ""
+                if knownCommandsForProse.contains(firstWord)
+                    || candidate.hasPrefix("--")
+                    || candidate.contains(" ") {
+                    return candidate
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func extractFirstRuleFromPolicyJsonPreview(
+        _ preview: String,
+        fallbackTitle: String?,
+        scope: PolicyRuleScope,
+        workspaceCwd: String?,
+        ruleIdHint: String
+    ) -> PolicyRulePrefillDraft? {
+        guard let data = preview.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        let guards = (json["commandGuards"] as? [[String: Any]])
+            ?? (json["rules"] as? [[String: Any]])
+            ?? []
+        for entry in guards {
+            guard let pattern = nonEmpty(entry["pattern"] as? String), isValidRegex(pattern) else {
+                continue
+            }
+            let rawAction = nonEmpty(entry["action"] as? String)?.lowercased() ?? "confirm"
+            let action = (rawAction == "deny" || rawAction == "allow") ? rawAction : "confirm"
+            let reason = nonEmpty(entry["reason"] as? String)
+                ?? "升级自硬门禁规则「\(fallbackTitle ?? ruleIdHint)」"
+            let id = nonEmpty(entry["id"] as? String) ?? ruleIdHint
+            return PolicyRulePrefillDraft(
+                pattern: pattern,
+                action: action,
+                reason: reason,
+                scope: scope,
+                workspaceCwd: workspaceCwd,
+                ruleIdHint: id
+            )
+        }
+        return nil
+    }
+
+    private static func semanticFallbackPattern(for text: String) -> String {
+        let lower = text.lowercased()
+        if lower.contains("force") || lower.contains("强推") {
+            return #"\bgit\s+push\b[^\n]*(?:--force\b|-f\b)"#
+        }
+        if lower.contains("删除") || lower.contains("rm ") || lower.contains("rm -rf") {
+            return #"\brm\b[^\n]*\s-(?:[^\s]*[rR][^\s]*f|[^\s]*f[^\s]*[rR])"#
+        }
+        if lower.contains("发布") || lower.contains("发版") || lower.contains("部署") || lower.contains("release") || lower.contains("publish") || lower.contains("deploy") {
+            return #"\b(?:mcak\s+release|npm\s+publish|vercel\s+--prod|deploy)\b"#
+        }
+        if lower.contains("单测") || lower.contains("测试") || lower.contains("提交") || lower.contains("推送") || lower.contains("合入") || lower.contains("commit") || lower.contains("push") || lower.contains("test") {
+            return #"\bgit\s+(?:commit|push)\b"#
+        }
+        let asciiWords = lower
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { $0.count >= 3 && $0.count <= 24 && !looksLikeRandomHash($0) }
+        if let firstAscii = asciiWords.first {
+            return #"\b"# + NSRegularExpression.escapedPattern(for: firstAscii) + #"\b"#
+        }
+        return #"\b(?:git\s+(?:commit|push)|mcak\s+release)\b"#
+    }
+
+    private static func conciseSubject(command: String?, headline: String?, toolName: String?) -> String {
+        if let headline = nonEmpty(headline) {
+            return headline.count > 48 ? String(headline.prefix(48)) + "…" : headline
+        }
+        if let command = nonEmpty(command) {
+            let single = collapsedWhitespace(command)
+            return single.count > 48 ? String(single.prefix(48)) + "…" : single
+        }
+        return nonEmpty(toolName) ?? "工具调用"
+    }
+
+    private static func isEnvAssignment(_ token: String) -> Bool {
+        guard let eqIdx = token.firstIndex(of: "="), eqIdx > token.startIndex else { return false }
+        let key = token[..<eqIdx]
+        return key.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" }
+    }
+
+    private static func isRmRecursiveForceFlag(_ token: String) -> Bool {
+        guard token.hasPrefix("-"), !token.hasPrefix("--") else { return false }
+        let chars = Set(token.dropFirst())
+        return (chars.contains("r") || chars.contains("R")) && chars.contains("f")
+    }
+
+    private static func isEphemeralOrPathToken(_ token: String) -> Bool {
+        if token.hasPrefix("/tmp/")
+            || token.hasPrefix("/private/tmp/")
+            || token.hasPrefix("/var/folders/")
+            || token.hasPrefix("/Users/")
+            || token.hasPrefix("/home/")
+            || token.hasPrefix("~/")
+            || token.contains("://") {
+            return true
+        }
+        return looksLikeRandomHash(token)
+    }
+
+    private static func isNoiseArgument(_ token: String) -> Bool {
+        if token.hasPrefix("/") || token.hasPrefix("./") || token.hasPrefix("../") {
+            return true
+        }
+        if token.allSatisfy({ $0.isNumber || $0 == "." }) {
+            return true
+        }
+        return false
+    }
+
+    private static func looksLikeRandomHash(_ token: String) -> Bool {
+        let stripped = token.replacingOccurrences(of: "-", with: "")
+        let hexChars = CharacterSet(charactersIn: "0123456789abcdefABCDEF")
+        if stripped.count >= 8 && stripped.unicodeScalars.allSatisfy({ hexChars.contains($0) }) {
+            return true
+        }
+        return false
+    }
+
+    private static func isWordLikeIdentifier(_ token: String) -> Bool {
+        guard let first = token.first, first.isLetter else { return false }
+        return token.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }
+    }
+
+    private static func boundaryWrapped(_ token: String, alreadyWrapped: Bool = false) -> String {
+        if alreadyWrapped { return token }
+        let escaped = NSRegularExpression.escapedPattern(for: token)
+        let lead = shouldAddLeadingBoundary(to: token) ? #"\b"# : ""
+        let trail = shouldAddTrailingBoundary(to: token) ? #"\b"# : ""
+        return "\(lead)\(escaped)\(trail)"
+    }
+
+    private static func shouldAddLeadingBoundary(to token: String) -> Bool {
+        guard let first = token.unicodeScalars.first else { return false }
+        return CharacterSet.alphanumerics.contains(first) || first == "_"
+    }
+
+    private static func shouldAddTrailingBoundary(to token: String) -> Bool {
+        guard let last = token.unicodeScalars.last else { return false }
+        return CharacterSet.alphanumerics.contains(last) || last == "_"
+    }
+
+    private static func matchesOriginal(_ pattern: String, text: String) -> Bool {
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return false }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.firstMatch(in: text, range: range) != nil
+    }
+
+    private static func isValidRegex(_ pattern: String) -> Bool {
+        (try? NSRegularExpression(pattern: pattern)) != nil
+    }
+
+    private static func collapsedWhitespace(_ text: String) -> String {
+        text.components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+
+    private static func nonEmpty(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+}
+
+enum PolicyRuleArtifactMatcher {
+    static func matchRule(
+        for artifact: ManagedArtifactItem,
+        in rules: [PersistedCommandGuardSummary]
+    ) -> PersistedCommandGuardSummary? {
+        guard !rules.isEmpty else { return nil }
+
+        let candidateIds = candidateRuleIds(for: artifact)
+        if let exactById = rules.first(where: { candidateIds.contains($0.id) }) {
+            return exactById
+        }
+
+        let trimmedTitle = artifact.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedTitle.isEmpty,
+           let exactByReason = rules.first(where: {
+               $0.reason.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedTitle
+           }) {
+            return exactByReason
+        }
+
+        let normalizedArtifactPath = normalizedPath(artifact.targetPath)
+        if !normalizedArtifactPath.isEmpty {
+            let pathMatches = rules.filter { normalizedPath($0.filePath) == normalizedArtifactPath }
+            if let preferred = pathMatches.sorted(by: { lhs, rhs in
+                if lhs.hitCount != rhs.hitCount { return lhs.hitCount > rhs.hitCount }
+                if lhs.enabled != rhs.enabled { return lhs.enabled && !rhs.enabled }
+                return false
+            }).first {
+                return preferred
+            }
+        }
+
+        if artifact.scope == .project,
+           let artifactCwd = artifact.projectCwd.map(normalizedPath),
+           !artifactCwd.isEmpty {
+            let cwdMatches = rules.filter {
+                $0.scope == .privateProject && normalizedPath($0.cwd ?? "") == artifactCwd
+            }
+            if let preferred = cwdMatches.sorted(by: { $0.hitCount > $1.hitCount }).first {
+                return preferred
+            }
+        }
+
+        return nil
+    }
+
+    private static func candidateRuleIds(for artifact: ManagedArtifactItem) -> Set<String> {
+        var ids: Set<String> = [artifact.id]
+        for prefix in ["policy-rule:", "policy_guard:", "guard:", "rule:"] {
+            if artifact.id.hasPrefix(prefix) {
+                let stripped = String(artifact.id.dropFirst(prefix.count))
+                if !stripped.isEmpty {
+                    ids.insert(stripped)
+                }
+            }
+        }
+        return ids
+    }
+
+    private static func normalizedPath(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        let standardized = URL(fileURLWithPath: expanded).standardizedFileURL.path
+        if standardized.count > 1 && standardized.hasSuffix("/") {
+            return String(standardized.dropLast())
+        }
+        return standardized
+    }
+}
+
 enum ApprovalAuditFilter {
     static func source(for record: ApprovalAuditRecord) -> ApprovalAuditSourceFilter {
         if record.ruleId != nil
@@ -774,6 +1532,9 @@ struct RulesAndAuditView: View {
 
     @State private var localSubtab: ApprovalRulesSubtab
     private let usesExplicitInitialSubtab: Bool
+    private let initialPrefillDraft: PolicyRulePrefillDraft?
+    @State private var hasAppliedInitialPrefill = false
+    @State private var pendingInspectArtifactForLoad: ManagedArtifactItem?
     @State private var isAddingRule = false
     @State private var selectedPresetId: String?
     @State private var addScope: RuleAddScopeOption = .global
@@ -820,12 +1581,14 @@ struct RulesAndAuditView: View {
         store: PulseStore,
         navigation: SettingsNavigationModel? = nil,
         accessibilityMonitor: AccessibilityTrustMonitor? = nil,
-        initialSubtab: ApprovalRulesSubtab? = nil
+        initialSubtab: ApprovalRulesSubtab? = nil,
+        initialPrefillDraft: PolicyRulePrefillDraft? = nil
     ) {
         self.store = store
         self.navigation = navigation
         self.accessibilityMonitor = accessibilityMonitor
         self.usesExplicitInitialSubtab = initialSubtab != nil
+        self.initialPrefillDraft = initialPrefillDraft
         self._localSubtab = State(initialValue: initialSubtab ?? navigation?.rulesSubtab ?? .vigilPreGate)
     }
 
@@ -993,15 +1756,30 @@ struct RulesAndAuditView: View {
         .onAppear {
             store.refreshApprovalAudit()
             accessibilityMonitor?.startPolling()
+            if !hasAppliedInitialPrefill, let initialPrefillDraft {
+                hasAppliedInitialPrefill = true
+                selectSubtab(.vigilPreGate)
+                openAddRuleForm(with: initialPrefillDraft)
+            }
+            consumeNavigationPolicyHandoff()
         }
         .onDisappear {
             isAddingRule = false
+            pendingInspectArtifactForLoad = nil
             resetEditRuleForm()
             confirmingRemoveHookKey = nil
             confirmingBatchCleanBroken = false
             copyFeedbackResetTask?.cancel()
             copyFeedbackResetTask = nil
             accessibilityMonitor?.stopPolling()
+        }
+        .onChange(of: navigation?.policyRuleHandoffNonce ?? 0) { _, _ in
+            consumeNavigationPolicyHandoff()
+        }
+        .onChange(of: persistedRules) { _, _ in
+            if let pending = pendingInspectArtifactForLoad {
+                handleInspectPolicyArtifact(pending)
+            }
         }
         .onChange(of: isAddingRule) { _, isShowing in
             if isShowing {
@@ -1261,6 +2039,7 @@ struct RulesAndAuditView: View {
             if isAddingRule {
                 VigilSettingsDivider()
                 inlineAddRuleForm
+                    .id("vigil-add-rule-form")
             }
 
             VigilSettingsDivider()
@@ -1288,6 +2067,7 @@ struct RulesAndAuditView: View {
                             VigilSettingsDivider()
                         }
                         humanFirstRuleRow(rule, isReadOnlyRepo: false)
+                            .id("policy-rule-\(rule.id)")
                         if editingRuleKey == Self.ruleEditKey(for: rule), let editingRule {
                             VigilSettingsDivider()
                             inlineEditRuleForm(for: editingRule, liveRule: rule)
@@ -1296,6 +2076,7 @@ struct RulesAndAuditView: View {
                 }
             }
         }
+        .id("user-rules-section")
     }
 
     private var balancedPresetPackStrip: some View {
@@ -1525,6 +2306,7 @@ struct RulesAndAuditView: View {
                         VigilSettingsDivider()
                     }
                     humanFirstRuleRow(rule, isReadOnlyRepo: true)
+                        .id("policy-rule-\(rule.id)")
                 }
             }
         }
@@ -3359,6 +4141,17 @@ struct RulesAndAuditView: View {
                     .monospacedDigit()
                     .foregroundStyle(VigilSettingsTheme.metaText)
                     .lineLimit(1)
+
+                if let prefillDraft = PolicyRulePrefillBuilder.fromAuditRecord(record) {
+                    VigilGhostLinkButton(title: "建规则", icon: "plus", tint: PulsePalette.sky) {
+                        withAnimation(expandCollapseAnimation) {
+                            selectSubtab(.vigilPreGate)
+                            openAddRuleForm(with: prefillDraft)
+                        }
+                        navigation?.requestScroll(to: "vigil-add-rule-form")
+                    }
+                    .help("基于此审计记录预填一条前置拦截规则")
+                }
             }
 
             Text(Self.auditDetailLine(for: record))
@@ -3412,28 +4205,103 @@ struct RulesAndAuditView: View {
             if editingRuleKey == key {
                 resetEditRuleForm()
             } else {
-                if isAddingRule {
-                    isAddingRule = false
-                    resetAddRuleForm()
-                }
-                editingRuleKey = key
-                editingRule = rule
-                editReason = rule.reason
-                editPattern = rule.pattern
-                editAction = RuleActionOption(rawAction: rule.action)
-                editScope = rule.scope == .privateProject ? .privateProject : .global
-                let normalizedRuleCwd = rule.cwd.map(Self.normalizedProjectPath).flatMap { $0.isEmpty ? nil : $0 }
-                editProjectCwd = rule.scope == .privateProject ? (normalizedRuleCwd ?? defaultProjectCwd) : defaultProjectCwd
-                editChipInput = ""
-                editTestCommand = ""
-                syncChipEditorState(
-                    for: rule.pattern,
-                    ruleId: rule.id,
-                    mode: $editPatternMode,
-                    chipState: $editChipState,
-                    advancedNotice: $editAdvancedModeNotice
-                )
+                openEditRule(rule)
             }
+        }
+    }
+
+    private func openEditRule(_ rule: PersistedCommandGuardSummary) {
+        let key = Self.ruleEditKey(for: rule)
+        if isAddingRule {
+            isAddingRule = false
+            resetAddRuleForm()
+        }
+        editingRuleKey = key
+        editingRule = rule
+        editReason = rule.reason
+        editPattern = rule.pattern
+        editAction = RuleActionOption(rawAction: rule.action)
+        editScope = rule.scope == .privateProject ? .privateProject : .global
+        let normalizedRuleCwd = rule.cwd.map(Self.normalizedProjectPath).flatMap { $0.isEmpty ? nil : $0 }
+        editProjectCwd = rule.scope == .privateProject ? (normalizedRuleCwd ?? defaultProjectCwd) : defaultProjectCwd
+        editChipInput = ""
+        editTestCommand = ""
+        syncChipEditorState(
+            for: rule.pattern,
+            ruleId: rule.id,
+            mode: $editPatternMode,
+            chipState: $editChipState,
+            advancedNotice: $editAdvancedModeNotice
+        )
+    }
+
+    private func openAddRuleForm(with draft: PolicyRulePrefillDraft) {
+        resetEditRuleForm()
+        selectedPresetId = nil
+        newPattern = draft.pattern
+        newReason = draft.reason
+        addAction = RuleActionOption(rawAction: draft.action)
+        let normalizedCwd = draft.workspaceCwd.map(Self.normalizedProjectPath).flatMap { $0.isEmpty ? nil : $0 }
+        if let normalizedCwd {
+            let folderName = URL(fileURLWithPath: normalizedCwd).lastPathComponent
+            let option = KnownProjectOption(
+                cwd: normalizedCwd,
+                name: folderName.isEmpty ? normalizedCwd : folderName
+            )
+            if !knownProjects.contains(where: { $0.cwd == normalizedCwd })
+                && !customProjects.contains(where: { $0.cwd == normalizedCwd }) {
+                customProjects.append(option)
+            }
+            addProjectCwd = normalizedCwd
+        } else {
+            addProjectCwd = defaultProjectCwd
+        }
+        addScope = (draft.scope == .privateProject && addProjectCwd != nil) ? .privateProject : .global
+        addChipInput = ""
+        addTestCommand = draft.sampleCommand ?? ""
+        syncChipEditorState(
+            for: draft.pattern,
+            ruleId: draft.ruleIdHint,
+            mode: $addPatternMode,
+            chipState: $addChipState,
+            advancedNotice: $addAdvancedModeNotice
+        )
+        isAddingRule = true
+    }
+
+    private func consumeNavigationPolicyHandoff() {
+        guard let navigation else { return }
+        if let draft = navigation.consumePendingPolicyRuleDraft() {
+            pendingInspectArtifactForLoad = nil
+            withAnimation(expandCollapseAnimation) {
+                localSubtab = .vigilPreGate
+                navigation.rulesSubtab = .vigilPreGate
+                openAddRuleForm(with: draft)
+            }
+            navigation.requestScroll(to: "vigil-add-rule-form")
+        } else if let artifact = navigation.consumePendingInspectPolicyArtifact() {
+            withAnimation(expandCollapseAnimation) {
+                localSubtab = .vigilPreGate
+                navigation.rulesSubtab = .vigilPreGate
+                handleInspectPolicyArtifact(artifact)
+            }
+        }
+    }
+
+    private func handleInspectPolicyArtifact(_ artifact: ManagedArtifactItem) {
+        if let matchedUserRule = PolicyRuleArtifactMatcher.matchRule(for: artifact, in: userRules) {
+            pendingInspectArtifactForLoad = nil
+            openEditRule(matchedUserRule)
+            navigation?.requestScroll(to: "policy-rule-\(matchedUserRule.id)")
+        } else if let matchedRepoRule = PolicyRuleArtifactMatcher.matchRule(for: artifact, in: repoRules) {
+            pendingInspectArtifactForLoad = nil
+            navigation?.requestScroll(to: "policy-rule-\(matchedRepoRule.id)")
+        } else if persistedRules.isEmpty {
+            pendingInspectArtifactForLoad = artifact
+            navigation?.requestScroll(to: "user-rules-section")
+        } else {
+            pendingInspectArtifactForLoad = nil
+            navigation?.requestScroll(to: "user-rules-section")
         }
     }
 

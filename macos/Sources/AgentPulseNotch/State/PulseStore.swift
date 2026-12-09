@@ -1376,6 +1376,54 @@ public final class PulseStore {
         }
     }
 
+    /// 顶栏展示的项目工作区列表（与 DrawerHeaderView 同源去重：同名项目只留一个 Tab，Multica 需求按 id 独立保留）。
+    public var displayWorkspaces: [WorkspaceSummary] {
+        var seen = Set<String>()
+        var unique: [WorkspaceSummary] = []
+        for workspace in workspaces {
+            let isMultica = workspace.id.hasPrefix("multica:") || workspace.multicaRequirement != nil
+            let key: String = if isMultica {
+                workspace.id
+            } else {
+                workspace.projectName.isEmpty ? workspace.cwd : workspace.projectName
+            }
+            if seen.insert(key).inserted {
+                unique.append(workspace)
+            }
+        }
+        return unique
+    }
+
+    /// 顶栏当前可循环切换的 Tab 总数（优先工作区 Tab，无工作区时回落最近 6 个顶层会话）。
+    public var switchableHeaderTabCount: Int {
+        let wsCount = displayWorkspaces.count
+        if wsCount > 0 {
+            return wsCount
+        }
+        return min(topLevelSessions.count, 6)
+    }
+
+    /// 按顶栏顺序循环切换到下一个项目 Tab（展开态 Tab 快捷键专用）。
+    @discardableResult
+    public func cycleWorkspaceTab() -> Bool {
+        let tabs = displayWorkspaces
+        if tabs.count >= 2 {
+            let currentIndex = tabs.firstIndex(where: { $0.id == selectedWorkspaceId })
+            let nextIndex = currentIndex.map { ($0 + 1) % tabs.count } ?? 0
+            selectWorkspace(tabs[nextIndex].id)
+            return true
+        }
+        if tabs.isEmpty {
+            let visibleSessions = Array(topLevelSessions.prefix(6))
+            guard visibleSessions.count >= 2 else { return false }
+            let currentIndex = visibleSessions.firstIndex(where: { $0.sessionId == selectedSessionId })
+            let nextIndex = currentIndex.map { ($0 + 1) % visibleSessions.count } ?? 0
+            selectSession(visibleSessions[nextIndex].sessionId)
+            return true
+        }
+        return false
+    }
+
     /// 切换项目工作区：同时把细粒度选择对齐到该项目的主会话。
     public func selectWorkspace(_ workspaceId: String) {
         workspaceIdBeforeInteractionAutoFocus = nil

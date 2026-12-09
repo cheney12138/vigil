@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import {
   buildCodexHookCommand,
+  combineAdditionalContext,
   ensureCodexHooksFeatureEnabled,
   extractSafePrefixTokens,
   findDeclaredCodexMcpServerId,
@@ -18,7 +19,8 @@ import {
   removeCodexConfigTomlFeaturesHooks,
   updateCodexConfigTomlFeaturesHooks,
 } from '../src/app/codex-hook.js';
-import type { InteractionRequest } from '../src/ports/index.js';
+import { enqueueHeadlessSteeringSync } from '../src/adapters/headless-steering/fs-steering-store.js';
+import type { BeaconEvent, InteractionRequest, RuntimeGuardrailHint } from '../src/ports/index.js';
 
 const tempDirs: string[] = [];
 
@@ -911,5 +913,223 @@ describe('codex hook hardening — 卸载清理 rules/vigil.rules 与回滚 conf
     });
     expect(safeSkip.rulesFileRemoved).toBe(false);
     expect(existsSync(rulesPath)).toBe(true);
+  });
+});
+
+// ============================================================================
+// 7. PreToolUse 全放行路径 runtimeHint + softSteering + fileGuard warn 合并
+// ============================================================================
+
+describe('codex hook — PreToolUse 全放行路径 runtimeHint 合并', () => {
+  it('combineAdditionalContext 过滤空串并去重拼接', () => {
+    expect(combineAdditionalContext(undefined, '', '  ', undefined)).toBeUndefined();
+    expect(combineAdditionalContext('A', 'A', 'B', '  A  ')).toBe('A\nB');
+  });
+
+  it('PreToolUse 写文件直接放行（含 edit_file/write_file/apply_patch）在 softSteering + fileGuard warn + runtimeHint 同时存在时完整拼接且不重复发 tool_start', async () => {
+    const fakeHome = await makeTempDir('vigil-codex-hint-');
+    const steeringDir = path.join(fakeHome, '.agentpulse', 'steering');
+    const configTomlPath = path.join(fakeHome, 'missing-config.toml');
+    const headlessCwd = path.join(
+      fakeHome,
+      'multica_workspaces',
+      'ws-44444444',
+      'task44',
+      'workdir',
+    );
+    await mkdir(headlessCwd, { recursive: true });
+
+    enqueueHeadlessSteeringSync({
+      cwd: headlessCwd,
+      sessionId: 'cx-hint-1',
+      mode: 'soft_inject',
+      message: '请只改动 domain 层',
+      steeringDir,
+    });
+
+    const beacons: BeaconEvent[] = [];
+    const patchRes = await handleCodexHook(
+      {
+        hook_event_name: 'PreToolUse',
+        session_id: 'cx-hint-1',
+        cwd: headlessCwd,
+        tool_name: 'apply_patch',
+        tool_input: {
+          input: [
+            '*** Begin Patch',
+            '*** Update File: src/app/demo.ts',
+            '@@ -1 +1 @@',
+            '-const a = 1;',
+            '+console.log(a);',
+            '*** End Patch',
+          ].join('\n'),
+        },
+      },
+      {
+        homeDir: fakeHome,
+        steeringDir,
+        configTomlPath,
+        policy: {
+          version: 1,
+          commandGuards: [],
+          deliveryContracts: [],
+          codeRules: [
+            {
+              id: 'warn-console',
+              files: ['src/**'],
+              forbidPattern: '\\bconsole\\.log\\(',
+              severity: 'amber',
+              reason: '避免残留 console.log',
+            },
+          ],
+        },
+        sendBeaconWithHint: (ev): RuntimeGuardrailHint => {
+          beacons.push(ev);
+          return {
+            kind: 'file_conflict',
+            message: '[Vigil 并发协同提醒] 另一个会话正在修改 demo.ts',
+          };
+        },
+      },
+    );
+
+    expect(beacons).toHaveLength(1);
+    expect(beacons[0]?.kind).toBe('tool_start');
+    const ctxText = (patchRes.stdoutJson?.hookSpecificOutput as { additionalContext?: string })
+      ?.additionalContext;
+    expect(ctxText).toBeDefined();
+    expect(ctxText).toContain('请只改动 domain 层');
+    expect(ctxText).toContain('[Vigil 代码红线提醒]');
+    expect(ctxText).toContain('warn-console');
+    expect(ctxText).toContain('[Vigil 并发协同提醒] 另一个会话正在修改 demo.ts');
+
+    // 其他文件写工具（如 write_file）同样接收 runtimeHint
+    const writeRes = await handleCodexHook(
+      {
+        hook_event_name: 'PreToolUse',
+        session_id: 'cx-hint-1',
+        cwd: fakeHome,
+        tool_name: 'write_file',
+        tool_input: { filePath: path.join(fakeHome, 'src', 'other.ts'), content: 'export const x = 1;' },
+      },
+      {
+        homeDir: fakeHome,
+        configTomlPath,
+        policy: { version: 1, commandGuards: [], deliveryContracts: [], codeRules: [] },
+        sendBeaconWithHint: (): RuntimeGuardrailHint => ({
+          kind: 'file_conflict',
+          message: '[Vigil 并发协同提醒] 另一个会话正在修改 other.ts',
+        }),
+      },
+    );
+    expect(writeRes.stdoutJson).toEqual({
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        additionalContext: '[Vigil 并发协同提醒] 另一个会话正在修改 other.ts',
+      },
+    });
+  });
+
+  it('PreToolUse shell 放行与审批 allow / always_allow / fallback_native 均合并 runtimeHint 与 softSteering', async () => {
+    const fakeHome = await makeTempDir('vigil-codex-shell-hint-');
+    const steeringDir = path.join(fakeHome, '.agentpulse', 'steering');
+    const configTomlPath = path.join(fakeHome, 'missing-config.toml');
+    const headlessCwd = path.join(
+      fakeHome,
+      'multica_workspaces',
+      'ws-55555555',
+      'task55',
+      'workdir',
+    );
+    await mkdir(headlessCwd, { recursive: true });
+
+    const policy = {
+      version: 1,
+      commandGuards: [
+        {
+          id: 'confirm-deploy',
+          pattern: '^deploy\\b',
+          action: 'confirm' as const,
+          reason: '需确认部署命令',
+        },
+      ],
+      deliveryContracts: [],
+      codeRules: [],
+    };
+    const hintMessage = '[Vigil 历史避坑召回] 上次构建需先执行 npm run build:workspaces';
+
+    // 1) 普通 shell 放行
+    enqueueHeadlessSteeringSync({
+      cwd: headlessCwd,
+      sessionId: 'cx-sh-1',
+      mode: 'soft_inject',
+      message: '先跑单测',
+      steeringDir,
+    });
+    const shellAllow = await handleCodexHook(
+      {
+        hook_event_name: 'PreToolUse',
+        session_id: 'cx-sh-1',
+        cwd: headlessCwd,
+        tool_name: 'Bash',
+        tool_input: { command: 'npm test' },
+      },
+      {
+        homeDir: fakeHome,
+        steeringDir,
+        configTomlPath,
+        policy,
+        sendBeaconWithHint: () => ({ kind: 'trap_recall', message: hintMessage }),
+      },
+    );
+    expect(shellAllow.stdoutJson).toEqual({
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        additionalContext: expect.stringContaining('先跑单测'),
+      },
+    });
+    expect(
+      (shellAllow.stdoutJson?.hookSpecificOutput as { additionalContext?: string })?.additionalContext,
+    ).toContain(hintMessage);
+
+    // 2) 审批 allow / always_allow / timeout(fallback_native)
+    for (const action of ['allow', 'always_allow', 'fallback_native'] as const) {
+      enqueueHeadlessSteeringSync({
+        cwd: headlessCwd,
+        sessionId: 'cx-sh-1',
+        mode: 'soft_inject',
+        message: `约束-${action}`,
+        steeringDir,
+      });
+      const res = await handleCodexHook(
+        {
+          hook_event_name: 'PreToolUse',
+          session_id: 'cx-sh-1',
+          cwd: headlessCwd,
+          tool_name: 'Bash',
+          tool_input: { command: 'deploy prod' },
+        },
+        {
+          homeDir: fakeHome,
+          steeringDir,
+          configTomlPath,
+          codexRoot: fakeHome,
+          policy,
+          sendBeaconWithHint: () => ({ kind: 'trap_recall', message: hintMessage }),
+          requestInteraction: async (req) => ({ requestId: req.requestId, action }),
+        },
+      );
+      const out = res.stdoutJson?.hookSpecificOutput as {
+        permissionDecision?: string;
+        additionalContext?: string;
+      };
+      if (action === 'fallback_native') {
+        expect(out?.permissionDecision).toBeUndefined();
+      } else {
+        expect(out?.permissionDecision).toBe('allow');
+      }
+      expect(out?.additionalContext).toContain(`约束-${action}`);
+      expect(out?.additionalContext).toContain(hintMessage);
+    }
   });
 });

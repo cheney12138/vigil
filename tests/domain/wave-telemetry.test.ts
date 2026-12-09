@@ -122,7 +122,7 @@ describe('lookupModelSpec', () => {
       contextWindow: 1_000_000,
     });
 
-    // DeepSeek (including -flash variant that must NOT hit Gemini Flash)
+    // DeepSeek (v4 family has 1M context while keeping DeepSeek pricing, never colliding with Gemini Flash)
     expect(lookupModelSpec('deepseek-reasoner')).toEqual({
       inputPerM: 0.55,
       outputPerM: 2.19,
@@ -131,7 +131,7 @@ describe('lookupModelSpec', () => {
     expect(lookupModelSpec('catpaw-cli/deepseek-v4.1-flash')).toEqual({
       inputPerM: 0.55,
       outputPerM: 2.19,
-      contextWindow: 128_000,
+      contextWindow: 1_000_000,
     });
 
     // Qwen / GLM / Kimi / MiniMax

@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url';
 
 const DEFAULT_INITIAL_DELAY_MS = 30_000;
 const DEFAULT_INTERVAL_MS = 15 * 60 * 1000;
+const DEFAULT_SETTLED_DELAY_MS = 60_000;
+const DEFAULT_MIN_COOLDOWN_MS = 5 * 60 * 1000;
 const DEFAULT_LOOKBACK_DAYS = 14;
 const DEFAULT_SYNC_TIMEOUT_MS = 30_000;
 const DEFAULT_MINE_TIMEOUT_MS = 45_000;
@@ -23,6 +25,7 @@ export interface SmartFlowBackgroundSyncerOptions {
   readonly cliPath?: string;
   readonly initialDelayMs?: number;
   readonly intervalMs?: number;
+  readonly minCooldownMs?: number;
   readonly lookbackDays?: number;
   readonly syncTimeoutMs?: number;
   readonly mineTimeoutMs?: number;
@@ -114,6 +117,7 @@ export class SmartFlowBackgroundSyncer {
   private readonly usingDefaultRunner: boolean;
   private readonly initialDelayMs: number;
   private readonly intervalMs: number;
+  private readonly minCooldownMs: number;
   private readonly lookbackDays: number;
   private readonly syncTimeoutMs: number;
   private readonly mineTimeoutMs: number;
@@ -124,6 +128,7 @@ export class SmartFlowBackgroundSyncer {
   private debounceTimer: ReturnType<typeof setTimeout> | undefined;
   private activeChild: ChildProcess | undefined;
   private inFlightPromise: Promise<SmartFlowSyncSummary | undefined> | undefined;
+  private lastCompletedAtMs: number | undefined;
   private stopped = false;
 
   constructor(options: SmartFlowBackgroundSyncerOptions = {}) {
@@ -132,6 +137,10 @@ export class SmartFlowBackgroundSyncer {
     this.usingDefaultRunner = options.runner === undefined;
     this.initialDelayMs = options.initialDelayMs ?? DEFAULT_INITIAL_DELAY_MS;
     this.intervalMs = options.intervalMs ?? DEFAULT_INTERVAL_MS;
+    this.minCooldownMs =
+      options.minCooldownMs !== undefined && Number.isFinite(options.minCooldownMs)
+        ? Math.max(0, options.minCooldownMs)
+        : DEFAULT_MIN_COOLDOWN_MS;
     this.lookbackDays = options.lookbackDays ?? DEFAULT_LOOKBACK_DAYS;
     this.syncTimeoutMs = options.syncTimeoutMs ?? DEFAULT_SYNC_TIMEOUT_MS;
     this.mineTimeoutMs = options.mineTimeoutMs ?? DEFAULT_MINE_TIMEOUT_MS;
@@ -174,6 +183,25 @@ export class SmartFlowBackgroundSyncer {
       this.debounceTimer = undefined;
       void this.runOnce();
     }, safeDelay);
+    if (typeof this.debounceTimer.unref === 'function') {
+      this.debounceTimer.unref();
+    }
+  }
+
+  scheduleSettledSync(delayMs = DEFAULT_SETTLED_DELAY_MS): void {
+    if (this.stopped || this.debounceTimer !== undefined || this.inFlightPromise !== undefined) {
+      return;
+    }
+    const safeDelay = Number.isFinite(delayMs) ? Math.max(0, delayMs) : DEFAULT_SETTLED_DELAY_MS;
+    const remainingCooldownMs =
+      this.lastCompletedAtMs !== undefined
+        ? Math.max(0, this.minCooldownMs - (Date.now() - this.lastCompletedAtMs))
+        : 0;
+    const effectiveDelay = Math.max(safeDelay, remainingCooldownMs);
+    this.debounceTimer = setTimeout(() => {
+      this.debounceTimer = undefined;
+      void this.runOnce();
+    }, effectiveDelay);
     if (typeof this.debounceTimer.unref === 'function') {
       this.debounceTimer.unref();
     }
@@ -280,6 +308,8 @@ export class SmartFlowBackgroundSyncer {
         }
       }
       return undefined;
+    } finally {
+      this.lastCompletedAtMs = Date.now();
     }
   }
 

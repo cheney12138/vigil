@@ -13,6 +13,21 @@ const MAX_DURATION_MS = 3_600_000;
 const MS_PER_DAY = 86_400_000;
 const SECONDS_EPOCH_THRESHOLD = 1e11;
 
+export const COMMAND_BASELINE_TOOL_NAMES = [
+  'bash',
+  'run_command',
+  'run_shell_command',
+  'shell',
+  'exec_command',
+  'shell_command',
+  'terminal',
+  'run_terminal_command',
+] as const;
+
+const COMMAND_BASELINE_TOOL_NAMES_SQL = COMMAND_BASELINE_TOOL_NAMES.map((name) => `'${name}'`).join(
+  ', ',
+);
+
 export interface SqliteCommandBaselinesOptions {
   readonly dbPath?: string;
   readonly lookbackDays?: number;
@@ -149,7 +164,7 @@ export class SqliteCommandBaselinesAdapter implements CommandBaselinesPort {
           [
             "SELECT SUBSTR(COALESCE(NULLIF(TRIM(cmd_skeleton), ''), raw_command), 1, 160) AS cmd, duration_ms",
             'FROM tool_invocations',
-            "WHERE tool_name IN ('bash', 'run_command', 'run_shell_command', 'shell')",
+            `WHERE LOWER(tool_name) IN (${COMMAND_BASELINE_TOOL_NAMES_SQL})`,
             '  AND duration_ms IS NOT NULL',
             '  AND duration_ms > 0',
             `  AND duration_ms < ${MAX_DURATION_MS}`,

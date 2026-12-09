@@ -73,6 +73,7 @@ import {
   clearHeadlessSteeringSync,
   defaultSteeringDir,
   enqueueHeadlessSteeringSync,
+  isRuntimeGuardrailHintsEnabledSync,
   peekHeadlessSteeringSync,
   persistGuardConfigFieldsSync,
 } from '../adapters/headless-steering/fs-steering-store.js';
@@ -582,7 +583,8 @@ export interface LiveDaemonOptions {
   readonly getHarnessWorkshop?: () => HarnessWorkshopSnapshot | undefined;
   readonly onHarnessWorkshopRefresh?: (options?: { readonly days?: number }) => Promise<void> | void;
   readonly costWorkshop?: CostWorkshopService;
-  readonly onSessionSettled?: () => void;
+  readonly onSessionSettled?: (sessionKey: string) => void;
+  readonly runtimeGuardrailHintsEnabled?: boolean;
   readonly paneFocusProber?: PaneFocusProber;
   readonly isSourceMonitoringEnabled?: (sourceId: ManagedAgentSourceId) => boolean;
   /** Optional Codex Desktop app-server bridge (`null` disables; factory receives wired daemon callbacks). */
@@ -958,7 +960,7 @@ export class LiveDaemon {
   private idleWorkspaceWindowMs = 2 * 60 * 60 * 1000;
   private maxWorkspaces = 4;
   private readonly dismissedCompletedWorkspaces = new Map<string, number>();
-  private runtimeGuardrailHintsEnabled = false;
+  private runtimeGuardrailHintsEnabled: boolean;
   private readonly recentFileTouches = new Map<
     string,
     { sessionId: string; agentType: string; ts: number }[]
@@ -977,6 +979,9 @@ export class LiveDaemon {
 
   constructor(options: LiveDaemonOptions) {
     this.options = options;
+    this.runtimeGuardrailHintsEnabled =
+      options.runtimeGuardrailHintsEnabled ??
+      isRuntimeGuardrailHintsEnabledSync(options.homeDir, options.guardConfigPath);
     this.orchestratorBridges = options.orchestratorBridges ?? [new MulticaOrchestratorBridge()];
     this.commandBaselines = options.commandBaselines;
     const stall = options.stallTimeoutMs;
@@ -2768,6 +2773,24 @@ export class LiveDaemon {
 
   setRuntimeGuardrailHintsEnabled(enabled: boolean): void {
     this.runtimeGuardrailHintsEnabled = enabled;
+    const hasIsolatedGuardTarget =
+      nonEmpty(this.options.homeDir) !== undefined ||
+      nonEmpty(this.options.guardConfigPath) !== undefined;
+    if (
+      hasIsolatedGuardTarget ||
+      (process.env['VITEST'] !== 'true' && process.env['NODE_ENV'] !== 'test')
+    ) {
+      persistGuardConfigFieldsSync(
+        { runtimeGuardrailHintsEnabled: enabled },
+        this.options.homeDir,
+        this.options.guardConfigPath,
+      );
+      this.log(
+        `Vigil 运行时护栏软提醒已${enabled ? '开启' : '关闭'}（已落盘 guard-config.json）`,
+      );
+    } else {
+      this.log(`Vigil 运行时护栏软提醒已${enabled ? '开启' : '关闭'}`);
+    }
   }
 
   setDangerousCommandGuardEnabled(enabled: boolean): void {
@@ -5121,7 +5144,7 @@ export class LiveDaemon {
     this.observeFootprintForRecord(record, true);
     this.refreshSilentRiskForRecord(record, true);
     try {
-      this.options.onSessionSettled?.();
+      this.options.onSessionSettled?.(record.key);
     } catch (error) {
       this.log(`onSessionSettled failed: ${errorMessage(error)}`);
     }

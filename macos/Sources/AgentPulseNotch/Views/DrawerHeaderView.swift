@@ -27,29 +27,29 @@ struct DrawerHeaderView: View {
 
     private var zoneDivider: some View {
         Rectangle()
-            .fill(Color.white.opacity(0.12))
-            .frame(width: 1, height: 13)
+            .fill(Color.white.opacity(0.10))
+            .frame(width: 1, height: 12)
     }
 
     var body: some View {
         HStack(spacing: 0) {
-            // 左中区（项目 / 作用域上下文导航）：从左边缘清爽对齐展示
+            // 左中区（项目 / 作用域上下文导航）：无框空气感排布，选中光带贴底呼应 Hairline
             topSwitcher
-                .padding(.trailing, 10)
+                .padding(.trailing, 8)
 
             zoneDivider
-                .padding(.trailing, 10)
+                .padding(.trailing, 8)
+                .padding(.bottom, 5)
 
             // 右区（收起控制）
             HStack(spacing: 6) {
-                iconButton(systemName: "chevron.up", help: "收起") {
-                    onCollapse()
-                }
+                HeaderCollapseIconButton(systemName: "chevron.up", help: "收起", action: onCollapse)
             }
             .fixedSize()
+            .padding(.bottom, 5)
         }
         .padding(.horizontal, 18)
-        .padding(.bottom, 9)
+        .padding(.bottom, 0)
     }
 
     /// 顶部切换栏的数据源：优先项目 Tab，旧版 daemon 回落会话胶囊。
@@ -65,11 +65,12 @@ struct DrawerHeaderView: View {
     // MARK: - 项目工作区 Tab（同名项目永不重复）
 
     private var workspaceSwitcher: some View {
-        HStack(spacing: 4) {
-            headerTabScrollContainer {
-                HStack(spacing: 5) {
+        HStack(spacing: 6) {
+            HeaderTabScrollContainer(selectedScrollId: store.selectedWorkspaceId) {
+                HStack(spacing: 12) {
                     ForEach(uniqueWorkspaces) { workspace in
                         workspaceTab(workspace)
+                            .id(workspace.id)
                     }
                 }
             }
@@ -80,54 +81,14 @@ struct DrawerHeaderView: View {
                         store.clearCompletedWorkspaces()
                     }
                 )
+                .padding(.bottom, 5)
             }
         }
     }
 
-    /// 顶栏水平切换容器：占满中间可用宽度，从左向右自然排列，溢出时支持横向滚动并在右侧以 10pt 柔边渐隐。
-    private func headerTabScrollContainer<Content: View>(
-        @ViewBuilder content: @escaping () -> Content
-    ) -> some View {
-        GeometryReader { proxy in
-            ScrollView(.horizontal, showsIndicators: false) {
-                content()
-                    .padding(.leading, 2)
-                    .padding(.trailing, 10)
-                    .padding(.vertical, 1)
-                    .frame(minWidth: proxy.size.width, alignment: .leading)
-            }
-            .frame(width: proxy.size.width, height: 24)
-            .overlay(alignment: .trailing) {
-                LinearGradient(
-                    colors: [PulsePalette.island.opacity(0), PulsePalette.island],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
-                .frame(width: 10)
-                .allowsHitTesting(false)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .frame(height: 24)
-    }
-
-    /// 同名项目只留一个 Tab（按项目名/cwd 去重）—— 彻底告别 3 个重复的 agentBuild；
-    /// Multica 需求工作区则按 `workspace.id` 独立保留，确保不同需求各有专属 Tab。
+    /// 与 `PulseStore.displayWorkspaces` 保持同一去重顺序，确保鼠标点击与 `Tab` 键循环顺序完全一致。
     private var uniqueWorkspaces: [WorkspaceSummary] {
-        var seen = Set<String>()
-        var unique: [WorkspaceSummary] = []
-        for workspace in store.workspaces {
-            let isMultica = workspace.id.hasPrefix("multica:") || workspace.multicaRequirement != nil
-            let key: String = if isMultica {
-                workspace.id
-            } else {
-                workspace.projectName.isEmpty ? workspace.cwd : workspace.projectName
-            }
-            if seen.insert(key).inserted {
-                unique.append(workspace)
-            }
-        }
-        return unique
+        store.displayWorkspaces
     }
 
     private func workspaceTab(_ workspace: WorkspaceSummary) -> some View {
@@ -145,40 +106,27 @@ struct DrawerHeaderView: View {
         } else {
             Color.white.opacity(0.24)
         }
-        return Button {
-            store.selectWorkspace(workspace.id)
-        } label: {
-            HStack(spacing: 4.5) {
-                StatusDot(color: dotColor, size: 5, glowing: isWorkspaceRunning || isRed || isWaiting)
-                Text(workspace.projectName)
-                    .font(isSelected ? NotchTypography.tabSelected : NotchTypography.tabIdle)
-                    .foregroundStyle(isSelected ? PulsePalette.primaryText : Color.white.opacity(0.50))
-                    .lineLimit(1)
-                if running > 1 {
-                    Text("×\(running)")
-                        .font(NotchTypography.microBadge)
-                        .monospacedDigit()
-                        .foregroundStyle(isRed ? PulsePalette.coral : PulsePalette.sky)
-                        .fixedSize()
-                }
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3.5)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(isSelected ? PulsePalette.cardFillStrong : Color.clear)
-            )
-            .overlay(
-                Capsule(style: .continuous)
-                    .stroke(isSelected ? Color.white.opacity(0.16) : Color.clear, lineWidth: 1)
-            )
-            .contentShape(Capsule(style: .continuous))
+        let accentTint: Color? = if isRed {
+            PulsePalette.coral
+        } else if isWaiting {
+            PulsePalette.amber
+        } else {
+            nil
         }
-        .buttonStyle(.plain)
-        .focusable(false)
-        .focusEffectDisabled()
-        .fixedSize(horizontal: true, vertical: false)
-        .help("\(workspace.projectName)\n\(abbreviateHome(workspace.cwd))")
+        return HeaderTabChip(
+            title: workspace.projectName,
+            dotColor: dotColor,
+            dotSize: 5,
+            dotGlowing: isWorkspaceRunning || isRed || isWaiting,
+            badgeText: running > 1 ? "×\(running)" : nil,
+            badgeColor: isRed ? PulsePalette.coral : PulsePalette.sky,
+            isSelected: isSelected,
+            accentTint: accentTint,
+            helpText: "\(workspace.projectName)\n\(abbreviateHome(workspace.cwd))",
+            action: {
+                store.selectWorkspace(workspace.id)
+            }
+        )
     }
 
     // MARK: - 旧版会话胶囊切换（无 workspaces 时回落）
@@ -187,10 +135,11 @@ struct DrawerHeaderView: View {
     private var sessionSwitcher: some View {
         let visibleSessions = Array(store.topLevelSessions.prefix(6))
         if visibleSessions.count > 1 {
-            headerTabScrollContainer {
-                HStack(spacing: 5) {
+            HeaderTabScrollContainer(selectedScrollId: store.selectedSessionId) {
+                HStack(spacing: 12) {
                     ForEach(visibleSessions) { session in
                         sessionPill(session)
+                            .id(session.sessionId)
                     }
                 }
             }
@@ -274,52 +223,290 @@ struct DrawerHeaderView: View {
         let title = pillTitle(for: session)
         let prettyPath = abbreviateHome(session.cwd)
 
-        return Button {
-            store.selectSession(session.sessionId)
-        } label: {
-            HStack(spacing: 4) {
-                StatusDot(color: tint, size: 5.5, glowing: false)
-                Text(title)
-                    .font(NotchTypography.rowSecondary)
-                    .foregroundStyle(isSelected ? PulsePalette.primaryText : Color.white.opacity(0.50))
-                    .lineLimit(1)
-                if childCount > 0 {
-                    Text("+\(childCount)")
-                        .font(NotchTypography.microBadge)
-                        .monospacedDigit()
-                        .foregroundStyle(PulsePalette.metaText)
+        return HeaderTabChip(
+            title: title,
+            dotColor: tint,
+            dotSize: 5,
+            dotGlowing: false,
+            badgeText: childCount > 0 ? "+\(childCount)" : nil,
+            badgeColor: PulsePalette.metaText,
+            isSelected: isSelected,
+            accentTint: session.projection.health == .alert ? PulsePalette.coral : nil,
+            helpText: "\(title)\n\(prettyPath)",
+            action: {
+                store.selectSession(session.sessionId)
+            }
+        )
+    }
+}
+
+// MARK: - 自适应双侧柔边渐变滚动容器
+
+private struct HeaderTabScrollBounds: Equatable {
+    let minX: CGFloat
+    let maxX: CGFloat
+}
+
+private struct HeaderTabScrollBoundsKey: PreferenceKey {
+    static let defaultValue: HeaderTabScrollBounds? = nil
+    static func reduce(value: inout HeaderTabScrollBounds?, nextValue: () -> HeaderTabScrollBounds?) {
+        if let next = nextValue() {
+            value = next
+        }
+    }
+}
+
+/// 顶栏横向 Tab 容器：在 macOS 15+ 使用原生 `.onScrollGeometryChange` 逐帧追踪滚动偏移（macOS 14 走 PreferenceKey 兜底），
+/// 溢出侧按需平滑拉出 36pt 纯黑四阶柔边渐隐（零 `.mask` / `.compositingGroup`），点击边缘 Tab 自动居中滚入。
+private struct HeaderTabScrollContainer<Content: View>: View {
+    let selectedScrollId: String?
+    @ViewBuilder let content: () -> Content
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var showLeadingFade = false
+    @State private var showTrailingFade = false
+
+    private let coordinateSpaceName = "vigilHeaderTabScroll"
+    private let fadeWidth: CGFloat = 36
+    private let barHeight: CGFloat = 30
+
+    var body: some View {
+        GeometryReader { proxy in
+            let viewportWidth = proxy.size.width
+            ScrollViewReader { scrollProxy in
+                scrollBody(viewportWidth: viewportWidth)
+                    .onChange(of: selectedScrollId) { _, nextId in
+                        guard let nextId, !nextId.isEmpty else { return }
+                        if reduceMotion {
+                            scrollProxy.scrollTo(nextId, anchor: .center)
+                        } else {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
+                                scrollProxy.scrollTo(nextId, anchor: .center)
+                            }
+                        }
+                    }
+                    .overlay(alignment: .leading) {
+                        LinearGradient(
+                            stops: [
+                                .init(color: PulsePalette.island, location: 0.0),
+                                .init(color: PulsePalette.island.opacity(0.95), location: 0.28),
+                                .init(color: PulsePalette.island.opacity(0.58), location: 0.64),
+                                .init(color: PulsePalette.island.opacity(0.0), location: 1.0),
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .frame(width: fadeWidth)
+                        .opacity(showLeadingFade ? 1 : 0)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: showLeadingFade)
+                        .allowsHitTesting(false)
+                    }
+                    .overlay(alignment: .trailing) {
+                        LinearGradient(
+                            stops: [
+                                .init(color: PulsePalette.island.opacity(0.0), location: 0.0),
+                                .init(color: PulsePalette.island.opacity(0.58), location: 0.36),
+                                .init(color: PulsePalette.island.opacity(0.95), location: 0.72),
+                                .init(color: PulsePalette.island, location: 1.0),
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .frame(width: fadeWidth)
+                        .opacity(showTrailingFade ? 1 : 0)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: showTrailingFade)
+                        .allowsHitTesting(false)
+                    }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(height: barHeight)
+    }
+
+    @ViewBuilder
+    private func scrollBody(viewportWidth: CGFloat) -> some View {
+        if #available(macOS 15.0, *) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                content()
+                    .padding(.leading, 2)
+                    .padding(.trailing, 18)
+                    .frame(minWidth: viewportWidth, alignment: .leading)
+            }
+            .frame(width: viewportWidth, height: barHeight)
+            .onScrollGeometryChange(for: HeaderTabScrollOverflow.self) { geo in
+                let offsetX = geo.contentOffset.x + geo.contentInsets.leading
+                let maxOffset = max(0, geo.contentSize.width - geo.containerSize.width)
+                return HeaderTabScrollOverflow(
+                    leading: offsetX > 1.5,
+                    trailing: maxOffset > 2.0 && (maxOffset - offsetX) > 1.5
+                )
+            } action: { _, next in
+                if next.leading != showLeadingFade {
+                    showLeadingFade = next.leading
+                }
+                if next.trailing != showTrailingFade {
+                    showTrailingFade = next.trailing
                 }
             }
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3)
-            .background(
+        } else {
+            ScrollView(.horizontal, showsIndicators: false) {
+                content()
+                    .padding(.leading, 2)
+                    .padding(.trailing, 18)
+                    .background(
+                        GeometryReader { contentGeo in
+                            let frame = contentGeo.frame(in: .named(coordinateSpaceName))
+                            Color.clear.preference(
+                                key: HeaderTabScrollBoundsKey.self,
+                                value: HeaderTabScrollBounds(minX: frame.minX, maxX: frame.maxX)
+                            )
+                        }
+                    )
+                    .frame(minWidth: viewportWidth, alignment: .leading)
+            }
+            .coordinateSpace(name: coordinateSpaceName)
+            .frame(width: viewportWidth, height: barHeight)
+            .onPreferenceChange(HeaderTabScrollBoundsKey.self) { bounds in
+                guard let bounds, viewportWidth > 0 else { return }
+                let leadingOverflow = bounds.minX < -2.0
+                let trailingOverflow = bounds.maxX > viewportWidth + 2.0
+                if leadingOverflow != showLeadingFade {
+                    showLeadingFade = leadingOverflow
+                }
+                if trailingOverflow != showTrailingFade {
+                    showTrailingFade = trailingOverflow
+                }
+            }
+        }
+    }
+}
+
+private struct HeaderTabScrollOverflow: Equatable {
+    let leading: Bool
+    let trailing: Bool
+}
+
+// MARK: - 轻盈无框 Tab 标签（纯字阶 + 贴底 1.5pt 羽化光带）
+
+private struct HeaderTabChip: View {
+    let title: String
+    let dotColor: Color
+    let dotSize: CGFloat
+    let dotGlowing: Bool
+    let badgeText: String?
+    let badgeColor: Color
+    let isSelected: Bool
+    let accentTint: Color?
+    let helpText: String
+    let action: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+
+    private var indicatorTint: Color {
+        accentTint ?? Color.white
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                StatusDot(
+                    color: dotColor,
+                    size: max(4.5, dotSize - 0.5),
+                    glowing: dotGlowing
+                )
+                .opacity(isSelected || dotGlowing || isHovered ? 1.0 : 0.72)
+
+                Text(title)
+                    .font(isSelected ? NotchTypography.tabSelected : NotchTypography.tabIdle)
+                    .tracking(isSelected ? -0.1 : 0)
+                    .foregroundStyle(textColor)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                if let badgeText {
+                    Text(badgeText)
+                        .font(NotchTypography.microBadge)
+                        .monospacedDigit()
+                        .foregroundStyle(badgeColor.opacity(isSelected ? 1.0 : 0.78))
+                        .fixedSize()
+                }
+            }
+            .padding(.horizontal, 2)
+            .padding(.top, 5)
+            .padding(.bottom, 8)
+            .frame(height: 30, alignment: .bottom)
+            .overlay(alignment: .bottom) {
+                // 贴底 1.5pt 两端羽化纤细指示光带（精准跟随 Tab 自身宽度，零盒零框）
                 Capsule(style: .continuous)
-                    .fill(isSelected ? PulsePalette.cardFillStrong : PulsePalette.cardFill)
-            )
-            .overlay(
-                Capsule(style: .continuous)
-                    .stroke(isSelected ? Color.white.opacity(0.22) : Color.clear, lineWidth: 1)
-            )
-            .contentShape(Capsule(style: .continuous))
+                    .fill(
+                        LinearGradient(
+                            stops: [
+                                .init(color: indicatorTint.opacity(0.0), location: 0.0),
+                                .init(color: indicatorTint.opacity(isSelected ? 0.88 : 0.28), location: 0.22),
+                                .init(color: indicatorTint.opacity(isSelected ? 0.94 : 0.28), location: 0.78),
+                                .init(color: indicatorTint.opacity(0.0), location: 1.0),
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    )
+                    .frame(height: 1.5)
+                    .padding(.horizontal, 2)
+                    .opacity(isSelected ? 1.0 : (isHovered ? 0.48 : 0.0))
+            }
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .focusable(false)
         .focusEffectDisabled()
-        .fixedSize(horizontal: true, vertical: false)
-        .help("\(title)\n\(prettyPath)")
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isHovered)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: isSelected)
+        .help(helpText)
     }
 
-    private func iconButton(systemName: String, help: String, action: @escaping () -> Void) -> some View {
+    private var textColor: Color {
+        if isSelected {
+            return PulsePalette.primaryText
+        }
+        return isHovered ? Color.white.opacity(0.82) : Color.white.opacity(0.42)
+    }
+}
+
+private struct HeaderCollapseIconButton: View {
+    let systemName: String
+    let help: String
+    let action: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+
+    var body: some View {
         Button(action: action) {
             Image(systemName: systemName)
                 .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(PulsePalette.secondaryText)
+                .foregroundStyle(isHovered ? PulsePalette.primaryText : PulsePalette.secondaryText)
                 .frame(width: 22, height: 22)
-                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .background(
+                    RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                        .fill(Color.white.opacity(isHovered ? 0.11 : 0.0))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                        .strokeBorder(Color.white.opacity(isHovered ? 0.14 : 0.0), lineWidth: 0.5)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
         }
         .buttonStyle(.plain)
         .focusable(false)
         .focusEffectDisabled()
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isHovered)
         .help(help)
     }
 }

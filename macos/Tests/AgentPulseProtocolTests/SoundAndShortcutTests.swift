@@ -403,4 +403,205 @@ final class SoundAndShortcutTests: XCTestCase {
 
         XCTAssertEqual(played, [.alert, .alert])
     }
+
+    @MainActor
+    func testCycleWorkspaceTabFollowsDeduplicatedOrderAndWrapsAround() throws {
+        let store = PulseStore()
+        let json = """
+        [
+          {
+            "id": "ws-a",
+            "projectName": "agentBuild",
+            "cwd": "/Users/dev/agentBuild",
+            "agentTypes": ["antigravity"],
+            "primarySessionId": "s-a",
+            "isBusy": true,
+            "activeWorkerCount": 1,
+            "totalSessionCount": 1,
+            "health": "healthy",
+            "lastActivityAt": 1759260100000,
+            "headline": "a",
+            "waves": []
+          },
+          {
+            "id": "ws-a-dup",
+            "projectName": "agentBuild",
+            "cwd": "/Users/dev/agentBuild",
+            "agentTypes": ["claude-code"],
+            "primarySessionId": "s-a2",
+            "isBusy": false,
+            "activeWorkerCount": 0,
+            "totalSessionCount": 1,
+            "health": "healthy",
+            "lastActivityAt": 1759260090000,
+            "headline": "dup",
+            "waves": []
+          },
+          {
+            "id": "ws-b",
+            "projectName": "exp-strategy",
+            "cwd": "/Users/dev/exp-strategy",
+            "agentTypes": ["pi"],
+            "primarySessionId": "s-b",
+            "isBusy": false,
+            "activeWorkerCount": 0,
+            "totalSessionCount": 1,
+            "health": "healthy",
+            "lastActivityAt": 1759260080000,
+            "headline": "b",
+            "waves": []
+          },
+          {
+            "id": "multica:issue-1",
+            "projectName": "exp-strategy",
+            "cwd": "/Users/dev/multica/1",
+            "agentTypes": ["codex"],
+            "primarySessionId": "s-m1",
+            "isBusy": true,
+            "activeWorkerCount": 1,
+            "totalSessionCount": 1,
+            "health": "healthy",
+            "lastActivityAt": 1759260070000,
+            "headline": "m1",
+            "waves": []
+          }
+        ]
+        """
+        let workspaces = try JSONDecoder().decode([WorkspaceSummary].self, from: Data(json.utf8))
+        store.applySnapshot(sessions: [], workspaces: workspaces)
+
+        // 去重后应有 3 个 Tab：ws-a、ws-b、multica:issue-1（ws-a-dup 被去重）
+        XCTAssertEqual(store.displayWorkspaces.map(\.id), ["ws-a", "ws-b", "multica:issue-1"])
+        XCTAssertEqual(store.switchableHeaderTabCount, 3)
+
+        store.selectWorkspace("ws-a")
+        XCTAssertTrue(store.cycleWorkspaceTab())
+        XCTAssertEqual(store.selectedWorkspaceId, "ws-b")
+
+        XCTAssertTrue(store.cycleWorkspaceTab())
+        XCTAssertEqual(store.selectedWorkspaceId, "multica:issue-1")
+
+        XCTAssertTrue(store.cycleWorkspaceTab())
+        XCTAssertEqual(store.selectedWorkspaceId, "ws-a")
+
+        // 仅 1 个项目时返回 false
+        store.applySnapshot(sessions: [], workspaces: [workspaces[0]])
+        XCTAssertEqual(store.switchableHeaderTabCount, 1)
+        XCTAssertFalse(store.cycleWorkspaceTab())
+    }
+
+    @MainActor
+    func testExpandedTabSwitchHotKeyGuardrails() {
+        // 正常展开 + 多个项目 → 启用
+        XCTAssertTrue(
+            NotchPanelController.shouldEnableExpandedTabSwitchHotKey(
+                isVisible: true,
+                isHiddenForFullscreen: false,
+                isExpanded: true,
+                isPinned: false,
+                isPointerInsideExpandedPanel: false,
+                isInlineInputActive: false,
+                hasOtherKeyWindow: false,
+                isPanelEditingText: false,
+                switchableTabCount: 2
+            )
+        )
+
+        // 收起态或只有 1 个项目 → 绝不启用
+        XCTAssertFalse(
+            NotchPanelController.shouldEnableExpandedTabSwitchHotKey(
+                isVisible: true,
+                isHiddenForFullscreen: false,
+                isExpanded: false,
+                isPinned: false,
+                isPointerInsideExpandedPanel: true,
+                isInlineInputActive: false,
+                hasOtherKeyWindow: false,
+                isPanelEditingText: false,
+                switchableTabCount: 3
+            )
+        )
+        XCTAssertFalse(
+            NotchPanelController.shouldEnableExpandedTabSwitchHotKey(
+                isVisible: true,
+                isHiddenForFullscreen: false,
+                isExpanded: true,
+                isPinned: false,
+                isPointerInsideExpandedPanel: true,
+                isInlineInputActive: false,
+                hasOtherKeyWindow: false,
+                isPanelEditingText: false,
+                switchableTabCount: 1
+            )
+        )
+
+        // 常驻钉住时：鼠标在岛外必须释放给底层编辑器，鼠标移入岛内才启用
+        XCTAssertFalse(
+            NotchPanelController.shouldEnableExpandedTabSwitchHotKey(
+                isVisible: true,
+                isHiddenForFullscreen: false,
+                isExpanded: true,
+                isPinned: true,
+                isPointerInsideExpandedPanel: false,
+                isInlineInputActive: false,
+                hasOtherKeyWindow: false,
+                isPanelEditingText: false,
+                switchableTabCount: 3
+            )
+        )
+        XCTAssertTrue(
+            NotchPanelController.shouldEnableExpandedTabSwitchHotKey(
+                isVisible: true,
+                isHiddenForFullscreen: false,
+                isExpanded: true,
+                isPinned: true,
+                isPointerInsideExpandedPanel: true,
+                isInlineInputActive: false,
+                hasOtherKeyWindow: false,
+                isPanelEditingText: false,
+                switchableTabCount: 3
+            )
+        )
+
+        // 设置窗获焦 / 行内输入 / 面板编辑文本 → 绝不抢占 Tab
+        XCTAssertFalse(
+            NotchPanelController.shouldEnableExpandedTabSwitchHotKey(
+                isVisible: true,
+                isHiddenForFullscreen: false,
+                isExpanded: true,
+                isPinned: false,
+                isPointerInsideExpandedPanel: true,
+                isInlineInputActive: false,
+                hasOtherKeyWindow: true,
+                isPanelEditingText: false,
+                switchableTabCount: 3
+            )
+        )
+        XCTAssertFalse(
+            NotchPanelController.shouldEnableExpandedTabSwitchHotKey(
+                isVisible: true,
+                isHiddenForFullscreen: false,
+                isExpanded: true,
+                isPinned: false,
+                isPointerInsideExpandedPanel: true,
+                isInlineInputActive: true,
+                hasOtherKeyWindow: false,
+                isPanelEditingText: false,
+                switchableTabCount: 3
+            )
+        )
+        XCTAssertFalse(
+            NotchPanelController.shouldEnableExpandedTabSwitchHotKey(
+                isVisible: true,
+                isHiddenForFullscreen: false,
+                isExpanded: true,
+                isPinned: false,
+                isPointerInsideExpandedPanel: true,
+                isInlineInputActive: false,
+                hasOtherKeyWindow: false,
+                isPanelEditingText: true,
+                switchableTabCount: 3
+            )
+        )
+    }
 }

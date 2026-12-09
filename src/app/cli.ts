@@ -1476,6 +1476,9 @@ async function runDaemon(options: CliOptions): Promise<number> {
     },
     costWorkshop,
     isSourceMonitoringEnabled: (sourceId) => sourceRegistry.isMonitoringEnabled(sourceId),
+    onSessionSettled: () => {
+      smartflowSyncer?.scheduleSettledSync();
+    },
     onLog: (message) => process.stderr.write(`[vigil] ${message}\n`),
   });
   daemonRef = daemon;
@@ -1503,7 +1506,7 @@ async function runDaemon(options: CliOptions): Promise<number> {
       traceRecorder.record('smartflow_sync_error', { detail: detail.slice(0, 400) });
     },
   });
-  // 停用 15 分钟周期性后台 sync+mine，保留 smartflowSyncer.runOrWait() 供用户主动刷新耗能透视/工坊时按需执行
+  // 停用 15 分钟周期性后台 sync+mine，改为会话结算防抖（60s）+ 5 分钟冷却的事件驱动增量同步，并保留 smartflowSyncer.runOrWait() 供用户主动刷新耗能透视/工坊时按需执行
   let coldStartSyncTimer: ReturnType<typeof setTimeout> | undefined;
   const smartflowDbPath = defaultSmartFlowTraceDbPath();
   if (shouldTriggerColdStartSmartFlowSync(smartflowDbPath)) {

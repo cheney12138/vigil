@@ -168,9 +168,6 @@ struct VigilAboutBrandHeroCard: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isIconHovered = false
-    @State private var isRepoLinkHovered = false
-
-    private static let githubRepoURL = URL(string: "https://github.com/cheney12138/vigil")!
 
     /// 品牌图标渲染尺寸与内部心电基线纵坐标比例（对应 app_icon_ui.png 视觉心电横轴 68.3% 处）。
     private let iconSize: CGFloat = 122
@@ -238,37 +235,14 @@ struct VigilAboutBrandHeroCard: View {
                         isIconHovered = hovering
                     }
 
-                VStack(spacing: 6) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text("Vigil")
-                            .font(VigilSettingsTypography.pageTitle)
-                            .foregroundStyle(VigilSettingsTheme.pageTitle)
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text("Vigil")
+                        .font(VigilSettingsTypography.pageTitle)
+                        .foregroundStyle(VigilSettingsTheme.pageTitle)
 
-                        Text(versionText)
-                            .font(VigilSettingsTypography.codeMedium)
-                            .foregroundStyle(VigilSettingsTheme.rowDescription)
-                    }
-
-                    Button {
-                        NSWorkspace.shared.open(Self.githubRepoURL)
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text("https://github.com/cheney12138/vigil")
-                                .font(VigilSettingsTypography.code)
-                            Image(systemName: "arrow.up.right")
-                                .font(VigilSettingsTypography.captionStrong)
-                        }
-                        .foregroundStyle(isRepoLinkHovered ? PulsePalette.sky : Color.white.opacity(0.56))
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .focusable(false)
-                    .focusEffectDisabled()
-                    .onHover { hovering in
-                        isRepoLinkHovered = hovering
-                    }
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isRepoLinkHovered)
-                    .help("在浏览器打开 Vigil GitHub 开源仓库")
+                    Text(versionText)
+                        .font(VigilSettingsTypography.codeMedium)
+                        .foregroundStyle(VigilSettingsTheme.rowDescription)
                 }
             }
             .frame(maxWidth: .infinity)

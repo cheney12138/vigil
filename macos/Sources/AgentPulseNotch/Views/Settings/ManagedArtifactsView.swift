@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 // ============================================================================
@@ -19,10 +20,19 @@ import SwiftUI
 struct ManagedArtifactsView: View {
     let store: PulseStore
     var showPageHeader: Bool = true
+    var onUpgradeToL3: ((PolicyRulePrefillDraft) -> Void)? = nil
+    var onNarrowPolicyGuard: ((ManagedArtifactItem) -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var expandedItemIds: Set<String> = []
+    @State private var confirmingUninstallItemId: String?
     @State private var showAdvancedPurge: Bool = false
+
+    private var expandCollapseAnimation: Animation {
+        reduceMotion
+            ? .easeOut(duration: 0.14)
+            : .spring(response: 0.24, dampingFraction: 0.84)
+    }
 
     private var snapshot: ManagedArtifactsSnapshot? {
         store.managedArtifacts
@@ -50,6 +60,14 @@ struct ManagedArtifactsView: View {
         .onAppear {
             if store.isConnected && store.managedArtifacts == nil {
                 store.refreshManagedArtifacts()
+            }
+        }
+        .onDisappear {
+            confirmingUninstallItemId = nil
+        }
+        .onChange(of: store.inFlightManagedArtifactAction) { _, next in
+            if next != nil {
+                confirmingUninstallItemId = nil
             }
         }
     }
@@ -417,7 +435,7 @@ struct ManagedArtifactsView: View {
                     }
 
                     if let eff = item.effectiveness {
-                        effectivenessBar(eff)
+                        effectivenessBar(eff, item: item)
                     }
 
                     VStack(alignment: .leading, spacing: 4) {
@@ -471,12 +489,15 @@ struct ManagedArtifactsView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
                 if item.removable {
+                    let isConfirmingThisRow = confirmingUninstallItemId == item.id
                     VigilActionButton(
-                        title: isItemInFlight ? "处理中…" : resolvedActionLabel,
-                        icon: isItemInFlight ? "hourglass" : "arrow.uturn.backward",
+                        title: isItemInFlight ? "处理中…" : (isConfirmingThisRow ? "收起确认" : resolvedActionLabel),
+                        icon: isItemInFlight ? "hourglass" : (isConfirmingThisRow ? "xmark" : "arrow.uturn.backward"),
                         tone: item.category == .legacyRule ? .destructive : .neutral
                     ) {
-                        store.uninstallManagedArtifact(id: item.id)
+                        withAnimation(expandCollapseAnimation) {
+                            confirmingUninstallItemId = isConfirmingThisRow ? nil : item.id
+                        }
                     }
                     .disabled(isBusy)
                     .opacity(isBusy ? 0.60 : 1.0)
@@ -488,6 +509,10 @@ struct ManagedArtifactsView: View {
                         .fixedSize(horizontal: true, vertical: false)
                         .layoutPriority(1)
                 }
+            }
+
+            if item.removable && confirmingUninstallItemId == item.id {
+                singleItemUninstallConfirmBanner(item, actionLabel: resolvedActionLabel)
             }
 
             if isExpanded {
@@ -541,11 +566,82 @@ struct ManagedArtifactsView: View {
         .padding(.top, 2)
     }
 
+    private func singleItemUninstallConfirmBanner(
+        _ item: ManagedArtifactItem,
+        actionLabel: String
+    ) -> some View {
+        let titleText = nonEmpty(item.title) ?? item.id
+        let shownPath = nonEmpty(item.displayPath) ?? item.targetPath
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(VigilSettingsTypography.controlStrong)
+                    .foregroundStyle(PulsePalette.coral)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("确认\(actionLabel)「\(titleText)」？")
+                        .font(VigilSettingsTypography.controlStrong)
+                        .foregroundStyle(PulsePalette.coral)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Text(shownPath.isEmpty
+                        ? "移除前自动备份到 ~/.vigil/backups/，可在备份目录找回。"
+                        : "将从 \(shownPath) 安全移除（改动前自动备份到 ~/.vigil/backups/）。")
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(VigilSettingsTheme.rowDescription)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                HStack(spacing: 8) {
+                    VigilActionButton(
+                        title: "取消",
+                        tone: .neutral,
+                        compact: true
+                    ) {
+                        withAnimation(expandCollapseAnimation) {
+                            confirmingUninstallItemId = nil
+                        }
+                    }
+
+                    VigilActionButton(
+                        title: "确认\(actionLabel)",
+                        icon: "trash",
+                        tone: .destructive,
+                        compact: true
+                    ) {
+                        confirmingUninstallItemId = nil
+                        store.uninstallManagedArtifact(id: item.id)
+                    }
+                    .disabled(isBusy)
+                }
+                .layoutPriority(1)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(
+            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                .fill(PulsePalette.coral.opacity(0.08))
+                .overlay(
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                        .stroke(PulsePalette.coral.opacity(0.28), lineWidth: 1)
+                )
+        )
+    }
+
     @ViewBuilder
-    private func effectivenessBar(_ eff: ArtifactEffectivenessReport) -> some View {
+    private func effectivenessBar(
+        _ eff: ArtifactEffectivenessReport,
+        item: ManagedArtifactItem
+    ) -> some View {
         let statusColor = effectivenessStatusColor(eff.status)
         let badgeText = nonEmpty(eff.badgeLabel) ?? defaultEffectivenessBadgeLabel(eff.status)
-        let suggestion = suggestedActionMeta(eff.suggestedAction)
+        let suggestion = ArtifactEffectivenessAction(rawValue: eff.suggestedAction)
+        let isActionDisabled = isBusy || (suggestion == .uninstallDormant && !item.removable)
 
         HStack(alignment: .center, spacing: 8) {
             HStack(spacing: 5) {
@@ -572,11 +668,14 @@ struct ManagedArtifactsView: View {
             }
 
             if let suggestion {
-                Text(suggestion.title)
-                    .font(VigilSettingsTypography.captionStrong)
-                    .foregroundStyle(suggestion.tint)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                EffectivenessSuggestionButton(
+                    title: suggestion.title,
+                    tint: suggestion.tint,
+                    tooltip: suggestion.tooltip(for: item),
+                    isDisabled: isActionDisabled
+                ) {
+                    handleEffectivenessSuggestion(suggestion, for: item)
+                }
             }
         }
         .padding(.horizontal, 10)
@@ -585,6 +684,56 @@ struct ManagedArtifactsView: View {
             RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
                 .fill(VigilSettingsTheme.insetSurface)
         )
+    }
+
+    private func handleEffectivenessSuggestion(
+        _ suggestion: ArtifactEffectivenessAction,
+        for item: ManagedArtifactItem
+    ) {
+        switch suggestion {
+        case .upgradeL3:
+            if let draft = PolicyRulePrefillBuilder.fromManagedArtifact(item) {
+                onUpgradeToL3?(draft)
+            }
+        case .narrowOrRemove:
+            let route = Self.narrowActionRoute(
+                for: item,
+                persistedRules: store.approvalAudit.persistedRules
+            )
+            switch route {
+            case .rulesWorkbench:
+                onNarrowPolicyGuard?(item)
+            case .openFile(let fileURL):
+                AgentInstructionFileResolver.openFileURL(fileURL)
+            case .togglePreview:
+                withAnimation(expandCollapseAnimation) {
+                    togglePreview(item.id)
+                }
+            }
+        case .uninstallDormant:
+            guard item.removable else { return }
+            withAnimation(expandCollapseAnimation) {
+                confirmingUninstallItemId = item.id
+            }
+        }
+    }
+
+    static func narrowActionRoute(
+        for item: ManagedArtifactItem,
+        persistedRules: [PersistedCommandGuardSummary]
+    ) -> ArtifactNarrowActionRoute {
+        if item.category == .policyGuard
+            || PolicyRuleArtifactMatcher.matchRule(for: item, in: persistedRules) != nil {
+            return .rulesWorkbench
+        }
+        let rawPath = (item.targetPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? item.displayPath
+            : item.targetPath).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rawPath.isEmpty {
+            let expanded = (rawPath as NSString).expandingTildeInPath
+            return .openFile(URL(fileURLWithPath: expanded))
+        }
+        return .togglePreview
     }
 
     private func effectivenessStatusColor(_ status: ArtifactEffectivenessStatus) -> Color {
@@ -609,19 +758,6 @@ struct ManagedArtifactsView: View {
         case .highNoise: return "误杀偏高"
         case .dormant: return "长期休眠"
         case .observing: return "观察中"
-        }
-    }
-
-    private func suggestedActionMeta(_ raw: String?) -> (title: String, tint: Color)? {
-        switch nonEmpty(raw) {
-        case "upgrade_l3":
-            return ("↗ 建议升 L3", PulsePalette.coral)
-        case "narrow_or_remove":
-            return ("↗ 建议收窄", PulsePalette.amber)
-        case "uninstall_dormant":
-            return ("可卸载减负", VigilSettingsTheme.rowDescription)
-        default:
-            return nil
         }
     }
 
@@ -873,5 +1009,114 @@ private struct TwoStepDangerousActionControl: View {
         autoCancelTask = nil
         isConfirming = false
         onConfirm()
+    }
+}
+
+enum ArtifactEffectivenessAction: String, Equatable, Sendable {
+    case upgradeL3 = "upgrade_l3"
+    case narrowOrRemove = "narrow_or_remove"
+    case uninstallDormant = "uninstall_dormant"
+
+    init?(rawValue: String?) {
+        guard let trimmed = rawValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              let resolved = Self(rawValue: trimmed) else {
+            return nil
+        }
+        self = resolved
+    }
+
+    var title: String {
+        switch self {
+        case .upgradeL3:
+            return "↗ 建议升 L3"
+        case .narrowOrRemove:
+            return "↗ 建议收窄"
+        case .uninstallDormant:
+            return "可卸载减负"
+        }
+    }
+
+    var tint: Color {
+        switch self {
+        case .upgradeL3:
+            return PulsePalette.coral
+        case .narrowOrRemove:
+            return PulsePalette.amber
+        case .uninstallDormant:
+            return VigilSettingsTheme.rowDescription
+        }
+    }
+
+    func tooltip(for item: ManagedArtifactItem) -> String {
+        switch self {
+        case .upgradeL3:
+            return "前往「审批与门禁」并预填 L3 前置拦截草稿"
+        case .narrowOrRemove:
+            if item.category == .policyGuard {
+                return "前往「审批与门禁」定位并收窄对应拦截规则"
+            }
+            return "打开对应托管文件以收窄或精简规则范围"
+        case .uninstallDormant:
+            return item.removable
+                ? "触发单条安全卸载二次确认，移除长期休眠项"
+                : "当前项为只读托管，暂不支持卸载"
+        }
+    }
+}
+
+enum ArtifactNarrowActionRoute: Equatable {
+    case rulesWorkbench
+    case openFile(URL)
+    case togglePreview
+}
+
+private struct EffectivenessSuggestionButton: View {
+    let title: String
+    let tint: Color
+    let tooltip: String
+    let isDisabled: Bool
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(VigilSettingsTypography.captionStrong)
+                .foregroundStyle(tint.opacity(isDisabled ? 0.50 : (isHovered ? 1.0 : 0.92)))
+                .lineLimit(1)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3.5)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(tint.opacity(isHovered && !isDisabled ? 0.20 : 0.12))
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .stroke(tint.opacity(isHovered && !isDisabled ? 0.42 : 0.20), lineWidth: 1)
+                        )
+                )
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+        .focusable(false)
+        .focusEffectDisabled()
+        .disabled(isDisabled)
+        .onHover { hovering in
+            isHovered = hovering
+            if hovering && !isDisabled {
+                NSCursor.pointingHand.set()
+            } else {
+                NSCursor.arrow.set()
+            }
+        }
+        .onDisappear {
+            if isHovered {
+                isHovered = false
+                NSCursor.arrow.set()
+            }
+        }
+        .animation(.easeOut(duration: 0.12), value: isHovered)
+        .help(tooltip)
     }
 }

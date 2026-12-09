@@ -1474,41 +1474,107 @@ final class AntigravityAXApprovalBridge {
                 return (.cardAlreadyGone, "already_gone", diag)
             }
 
-            let freshRadioIdx = Self.selectRadioIndex(for: choice, in: freshCard.radioTitles) ?? targetRadioIndex
-            diag["freshRadioCount"] = String(freshCard.radioButtons.count)
+            var activeCard = freshCard
+            let freshRadioIdx = Self.selectRadioIndex(for: choice, in: activeCard.radioTitles) ?? targetRadioIndex
+            diag["freshRadioCount"] = String(activeCard.radioButtons.count)
             diag["freshRadioIdx"] = freshRadioIdx.map(String.init) ?? "nil"
-            diag["hasSkipBtn"] = freshCard.skipButton != nil ? "true" : "false"
-            diag["hasSubmitBtn"] = freshCard.submitButton != nil ? "true" : "false"
+            diag["hasSkipBtn"] = activeCard.skipButton != nil ? "true" : "false"
+            diag["hasSubmitBtn"] = activeCard.submitButton != nil ? "true" : "false"
 
-            if let idx = freshRadioIdx, freshCard.radioButtons.indices.contains(idx) {
-                let radio = freshCard.radioButtons[idx]
-                let valBefore = Self.axIntAttribute(radio, kAXValueAttribute as CFString)
+            if let idx = freshRadioIdx, activeCard.radioButtons.indices.contains(idx) {
+                var currentRadio = activeCard.radioButtons[idx]
+                let valBefore = Self.axIntAttribute(currentRadio, kAXValueAttribute as CFString)
+                let selectedBefore = Self.isRadioButtonSelected(currentRadio)
                 diag["radioValBefore"] = valBefore.map(String.init) ?? "nil"
+                diag["radioSelBefore"] = selectedBefore ? "true" : "false"
 
-                if valBefore != 1 {
-                    let pressErr1 = AXUIElementPerformAction(radio, kAXPressAction as CFString)
+                func rescanTargetCard() -> ExtractedApprovalCard? {
+                    let latestCards = Self.scanAntigravityCards(appElem: appElem).approvalCards
+                    return Self.findMatchingApprovalCard(
+                        in: latestCards,
+                        headline: expectedHeadline,
+                        radioTitles: expectedRadioTitles
+                    )
+                }
+
+                func checkSelectedAfterRescan() -> Bool {
+                    if Self.isRadioButtonSelected(currentRadio) {
+                        return true
+                    }
+                    if let rescanned = rescanTargetCard(),
+                       rescanned.radioButtons.indices.contains(idx) {
+                        activeCard = rescanned
+                        currentRadio = rescanned.radioButtons[idx]
+                        return Self.isRadioButtonSelected(currentRadio)
+                    }
+                    return false
+                }
+
+                var isSelected = selectedBefore
+                if !isSelected {
+                    // Stage 1: 直接对 AXRadioButton 发 AXPress，并用重扫句柄核验（兼容 React 重渲染换节点）
+                    let pressErr1 = AXUIElementPerformAction(currentRadio, kAXPressAction as CFString)
                     diag["radioPressErr1"] = String(pressErr1.rawValue)
-                    usleep(140_000)
-
-                    if Self.axIntAttribute(radio, kAXValueAttribute as CFString) != 1 {
-                        // 子元素 AXFocused 不会调用 NSRunningApplication.activate() 抢窗口焦点
-                        _ = AXUIElementSetAttributeValue(radio, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-                        _ = AXUIElementSetAttributeValue(radio, kAXValueAttribute as CFString, kCFBooleanTrue)
-                        let pressErr2 = AXUIElementPerformAction(radio, kAXPressAction as CFString)
-                        diag["radioPressErr2"] = String(pressErr2.rawValue)
-                        usleep(160_000)
+                    usleep(150_000)
+                    isSelected = checkSelectedAfterRescan()
+                    if isSelected {
+                        diag["radioStage"] = "stage1_press"
                     }
                 }
-                let valAfter = Self.axIntAttribute(radio, kAXValueAttribute as CFString)
-                diag["radioValAfter"] = valAfter.map(String.init) ?? "nil"
 
-                if valAfter != 1 {
+                if !isSelected {
+                    // Stage 2: 子元素 AXFocused（不切窗）+ AXValue(1)/AXSelected(true) + AXPress
+                    _ = AXUIElementSetAttributeValue(currentRadio, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                    _ = AXUIElementSetAttributeValue(currentRadio, kAXValueAttribute as CFString, NSNumber(value: 1))
+                    _ = AXUIElementSetAttributeValue(currentRadio, kAXSelectedAttribute as CFString, kCFBooleanTrue)
+                    let pressErr2 = AXUIElementPerformAction(currentRadio, kAXPressAction as CFString)
+                    diag["radioPressErr2"] = String(pressErr2.rawValue)
+                    usleep(160_000)
+                    isSelected = checkSelectedAfterRescan()
+                    if isSelected {
+                        diag["radioStage"] = "stage2_focus_val_press"
+                    }
+                }
+
+                if !isSelected {
+                    // Stage 3: React 自定义单选行常把 onClick 绑在子文本或包裹单行 AXGroup 上
+                    // 安全约束：父容器必须是仅含 1 个 AXRadioButton 且不含 AXButton 的单选项行
+                    if let childTarget = Self.firstStaticTextDescendant(of: currentRadio) {
+                        let childErr = AXUIElementPerformAction(childTarget, kAXPressAction as CFString)
+                        diag["radioChildPressErr"] = String(childErr.rawValue)
+                        usleep(150_000)
+                        isSelected = checkSelectedAfterRescan()
+                        if isSelected {
+                            diag["radioStage"] = "stage3_child_press"
+                        }
+                    }
+                    if !isSelected, let rowGroup = Self.safeSingleRadioParentGroup(of: currentRadio) {
+                        let parentErr = AXUIElementPerformAction(rowGroup, kAXPressAction as CFString)
+                        diag["radioParentPressErr"] = String(parentErr.rawValue)
+                        usleep(180_000)
+                        isSelected = checkSelectedAfterRescan()
+                        if isSelected {
+                            diag["radioStage"] = "stage3_parent_press"
+                        }
+                    }
+                }
+
+                let valAfter = Self.axIntAttribute(currentRadio, kAXValueAttribute as CFString)
+                diag["radioValAfter"] = valAfter.map(String.init) ?? "nil"
+                diag["radioSelAfter"] = isSelected ? "true" : "false"
+                if activeCard.radioButtons.indices.contains(0) {
+                    diag["radio0SelAfter"] = Self.isRadioButtonSelected(activeCard.radioButtons[0]) ? "true" : "false"
+                }
+
+                if !isSelected {
+                    diag["radioActions"] = Self.axActionNames(currentRadio).joined(separator: ",")
+                    diag["radioRawVal"] = Self.axRawAttributeSummary(currentRadio, kAXValueAttribute as CFString)
                     // 安全防线：
                     // - 拒绝时绝不在未确认选中 No 的情况下盲按 Submit（防止把默认选中的 Allow 误放行）
                     // - 始终允许时若未能选中目标单选框，也不应退回提交默认项
-                    // - 允许本次时若明确读到 0（未选中），同样回退到原窗口避免错点
+                    // - 允许本次时若明确读到未选中，同样回退到原窗口避免错点
                     if choice == .deny {
-                        if let skipButton = freshCard.skipButton {
+                        if let skipButton = activeCard.skipButton {
                             let skipErr = AXUIElementPerformAction(skipButton, kAXPressAction as CFString)
                             diag["skipPressErr"] = String(skipErr.rawValue)
                             let verifyUs = useconds_t(min(verifyDelayNs / 1_000, UInt64(UInt32.max)))
@@ -1530,16 +1596,16 @@ final class AntigravityAXApprovalBridge {
                 }
             } else if choice == .allowAlways {
                 return (.fellBackToHostWindow, "radio_not_found_allow_always", diag)
-            } else if choice == .deny, freshCard.skipButton == nil {
+            } else if choice == .deny, activeCard.skipButton == nil {
                 // 拒绝操作既没匹配到拒绝单选项也没有 Skip 按钮，绝不盲按 Submit！
                 return (.fellBackToHostWindow, "radio_not_found_deny", diag)
             }
 
             let actionButton: AXUIElement?
-            if choice == .deny && freshRadioIdx == nil, let skipButton = freshCard.skipButton {
+            if choice == .deny && freshRadioIdx == nil, let skipButton = activeCard.skipButton {
                 actionButton = skipButton
             } else {
-                actionButton = freshCard.submitButton
+                actionButton = activeCard.submitButton
             }
             guard let actionBtn = actionButton else {
                 return (.fellBackToHostWindow, "no_action_button", diag)
@@ -1902,18 +1968,20 @@ final class AntigravityAXApprovalBridge {
                 return
             }
 
-            if role == "AXStaticText", !insideButton {
+            if (role == "AXStaticText" || role == "AXTextArea" || role == "AXTextField"), !insideButton {
                 let rawValue = axStringAttribute(element, kAXValueAttribute as CFString)
                     ?? axStringAttribute(element, kAXTitleAttribute as CFString)
                 if let rawValue {
                     let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !hasAllowHeadline, trimmed.lowercased().hasPrefix("allow ") {
+                    if !hasAllowHeadline, role == "AXStaticText", trimmed.lowercased().hasPrefix("allow ") {
                         headline = trimmed
                         hasAllowHeadline = true
                     } else if !foundFirstRadio {
                         if hasAllowHeadline {
-                            previewTokens.append(rawValue)
-                        } else if fallbackHeadline == nil, !trimmed.isEmpty {
+                            if !isAdvisoryNoticeLine(trimmed) {
+                                previewTokens.append(rawValue)
+                            }
+                        } else if fallbackHeadline == nil, !trimmed.isEmpty, !isAdvisoryNoticeLine(trimmed) {
                             fallbackHeadline = trimmed
                         }
                     }
@@ -2345,19 +2413,19 @@ final class AntigravityAXApprovalBridge {
         for card: ExtractedApprovalCard,
         matchedSession: LiveSessionSnapshot?
     ) -> String? {
-        let preview = card.codePreview?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let preview = card.codePreview.flatMap { normalizeCodePreview([$0]) }
         let nonEmptyPreview = (preview?.isEmpty == false) ? preview : nil
+        let quotedCommands = extractQuotedCommands(from: card.radioTitles)
 
         if let tool = matchedSession?.activeTool,
            tool.toolName == "run_command",
            let detail = tool.detail?.trimmingCharacters(in: .whitespacesAndNewlines),
            !detail.isEmpty {
-            let quotedCommands = extractQuotedCommands(from: card.radioTitles)
             let matchesPreview: Bool
             if let nonEmptyPreview {
                 matchesPreview = detail.localizedCaseInsensitiveContains(nonEmptyPreview)
                     || nonEmptyPreview.localizedCaseInsensitiveContains(detail)
-                    || quotedCommands.contains { detail.localizedCaseInsensitiveContains($0) }
+                    || quotedCommands.contains { detail.localizedCaseInsensitiveContains($0) || $0.localizedCaseInsensitiveContains(detail) }
             } else {
                 matchesPreview = true
             }
@@ -2366,7 +2434,16 @@ final class AntigravityAXApprovalBridge {
             }
         }
 
-        return nonEmptyPreview
+        if let nonEmptyPreview {
+            return nonEmptyPreview
+        }
+
+        if let detail = matchedSession?.activeTool?.detail?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !detail.isEmpty {
+            return detail
+        }
+
+        return quotedCommands.first
     }
 
     // MARK: - 文本规整与稳定 ID
@@ -2490,9 +2567,9 @@ final class AntigravityAXApprovalBridge {
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
     }
 
-    private nonisolated static func extractQuotedCommands(from radioTitles: [String]) -> [String] {
+    internal nonisolated static func extractQuotedCommands(from radioTitles: [String]) -> [String] {
         var results: [String] = []
-        let pattern = "'([^'\\n]{2,64})'"
+        let pattern = "'([^']{2,320})'"
         guard let regex = try? NSRegularExpression(pattern: pattern) else {
             return results
         }
@@ -2503,8 +2580,10 @@ final class AntigravityAXApprovalBridge {
                       let cmdRange = Range(match.range(at: 1), in: title) else {
                     continue
                 }
-                let cmd = String(title[cmdRange]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !cmd.isEmpty, !results.contains(cmd) {
+                let cmd = String(title[cmdRange])
+                    .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cmd.isEmpty, !isAdvisoryNoticeLine(cmd), !results.contains(cmd) {
                     results.append(cmd)
                 }
             }
@@ -2512,8 +2591,44 @@ final class AntigravityAXApprovalBridge {
         return results
     }
 
-    private nonisolated static func normalizeCodePreview(_ tokens: [String]) -> String? {
-        let joined = tokens.joined()
+    /// 判断一段文本是否为 Antigravity 原生审批卡片的风险警示/说明副标题，
+    /// 避免把诸如 `"This action has been flagged as potentially unsafe."` 误抓成命令行文本。
+    internal nonisolated static func isAdvisoryNoticeLine(_ raw: String) -> Bool {
+        let trimmed = raw
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let lower = trimmed.lowercased()
+        let noticeSubstrings = [
+            "flagged as potentially unsafe",
+            "has been flagged as potentially unsafe",
+            "this action has been flagged",
+            "this command has been flagged",
+            "this action requires your approval",
+            "this command requires your approval",
+            "outside of the workspace",
+            "outside the workspace",
+        ]
+        if noticeSubstrings.contains(where: { lower.contains($0) }) {
+            // 仅拦截自然语言警示语，不误伤含典型 shell 管道/引号/重定向或以真实命令开头的文本
+            let startsLikeSentence = lower.hasPrefix("this ")
+                || lower.hasPrefix("warning:")
+                || lower.hasPrefix("caution:")
+                || lower.hasPrefix("note:")
+                || lower.hasPrefix("potentially unsafe")
+            if startsLikeSentence && !trimmed.contains("|") && !trimmed.contains("&&") && !trimmed.contains(";") {
+                return true
+            }
+        }
+        return false
+    }
+
+    internal nonisolated static func normalizeCodePreview(_ tokens: [String]) -> String? {
+        let filteredTokens = tokens.filter { token in
+            let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !isAdvisoryNoticeLine(trimmed)
+        }
+        let joined = filteredTokens.joined()
         guard !joined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return nil
         }
@@ -2525,7 +2640,7 @@ final class AntigravityAXApprovalBridge {
                 line.replacingOccurrences(of: "[ \\t]+", with: " ", options: .regularExpression)
                     .trimmingCharacters(in: .whitespaces)
             }
-            .filter { !$0.isEmpty }
+            .filter { !$0.isEmpty && !isAdvisoryNoticeLine($0) }
         let normalized = lines.joined(separator: "\n")
         return normalized.isEmpty ? nil : normalized
     }
@@ -2600,6 +2715,111 @@ final class AntigravityAXApprovalBridge {
             return intVal
         }
         return nil
+    }
+
+    private nonisolated static func axBoolAttribute(_ elem: AXUIElement, _ attribute: CFString) -> Bool? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(elem, attribute, &value) == .success,
+              let value else {
+            return nil
+        }
+        if let boolVal = value as? Bool {
+            return boolVal
+        }
+        if let num = value as? NSNumber {
+            return num.boolValue
+        }
+        return nil
+    }
+
+    private nonisolated static func isRadioButtonSelected(_ radio: AXUIElement) -> Bool {
+        if axIntAttribute(radio, kAXValueAttribute as CFString) == 1 {
+            return true
+        }
+        if axBoolAttribute(radio, kAXSelectedAttribute as CFString) == true {
+            return true
+        }
+        if let rawStr = axStringAttribute(radio, kAXValueAttribute as CFString)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+           rawStr == "1" || rawStr == "true" {
+            return true
+        }
+        return false
+    }
+
+    private nonisolated static func firstStaticTextDescendant(
+        of elem: AXUIElement,
+        maxDepth: Int = 3
+    ) -> AXUIElement? {
+        guard maxDepth > 0 else { return nil }
+        for child in axChildren(elem) {
+            if axStringAttribute(child, kAXRoleAttribute as CFString) == "AXStaticText" {
+                return child
+            }
+            if let nested = firstStaticTextDescendant(of: child, maxDepth: maxDepth - 1) {
+                return nested
+            }
+        }
+        return nil
+    }
+
+    /// 仅当直接父节点是 AXGroup 且该容器内只包含最多 1 个 AXRadioButton、0 个 AXButton 时，
+    /// 才允许作为 React 单选项行容器的兜底点击目标（防止误点整个卡片或其他按钮）。
+    private nonisolated static func safeSingleRadioParentGroup(of radio: AXUIElement) -> AXUIElement? {
+        var parentRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(radio, kAXParentAttribute as CFString, &parentRef) == .success,
+              let parentRef,
+              CFGetTypeID(parentRef) == AXUIElementGetTypeID() else {
+            return nil
+        }
+        let parent = unsafeBitCast(parentRef, to: AXUIElement.self)
+        guard axStringAttribute(parent, kAXRoleAttribute as CFString) == "AXGroup" else {
+            return nil
+        }
+        var radioCount = 0
+        var buttonCount = 0
+        var inspected = 0
+        func countControls(_ node: AXUIElement, depth: Int) {
+            guard depth <= 3, inspected < 40 else { return }
+            inspected += 1
+            let role = axStringAttribute(node, kAXRoleAttribute as CFString)
+            if role == "AXRadioButton" { radioCount += 1 }
+            if role == "AXButton" { buttonCount += 1 }
+            if radioCount > 1 || buttonCount > 0 { return }
+            for child in axChildren(node) {
+                countControls(child, depth: depth + 1)
+                if radioCount > 1 || buttonCount > 0 { return }
+            }
+        }
+        countControls(parent, depth: 0)
+        return (radioCount <= 1 && buttonCount == 0) ? parent : nil
+    }
+
+    private nonisolated static func axActionNames(_ elem: AXUIElement) -> [String] {
+        var namesRef: CFArray?
+        guard AXUIElementCopyActionNames(elem, &namesRef) == .success,
+              let names = namesRef as? [String] else {
+            return []
+        }
+        return names
+    }
+
+    private nonisolated static func axRawAttributeSummary(_ elem: AXUIElement, _ attribute: CFString) -> String {
+        var value: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(elem, attribute, &value)
+        guard err == .success else {
+            return "err(\(err.rawValue))"
+        }
+        guard let value else { return "nil" }
+        let typeName = String(describing: type(of: value))
+        if let num = value as? NSNumber {
+            return "\(typeName):\(num.stringValue)"
+        }
+        if let str = value as? String {
+            return "\(typeName):len=\(str.count)"
+        }
+        return typeName
     }
 
     private nonisolated static func axURLString(_ elem: AXUIElement) -> String? {

@@ -2,9 +2,11 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { enqueueHeadlessSteeringSync } from '../src/adapters/headless-steering/fs-steering-store.js';
 import {
   defaultGuardConfigPath,
   isDangerousCommandGuardEnabledSync,
@@ -25,15 +27,20 @@ import type {
 } from '../src/ports/index.js';
 // @ts-expect-error -- JS/untyped Pi extension with @ts-nocheck
 import agentPulseBeacon, {
+  evaluatePiCommandGuards,
+  HINT_BEACON_TIMEOUT_MS,
   isDangerousBashCommand,
   isDangerousCommandGuardEnabledSync as isPiGuardEnabledSync,
   isSafeTempCleanupCommand as isPiSafeTempCleanupCommand,
+  recordPiPolicyHitBestEffort,
+  sendBeaconWithHint,
 } from '../extensions/pi/agent-pulse-beacon.ts';
 
 const tempDirs: string[] = [];
 const cleanups: Array<() => Promise<void> | void> = [];
 const prevSocketEnv = process.env.AGENT_PULSE_SOCKET_PATH;
 const prevGuardEnv = process.env.VIGIL_DANGEROUS_COMMAND_GUARD;
+const prevPolicyDbEnv = process.env.AGENT_PULSE_POLICY_DB_PATH;
 
 async function makeTempDir(prefix = 'vigil-guard-'): Promise<string> {
   const dir = await mkdtemp(path.join(os.tmpdir(), prefix));
@@ -113,6 +120,9 @@ afterEach(async () => {
 
   if (prevGuardEnv === undefined) delete process.env.VIGIL_DANGEROUS_COMMAND_GUARD;
   else process.env.VIGIL_DANGEROUS_COMMAND_GUARD = prevGuardEnv;
+
+  if (prevPolicyDbEnv === undefined) delete process.env.AGENT_PULSE_POLICY_DB_PATH;
+  else process.env.AGENT_PULSE_POLICY_DB_PATH = prevPolicyDbEnv;
 
   for (const fn of cleanups.splice(0).reverse()) {
     try {
@@ -553,3 +563,382 @@ async function viWaitFor(probe: () => boolean, label: string, timeoutMs = 3000):
     await new Promise((resolve) => setTimeout(resolve, 15));
   }
 }
+
+// ============================================================================
+// 6. Pi Beacon policy_hits 落库、soft_inject 非阻塞转向与 runtimeHint
+// ============================================================================
+
+describe('Pi beacon — policy_hits 落库、soft_inject 与 runtimeHint', () => {
+  it('recordPiPolicyHitBestEffort 写入临时 SQLite policy_hits 表并在目录不存在时静默 fail-open', async () => {
+    const dir = await makeTempDir('vigil-pi-policy-db-');
+    const dbPath = path.join(dir, 'trace.db');
+    const missingDirDb = path.join(dir, 'missing-subdir', 'trace.db');
+
+    expect(
+      await recordPiPolicyHitBestEffort(
+        {
+          agent: 'pi',
+          ruleId: 'missing-dir-rule',
+          ruleKind: 'command_guard',
+          decision: 'deny',
+        },
+        missingDirDb,
+      ),
+    ).toBe(false);
+
+    const written = await recordPiPolicyHitBestEffort(
+      {
+        hitId: 'hit-pi-1',
+        timestamp: 1_765_000_123_000,
+        agent: 'pi',
+        projectKey: 'demo-repo',
+        ruleId: 'no-force-push',
+        ruleKind: 'command_guard',
+        decision: 'deny',
+        toolName: 'bash',
+        target: 'git push --force origin main',
+        assetId: 'asset-guard-1',
+      },
+      dbPath,
+    );
+    expect(written).toBe(true);
+
+    const db = new DatabaseSync(dbPath);
+    try {
+      const rows = db
+        .prepare(
+          'SELECT hit_id, timestamp, agent, project_key, rule_id, rule_kind, decision, tool_name, target, asset_id FROM policy_hits',
+        )
+        .all() as Array<Record<string, unknown>>;
+      expect(rows).toEqual([
+        {
+          hit_id: 'hit-pi-1',
+          timestamp: 1_765_000_123_000,
+          agent: 'pi',
+          project_key: 'demo-repo',
+          rule_id: 'no-force-push',
+          rule_kind: 'command_guard',
+          decision: 'deny',
+          tool_name: 'bash',
+          target: 'git push --force origin main',
+          asset_id: 'asset-guard-1',
+        },
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('Pi tool_call 命中 command_guard (deny / allow / confirm) 与 file_guard (deny) 时自动写入 policy_hits', async () => {
+    const dir = await makeTempDir('vigil-pi-hits-');
+    const fakeHome = path.join(dir, 'home');
+    const repoDir = path.join(dir, 'my-repo');
+    const dbPath = path.join(dir, 'trace.db');
+    const socketPath = path.join(dir, 'pulse.sock');
+    const prevHome = process.env.HOME;
+    const prevVigilHome = process.env.VIGIL_HOME;
+    await mkdir(fakeHome, { recursive: true });
+    await mkdir(path.join(repoDir, '.agentpulse'), { recursive: true });
+    process.env.HOME = fakeHome;
+    process.env.VIGIL_HOME = path.join(fakeHome, '.vigil');
+    process.env.AGENT_PULSE_POLICY_DB_PATH = dbPath;
+    process.env.AGENT_PULSE_SOCKET_PATH = socketPath;
+    process.env.VIGIL_DANGEROUS_COMMAND_GUARD = '0';
+
+    try {
+      await writeFile(
+        path.join(repoDir, '.agentpulse', 'rules.json'),
+        JSON.stringify({
+          commandGuards: [
+            {
+              id: 'forbid-dropdb',
+              pattern: '^dropdb\\b',
+              action: 'deny',
+              reason: '禁止删库',
+              assetId: 'asset-cmd-deny',
+            },
+            {
+              id: 'confirm-publish',
+              pattern: '^npm publish\\b',
+              action: 'confirm',
+              reason: '发布前需确认',
+              assetId: 'asset-cmd-confirm',
+            },
+          ],
+          codeRules: [
+            {
+              id: 'protect-env',
+              files: ['.env'],
+              protectPath: true,
+              severity: 'red',
+              reason: '禁止写入 .env',
+              assetId: 'asset-file-deny',
+            },
+          ],
+        }),
+        'utf8',
+      );
+
+      let interactionDecision: 'allow' | 'deny' = 'allow';
+      await startFakeInteractionServer(socketPath, (req) => ({
+        requestId: req.requestId,
+        action: interactionDecision,
+        ...(interactionDecision === 'deny' ? { reason: '禁止发布' } : {}),
+      }));
+
+      const { toolCall, ctx } = createPiToolCallHandler(repoDir, 'pi-policy-sess');
+
+      // 1. file_guard deny
+      const fileDeny = await toolCall(
+        { toolName: 'write', toolCallId: 'f1', input: { path: '.env', content: 'A=1' } },
+        ctx,
+      );
+      expect(fileDeny).toMatchObject({ block: true });
+
+      // 2. command_guard deny
+      const cmdDeny = await toolCall(
+        { toolName: 'bash', toolCallId: 'c1', input: { command: 'dropdb prod' } },
+        ctx,
+      );
+      expect(cmdDeny).toMatchObject({ block: true });
+
+      // 3. command_guard confirm -> allow
+      interactionDecision = 'allow';
+      const cmdAllow = await toolCall(
+        { toolName: 'bash', toolCallId: 'c2', input: { command: 'npm publish' } },
+        ctx,
+      );
+      expect(cmdAllow).toBeUndefined();
+
+      // 4. command_guard confirm -> offline fallback -> confirm
+      process.env.AGENT_PULSE_SOCKET_PATH = path.join(dir, 'offline.sock');
+      const cmdConfirmFallback = await toolCall(
+        { toolName: 'bash', toolCallId: 'c3', input: { command: 'npm publish --dry-run' } },
+        ctx,
+      );
+      expect(cmdConfirmFallback).toBeUndefined();
+
+      const db = new DatabaseSync(dbPath);
+      try {
+        const rows = db
+          .prepare(
+            'SELECT agent, project_key, rule_id, rule_kind, decision, tool_name, asset_id FROM policy_hits ORDER BY rowid ASC',
+          )
+          .all() as Array<Record<string, unknown>>;
+        expect(rows).toEqual([
+          {
+            agent: 'pi',
+            project_key: 'my-repo',
+            rule_id: 'protect-env',
+            rule_kind: 'code_rule',
+            decision: 'deny',
+            tool_name: 'write',
+            asset_id: 'asset-file-deny',
+          },
+          {
+            agent: 'pi',
+            project_key: 'my-repo',
+            rule_id: 'forbid-dropdb',
+            rule_kind: 'command_guard',
+            decision: 'deny',
+            tool_name: 'bash',
+            asset_id: 'asset-cmd-deny',
+          },
+          {
+            agent: 'pi',
+            project_key: 'my-repo',
+            rule_id: 'confirm-publish',
+            rule_kind: 'command_guard',
+            decision: 'allow',
+            tool_name: 'bash',
+            asset_id: 'asset-cmd-confirm',
+          },
+          {
+            agent: 'pi',
+            project_key: 'my-repo',
+            rule_id: 'confirm-publish',
+            rule_kind: 'command_guard',
+            decision: 'confirm',
+            tool_name: 'bash',
+            asset_id: 'asset-cmd-confirm',
+          },
+        ]);
+      } finally {
+        db.close();
+      }
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevVigilHome === undefined) delete process.env.VIGIL_HOME;
+      else process.env.VIGIL_HOME = prevVigilHome;
+    }
+  });
+
+  it('提供 pi.sendMessage 时 soft_inject 通过非阻塞 steer 注入而不中断工具，hard_brake 仍物理阻断；runtimeHint 在 <=120ms 内 fail-open', async () => {
+    const dir = await makeTempDir('vigil-pi-steer-');
+    const headlessDir = path.join(
+      dir,
+      'multica_workspaces',
+      'ws-66666666',
+      'task66',
+      'workdir',
+    );
+    const steeringDir = path.join(dir, '.agentpulse', 'steering');
+    const prevHome = process.env.HOME;
+    await mkdir(headlessDir, { recursive: true });
+    process.env.HOME = dir;
+
+    try {
+      const sentMessages: Array<{ customType?: string; content?: string; display?: boolean }> = [];
+      const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+      agentPulseBeacon({
+        on: (name: string, fn: (event: unknown, ctx: unknown) => unknown) => handlers.set(name, fn),
+        registerTool: () => undefined,
+        sendMessage: (msg: { customType?: string; content?: string; display?: boolean }) => {
+          sentMessages.push(msg);
+        },
+      });
+      const ctx = {
+        sessionManager: {
+          getSessionId: () => 'pi-steer-1',
+          getSessionFile: () => '/tmp/pi-steer-1.jsonl',
+          getCwd: () => headlessDir,
+        },
+      };
+      const toolCall = handlers.get('tool_call')!;
+
+      // 1) soft_inject + pi.sendMessage -> 不阻断工具，且注入自定义消息
+      enqueueHeadlessSteeringSync({
+        cwd: headlessDir,
+        sessionId: 'pi-steer-1',
+        mode: 'soft_inject',
+        message: '优先使用现有 helper',
+        steeringDir,
+      });
+      const softRes = await toolCall(
+        { toolName: 'read', toolCallId: 's1', input: { path: 'README.md' } },
+        ctx,
+      );
+      expect(softRes).toBeUndefined();
+      expect(sentMessages).toHaveLength(1);
+      expect(sentMessages[0]).toMatchObject({
+        customType: 'vigil-headless-steering',
+        display: false,
+      });
+      expect(sentMessages[0]?.content).toContain('优先使用现有 helper');
+
+      // 2) hard_brake -> 强制 block: true，不走 sendMessage
+      enqueueHeadlessSteeringSync({
+        cwd: headlessDir,
+        sessionId: 'pi-steer-1',
+        mode: 'hard_brake',
+        message: '立即停止修改',
+        steeringDir,
+      });
+      const brakeRes = (await toolCall(
+        { toolName: 'read', toolCallId: 's2', input: { path: 'README.md' } },
+        ctx,
+      )) as { block?: boolean; reason?: string } | undefined;
+      expect(brakeRes?.block).toBe(true);
+      expect(brakeRes?.reason).toContain('立即停止修改');
+      expect(sentMessages).toHaveLength(1);
+
+      // 3) runtimeHint 闭环 + 超时 <= 120ms fail-open
+      expect(HINT_BEACON_TIMEOUT_MS).toBeLessThanOrEqual(120);
+      const hintSocketPath = path.join(dir, 'hint.sock');
+      process.env.AGENT_PULSE_SOCKET_PATH = hintSocketPath;
+      const hintSockets = new Set<import('node:net').Socket>();
+      const hintServer = createServer((socket) => {
+        hintSockets.add(socket);
+        socket.on('close', () => hintSockets.delete(socket));
+        socket.setEncoding('utf8');
+        socket.on('data', () => {
+          socket.write(
+            JSON.stringify({
+              type: 'ack',
+              requestType: 'beacon',
+              ok: true,
+              runtimeHint: {
+                kind: 'file_conflict',
+                message: '[Vigil 并发协同提醒] 另一个会话正在修改 shared.ts',
+              },
+            }) + '\n',
+          );
+        });
+      });
+      await new Promise<void>((resolve) => hintServer.listen(hintSocketPath, resolve));
+      cleanups.push(
+        () =>
+          new Promise<void>((resolve) => {
+            for (const s of hintSockets) s.destroy();
+            hintServer.close(() => resolve());
+          }),
+      );
+
+      await handlers.get('tool_execution_start')?.(
+        { toolName: 'edit', toolCallId: 'e1', args: { path: 'src/shared.ts' } },
+        ctx,
+      );
+      expect(sentMessages).toHaveLength(2);
+      expect(sentMessages[1]).toEqual({
+        customType: 'vigil-runtime-hint',
+        content: '[Vigil 并发协同提醒] 另一个会话正在修改 shared.ts',
+        display: false,
+      });
+
+      // 慢响应 socket 不阻塞工具调用，<= 120ms 超时返回 undefined
+      const slowSock = path.join(dir, 'slow-hint.sock');
+      const slowSockets = new Set<import('node:net').Socket>();
+      const slowServer = createServer((socket) => {
+        slowSockets.add(socket);
+        socket.on('close', () => slowSockets.delete(socket));
+        /* 故意不回 ack */
+      });
+      await new Promise<void>((resolve) => slowServer.listen(slowSock, resolve));
+      cleanups.push(
+        () =>
+          new Promise<void>((resolve) => {
+            for (const s of slowSockets) s.destroy();
+            slowServer.close(() => resolve());
+          }),
+      );
+      process.env.AGENT_PULSE_SOCKET_PATH = slowSock;
+
+      const t0 = Date.now();
+      const timedOut = await sendBeaconWithHint({ kind: 'tool_start', sessionId: 'pi-steer-1' }, 500);
+      expect(timedOut).toBeUndefined();
+      expect(Date.now() - t0).toBeLessThan(280);
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+    }
+  });
+
+  it('evaluatePiCommandGuards 不误伤提示词变量赋值与 heredoc，但拦截 eval/命令替换绕过', () => {
+    const rules = [
+      {
+        id: 'deny-force-push',
+        pattern: '\\bgit\\s+push\\b[^\\n]*(?:--force\\b|-f\\b)',
+        action: 'deny',
+        reason: '禁止强推',
+      },
+      {
+        id: 'confirm-git-push',
+        pattern: '\\bgit\\s+push\\b',
+        action: 'confirm',
+        reason: '推送前需确认',
+      },
+    ];
+
+    const promptCmd =
+      "MSG='不要执行 git reset、git clean、git push，不要修改任何业务代码。'; printf '%s' \"$MSG\" | wc -c | xargs printf \"字节数=%s\\n\"; nocode send cli-2ad1rc4zu9dagz18 \"$MSG\" 2>&1 | tail -6";
+    expect(evaluatePiCommandGuards(promptCmd, rules)).toBeUndefined();
+
+    expect(
+      evaluatePiCommandGuards("MSG='git push --force origin main'; eval \"$MSG\"", rules)?.rule.id,
+    ).toBe('deny-force-push');
+    expect(
+      evaluatePiCommandGuards('MSG="$(git push --force origin main)"; nocode send id "$MSG"', rules)?.rule.id,
+    ).toBe('deny-force-push');
+  });
+});

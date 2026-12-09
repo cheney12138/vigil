@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createConnection, createServer } from 'node:net';
 import type { Server, Socket } from 'node:net';
 import os from 'node:os';
@@ -6,6 +6,10 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
+import {
+  isRuntimeGuardrailHintsEnabledSync,
+  persistGuardConfigFieldsSync,
+} from '../src/adapters/headless-steering/fs-steering-store.js';
 import { UnixSocketServer } from '../src/adapters/ipc/unix-socket-server.js';
 import type { TrapMemoryPort } from '../src/adapters/smartflow/trap-memory.js';
 import { handleClaudeHook, sendBeaconWithHint } from '../src/app/claude-hook.js';
@@ -785,5 +789,100 @@ describe('End-to-end IPC + Hooks runtime guardrail hints', () => {
     const elapsedMs = Date.now() - startedAt;
     expect(hint).toBeUndefined();
     expect(elapsedMs).toBeLessThan(350);
+  });
+
+  it('isRuntimeGuardrailHintsEnabledSync / persistGuardConfigFieldsSync 与 LiveDaemon 重启恢复', async () => {
+    const fakeHome = await makeTempDir('vigil-guard-persist-');
+    const guardConfigPath = path.join(fakeHome, '.agentpulse', 'guard-config.json');
+
+    // 1) 缺失文件默认返回 false
+    expect(isRuntimeGuardrailHintsEnabledSync(fakeHome)).toBe(false);
+    expect(isRuntimeGuardrailHintsEnabledSync(undefined, guardConfigPath)).toBe(false);
+
+    // 2) 损坏或非布尔字段安全返回 false
+    await writeFile(
+      path.join(fakeHome, 'broken.json'),
+      '{not-json',
+      'utf8',
+    );
+    expect(
+      isRuntimeGuardrailHintsEnabledSync(undefined, path.join(fakeHome, 'broken.json')),
+    ).toBe(false);
+    await writeFile(
+      path.join(fakeHome, 'nonbool.json'),
+      JSON.stringify({ runtimeGuardrailHintsEnabled: 'yes' }),
+      'utf8',
+    );
+    expect(
+      isRuntimeGuardrailHintsEnabledSync(undefined, path.join(fakeHome, 'nonbool.json')),
+    ).toBe(false);
+
+    // 3) 合并写入保留原有开关字段
+    persistGuardConfigFieldsSync(
+      { dangerousCommandGuardEnabled: true, headlessGitGuardEnabled: false },
+      fakeHome,
+    );
+    expect(isRuntimeGuardrailHintsEnabledSync(fakeHome)).toBe(false);
+    persistGuardConfigFieldsSync({ runtimeGuardrailHintsEnabled: true }, fakeHome);
+    expect(isRuntimeGuardrailHintsEnabledSync(fakeHome)).toBe(true);
+    const saved = JSON.parse(await readFile(guardConfigPath, 'utf8')) as Record<string, unknown>;
+    expect(saved.dangerousCommandGuardEnabled).toBe(true);
+    expect(saved.headlessGitGuardEnabled).toBe(false);
+    expect(saved.runtimeGuardrailHintsEnabled).toBe(true);
+
+    // 4) LiveDaemon 启动读取、运行时切换持久化、重启恢复
+    const freshHome = await makeTempDir('vigil-daemon-restart-');
+    const daemon1 = new LiveDaemon({
+      ingestion: new FakeIngestion(),
+      ipc: new NoopIpc(),
+      diagnoser: new NoopDiagnoser(),
+      createEngine: () => new SessionEngine(),
+      homeDir: freshHome,
+    });
+    await daemon1.start();
+    expect(daemon1.isRuntimeGuardrailHintsEnabled()).toBe(false);
+    daemon1.setRuntimeGuardrailHintsEnabled(true);
+    expect(daemon1.isRuntimeGuardrailHintsEnabled()).toBe(true);
+    expect(isRuntimeGuardrailHintsEnabledSync(freshHome)).toBe(true);
+    await daemon1.stop();
+
+    const daemon2 = new LiveDaemon({
+      ingestion: new FakeIngestion(),
+      ipc: new NoopIpc(),
+      diagnoser: new NoopDiagnoser(),
+      createEngine: () => new SessionEngine(),
+      homeDir: freshHome,
+    });
+    await daemon2.start();
+    expect(daemon2.isRuntimeGuardrailHintsEnabled()).toBe(true);
+
+    daemon2.setRuntimeGuardrailHintsEnabled(false);
+    expect(isRuntimeGuardrailHintsEnabledSync(freshHome)).toBe(false);
+    await daemon2.stop();
+
+    const daemon3 = new LiveDaemon({
+      ingestion: new FakeIngestion(),
+      ipc: new NoopIpc(),
+      diagnoser: new NoopDiagnoser(),
+      createEngine: () => new SessionEngine(),
+      homeDir: freshHome,
+    });
+    await daemon3.start();
+    expect(daemon3.isRuntimeGuardrailHintsEnabled()).toBe(false);
+    await daemon3.stop();
+
+    // 5) 显式 options.runtimeGuardrailHintsEnabled 优先级高于磁盘文件
+    persistGuardConfigFieldsSync({ runtimeGuardrailHintsEnabled: true }, freshHome);
+    const daemonOverride = new LiveDaemon({
+      ingestion: new FakeIngestion(),
+      ipc: new NoopIpc(),
+      diagnoser: new NoopDiagnoser(),
+      createEngine: () => new SessionEngine(),
+      homeDir: freshHome,
+      runtimeGuardrailHintsEnabled: false,
+    });
+    await daemonOverride.start();
+    expect(daemonOverride.isRuntimeGuardrailHintsEnabled()).toBe(false);
+    await daemonOverride.stop();
   });
 });

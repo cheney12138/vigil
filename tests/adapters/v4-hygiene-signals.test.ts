@@ -818,5 +818,82 @@ describe('V4 Session Hygiene Signal Extraction across all 4 host adapters', () =
         await tailer.stop();
       }
     });
+
+    it('matches routed model prefixes (e.g. catpaw-cli/deepseek-v4.1-flash) against provider-scoped and global bare IDs in models.json', async () => {
+      const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'vigil-pi-models-routed-'));
+      tempDirs.push(tempRoot);
+      const sessionsRoot = path.join(tempRoot, 'sessions');
+      const sessionFile = path.join(tempRoot, 'routed-session.jsonl');
+      const modelsJsonPath = path.join(tempRoot, 'models.json');
+
+      await writeFile(
+        modelsJsonPath,
+        JSON.stringify({
+          providers: {
+            catboss: {
+              models: [{ id: 'friday-personal/deepseek-v4.1-flash', contextWindow: 1048576 }],
+            },
+          },
+        }),
+        'utf8',
+      );
+
+      await writeFile(
+        sessionFile,
+        toJsonl([
+          {
+            type: 'session',
+            version: 3,
+            id: 'pi-routed-ctx',
+            timestamp: '2026-12-08T13:20:00.000Z',
+            cwd: '/work/exp-strategy-dashboard',
+          },
+          {
+            type: 'message',
+            id: 'u1',
+            parentId: null,
+            timestamp: '2026-12-08T13:20:01.000Z',
+            message: { role: 'user', content: [{ type: 'text', text: 'check' }] },
+          },
+          {
+            type: 'message',
+            id: 'a1',
+            parentId: 'u1',
+            timestamp: '2026-12-08T13:20:02.000Z',
+            message: {
+              role: 'assistant',
+              provider: 'catboss',
+              model: 'catpaw-cli/deepseek-v4.1-flash',
+              stopReason: 'stop',
+              usage: { input: 257, output: 837, cacheRead: 125312, totalTokens: 126406 },
+              content: [{ type: 'text', text: 'ok' }],
+            },
+          },
+        ]),
+        'utf8',
+      );
+
+      const batches: LiveFactsBatch[] = [];
+      const tailer = new PiLiveTailer({
+        sessionsRoot,
+        modelsJsonPath,
+        pollIntervalMs: 25,
+      });
+
+      try {
+        await tailer.start((batch) => {
+          batches.push(batch);
+        });
+        await tailer.watchFile(sessionFile);
+
+        const notes = batches
+          .flatMap((b) => b.events)
+          .filter((e): e is AssistantNoteFact => e.kind === 'assistant_note');
+        expect(notes).toHaveLength(1);
+        expect(notes[0]?.modelContextWindow).toBe(1048576);
+      } finally {
+        await tailer.stop();
+      }
+    });
   });
 });

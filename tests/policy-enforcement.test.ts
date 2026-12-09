@@ -409,4 +409,42 @@ describe('evaluateCommandGuards 引号数据脱敏与防绕过', () => {
       evaluateCommandGuards('grep -E "git push" a.log && git push origin main', guardPolicy)?.rule.id,
     ).toBe('no-git-commit-push');
   });
+
+  it('不误伤纯文本提示词变量赋值与非解释器 heredoc（如 nocode send "$MSG"）', () => {
+    const promptCmd =
+      "MSG='请检查提交内容。不要执行 git reset、git clean、git push，不要修改任何业务代码。'; printf '%s' \"$MSG\" | wc -c | xargs printf \"字节数=%s\\n\"; nocode send cli-2ad1rc4zu9dagz18 \"$MSG\" 2>&1 | tail -6";
+    expect(evaluateCommandGuards(promptCmd, guardPolicy)).toBeUndefined();
+
+    const heredocPromptCmd = [
+      "cat <<'EOF' > /tmp/prompt.txt",
+      '不要执行 git push --force origin main，也不要 pkill -9 Vigil。',
+      'EOF',
+    ].join('\n');
+    expect(evaluateCommandGuards(heredocPromptCmd, guardPolicy)).toBeUndefined();
+
+    expect(
+      evaluateCommandGuards('gh pr create --title "禁止 git push -f" --body "不要执行 git push"', guardPolicy),
+    ).toBeUndefined();
+  });
+
+  it('严防通过变量赋值 + eval/bash/段首执行或 heredoc 命令替换绕过红线', () => {
+    expect(
+      evaluateCommandGuards("MSG='git push --force origin main'; eval \"$MSG\"", guardPolicy)?.rule.id,
+    ).toBe('deny-force-push');
+    expect(
+      evaluateCommandGuards("CMD='git push --force origin main'; bash -c \"$CMD\"", guardPolicy)?.rule.id,
+    ).toBe('deny-force-push');
+    expect(
+      evaluateCommandGuards("CMD='git push origin main'; $CMD", guardPolicy)?.rule.id,
+    ).toBe('no-git-commit-push');
+    expect(
+      evaluateCommandGuards('MSG="$(git push --force origin main)"; nocode send id "$MSG"', guardPolicy)?.rule.id,
+    ).toBe('deny-force-push');
+    expect(
+      evaluateCommandGuards("bash <<'EOF'\ngit push --force origin main\nEOF", guardPolicy)?.rule.id,
+    ).toBe('deny-force-push');
+    expect(
+      evaluateCommandGuards('cat <<EOF > /tmp/p.txt\n$(git push --force origin main)\nEOF', guardPolicy)?.rule.id,
+    ).toBe('deny-force-push');
+  });
 });

@@ -1,0 +1,112 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+import { afterEach, describe, expect, it } from 'vitest';
+
+import {
+  COMMAND_BASELINE_TOOL_NAMES,
+  SqliteCommandBaselinesAdapter,
+} from '../../src/adapters/smartflow/command-baselines.js';
+import { extractCommandKey } from '../../src/domain/command-slo.js';
+
+const tempDirs: string[] = [];
+
+function makeTempDbPath(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'vigil-cmd-baselines-'));
+  tempDirs.push(dir);
+  return join(dir, 'trace.db');
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir !== undefined) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe('SqliteCommandBaselinesAdapter', () => {
+  it('exports all supported case-insensitive shell tool names', () => {
+    expect(COMMAND_BASELINE_TOOL_NAMES).toEqual([
+      'bash',
+      'run_command',
+      'run_shell_command',
+      'shell',
+      'exec_command',
+      'shell_command',
+      'terminal',
+      'run_terminal_command',
+    ]);
+  });
+
+  it('loads command duration baselines across all shell tool names case-insensitively', () => {
+    const dbPath = makeTempDbPath();
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE tool_invocations (
+          tool_name TEXT,
+          cmd_skeleton TEXT,
+          raw_command TEXT,
+          duration_ms INTEGER,
+          timestamp INTEGER
+        );
+      `);
+
+      const nowMs = Date.now();
+      const insert = db.prepare(
+        'INSERT INTO tool_invocations (tool_name, cmd_skeleton, raw_command, duration_ms, timestamp) VALUES (?, ?, ?, ?, ?)',
+      );
+
+      const cases: Array<{ readonly toolName: string; readonly command: string; readonly durations: readonly number[] }> = [
+        { toolName: 'exec_command', command: 'cargo test --workspace', durations: [1000, 1200, 1400, 1600, 2000] },
+        { toolName: 'shell_command', command: 'pytest -q tests/unit', durations: [500, 600, 700, 800, 900] },
+        { toolName: 'Bash', command: 'npm run typecheck', durations: [2000, 2200, 2400, 2600, 3000] },
+        { toolName: 'Terminal', command: 'go test ./...', durations: [300, 400, 500, 600, 700] },
+        { toolName: 'RUN_TERMINAL_COMMAND', command: 'swift test', durations: [4000, 4200, 4400, 4600, 5000] },
+        { toolName: 'read_file', command: 'cat package.json', durations: [10, 20, 30, 40, 50] },
+      ];
+
+      for (const entry of cases) {
+        for (const duration of entry.durations) {
+          insert.run(entry.toolName, null, entry.command, duration, nowMs);
+        }
+      }
+    } finally {
+      db.close();
+    }
+
+    const adapter = new SqliteCommandBaselinesAdapter({ dbPath, lookbackDays: 30 });
+    const baselines = adapter.loadBaselines();
+
+    expect(baselines.get(extractCommandKey('cargo test --workspace'))).toEqual({
+      sampleCount: 5,
+      p50Ms: 1400,
+      p95Ms: 1920,
+    });
+    expect(baselines.get(extractCommandKey('pytest -q tests/unit'))).toEqual({
+      sampleCount: 5,
+      p50Ms: 700,
+      p95Ms: 880,
+    });
+    expect(baselines.get(extractCommandKey('npm run typecheck'))).toEqual({
+      sampleCount: 5,
+      p50Ms: 2400,
+      p95Ms: 2920,
+    });
+    expect(baselines.get(extractCommandKey('go test ./...'))).toEqual({
+      sampleCount: 5,
+      p50Ms: 500,
+      p95Ms: 680,
+    });
+    expect(baselines.get(extractCommandKey('swift test'))).toEqual({
+      sampleCount: 5,
+      p50Ms: 4400,
+      p95Ms: 4920,
+    });
+    expect(baselines.has(extractCommandKey('cat package.json'))).toBe(false);
+  });
+});

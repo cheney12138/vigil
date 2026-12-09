@@ -114,9 +114,30 @@ function tryParseObject(line: string): JsonObject | undefined {
   }
 }
 
+interface PiModelContextWindowIndex {
+  readonly exact: Map<string, number>;
+  readonly bareByProvider: Map<string, number>;
+  readonly bareGlobal: Map<string, number>;
+}
+
+function emptyPiModelContextWindowIndex(): PiModelContextWindowIndex {
+  return {
+    exact: new Map<string, number>(),
+    bareByProvider: new Map<string, number>(),
+    bareGlobal: new Map<string, number>(),
+  };
+}
+
+function extractBareModelId(normalizedModelId: string): string | undefined {
+  const slashIdx = normalizedModelId.lastIndexOf('/');
+  if (slashIdx < 0 || slashIdx >= normalizedModelId.length - 1) return undefined;
+  const bare = normalizedModelId.slice(slashIdx + 1).trim();
+  return bare.length > 0 ? bare : undefined;
+}
+
 /** 从 Pi `models.json` 提取 provider/model -> contextWindow 映射（严禁读取、存储或输出 apiKey）。 */
-function extractPiModelContextWindows(parsed: unknown): Map<string, number> {
-  const index = new Map<string, number>();
+function extractPiModelContextWindows(parsed: unknown): PiModelContextWindowIndex {
+  const index = emptyPiModelContextWindowIndex();
   const root = asObject(parsed);
   const providers = asObject(root?.['providers']);
   if (providers === undefined) return index;
@@ -136,9 +157,22 @@ function extractPiModelContextWindows(parsed: unknown): Map<string, number> {
       if (contextWindow <= 0) continue;
       const normalizedId = modelId.toLowerCase();
       if (normalizedProvider.length > 0) {
-        index.set(`${normalizedProvider}/${normalizedId}`, contextWindow);
+        index.exact.set(`${normalizedProvider}/${normalizedId}`, contextWindow);
       }
-      index.set(normalizedId, contextWindow);
+      index.exact.set(normalizedId, contextWindow);
+
+      const bareId = extractBareModelId(normalizedId) ?? normalizedId;
+      if (normalizedProvider.length > 0) {
+        const providerBareKey = `${normalizedProvider}/${bareId}`;
+        const existingProviderBare = index.bareByProvider.get(providerBareKey);
+        if (existingProviderBare === undefined || contextWindow > existingProviderBare) {
+          index.bareByProvider.set(providerBareKey, contextWindow);
+        }
+      }
+      const existingBare = index.bareGlobal.get(bareId);
+      if (existingBare === undefined || contextWindow > existingBare) {
+        index.bareGlobal.set(bareId, contextWindow);
+      }
     }
   }
   return index;
@@ -242,7 +276,7 @@ export class PiLiveTailer implements LiveIngestionPort {
   private readonly pendingWatch = new Set<string>();
 
   private modelsJsonMtimeMs: number | null = null;
-  private modelContextWindows = new Map<string, number>();
+  private modelContextWindows: PiModelContextWindowIndex = emptyPiModelContextWindowIndex();
 
   private onBatch: ((batch: LiveFactsBatch) => void) | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
@@ -290,11 +324,28 @@ export class PiLiveTailer implements LiveIngestionPort {
     const normalizedModel = model.trim().toLowerCase();
     if (normalizedModel.length === 0) return undefined;
     const normalizedProvider = provider?.trim().toLowerCase();
+    const { exact, bareByProvider, bareGlobal } = this.modelContextWindows;
+
     if (normalizedProvider !== undefined && normalizedProvider.length > 0) {
-      const scoped = this.modelContextWindows.get(`${normalizedProvider}/${normalizedModel}`);
+      const scoped = exact.get(`${normalizedProvider}/${normalizedModel}`);
       if (scoped !== undefined) return scoped;
     }
-    return this.modelContextWindows.get(normalizedModel);
+    const direct = exact.get(normalizedModel);
+    if (direct !== undefined) return direct;
+
+    // 剥离扩展/代理路由前缀（如 `catpaw-cli/deepseek-v4.1-flash` -> `deepseek-v4.1-flash`），
+    // 优先匹配同 provider 下裸名，再回退到 models.json 中全局已知裸名。
+    const bareModel = extractBareModelId(normalizedModel);
+    if (bareModel !== undefined) {
+      if (normalizedProvider !== undefined && normalizedProvider.length > 0) {
+        const providerBare = bareByProvider.get(`${normalizedProvider}/${bareModel}`);
+        if (providerBare !== undefined) return providerBare;
+      }
+      const exactBare = exact.get(bareModel);
+      if (exactBare !== undefined) return exactBare;
+      return bareGlobal.get(bareModel);
+    }
+    return undefined;
   }
 
   private async refreshModelContextWindows(): Promise<void> {
@@ -303,8 +354,8 @@ export class PiLiveTailer implements LiveIngestionPort {
       info = await stat(this.modelsJsonPath);
     } catch {
       this.modelsJsonMtimeMs = null;
-      if (this.modelContextWindows.size > 0) {
-        this.modelContextWindows = new Map<string, number>();
+      if (this.modelContextWindows.exact.size > 0) {
+        this.modelContextWindows = emptyPiModelContextWindowIndex();
       }
       return;
     }
@@ -315,7 +366,7 @@ export class PiLiveTailer implements LiveIngestionPort {
     try {
       rawText = await readFile(this.modelsJsonPath, 'utf8');
     } catch {
-      this.modelContextWindows = new Map<string, number>();
+      this.modelContextWindows = emptyPiModelContextWindowIndex();
       return;
     }
 
@@ -323,7 +374,7 @@ export class PiLiveTailer implements LiveIngestionPort {
     try {
       parsed = JSON.parse(rawText) as unknown;
     } catch {
-      this.modelContextWindows = new Map<string, number>();
+      this.modelContextWindows = emptyPiModelContextWindowIndex();
       return;
     }
 
@@ -364,7 +415,7 @@ export class PiLiveTailer implements LiveIngestionPort {
     this.tracked.clear();
     this.pendingWatch.clear();
     this.modelsJsonMtimeMs = null;
-    this.modelContextWindows.clear();
+    this.modelContextWindows = emptyPiModelContextWindowIndex();
   }
 
   /**

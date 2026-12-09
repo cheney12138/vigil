@@ -32,6 +32,7 @@ const MODEL_SPEC_GPT5_O3: ModelSpec = { inputPerM: 2.5, outputPerM: 10, contextW
 const MODEL_SPEC_GPT4O_41: ModelSpec = { inputPerM: 2.5, outputPerM: 10, contextWindow: 128_000 };
 const MODEL_SPEC_GEMINI_PRO: ModelSpec = { inputPerM: 1.25, outputPerM: 10, contextWindow: 1_000_000 };
 const MODEL_SPEC_GEMINI_FLASH: ModelSpec = { inputPerM: 0.3, outputPerM: 2.5, contextWindow: 1_000_000 };
+const MODEL_SPEC_DEEPSEEK_V4: ModelSpec = { inputPerM: 0.55, outputPerM: 2.19, contextWindow: 1_000_000 };
 const MODEL_SPEC_DEEPSEEK: ModelSpec = { inputPerM: 0.55, outputPerM: 2.19, contextWindow: 128_000 };
 const MODEL_SPEC_CHINA_OPEN: ModelSpec = { inputPerM: 0.5, outputPerM: 2.0, contextWindow: 128_000 };
 
@@ -118,8 +119,11 @@ function matchBaseModelSpec(normalized: string): ModelSpec | undefined {
     return MODEL_SPEC_GEMINI_PRO;
   }
 
-  // DeepSeek
+  // DeepSeek (v4 family uses 1M context; legacy v3/chat/reasoner stay 128k)
   if (normalized.includes('deepseek')) {
+    if (normalized.includes('deepseek-v4') || normalized.includes('deepseek v4')) {
+      return MODEL_SPEC_DEEPSEEK_V4;
+    }
     return MODEL_SPEC_DEEPSEEK;
   }
 

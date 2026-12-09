@@ -130,12 +130,48 @@ export function isHeadlessGitGuardEnabledSync(
 }
 
 /**
+ * 读取 `~/.agentpulse/guard-config.json` 的 `runtimeGuardrailHintsEnabled` 开关。
+ * 缺省/缺失/损坏时返回 `false`（保持向后兼容）。
+ */
+export function isRuntimeGuardrailHintsEnabledSync(
+  homeDir?: string,
+  configPath?: string,
+): boolean {
+  // VITEST 隔离：单测未显式指定 homeDir / configPath 时，不读取宿主真实 ~/.agentpulse/guard-config.json。
+  if (
+    homeDir === undefined &&
+    configPath === undefined &&
+    (process.env['VITEST'] === 'true' || process.env['NODE_ENV'] === 'test')
+  ) {
+    return false;
+  }
+  const resolvedPath = configPath ?? defaultGuardConfigPath(homeDir);
+  try {
+    const raw = readFileSync(resolvedPath, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      !Array.isArray(parsed) &&
+      typeof (parsed as { runtimeGuardrailHintsEnabled?: unknown })
+        .runtimeGuardrailHintsEnabled === 'boolean'
+    ) {
+      return (parsed as { runtimeGuardrailHintsEnabled: boolean }).runtimeGuardrailHintsEnabled;
+    }
+  } catch {
+    /* 文件不存在或解析失败：默认关闭以保持向后兼容 */
+  }
+  return false;
+}
+
+/**
  * 安全合并写入 `~/.agentpulse/guard-config.json`（保留已有字段，原子 tmp + rename）。
  */
 export function persistGuardConfigFieldsSync(
   patch: {
     readonly dangerousCommandGuardEnabled?: boolean;
     readonly headlessGitGuardEnabled?: boolean;
+    readonly runtimeGuardrailHintsEnabled?: boolean;
   },
   homeDir?: string,
   configPath?: string,
@@ -163,6 +199,9 @@ export function persistGuardConfigFieldsSync(
     ...(patch.headlessGitGuardEnabled === undefined
       ? {}
       : { headlessGitGuardEnabled: Boolean(patch.headlessGitGuardEnabled) }),
+    ...(patch.runtimeGuardrailHintsEnabled === undefined
+      ? {}
+      : { runtimeGuardrailHintsEnabled: Boolean(patch.runtimeGuardrailHintsEnabled) }),
     updatedAt: Date.now(),
   };
 

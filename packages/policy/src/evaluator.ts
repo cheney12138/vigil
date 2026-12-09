@@ -54,9 +54,228 @@ const PURE_TEXT_DATA_BINS: ReadonlySet<string> = new Set([
   'printf',
 ]);
 
-const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=.*$/u;
+const ASSIGNMENT_PREFIX_KEYWORDS: ReadonlySet<string> = new Set([
+  'export',
+  'local',
+  'readonly',
+  'declare',
+  'typeset',
+]);
+
+const DYNAMIC_EXEC_BINS: ReadonlySet<string> = new Set([
+  'eval',
+  'sh',
+  'bash',
+  'zsh',
+  'dash',
+  'ksh',
+  'fish',
+  'source',
+  '.',
+  'exec',
+  'ssh',
+  'sudo',
+  'env',
+  'nohup',
+  'timeout',
+  'python',
+  'python3',
+  'node',
+  'ruby',
+  'perl',
+  'osascript',
+]);
+
+const ENV_ASSIGNMENT_NAME_RE = /^([A-Za-z_][A-Za-z0-9_]*)=/u;
 const PROSE_FLAG_QUOTED_RE =
-  /(^|\s)(--?(?:m|message|grep|title|notes|body))(\s+|=)(?:"(?:\\.|[^"\\])*"|'[^']*')/gu;
+  /(^|\s)(--?(?:m|message|grep|title|notes|body|prompt|description|summary|content))(\s+|=)(?:"(?:\\.|[^"\\])*"|'[^']*')/gu;
+
+function tokenizeShellWords(segment: string, maxTokens = 8): string[] {
+  const tokens: string[] = [];
+  let i = 0;
+  while (i < segment.length && tokens.length < maxTokens) {
+    while (i < segment.length && /\s/u.test(segment[i]!)) {
+      i += 1;
+    }
+    if (i >= segment.length) break;
+    const start = i;
+    let inSingle = false;
+    let inDouble = false;
+    while (i < segment.length) {
+      const ch = segment[i]!;
+      if (inSingle) {
+        if (ch === "'") inSingle = false;
+        i += 1;
+        continue;
+      }
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if (inDouble) {
+        if (ch === '"') inDouble = false;
+        i += 1;
+        continue;
+      }
+      if (ch === "'") {
+        inSingle = true;
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        inDouble = true;
+        i += 1;
+        continue;
+      }
+      if (/\s/u.test(ch)) break;
+      i += 1;
+    }
+    tokens.push(segment.slice(start, i));
+  }
+  return tokens;
+}
+
+function normalizeBinName(rawToken: string): string {
+  const unquoted = rawToken.replace(/^['"]|['"]$/gu, '');
+  const slash = unquoted.lastIndexOf('/');
+  return (slash >= 0 ? unquoted.slice(slash + 1) : unquoted).toLowerCase();
+}
+
+function extractLeadingExecutable(segment: string): string {
+  const cleaned = segment.replace(/^[(!\s]+/u, '');
+  const tokens = tokenizeShellWords(cleaned, 12);
+  for (const raw of tokens) {
+    if (raw.length === 0) continue;
+    if (ENV_ASSIGNMENT_NAME_RE.test(raw)) continue;
+    return normalizeBinName(raw);
+  }
+  return '';
+}
+
+function extractPureAssignmentVarNames(segment: string): readonly string[] | undefined {
+  const cleaned = segment.replace(/^[(!\s]+/u, '');
+  const tokens = tokenizeShellWords(cleaned, 32);
+  if (tokens.length === 0) return undefined;
+
+  let idx = 0;
+  const firstLower = normalizeBinName(tokens[0]!);
+  if (ASSIGNMENT_PREFIX_KEYWORDS.has(firstLower)) {
+    idx += 1;
+    while (idx < tokens.length && /^-[A-Za-z]+$/u.test(tokens[idx]!)) {
+      idx += 1;
+    }
+  }
+  if (idx >= tokens.length) return undefined;
+
+  const varNames: string[] = [];
+  for (; idx < tokens.length; idx += 1) {
+    const match = ENV_ASSIGNMENT_NAME_RE.exec(tokens[idx]!);
+    if (match === null) {
+      return undefined;
+    }
+    varNames.push(match[1]!);
+  }
+  return varNames.length > 0 ? varNames : undefined;
+}
+
+function segmentReferencesVar(segment: string, varName: string): boolean {
+  const pattern = new RegExp(`\\$(?:\\{${varName}(?:[^}]*)\\}|${varName}(?![A-Za-z0-9_]))`, 'u');
+  return pattern.test(segment);
+}
+
+function isVariableDynamicallyExecuted(
+  varName: string,
+  segments: readonly string[],
+): boolean {
+  for (const segment of segments) {
+    if (!segmentReferencesVar(segment, varName)) continue;
+    const cleaned = segment.replace(/^[(!\s]+/u, '');
+    const tokens = tokenizeShellWords(cleaned, 12);
+    let headIdx = 0;
+    while (headIdx < tokens.length && ENV_ASSIGNMENT_NAME_RE.test(tokens[headIdx]!)) {
+      headIdx += 1;
+    }
+    const headToken = tokens[headIdx];
+    if (headToken === undefined) continue;
+    // 1) 变量本身直接作为段首可执行命令：`$CMD` / `"$CMD"` / `${CMD}`
+    if (segmentReferencesVar(headToken, varName)) {
+      return true;
+    }
+    const bin = normalizeBinName(headToken);
+    if (DYNAMIC_EXEC_BINS.has(bin)) {
+      return true;
+    }
+    if (bin === 'xargs') {
+      // 跳过 xargs 选项找到其目标命令；非纯文本工具一律保守视作可能执行
+      let targetIdx = headIdx + 1;
+      while (targetIdx < tokens.length && tokens[targetIdx]!.startsWith('-')) {
+        targetIdx += 1;
+      }
+      const targetBin = targetIdx < tokens.length ? normalizeBinName(tokens[targetIdx]!) : '';
+      if (!PURE_TEXT_DATA_BINS.has(targetBin)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function stripNonExecutableHeredocBodies(
+  command: string,
+): { readonly stripped: string; readonly extractedSubs: readonly string[] } {
+  if (!command.includes('<<')) {
+    return { stripped: command, extractedSubs: [] };
+  }
+  const lines = command.split('\n');
+  const outLines: string[] = [];
+  const extractedSubs: string[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i]!;
+    const heredocMatch = /<<(-?)\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2/u.exec(line);
+    if (heredocMatch === null) {
+      outLines.push(line);
+      i += 1;
+      continue;
+    }
+
+    const allowTabIndent = heredocMatch[1] === '-';
+    const quoteChar = heredocMatch[2] ?? '';
+    const delimiter = heredocMatch[3]!;
+    const headerBeforeHeredoc = line.slice(0, heredocMatch.index);
+    const bin = extractLeadingExecutable(headerBeforeHeredoc);
+    const isDynamicExec = DYNAMIC_EXEC_BINS.has(bin);
+
+    // 找到结束分隔行；找不到完整结束符时保守保留原文
+    let endIdx = -1;
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const candidate = allowTabIndent ? lines[j]!.replace(/^\t+/u, '') : lines[j]!;
+      if (candidate === delimiter) {
+        endIdx = j;
+        break;
+      }
+    }
+
+    if (endIdx < 0 || isDynamicExec) {
+      outLines.push(line);
+      i += 1;
+      continue;
+    }
+
+    outLines.push(line);
+    if (quoteChar !== "'") {
+      // 双引号或无引号 heredoc 中仍会展开 $(...) 与反引号，提取其内命令以防绕过
+      const bodyText = lines.slice(i + 1, endIdx).join('\n');
+      const { substitutions } = splitShellSegmentsAndSubstitutions(bodyText);
+      extractedSubs.push(...substitutions);
+    }
+    outLines.push(lines[endIdx]!);
+    i = endIdx + 1;
+  }
+
+  return { stripped: outLines.join('\n'), extractedSubs };
+}
 
 function scanBalancedSubstitutionEnd(input: string, startAfterOpen: number): number {
   let depth = 1;
@@ -178,19 +397,6 @@ function splitShellSegmentsAndSubstitutions(command: string): {
   return { segments, substitutions };
 }
 
-function extractLeadingExecutable(segment: string): string {
-  const cleaned = segment.replace(/^[(!\s]+/u, '');
-  const tokens = cleaned.split(/\s+/u);
-  for (const raw of tokens) {
-    if (raw.length === 0) continue;
-    if (ENV_ASSIGNMENT_RE.test(raw)) continue;
-    const unquoted = raw.replace(/^['"]|['"]$/gu, '');
-    const slash = unquoted.lastIndexOf('/');
-    return (slash >= 0 ? unquoted.slice(slash + 1) : unquoted).toLowerCase();
-  }
-  return '';
-}
-
 function maskQuotedLiterals(segment: string): string {
   let out = '';
   let i = 0;
@@ -242,15 +448,27 @@ function maskProseFlagQuotedValues(segment: string): string {
  * - Splits shell pipelines/chains (`|`, `&&`, `||`, `;`, `\n`) so flags in one segment
  *   cannot bleed into another.
  * - Extracts command substitutions (`$(...)`, backticks) as executable segments so
- *   `echo "$(git push -f)"` can never bypass command guards.
- * - Masks quoted text arguments of read-only search/print utilities (`grep`, `rg`, `echo`, etc.)
- *   and pure prose flags (`-m`, `--message`, `--grep`, `--title`, `--notes`, `--body`) to prevent
- *   false positives like `tail log | grep -E "git push"` or `git commit -m "fix git push -f"`.
+ *   `echo "$(git push -f)"` or `MSG="$(git push -f)"` can never bypass command guards.
+ * - Masks quoted text arguments of read-only search/print utilities (`grep`, `rg`, `echo`, etc.),
+ *   pure prose flags (`-m`, `--message`, `--prompt`, `--body`, etc.), non-interpreter heredoc
+ *   data blocks, and pure variable assignments whose variables are never dynamically executed
+ *   (`eval`, `sh`/`bash`, `$VAR` as command head, etc.) to prevent false positives on prompt
+ *   strings like `MSG='不要执行 git push'; nocode send id "$MSG"`.
  */
 export function buildCommandGuardScanSurface(command: string, depth = 0): string {
-  const { segments, substitutions } = splitShellSegmentsAndSubstitutions(command);
+  const { stripped, extractedSubs } = stripNonExecutableHeredocBodies(command);
+  const { segments, substitutions } = splitShellSegmentsAndSubstitutions(stripped);
   const lines: string[] = [];
   for (const segment of segments) {
+    const assignedVars = extractPureAssignmentVarNames(segment);
+    if (assignedVars !== undefined) {
+      const dynamicallyExecuted = assignedVars.some((varName) =>
+        isVariableDynamicallyExecuted(varName, segments),
+      );
+      lines.push(dynamicallyExecuted ? segment : maskQuotedLiterals(segment));
+      continue;
+    }
+
     const bin = extractLeadingExecutable(segment);
     if (PURE_TEXT_DATA_BINS.has(bin)) {
       lines.push(maskQuotedLiterals(segment));
@@ -259,7 +477,7 @@ export function buildCommandGuardScanSurface(command: string, depth = 0): string
     }
   }
   if (depth < 4) {
-    for (const sub of substitutions) {
+    for (const sub of [...extractedSubs, ...substitutions]) {
       const subSurface = buildCommandGuardScanSurface(sub, depth + 1);
       if (subSurface.length > 0) {
         lines.push(subSurface);

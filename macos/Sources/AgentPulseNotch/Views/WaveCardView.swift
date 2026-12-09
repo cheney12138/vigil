@@ -386,20 +386,70 @@ struct WaveCard: View {
         return generic.contains(text)
     }
 
-    private var sourceChanges: [FileChangeSummary] {
-        (wave.codeChanges ?? []).filter { change in
-            let lowered = change.path.lowercased()
+    static func filterSourceChanges(_ codeChanges: [FileChangeSummary]?) -> [FileChangeSummary] {
+        (codeChanges ?? []).filter { change in
+            let lowered = change.path.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard !lowered.isEmpty else { return false }
-            if lowered.contains("/tmp/") || lowered.hasPrefix("/tmp") { return false }
+            if lowered.contains("/tmp/") || lowered.hasPrefix("/tmp") || lowered.hasPrefix("/private/tmp") {
+                return false
+            }
             let ext = lowered.split(separator: ".").last.map(String.init) ?? ""
-            return Self.sourceExtensions.contains(ext)
+            return sourceExtensions.contains(ext)
         }
+    }
+
+    /// 点击交付条「看 Diff」时优先选中的文件：有静默风险重点复核文件时选第一个，其次选待验证文件，否则选首个非 `/tmp` 源码文件。
+    static func preferredDiffTargetPath(
+        codeChanges: [FileChangeSummary]?,
+        silentRisk: SilentRiskReport?
+    ) -> String? {
+        let changes = filterSourceChanges(codeChanges)
+        guard !changes.isEmpty else { return nil }
+        let partitioned = SilentRiskReviewBucketer.partition(changes: changes, report: silentRisk)
+        return partitioned.focusFiles.first?.path
+            ?? partitioned.unverifiedFiles.first?.path
+            ?? changes.first?.path
+    }
+
+    /// 判断波次当前是否满足单文件精准回退的前置条件（非空工作区且快照处于可回退状态）。
+    static func canRollbackCheckpointFiles(
+        checkpoint: WaveCheckpointInfo?,
+        workspaceCwd: String
+    ) -> Bool {
+        let trimmedCwd = workspaceCwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedCwd.isEmpty, let checkpoint else { return false }
+        guard checkpoint.rollbackFileCount > 0 else { return false }
+        switch checkpoint.status {
+        case .ready, .undone:
+            return true
+        case .rolledBack, .unavailable:
+            return false
+        }
+    }
+
+    /// 判断交付条上的「看 Diff」按钮当前是否处于激活态（「收起 Diff」）。
+    static func isInlineDiffActive(
+        selectedDiffPath: String?,
+        sourceChanges: [FileChangeSummary],
+        isCodeChangesExpanded: Bool,
+        workspaceCwd: String
+    ) -> Bool {
+        guard isCodeChangesExpanded else { return false }
+        guard !workspaceCwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        guard let selectedDiffPath else { return false }
+        return sourceChanges.contains(where: { $0.path == selectedDiffPath })
+    }
+
+    private var sourceChanges: [FileChangeSummary] {
+        Self.filterSourceChanges(wave.codeChanges)
     }
 
     /// 代码改动是否展开：运行中默认收起，结束后焦点卡或存在实质性静默风险的已结束卡默认展开。
     private var isCodeChangesExpanded: Bool {
+        let partitioned = SilentRiskReviewBucketer.partition(changes: sourceChanges, report: wave.silentRisk)
         let hasSubstantiveRisk = wave.silentRisk?.hasHighRisk == true
             || (wave.silentRisk?.findings.contains(where: { !$0.isUnverifiedOnlyCode }) == true)
+            || !partitioned.focusFiles.isEmpty
         return codeChangesOverride ?? ((isFocusCard && !wave.isRunning) || (!wave.isRunning && hasSubstantiveRisk))
     }
 
@@ -498,6 +548,12 @@ struct WaveCard: View {
 
             // Zone 3: 支撑证据（时间线 + 代码改动 + 子任务，平铺在卡片画布上，绝不套娃）
             if hasEvidenceSection {
+                let sectionWorkspaceCwd = (owningWorkspace?.cwd ?? store.selectedWorkspace?.cwd ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let canRollbackFiles = Self.canRollbackCheckpointFiles(
+                    checkpoint: wave.checkpoint,
+                    workspaceCwd: sectionWorkspaceCwd
+                )
                 VStack(alignment: .leading, spacing: 8) {
                     Hairline()
                     WaveTimelineSection(
@@ -515,12 +571,22 @@ struct WaveCard: View {
                         isWaveRunning: wave.isRunning,
                         overrideExpanded: $codeChangesOverride,
                         showAll: $codeChangesShowAll,
-                        workspaceCwd: owningWorkspace?.cwd ?? "",
+                        workspaceCwd: sectionWorkspaceCwd,
                         selectedDiffPath: $selectedDiffPath,
                         preferredAgentType: headerAgentType,
                         silentRisk: wave.silentRisk,
                         isVerifiedDelivery: isVerifiedDeliveryForChanges,
                         isSandboxBlocked: wave.deliveryReceipt?.isSandboxBlocked == true,
+                        canRollbackFiles: canRollbackFiles,
+                        isCheckpointBusy: store.checkpointBusyWaveIds.contains(wave.id),
+                        onRollbackFile: canRollbackFiles ? { filePath in
+                            store.rollbackWaveCheckpoint(
+                                cwd: sectionWorkspaceCwd,
+                                waveId: wave.id,
+                                checkpointId: wave.checkpoint?.checkpointId,
+                                filePaths: [filePath]
+                            )
+                        } : nil,
                         onFileOpened: { fileName, appName in
                             store.showToast("已在 \(appName) 打开 \(fileName)")
                         }
@@ -714,13 +780,33 @@ struct WaveCard: View {
                 ? { store.acknowledgeCompletedWave() }
                 : nil
 
-            let workspaceCwd = owningWorkspace?.cwd ?? store.selectedWorkspace?.cwd ?? ""
+            let workspaceCwd = (owningWorkspace?.cwd ?? store.selectedWorkspace?.cwd ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             let canTriggerCheckpoint = !workspaceCwd.isEmpty
+            let diffTargetPath = Self.preferredDiffTargetPath(
+                codeChanges: wave.codeChanges,
+                silentRisk: wave.silentRisk
+            )
+            let canToggleDiff = !workspaceCwd.isEmpty && diffTargetPath != nil
+            let isDiffActive = canToggleDiff && Self.isInlineDiffActive(
+                selectedDiffPath: selectedDiffPath,
+                sourceChanges: changes,
+                isCodeChangesExpanded: isCodeChangesExpanded,
+                workspaceCwd: workspaceCwd
+            )
 
             DeliveryReceiptStrip(
                 receipt: activeDeliveryReceipt,
                 handoffSummary: handoffMarker,
                 lineDelta: lineDelta,
+                isDiffActive: isDiffActive,
+                onToggleDiff: canToggleDiff ? {
+                    togglePreferredDiff(
+                        targetPath: diffTargetPath,
+                        changes: changes,
+                        workspaceCwd: workspaceCwd
+                    )
+                } : nil,
                 onCopyFollowUp: { prompt in
                     store.copyToClipboard(prompt, toast: "追问指令已复制 ✓")
                 },
@@ -752,6 +838,34 @@ struct WaveCard: View {
                     )
                 } : nil
             )
+        }
+    }
+
+    private func togglePreferredDiff(
+        targetPath: String?,
+        changes: [FileChangeSummary],
+        workspaceCwd: String
+    ) {
+        let currentlyActive = Self.isInlineDiffActive(
+            selectedDiffPath: selectedDiffPath,
+            sourceChanges: changes,
+            isCodeChangesExpanded: isCodeChangesExpanded,
+            workspaceCwd: workspaceCwd
+        )
+        let updates = {
+            if currentlyActive {
+                selectedDiffPath = nil
+            } else if let targetPath {
+                codeChangesOverride = true
+                selectedDiffPath = targetPath
+            }
+        }
+        if reduceMotion {
+            updates()
+        } else {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                updates()
+            }
         }
     }
 

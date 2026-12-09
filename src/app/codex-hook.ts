@@ -337,7 +337,16 @@ function buildCodexBeaconEvent(
   const toolCallId = pickString(root, ['tool_use_id', 'toolUseId', 'tool_call_id']);
   const commandSnippet = clipSnippet(unwrapCodexShellCommand(toolInput));
   let targetPath = clipSnippet(
-    pickString(toolInput, ['file_path', 'path', 'notebook_path', 'target_file']),
+    pickString(toolInput, [
+      'file_path',
+      'path',
+      'notebook_path',
+      'target_file',
+      'filePath',
+      'TargetFile',
+      'targetFile',
+      'file',
+    ]),
   );
   if (targetPath === undefined && toolName?.trim().toLowerCase() === 'apply_patch') {
     const patchText = pickString(toolInput, ['input', 'patch', 'diff']);
@@ -375,10 +384,40 @@ function buildCodexBeaconEvent(
   };
 }
 
+export function combineAdditionalContext(
+  ...parts: ReadonlyArray<string | undefined>
+): string | undefined {
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const part of parts) {
+    if (typeof part !== 'string') continue;
+    const trimmed = part.trim();
+    if (trimmed.length === 0 || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    normalized.push(trimmed);
+  }
+  return normalized.length > 0 ? normalized.join('\n') : undefined;
+}
+
+function buildPreToolUseContextResult(additionalContext: string | undefined): CodexHookResult {
+  if (additionalContext === undefined || additionalContext.length === 0) {
+    return {};
+  }
+  return {
+    stdoutJson: {
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        additionalContext,
+      },
+    },
+  };
+}
+
 function buildCodexDecisionStdout(
   hookEventName: 'PermissionRequest' | 'PreToolUse',
   behavior: 'allow' | 'deny',
   reason?: string,
+  additionalContext?: string,
 ): Record<string, unknown> {
   if (hookEventName === 'PermissionRequest') {
     return {
@@ -396,6 +435,9 @@ function buildCodexDecisionStdout(
       hookEventName: 'PreToolUse',
       permissionDecision: behavior,
       ...(reason === undefined ? {} : { permissionDecisionReason: reason }),
+      ...(additionalContext === undefined || additionalContext.length === 0
+        ? {}
+        : { additionalContext }),
     },
   };
 }
@@ -1487,12 +1529,18 @@ export async function handleCodexHook(
         isFileMutationToolName(toolName)) &&
       beaconEvent.targetPath !== undefined &&
       beaconEvent.targetPath.length > 0;
-    if (isMutatingPreToolGate) {
+    if (isMutatingPreToolGate || deps.sendBeaconWithHint !== undefined) {
       runtimeHint = await sendHintedBeacon(beaconEvent);
     } else {
       await sendBeacon(beaconEvent);
     }
   };
+  const fileGuardWarnContext =
+    fileGuardResult?.decision === 'warn' ? fileGuardResult.additionalContext : undefined;
+  const buildAllowAdditionalContext = (): string | undefined =>
+    isPreToolUse
+      ? combineAdditionalContext(softSteeringContext, fileGuardWarnContext, runtimeHint?.message)
+      : undefined;
   const buildHardBrakeDenyResult = (formattedHookMessage: string): CodexHookResult => {
     recordCodexDecision(deps, {
       action: 'deny',
@@ -1555,16 +1603,7 @@ export async function handleCodexHook(
           }
         }
         await emitPreToolStart();
-        return softSteeringContext !== undefined
-          ? {
-              stdoutJson: {
-                hookSpecificOutput: {
-                  hookEventName: 'PreToolUse',
-                  additionalContext: softSteeringContext,
-                },
-              },
-            }
-          : {};
+        return buildPreToolUseContextResult(buildAllowAdditionalContext());
       }
       return {};
     }
@@ -1641,16 +1680,7 @@ export async function handleCodexHook(
           }
         }
         await emitPreToolStart();
-        return softSteeringContext !== undefined
-          ? {
-              stdoutJson: {
-                hookSpecificOutput: {
-                  hookEventName: 'PreToolUse',
-                  additionalContext: softSteeringContext,
-                },
-              },
-            }
-          : {};
+        return buildPreToolUseContextResult(buildAllowAdditionalContext());
       }
 
       return {};
@@ -1663,7 +1693,7 @@ export async function handleCodexHook(
     }
   }
 
-  // 2) PreToolUse 非壳工具直接放行（仅对写文件工具附带可选软提醒）
+  // 2) PreToolUse 非壳工具直接放行（合并软纠偏 / amber 告警 / runtimeHint）
   const unwrappedShell = isCodexShellTool(toolName) ? unwrapCodexShellCommand(toolInput) : undefined;
   const shellCommandForRules = unwrappedShell ?? unwrapCodexShellCommand(toolInput);
   if (isPreToolUse && unwrappedShell === undefined) {
@@ -1677,38 +1707,7 @@ export async function handleCodexHook(
       }
     }
     await emitPreToolStart();
-    if (fileGuardResult?.decision === 'warn' && fileGuardResult.additionalContext !== undefined) {
-      const combinedContext = [softSteeringContext, fileGuardResult.additionalContext, runtimeHint?.message]
-        .filter((part): part is string => part !== undefined && part.length > 0)
-        .join('\n');
-      return {
-        stdoutJson: {
-          hookSpecificOutput: {
-            hookEventName: 'PreToolUse',
-            additionalContext: combinedContext,
-          },
-        },
-      };
-    }
-    const mutatingHint =
-      runtimeHint !== undefined &&
-      CODEX_MUTATING_FILE_TOOLS.has(toolName.trim().toLowerCase())
-        ? runtimeHint.message
-        : undefined;
-    const combinedContext = [softSteeringContext, mutatingHint]
-      .filter((part): part is string => part !== undefined && part.length > 0)
-      .join('\n');
-    if (combinedContext.length > 0) {
-      return {
-        stdoutJson: {
-          hookSpecificOutput: {
-            hookEventName: 'PreToolUse',
-            additionalContext: combinedContext,
-          },
-        },
-      };
-    }
-    return {};
+    return buildPreToolUseContextResult(buildAllowAdditionalContext());
   }
 
   // 3) 壳命令先检查 .agentpulse/rules.json 显式 commandGuards、无窗 P7 防乱推/提交门禁与内置高危拦截（不受 auto_review 旁路）
@@ -1795,16 +1794,7 @@ export async function handleCodexHook(
             }
           }
           await emitPreToolStart();
-          return softSteeringContext !== undefined
-            ? {
-                stdoutJson: {
-                  hookSpecificOutput: {
-                    hookEventName: 'PreToolUse',
-                    additionalContext: softSteeringContext,
-                  },
-                },
-              }
-            : {};
+          return buildPreToolUseContextResult(buildAllowAdditionalContext());
         }
       }
     }
@@ -1920,19 +1910,13 @@ export async function handleCodexHook(
       ) {
         await persistCodexMcpToolApproval(toolName, configTomlPath).catch(() => false);
       }
-      if (isPreToolUse && softSteeringContext !== undefined) {
-        return {
-          stdoutJson: {
-            hookSpecificOutput: {
-              hookEventName: 'PreToolUse',
-              permissionDecision: 'allow',
-              additionalContext: softSteeringContext,
-            },
-          },
-        };
-      }
       return {
-        stdoutJson: buildCodexDecisionStdout(hookEventKind, 'allow'),
+        stdoutJson: buildCodexDecisionStdout(
+          hookEventKind,
+          'allow',
+          undefined,
+          buildAllowAdditionalContext(),
+        ),
       };
     }
 
@@ -1952,19 +1936,13 @@ export async function handleCodexHook(
           deps.policyDbPath,
         );
       }
-      if (isPreToolUse && softSteeringContext !== undefined) {
-        return {
-          stdoutJson: {
-            hookSpecificOutput: {
-              hookEventName: 'PreToolUse',
-              permissionDecision: 'allow',
-              additionalContext: softSteeringContext,
-            },
-          },
-        };
-      }
       return {
-        stdoutJson: buildCodexDecisionStdout(hookEventKind, 'allow'),
+        stdoutJson: buildCodexDecisionStdout(
+          hookEventKind,
+          'allow',
+          undefined,
+          buildAllowAdditionalContext(),
+        ),
       };
     }
 
@@ -1993,16 +1971,7 @@ export async function handleCodexHook(
       }
     }
 
-    return isPreToolUse && softSteeringContext !== undefined
-      ? {
-          stdoutJson: {
-            hookSpecificOutput: {
-              hookEventName: 'PreToolUse',
-              additionalContext: softSteeringContext,
-            },
-          },
-        }
-      : {};
+    return isPreToolUse ? buildPreToolUseContextResult(buildAllowAdditionalContext()) : {};
   } finally {
     if (isPermissionRequest) {
       await sendBeacon(

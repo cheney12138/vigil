@@ -2068,10 +2068,15 @@ public enum LocalApprovalBriefAnalyzer {
         }
 
         // 11. 未知终端命令兜底：保守判定为 `.medium`，带具体命令名（纯中文模板）
+        //     防误报：若原文本是英文自然语言警示句（如 "This action has been flagged..."），不输出荒谬的「执行 This 命令」。
+        let englishProseStarters: Set<String> = ["this", "that", "the", "warning:", "caution:", "note:", "potentially"]
+        let isLikelyEnglishProse = englishProseStarters.contains(bin.lowercased())
+            && rawSegment.hasSuffix(".")
+            && args.count >= 3
         let fallbackHeadline: String
         if let hint = headlineHint {
             fallbackHeadline = hint
-        } else if !bin.isEmpty && !bin.lowercased().hasPrefix("allow") {
+        } else if !bin.isEmpty && !bin.lowercased().hasPrefix("allow") && !isLikelyEnglishProse {
             fallbackHeadline = "执行 \(bin) 命令"
         } else {
             fallbackHeadline = "执行终端命令"
