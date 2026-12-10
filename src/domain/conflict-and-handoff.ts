@@ -485,18 +485,18 @@ function resolveHandoffStatusLabel(wave: WorkWave): string {
     return '✅ 已实测通过';
   }
   if (verdict === 'failing_exit') {
-    return '❌ 带伤停机';
+    return '❌ 结束（测试未通过）';
   }
   if (verdict === 'unverified_mutation') {
-    return '⚠️ 未验证交付';
+    return '⚠️ 改动后未跑测试';
   }
   if (wave.health === 'alert' || wave.evidenceLevel === 'failing_loop') {
-    return '❌ 带伤停机';
+    return '❌ 结束（测试未通过）';
   }
   if (wave.evidenceLevel === 'verified_pass' || wave.verifyPassCount > 0) {
     return '✅ 已实测通过';
   }
-  return '⚠️ 未验证交付';
+  return '⚠️ 改动后未跑测试';
 }
 
 function resolveWorkerHandoffLabel(worker: WorkWave['workers'][number]): string {

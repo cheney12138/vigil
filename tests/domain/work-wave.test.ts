@@ -929,7 +929,29 @@ describe('buildWorkspaceSummaries · 0 Token 交付摘要与 AI 叙事标记', (
     expect(wave.isRunning).toBe(true);
     expect(wave.hasAiNarrative).toBe(false);
     expect(wave.title).toBe('');
-    expect(wave.summary).toBe('进行中 · 已执行 5 次动作');
+    expect(wave.summary).toBe('正在分析与执行');
+
+    const runningWithReads = makeSession({
+      sessionId: 'sess-running-reads',
+      liveState: 'executing_tool',
+      lastActivityAt: TS + 60_000,
+      projection: makeProjection({
+        sessionId: 'sess-running-reads',
+        lifecycleState: 'executing_tool',
+        turns: [
+          makeTurn({
+            userPrompt: PROMPT,
+            endedAt: undefined,
+            isRunning: true,
+            actionCount: 3,
+            touchedFiles: [],
+            inspectedFiles: ['/p/src/auth.ts', '/p/src/router.ts'],
+          }),
+        ],
+      }),
+    });
+    const readsWave = buildWorkspaceSummaries([runningWithReads])[0]!.waves[0]!;
+    expect(readsWave.summary).toBe('进行中 · 已查阅 auth.ts、router.ts');
 
     const runningWithEdits = makeSession({
       sessionId: 'sess-running-edits',
@@ -1428,6 +1450,123 @@ describe('buildTurnProjections · 0 Token 细节投影', () => {
     // 只留最新 6 条（file-3 .. file-8）。
     expect(manyTurn.timeline![0]!.label).toBe('修改 file-3.ts (+4/-0)');
     expect(manyTurn.timeline![5]!.label).toBe('修改 file-8.ts (+9/-0)');
+  });
+
+  it('无 targetPath 与未知/MCP 工具不再输出「正在修改 文件」「正在阅读 文件」或裸工具名', () => {
+    const mutateNoPath = new FactTimelineBuilder();
+    mutateNoPath.prompt('修改代码');
+    mutateNoPath.facts.push({
+      id: 'm1',
+      parentId: null,
+      ts: TS + 1_000,
+      kind: 'action_started',
+      callId: 'c-mut',
+      tool: 'replace_file_content',
+      category: 'mutate',
+    });
+    const mutateTurn = projectTurns(mutateNoPath.facts, 'executing_tool')[0]!;
+    expect(mutateTurn.currentStepLabel).toBe('正在修改代码');
+    expect(mutateTurn.currentStepLabel).not.toContain('正在修改 文件');
+
+    const inspectNoPath = new FactTimelineBuilder();
+    inspectNoPath.prompt('检索代码');
+    inspectNoPath.facts.push({
+      id: 'i1',
+      parentId: null,
+      ts: TS + 1_000,
+      kind: 'action_started',
+      callId: 'c-ins',
+      tool: 'batch_search',
+      category: 'inspect',
+    });
+    const inspectTurn = projectTurns(inspectNoPath.facts, 'executing_tool')[0]!;
+    expect(inspectTurn.currentStepLabel).toBe('正在检索代码');
+    expect(inspectTurn.currentStepLabel).not.toContain('正在阅读 文件');
+
+    const mcpOther = new FactTimelineBuilder();
+    mcpOther.prompt('执行检查');
+    mcpOther.facts.push({
+      id: 'o1',
+      parentId: null,
+      ts: TS + 1_000,
+      kind: 'action_started',
+      callId: 'c-mcp',
+      tool: 'mcp_agy-fast_fast_run_checks',
+      category: 'other',
+    });
+    const mcpTurn = projectTurns(mcpOther.facts, 'executing_tool')[0]!;
+    expect(mcpTurn.currentStepLabel).toBe('正在执行校验命令');
+    expect(mcpTurn.currentStepLabel).not.toContain('mcp_agy-fast_fast_run_checks');
+
+    const unknownMcp = new FactTimelineBuilder();
+    unknownMcp.prompt('查外部单据');
+    unknownMcp.facts.push({
+      id: 'o2',
+      parentId: null,
+      ts: TS + 1_000,
+      kind: 'action_started',
+      callId: 'c-unk',
+      tool: 'mcp_github_get_issue',
+      category: 'other',
+    });
+    const unkTurn = projectTurns(unknownMcp.facts, 'executing_tool')[0]!;
+    expect(unkTurn.currentStepLabel).toBe('正在调用 get issue');
+    expect(unkTurn.currentStepLabel).not.toContain('mcp_github_');
+
+    // 完成态无 targetPath 时：inspect -> 检索代码，mutate -> 修改代码
+    const finishedNoPath = new FactTimelineBuilder();
+    finishedNoPath.prompt('完成无路径步骤');
+    finishedNoPath.facts.push(
+      {
+        id: 'fi-1',
+        parentId: null,
+        ts: TS + 1_000,
+        kind: 'action_started',
+        callId: 'c-fi-1',
+        tool: 'batch_search',
+        category: 'inspect',
+      },
+      {
+        id: 'fi-2',
+        parentId: 'fi-1',
+        ts: TS + 2_000,
+        kind: 'action_finished',
+        callId: 'c-fi-1',
+        tool: 'batch_search',
+        isError: false,
+      },
+    );
+    finishedNoPath.lifecycle('idle');
+    const finishedInspectTurn = projectTurns(finishedNoPath.facts)[0]!;
+    expect(finishedInspectTurn.timeline![0]!.label).toBe('检索代码');
+    expect(finishedInspectTurn.timeline![0]!.label).not.toContain('阅读 文件');
+
+    const finishedMutateNoPath = new FactTimelineBuilder();
+    finishedMutateNoPath.prompt('修改无路径');
+    finishedMutateNoPath.facts.push(
+      {
+        id: 'fm-1',
+        parentId: null,
+        ts: TS + 1_000,
+        kind: 'action_started',
+        callId: 'c-fm-1',
+        tool: 'replace_file_content',
+        category: 'mutate',
+      },
+      {
+        id: 'fm-2',
+        parentId: 'fm-1',
+        ts: TS + 2_000,
+        kind: 'action_finished',
+        callId: 'c-fm-1',
+        tool: 'replace_file_content',
+        isError: false,
+      },
+    );
+    finishedMutateNoPath.lifecycle('idle');
+    const finishedMutateTurn = projectTurns(finishedMutateNoPath.facts)[0]!;
+    expect(finishedMutateTurn.timeline![0]!.label).toBe('修改代码');
+    expect(finishedMutateTurn.timeline![0]!.label).not.toContain('修改 文件');
   });
 });
 
@@ -5651,5 +5790,214 @@ describe('buildWorkspaceSummaries · Subagent 分组归并与去重回归保护'
     expect(amberWave.stopAttribution?.severity).toBe('amber');
     expect(amberWave.stopAttribution?.completedBeforeStop).toBe(true);
     expect(amberWave.health).toBe('watch');
+  });
+});
+
+describe('buildWorkspaceSummaries · P0 止血回归（thinking 防孤儿覆盖 / 工具名人类化 / projectName 防 UUID）', () => {
+  it('liveState === thinking 且无 activeTool 时不被 turn.timeline 孤儿 mutate running 节点覆盖', () => {
+    const orphanTs = TS + 1_000;
+    const thinkingAt = TS + 300_000;
+    const session = makeSession({
+      sessionId: 'sess-thinking-orphan',
+      liveState: 'thinking',
+      lastActivityAt: thinkingAt,
+      activeTool: undefined,
+      projection: makeProjection({
+        sessionId: 'sess-thinking-orphan',
+        lifecycleState: 'thinking',
+        turns: [
+          makeTurn({
+            id: 'turn-orphan',
+            isRunning: true,
+            endedAt: undefined,
+            startedAt: TS,
+            currentStepStartedAt: orphanTs,
+            currentStepLabel: '正在修改 文件',
+            timeline: [
+              {
+                id: 'orphan-edit',
+                ts: orphanTs,
+                kind: 'edit',
+                label: '正在修改 文件',
+                status: 'running',
+              },
+            ],
+          }),
+        ],
+      }),
+    });
+
+    const wave = buildWorkspaceSummaries([session])[0]!.waves[0]!;
+    expect(wave.currentStepLabel).toBe('LLM 深度思考中');
+    expect(wave.currentStepStartedAt).toBe(thinkingAt);
+
+    const withNote = makeSession({
+      ...session,
+      sessionId: 'sess-thinking-note',
+      projection: {
+        ...session.projection,
+        sessionId: 'sess-thinking-note',
+        turns: [
+          makeTurn({
+            id: 'turn-note',
+            isRunning: true,
+            endedAt: undefined,
+            startedAt: TS,
+            currentStepStartedAt: orphanTs,
+            currentStepLabel: '正在修改代码',
+            liveProgressNote: '正在对比两个分支的接口差异',
+            timeline: [
+              {
+                id: 'orphan-edit-2',
+                ts: orphanTs,
+                kind: 'edit',
+                label: '正在修改代码',
+                status: 'running',
+              },
+            ],
+          }),
+        ],
+      },
+    });
+    const noteWave = buildWorkspaceSummaries([withNote])[0]!.waves[0]!;
+    expect(noteWave.currentStepLabel).toBe('正在对比两个分支的接口差异');
+    expect(noteWave.currentStepStartedAt).toBe(thinkingAt);
+  });
+
+  it('formatLiveToolStep 完整人类化 AGY/MCP 工具名', () => {
+    const cases: readonly (readonly [string, string | undefined, string])[] = [
+      ['replace_file_content', '/repo/src/a.ts', '修改文件：a.ts'],
+      ['multi_replace_file_content', '/repo/src/b.ts', '修改文件：b.ts'],
+      ['apply_edits', undefined, '修改文件'],
+      ['write_file', '/repo/src/new.ts', '写入文件：new.ts'],
+      ['view_file', '/repo/src/c.ts', '查阅代码：c.ts'],
+      ['read_slices', undefined, '查阅代码'],
+      ['quick_outline', undefined, '查阅代码'],
+      ['list_dir', '/repo/src', '检索文件：src'],
+      ['find_by_name', '*.ts', '检索文件：*.ts'],
+      ['batch_search', undefined, '检索文件'],
+      ['mcp_agy-fast_fast_run_checks', 'npm run typecheck', '执行校验：npm run typecheck'],
+      ['mcp_linear_list_issues', undefined, '调用工具：list issues'],
+    ];
+
+    for (const [toolName, detail, expected] of cases) {
+      const sess = makeSession({
+        sessionId: `sess-${toolName}`,
+        liveState: 'executing_tool',
+        lastActivityAt: TS + 5_000,
+        activeTool: {
+          toolName,
+          startedAt: TS + 4_000,
+          ...(detail === undefined ? {} : { detail }),
+        },
+        projection: makeProjection({
+          sessionId: `sess-${toolName}`,
+          lifecycleState: 'executing_tool',
+          turns: [makeTurn({ isRunning: true, endedAt: undefined })],
+        }),
+      });
+      const wave = buildWorkspaceSummaries([sess])[0]!.waves[0]!;
+      expect(wave.currentStepLabel).toBe(expected);
+      expect(wave.currentStepLabel).not.toContain('mcp_');
+    }
+  });
+
+  it('isGenericMulticaPrompt 识别「执行 Multica 任务」，且 workspace projectName 过滤裸 UUID 与 workdir', () => {
+    const uuid = '11111111-2222-3333-4444-555555555555';
+    const multicaSession = makeSession({
+      sessionId: 'sess-multica-generic',
+      cwd: `/Users/dev/multica_workspaces/${uuid}/a1b2c3d4/workdir`,
+      projectName: 'workdir',
+      liveState: 'idle',
+      lastActivityAt: TS + 10_000,
+      multicaIssue: {
+        workspaceId: uuid,
+        issueId: 'aaaa1111-bbbb-2222-cccc-333333333101',
+        identifier: 'TRA-301',
+        title: '修复工作区展示',
+      },
+      projection: makeProjection({
+        sessionId: 'sess-multica-generic',
+        cwd: `/Users/dev/multica_workspaces/${uuid}/a1b2c3d4/workdir`,
+        turns: [makeTurn({ userPrompt: '执行 Multica 任务' })],
+      }),
+    });
+
+    const uuidDirSession = makeSession({
+      sessionId: 'sess-uuid-cwd',
+      cwd: `/Users/dev/work/vigil-app/${uuid}`,
+      projectName: uuid,
+      liveState: 'idle',
+      lastActivityAt: TS + 10_000,
+      projection: makeProjection({
+        sessionId: 'sess-uuid-cwd',
+        cwd: `/Users/dev/work/vigil-app/${uuid}`,
+        turns: [makeTurn({ userPrompt: '检查构建脚本' })],
+      }),
+    });
+
+    const workspaces = buildWorkspaceSummaries([multicaSession, uuidDirSession]);
+    const multicaWs = workspaces.find((ws) => ws.id === 'multica:TRA-301');
+    const uuidWs = workspaces.find((ws) => ws.id.includes(uuid));
+    expect(multicaWs?.waves[0]?.title).toBe('修复工作区展示');
+    expect(uuidWs?.projectName).toBe('vigil-app');
+  });
+
+  it('formatLiveToolStep 剥离 cd 前缀；stalled 无套娃且不含「已手动中止」；无 prompt 不拿空闲/思考中充数', () => {
+    const cdShell = makeSession({
+      sessionId: 'sess-cd-shell',
+      liveState: 'executing_tool',
+      lastActivityAt: TS + 5_000,
+      activeTool: {
+        toolName: 'run_command',
+        detail: 'cd /Users/dev/multica_workspaces/abc && git status',
+        startedAt: TS + 4_000,
+      },
+      projection: makeProjection({
+        sessionId: 'sess-cd-shell',
+        lifecycleState: 'executing_tool',
+        turns: [makeTurn({ isRunning: true, endedAt: undefined })],
+      }),
+    });
+    const cdWave = buildWorkspaceSummaries([cdShell])[0]!.waves[0]!;
+    expect(cdWave.currentStepLabel).toBe('调用命令：git status');
+
+    const stalledSession = makeSession({
+      sessionId: 'sess-stalled-clean',
+      liveState: 'stalled',
+      lastActivityAt: TS + 5_000,
+      projection: makeProjection({
+        sessionId: 'sess-stalled-clean',
+        lifecycleState: 'stalled',
+        turns: [
+          makeTurn({
+            isRunning: true,
+            endedAt: undefined,
+            currentStepLabel: '正在运行 npm test',
+          }),
+        ],
+      }),
+    });
+    const stalledWave = buildWorkspaceSummaries([stalledSession], { nowMs: TS + 20_000 })[0]!.waves[0]!;
+    expect(stalledWave.activeGuardrail?.steeringPrompt).not.toContain('已手动中止');
+    expect(stalledWave.activeGuardrail?.reason).not.toContain('当前步骤「当前步骤」');
+
+    const noPromptIdle = makeSession({
+      sessionId: 'sess-no-prompt',
+      liveState: 'thinking',
+      headline: '思考中 · 尚未产生动作',
+      lastActivityAt: TS + 5_000,
+      projection: makeProjection({
+        sessionId: 'sess-no-prompt',
+        lifecycleState: 'thinking',
+        currentTurnPrompt: '',
+        episodes: [],
+        turns: [],
+      }),
+    });
+    const noPromptWave = buildWorkspaceSummaries([noPromptIdle])[0]!.waves[0]!;
+    expect(noPromptWave.userPrompt).not.toBe('思考中');
+    expect(noPromptWave.userPrompt).not.toBe('空闲');
+    expect(noPromptWave.workers[0]?.promptSnippet).toBe('');
   });
 });

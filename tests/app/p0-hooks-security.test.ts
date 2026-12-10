@@ -97,7 +97,7 @@ describe('P0-3: Codex auto_review / guardian_subagent 不旁路 commandGuards �
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
         permissionDecision: 'deny',
-        permissionDecisionReason: '【仓库红线拦截 · deny-force-push】禁止强制推送远端分支',
+        permissionDecisionReason: '【仓库安全拦截】禁止强制推送远端分支',
       },
     });
 
@@ -154,7 +154,7 @@ describe('P0-3: Codex auto_review / guardian_subagent 不旁路 commandGuards �
         hookEventName: 'PermissionRequest',
         decision: {
           behavior: 'deny',
-          message: '【仓库红线拦截 · deny-force-push】禁止强制推送远端分支',
+          message: '【仓库安全拦截】禁止强制推送远端分支',
         },
       },
     });

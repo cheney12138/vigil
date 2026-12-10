@@ -344,7 +344,7 @@ describe('scanWaveSilentRisks · 波次隔离与 5 条静默风险规则', () =>
       severity: 'high',
       filePath: 'src/api.ts',
       line: 5,
-      label: '改公共签名',
+      label: '修改对外接口',
     });
     expect(report!.findings[0]!.detail).toContain('fetchUser');
   });
@@ -545,18 +545,18 @@ describe('scanWaveSilentRisks · 波次隔离与 5 条静默风险规则', () =>
         code: 'config_or_guard_modified',
         severity: 'medium',
         filePath: 'package.json',
-        label: '动配置/门禁',
+        label: '修改构建或配置',
         detail: '修改了项目配置、构建或门禁边界文件',
       },
       {
         code: 'unverified_source_mutation',
         severity: 'medium',
         filePath: 'macos/Sources/View.swift',
-        label: '无验证背书',
+        label: '缺少测试验证',
         detail: '本轮修改后缺少匹配的编译或测试通过记录',
       },
     ]);
-    expect(report!.summary).toBe('含 1 处静默风险待复核 · 1 个文件待验证');
+    expect(report!.summary).toBe('含 1 处代码隐患待复核 · 1 个文件待验证');
   });
 });
 
@@ -607,7 +607,7 @@ describe('scanWaveSilentRisks & reconcileWaveWithSilentRisk · 排序、20/80 �
     expect(report).toBeDefined();
     expect(report!.highCount).toBe(4);
     expect(report!.mediumCount).toBe(5);
-    expect(report!.summary).toBe('含 4 处高危静默风险（共 5 处待复核） · 4 个文件待验证');
+    expect(report!.summary).toBe('含 4 处高风险隐患（共 5 处待复核） · 4 个文件待验证');
     // high findings must precede medium findings
     expect(report!.findings.slice(0, 4).every((f) => f.severity === 'high')).toBe(true);
     expect(report!.findings.slice(4).every((f) => f.severity === 'medium')).toBe(true);
@@ -664,7 +664,7 @@ describe('scanWaveSilentRisks & reconcileWaveWithSilentRisk · 排序、20/80 �
     const reconciled = reconcileWaveWithSilentRisk(wave, input);
     expect(reconciled.deliveryReceipt?.verdict).toBe('verified_pass');
     expect(reconciled.deliveryReceipt?.summary).toBe(
-      '改 2 文件 · vitest 全部通过 · 含 1 处高危静默风险（共 2 处待复核）',
+      '改 2 文件 · vitest 全部通过 · 含 1 处高风险隐患（共 2 处待复核）',
     );
     expect(reconciled.silentRisk?.highCount).toBe(1);
     expect(reconciled.silentRisk?.mediumCount).toBe(1);
@@ -685,8 +685,46 @@ describe('scanWaveSilentRisks & reconcileWaveWithSilentRisk · 排序、20/80 �
       'config_or_guard_modified',
     ]);
     expect(mismatched.deliveryReceipt?.summary).toBe(
-      '改 2 文件 · vitest 全部通过 · 含 1 处静默风险待复核',
+      '改 2 文件 · vitest 全部通过 · 含 1 处代码隐患待复核',
     );
+  });
+
+  it('reconcileWaveWithSilentRisk 在 verdict === unverified_mutation 时不重复拼接「N 个文件待验证」', () => {
+    const plainUnverified = makeWave({
+      id: 'wave-unverified-only',
+      codeChanges: [makeFileChange('src/a.ts'), makeFileChange('src/b.ts')],
+      deliveryReceipt: {
+        verdict: 'unverified_mutation',
+        summary: '改 2 文件 · 末次改动后未跑编译/测试',
+        mutatedSourceFiles: 2,
+      },
+    });
+    const plainReconciled = reconcileWaveWithSilentRisk(plainUnverified);
+    expect(plainReconciled.deliveryReceipt?.summary).toBe('改 2 文件 · 末次改动后未跑编译/测试');
+    expect(plainReconciled.deliveryReceipt?.summary).not.toContain('待验证');
+
+    const withHighRisk = makeWave({
+      id: 'wave-unverified-high',
+      codeChanges: [makeFileChange('src/api.ts'), makeFileChange('src/b.ts')],
+      deliveryReceipt: {
+        verdict: 'unverified_mutation',
+        summary: '改 2 文件 · 末次改动后未跑编译/测试',
+        mutatedSourceFiles: 2,
+      },
+    });
+    const highReconciled = reconcileWaveWithSilentRisk(withHighRisk, {
+      waveId: 'wave-unverified-high',
+      fileDiffs: [
+        {
+          filePath: 'src/api.ts',
+          unifiedDiff: '@@ -1,1 +1,1 @@\n-export const V = 1;\n+export const V = 2;\n',
+        },
+      ],
+    });
+    expect(highReconciled.deliveryReceipt?.summary).toBe(
+      '改 2 文件 · 末次改动后未跑编译/测试 · 含 1 处高风险隐患待复核',
+    );
+    expect(highReconciled.deliveryReceipt?.summary).not.toContain('待验证');
   });
 });
 
@@ -756,7 +794,7 @@ describe('buildWorkspaceSummaries · silentRiskInputByCwd 集成', () => {
       'public_contract_change',
       'config_or_guard_modified',
     ]);
-    expect(headWave.deliveryReceipt?.summary).toContain('含 1 处高危静默风险（共 2 处待复核）');
+    expect(headWave.deliveryReceipt?.summary).toContain('含 1 处高风险隐患（共 2 处待复核）');
     // 历史波次不被跨波次 diff 污染
     expect(workspaces[0]!.waves[1]!.silentRisk).toBeUndefined();
   });
@@ -785,7 +823,7 @@ describe('buildWorkspaceSummaries · silentRiskInputByCwd 集成', () => {
         code: 'unverified_source_mutation',
         severity: 'medium',
         filePath: 'macos/Sources/View.swift',
-        label: '无验证背书',
+        label: '缺少测试验证',
         detail: '本轮修改后缺少匹配的编译或测试通过记录',
       },
     ]);
@@ -821,7 +859,7 @@ describe('buildWorkspaceSummaries · silentRiskInputByCwd 集成', () => {
     });
     expect(reportWithoutConfig).toBeDefined();
     expect(reportWithoutConfig!.highCount).toBe(1);
-    expect(reportWithoutConfig!.summary).toBe('含 1 处高危静默风险 · 12 个文件待验证');
+    expect(reportWithoutConfig!.summary).toBe('含 1 处高风险隐患 · 12 个文件待验证');
 
     const reportWithConfig = scanWaveSilentRisks({
       wave,
@@ -869,6 +907,430 @@ describe('buildWorkspaceSummaries · silentRiskInputByCwd 集成', () => {
       label: '沙箱待重跑',
       detail: '本轮校验因沙箱权限受限中断，建议在沙箱外补跑验证',
     });
-    expect(report!.summary).toBe('含 1 处高危静默风险 · 2 个文件待沙箱外重跑');
+    expect(report!.summary).toBe('含 1 处高风险隐患 · 2 个文件待沙箱外重跑');
+  });
+});
+
+// ============================================================================
+// 5. Rules 6-8: Secrets/TLS Bypass, Placeholders/Stubs, Debug Leftovers
+// ============================================================================
+
+describe('scanWaveSilentRisks · Rule 6/7/8 代码防翻车核心规则', () => {
+  it('Rule 6a (hardcoded_secret_or_bypass): 检出真实密钥并严密脱敏 snippet，放过占位符与 fixtures/example/测试/注释', () => {
+    const rawOpenAiKey = 'sk-proj-aBcDeFgHiJkLmNoPqRsTuVwX9f2c';
+    const rawGithubToken = 'ghp_1234567890abcdefghijklmnopqrstuv9z8y';
+    const rawAwsKey = 'AKIA9876543210ZYXWVU';
+    const rawPemHeader = '-----BEGIN RSA PRIVATE KEY-----';
+    const rawDingSecret = `SEC${'a1b2c3d4e5'.repeat(4)}`;
+    const rawAccessToken = '0123456789abcdef0123456789abcdef';
+
+    const wave = makeWave({
+      codeChanges: [
+        makeFileChange('src/openai.ts'),
+        makeFileChange('src/github.ts'),
+        makeFileChange('.env'),
+        makeFileChange('src/pem.ts'),
+        makeFileChange('src/dingtalk.ts'),
+        makeFileChange('src/webhook.ts'),
+        // False-positive guard cases
+        makeFileChange('src/placeholders.ts'),
+        makeFileChange('src/fixtures/secret-fixture.ts'),
+        makeFileChange('examples/demo.ts'),
+        makeFileChange('.env.example'),
+        makeFileChange('config/auth.json.sample'),
+        makeFileChange('tests/domain/secret.test.ts'),
+        makeFileChange('src/comment-secret.ts'),
+      ],
+    });
+
+    const report = scanWaveSilentRisks({
+      wave,
+      fileDiffs: [
+        {
+          filePath: 'src/openai.ts',
+          unifiedDiff: `@@ -1,0 +1,1 @@\n+export const OPENAI_KEY = "${rawOpenAiKey}";\n`,
+        },
+        {
+          filePath: 'src/github.ts',
+          unifiedDiff: `@@ -1,0 +1,1 @@\n+const token = "${rawGithubToken}";\n`,
+        },
+        {
+          filePath: '.env',
+          unifiedDiff: `@@ -1,0 +1,1 @@\n+AWS_ACCESS_KEY_ID=${rawAwsKey}\n`,
+        },
+        {
+          filePath: 'src/pem.ts',
+          unifiedDiff: `@@ -1,0 +1,1 @@\n+const keyHeader = "${rawPemHeader}";\n`,
+        },
+        {
+          filePath: 'src/dingtalk.ts',
+          unifiedDiff: `@@ -1,0 +1,1 @@\n+const dingSecret = "${rawDingSecret}";\n`,
+        },
+        {
+          filePath: 'src/webhook.ts',
+          unifiedDiff: `@@ -1,0 +1,1 @@\n+const url = "https://oapi.example.invalid/send?access_token=${rawAccessToken}";\n`,
+        },
+        {
+          filePath: 'src/placeholders.ts',
+          unifiedDiff: [
+            '@@ -1,0 +1,5 @@',
+            '+const a = "sk-test-placeholder-1234567890abcdef";',
+            '+const b = "AKIAIOSFODNN7EXAMPLE";',
+            '+const c = "sk-aaaaaaaaaaaaaaaaaaaa";',
+            '+const d = "ghp_your_token_0000000000000000000000";',
+            '+const e = "https://example.invalid?access_token=00000000000000000000000000000000";',
+          ].join('\n'),
+        },
+        {
+          filePath: 'src/fixtures/secret-fixture.ts',
+          unifiedDiff: `@@ -1,0 +1,1 @@\n+export const FIXTURE_KEY = "${rawOpenAiKey}";\n`,
+        },
+        {
+          filePath: 'examples/demo.ts',
+          unifiedDiff: `@@ -1,0 +1,1 @@\n+const demoKey = "${rawGithubToken}";\n`,
+        },
+        {
+          filePath: '.env.example',
+          unifiedDiff: `@@ -1,0 +1,1 @@\n+AWS_ACCESS_KEY_ID=${rawAwsKey}\n`,
+        },
+        {
+          filePath: 'config/auth.json.sample',
+          unifiedDiff: `@@ -1,0 +1,1 @@\n+{ "key": "${rawOpenAiKey}" }\n`,
+        },
+        {
+          filePath: 'tests/domain/secret.test.ts',
+          unifiedDiff: `@@ -1,0 +1,1 @@\n+const testKey = "${rawOpenAiKey}";\n`,
+        },
+        {
+          filePath: 'src/comment-secret.ts',
+          unifiedDiff: `@@ -1,0 +1,1 @@\n+// Do not hardcode keys like ${rawOpenAiKey}\n`,
+        },
+      ],
+    });
+
+    expect(report).toBeDefined();
+    const secretFindings = report!.findings.filter(
+      (f) => f.code === 'hardcoded_secret_or_bypass',
+    );
+    expect(secretFindings).toHaveLength(6);
+    expect(secretFindings.map((f) => f.filePath)).toEqual([
+      'src/openai.ts',
+      'src/github.ts',
+      '.env',
+      'src/pem.ts',
+      'src/dingtalk.ts',
+      'src/webhook.ts',
+    ]);
+    // .env also triggers Rule 4 (config_or_guard_modified)
+    expect(
+      report!.findings.filter((f) => f.code !== 'hardcoded_secret_or_bypass').map((f) => [f.filePath, f.code]),
+    ).toEqual([['.env', 'config_or_guard_modified']]);
+
+    const rawSecrets = [
+      rawOpenAiKey,
+      rawGithubToken,
+      rawAwsKey,
+      rawPemHeader,
+      rawDingSecret,
+      rawAccessToken,
+    ];
+    for (const finding of secretFindings) {
+      expect(finding).toMatchObject({
+        code: 'hardcoded_secret_or_bypass',
+        severity: 'high',
+        label: '疑含硬编码密钥',
+        detail: '新增疑似硬编码 API 密钥或私钥凭证',
+      });
+      expect(finding.snippet).toContain('***');
+      for (const secret of rawSecrets) {
+        expect(finding.snippet).not.toContain(secret);
+      }
+    }
+
+    expect(secretFindings[0]!.snippet).toContain('sk-p***9f2c');
+    expect(secretFindings[1]!.snippet).toContain('ghp_***9z8y');
+    expect(secretFindings[2]!.snippet).toContain('AKIA***XWVU');
+    expect(secretFindings[3]!.snippet).toContain('----***----');
+    expect(secretFindings[4]!.snippet).toContain('SECa***d4e5');
+    expect(secretFindings[5]!.snippet).toContain('access_token=0123***cdef');
+  });
+
+  it('Rule 6b (hardcoded_secret_or_bypass): 检出 TLS 校验绕过，且非 .py 文件中的 verify = False 不误报', () => {
+    const wave = makeWave({
+      codeChanges: [
+        makeFileChange('src/http-client.ts'),
+        makeFileChange('src/env-tls.ts'),
+        makeFileChange('pkg/tls.go'),
+        makeFileChange('py/client.py'),
+        // Non-Python verify = False should NOT trigger
+        makeFileChange('src/verify-flag.ts'),
+        makeFileChange('macos/Sources/Verify.swift'),
+        makeFileChange('src/comment-tls.ts'),
+      ],
+    });
+
+    const report = scanWaveSilentRisks({
+      wave,
+      fileDiffs: [
+        {
+          filePath: 'src/http-client.ts',
+          unifiedDiff: '@@ -3,0 +4,1 @@\n+const agent = new https.Agent({ rejectUnauthorized: false });\n',
+        },
+        {
+          filePath: 'src/env-tls.ts',
+          unifiedDiff: '@@ -1,0 +1,1 @@\n+process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";\n',
+        },
+        {
+          filePath: 'pkg/tls.go',
+          unifiedDiff: '@@ -5,0 +6,1 @@\n+tlsCfg := &tls.Config{InsecureSkipVerify: true}\n',
+        },
+        {
+          filePath: 'py/client.py',
+          unifiedDiff: '@@ -2,0 +3,1 @@\n+resp = requests.get(url, verify=False)\n',
+        },
+        {
+          filePath: 'src/verify-flag.ts',
+          unifiedDiff: '@@ -1,0 +1,1 @@\n+const options = { verify = False };\n',
+        },
+        {
+          filePath: 'macos/Sources/Verify.swift',
+          unifiedDiff: '@@ -1,0 +1,1 @@\n+let verify = False\n',
+        },
+        {
+          filePath: 'src/comment-tls.ts',
+          unifiedDiff: '@@ -1,0 +1,1 @@\n+// rejectUnauthorized: false\n',
+        },
+      ],
+    });
+
+    expect(report).toBeDefined();
+    expect(report!.findings).toHaveLength(4);
+    expect(report!.findings.map((f) => [f.filePath, f.code, f.severity, f.label])).toEqual([
+      ['src/http-client.ts', 'hardcoded_secret_or_bypass', 'high', '弱化安全校验'],
+      ['src/env-tls.ts', 'hardcoded_secret_or_bypass', 'high', '弱化安全校验'],
+      ['pkg/tls.go', 'hardcoded_secret_or_bypass', 'high', '弱化安全校验'],
+      ['py/client.py', 'hardcoded_secret_or_bypass', 'high', '弱化安全校验'],
+    ]);
+  });
+
+  it('Rule 7 (placeholder_or_stub_added): 检出各语言未实现存根与显式待实现注释，放过普通 TODO 与注释代码', () => {
+    const wave = makeWave({
+      codeChanges: [
+        makeFileChange('src/service.ts'),
+        makeFileChange('crates/engine.rs'),
+        makeFileChange('macos/Sources/Store.swift'),
+        makeFileChange('py/adapter.py'),
+        makeFileChange('src/todo-stub.ts'),
+        makeFileChange('py/todo-stub.py'),
+        // Non-stub cases
+        makeFileChange('src/normal-todo.ts'),
+        makeFileChange('src/commented-throw.ts'),
+        makeFileChange('tests/domain/stub.test.ts'),
+      ],
+    });
+
+    const report = scanWaveSilentRisks({
+      wave,
+      fileDiffs: [
+        {
+          filePath: 'src/service.ts',
+          unifiedDiff: '@@ -10,0 +11,1 @@\n+  throw new Error("not implemented yet");\n',
+        },
+        {
+          filePath: 'crates/engine.rs',
+          unifiedDiff: '@@ -4,0 +5,1 @@\n+    todo!("wire persistence");\n',
+        },
+        {
+          filePath: 'macos/Sources/Store.swift',
+          unifiedDiff: '@@ -8,0 +9,1 @@\n+    fatalError("TODO: handle migration")\n',
+        },
+        {
+          filePath: 'py/adapter.py',
+          unifiedDiff: '@@ -2,0 +3,1 @@\n+    raise NotImplementedError("pending")\n',
+        },
+        {
+          filePath: 'src/todo-stub.ts',
+          unifiedDiff: '@@ -1,0 +2,1 @@\n+// TODO: 待实现真实鉴权逻辑\n',
+        },
+        {
+          filePath: 'py/todo-stub.py',
+          unifiedDiff: '@@ -1,0 +2,1 @@\n+# FIXME: implement retry backoff\n',
+        },
+        {
+          filePath: 'src/normal-todo.ts',
+          unifiedDiff: '@@ -1,0 +2,1 @@\n+// TODO: consider caching this lookup later\n',
+        },
+        {
+          filePath: 'src/commented-throw.ts',
+          unifiedDiff: '@@ -1,0 +2,1 @@\n+// throw new Error("not implemented")\n',
+        },
+        {
+          filePath: 'tests/domain/stub.test.ts',
+          unifiedDiff: '@@ -1,0 +2,1 @@\n+throw new Error("not implemented");\n',
+        },
+      ],
+    });
+
+    expect(report).toBeDefined();
+    expect(report!.findings).toHaveLength(6);
+    expect(report!.findings.map((f) => [f.filePath, f.code, f.severity, f.label])).toEqual([
+      ['src/service.ts', 'placeholder_or_stub_added', 'high', '疑似未实现占位'],
+      ['crates/engine.rs', 'placeholder_or_stub_added', 'high', '疑似未实现占位'],
+      ['macos/Sources/Store.swift', 'placeholder_or_stub_added', 'high', '疑似未实现占位'],
+      ['py/adapter.py', 'placeholder_or_stub_added', 'high', '疑似未实现占位'],
+      ['src/todo-stub.ts', 'placeholder_or_stub_added', 'high', '疑似未实现占位'],
+      ['py/todo-stub.py', 'placeholder_or_stub_added', 'high', '疑似未实现占位'],
+    ]);
+  });
+
+  it('Rule 8 (debug_leftover): 检出残留调试输出与断点，放过 scripts/、cli.ts、logger.ts 与测试文件中的 console.log', () => {
+    const wave = makeWave({
+      codeChanges: [
+        makeFileChange('src/debugger.ts'),
+        makeFileChange('src/worker.ts'),
+        makeFileChange('macos/Sources/View.swift'),
+        makeFileChange('py/job.py'),
+        makeFileChange('crates/core.rs'),
+        makeFileChange('jvm/App.java'),
+        makeFileChange('scripts/debugger-check.ts'),
+        // Exempt console.log / non-code / test / comment cases
+        makeFileChange('scripts/migrate.ts'),
+        makeFileChange('src/app/cli.ts'),
+        makeFileChange('src/cli/output.ts'),
+        makeFileChange('src/adapters/logger.ts'),
+        makeFileChange('src/commented-log.ts'),
+        makeFileChange('tests/domain/debug.test.ts'),
+      ],
+    });
+
+    const report = scanWaveSilentRisks({
+      wave,
+      fileDiffs: [
+        {
+          filePath: 'src/debugger.ts',
+          unifiedDiff: '@@ -4,0 +5,1 @@\n+  debugger;\n',
+        },
+        {
+          filePath: 'src/worker.ts',
+          unifiedDiff: '@@ -9,0 +10,1 @@\n+  console.log("payload", payload);\n',
+        },
+        {
+          filePath: 'macos/Sources/View.swift',
+          unifiedDiff: '@@ -6,0 +7,1 @@\n+  debugPrint(state)\n',
+        },
+        {
+          filePath: 'py/job.py',
+          unifiedDiff: '@@ -3,0 +4,1 @@\n+  breakpoint()\n',
+        },
+        {
+          filePath: 'crates/core.rs',
+          unifiedDiff: '@@ -7,0 +8,1 @@\n+  dbg!(&items);\n',
+        },
+        {
+          filePath: 'jvm/App.java',
+          unifiedDiff: '@@ -12,0 +13,1 @@\n+  System.out.println("trace");\n',
+        },
+        {
+          filePath: 'scripts/debugger-check.ts',
+          unifiedDiff: '@@ -1,0 +2,1 @@\n+debugger;\n',
+        },
+        {
+          filePath: 'scripts/migrate.ts',
+          unifiedDiff: '@@ -1,0 +2,1 @@\n+console.log("migrated 10 rows");\n',
+        },
+        {
+          filePath: 'src/app/cli.ts',
+          unifiedDiff: '@@ -1,0 +2,1 @@\n+console.log("Usage: vigil");\n',
+        },
+        {
+          filePath: 'src/cli/output.ts',
+          unifiedDiff: '@@ -1,0 +2,1 @@\n+console.debug("cli verbose");\n',
+        },
+        {
+          filePath: 'src/adapters/logger.ts',
+          unifiedDiff: '@@ -1,0 +2,1 @@\n+console.trace("structured log");\n',
+        },
+        {
+          filePath: 'src/commented-log.ts',
+          unifiedDiff: '@@ -1,0 +2,1 @@\n+// console.log("disabled");\n',
+        },
+        {
+          filePath: 'tests/domain/debug.test.ts',
+          unifiedDiff: '@@ -1,0 +2,1 @@\n+console.log("test output");\n+debugger;\n',
+        },
+      ],
+    });
+
+    expect(report).toBeDefined();
+    expect(report!.findings).toHaveLength(7);
+    expect(report!.findings.map((f) => [f.filePath, f.code, f.severity, f.label])).toEqual([
+      ['src/debugger.ts', 'debug_leftover', 'medium', '残留调试输出'],
+      ['src/worker.ts', 'debug_leftover', 'medium', '残留调试输出'],
+      ['macos/Sources/View.swift', 'debug_leftover', 'medium', '残留调试输出'],
+      ['py/job.py', 'debug_leftover', 'medium', '残留调试输出'],
+      ['crates/core.rs', 'debug_leftover', 'medium', '残留调试输出'],
+      ['jvm/App.java', 'debug_leftover', 'medium', '残留调试输出'],
+      ['scripts/debugger-check.ts', 'debug_leftover', 'medium', '残留调试输出'],
+    ]);
+  });
+
+  it('Rule 6/7/8 排序优先级与摘要统计：high -> 实质 medium (debug_leftover) -> unverified_source_mutation', () => {
+    const wave = makeWave({
+      isRunning: false,
+      codeChanges: [
+        makeFileChange('src/only-unverified.ts'), // idx 0: 1 unverified (medium)
+        makeFileChange('src/debug-only.ts'), // idx 1: 1 debug_leftover + 1 unverified = 2 medium (substantive)
+        makeFileChange('src/stub-and-debug.ts'), // idx 2: 1 placeholder (high) + 1 debug (medium) + 1 unverified (medium) = 3
+        makeFileChange('src/secret-only.ts'), // idx 3: 1 secret (high) + 1 unverified (medium) = 2
+      ],
+      deliveryReceipt: {
+        verdict: 'unverified_mutation',
+        summary: '改 4 文件 · 未跑测试',
+        mutatedSourceFiles: 4,
+      },
+    });
+
+    const report = scanWaveSilentRisks({
+      wave,
+      fileDiffs: [
+        {
+          filePath: 'src/debug-only.ts',
+          unifiedDiff: '@@ -1,0 +2,1 @@\n+console.log("leftover");\n',
+        },
+        {
+          filePath: 'src/stub-and-debug.ts',
+          unifiedDiff: [
+            '@@ -1,0 +2,2 @@',
+            '+console.debug("dbg");',
+            '+throw new Error("todo");',
+          ].join('\n'),
+        },
+        {
+          filePath: 'src/secret-only.ts',
+          unifiedDiff: '@@ -1,0 +2,1 @@\n+const k = "sk-proj-aBcDeFgHiJkLmNoPqRsTuVwX9f2c";\n',
+        },
+      ],
+    });
+
+    expect(report).toBeDefined();
+    expect(report!.highCount).toBe(2);
+    expect(report!.mediumCount).toBe(6);
+    expect(report!.summary).toBe('含 2 处高风险隐患（共 4 处待复核） · 4 个文件待验证');
+    expect(report!.findings.map((f) => [f.filePath, f.code, f.severity])).toEqual([
+      ['src/stub-and-debug.ts', 'placeholder_or_stub_added', 'high'],
+      ['src/secret-only.ts', 'hardcoded_secret_or_bypass', 'high'],
+      ['src/debug-only.ts', 'debug_leftover', 'medium'],
+      ['src/stub-and-debug.ts', 'debug_leftover', 'medium'],
+      ['src/only-unverified.ts', 'unverified_source_mutation', 'medium'],
+      ['src/debug-only.ts', 'unverified_source_mutation', 'medium'],
+      ['src/stub-and-debug.ts', 'unverified_source_mutation', 'medium'],
+      ['src/secret-only.ts', 'unverified_source_mutation', 'medium'],
+    ]);
+    expect(report!.focusReviewFiles).toEqual([
+      'src/stub-and-debug.ts',
+      'src/secret-only.ts',
+      'src/debug-only.ts',
+      'src/only-unverified.ts',
+    ]);
   });
 });

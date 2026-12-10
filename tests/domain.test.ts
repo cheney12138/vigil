@@ -795,6 +795,8 @@ describe('AnomalyEngine rules', () => {
     expect(watchAlert.metricValue).toBe(6);
     expect(watchAlert.threshold).toBe(6);
     expect(watchAlert.factIds).toHaveLength(6);
+    expect(watchAlert.detail).toContain('校验或测试证据');
+    expect(watchAlert.detail).not.toContain('probe / verify');
     expect(watchResult.health).toBe('watch');
 
     const alertBuilder = new SessionBuilder().prompt('edit');

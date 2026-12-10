@@ -300,7 +300,7 @@ export function evaluateStopAttribution(
       if (completedBeforeStop) {
         const label =
           irreversibleCommand !== undefined
-            ? '收尾流中断（产物已落地）'
+            ? '输出提前中断（改动已保存）'
             : '网络波动（改动已通过校验）';
         const errSuffix = cleanErr !== undefined ? `：${cleanErr}` : '';
         const reason =
@@ -405,7 +405,7 @@ export function evaluateStopAttribution(
         kind: 'llm_thinking_only_stop',
         blame: 'llm',
         severity: 'amber',
-        label: 'LLM 思考后空回',
+        label: '模型未执行动作提前结束',
         reason: `LLM 思考 ${thinkingLength} 字后未输出正文或工具调用即早停${metaParen}，非 Agent 故障`,
         resumePrompt: afterTool
           ? '刚才模型在工具返回后只思考未输出就提前停机，请直接基于上一步工具结果继续执行。'
@@ -415,7 +415,7 @@ export function evaluateStopAttribution(
     }
 
     const outPart =
-      lastNote.outputTokens !== undefined ? `${lastNote.outputTokens} tok ` : '';
+      lastNote.outputTokens !== undefined ? `${lastNote.outputTokens} tokens ` : '';
     const reason =
       lastNote.outputTokens !== undefined
         ? `LLM 仅吐 ${outPart}空响应便提前停机${metaParen}，非 Agent 故障`
@@ -424,7 +424,7 @@ export function evaluateStopAttribution(
       kind: 'llm_empty_stop',
       blame: 'llm',
       severity: 'amber',
-      label: 'LLM 空回早停',
+      label: '模型未执行动作提前结束',
       reason,
       resumePrompt: afterTool
         ? '刚才模型在工具返回后返回空响应提前停机，请基于上一步工具结果继续执行。'

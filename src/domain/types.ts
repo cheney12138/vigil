@@ -524,7 +524,10 @@ export type SilentRiskCode =
   | 'test_assertion_weakened'
   | 'error_or_check_suppressed'
   | 'config_or_guard_modified'
-  | 'unverified_source_mutation';
+  | 'unverified_source_mutation'
+  | 'hardcoded_secret_or_bypass'
+  | 'placeholder_or_stub_added'
+  | 'debug_leftover';
 
 export type SilentRiskSeverity = 'high' | 'medium';
 
@@ -933,6 +936,9 @@ export interface MulticaIssueNode {
   readonly statusCategory?: string;
   readonly parentIssueId?: string;
   readonly assignee?: string;
+  readonly ownership?: MulticaOwnership;
+  readonly ownerUserId?: string;
+  readonly ownerName?: string;
   readonly depth: number;
 }
 

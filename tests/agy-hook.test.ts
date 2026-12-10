@@ -378,7 +378,7 @@ describe('handleAgyPreToolUse 显式 commandGuards 门禁确认', () => {
     });
     expect(decision).toEqual({
       decision: 'deny',
-      reason: '【仓库红线拦截 · block-pkill-9】禁止使用 pkill -9',
+      reason: '【仓库安全拦截】禁止使用 pkill -9',
     });
     expect(called).toBe(0);
   });
@@ -404,7 +404,7 @@ describe('handleAgyPreToolUse 显式 commandGuards 门禁确认', () => {
     expect(request.agentType).toBe('antigravity');
     expect(request.toolName).toBe('run_command');
     expect(request.command).toBe('rm -rf /tmp/build');
-    expect(request.reason).toBe('【仓库门禁 · guard-danger】高危终端命令需要门禁确认');
+    expect(request.reason).toBe('【仓库安全确认】高危终端命令需要门禁确认');
     expect(request.sessionId).toBe('sess-agy-1');
     expect(request.cwd).toBe('/work/demo');
     expect(request.projectName).toBe('demo');
@@ -578,7 +578,7 @@ describe('handleAgyPreToolUse 显式 commandGuards 门禁确认', () => {
     });
     expect(decision).toEqual({ decision: 'deny', reason: '真实 socket 拒绝' });
     expect(fake.requests).toHaveLength(1);
-    expect(fake.requests[0]?.reason).toBe('【仓库门禁 · guard-danger】高危终端命令需要门禁确认');
+    expect(fake.requests[0]?.reason).toBe('【仓库安全确认】高危终端命令需要门禁确认');
   });
 
   it('命中命令工具名别名（runCommand / run-command / run_terminal_cmd）同样拦截', async () => {
@@ -1227,7 +1227,8 @@ describe('handleAgyPreToolUse BypassSandbox 去重', () => {
     );
 
     expect(decision.decision).toBe('deny');
-    expect(decision.reason).toContain('block-pkill-9');
+    expect(decision.reason).toBe('【仓库安全拦截】禁止使用 pkill -9');
+    expect(decision.reason).not.toContain('block-pkill-9');
     expect(called).toBe(0);
   });
 

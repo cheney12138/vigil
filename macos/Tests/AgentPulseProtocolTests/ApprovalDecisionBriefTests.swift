@@ -523,11 +523,11 @@ final class ApprovalDecisionBriefTests: XCTestCase {
         )
 
         XCTAssertEqual(brief.riskLevel, .medium)
-        XCTAssertEqual(brief.headline, "暂存并提交 Git 变更")
+        XCTAssertEqual(brief.headline, "把本地改动提交到 Git 仓库")
         XCTAssertFalse(brief.headline.localizedCaseInsensitiveContains("allow"))
         XCTAssertFalse(brief.factors.contains("纯只读"), "非低危命令绝不应混入纯只读因子")
         XCTAssertTrue(brief.factors.contains("写入本地仓库"))
-        XCTAssertTrue(brief.factors.contains("暂存全部变更"))
+        XCTAssertTrue(brief.factors.contains("准备提交全部改动"))
         XCTAssertFalse(brief.targets.contains { $0.contains("feat: add Vigil ATC upgrades") })
     }
 

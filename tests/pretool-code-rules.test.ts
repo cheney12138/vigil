@@ -125,8 +125,8 @@ describe('evaluateFileMutationPreToolGuard — 单元行为', () => {
     expect(blocked.decision).toBe('deny');
     expect(blocked.violations).toHaveLength(1);
     expect(blocked.violations[0]?.ruleId).toBe('protect-env');
-    expect(blocked.reason).toContain('[Vigil 物理红线拦截]');
-    expect(blocked.reason).toContain('protect-env');
+    expect(blocked.reason).toContain('安全规则拦截：');
+    expect(blocked.reason).not.toContain('protect-env');
     expect(blocked.reason).toContain('.env.production');
     expect(blocked.reason).toContain('请改用 .env.example');
 
@@ -151,7 +151,9 @@ describe('evaluateFileMutationPreToolGuard — 单元行为', () => {
       policy: SAMPLE_POLICY,
     });
     expect(editHit.decision).toBe('deny');
-    expect(editHit.reason).toContain('no-node-fs-in-domain');
+    expect(editHit.violations[0]?.ruleId).toBe('no-node-fs-in-domain');
+    expect(editHit.reason).toContain('安全规则拦截：');
+    expect(editHit.reason).not.toContain('no-node-fs-in-domain');
     expect(editHit.reason).toContain('src/domain/engine.ts');
 
     const multiEditHit = evaluateFileMutationPreToolGuard({
@@ -298,8 +300,8 @@ describe('evaluateFileMutationPreToolGuard — 单元行为', () => {
     });
     expect(amberOnly.decision).toBe('warn');
     expect(amberOnly.violations).toHaveLength(1);
-    expect(amberOnly.additionalContext).toContain('[Vigil 代码红线提醒]');
-    expect(amberOnly.additionalContext).toContain('warn-console-log');
+    expect(amberOnly.additionalContext).toContain('代码规范提醒：');
+    expect(amberOnly.additionalContext).not.toContain('warn-console-log');
     expect(amberOnly.additionalContext).toContain('建议改用结构化 logger');
   });
 });
@@ -335,12 +337,12 @@ describe('全 Agent 真实 ~/.vigil/projects/<slug>/rules.json PreToolUse 物理
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
         permissionDecision: 'deny',
-        permissionDecisionReason: expect.stringContaining('[Vigil 物理红线拦截]'),
+        permissionDecisionReason: expect.stringContaining('安全规则拦截：'),
       },
     });
     expect(
       (claudeDeny.stdoutJson?.hookSpecificOutput as Record<string, unknown>).permissionDecisionReason,
-    ).toContain('no-node-fs-in-domain');
+    ).not.toContain('no-node-fs-in-domain');
 
     // 2) WorkBuddy: red protectPath -> permissionDecision: deny
     const wbDeny = await handleWorkBuddyHook(
@@ -360,9 +362,12 @@ describe('全 Agent 真实 ~/.vigil/projects/<slug>/rules.json PreToolUse 物理
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
         permissionDecision: 'deny',
-        permissionDecisionReason: expect.stringContaining('protect-env'),
+        permissionDecisionReason: expect.stringContaining('安全规则拦截：'),
       },
     });
+    expect(
+      (wbDeny.stdoutJson?.hookSpecificOutput as Record<string, unknown>).permissionDecisionReason,
+    ).not.toContain('protect-env');
 
     // 3) DSH: amber -> 放行并附带 additionalContext
     const dshWarn = await handleDshHook(
@@ -381,7 +386,7 @@ describe('全 Agent 真实 ~/.vigil/projects/<slug>/rules.json PreToolUse 物理
     expect(dshWarn.stdoutJson).toEqual({
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
-        additionalContext: expect.stringContaining('[Vigil 代码红线提醒]'),
+        additionalContext: expect.stringContaining('代码规范提醒：'),
       },
     });
 
@@ -410,7 +415,7 @@ describe('全 Agent 真实 ~/.vigil/projects/<slug>/rules.json PreToolUse 物理
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
         permissionDecision: 'deny',
-        permissionDecisionReason: expect.stringContaining('[Vigil 物理红线拦截]'),
+        permissionDecisionReason: expect.stringContaining('安全规则拦截：'),
       },
     });
 
@@ -437,7 +442,7 @@ describe('全 Agent 真实 ~/.vigil/projects/<slug>/rules.json PreToolUse 物理
     expect(codexWarn.stdoutJson).toEqual({
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
-        additionalContext: expect.stringContaining('[Vigil 代码红线提醒]'),
+        additionalContext: expect.stringContaining('代码规范提醒：'),
       },
     });
 

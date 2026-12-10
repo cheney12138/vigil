@@ -52,6 +52,7 @@ struct CompactAlertStrip: View {
     var onCopy: (String) -> Void
     var actionLabel: String? = nil
     var actionIcon: String? = "arrow.up.forward.app"
+    var actionHelp: String? = nil
     var onAction: (() -> Void)? = nil
 
     private var tint: Color { isCritical ? PulsePalette.coral : PulsePalette.warn }
@@ -81,7 +82,7 @@ struct CompactAlertStrip: View {
                 capsuleButton(
                     label: actionLabel,
                     icon: actionIcon,
-                    help: nil,
+                    help: actionHelp,
                     action: onAction
                 )
             }
@@ -233,7 +234,7 @@ struct FileConflictBanner: View {
                     .font(.system(size: 11, weight: .bold))
                     .foregroundStyle(PulsePalette.coral)
 
-                Text("并发文件撞车")
+                Text("多个 AI 正在修改同一文件")
                     .font(NotchTypography.sectionHeader)
                     .foregroundStyle(PulsePalette.coral)
                     .fixedSize()
@@ -265,7 +266,7 @@ struct FileConflictBanner: View {
                                 Image(systemName: "arrow.triangle.branch")
                                     .font(.system(size: 9, weight: .bold))
                             }
-                            Text("隔离到 Worktree")
+                            Text("新建隔离副本目录")
                                 .font(NotchTypography.microBadge)
                                 .lineLimit(1)
                         }
@@ -286,7 +287,7 @@ struct FileConflictBanner: View {
                     .buttonStyle(.plain)
                     .disabled(isIsolatingWorktree)
                     .opacity(isIsolatingWorktree ? 0.6 : 1.0)
-                    .help("创建独立 Git Worktree 并自动复制隔离交接包，避免继续踩踏冲突文件")
+                    .help("创建独立 Git 分支目录并复制接力指令，需手动去新目录继续，不会自动迁移当前窗口")
                 }
 
                 if let prompt = trimmedPrompt {
@@ -296,7 +297,7 @@ struct FileConflictBanner: View {
                         HStack(alignment: .center, spacing: 3) {
                             Image(systemName: "doc.on.doc")
                                 .font(.system(size: 9, weight: .bold))
-                            Text("复制协调")
+                            Text("复制避让指令")
                                 .font(NotchTypography.microBadge)
                                 .lineLimit(1)
                         }
@@ -311,7 +312,7 @@ struct FileConflictBanner: View {
                         .fixedSize()
                     }
                     .buttonStyle(.plain)
-                    .help("复制协调指令到剪贴板，发给 Agent 避免文件覆盖冲突")
+                    .help("复制避让指令到剪贴板，发给 Agent 避免文件覆盖冲突")
                 }
             }
 
@@ -322,13 +323,7 @@ struct FileConflictBanner: View {
                         .foregroundStyle(PulsePalette.secondaryText)
                         .fixedSize()
 
-                    ForEach(Array(agentTargets.enumerated()), id: \.element.id) { index, target in
-                        if index > 0 {
-                            Text("·")
-                                .font(NotchTypography.rowSecondary)
-                                .foregroundStyle(PulsePalette.tertiaryText)
-                                .fixedSize()
-                        }
+                    ForEach(agentTargets) { target in
                         agentFocusLink(target)
                     }
 
@@ -418,12 +413,27 @@ struct FileConflictBanner: View {
         Button {
             onFocusSession?(target.sessionId)
         } label: {
-            Text("去 \(target.label) ↗")
-                .font(NotchTypography.rowSecondary)
-                .foregroundStyle(isHovered ? PulsePalette.primaryText : PulsePalette.coral.opacity(0.92))
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .contentShape(Rectangle())
+            HStack(spacing: 2.5) {
+                Text(target.label)
+                    .font(NotchTypography.microBadgeMedium)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Image(systemName: "arrow.up.forward")
+                    .font(.system(size: 7.5, weight: .bold))
+            }
+            .foregroundStyle(isHovered ? Color.white : PulsePalette.coral.opacity(0.95))
+            .padding(.horizontal, 5.5)
+            .padding(.vertical, 1.5)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(PulsePalette.coral.opacity(isHovered ? 0.24 : 0.12))
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .stroke(PulsePalette.coral.opacity(isHovered ? 0.48 : 0.26), lineWidth: 0.75)
+            )
+            .contentShape(Capsule(style: .continuous))
+            .fixedSize(horizontal: false, vertical: true)
         }
         .buttonStyle(.plain)
         .animation(.easeOut(duration: 0.12), value: isHovered)
@@ -434,7 +444,7 @@ struct FileConflictBanner: View {
                 hoveredSessionId = nil
             }
         }
-        .help("切到 \(target.label) 对应窗口")
+        .help("点击切回 \(target.label) 对应窗口")
     }
 }
 
@@ -480,8 +490,8 @@ struct SiblingWorktreeOverlapBanner: View {
             let primary = items[0]
             let extraCount = max(0, items.count - 1)
             let message = extraCount == 0
-                ? "另一 Worktree (\(primary.branchLabel)) 也改了 \(primary.fileName)，合并时注意冲突"
-                : "另一 Worktree (\(primary.branchLabel)) 等也改了 \(primary.fileName) 等 \(items.count) 个文件，合并时注意冲突"
+                ? "另一副本目录 (\(primary.branchLabel)) 也改了 \(primary.fileName)，合并时注意冲突"
+                : "另一副本目录 (\(primary.branchLabel)) 等也改了 \(primary.fileName) 等 \(items.count) 个文件，合并时注意冲突"
 
             HStack(alignment: .center, spacing: 6) {
                 Image(systemName: "arrow.triangle.branch")
@@ -535,12 +545,17 @@ struct DeliveryReceiptStrip: View {
     let receipt: DeliveryReceipt?
     var handoffSummary: String? = nil
     var lineDelta: (added: Int, removed: Int)? = nil
+    var changedFileCount: Int = 1
     var isDiffActive: Bool = false
     var onToggleDiff: (() -> Void)? = nil
     var onCopyFollowUp: (String) -> Void
     var onCopyHandoff: ((String) -> Void)? = nil
     var onAcknowledge: (() -> Void)? = nil
     var hasSilentRisk: Bool = false
+    var hasHighSilentRisk: Bool = false
+    var hasSubstantiveSilentRisk: Bool = false
+    var riskFixLabel: String? = nil
+    var onRiskFix: (() -> Void)? = nil
     var checkpoint: WaveCheckpointInfo? = nil
     var isCheckpointBusy: Bool = false
     var onRollbackCheckpoint: (() -> Void)? = nil
@@ -553,12 +568,17 @@ struct DeliveryReceiptStrip: View {
         receipt: DeliveryReceipt?,
         handoffSummary: String? = nil,
         lineDelta: (added: Int, removed: Int)? = nil,
+        changedFileCount: Int = 1,
         isDiffActive: Bool = false,
         onToggleDiff: (() -> Void)? = nil,
         onCopyFollowUp: @escaping (String) -> Void,
         onCopyHandoff: ((String) -> Void)? = nil,
         onAcknowledge: (() -> Void)? = nil,
         hasSilentRisk: Bool = false,
+        hasHighSilentRisk: Bool = false,
+        hasSubstantiveSilentRisk: Bool = false,
+        riskFixLabel: String? = nil,
+        onRiskFix: (() -> Void)? = nil,
         checkpoint: WaveCheckpointInfo? = nil,
         isCheckpointBusy: Bool = false,
         onRollbackCheckpoint: (() -> Void)? = nil,
@@ -567,12 +587,17 @@ struct DeliveryReceiptStrip: View {
         self.receipt = receipt
         self.handoffSummary = handoffSummary
         self.lineDelta = lineDelta
+        self.changedFileCount = changedFileCount
         self.isDiffActive = isDiffActive
         self.onToggleDiff = onToggleDiff
         self.onCopyFollowUp = onCopyFollowUp
         self.onCopyHandoff = onCopyHandoff
         self.onAcknowledge = onAcknowledge
         self.hasSilentRisk = hasSilentRisk
+        self.hasHighSilentRisk = hasHighSilentRisk
+        self.hasSubstantiveSilentRisk = hasSubstantiveSilentRisk
+        self.riskFixLabel = riskFixLabel
+        self.onRiskFix = onRiskFix
         self.checkpoint = checkpoint
         self.isCheckpointBusy = isCheckpointBusy
         self.onRollbackCheckpoint = onRollbackCheckpoint
@@ -581,7 +606,7 @@ struct DeliveryReceiptStrip: View {
 
     private var isGentleWarn: Bool {
         guard let receipt else { return false }
-        return !receipt.isFailingExit && !receipt.isVerifiedPass
+        return !receipt.isFailingExit && !receipt.isVerifiedPass && !hasHighSilentRisk
             && (receipt.isUnverifiedMutation || receipt.hasUncoveredStacks)
     }
 
@@ -590,6 +615,8 @@ struct DeliveryReceiptStrip: View {
             || receipt?.isUnverifiedMutation == true
             || receipt?.hasUncoveredStacks == true
             || hasSilentRisk
+            || hasHighSilentRisk
+            || hasSubstantiveSilentRisk
     }
 
     private var canUndoRollback: Bool {
@@ -615,22 +642,36 @@ struct DeliveryReceiptStrip: View {
     }
 
     private var tint: Color {
-        guard let receipt else { return PulsePalette.secondaryText }
-        if receipt.isFailingExit { return PulsePalette.coral }
-        if receipt.isUnverifiedMutation || receipt.hasUncoveredStacks { return PulsePalette.warn }
-        if receipt.isVerifiedPass { return PulsePalette.emerald }
+        if receipt?.isFailingExit == true || hasHighSilentRisk {
+            return PulsePalette.coral
+        }
+        if receipt?.isUnverifiedMutation == true
+            || receipt?.hasUncoveredStacks == true
+            || hasSubstantiveSilentRisk {
+            return PulsePalette.warn
+        }
+        if receipt?.isVerifiedPass == true {
+            return PulsePalette.emerald
+        }
         return PulsePalette.secondaryText
     }
 
     private var icon: String {
-        guard let receipt else {
+        if receipt?.isFailingExit == true { return "xmark.octagon.fill" }
+        if hasHighSilentRisk { return "exclamationmark.shield.fill" }
+        if receipt?.isSandboxBlocked == true { return "lock.shield.fill" }
+        if hasSubstantiveSilentRisk && receipt?.isVerifiedPass == true {
+            return "exclamationmark.triangle.fill"
+        }
+        if receipt?.isUnverifiedMutation == true || receipt?.hasUncoveredStacks == true {
+            return "clock.badge.questionmark"
+        }
+        if hasSubstantiveSilentRisk { return "exclamationmark.triangle.fill" }
+        if receipt?.isVerifiedPass == true { return "checkmark.seal.fill" }
+        guard receipt != nil else {
             if checkpoint?.status == .rolledBack { return "arrow.uturn.backward.circle.fill" }
             return "doc.text.fill"
         }
-        if receipt.isFailingExit { return "xmark.octagon.fill" }
-        if receipt.isSandboxBlocked { return "lock.shield.fill" }
-        if receipt.isUnverifiedMutation || receipt.hasUncoveredStacks { return "clock.badge.questionmark" }
-        if receipt.isVerifiedPass { return "checkmark.seal.fill" }
         return "info.circle.fill"
     }
 
@@ -644,7 +685,7 @@ struct DeliveryReceiptStrip: View {
         if let checkpoint {
             if checkpoint.status == .rolledBack {
                 let actionSummary = checkpoint.lastActionSummary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                return actionSummary.isEmpty ? "已回退本轮代码改动" : actionSummary
+                return actionSummary.isEmpty ? "已撤销本轮代码改动" : actionSummary
             }
             if checkpoint.rollbackFileCount > 0 {
                 return "本轮改动 \(checkpoint.rollbackFileCount) 个文件"
@@ -658,8 +699,8 @@ struct DeliveryReceiptStrip: View {
             .replacingOccurrences(of: "Git 检测到源码改动但未跑编译/测试", with: "未跑编译/测试")
             .replacingOccurrences(of: "末次改动后未跑编译/测试", with: "未跑编译/测试")
             .replacingOccurrences(of: "校验因沙箱受限中断（待放行重跑）", with: "沙箱受限 · 待放行重跑")
-            .replacingOccurrences(of: "处高危静默风险", with: "处高危风险")
-            .replacingOccurrences(of: "处静默风险待复核", with: "处风险")
+            .replacingOccurrences(of: "处高危静默风险", with: "处高危隐患")
+            .replacingOccurrences(of: "处静默风险待复核", with: "处代码隐患")
             .replacingOccurrences(of: "含 ", with: "")
         // 当摘要已经写明「未跑编译/测试」或「沙箱受限」且开头已有「改 N 文件」时，
         // 去掉末尾重复的「· N 个文件待验证 / 待沙箱外重跑」，避免同一数字念两遍。
@@ -691,8 +732,19 @@ struct DeliveryReceiptStrip: View {
         return raw
     }
 
+    private var trimmedRiskFixLabel: String? {
+        guard let raw = riskFixLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        return raw
+    }
+
+    private var canRiskFix: Bool {
+        trimmedRiskFixLabel != nil && onRiskFix != nil
+    }
+
     private var hasAnyActionButton: Bool {
         onToggleDiff != nil
+            || canRiskFix
             || followUpPrompt != nil
             || (trimmedHandoff != nil && onCopyHandoff != nil)
             || onAcknowledge != nil
@@ -834,14 +886,18 @@ struct DeliveryReceiptStrip: View {
     @ViewBuilder
     private var actionButtonsRow: some View {
         let hasToggleDiff = onToggleDiff != nil
+        let hasRiskFix = canRiskFix
         let hasFollowUp = followUpPrompt != nil
         let hasHandoff = trimmedHandoff != nil && onCopyHandoff != nil
         let hasCheckpointAction = canRollback || canUndoRollback
         let showAcknowledge = onAcknowledge != nil
-            && ((hasToggleDiff ? 1 : 0) + (hasFollowUp ? 1 : 0) + (hasHandoff ? 1 : 0) + (hasCheckpointAction ? 1 : 0) < 4)
+            && ((hasToggleDiff ? 1 : 0) + (hasRiskFix ? 1 : 0) + (hasFollowUp ? 1 : 0) + (hasHandoff ? 1 : 0) + (hasCheckpointAction ? 1 : 0) < 4)
 
         if let onToggleDiff {
             diffToggleButton(action: onToggleDiff)
+        }
+        if let label = trimmedRiskFixLabel, let onRiskFix {
+            riskFixButton(label: label, action: onRiskFix)
         }
         if let prompt = followUpPrompt {
             followUpCopyButton(prompt)
@@ -857,6 +913,36 @@ struct DeliveryReceiptStrip: View {
         if showAcknowledge, let onAcknowledge {
             acknowledgeButton(action: onAcknowledge)
         }
+    }
+
+    private func riskFixButton(label: String, action: @escaping () -> Void) -> some View {
+        let buttonTint = hasHighSilentRisk ? PulsePalette.coral : PulsePalette.amber
+        let isCommentAction = label.contains("发评论") || label.contains("评论") || label.contains("打回") || label.contains("回评")
+        let iconName = isCommentAction ? "arrow.uturn.forward" : "wrench.and.screwdriver"
+        return Button(action: action) {
+            HStack(spacing: 3.5) {
+                Image(systemName: iconName)
+                    .font(.system(size: 9, weight: .semibold))
+                Text(label)
+                    .font(NotchTypography.rowSecondaryStrong)
+                    .lineLimit(1)
+            }
+            .foregroundStyle(buttonTint)
+            .padding(.horizontal, 7.5)
+            .padding(.vertical, 3.5)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(buttonTint.opacity(0.15))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .stroke(buttonTint.opacity(0.35), lineWidth: 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .fixedSize()
+        }
+        .buttonStyle(.plain)
+        .help(isCommentAction ? "带入代码隐患修复清单并展开评论框，发送后将公开发表到 Multica Issue 并唤醒 AI 重跑" : "复制代码隐患修复指令，直接粘贴给 Agent 修复")
     }
 
     private func rollbackButton() -> some View {
@@ -882,6 +968,12 @@ struct DeliveryReceiptStrip: View {
         } else {
             PulsePalette.hairline
         }
+        let visibleActionCount = (onToggleDiff != nil ? 1 : 0)
+            + (canRiskFix ? 1 : 0)
+            + (followUpPrompt != nil ? 1 : 0)
+            + ((trimmedHandoff != nil && onCopyHandoff != nil) ? 1 : 0)
+            + ((canRollback || canUndoRollback) ? 1 : 0)
+        let rollbackLabel = visibleActionCount >= 4 ? "撤销改动" : "撤销本轮改动"
 
         return Button {
             withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.9)) {
@@ -898,7 +990,7 @@ struct DeliveryReceiptStrip: View {
                     Image(systemName: "arrow.uturn.backward")
                         .font(.system(size: 9, weight: .semibold))
                 }
-                Text("回退")
+                Text(rollbackLabel)
                     .font(NotchTypography.rowSecondaryStrong)
                     .lineLimit(1)
             }
@@ -912,7 +1004,7 @@ struct DeliveryReceiptStrip: View {
         }
         .buttonStyle(.plain)
         .disabled(isCheckpointBusy)
-        .help("回退本轮改动的文件（不影响其他文件，支持恢复）")
+        .help("仅撤销本轮改动，不影响其他修改")
     }
 
     private func undoRollbackButton() -> some View {
@@ -929,7 +1021,7 @@ struct DeliveryReceiptStrip: View {
                     Image(systemName: "arrow.uturn.forward")
                         .font(.system(size: 9, weight: .semibold))
                 }
-                Text("恢复改动")
+                Text("还原撤销")
                     .font(NotchTypography.rowSecondaryStrong)
                     .lineLimit(1)
             }
@@ -949,7 +1041,7 @@ struct DeliveryReceiptStrip: View {
         }
         .buttonStyle(.plain)
         .disabled(isCheckpointBusy)
-        .help("恢复刚刚回退掉的本轮改动")
+        .help("还原刚刚撤销的本轮改动")
     }
 
     private func rollbackConfirmStrip(_ cp: WaveCheckpointInfo) -> some View {
@@ -974,7 +1066,7 @@ struct DeliveryReceiptStrip: View {
                     .padding(.top, 1)
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("仅回退本轮改动的 \(totalCount) 个文件")
+                    Text("仅撤销本轮改动的 \(totalCount) 个文件")
                         .font(NotchTypography.rowPrimaryStrong)
                         .foregroundStyle(Color.white.opacity(0.94))
                         .lineLimit(1)
@@ -991,7 +1083,7 @@ struct DeliveryReceiptStrip: View {
             }
 
             HStack(alignment: .center, spacing: 6) {
-                Text(cp.isPostMutationBaseline ? "快照拍于首改后 · 早期改动可能保留" : "不影响其他改动 · 回退后可随时恢复")
+                Text(cp.isPostMutationBaseline ? "快照拍于首改后 · 早期改动可能保留" : "不影响其他修改 · 撤销后可随时还原")
                     .font(NotchTypography.rowSecondary)
                     .foregroundStyle(cp.isPostMutationBaseline ? PulsePalette.warn.opacity(0.9) : PulsePalette.metaText)
                     .lineLimit(1)
@@ -1024,7 +1116,7 @@ struct DeliveryReceiptStrip: View {
                     isConfirmingRollback = false
                     onRollbackCheckpoint?()
                 } label: {
-                    Text("确认回退")
+                    Text("确认撤销")
                         .font(NotchTypography.rowSecondaryStrong)
                         .foregroundStyle(confirmTint)
                         .padding(.horizontal, 10)
@@ -1056,8 +1148,9 @@ struct DeliveryReceiptStrip: View {
     }
 
     private func diffToggleButton(action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(isDiffActive ? "收起 Diff" : "看 Diff")
+        let closedLabel = changedFileCount > 1 ? "看关键 Diff" : "看 Diff"
+        return Button(action: action) {
+            Text(isDiffActive ? "收起 Diff" : closedLabel)
                 .font(NotchTypography.rowSecondaryStrong)
                 .lineLimit(1)
                 .foregroundStyle(isDiffActive ? PulsePalette.sky : PulsePalette.primaryText.opacity(0.86))
@@ -1081,7 +1174,7 @@ struct DeliveryReceiptStrip: View {
         Button {
             action(handoff)
         } label: {
-            Text("交接包")
+            Text("复制接力摘要")
                 .font(NotchTypography.rowSecondaryStrong)
                 .lineLimit(1)
                 .foregroundStyle(PulsePalette.secondaryText)
@@ -1093,7 +1186,7 @@ struct DeliveryReceiptStrip: View {
                 .fixedSize()
         }
         .buttonStyle(.plain)
-        .help("复制 0-Token 跨 Agent 结构化交接包")
+        .help("仅复制接力摘要到剪贴板供新会话粘贴，不会关闭当前窗口")
     }
 
     private func followUpCopyButton(_ prompt: String) -> some View {
@@ -1125,7 +1218,7 @@ struct DeliveryReceiptStrip: View {
 
     private func acknowledgeButton(action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text("已知晓")
+            Text("已阅收起")
                 .font(NotchTypography.rowSecondaryStrong)
                 .lineLimit(1)
                 .foregroundStyle(PulsePalette.emerald)
@@ -1232,7 +1325,7 @@ struct HistoricalTrapStrip: View {
             HStack(spacing: 3) {
                 Image(systemName: "doc.on.doc")
                     .font(.system(size: 9, weight: .bold))
-                Text("复制历史解法")
+                Text("复制避坑指令")
                     .font(NotchTypography.microBadge)
                     .lineLimit(1)
             }
@@ -1244,7 +1337,7 @@ struct HistoricalTrapStrip: View {
             .fixedSize()
         }
         .buttonStyle(.plain)
-        .help("复制历史已验证解法，直接粘给 Agent 少走弯路")
+        .help("复制历史已验证避坑指令，直接粘给 Agent 少走弯路")
     }
 }
 
@@ -1532,7 +1625,7 @@ struct PolicyViolationsStrip: View {
             HStack(spacing: 3) {
                 Image(systemName: "doc.on.doc")
                     .font(.system(size: 9, weight: .bold))
-                Text("复制修复")
+                Text("复制修复指令")
                     .font(NotchTypography.microBadge)
                     .lineLimit(1)
             }

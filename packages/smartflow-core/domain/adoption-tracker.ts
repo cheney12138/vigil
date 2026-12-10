@@ -114,6 +114,7 @@ export interface PlaybookAdoptionEvaluation {
   complianceRate: number;
   complianceDelta: number | null;
   netBenefitScore: number | null;
+  evidenceSummary?: string;
   warnings: string[];
   recommendation: string;
 }
@@ -302,7 +303,76 @@ function buildPlaybookIntervals(
   return intervals;
 }
 
-function computeNetBenefitScore(delta: AdoptionScaleDelta): number {
+function formatSignedPct(val: number): string {
+  const pct = Math.round(val * 100);
+  return pct >= 0 ? `+${pct}%` : `${pct}%`;
+}
+
+function formatAbEvidenceSummary(delta: AdoptionScaleDelta): string | undefined {
+  if (delta.before.sampleCount === 0 || delta.after.sampleCount === 0) {
+    return undefined;
+  }
+  const items: Array<{ priority: number; text: string }> = [];
+  if (
+    delta.verifiedPassRateDelta !== null &&
+    Math.abs(delta.verifiedPassRateDelta) >= 0.03
+  ) {
+    items.push({
+      priority: 1,
+      text: `验证通过率 ${formatSignedPct(delta.verifiedPassRateDelta)}`,
+    });
+  }
+  if (
+    delta.reworkRateDelta !== null &&
+    Math.abs(delta.reworkRateDelta) >= 0.03
+  ) {
+    items.push({
+      priority: 2,
+      text: `返工 ${formatSignedPct(delta.reworkRateDelta)}`,
+    });
+  }
+  if (
+    delta.correctionRateDelta !== null &&
+    Math.abs(delta.correctionRateDelta) >= 0.03
+  ) {
+    items.push({
+      priority: 3,
+      text: `纠偏 ${formatSignedPct(delta.correctionRateDelta)}`,
+    });
+  }
+  if (
+    delta.durationPerFileDeltaRatio !== null &&
+    Math.abs(delta.durationPerFileDeltaRatio) >= 0.1
+  ) {
+    items.push({
+      priority: 4,
+      text: `单文件耗时 ${formatSignedPct(delta.durationPerFileDeltaRatio)}`,
+    });
+  }
+  if (
+    delta.tokensPerFileDeltaRatio !== null &&
+    (delta.tokensPerFileDeltaRatio >= 0.35 ||
+      delta.tokensPerFileDeltaRatio <= -0.2)
+  ) {
+    items.push({
+      priority: 5,
+      text: `Token ${formatSignedPct(delta.tokensPerFileDeltaRatio)}`,
+    });
+  }
+  if (items.length === 0) {
+    return undefined;
+  }
+  items.sort((a, b) => a.priority - b.priority);
+  return items
+    .slice(0, 3)
+    .map((it) => it.text)
+    .join(" · ");
+}
+
+function computeNetBenefitScore(
+  delta: AdoptionScaleDelta,
+  playbookId?: TrackedPlaybookId,
+): number {
   const reworkDelta = delta.reworkRateDelta ?? 0;
   const correctionDelta = delta.correctionRateDelta ?? 0;
   const clampedDur = Math.max(
@@ -310,16 +380,27 @@ function computeNetBenefitScore(delta: AdoptionScaleDelta): number {
     Math.min(1, delta.durationPerFileDeltaRatio ?? 0),
   );
   const verifiedPassDelta = delta.verifiedPassRateDelta ?? 0;
+  // 若验证通过率明显提升（说明额外耗时包含跑编译/单测验真），适度折减单文件耗时惩罚
+  const durDiscount =
+    clampedDur > 0 && verifiedPassDelta >= 0.1
+      ? Math.min(0.5, verifiedPassDelta * 2.0)
+      : 0;
+  const effectiveDur = clampedDur * (1 - durDiscount);
   const tokenRatio = delta.tokensPerFileDeltaRatio;
+  // 并行子任务天然会多路并发读上下文（且常使用低价子模型），放宽 Token 膨胀阈值；
+  // 若已换来验证通过率大涨（>= +15%），不再因裸 Token 增长误判负收益。
+  const tokenThreshold = playbookId === "disjoint-parallel-subagents" ? 1.2 : 0.5;
+  const waiveTokenPenalty =
+    playbookId === "disjoint-parallel-subagents" && verifiedPassDelta >= 0.15;
   const tokenPenalty =
-    tokenRatio !== null && tokenRatio > 0.5
-      ? Math.min(0.3, (tokenRatio - 0.5) * 0.25)
+    !waiveTokenPenalty && tokenRatio !== null && tokenRatio > tokenThreshold
+      ? Math.min(0.3, (tokenRatio - tokenThreshold) * 0.25)
       : 0;
   return round4(
     -reworkDelta * 0.45 +
       -correctionDelta * 0.35 +
-      -clampedDur * 0.2 +
-      verifiedPassDelta * 0.15 -
+      -effectiveDur * 0.2 +
+      verifiedPassDelta * 0.25 -
       tokenPenalty,
   );
 }
@@ -331,6 +412,7 @@ function maybeAppendTokenInflationWarning(
   scopeLabel: string,
 ): void {
   if (!isActive) return;
+  if ((delta.verifiedPassRateDelta ?? 0) >= 0.15) return;
   if (
     delta.tokensPerFileDeltaRatio !== null &&
     delta.tokensPerFileDeltaRatio > 0.5 &&
@@ -469,7 +551,7 @@ function evaluatePlaybookForAgent(
     recommendation = `缺少采纳前基线样本（${beforeSampleCount}/${opts.minSamples}），暂仅展示采纳后遵循率。`;
   } else {
     status = "evaluated";
-    netBenefitScore = computeNetBenefitScore(delta);
+    netBenefitScore = computeNetBenefitScore(delta, playbookId);
     const hasLowCompliance = complianceRate < opts.complianceLowThreshold;
     const hasNegativeBenefit = netBenefitScore < -0.05;
 
@@ -561,6 +643,9 @@ function evaluatePlaybookForAgent(
     }
   }
 
+  const evidenceSummary =
+    status === "evaluated" ? formatAbEvidenceSummary(delta) : undefined;
+
   return {
     agent,
     playbookId,
@@ -575,6 +660,7 @@ function evaluatePlaybookForAgent(
     complianceRate,
     complianceDelta,
     netBenefitScore,
+    ...(evidenceSummary !== undefined ? { evidenceSummary } : {}),
     warnings: isActive ? warnings : [],
     recommendation,
   };

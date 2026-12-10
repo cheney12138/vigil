@@ -74,16 +74,6 @@ struct DrawerHeaderView: View {
                     }
                 }
             }
-            if store.hasAnyMulticaWorkspace || store.focusMineOnly {
-                FocusMineToggleButton(
-                    isActive: store.focusMineOnly,
-                    hiddenCount: store.hiddenUnfocusedWorkspaceCount,
-                    action: {
-                        store.toggleFocusMineOnly()
-                    }
-                )
-                .padding(.bottom, 5)
-            }
             if store.hasClearableCompletedWorkspaces {
                 ClearCompletedWorkspacesButton(
                     count: store.clearableCompletedWorkspaceCount,
@@ -123,6 +113,15 @@ struct DrawerHeaderView: View {
         } else {
             nil
         }
+        let statusText: String = if isRed {
+            running > 1 ? "有告警需处理（\(running) 个 AI 并行运行中）" : "有告警或冲突需处理"
+        } else if isWaiting {
+            "等待你的确认"
+        } else if isWorkspaceRunning {
+            running > 1 ? "\(running) 个 AI 并行运行中" : "AI 任务运行中"
+        } else {
+            "已结束"
+        }
         return HeaderTabChip(
             title: workspace.projectName,
             dotColor: dotColor,
@@ -132,7 +131,7 @@ struct DrawerHeaderView: View {
             badgeColor: isRed ? PulsePalette.coral : PulsePalette.sky,
             isSelected: isSelected,
             accentTint: accentTint,
-            helpText: "\(workspace.projectName)\n\(abbreviateHome(workspace.cwd))",
+            helpText: "\(workspace.projectName) · \(statusText)\n\(abbreviateHome(workspace.cwd))",
             action: {
                 store.selectWorkspace(workspace.id)
             }
@@ -538,89 +537,25 @@ private struct ClearCompletedWorkspacesButton: View {
                 }
             }
         } label: {
-            Image(systemName: "eraser")
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(isHovered ? PulsePalette.primaryText : PulsePalette.tertiaryText)
-                .frame(width: 20, height: 20)
-                .background(
-                    Circle()
-                        .fill(Color.white.opacity(isHovered ? 0.12 : 0.03))
-                )
-                .overlay(
-                    Circle()
-                        .stroke(Color.white.opacity(isHovered ? 0.16 : 0.0), lineWidth: 0.75)
-                )
-                .contentShape(Circle())
-        }
-        .buttonStyle(.plain)
-        .focusable(false)
-        .focusEffectDisabled()
-        .fixedSize()
-        .onHover { hovering in
-            isHovered = hovering
-        }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isHovered)
-        .help("一键清理已完成任务 (\(count))")
-        .accessibilityLabel("一键清理已完成任务")
-    }
-}
-
-private struct FocusMineToggleButton: View {
-    let isActive: Bool
-    let hiddenCount: Int
-    let action: () -> Void
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isHovered = false
-
-    var body: some View {
-        Button {
-            if reduceMotion {
-                action()
-            } else {
-                withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
-                    action()
-                }
+            HStack(spacing: 3) {
+                Image(systemName: "eraser")
+                    .font(.system(size: 9, weight: .medium))
+                Text("清已结束")
+                    .font(NotchTypography.microBadgeMedium)
+                    .lineLimit(1)
             }
-        } label: {
-            HStack(spacing: 3.5) {
-                Image(systemName: isActive ? "person.fill" : "person")
-                    .font(.system(size: 8.5, weight: .semibold))
-                Text("只看我的")
-                    .font(isActive ? NotchTypography.microBadge : NotchTypography.microBadgeMedium)
-                if isActive && hiddenCount > 0 {
-                    Text("· 隐\(hiddenCount)")
-                        .font(NotchTypography.microBadgeMedium)
-                        .monospacedDigit()
-                        .foregroundStyle(PulsePalette.sky.opacity(0.88))
-                }
-            }
-            .foregroundStyle(
-                isActive
-                    ? PulsePalette.sky
-                    : (isHovered ? PulsePalette.primaryText : PulsePalette.secondaryText)
-            )
-            .padding(.horizontal, 7)
+            .foregroundStyle(isHovered ? PulsePalette.primaryText : PulsePalette.tertiaryText)
+            .padding(.horizontal, 6.5)
             .frame(height: 20)
             .background(
                 Capsule(style: .continuous)
-                    .fill(
-                        isActive
-                            ? PulsePalette.sky.opacity(isHovered ? 0.20 : 0.14)
-                            : Color.white.opacity(isHovered ? 0.10 : 0.04)
-                    )
+                    .fill(Color.white.opacity(isHovered ? 0.12 : 0.04))
             )
             .overlay(
                 Capsule(style: .continuous)
-                    .stroke(
-                        isActive
-                            ? PulsePalette.sky.opacity(isHovered ? 0.44 : 0.32)
-                            : Color.white.opacity(isHovered ? 0.18 : 0.09),
-                        lineWidth: 0.75
-                    )
+                    .stroke(Color.white.opacity(isHovered ? 0.16 : 0.06), lineWidth: 0.75)
             )
             .contentShape(Capsule(style: .continuous))
-            .fixedSize()
         }
         .buttonStyle(.plain)
         .focusable(false)
@@ -630,8 +565,7 @@ private struct FocusMineToggleButton: View {
             isHovered = hovering
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isHovered)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: isActive)
-        .help("开启后仅展示本机任务、归属自己的 Multica 任务及已认领任务，并静默其他任务的折叠态红点与远程告警")
-        .accessibilityLabel(isActive ? "关闭只看我的" : "开启只看我的")
+        .help("清空已结束的任务记录（不影响本地代码文件）")
+        .accessibilityLabel("清空已结束的任务记录（\(count) 个）")
     }
 }

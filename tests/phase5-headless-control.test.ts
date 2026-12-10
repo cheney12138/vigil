@@ -345,11 +345,33 @@ describe('Phase 5 适配器：MulticaOrchestratorBridge', () => {
       'comment',
       'add',
       '019d57d5-a8b9-7e10-810e-a76f9eb2953c',
+      '--workspace-id',
+      '019d57d5-a8b9-7e10-810e-a76f9eb2953c',
       '--content-stdin',
       '--output',
       'json',
     ]);
     expect(calls[0]?.stdinText).toBe(multiLineContent);
+
+    // 显式传 workspaceId 时优先透传 --workspace-id（不依赖本机默认 config.json）
+    const explicitWsRes = await bridge.postFollowUpComment({
+      provider: 'multica',
+      issueId: 'VIG-1874',
+      content: '继续排查',
+      workspaceId: '11111111-2222-3333-4444-555555555555',
+    });
+    expect(explicitWsRes.ok).toBe(true);
+    expect(calls[1]?.args).toEqual([
+      'issue',
+      'comment',
+      'add',
+      'VIG-1874',
+      '--workspace-id',
+      '11111111-2222-3333-4444-555555555555',
+      '--content-stdin',
+      '--output',
+      'json',
+    ]);
 
     // 注入/非法 issueId 直接拒绝，不调用 CLI
     const badResult = await bridge.postFollowUpComment({
@@ -359,7 +381,7 @@ describe('Phase 5 适配器：MulticaOrchestratorBridge', () => {
     });
     expect(badResult.ok).toBe(false);
     expect(badResult.error).toBe('INVALID_ISSUE_ID');
-    expect(calls).toHaveLength(1);
+    expect(calls).toHaveLength(2);
 
     const emptyResult = await bridge.postFollowUpComment({
       provider: 'multica',

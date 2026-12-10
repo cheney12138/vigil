@@ -382,7 +382,7 @@ describe('claude-hook', () => {
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
         permissionDecision: 'deny',
-        permissionDecisionReason: '【仓库红线拦截 · deny-force-push】严禁强推远端分支',
+        permissionDecisionReason: '【仓库安全拦截】严禁强推远端分支',
       },
     });
 
@@ -405,7 +405,7 @@ describe('claude-hook', () => {
       },
     );
     expect(requested).toHaveLength(1);
-    expect(requested[0]?.reason).toBe('【仓库门禁 · confirm-rm】删除目录前需确认');
+    expect(requested[0]?.reason).toBe('【仓库安全确认】删除目录前需确认');
     expect(guardAllow.stdoutJson).toEqual({
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
@@ -548,7 +548,7 @@ describe('claude-hook', () => {
       origin: 'vigil_policy_hook',
       presentationMode: 'policy_gate',
       policyRuleLabel: '内置高危命令门禁',
-      reason: 'Vigil 高危拦截（非宿主原生弹窗）',
+      reason: '高危命令安全确认',
       command: 'rm -rf ./src',
     });
 
@@ -856,7 +856,7 @@ describe('codex-hook', () => {
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
         permissionDecision: 'deny',
-        permissionDecisionReason: '【仓库红线拦截 · deny-force-push】严禁强推远端分支',
+        permissionDecisionReason: '【仓库安全拦截】严禁强推远端分支',
       },
     });
 
@@ -1092,7 +1092,7 @@ describe('codex-hook', () => {
       origin: 'vigil_policy_hook',
       presentationMode: 'policy_gate',
       policyRuleLabel: '内置高危命令门禁',
-      reason: 'Vigil 高危拦截（非宿主原生弹窗）',
+      reason: '高危命令安全确认',
       command: 'rm -rf ./src',
     });
 

@@ -1288,6 +1288,7 @@ describe('DingtalkStreamBridge & DingtalkCardActionStore', () => {
         provider: 'multica',
         issueId: mineIssueId,
         cwd: mineCwd,
+        workspaceId: '11111111-2222-3333-4444-555555555555',
         content: '帮我补一下单测',
       });
       await vi.waitFor(() => {
@@ -1312,6 +1313,7 @@ describe('DingtalkStreamBridge & DingtalkCardActionStore', () => {
         provider: 'multica',
         issueId: mineIssueId,
         cwd: mineCwd,
+        workspaceId: '11111111-2222-3333-4444-555555555555',
         content: '方案里去掉旧接口兼容',
       });
 

@@ -47,7 +47,7 @@ struct ManagedArtifactsView: View {
             if showPageHeader {
                 SettingsPageHeader(
                     title: "托管与卸载",
-                    subtitle: "实时盘点 Vigil 写入本机的全部 Hook、效率策略、规范手册、脚本工具流与物理拦截。所有注入均明文可见、可单条撤回，也支持一键无痕卸载。"
+                    subtitle: "实时盘点 Vigil 写入本机的全部 Hook、系统常驻提示、按需参考手册、自动脚本工具与执行前拦截规则。所有注入均明文可见、可单条撤回，也支持一键无痕卸载。"
                 )
             }
 
@@ -138,7 +138,7 @@ struct ManagedArtifactsView: View {
                             .frame(width: 18, alignment: .center)
                             .padding(.top, 2)
 
-                        Text("检测到旧版围栏或直接写在 AGENTS.md 中的历史沉淀，可一键自动迁回 ~/.vigil/handbook/ 并清理原文件（保留手写内容且自动备份）")
+                        Text("检测到旧版围栏或直接写在 AGENTS.md 中的历史沉淀，可一键自动迁回 ~/.vigil/handbook/（Vigil 手册目录）并清理原文件（保留手写内容且自动备份）")
                             .font(VigilSettingsTypography.body)
                             .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
                             .lineSpacing(2.5)
@@ -237,7 +237,7 @@ struct ManagedArtifactsView: View {
                 }
             }
 
-            Text("首轮常驻 ~\(summary.totalEstimatedTokens) tok（仅含 L0 效率策略与手册索引）\(scanSuffix)")
+            Text("首轮常驻 ~\(summary.totalEstimatedTokens) tok（仅含系统常驻提示与手册索引）\(scanSuffix)")
                 .font(VigilSettingsTypography.caption)
                 .monospacedDigit()
                 .foregroundStyle(VigilSettingsTheme.rowDescription)
@@ -284,7 +284,7 @@ struct ManagedArtifactsView: View {
 
                 if !fenceItems.isEmpty {
                     artifactSection(
-                        title: "效率策略（L0 · 首轮常驻）",
+                        title: "系统常驻提示（规范策略）",
                         items: fenceItems,
                         actionLabel: "撤回",
                         categoryForBatchClear: .efficiencyFence
@@ -293,7 +293,7 @@ struct ManagedArtifactsView: View {
 
                 if !handbookItems.isEmpty {
                     artifactSection(
-                        title: "规范手册（L1 · 按需加载）",
+                        title: "按需参考手册",
                         items: handbookItems,
                         actionLabel: "移除",
                         categoryForBatchClear: nil
@@ -302,7 +302,7 @@ struct ManagedArtifactsView: View {
 
                 if !scriptItems.isEmpty {
                     artifactSection(
-                        title: "脚本工具流（L2 · 可执行脚本）",
+                        title: "自动脚本工具",
                         items: scriptItems,
                         actionLabel: "卸载脚本",
                         categoryForBatchClear: nil
@@ -311,7 +311,7 @@ struct ManagedArtifactsView: View {
 
                 if !policyItems.isEmpty {
                     artifactSection(
-                        title: "物理拦截（L3 · 硬拦截门禁）",
+                        title: "执行前拦截规则",
                         items: policyItems,
                         actionLabel: "移除",
                         categoryForBatchClear: .policyGuard
@@ -477,12 +477,22 @@ struct ManagedArtifactsView: View {
                         }
 
                         if !shownPath.isEmpty {
-                            Text(shownPath)
-                                .font(VigilSettingsTypography.code)
-                                .foregroundStyle(VigilSettingsTheme.metaText)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                .textSelection(.enabled)
+                            HStack(spacing: 5) {
+                                Text(shownPath)
+                                    .font(VigilSettingsTypography.code)
+                                    .foregroundStyle(VigilSettingsTheme.metaText)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .textSelection(.enabled)
+
+                                if let dirNote = Self.directoryRoleAnnotation(for: shownPath) {
+                                    Text(dirNote)
+                                        .font(VigilSettingsTypography.caption)
+                                        .foregroundStyle(VigilSettingsTheme.metaText.opacity(0.88))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                            }
                         }
                     }
                 }
@@ -533,7 +543,7 @@ struct ManagedArtifactsView: View {
                     .font(VigilSettingsTypography.captionMedium)
                     .foregroundStyle(VigilSettingsTheme.metaText)
 
-                Text(shownPath.isEmpty ? "未知路径" : shownPath)
+                Text(shownPath.isEmpty ? "未知路径" : Self.annotatedPath(shownPath))
                     .font(VigilSettingsTypography.code)
                     .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
                     .lineLimit(1)
@@ -587,8 +597,8 @@ struct ManagedArtifactsView: View {
                         .truncationMode(.tail)
 
                     Text(shownPath.isEmpty
-                        ? "移除前自动备份到 ~/.vigil/backups/，可在备份目录找回。"
-                        : "将从 \(shownPath) 安全移除（改动前自动备份到 ~/.vigil/backups/）。")
+                        ? "移除前自动备份到 ~/.vigil/backups/（Vigil 备份目录），可在备份目录找回。"
+                        : "将从 \(Self.annotatedPath(shownPath)) 安全移除（改动前自动备份到 ~/.vigil/backups/（Vigil 备份目录））。")
                         .font(VigilSettingsTypography.caption)
                         .foregroundStyle(VigilSettingsTheme.rowDescription)
                         .lineLimit(2)
@@ -798,7 +808,7 @@ struct ManagedArtifactsView: View {
         return VigilSettingsSection("一键卸载") {
             VigilSettingsRow(
                 title: "无痕撤回全部外部注入",
-                description: "移除所有 Agent Hook、Pi Beacon、开机自启、效率策略、规范手册软链接、脚本工具流与外部登记规则（改动前自动备份到 ~/.vigil/backups/）；保留 ~/.vigil/handbook/ 沉淀手册与历史数据库。"
+                description: "移除所有 Agent Hook、Pi Beacon、开机自启、规范策略、按需参考手册软链接、自动脚本工具与外部登记规则（改动前自动备份到 ~/.vigil/backups/（Vigil 备份目录））；保留 ~/.vigil/handbook/（Vigil 手册目录）沉淀手册与历史数据库。"
             ) {
                 TwoStepDangerousActionControl(
                     idleTitle: "无痕撤回全部注入",
@@ -844,7 +854,7 @@ struct ManagedArtifactsView: View {
 
                 VigilSettingsRow(
                     title: "彻底抹除全部 Vigil 本地数据",
-                    description: "在完成外部无痕撤回后，进一步永久删除 ~/.vigil/、~/.agentpulse/ 与 ~/.smartflow/trace.db 全部本地历史数据（不可恢复）。"
+                    description: "在完成外部无痕撤回后，进一步永久删除 ~/.vigil/（Vigil 数据目录）、~/.agentpulse/（旧版数据目录）与 ~/.smartflow/trace.db（旧版规则与轨迹库）全部本地历史数据（不可恢复）。"
                 ) {
                     TwoStepDangerousActionControl(
                         idleTitle: "彻底抹除本地数据",
@@ -861,6 +871,34 @@ struct ManagedArtifactsView: View {
     }
 
     // MARK: - Helpers
+
+    static func directoryRoleAnnotation(for path: String) -> String? {
+        let lower = path.lowercased()
+        if lower.contains("/.vigil/handbook") || lower.hasPrefix("~/.vigil/handbook") {
+            return "（Vigil 手册目录）"
+        }
+        if lower.contains("/.vigil/backups") || lower.hasPrefix("~/.vigil/backups") {
+            return "（Vigil 备份目录）"
+        }
+        if lower.contains("/.vigil/rules") || lower.contains("/.vigil/policies") || lower.hasPrefix("~/.vigil/rules") {
+            return "（Vigil 规则目录）"
+        }
+        if lower.contains("/.vigil/") || lower == "~/.vigil" || lower.hasPrefix("~/.vigil/") {
+            return "（Vigil 数据目录）"
+        }
+        if lower.contains("/.agentpulse/") || lower == "~/.agentpulse" || lower.hasPrefix("~/.agentpulse/") {
+            return "（旧版数据目录）"
+        }
+        if lower.contains("/.smartflow/") || lower == "~/.smartflow" || lower.hasPrefix("~/.smartflow/") {
+            return "（旧版规则目录）"
+        }
+        return nil
+    }
+
+    static func annotatedPath(_ path: String) -> String {
+        guard let note = directoryRoleAnnotation(for: path) else { return path }
+        return "\(path) \(note)"
+    }
 
     static func isExecutableScriptArtifact(_ item: ManagedArtifactItem) -> Bool {
         if item.id.hasPrefix("managed-skill:") {
@@ -1029,7 +1067,7 @@ enum ArtifactEffectivenessAction: String, Equatable, Sendable {
     var title: String {
         switch self {
         case .upgradeL3:
-            return "↗ 建议升 L3"
+            return "↗ 转为执行前拦截"
         case .narrowOrRemove:
             return "↗ 建议收窄"
         case .uninstallDormant:
@@ -1051,7 +1089,7 @@ enum ArtifactEffectivenessAction: String, Equatable, Sendable {
     func tooltip(for item: ManagedArtifactItem) -> String {
         switch self {
         case .upgradeL3:
-            return "前往「审批与门禁」并预填 L3 前置拦截草稿"
+            return "前往「审批与门禁」并预填执行前拦截规则草稿"
         case .narrowOrRemove:
             if item.category == .policyGuard {
                 return "前往「审批与门禁」定位并收窄对应拦截规则"

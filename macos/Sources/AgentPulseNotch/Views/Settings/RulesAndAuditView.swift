@@ -1361,7 +1361,7 @@ enum BalancedGuardrailPack {
     static let rules: [BalancedGuardrailRule] = [
         BalancedGuardrailRule(
             id: "vigil-preset-deny-force-push",
-            shortTitle: "禁止强推",
+            shortTitle: "禁止强制推送",
             pattern: #"\bgit\s+push\b[^\n]*(?:--force\b|--force-with-lease\b|-f\b)"#,
             action: "deny",
             reason: "禁止 git push -f / --force 覆盖远端历史"
@@ -1389,7 +1389,7 @@ enum BalancedGuardrailPack {
         ),
         BalancedGuardrailRule(
             id: "vigil-preset-confirm-release-deploy",
-            shortTitle: "发版 / 线上变更",
+            shortTitle: "发版 / 部署确认",
             pattern: #"\b(?:npm\s+publish|pnpm\s+publish|yarn\s+publish|mcak\s+release|vercel\s+--prod|kubectl\s+(?:apply|delete)\b|terraform\s+(?:apply|destroy)\b)"#,
             action: "confirm",
             reason: "触发发版、发布或线上变更前需人工确认"
@@ -1415,15 +1415,15 @@ private enum RuleAddScopeOption: String, CaseIterable, Hashable {
 
     var title: String {
         switch self {
-        case .global: return "全部仓库（全局）"
-        case .privateProject: return "仅指定项目"
+        case .global: return "全局生效"
+        case .privateProject: return "仅当前项目"
         }
     }
 
     var compactTitle: String {
         switch self {
-        case .global: return "全局"
-        case .privateProject: return "仅指定项目"
+        case .global: return "全局生效"
+        case .privateProject: return "仅当前项目"
         }
     }
 }
@@ -1482,7 +1482,7 @@ private struct RuleScenarioPreset: Identifiable {
     static let presets: [RuleScenarioPreset] = [
         RuleScenarioPreset(
             id: "no-unapproved-git",
-            title: "阻止擅自提交 / 推送",
+            title: "禁止擅自 commit / push",
             icon: "arrow.triangle.branch",
             pattern: #"\bgit\s+(?:commit|push)\b"#,
             action: .confirm,
@@ -1494,11 +1494,11 @@ private struct RuleScenarioPreset: Identifiable {
             icon: "exclamationmark.shield",
             pattern: #"\bgit\s+push\b[^\n]*(?:--force\b|-f\b)"#,
             action: .deny,
-            reason: "禁止 git push -f 覆盖远端历史"
+            reason: "禁止 git push -f / --force 覆盖远端历史"
         ),
         RuleScenarioPreset(
             id: "confirm-merge-to-master",
-            title: "非主干合入 master 需审批",
+            title: "非主干合入 master",
             icon: "arrow.triangle.merge",
             pattern: #"\bgit(?:\s+-C\s+\S+)?\s+push\b[^\n]*\s+(?!\+?(?:refs/heads/)?(?:master|main):)\+?[^\s:]+:(?:refs/heads/|origin/)?(?:master|main)(?:\s|[;&|]|$)|\bgit(?:\s+-C\s+\S+)?\s+merge\s+(?:-[msSX]\s+(?:"[^"]*"|'[^']*'|[^"'\s]\S*)\s+|-(?:(?![msSX]\s)[a-zA-Z]|-[a-zA-Z0-9-]+)(?:=[^\s]+)?\s+)*(?!--(?:abort|continue|quit)\b)(?!(?:(?:origin|upstream)/)?(?:master|main)(?:\s|[;&|]|$))(?!-)(?:[^\s;&|]+)|\b(?:gh\s+pr|glab\s+mr)\s+merge\b"#,
             action: .confirm,
@@ -1506,7 +1506,7 @@ private struct RuleScenarioPreset: Identifiable {
         ),
         RuleScenarioPreset(
             id: "confirm-release",
-            title: "发版 / 部署前确认",
+            title: "发版 / 部署确认",
             icon: "shippingbox",
             pattern: #"\b(?:mcak\s+release|npm\s+publish|vercel\s+--prod|deploy)\b"#,
             action: .confirm,
@@ -1514,7 +1514,7 @@ private struct RuleScenarioPreset: Identifiable {
         ),
         RuleScenarioPreset(
             id: "confirm-force-delete",
-            title: "禁止强制删除",
+            title: "禁止强制删除（rm -rf）",
             icon: "trash.slash",
             pattern: #"\brm\s+-[^\n]*r[^\n]*f"#,
             action: .confirm,
@@ -1571,6 +1571,7 @@ struct RulesAndAuditView: View {
     @State private var outcomeFilter: ApprovalAuditOutcomeFilter = .all
 
     @State private var expandedHookIssueKeys: Set<String> = []
+    @State private var isHealthyHookDetailExpanded = false
     @State private var confirmingRemoveHookKey: String?
     @State private var confirmingBatchCleanBroken = false
     @State private var copiedHookPromptKey: String?
@@ -1734,7 +1735,7 @@ struct RulesAndAuditView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             SettingsPageHeader(
-                title: "审批与门禁",
+                title: "安全拦截",
                 subtitle: "管理 Vigil 前置拦截规则、宿主 Hook 接入、弹窗退让策略与审批审计记录。"
             )
 
@@ -1769,6 +1770,7 @@ struct RulesAndAuditView: View {
             resetEditRuleForm()
             confirmingRemoveHookKey = nil
             confirmingBatchCleanBroken = false
+            isHealthyHookDetailExpanded = false
             copyFeedbackResetTask?.cancel()
             copyFeedbackResetTask = nil
             accessibilityMonitor?.stopPolling()
@@ -1945,15 +1947,15 @@ struct RulesAndAuditView: View {
                 HStack(alignment: .center, spacing: 18) {
                     VStack(alignment: .leading, spacing: 5) {
                         HStack(spacing: 8) {
-                            Text("无窗运行时防乱推门禁")
+                            Text("后台无人值守任务禁止自动 commit/push")
                                 .font(VigilSettingsTypography.rowTitle)
                                 .foregroundStyle(VigilSettingsTheme.rowTitle)
                                 .fixedSize(horizontal: false, vertical: true)
 
-                            VigilSoftTag(title: "仅限无窗托管", tint: PulsePalette.sky, fillOpacity: 0.14)
+                            VigilSoftTag(title: "仅限后台托管", tint: PulsePalette.sky, fillOpacity: 0.14)
                         }
 
-                        Text("对 Multica 等无窗编排会话生效：模型尝试 git commit / git push 时强转灵动岛确认，拒绝理由直注模型纠偏。对本地桌面端与终端会话零影响。")
+                        Text("仅对 Multica 等后台托管运行的 AI 任务生效：模型尝试 git commit / git push 时强转灵动岛确认，拒绝理由直接反馈给模型纠偏；对本地桌面端与终端会话无影响。")
                             .font(VigilSettingsTypography.body)
                             .foregroundStyle(VigilSettingsTheme.rowDescription)
                             .lineSpacing(3)
@@ -1963,7 +1965,7 @@ struct RulesAndAuditView: View {
 
                     VigilAnimatedToggle(
                         isOn: store.headlessGitGuardEnabled,
-                        accessibilityTitle: "无窗运行时防乱推门禁"
+                        accessibilityTitle: "后台无人值守任务禁止自动 commit/push"
                     ) { enabled in
                         store.setHeadlessGitGuardEnabled(enabled)
                     }
@@ -1977,7 +1979,7 @@ struct RulesAndAuditView: View {
 
             VigilSettingsRow(
                 title: "全宿主高危命令二次确认",
-                description: "开启后，对已装 Hook 的交互宿主（Claude / Codex / WorkBuddy / DeepSeek / Pi / Antigravity，含 Multica 无窗运行时）的高危命令（rm -rf 自动豁免 /tmp、git push -f、git reset --hard、sudo 等）弹出「Vigil 高危拦截」确认卡；Copilot CLI 仅支持下方硬拦截规则。"
+                description: "仅对已开启 Hook 的 AI 工具生效（Copilot CLI 仅支持下方自定义硬拦截规则）。核心覆盖强制推送（git push -f）、危险删除（rm -rf，自动豁免 /tmp）、重置仓库（git reset --hard）及提权（sudo）等高危动作，命中时弹出灵动岛二次确认。"
             ) {
                 VigilAnimatedToggle(
                     isOn: store.dangerousCommandGuardEnabled,
@@ -1991,11 +1993,11 @@ struct RulesAndAuditView: View {
     }
 
     private var userRulesSection: some View {
-        VigilSettingsSection("我配置的前置规则（全局 & 项目私有）") {
+        VigilSettingsSection("我配置的前置规则（全局生效 & 仅当前项目）") {
             HStack(alignment: .center, spacing: 12) {
                 Text(
                     userRules.isEmpty
-                        ? "支持按常用场景一键添加规则，修改立即热生效。"
+                        ? "支持套用推荐模板或自定义规则，修改立即热生效。"
                         : "共 \(userRules.count) 条个人前置规则（启用 \(userRules.filter(\.enabled).count) 条 · 修改即热生效）"
                 )
                 .font(VigilSettingsTypography.body)
@@ -2027,6 +2029,7 @@ struct RulesAndAuditView: View {
                     ) {
                         openGlobalRulesFile()
                     }
+                    .help("打开本地规则文件（若不存在将自动创建）")
                 }
                 .layoutPriority(1)
             }
@@ -2051,7 +2054,7 @@ struct RulesAndAuditView: View {
                         .foregroundStyle(PulsePalette.sky.opacity(0.84))
                         .frame(width: 28, height: 28)
 
-                    Text("暂未添加个人自定义前置规则。点击右上角「+ 添加前置规则」即可 1 键套用常用防误操作模板。")
+                    Text("暂未添加自定义前置规则。可直接勾选上方「推荐护栏模板」一键安装，或点击右上角「添加前置规则」自定义。")
                         .font(VigilSettingsTypography.body)
                         .foregroundStyle(VigilSettingsTheme.rowDescription)
                         .lineSpacing(3)
@@ -2113,7 +2116,7 @@ struct RulesAndAuditView: View {
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 8) {
-                        Text("日常稳妥护栏（按条勾选推荐模板）")
+                        Text("推荐护栏模板（按条勾选一键装）")
                             .font(VigilSettingsTypography.rowTitleStrong)
                             .foregroundStyle(VigilSettingsTheme.rowTitle)
 
@@ -2123,7 +2126,7 @@ struct RulesAndAuditView: View {
                             .foregroundStyle(missing.isEmpty ? PulsePalette.emerald : VigilSettingsTheme.metaText)
                     }
 
-                    Text("默认不拦截日常开发，按需勾选要启用的护栏条并自选全局或指定项目写入。")
+                    Text("默认放行日常开发，仅对高风险操作拦截或确认；可选「全局生效」或「仅当前项目」写入。")
                         .font(VigilSettingsTypography.body)
                         .foregroundStyle(VigilSettingsTheme.rowDescription)
                         .lineSpacing(2)
@@ -2160,8 +2163,8 @@ struct RulesAndAuditView: View {
                                 )
                             }
                             let scopeLabel = targetScope == .global
-                                ? "全局"
-                                : (knownProjects.first(where: { $0.cwd == targetCwd })?.name ?? "指定项目")
+                                ? "全局生效"
+                                : (knownProjects.first(where: { $0.cwd == targetCwd })?.name ?? "当前项目")
                             store.showToast("已写入\(scopeLabel)推荐护栏（\(selectedToInstall.count) 条），修改即热生效")
                         }
                         .disabled(!canInstallPack)
@@ -2244,7 +2247,7 @@ struct RulesAndAuditView: View {
             }
 
             HStack(spacing: 8) {
-                Text("写入范围")
+                Text("生效范围")
                     .font(VigilSettingsTypography.captionMedium)
                     .foregroundStyle(VigilSettingsTheme.metaText)
 
@@ -2323,9 +2326,15 @@ struct RulesAndAuditView: View {
 
         return VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 8) {
-                Text("快速场景模板（点一下自动填好，不用手写正则）")
-                    .font(VigilSettingsTypography.controlStrong)
-                    .foregroundStyle(VigilSettingsTheme.rowTitle)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("单条快速模板（点击填入下方表单，不用手写正则）")
+                        .font(VigilSettingsTypography.controlStrong)
+                        .foregroundStyle(VigilSettingsTheme.rowTitle)
+                    Text("填入后可在下方调整「生效范围」（全局生效 / 仅当前项目）与命中动作。")
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(VigilSettingsTheme.rowDescription)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
 
                 LazyVGrid(
                     columns: [
@@ -3067,12 +3076,12 @@ struct RulesAndAuditView: View {
         let scopeBadgeTitle: String = {
             switch rule.scope {
             case .global:
-                return "全局"
+                return "全局生效"
             case .privateProject:
                 if let projectLabel, !projectLabel.isEmpty {
-                    return "项目 · \(projectLabel)"
+                    return "仅当前项目 · \(projectLabel)"
                 }
-                return "当前项目"
+                return "仅当前项目"
             case .repo:
                 if let projectLabel, !projectLabel.isEmpty {
                     return projectLabel
@@ -3272,7 +3281,7 @@ struct RulesAndAuditView: View {
         let icon = result.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
         let trimmed = result.message?.trimmingCharacters(in: .whitespacesAndNewlines)
         let message = (trimmed?.isEmpty == false ? trimmed! : nil)
-            ?? (result.ok ? "已完成第三方 Hook 清理，原配置已自动备份。" : "第三方 Hook 清理失败，请打开配置文件查看。")
+            ?? (result.ok ? "已完成第三方 Hook 清理，原配置已自动备份至 ~/.agentpulse/backups。" : "第三方 Hook 清理失败，请打开配置文件查看。")
 
         return HStack(spacing: 10) {
             Image(systemName: icon)
@@ -3327,6 +3336,9 @@ struct RulesAndAuditView: View {
         let serialInfoCount = issues.filter {
             HookHealthDisplayHelper.coexistenceLevel(for: $0.issue) == .serialInfo
         }.count
+        let hasAlerts = brokenCount > 0 || approvalOverlapCount > 0
+        let isExpanded = hasAlerts || isHealthyHookDetailExpanded
+
         let summaryParts: [String] = {
             var parts: [String] = []
             if brokenCount > 0 {
@@ -3342,75 +3354,104 @@ struct RulesAndAuditView: View {
         }()
 
         return VigilSettingsSection("第三方 Hook 健康体检", isFirst: isFirst) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(alignment: .center, spacing: 10) {
-                    Text(summaryParts.joined(separator: " · "))
+            if !hasAlerts {
+                HStack(spacing: 10) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(VigilSettingsTypography.controlStrong)
+                        .foregroundStyle(PulsePalette.emerald)
+
+                    Text("全部正常无冲突（检测到 \(serialInfoCount) 项正常并存 Hook，可安心保留）")
                         .font(VigilSettingsTypography.body)
                         .monospacedDigit()
-                        .foregroundStyle(VigilSettingsTheme.rowDescription)
+                        .foregroundStyle(VigilSettingsTheme.rowTitle)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                    if brokenCount >= 2 {
-                        HStack(spacing: 6) {
-                            if confirmingBatchCleanBroken {
-                                VigilActionButton(
-                                    title: "确认清理 \(brokenCount) 项",
-                                    icon: "checkmark",
-                                    tone: .destructive,
-                                    compact: true
-                                ) {
-                                    for item in brokenItems {
-                                        store.removeThirdPartyHook(
-                                            sourceId: item.source.id,
-                                            hookName: item.issue.name,
-                                            commands: Self.uniqueCommands(for: item.issue)
-                                        )
-                                    }
-                                    confirmingBatchCleanBroken = false
-                                    confirmingRemoveHookKey = nil
-                                }
+                    VigilDisclosureLink(
+                        title: isHealthyHookDetailExpanded ? "收起详情" : "查看详情",
+                        isExpanded: isHealthyHookDetailExpanded
+                    ) {
+                        withAnimation(expandCollapseAnimation) {
+                            isHealthyHookDetailExpanded.toggle()
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 11)
+                .background(PulsePalette.emerald.opacity(0.08))
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .center, spacing: 10) {
+                        Text(summaryParts.joined(separator: " · "))
+                            .font(VigilSettingsTypography.body)
+                            .monospacedDigit()
+                            .foregroundStyle(VigilSettingsTheme.rowDescription)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
 
-                                VigilActionButton(
-                                    title: "取消",
-                                    tone: .neutral,
-                                    compact: true
-                                ) {
-                                    confirmingBatchCleanBroken = false
-                                }
-                            } else {
-                                VigilActionButton(
-                                    title: "清理全部失效（\(brokenCount)）",
-                                    icon: "trash",
-                                    tone: .destructive,
-                                    compact: true
-                                ) {
-                                    confirmingRemoveHookKey = nil
-                                    confirmingBatchCleanBroken = true
+                        if brokenCount >= 2 {
+                            HStack(spacing: 6) {
+                                if confirmingBatchCleanBroken {
+                                    VigilActionButton(
+                                        title: "确认清理 \(brokenCount) 项",
+                                        icon: "checkmark",
+                                        tone: .destructive,
+                                        compact: true
+                                    ) {
+                                        for item in brokenItems {
+                                            store.removeThirdPartyHook(
+                                                sourceId: item.source.id,
+                                                hookName: item.issue.name,
+                                                commands: Self.uniqueCommands(for: item.issue)
+                                            )
+                                        }
+                                        confirmingBatchCleanBroken = false
+                                        confirmingRemoveHookKey = nil
+                                    }
+
+                                    VigilActionButton(
+                                        title: "取消",
+                                        tone: .neutral,
+                                        compact: true
+                                    ) {
+                                        confirmingBatchCleanBroken = false
+                                    }
+                                } else {
+                                    VigilActionButton(
+                                        title: "清理全部失效（\(brokenCount)）",
+                                        icon: "trash",
+                                        tone: .destructive,
+                                        compact: true
+                                    ) {
+                                        confirmingRemoveHookKey = nil
+                                        confirmingBatchCleanBroken = true
+                                    }
                                 }
                             }
+                            .layoutPriority(1)
                         }
-                        .layoutPriority(1)
+                    }
+
+                    if confirmingBatchCleanBroken && brokenCount >= 2 {
+                        Text("原配置会自动备份至 ~/.agentpulse/backups")
+                            .font(VigilSettingsTypography.caption)
+                            .foregroundStyle(VigilSettingsTheme.metaText)
                     }
                 }
-
-                if confirmingBatchCleanBroken && brokenCount >= 2 {
-                    Text("原配置会自动备份至 ~/.agentpulse/backups")
-                        .font(VigilSettingsTypography.caption)
-                        .foregroundStyle(VigilSettingsTheme.metaText)
-                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 11)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 11)
 
-            VigilSettingsDivider()
+            if isExpanded {
+                VigilSettingsDivider()
 
-            LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(issues.enumerated()), id: \.offset) { index, entry in
-                    if index > 0 {
-                        VigilSettingsDivider()
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(issues.enumerated()), id: \.offset) { index, entry in
+                        if index > 0 {
+                            VigilSettingsDivider()
+                        }
+                        hookIssueRow(source: entry.source, issue: entry.issue)
                     }
-                    hookIssueRow(source: entry.source, issue: entry.issue)
                 }
             }
         }
@@ -3652,6 +3693,12 @@ struct RulesAndAuditView: View {
                         .layoutPriority(1)
                     }
 
+                    if !isBroken && isConfirmingThisRow {
+                        Text("确认后将仅移除此 Hook 条目，原配置会自动备份至 ~/.agentpulse/backups")
+                            .font(VigilSettingsTypography.caption)
+                            .foregroundStyle(VigilSettingsTheme.metaText)
+                    }
+
                     Rectangle()
                         .fill(VigilSettingsTheme.rowDivider)
                         .frame(height: 1)
@@ -3793,7 +3840,7 @@ struct RulesAndAuditView: View {
         return VigilSettingsSection("Hook 接入", isFirst: isFirst) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .center, spacing: 10) {
-                    Text("标注已开启的宿主会在后台同步状态或弹窗；点击任意宿主前往「Agent 接入」手办页调整。")
+                    Text("标注已开启的工具会在后台同步状态或转发确认；点击任意工具前往「AI 工具接入」页开启或卸载 Hook。")
                         .font(VigilSettingsTypography.body)
                         .foregroundStyle(VigilSettingsTheme.rowDescription)
                         .fixedSize(horizontal: false, vertical: true)
@@ -3812,8 +3859,8 @@ struct RulesAndAuditView: View {
                             )
 
                         VigilGhostLinkButton(
-                            title: "前往手办页",
-                            icon: "arrow.up.right"
+                            title: "前往「AI 工具接入」",
+                            icon: "arrow.up.forward"
                         ) {
                             navigation?.focusAgentSource(nil)
                         }
@@ -3822,7 +3869,7 @@ struct RulesAndAuditView: View {
                 }
 
                 LazyVGrid(
-                    columns: [GridItem(.adaptive(minimum: 132, maximum: 185), spacing: 8)],
+                    columns: [GridItem(.adaptive(minimum: 140, maximum: 195), spacing: 8)],
                     alignment: .leading,
                     spacing: 8
                 ) {
@@ -4531,26 +4578,26 @@ struct RulesAndAuditView: View {
     private static func hookOverviewTooltip(for source: AgentSourceStatus) -> String {
         let base: String = switch source.id {
         case ManagedAgentSourceId.claudeCode.rawValue:
-            "Claude Code：接管原生命令确认与 AskUserQuestion 问答 · 点击前往手办页"
+            "Claude Code：接管原生命令确认与 AskUserQuestion 问答 · 点击前往「AI 工具接入」页开启或卸载 Hook"
         case ManagedAgentSourceId.codex.rawValue:
-            "Codex（CLI 与桌面端）：通过 hooks.json 接管原生命令确认与问答 · 点击前往手办页"
+            "Codex（CLI 与桌面端）：通过 hooks.json 接管原生命令确认与问答 · 点击前往「AI 工具接入」页开启或卸载 Hook"
         case ManagedAgentSourceId.workbuddy.rawValue:
-            "WorkBuddy（桌面端）：通过 settings.json 接管原生授权与问答 · 点击前往手办页"
+            "WorkBuddy（桌面端）：通过 settings.json 接管原生授权与问答 · 点击前往「AI 工具接入」页开启或卸载 Hook"
         case ManagedAgentSourceId.antigravity.rawValue:
-            "Antigravity（桌面端）：PreToolUse Hook 问答与高危拦截（配合下方辅助功能镜像）· 点击前往手办页"
+            "Antigravity（桌面端）：PreToolUse Hook 问答与高危拦截（配合下方辅助功能镜像）· 点击前往「AI 工具接入」页开启或卸载 Hook"
         case ManagedAgentSourceId.pi.rawValue:
-            "Pi：通过 Vigil 扩展转发命令授权并联动高危拦截 · 点击前往手办页"
+            "Pi：通过 Vigil 扩展转发命令授权并联动高危拦截 · 点击前往「AI 工具接入」页开启或卸载 Hook"
         case ManagedAgentSourceId.dsh.rawValue:
-            "DeepSeek Harness：通过 Claude 兼容 Hook 转发授权与问答 · 点击前往手办页"
+            "DeepSeek Harness：通过 Claude 兼容 Hook 转发授权与问答 · 点击前往「AI 工具接入」页开启或卸载 Hook"
         case ManagedAgentSourceId.copilot.rawValue:
-            "GitHub Copilot CLI：通过 hooks/vigil.json 采集遥测与红线硬拦截（无交互弹窗转发）· 点击前往手办页"
+            "GitHub Copilot CLI：通过 hooks/vigil.json 采集遥测与红线硬拦截（无交互弹窗转发）· 点击前往「AI 工具接入」页开启或卸载 Hook"
         default:
-            "\(AgentBrand.displayName(for: source.id))：Hook 接入配置 · 点击前往手办页"
+            "\(AgentBrand.displayName(for: source.id))：Hook 接入配置 · 点击前往「AI 工具接入」页开启或卸载 Hook"
         }
 
         var notes: [String] = []
         if source.hookDrifted && !source.hookInstalled {
-            notes.append("原已开启的 Hook 似乎被外部配置移除 · 点击前往手办页恢复")
+            notes.append("原已开启的 Hook 似乎被外部配置移除 · 点击前往「AI 工具接入」页恢复")
         }
         if !source.hookIssues.isEmpty {
             notes.append("注意：检测到 \(source.hookIssues.count) 项第三方 Hook 问题（见下方健康体检）")
@@ -4865,6 +4912,14 @@ private struct HookSourcePillButton: View {
                         .foregroundStyle(VigilSettingsTheme.metaText)
                         .fixedSize(horizontal: true, vertical: false)
                 }
+
+                Image(systemName: "arrow.up.forward")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(
+                        isHovered
+                            ? VigilSettingsTheme.rowTitle
+                            : VigilSettingsTheme.metaText.opacity(0.85)
+                    )
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)

@@ -224,4 +224,25 @@ describe('TurnProjector · 运行中命令标签精简展示', () => {
       '正在运行 npm run build',
     );
   });
+
+  it('commandLabel 剥离前置 cd 路径，避免路径中的关键词或脚本后缀干扰命令识别', () => {
+    expect(projectSingleRunningTurn('cd /Users/dev/make-app && git status').currentStepLabel).toBe(
+      '正在运行 git status',
+    );
+    expect(projectSingleRunningTurn('cd "/Users/dev/my repo"; pytest -q').currentStepLabel).toBe(
+      '正在运行 pytest',
+    );
+  });
+
+  it('buildStalledCommandDiagnosis 对未识别 shell 命令使用「命令已运行」且不含「已手动中止」', () => {
+    const evalShell = evaluateCommandSlo('# only comment', '/workspace/demo');
+    const diag = buildStalledCommandDiagnosis({
+      command: '# only comment',
+      evaluation: evalShell,
+      elapsedMs: 45_000,
+    });
+    expect(diag.diagnosisHeadline).toMatch(/^命令已运行 45s/);
+    expect(diag.diagnosisHeadline).not.toContain('shell 已跑');
+    expect(diag.steeringPrompt).not.toContain('已手动中止');
+  });
 });

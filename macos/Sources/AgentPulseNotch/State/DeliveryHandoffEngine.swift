@@ -19,11 +19,25 @@ public struct GitDiffLine: Identifiable, Equatable, Sendable {
     public let id: Int
     public let kind: GitDiffLineKind
     public let text: String
+    public let oldLineNumber: Int?
+    public let newLineNumber: Int?
 
-    public init(id: Int, kind: GitDiffLineKind, text: String) {
+    public var displayLineNumber: Int? {
+        newLineNumber ?? oldLineNumber
+    }
+
+    public init(
+        id: Int,
+        kind: GitDiffLineKind,
+        text: String,
+        oldLineNumber: Int? = nil,
+        newLineNumber: Int? = nil
+    ) {
         self.id = id
         self.kind = kind
         self.text = text
+        self.oldLineNumber = oldLineNumber
+        self.newLineNumber = newLineNumber
     }
 }
 
@@ -88,6 +102,8 @@ public enum GitDiffParser {
         var isTruncated = false
         var sawBinaryMarker = false
         var inHunk = false
+        var currentOldLine: Int? = nil
+        var currentNewLine: Int? = nil
 
         for line in rawLines {
             if line.isEmpty {
@@ -96,12 +112,16 @@ public enum GitDiffParser {
 
             if line.hasPrefix("diff --git") {
                 inHunk = false
+                currentOldLine = nil
+                currentNewLine = nil
                 continue
             }
 
             if line.hasPrefix("Binary files ") {
                 sawBinaryMarker = true
                 inHunk = false
+                currentOldLine = nil
+                currentNewLine = nil
                 continue
             }
 
@@ -118,21 +138,58 @@ public enum GitDiffParser {
             }
 
             let kind: GitDiffLineKind
+            let oldLineNumber: Int?
+            let newLineNumber: Int?
             if line.hasPrefix("@@") {
                 inHunk = true
                 kind = .meta
+                if let hunkStart = parseHunkHeader(line) {
+                    currentOldLine = hunkStart.oldStart
+                    currentNewLine = hunkStart.newStart
+                } else {
+                    currentOldLine = nil
+                    currentNewLine = nil
+                }
+                oldLineNumber = nil
+                newLineNumber = nil
             } else if line.hasPrefix("+") && (inHunk || !line.hasPrefix("+++")) {
                 kind = .added
                 addedCount += 1
+                oldLineNumber = nil
+                newLineNumber = currentNewLine
+                if let current = currentNewLine {
+                    currentNewLine = current + 1
+                }
             } else if line.hasPrefix("-") && (inHunk || !line.hasPrefix("---")) {
                 kind = .removed
                 removedCount += 1
+                oldLineNumber = currentOldLine
+                newLineNumber = nil
+                if let current = currentOldLine {
+                    currentOldLine = current + 1
+                }
             } else {
                 kind = .context
+                oldLineNumber = currentOldLine
+                newLineNumber = currentNewLine
+                if let currentOld = currentOldLine {
+                    currentOldLine = currentOld + 1
+                }
+                if let currentNew = currentNewLine {
+                    currentNewLine = currentNew + 1
+                }
             }
 
             if parsedLines.count < lineLimit {
-                parsedLines.append(GitDiffLine(id: parsedLines.count, kind: kind, text: line))
+                parsedLines.append(
+                    GitDiffLine(
+                        id: parsedLines.count,
+                        kind: kind,
+                        text: line,
+                        oldLineNumber: oldLineNumber,
+                        newLineNumber: newLineNumber
+                    )
+                )
             } else {
                 isTruncated = true
             }
@@ -154,6 +211,24 @@ public enum GitDiffParser {
             isUntracked: false,
             emptyReason: emptyReason
         )
+    }
+
+    private static func parseHunkHeader(_ line: String) -> (oldStart: Int, newStart: Int)? {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"^@@\s*-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s*@@"#
+        ) else {
+            return nil
+        }
+        let range = NSRange(line.startIndex..<line.endIndex, in: line)
+        guard let match = regex.firstMatch(in: line, range: range),
+              match.numberOfRanges >= 3,
+              let oldRange = Range(match.range(at: 1), in: line),
+              let newRange = Range(match.range(at: 2), in: line),
+              let oldStart = Int(line[oldRange]),
+              let newStart = Int(line[newRange]) else {
+            return nil
+        }
+        return (oldStart, newStart)
     }
 }
 
@@ -639,7 +714,16 @@ public enum FileDiffReader {
                 GitDiffLine(id: 0, kind: .meta, text: "非 Git 仓库文件 · 只读内容预览（\(relativePath)）"),
             ]
             for (idx, content) in rawLines.prefix(lineLimit).enumerated() {
-                previewLines.append(GitDiffLine(id: idx + 1, kind: .context, text: " \(content)"))
+                let lineNumber = idx + 1
+                previewLines.append(
+                    GitDiffLine(
+                        id: lineNumber,
+                        kind: .context,
+                        text: " \(content)",
+                        oldLineNumber: lineNumber,
+                        newLineNumber: lineNumber
+                    )
+                )
             }
             return FileDiffPreview(
                 relativePath: relativePath,
@@ -653,7 +737,13 @@ public enum FileDiffReader {
         }
 
         let visibleLines = rawLines.prefix(lineLimit).enumerated().map { idx, content in
-            GitDiffLine(id: idx, kind: .added, text: "+\(content)")
+            GitDiffLine(
+                id: idx,
+                kind: .added,
+                text: "+\(content)",
+                oldLineNumber: nil,
+                newLineNumber: idx + 1
+            )
         }
 
         return FileDiffPreview(
@@ -1571,6 +1661,65 @@ public enum CrossAgentHandoffBuilder {
     }
 }
 
+// MARK: - SilentRiskFixPromptBuilder
+
+public enum SilentRiskFixPromptBuilder {
+    private static let maxListedFindings = 8
+
+    public static func build(
+        findings: [SilentRiskFinding],
+        waveTitle: String? = nil
+    ) -> String? {
+        guard !findings.isEmpty else { return nil }
+
+        let trimmedTitle = waveTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let titleSuffix = (trimmedTitle?.isEmpty == false) ? "（\(trimmedTitle!)）" : ""
+        let substantive = findings.filter { !$0.isUnverifiedOnlyCode }
+
+        if substantive.isEmpty {
+            var seenPaths: Set<String> = []
+            var unverifiedPaths: [String] = []
+            for finding in findings {
+                let path = finding.filePath.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !path.isEmpty, !seenPaths.contains(path) else { continue }
+                seenPaths.insert(path)
+                unverifiedPaths.append(path)
+            }
+            guard !unverifiedPaths.isEmpty else { return nil }
+
+            var lines: [String] = ["以下改动文件尚无编译或测试验证背书\(titleSuffix)，请补跑相关测试并确认通过："]
+            for (idx, path) in unverifiedPaths.prefix(maxListedFindings).enumerated() {
+                lines.append("\(idx + 1). \(path)")
+            }
+            if unverifiedPaths.count > maxListedFindings {
+                lines.append("（另有 \(unverifiedPaths.count - maxListedFindings) 个待验证文件一并核验）")
+            }
+            lines.append("验证通过后再交付。")
+            return lines.joined(separator: "\n")
+        }
+
+        var lines: [String] = ["请修复以下静默风险\(titleSuffix)："]
+        for (idx, finding) in substantive.prefix(maxListedFindings).enumerated() {
+            let path = finding.filePath.trimmingCharacters(in: .whitespacesAndNewlines)
+            let location: String = {
+                if let line = finding.line, line > 0 {
+                    return path.isEmpty ? "L\(line)" : "\(path):L\(line)"
+                }
+                return path.isEmpty ? "未知文件" : path
+            }()
+            let label = finding.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            let detail = finding.detail.trimmingCharacters(in: .whitespacesAndNewlines)
+            let labelPart = label.isEmpty ? "" : "【\(label)】"
+            lines.append("\(idx + 1). \(location) \(labelPart)\(detail)")
+        }
+        if substantive.count > maxListedFindings {
+            lines.append("（另有 \(substantive.count - maxListedFindings) 处风险请一并排查）")
+        }
+        lines.append("修复后请重新运行相关编译与测试验证。")
+        return lines.joined(separator: "\n")
+    }
+}
+
 // MARK: - FileEditorLauncher
 
 @MainActor
@@ -1581,6 +1730,37 @@ public enum FileEditorLauncher {
         "/Applications/Sublime Text.app",
         "/System/Applications/TextEdit.app",
     ]
+    private static let xedCLIPath = "/usr/bin/xed"
+    private static let sublimeCLIPath = "/Applications/Sublime Text.app/Contents/SharedSupport/bin/subl"
+
+    public static func editorLineDeepLinkURL(editorName: String, fileURL: URL, line: Int) -> URL? {
+        guard line > 0, fileURL.isFileURL else { return nil }
+        let normalizedName = editorName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let scheme: String
+        switch normalizedName {
+        case "visual studio code", "vs code", "code":
+            scheme = "vscode"
+        case "cursor":
+            scheme = "cursor"
+        case "antigravity":
+            scheme = "antigravity"
+        case "windsurf":
+            scheme = "windsurf"
+        case "zed":
+            scheme = "zed"
+        default:
+            return nil
+        }
+
+        let rawPath = fileURL.path
+        guard !rawPath.isEmpty,
+              let encodedPath = rawPath.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else {
+            return nil
+        }
+        return URL(string: "\(scheme)://file\(encodedPath):\(line)")
+    }
 
     /// 优先尊重 macOS LaunchServices 为该文件类型绑定的系统默认打开方式
     ///（如 `.java` → IntelliJ IDEA、`.swift` → Xcode、`.ts` → Sublime Text / VS Code 等）；
@@ -1602,14 +1782,32 @@ public enum FileEditorLauncher {
     @discardableResult
     public static func openFile(
         _ fileURL: URL,
-        preferredAgentType _: String? = nil
+        preferredAgentType _: String? = nil,
+        line: Int? = nil
     ) -> String? {
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
 
         if let defaultAppURL = resolvePreferredEditorURL(for: fileURL) {
+            let name = displayName(for: defaultAppURL)
+            if let line, line > 0 {
+                if let deepLinkURL = editorLineDeepLinkURL(editorName: name, fileURL: fileURL, line: line),
+                   NSWorkspace.shared.open(deepLinkURL) {
+                    return name
+                }
+                if name.lowercased() == "xcode",
+                   FileManager.default.isExecutableFile(atPath: xedCLIPath) {
+                    launchCLIAsync(executablePath: xedCLIPath, arguments: ["--line", "\(line)", fileURL.path])
+                    return "Xcode"
+                }
+                if name.lowercased().contains("sublime"),
+                   FileManager.default.isExecutableFile(atPath: sublimeCLIPath) {
+                    launchCLIAsync(executablePath: sublimeCLIPath, arguments: ["\(fileURL.path):\(line)"])
+                    return name
+                }
+            }
             NSWorkspace.shared.open([fileURL], withApplicationAt: defaultAppURL, configuration: config)
-            return displayName(for: defaultAppURL)
+            return name
         }
 
         if NSWorkspace.shared.open(fileURL) {
@@ -1618,6 +1816,17 @@ public enum FileEditorLauncher {
 
         NSWorkspace.shared.activateFileViewerSelecting([fileURL])
         return "Finder"
+    }
+
+    private static func launchCLIAsync(executablePath: String, arguments: [String]) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: executablePath)
+            process.arguments = arguments
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            try? process.run()
+        }
     }
 
     private static func displayName(for editorURL: URL) -> String {

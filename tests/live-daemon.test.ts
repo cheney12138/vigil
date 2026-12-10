@@ -612,7 +612,7 @@ describe('LiveDaemon · Beacon 实时状态流转', () => {
     let snapshot = daemon.getSnapshots()[0]!;
     expect(snapshot.liveState).toBe('executing_tool');
     expect(snapshot.activeTool).toMatchObject({ toolName: 'bash', callId: 'call-1' });
-    expect(snapshot.headline).toBe('正在 bash · npm test -- --watch=false');
+    expect(snapshot.headline).toBe('正在执行终端命令 · npm test -- --watch=false');
 
     daemon.handleBeacon(beacon({ kind: 'tool_end', toolName: 'bash', ts: TS + 3_000 }));
     snapshot = daemon.getSnapshots()[0]!;
@@ -667,7 +667,7 @@ describe('LiveDaemon · Beacon 实时状态流转', () => {
 
     const snapshot = daemon.getSnapshots()[0]!;
     expect(snapshot.activeTool?.detail).toBe(longMvnCmd);
-    expect(snapshot.headline).toBe(`正在 bash · ${longMvnCmd.slice(0, 60)}`);
+    expect(snapshot.headline).toBe(`正在执行终端命令 · ${longMvnCmd.slice(0, 60)}`);
   });
 
   it('旧版 160 字符 beacon 切丢 && mvn compile 时，SLO 优先使用 pendingToolCalls 里的完整 fact.command', async () => {
@@ -1221,7 +1221,11 @@ describe('LiveDaemon · 端口接线', () => {
 
     ipc.handlers!.onBeacon(beacon({ kind: 'tool_start', toolName: 'edit', targetPath: 'src/auth.ts' }));
     expect(ipc.handlers!.getSnapshot()).toHaveLength(1);
-    expect(ipc.handlers!.getSnapshot()[0]!.headline).toBe('正在 edit · src/auth.ts');
+    expect(ipc.handlers!.getSnapshot()[0]!.headline).toBe('正在修改文件 · src/auth.ts');
+
+    ipc.handlers!.onBeacon(beacon({ kind: 'tool_start', toolName: 'mcp_agy-fast_fast_run_checks' }));
+    expect(ipc.handlers!.getSnapshot()[0]!.headline).toBe('正在执行校验命令');
+    expect(ipc.handlers!.getSnapshot()[0]!.headline).not.toContain('mcp_agy-fast_fast_run_checks');
 
     ingestion.emit(batch([META_FACT]));
     expect(daemon.getSnapshots()).toHaveLength(1);

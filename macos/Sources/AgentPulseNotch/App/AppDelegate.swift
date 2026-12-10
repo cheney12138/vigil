@@ -242,7 +242,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // 2) 高频灵动岛操作
         let clearItem = NSMenuItem(
-            title: "清理已完成项目",
+            title: "清空已结束任务",
             action: #selector(clearCompletedWorkspacesAction(_:)),
             keyEquivalent: ""
         )
@@ -254,7 +254,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // 3) 核心功能直达
         let costAuditItem = NSMenuItem(
-            title: "耗能透视…",
+            title: "Token 用量与费用…",
             action: #selector(openCostAuditAction(_:)),
             keyEquivalent: ""
         )
@@ -263,7 +263,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(costAuditItem)
 
         let sourcesItem = NSMenuItem(
-            title: "Agent 接入…",
+            title: "AI 工具接入…",
             action: #selector(openDataSourcesAction(_:)),
             keyEquivalent: ""
         )
@@ -300,7 +300,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         maintenanceMenu.autoenablesItems = false
 
         let daemonItem = NSMenuItem(
-            title: "一键启动守护进程",
+            title: "启动后台监听服务",
             action: #selector(daemonLifecycleAction(_:)),
             keyEquivalent: ""
         )
@@ -310,7 +310,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         maintenanceMenu.addItem(.separator())
 
         let refreshItem = NSMenuItem(
-            title: "刷新实时快照",
+            title: "立即刷新状态",
             action: #selector(refreshAction(_:)),
             keyEquivalent: ""
         )
@@ -348,7 +348,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         maintenanceMenu.addItem(.separator())
 
         let retryItem = NSMenuItem(
-            title: "网络中断自动重试",
+            title: "AI 断网报错时自动重试",
             action: #selector(toggleAutoRetryAction(_:)),
             keyEquivalent: ""
         )
@@ -357,7 +357,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         maintenanceMenu.addItem(retryItem)
 
         let openLogsItem = NSMenuItem(
-            title: "打开黑匣子日志目录…",
+            title: "打开运行日志文件夹…",
             action: #selector(openLogsDirectoryAction(_:)),
             keyEquivalent: ""
         )
@@ -500,13 +500,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let completedCount = store.workspaces.filter { !$0.isBusy }.count
         clearCompletedItem?.isEnabled = completedCount > 0
         clearCompletedItem?.title = completedCount > 0
-            ? "清理已完成项目（\(completedCount)）"
-            : "暂无可清理项目"
+            ? "清空已结束任务（\(completedCount)）"
+            : "暂无已结束任务"
 
         autoRetryItem?.state = store.autoRetryEnabled ? .on : .off
 
         if let daemonActionItem {
-            daemonActionItem.title = store.isConnected ? "重启守护进程" : "一键启动守护进程"
+            daemonActionItem.title = store.isConnected ? "重启后台监听服务" : "启动后台监听服务"
             daemonActionItem.image = Self.makeMenuSymbol(
                 store.isConnected ? "arrow.triangle.2.circlepath" : "play.circle"
             )
@@ -626,13 +626,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.messageText = "确认退出 Vigil？"
         switch (activeCount > 0, pendingCount > 0) {
         case (true, true):
-            alert.informativeText = "当前仍有 \(activeCount) 个活跃运行中任务和 \(pendingCount) 条待审批请求，退出后将停止实时监护与快捷审批。"
+            alert.informativeText = "当前仍有 \(activeCount) 个活跃运行中任务和 \(pendingCount) 条待审批请求。\n\n退出不会中断正在终端里运行的 AI 任务，仅停止实时审批拦截与完成提醒。"
         case (true, false):
-            alert.informativeText = "当前仍有 \(activeCount) 个活跃运行中任务正在执行，退出后将停止实时监护。"
+            alert.informativeText = "当前仍有 \(activeCount) 个活跃运行中任务正在执行。\n\n退出不会中断正在终端里运行的 AI 任务，仅停止实时审批拦截与完成提醒。"
         case (false, true):
-            alert.informativeText = "当前仍有 \(pendingCount) 条待审批请求尚未处理，退出后将无法通过灵动岛快速响应。"
+            alert.informativeText = "当前仍有 \(pendingCount) 条待审批请求尚未处理。\n\n退出不会中断正在终端里运行的 AI 任务，仅停止实时审批拦截与完成提醒。"
         case (false, false):
-            alert.informativeText = ""
+            alert.informativeText = "退出不会中断正在终端里运行的 AI 任务，仅停止实时审批拦截与完成提醒。"
         }
 
         let cancelButton = alert.addButton(withTitle: "取消")

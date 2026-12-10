@@ -313,12 +313,13 @@ struct CompletionPeekBarView: View {
                         )
                     } else {
                         compactPeekButton(
-                            title: peek.hasCodeChanges ? "看改动" : "查看",
+                            title: "展开查看",
                             foreground: PulsePalette.primaryText.opacity(0.92),
                             fill: Color.white.opacity(0.08),
                             stroke: Color.white.opacity(0.14),
                             action: onTap
                         )
+                        .help("展开灵动岛查看本次任务结果与代码改动")
                         if canJumpToHost {
                             compactPeekButton(
                                 title: "去窗口",

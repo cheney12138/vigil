@@ -648,7 +648,7 @@ public final class PulseStore {
         self.focusMineOnly = Self.readBool(
             from: userDefaults,
             forKey: Self.focusMineOnlyDefaultsKey,
-            defaultValue: false
+            defaultValue: true
         )
         let savedClaimed = userDefaults.stringArray(forKey: Self.claimedWorkspaceKeysDefaultsKey) ?? []
         self.claimedWorkspaceKeys = Set(
@@ -1517,6 +1517,83 @@ public final class PulseStore {
         Self.claimKeys(for: workspace).contains { claimedWorkspaceKeys.contains($0) }
     }
 
+    /// 提取某个 Multica 子单节点可用于持久化认领匹配的唯一标识列表（去重、去空白、保持顺序）。
+    public static func claimKeys(for node: MulticaIssueNode) -> [String] {
+        let candidates: [String] = [node.id, node.identifier]
+        var seen = Set<String>()
+        var result: [String] = []
+        for raw in candidates {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if seen.insert(trimmed).inserted {
+                result.append(trimmed)
+            }
+        }
+        return result
+    }
+
+    /// 该 Multica 子单节点是否已被用户手动认领。
+    public func isIssueNodeClaimed(_ node: MulticaIssueNode) -> Bool {
+        Self.claimKeys(for: node).contains { claimedWorkspaceKeys.contains($0) }
+    }
+
+    /// 在「只看我的」模式下，判断单个执行波次是否应当展示。
+    public func isWaveFocused(_ wave: WorkWave) -> Bool {
+        guard wave.isHeadlessOrchestrated, let issue = wave.multicaIssue else {
+            return true
+        }
+        if issue.ownership == .mine {
+            return true
+        }
+        let candidateKeys = [
+            issue.issueId,
+            issue.identifier ?? "",
+            issue.rootIssueId ?? "",
+            issue.rootIdentifier ?? "",
+        ]
+        for raw in candidateKeys {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, claimedWorkspaceKeys.contains(trimmed) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 在「只看我的」模式下，判断某个 Multica 子单节点是否应当展示。
+    public func isIssueNodeFocused(_ node: MulticaIssueNode, in waves: [WorkWave]) -> Bool {
+        if node.ownership == .mine {
+            return true
+        }
+        if isIssueNodeClaimed(node) {
+            return true
+        }
+        if node.ownership == nil {
+            let nodeId = node.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            let nodeIdentifier = node.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasMineWave = waves.contains { wave in
+                guard let issue = wave.multicaIssue, issue.ownership == .mine else {
+                    return false
+                }
+                let ctxId = issue.issueId.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !nodeId.isEmpty, !ctxId.isEmpty, ctxId == nodeId {
+                    return true
+                }
+                let ctxIdentifier = (issue.identifier ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !nodeIdentifier.isEmpty,
+                   !ctxIdentifier.isEmpty,
+                   ctxIdentifier.caseInsensitiveCompare(nodeIdentifier) == .orderedSame {
+                    return true
+                }
+                return false
+            }
+            if hasMineWave {
+                return true
+            }
+        }
+        return false
+    }
+
     /// 在「只看我的」模式下，判断该工作区是否应当展示。
     public func isWorkspaceFocused(_ workspace: WorkspaceSummary) -> Bool {
         if !workspace.isMulticaWorkspace {
@@ -1613,6 +1690,23 @@ public final class PulseStore {
                 .first(where: { !$0.isEmpty }) {
                 claimedWorkspaceKeys.insert(issueKey)
             }
+            persistClaimedWorkspaceKeys()
+            syncFocusFilterToDaemon()
+            showToast("已认领，在「只看我的」中会持续显示")
+        }
+    }
+
+    /// 手动认领或取消认领一个 Multica 子单节点。
+    public func toggleClaimIssueNode(_ node: MulticaIssueNode) {
+        let keys = Self.claimKeys(for: node)
+        guard !keys.isEmpty else { return }
+        if isIssueNodeClaimed(node) {
+            claimedWorkspaceKeys.subtract(keys)
+            persistClaimedWorkspaceKeys()
+            syncFocusFilterToDaemon()
+            showToast("已取消认领")
+        } else {
+            claimedWorkspaceKeys.formUnion(keys)
             persistClaimedWorkspaceKeys()
             syncFocusFilterToDaemon()
             showToast("已认领，在「只看我的」中会持续显示")

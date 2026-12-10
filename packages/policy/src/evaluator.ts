@@ -569,6 +569,7 @@ export function evaluateCodeRules(
       if (matchAnyGlob(relPath, rule.exclude)) continue;
 
       const fileName = basenameOf(relPath);
+      const reasonText = rule.reason.trim();
       if (rule.protectPath === true) {
         violations.push({
           ruleId: rule.id,
@@ -578,7 +579,7 @@ export function evaluateCodeRules(
           reason: `${rule.reason}（${fileName}）`,
           fixPrompt:
             rule.fixHint ??
-            `文件 ${relPath} 命中受保护路径红线「${rule.id}」（${rule.reason}），请确认是否误改，如非必要请还原该文件改动。`,
+            `文件 ${relPath} 命中受保护路径规则${reasonText.length > 0 ? `（${reasonText}）` : ''}，请确认是否误改，如非必要请还原该文件改动。`,
           ...(rule.assetId === undefined ? {} : { assetId: rule.assetId }),
         });
         continue;
@@ -607,7 +608,7 @@ export function evaluateCodeRules(
             reason: `${rule.reason}（${fileName}:${lineNo}）`,
             fixPrompt:
               rule.fixHint ??
-              `文件 ${relPath}:${lineNo} 触发仓库红线「${rule.id}」（${rule.reason}），命中代码：\`${snippet}\`。请按规范重构该处并重新校验。`,
+              `文件 ${relPath}:${lineNo} 触发仓库安全规则${reasonText.length > 0 ? `（${reasonText}）` : ''}，命中代码：\`${snippet}\`。请按规范重构该处并重新校验。`,
             ...(rule.assetId === undefined ? {} : { assetId: rule.assetId }),
           });
           // Report at most 1 hit per (rule, file) to avoid flooding the card

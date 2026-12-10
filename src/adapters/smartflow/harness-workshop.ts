@@ -1397,6 +1397,7 @@ export class HarnessWorkshopService {
           abComplianceRate: pbEv.complianceRate,
           ...(beforeRate !== undefined ? { abBeforeComplianceRate: beforeRate } : {}),
           ...(pbEv.netBenefitScore !== null ? { abNetBenefitScore: pbEv.netBenefitScore } : {}),
+          ...(pbEv.evidenceSummary !== undefined ? { abEvidenceSummary: pbEv.evidenceSummary } : {}),
           abRecommendation: pbEv.recommendation,
         };
       }

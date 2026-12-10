@@ -52,6 +52,7 @@ struct CostAuditView: View {
     @State private var sortMode: CostAuditSortMode = .wasteFirst
     @State private var activeInsightFilter: ActiveInsightFilter? = nil
     @State private var expandedTaskIds: Set<String> = []
+    @State private var expandedDevDetailsTaskIds: Set<String> = []
 
     private static let dayOptions: [Int] = [7, 14, 30]
 
@@ -168,8 +169,8 @@ struct CostAuditView: View {
         VStack(alignment: .leading, spacing: 0) {
             if showPageHeader {
                 SettingsPageHeader(
-                    title: "耗能透视",
-                    subtitle: "跨 Agent 真实未缓存 Token 消耗、缓存失效与空转浪费透视，0-Token 本地计算。"
+                    title: "用量与费用",
+                    subtitle: "跨 Agent 新消耗 Token、缓存复用省下与可省浪费透视，0-Token 本地计算。"
                 )
             }
             VStack(alignment: .leading, spacing: 0) {
@@ -290,51 +291,71 @@ struct CostAuditView: View {
 
     // MARK: - 分组 2：全景四口径核心条
 
+    private var primaryWasteCauseLabel: String? {
+        var burnByTitle: [String: Int] = [:]
+        for task in agentFilteredTasks {
+            for finding in task.findings {
+                let label = shortFindingLabel(for: finding)
+                burnByTitle[label, default: 0] += max(0, finding.wastedBurnTokens)
+            }
+        }
+        if let best = burnByTitle.max(by: { lhs, rhs in
+            if lhs.value != rhs.value { return lhs.value < rhs.value }
+            return lhs.key > rhs.key
+        }) {
+            return best.key
+        }
+        if let topInsight = snapshot?.behaviorInsights.first?.title, !topInsight.isEmpty {
+            return topInsight
+        }
+        return nil
+    }
+
     private var panoramaSection: some View {
         let metrics = panoramaMetrics
         let totalBurn = metrics.burnInput + metrics.burnOutput
         let wastePct = Int((metrics.wasteRatio * 100).rounded())
         let agentRows = snapshot?.byAgent ?? []
 
-        return VigilSettingsSection("消耗全景") {
+        return VigilSettingsSection("用量与费用全景") {
             VStack(spacing: 0) {
                 HStack(alignment: .top, spacing: 0) {
                     metricColumn(
-                        title: "未缓存消耗",
+                        title: "新消耗 Token",
                         value: formatTokens(totalBurn),
                         valueTint: VigilSettingsTheme.rowTitle,
                         badge: nil,
-                        subtitle: "输入 \(formatTokens(metrics.burnInput)) · 输出 \(formatTokens(metrics.burnOutput))"
+                        subtitle: newBurnSubtitle(burnInput: metrics.burnInput, burnOutput: metrics.burnOutput, costUsd: metrics.costUsd)
                     )
 
                     verticalDivider
 
                     metricColumn(
-                        title: "缓存命中读",
+                        title: "缓存复用省下",
                         value: formatTokens(metrics.cacheRead),
-                        valueTint: VigilSettingsTheme.rowTitle,
+                        valueTint: metrics.cacheRead > 0 ? PulsePalette.emerald : VigilSettingsTheme.rowTitle,
                         badge: nil,
-                        subtitle: cacheSubtitle(cacheWrite: metrics.cacheWrite, costUsd: metrics.costUsd)
+                        subtitle: "缓存写入 \(formatTokens(metrics.cacheWrite)) · 命中复用免重算"
                     )
 
                     verticalDivider
 
                     metricColumn(
-                        title: "未缓存可省估算",
+                        title: "可省浪费估算",
                         value: formatTokens(metrics.wastedBurn),
                         valueTint: metrics.wastedBurn > 0 ? PulsePalette.amber : PulsePalette.emerald,
                         badge: metrics.wastedBurn > 0 ? ("\(wastePct)%", PulsePalette.amber) : nil,
-                        subtitle: "仅统计未缓存 · \(metrics.affectedTaskCount) 个任务"
+                        subtitle: wasteSubtitle(affectedTaskCount: metrics.affectedTaskCount, primaryCause: primaryWasteCauseLabel)
                     )
 
                     verticalDivider
 
                     metricColumn(
-                        title: "子代理消耗",
-                        value: "\(metrics.subagentCallCount) 次派发",
+                        title: "子任务派发",
+                        value: "\(metrics.subagentCallCount) 次",
                         valueTint: VigilSettingsTheme.rowTitle,
                         badge: nil,
-                        subtitle: "未缓存消耗 \(formatTokens(metrics.subagentBurnTokens))"
+                        subtitle: "子任务新消耗 \(formatTokens(metrics.subagentBurnTokens))"
                     )
                 }
                 .padding(.vertical, 14)
@@ -387,19 +408,26 @@ struct CostAuditView: View {
                 .font(VigilSettingsTypography.caption)
                 .monospacedDigit()
                 .foregroundStyle(VigilSettingsTheme.metaText)
-                .lineLimit(1)
-                .minimumScaleFactor(0.82)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 14)
     }
 
-    private func cacheSubtitle(cacheWrite: Int, costUsd: Double?) -> String {
-        let base = "写入 \(formatTokens(cacheWrite))"
+    private func newBurnSubtitle(burnInput: Int, burnOutput: Int, costUsd: Double?) -> String {
+        let ioText = "输入 \(formatTokens(burnInput)) / 输出 \(formatTokens(burnOutput))"
         if let costUsd, costUsd > 0 {
-            return "\(base) · 约 $\(String(format: "%.2f", costUsd))"
+            return "约 $\(String(format: "%.2f", costUsd)) · \(ioText)"
         }
-        return base
+        return ioText
+    }
+
+    private func wasteSubtitle(affectedTaskCount: Int, primaryCause: String?) -> String {
+        if let primaryCause, !primaryCause.isEmpty {
+            return "覆盖 \(affectedTaskCount) 个任务 · 主因：\(primaryCause)"
+        }
+        return "覆盖 \(affectedTaskCount) 个任务 · 暂无显著浪费"
     }
 
     private func agentProportionStrip(rows: [CostAuditAgentRow]) -> some View {
@@ -867,7 +895,7 @@ struct CostAuditView: View {
 
                     // 次行：纯单行指标条 + 至多 2 个内联病灶短标签（保证多数行维持整齐双行高度）
                     HStack(alignment: .center, spacing: 6) {
-                        Text("未缓存 \(formatTokens(totalBurn))")
+                        Text("新消耗 \(formatTokens(totalBurn))")
                             .font(VigilSettingsTypography.codeMedium)
                             .monospacedDigit()
                             .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
@@ -884,7 +912,7 @@ struct CostAuditView: View {
                         Text("·")
                             .foregroundStyle(Color.white.opacity(0.25))
 
-                        Text("缓存读 \(formatTokens(task.totalCacheRead))")
+                        Text("缓存省下 \(formatTokens(task.totalCacheRead))")
                             .font(VigilSettingsTypography.code)
                             .monospacedDigit()
                             .foregroundStyle(VigilSettingsTheme.rowDescription)
@@ -995,31 +1023,52 @@ struct CostAuditView: View {
     private func taskAnatomyDetails(_ task: TaskCostUnit) -> some View {
         let topTools = Array(task.topTools.prefix(5))
         let keyTurns = selectKeyTurns(from: task.turnTimeline)
+        let amplifiedCacheFindings = task.findings.filter { $0.amplifiedCacheTokens > 0 }
+        let hasDeveloperDetails = !topTools.isEmpty || !keyTurns.isEmpty || !amplifiedCacheFindings.isEmpty
 
         return VStack(alignment: .leading, spacing: 12) {
             Rectangle()
                 .fill(VigilSettingsTheme.rowDivider)
                 .frame(height: 1)
 
-            // 1. 病灶因果清单
+            // 1. 默认高亮展示：浪费主因与改进建议
             if !task.findings.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
-                    anatomySubheader("病灶因果清单")
+                    HStack(spacing: 6) {
+                        Image(systemName: "lightbulb.max.fill")
+                            .font(VigilSettingsTypography.captionStrong)
+                            .foregroundStyle(PulsePalette.amber)
+                        Text("浪费主因与改进建议")
+                            .font(VigilSettingsTypography.subsectionTitle)
+                            .tracking(0.3)
+                            .foregroundStyle(PulsePalette.amber)
+                    }
 
                     ForEach(task.findings) { finding in
                         findingDetailRow(finding)
                     }
                 }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                        .fill(PulsePalette.amber.opacity(0.06))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                                .stroke(PulsePalette.amber.opacity(0.18), lineWidth: 1)
+                        )
+                )
             }
 
-            // 2. 子代理调用树（仅 subagents 非空时展示）
+            // 2. 子任务调用树（仅 subagents 非空时展示）
             if !task.subagents.isEmpty {
                 if !task.findings.isEmpty {
                     lightHairline
                 }
 
                 VStack(alignment: .leading, spacing: 7) {
-                    anatomySubheader("子代理调用树（\(task.subagents.count) 次）")
+                    anatomySubheader("子任务派发明细（\(task.subagents.count) 次）")
 
                     ForEach(task.subagents) { node in
                         subagentDetailRow(node)
@@ -1027,62 +1076,100 @@ struct CostAuditView: View {
                 }
             }
 
-            // 3. 高频工具密度（前 5 项）
-            if !topTools.isEmpty {
+            // 3. 偏研发调试明细默认折叠
+            if hasDeveloperDetails {
                 if !task.findings.isEmpty || !task.subagents.isEmpty {
                     lightHairline
                 }
 
-                VStack(alignment: .leading, spacing: 6) {
-                    anatomySubheader("高频工具密度")
+                DisclosureGroup(isExpanded: devDetailsExpandedBinding(for: task.taskId)) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if !topTools.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                anatomySubheader("高频工具密度（输出 KB）")
 
-                    ForEach(topTools) { toolRow in
-                        HStack(spacing: 10) {
-                            Text(toolRow.tool)
-                                .font(VigilSettingsTypography.codeMedium)
-                                .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
-                                .frame(minWidth: 110, alignment: .leading)
-                                .lineLimit(1)
+                                ForEach(topTools) { toolRow in
+                                    HStack(spacing: 10) {
+                                        Text(toolRow.tool)
+                                            .font(VigilSettingsTypography.codeMedium)
+                                            .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
+                                            .frame(minWidth: 110, alignment: .leading)
+                                            .lineLimit(1)
 
-                            Text("\(toolRow.calls) 次")
-                                .font(VigilSettingsTypography.captionMedium)
-                                .monospacedDigit()
-                                .foregroundStyle(VigilSettingsTheme.rowDescription)
-                                .frame(width: 52, alignment: .trailing)
+                                        Text("\(toolRow.calls) 次")
+                                            .font(VigilSettingsTypography.captionMedium)
+                                            .monospacedDigit()
+                                            .foregroundStyle(VigilSettingsTheme.rowDescription)
+                                            .frame(width: 52, alignment: .trailing)
 
-                            Text("均耗 \(formatTokens(toolRow.avgBurnPerCall))")
-                                .font(VigilSettingsTypography.caption)
-                                .monospacedDigit()
-                                .foregroundStyle(VigilSettingsTheme.rowDescription)
-                                .frame(width: 88, alignment: .trailing)
+                                        Text("均耗 \(formatTokens(toolRow.avgBurnPerCall))")
+                                            .font(VigilSettingsTypography.caption)
+                                            .monospacedDigit()
+                                            .foregroundStyle(VigilSettingsTheme.rowDescription)
+                                            .frame(width: 88, alignment: .trailing)
 
-                            Text("输出 \(formatBytes(toolRow.totalResultBytes))")
-                                .font(VigilSettingsTypography.caption)
-                                .monospacedDigit()
-                                .foregroundStyle(VigilSettingsTheme.metaText)
+                                        Text("输出 \(formatBytes(toolRow.totalResultBytes))")
+                                            .font(VigilSettingsTypography.caption)
+                                            .monospacedDigit()
+                                            .foregroundStyle(VigilSettingsTheme.metaText)
 
-                            Spacer(minLength: 0)
+                                        Spacer(minLength: 0)
+                                    }
+                                }
+                            }
+                        }
+
+                        if !keyTurns.isEmpty {
+                            if !topTools.isEmpty {
+                                lightHairline
+                            }
+
+                            VStack(alignment: .leading, spacing: 6) {
+                                anatomySubheader("高耗拐点轮次")
+
+                                ForEach(keyTurns) { turn in
+                                    turnDetailRow(turn)
+                                }
+                            }
+                        }
+
+                        if !amplifiedCacheFindings.isEmpty {
+                            if !topTools.isEmpty || !keyTurns.isEmpty {
+                                lightHairline
+                            }
+
+                            VStack(alignment: .leading, spacing: 5) {
+                                anatomySubheader("缓存放大细节")
+
+                                ForEach(amplifiedCacheFindings) { finding in
+                                    HStack(spacing: 8) {
+                                        Text(finding.title)
+                                            .font(VigilSettingsTypography.captionMedium)
+                                            .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
+                                            .lineLimit(1)
+
+                                        Text("缓存放大 \(formatTokens(finding.amplifiedCacheTokens))")
+                                            .font(VigilSettingsTypography.code)
+                                            .monospacedDigit()
+                                            .foregroundStyle(VigilSettingsTheme.metaText)
+
+                                        Spacer(minLength: 0)
+                                    }
+                                }
+                            }
                         }
                     }
+                    .padding(.top, 8)
+                } label: {
+                    Text("查看开发者调用明细")
+                        .font(VigilSettingsTypography.captionStrong)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
                 }
+                .focusable(false)
+                .focusEffectDisabled()
             }
 
-            // 4. 高耗拐点轮次（最多 6 个关键轮）
-            if !keyTurns.isEmpty {
-                if !task.findings.isEmpty || !task.subagents.isEmpty || !topTools.isEmpty {
-                    lightHairline
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    anatomySubheader("高耗拐点轮次")
-
-                    ForEach(keyTurns) { turn in
-                        turnDetailRow(turn)
-                    }
-                }
-            }
-
-            if task.findings.isEmpty && task.subagents.isEmpty && topTools.isEmpty && keyTurns.isEmpty {
+            if task.findings.isEmpty && task.subagents.isEmpty && !hasDeveloperDetails {
                 Text("该任务暂无更多拆解明细。")
                     .font(VigilSettingsTypography.body)
                     .foregroundStyle(VigilSettingsTheme.rowDescription)
@@ -1091,6 +1178,19 @@ struct CostAuditView: View {
         .padding(.horizontal, 16)
         .padding(.bottom, 14)
         .background(VigilSettingsTheme.insetSurface)
+    }
+
+    private func devDetailsExpandedBinding(for taskId: String) -> Binding<Bool> {
+        Binding(
+            get: { expandedDevDetailsTaskIds.contains(taskId) },
+            set: { expanded in
+                if expanded {
+                    expandedDevDetailsTaskIds.insert(taskId)
+                } else {
+                    expandedDevDetailsTaskIds.remove(taskId)
+                }
+            }
+        )
     }
 
     private func anatomySubheader(_ title: String) -> some View {
@@ -1124,13 +1224,6 @@ struct CostAuditView: View {
                             .font(VigilSettingsTypography.captionMedium)
                             .monospacedDigit()
                             .foregroundStyle(PulsePalette.amber)
-                    }
-
-                    if finding.amplifiedCacheTokens > 0 {
-                        Text("缓存放大 \(formatTokens(finding.amplifiedCacheTokens))")
-                            .font(VigilSettingsTypography.caption)
-                            .monospacedDigit()
-                            .foregroundStyle(VigilSettingsTheme.metaText)
                     }
                 }
 

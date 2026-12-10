@@ -999,8 +999,8 @@ describe('codex hook — PreToolUse 全放行路径 runtimeHint 合并', () => {
       ?.additionalContext;
     expect(ctxText).toBeDefined();
     expect(ctxText).toContain('请只改动 domain 层');
-    expect(ctxText).toContain('[Vigil 代码红线提醒]');
-    expect(ctxText).toContain('warn-console');
+    expect(ctxText).toContain('代码规范提醒：');
+    expect(ctxText).not.toContain('warn-console');
     expect(ctxText).toContain('[Vigil 并发协同提醒] 另一个会话正在修改 demo.ts');
 
     // 其他文件写工具（如 write_file）同样接收 runtimeHint

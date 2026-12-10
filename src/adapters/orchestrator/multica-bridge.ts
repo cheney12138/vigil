@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 
 import { isHeadlessOrchestratedWorkdir } from '../../domain/headless-control.js';
+import { parseMulticaWorkdirPath } from '../../domain/multica.js';
 import type {
   OrchestratorBridgePort,
   OrchestratorCommentRequest,
@@ -8,6 +9,7 @@ import type {
 } from '../../ports/index.js';
 
 const VALID_ISSUE_ID_RE = /^(?:[0-9a-fA-F]{8}-[0-9a-fA-F-]{8,}|[A-Z][A-Z0-9]+-\d+)$/u;
+const VALID_WORKSPACE_ID_RE = /^[0-9a-zA-Z_-]{8,64}$/u;
 const MAX_COMMENT_CHARS = 4000;
 const DEFAULT_CLI_TIMEOUT_MS = 10_000;
 
@@ -175,10 +177,22 @@ export class MulticaOrchestratorBridge implements OrchestratorBridgePort {
     const content = truncateCodepoints(trimmedContent, MAX_COMMENT_CHARS);
     const trimmedCwd = request.cwd?.trim();
     const cwd = trimmedCwd !== undefined && trimmedCwd.length > 0 ? trimmedCwd : undefined;
+    const rawWorkspaceId =
+      request.workspaceId?.trim() ||
+      (cwd !== undefined ? parseMulticaWorkdirPath(cwd)?.workspaceId : undefined);
+    const workspaceId =
+      rawWorkspaceId !== undefined && VALID_WORKSPACE_ID_RE.test(rawWorkspaceId)
+        ? rawWorkspaceId
+        : undefined;
+    const cliArgs = ['issue', 'comment', 'add', issueId];
+    if (workspaceId !== undefined) {
+      cliArgs.push('--workspace-id', workspaceId);
+    }
+    cliArgs.push('--content-stdin', '--output', 'json');
 
     try {
       const result = await this.execCli(
-        ['issue', 'comment', 'add', issueId, '--content-stdin', '--output', 'json'],
+        cliArgs,
         content,
         this.timeoutMs,
         cwd,

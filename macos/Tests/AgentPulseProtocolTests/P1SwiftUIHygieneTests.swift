@@ -137,18 +137,6 @@ final class P1SwiftUIHygieneTests: XCTestCase {
                     hoverDelayPreset: .standard,
                     isPinned: false
                 )
-                NotificationAnatomySchematicBanner(
-                    completionPeekEnabled: true,
-                    completionPeekDurationPreset: .standard,
-                    autoExpandOnApproval: true,
-                    alertBannerEnabled: true,
-                    alertBannerDurationPreset: .standard
-                )
-                AutomationCircuitSchematicBanner(
-                    restorePanelAfterBackgroundApproval: true,
-                    autoRetryEnabled: true,
-                    autoRetryLimitPreset: .three
-                )
             }
             .frame(width: 680)
             .environment(\.colorScheme, .dark)

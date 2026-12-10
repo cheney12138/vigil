@@ -178,7 +178,7 @@ final class Phase7RemoteApprovalTests: XCTestCase {
                 sentAt: 1_760_000_010_000
             )
         )
-        XCTAssertEqual(multiChannelSpec.title, "已推送远程值守")
+        XCTAssertEqual(multiChannelSpec.title, "已发远程提醒")
         XCTAssertEqual(multiChannelSpec.helpText, "已推送至：钉钉值守、飞书值守")
 
         let notifyOnlySpec = InteractionPromptCard.remoteNotifiedBadgeSpec(
@@ -189,7 +189,7 @@ final class Phase7RemoteApprovalTests: XCTestCase {
                 sentAt: 1_760_000_010_000
             )
         )
-        XCTAssertEqual(notifyOnlySpec.title, "已推送远程值守")
+        XCTAssertEqual(notifyOnlySpec.title, "已发远程提醒")
         XCTAssertEqual(notifyOnlySpec.helpText, "已推送至：企业微信")
 
         let store = makeIsolatedStore()

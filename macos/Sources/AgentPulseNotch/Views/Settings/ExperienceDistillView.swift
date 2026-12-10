@@ -26,9 +26,9 @@ private enum ExperienceCapabilityFilter: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .all: return "全部"
-        case .guardrail: return "物理拦截"
-        case .skill: return "可执行脚本"
-        case .handbook: return "规范手册"
+        case .guardrail: return "执行前拦截规则"
+        case .skill: return "自动脚本工具"
+        case .handbook: return "按需参考手册"
         }
     }
 
@@ -573,7 +573,7 @@ struct ExperienceDistillView: View {
 
                 Spacer(minLength: 12)
 
-                Text("0-Token 自动初筛，按需点单卡「AI 复核」可深度评估与改写")
+                Text("0-Token 自动初筛，按需点单卡「AI 复核」（调外部模型）可深度评估与改写")
                     .font(VigilSettingsTypography.caption)
                     .foregroundStyle(VigilSettingsTheme.rowDescription)
                     .lineLimit(1)
@@ -750,7 +750,7 @@ struct ExperienceCandidateRow: View {
     private static let quickRefineChips: [String] = [
         "缩窄作用域",
         "只提醒不阻断",
-        "升维为硬门禁",
+        "转为执行前拦截",
         "降级为手册",
         "去噪提炼",
     ]
@@ -871,7 +871,7 @@ struct ExperienceCandidateRow: View {
         switch effectiveExportKind {
         case .l1Rule:
             if isManagedHandbook {
-                return ("规范手册", "book.closed", PulsePalette.emerald)
+                return ("按需参考手册", "book.closed", PulsePalette.emerald)
             }
             if activeTarget.displayTargetPath.uppercased().contains("CLAUDE.MD") {
                 return ("CLAUDE.md 规则", "doc.text", PulsePalette.emerald)
@@ -879,11 +879,11 @@ struct ExperienceCandidateRow: View {
             if activeTarget.displayTargetPath.uppercased().contains("AGENTS.MD") {
                 return ("团队仓 AGENTS.md", "doc.text", PulsePalette.emerald)
             }
-            return ("规范手册", "book.closed", PulsePalette.emerald)
+            return ("按需参考手册", "book.closed", PulsePalette.emerald)
         case .featureBrief:
             return ("需求活手册", "doc.richtext", PulsePalette.warn)
         case .l2Skill:
-            return ("可执行脚本", "terminal", PulsePalette.violet)
+            return ("自动脚本工具", "terminal", PulsePalette.violet)
         case .l3Hook:
             return l3HookExportMeta()
         }
@@ -927,12 +927,12 @@ struct ExperienceCandidateRow: View {
     private var mechanismNote: String {
         switch effectiveExportKind {
         case .l3Hook:
-            return "生效后自动在改码或执行前物理拦截，落盘至托管策略，可在「关于与卸载 → 托管与卸载」一键撤回"
+            return "生效后自动在改码或执行前拦截风险操作，落盘至托管策略，可在「关于与卸载 → 托管与卸载」一键撤回"
         case .l2Skill:
-            return "生成带 --dry-run 的本地可执行脚本并软链到各 Agent，可在「关于与卸载 → 托管与卸载」一键卸载"
+            return "生成带 --dry-run 的本地自动脚本工具并同步软链到各 AI 工具技能目录，可在「关于与卸载 → 托管与卸载」一键卸载"
         case .l1Rule:
             if isManagedHandbook {
-                return "静态参考规范，按需渐进式加载，不污染 AGENTS.md，可在「关于与卸载 → 托管与卸载」单条撤回"
+                return "按需参考手册，渐进式加载，不污染 AGENTS.md，可在「关于与卸载 → 托管与卸载」单条撤回"
             }
             if activeTarget.optionId?.hasPrefix("rulebook:") == true {
                 return "追加写入领域手册文档，按需查阅并支持 Git 版本跟踪"
@@ -1087,17 +1087,26 @@ struct ExperienceCandidateRow: View {
         return nil
     }
 
+    private var isProjectGitRepoTarget: Bool {
+        guard activeTarget.canWrite else { return false }
+        let path = activeTarget.displayTargetPath
+        return !path.contains(".vigil/") && !path.hasPrefix("~/")
+    }
+
     private var primaryCtaTitle: String {
+        if isProjectGitRepoTarget {
+            return "写入项目仓库（将改动 Git）"
+        }
         if currentOverrideDraft != nil {
             return "采纳修订版并落盘"
         }
         switch effectiveExportKind {
         case .l3Hook:
-            return "启用物理拦截"
+            return "启用执行前拦截规则"
         case .l2Skill:
-            return "生成可执行脚本"
+            return "生成自动脚本工具"
         case .l1Rule:
-            return isManagedHandbook ? "写入规范手册" : "确认沉淀"
+            return isManagedHandbook ? "写入按需参考手册" : "确认沉淀"
         case .featureBrief:
             return "确认沉淀"
         }
@@ -1456,12 +1465,17 @@ struct ExperienceCandidateRow: View {
                                 .foregroundStyle(PulsePalette.secondaryText)
                         }
                     } else {
-                        VigilGhostLinkButton(
-                            title: "重新复核",
-                            icon: "arrow.clockwise"
-                        ) {
-                            awaitingRefineResponse = false
-                            store.requestAssetAiReview(candidateId: candidate.id, force: true)
+                        HStack(spacing: 5) {
+                            VigilGhostLinkButton(
+                                title: "重新复核",
+                                icon: "arrow.clockwise"
+                            ) {
+                                awaitingRefineResponse = false
+                                store.requestAssetAiReview(candidateId: candidate.id, force: true)
+                            }
+                            .help("将请求外部大模型 API，会消耗少量 Token")
+
+                            externalModelCallBadge
                         }
                     }
                 }
@@ -1568,16 +1582,20 @@ struct ExperienceCandidateRow: View {
                 Spacer(minLength: 10)
 
                 if reviewError != nil && !isReviewInFlight {
-                    VigilActionButton(
-                        title: "重试 AI 复核",
-                        icon: "arrow.clockwise",
-                        tone: .neutral
-                    ) {
-                        awaitingRefineResponse = false
-                        store.requestAssetAiReview(candidateId: candidate.id, force: true)
+                    HStack(spacing: 6) {
+                        externalModelCallBadge
+                        VigilActionButton(
+                            title: "重试 AI 复核",
+                            icon: "arrow.clockwise",
+                            tone: .neutral
+                        ) {
+                            awaitingRefineResponse = false
+                            store.requestAssetAiReview(candidateId: candidate.id, force: true)
+                        }
+                        .help("将请求外部大模型 API，会消耗少量 Token")
+                        .disabled(isDecisionInFlight)
+                        .opacity(isDecisionInFlight ? 0.6 : 1.0)
                     }
-                    .disabled(isDecisionInFlight)
-                    .opacity(isDecisionInFlight ? 0.6 : 1.0)
                 }
             }
             .padding(.horizontal, 12)
@@ -1658,33 +1676,48 @@ struct ExperienceCandidateRow: View {
         }
     }
 
+    private var externalModelCallBadge: some View {
+        VigilSoftTag(
+            title: "调外部模型",
+            tint: PulsePalette.amber,
+            fillOpacity: 0.12,
+            icon: "sparkles"
+        )
+        .help("将请求外部大模型 API，会消耗少量 Token")
+    }
+
     private var refineClinicSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(Self.quickRefineChips, id: \.self) { chip in
-                        Button {
-                            triggerRefine(instruction: chip)
-                        } label: {
-                            Text(chip)
-                                .font(VigilSettingsTypography.captionMedium)
-                                .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 4)
-                                .background(
-                                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                                        .fill(Color.white.opacity(0.07))
-                                )
-                                .contentShape(RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous))
+            HStack(spacing: 6) {
+                externalModelCallBadge
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(Self.quickRefineChips, id: \.self) { chip in
+                            Button {
+                                triggerRefine(instruction: chip)
+                            } label: {
+                                Text(chip)
+                                    .font(VigilSettingsTypography.captionMedium)
+                                    .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                            .fill(Color.white.opacity(0.07))
+                                    )
+                                    .contentShape(RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .focusable(false)
+                            .focusEffectDisabled()
+                            .help("将请求外部大模型 API，会消耗少量 Token")
+                            .disabled(isReviewInFlight || isDecisionInFlight)
+                            .opacity((isReviewInFlight || isDecisionInFlight) ? 0.55 : 1.0)
                         }
-                        .buttonStyle(.plain)
-                        .focusable(false)
-                        .focusEffectDisabled()
-                        .disabled(isReviewInFlight || isDecisionInFlight)
-                        .opacity((isReviewInFlight || isDecisionInFlight) ? 0.55 : 1.0)
                     }
+                    .padding(.vertical, 1)
                 }
-                .padding(.vertical, 1)
             }
 
             HStack(spacing: 8) {
@@ -1703,23 +1736,28 @@ struct ExperienceCandidateRow: View {
                     }
                     .disabled(isReviewInFlight || isDecisionInFlight)
 
-                VigilActionButton(
-                    title: "重写",
-                    icon: "arrow.triangle.2.circlepath",
-                    tone: .neutral
-                ) {
-                    submitCustomRefine()
+                HStack(spacing: 5) {
+                    VigilActionButton(
+                        title: "重写",
+                        icon: "arrow.triangle.2.circlepath",
+                        tone: .neutral
+                    ) {
+                        submitCustomRefine()
+                    }
+                    .help("将请求外部大模型 API，会消耗少量 Token")
+                    .disabled(
+                        isReviewInFlight
+                            || isDecisionInFlight
+                            || customRefineText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    )
+                    .opacity(
+                        (isReviewInFlight
+                            || isDecisionInFlight
+                            || customRefineText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) ? 0.55 : 1.0
+                    )
+
+                    externalModelCallBadge
                 }
-                .disabled(
-                    isReviewInFlight
-                        || isDecisionInFlight
-                        || customRefineText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                )
-                .opacity(
-                    (isReviewInFlight
-                        || isDecisionInFlight
-                        || customRefineText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) ? 0.55 : 1.0
-                )
 
                 if undoSnapshot != nil {
                     VigilActionButton(
@@ -1774,21 +1812,21 @@ struct ExperienceCandidateRow: View {
 
     // MARK: - 块 3：写入目标 + 预览 / 路径 ③ 白话结构化轻编辑
 
-    private var targetPathBadge: (text: String, color: Color) {
+    private var targetPathBadge: (text: String, color: Color, icon: String?, fillOpacity: Double) {
         guard activeTarget.canWrite else {
-            return ("目录不在本机 · 仅可复制", PulsePalette.warn)
+            return ("目录不在本机 · 仅可复制", PulsePalette.warn, nil, 0.08)
         }
         let path = activeTarget.displayTargetPath
         if path.contains(".vigil/") {
             if path.contains(".vigil/projects/") {
-                return ("项目私密 · 不脏 Git", PulsePalette.emerald.opacity(0.90))
+                return ("项目私密 · 不脏 Git", PulsePalette.emerald.opacity(0.90), nil, 0.08)
             }
-            return ("全局托管 · 可卸载", PulsePalette.emerald.opacity(0.90))
+            return ("全局托管 · 可卸载", PulsePalette.emerald.opacity(0.90), nil, 0.08)
         }
         if path.hasPrefix("~/") {
-            return ("全局托管 · 可卸载", PulsePalette.metaText)
+            return ("全局托管 · 可卸载", PulsePalette.metaText, nil, 0.08)
         }
-        return ("写入仓库 Git", PulsePalette.metaText)
+        return ("将改动项目 Git 仓库", PulsePalette.amber, "exclamationmark.triangle.fill", 0.16)
     }
 
     private var targetAndPreviewBlock: some View {
@@ -1812,21 +1850,27 @@ struct ExperienceCandidateRow: View {
                 VigilSoftTag(
                     title: badge.text,
                     tint: badge.color,
-                    fillOpacity: 0.08
+                    fillOpacity: badge.fillOpacity,
+                    icon: badge.icon
                 )
 
                 Spacer(minLength: 8)
 
                 if review == nil && !isReviewInFlight && reviewError == nil {
-                    VigilGhostLinkButton(
-                        title: "AI 复核",
-                        icon: "wand.and.stars"
-                    ) {
-                        awaitingRefineResponse = false
-                        store.requestAssetAiReview(candidateId: candidate.id, force: false)
+                    HStack(spacing: 4) {
+                        VigilGhostLinkButton(
+                            title: "AI 复核",
+                            icon: "wand.and.stars"
+                        ) {
+                            awaitingRefineResponse = false
+                            store.requestAssetAiReview(candidateId: candidate.id, force: false)
+                        }
+                        .help("将请求外部大模型 API，会消耗少量 Token")
+                        .disabled(isDecisionInFlight)
+                        .opacity(isDecisionInFlight ? 0.55 : 1.0)
+
+                        externalModelCallBadge
                     }
-                    .disabled(isDecisionInFlight)
-                    .opacity(isDecisionInFlight ? 0.55 : 1.0)
                 }
 
                 VigilGhostLinkButton(
@@ -2392,10 +2436,10 @@ struct ExperienceCandidateRow: View {
                         )
                     }
                 } label: {
-                    Image(systemName: "chevron.down")
-                        .font(VigilSettingsTypography.captionStrong)
-                        .foregroundStyle(Color.white.opacity(0.70))
-                        .padding(.horizontal, 8)
+                    Text("忽略原因 ▾")
+                        .font(VigilSettingsTypography.captionMedium)
+                        .foregroundStyle(Color.white.opacity(0.80))
+                        .padding(.horizontal, 9)
                         .padding(.vertical, 6.5)
                         .contentShape(Rectangle())
                 }
@@ -2438,20 +2482,41 @@ struct ExperienceCandidateRow: View {
                 .disabled(isDecisionInFlight)
                 .opacity(isDecisionInFlight ? 0.65 : 1.0)
             } else if activeTarget.canWrite {
-                VigilActionButton(
-                    title: isDecisionInFlight ? "写入中…" : primaryCtaTitle,
-                    icon: isDecisionInFlight ? "hourglass" : exportMeta.icon,
-                    tone: .primary
-                ) {
-                    store.submitAssetDecision(
-                        candidateId: candidate.id,
-                        action: .promote,
-                        targetOptionId: activeTarget.optionId,
-                        overrideDraft: currentOverrideDraft
+                HStack(spacing: 8) {
+                    if isProjectGitRepoTarget {
+                        VigilSoftTag(
+                            title: "将改动 Git",
+                            tint: PulsePalette.amber,
+                            fillOpacity: 0.16,
+                            icon: "exclamationmark.triangle.fill"
+                        )
+                    } else if effectiveExportKind == .l2Skill {
+                        Text("会同步链接到 AI 工具技能目录")
+                            .font(VigilSettingsTypography.caption)
+                            .foregroundStyle(VigilSettingsTheme.rowDescription)
+                            .lineLimit(1)
+                    }
+
+                    VigilActionButton(
+                        title: isDecisionInFlight ? "写入中…" : primaryCtaTitle,
+                        icon: isDecisionInFlight ? "hourglass" : exportMeta.icon,
+                        tone: .primary
+                    ) {
+                        store.submitAssetDecision(
+                            candidateId: candidate.id,
+                            action: .promote,
+                            targetOptionId: activeTarget.optionId,
+                            overrideDraft: currentOverrideDraft
+                        )
+                    }
+                    .help(
+                        effectiveExportKind == .l2Skill
+                            ? "生成本地自动脚本工具并同步链接到各 AI 工具技能目录"
+                            : (isProjectGitRepoTarget ? "将直接修改项目仓库文件并产生 Git 变更" : "")
                     )
+                    .disabled(isDecisionInFlight)
+                    .opacity(isDecisionInFlight ? 0.65 : 1.0)
                 }
-                .disabled(isDecisionInFlight)
-                .opacity(isDecisionInFlight ? 0.65 : 1.0)
             } else {
                 Text("目录不在本机，可先复制内容")
                     .font(VigilSettingsTypography.captionMedium)

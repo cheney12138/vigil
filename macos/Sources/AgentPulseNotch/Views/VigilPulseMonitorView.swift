@@ -50,18 +50,18 @@ enum VitalPulseMode: Equatable {
     var statusLabel: String {
         switch self {
         case .disconnected:
-            return "未连接守护进程"
+            return "未连接后台服务"
         case .idle(let verified):
-            return verified ? "静息待命 · 末轮校验通过" : "静息待命"
+            return verified ? "当前无进行中任务（上轮已实测通过）" : "当前无进行中任务"
         case .thinking:
-            return "LLM 深度思考推理中"
+            return "AI 正在深度思考"
         case .executing(let workers, let watch):
-            let base = workers > 1 ? "并行执行工具中（×\(workers)）" : "正在执行工具"
-            return watch ? "\(base) · 需留意耗时" : base
+            let base = workers > 1 ? "并发执行 \(workers) 个任务" : "正在执行工具"
+            return watch ? "\(base)（耗时偏长）" : base
         case .waitingUser:
-            return "等待你确认授权或回答"
+            return "等待你的审批或确认"
         case .alert:
-            return "检测到阻塞或执行异常"
+            return "运行异常或停滞，请查看告警"
         }
     }
 }
@@ -132,7 +132,7 @@ struct WaveInlinePulseMonitorView: View {
             reduceMotion: reduceMotion,
             isPaused: isPaused || !drawerVisible
         )
-        let helpText = "生命体征 · \(mode.statusLabel)"
+        let helpText = "运行波形 · \(mode.statusLabel)"
 
         WaveInlineOscilloscopeCanvas(mode: mode, isAnimated: isAnimated)
             .equatable()
@@ -523,9 +523,9 @@ struct VigilPulseMonitorView: View {
 
     private var helpSummary: String {
         if let ws = targetWorkspace, !ws.projectName.isEmpty {
-            return "\(ws.projectName) · \(vitalMode.statusLabel)"
+            return "\(ws.projectName) 运行波形 · \(vitalMode.statusLabel)"
         }
-        return "Vigil 生命体征 · \(vitalMode.statusLabel)"
+        return "Vigil 运行波形 · \(vitalMode.statusLabel)"
     }
 
     private var borderTint: Color {

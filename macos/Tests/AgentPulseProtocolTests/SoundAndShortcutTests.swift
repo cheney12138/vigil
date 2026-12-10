@@ -463,6 +463,7 @@ final class SoundAndShortcutTests: XCTestCase {
             "health": "healthy",
             "lastActivityAt": 1759260070000,
             "headline": "m1",
+            "ownership": "mine",
             "waves": []
           }
         ]

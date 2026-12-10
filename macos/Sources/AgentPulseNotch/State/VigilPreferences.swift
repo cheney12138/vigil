@@ -309,8 +309,8 @@ public enum OnboardingGuideStep: Int, CaseIterable, Identifiable, Equatable, Sen
 
     public var title: String {
         switch self {
-        case .mascotNarrate: return "戳 3D 手办，让 AI 帮你看局势"
-        case .jumpToHost: return "点状态行 ↗，秒回原窗口"
+        case .mascotNarrate: return "点击任务卡左侧 AI 图标触发 AI 解读"
+        case .jumpToHost: return "悬停顶部耗时栏可快速切回原窗口"
         case .keyboardShortcuts: return "切去忙别的，也不漏审批"
         }
     }
@@ -320,7 +320,7 @@ public enum OnboardingGuideStep: Int, CaseIterable, Identifiable, Equatable, Sen
         case .mascotNarrate:
             return "任务跑着或跑完都能点它，立刻告诉你现在卡在哪、改完值不值得直接验收。你不点，它绝不偷偷花 Token。"
         case .jumpToHost:
-            return "悬停状态耗时末尾会亮出「回窗口」，点一下精准切回发起任务的终端 Tab 或 IDE，不用在一堆窗口里翻。"
+            return "悬停顶部耗时栏末尾会亮出「回窗口」，点一下精准切回发起任务的终端或编辑器窗口，不用在一堆窗口里翻。"
         case .keyboardShortcuts:
             return "高危命令和 Hook 审批可以直接在灵动岛点「允许 / 拒绝」；宿主原生弹窗卡住时也会自动冒头提醒。"
         }

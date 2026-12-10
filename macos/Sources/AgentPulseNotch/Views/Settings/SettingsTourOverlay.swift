@@ -169,65 +169,65 @@ enum SettingsTourStep: Int, CaseIterable, Identifiable, Equatable, Sendable {
     var title: String {
         switch self {
         case .welcomeMap: return "欢迎使用 Vigil · 功能地图"
-        case .agentSources: return "第一步：给 Agent 装上 Hook"
-        case .modelSetup: return "按需配模型，不点绝不偷跑"
+        case .agentSources: return "第一步：接入常用 AI 工具"
+        case .modelSetup: return "按需配模型，不点绝不花钱"
         case .safetyGate: return "高危命令先问你，不怕手滑"
-        case .nativeForwardAndHealth: return "原生弹窗退让 & Hook 体检"
-        case .islandPlacement: return "决定灵动岛怎么待在屏幕顶上"
-        case .experienceWorkshop: return "把踩过的坑变成团队护栏"
-        case .costAudit: return "抓出真正烧 Token 的元凶"
-        case .automationDaemon: return "防撞车、断网重试与开机自启"
-        case .permissionsAndReplay: return "最后检查辅助功能，随时可回看"
+        case .nativeForwardAndHealth: return "前台自动退让与配置体检"
+        case .islandPlacement: return "决定灵动岛停在哪块屏幕"
+        case .experienceWorkshop: return "把踩过的坑沉淀成规范"
+        case .costAudit: return "看清真实用量与花销"
+        case .automationDaemon: return "防撞车、断网重试与离桌通知"
+        case .permissionsAndReplay: return "检查辅助功能，随时可回看"
         }
     }
 
     var body: String {
         switch self {
         case .welcomeMap:
-            return "左侧把所有功能按「日常使用频率」排好了：上面管灵动岛怎么露面、高危操作怎么拦；中间看效率策略和后台守护；下面接 Agent 手办、配模型、查 Token 花销。"
+            return "左侧按日常使用频率排好了全部设置：上面管灵动岛露面和安全拦截，中间看规范沉淀与运行守护，下面接 AI 工具、配模型和查费用。"
         case .agentSources:
-            return "每张 3D 手办卡片对应一个 Coding Agent（Claude Code、Codex、Antigravity、Pi、WorkBuddy、DeepSeek Harness、Copilot）。打开监听就能在灵动岛看实时进度；装上 Hook 后，还能把审批弹窗直接转到灵动岛点「允许 / 拒绝」。"
+            return "每张卡片对应一个 AI 编程工具。打开右上角「监听」就能在灵动岛看进度；挂载 Hook 后，确认弹窗也能转到灵动岛处理。"
         case .modelSetup:
-            return "Vigil 会自动扫描本机已登录的模型渠道（包括 CC Switch 的供应商与本地代理），也支持手动填第三方或本地 API。你可以分别给「戳手办 AI 解读」和「经验 AI 复核」指定不同模型。"
+            return "Vigil 会自动发现本机已登录的模型渠道，也支持手动接入外部或本地模型，为「AI 解读」和「经验复核」分别指定模型。"
         case .safetyGate:
-            return "最推荐打开这两个内置开关：「无窗防乱推」防后台托管 Agent 偷偷 commit / push；「全宿主高危命令二次确认」会在 rm -rf、git push -f、reset --hard、sudo 执行前弹灵动岛问你。往下滚还能写全局或仓库私有规则。"
+            return "推荐开启「无窗防乱推」和「高危命令二次确认」，在强推代码或删文件前先由灵动岛弹窗问你。"
         case .nativeForwardAndHealth:
-            return "这里一览各宿主 Hook 开关，点任意胶囊直接跳回对应 3D 手办。下方的「前台退让」让你正盯着 Antigravity / Codex / WorkBuddy 窗口时 0ms 让给原生弹窗，切去别处才由灵动岛接管，绝不双弹窗打架。"
+            return "你正盯着工具窗口时，确认弹窗会直接让给原窗口显示；切去别处办公时才由灵动岛接管提醒。"
         case .islandPlacement:
-            return "外接了多块显示器时，在这里挑停靠屏幕、开启全屏自动隐藏，并决定是「鼠标扫过展开」还是「必须点击才展开」。往下滚还能微调完成微展、异常告警横幅和提示音静音时段。"
+            return "多屏办公时可以在这里挑停靠屏幕、开全屏自动隐藏，并设置鼠标扫过展开还是点击展开。"
         case .experienceWorkshop:
-            return "「效率策略」会扫描你最近的真实轨迹，用数据告诉你哪些规则真的帮你省了返工，支持一键装进 Agent 规范并随时卸载。「经验沉淀」会把你平时纠正模型的对话提炼成拦截规则、脚本或手册。"
+            return "「效率策略」会结合历史记录推荐少返工的规则；「经验沉淀」能把平时纠正 AI 的话转成可复用的规范或拦截规则。"
         case .costAudit:
-            return "这里汇总所有 Agent 的真实未缓存消耗、缓存命中率和空转浪费，帮你一眼看出是哪个项目、哪轮长对话在反复重试或缓存失效。全部基于本地历史日志计算，不额外消耗模型额度。"
+            return "这里按项目和工具汇总近期 Token 消耗、缓存命中率和空转浪费，帮你快速找出最烧额度的环节。"
         case .automationDaemon:
-            return "同时开多个 Agent 改同一个仓库时，可以按需打开「文件撞车提醒」；Antigravity 遇到网络闪断还能按指数退避静默重试。下面也能设置开机自启、检查更新和重启后台 Daemon。"
+            return "同时开多个 AI 改同一项目时可开启「文件撞车提醒」；下方还能配断网自动重试、开机自启与离桌远程通知。"
         case .permissionsAndReplay:
-            return "给 Vigil 开启「辅助功能」后，才能精准识别前台窗口、捕捉后台卡住的原生审批，以及从灵动岛一键跳回对应的终端 Tab 或 IDE 会话。"
+            return "开启「辅助功能」权限后，Vigil 才能识别前台窗口，并支持从灵动岛一键跳回原终端或编辑器。"
         }
     }
 
     var tip: String {
         switch self {
         case .welcomeMap:
-            return "Vigil 跑在你本机，核心监听、门禁和回滚全是 0-Token 本地确定性逻辑。平时不用常开这个窗口，配好一次就能安心交给顶部灵动岛。"
+            return "核心监听和拦截都在本机完成，不额外花额度；配好一次后平时交给顶部灵动岛即可。"
         case .agentSources:
-            return "如果你也在用 CC Switch 切配置，不小心覆盖掉某个宿主的配置文件也不用慌——Vigil 记住你装过的 Hook，发现丢失会自动弹出黄色横幅，点一下就能原样恢复。"
+            return "每张卡片底部都标出了实际改写的本机配置路径，不会影响原有设置，随时可一键卸载。"
         case .modelSetup:
-            return "默认是纯手动按需触发：你不主动点手办或「AI 复核」，后台一分钱 Token 都不花。不配模型也能照常使用灵动岛监控、门禁和检查点回滚。"
+            return "只有你在灵动岛点击 AI 图标或手动点复核时才会调用模型；不配模型也完全不影响监控、拦截与回滚。"
         case .safetyGate:
-            return "拒绝时顺手写一句理由（比如「先跑完单测再改」），Vigil 会把这句话直接退回给模型纠偏；Copilot CLI 受限于宿主协议，仅支持静态硬拦截规则。"
+            return "拒绝时顺手写一句理由，Vigil 会直接把这句话退回给 AI 帮它纠偏。"
         case .nativeForwardAndHealth:
-            return "装过其他插件残留了失效 Hook？同页的「第三方 Hook 健康体检」会标出精确行号和 JSON 片段，支持自动备份后一键清理，或一键复制给 Agent 帮你解读。"
+            return "如果之前装过其他插件留下失效配置，可以用下方的「健康体检」标出行号并一键清理。"
         case .islandPlacement:
-            return "怕操作菜单栏时老误触展开？把「鼠标悬停自动展开」关掉，或者把悬停延迟调长一点；有待审批请求时，即使处于全屏应用也会破例弹出来提醒你。"
+            return "担心菜单栏误触就把「鼠标悬停自动展开」关掉；遇到待确认审批时，全屏下也会破例弹出来。"
         case .experienceWorkshop:
-            return "初筛全程 0-Token 本地完成，每条规则落盘前都能用内置沙箱先测「拦不拦、放不放」，绝不私自改你的全局配置或仓库代码。"
+            return "本地初筛不消耗额度，每条规则落盘前都能先用沙箱测效果，绝不私自改动项目代码。"
         case .costAudit:
-            return "灵动岛上的「主会话上下文估算」也会单独剥离短暂子 Agent 的窗口，避免子任务冲高时误报主对话快满。"
+            return "全部统计都基于本机历史日志离线计算，不会额外消耗任何模型额度。"
         case .automationDaemon:
-            return "协作提醒默认关闭，常规对话零注入、不破坏模型缓存；只有真的发生并发改同一文件或撞上历史老坑时才会轻声提醒一句。"
+            return "提醒默认关闭，平常零打扰；离桌通知修改开关或渠道后，记得点击「保存配置」才会生效。"
         case .permissionsAndReplay:
-            return "设置页支持 ⌘[ / ⌘] 像浏览器一样前进后退。以后随时可以从侧边栏左下角「新手导览」、本页「交互引导教程」或菜单栏「维护与诊断」重新打开这套引导。"
+            return "页面支持 ⌘[ 和 ⌘] 前进后退；以后在侧边栏左下角「新手导览」或本页都能随时重开引导。"
         }
     }
 }

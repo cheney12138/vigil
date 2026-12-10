@@ -271,7 +271,7 @@ describe('reconcileWaveWithGitTruth', () => {
       gitReconciled: true,
     });
     expect(reconciled.deliveryReceipt?.followUpPrompt).toContain('bash-generated.ts');
-    expect(reconciled.handoffSummary).toContain('⚠️ 未验证交付');
+    expect(reconciled.handoffSummary).toContain('⚠️ 改动后未跑测试');
   });
 
   it('baselineWaveKey 不匹配时忽略未记录文件发现，只保留回填逻辑', () => {
@@ -340,7 +340,7 @@ describe('reconcileWaveWithGitTruth', () => {
     });
     expect(reconciled.deliveryReceipt?.followUpPrompt).toContain('NewPanel.swift');
     expect(reconciled.deliveryReceipt?.followUpPrompt).toContain('swift test / xcodebuild');
-    expect(reconciled.handoffSummary).toContain('⚠️ 未验证交付');
+    expect(reconciled.handoffSummary).toContain('⚠️ 改动后未跑测试');
   });
 
   it('原波次运行了全栈校验（verifiedStacks: ["all"]）时，Git 发现新文件仍保持 verified_pass 并更新文件数', () => {

@@ -189,7 +189,8 @@ describe('copilot hook handler & fail-open guarantees', () => {
     expect(res.stdoutJson).toMatchObject({
       permissionDecision: 'deny',
     });
-    expect(String(res.stdoutJson?.permissionDecisionReason)).toContain('forbid-force-push');
+    expect(String(res.stdoutJson?.permissionDecisionReason)).toBe('【仓库安全拦截】禁止强推主干分支');
+    expect(String(res.stdoutJson?.permissionDecisionReason)).not.toContain('forbid-force-push');
   });
 
   it('preToolUse 命中 file-mutation codeRules (create / replace / edit) 返回 permissionDecision: deny', async () => {
@@ -207,7 +208,8 @@ describe('copilot hook handler & fail-open guarantees', () => {
       },
     );
     expect(envBlock.stdoutJson).toMatchObject({ permissionDecision: 'deny' });
-    expect(String(envBlock.stdoutJson?.permissionDecisionReason)).toContain('protect-env');
+    expect(String(envBlock.stdoutJson?.permissionDecisionReason)).toContain('安全规则拦截：');
+    expect(String(envBlock.stdoutJson?.permissionDecisionReason)).not.toContain('protect-env');
 
     const patternBlock = await handleCopilotHook(
       {
@@ -223,7 +225,8 @@ describe('copilot hook handler & fail-open guarantees', () => {
       },
     );
     expect(patternBlock.stdoutJson).toMatchObject({ permissionDecision: 'deny' });
-    expect(String(patternBlock.stdoutJson?.permissionDecisionReason)).toContain('forbid-eval');
+    expect(String(patternBlock.stdoutJson?.permissionDecisionReason)).toContain('安全规则拦截：');
+    expect(String(patternBlock.stdoutJson?.permissionDecisionReason)).not.toContain('forbid-eval');
   });
 
   it('preToolUse 未命中红线（或仅命中 confirm）返回 permissionDecision: allow', async () => {

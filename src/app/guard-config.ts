@@ -26,11 +26,11 @@ export interface GuardConfigOptions {
 
 export const DANGEROUS_COMMAND_GUARD_ENV = 'VIGIL_DANGEROUS_COMMAND_GUARD';
 export const DANGEROUS_COMMAND_RULE_LABEL = '内置高危命令门禁';
-export const DANGEROUS_COMMAND_REASON = 'Vigil 高危拦截（非宿主原生弹窗）';
+export const DANGEROUS_COMMAND_REASON = '高危命令安全确认';
 
 export function formatCommandGuardReason(
   rule: {
-    readonly id: string;
+    readonly id?: string;
     readonly reason: string;
     readonly originScope?: 'global' | 'private_project' | 'repo';
   },
@@ -42,8 +42,8 @@ export function formatCommandGuardReason(
       : rule.originScope === 'private_project'
         ? '项目'
         : '仓库';
-  const actionLabel = kind === 'deny' ? '红线拦截' : '门禁';
-  return `【${scopeLabel}${actionLabel} · ${rule.id}】${rule.reason}`;
+  const actionLabel = kind === 'deny' ? '安全拦截' : '安全确认';
+  return `【${scopeLabel}${actionLabel}】${rule.reason}`;
 }
 
 const SAFE_TMPDIR_SENTINEL = '__VIGIL_SAFE_TMPDIR__';

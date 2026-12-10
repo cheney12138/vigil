@@ -874,6 +874,14 @@ public struct SilentRiskReport: Codable, Equatable, Sendable {
 
     public var hasFindings: Bool { !findings.isEmpty }
     public var hasHighRisk: Bool { highCount > 0 }
+    /// 过滤掉纯「改后未验证」提示后的实质代码/配置风险。
+    public var substantiveFindings: [SilentRiskFinding] {
+        findings.filter { !$0.isUnverifiedOnlyCode }
+    }
+    /// 是否存在高危风险或任一实质性代码/配置静默风险。
+    public var hasSubstantiveRisk: Bool {
+        hasHighRisk || !substantiveFindings.isEmpty
+    }
 
     public init(
         findings: [SilentRiskFinding] = [],
@@ -1827,6 +1835,9 @@ public struct MulticaIssueNode: Codable, Hashable, Sendable, Identifiable {
     public let parentIssueId: String?
     public let assignee: String?
     public let depth: Int
+    public let ownership: MulticaOwnership?
+    public let ownerUserId: String?
+    public let ownerName: String?
 
     public init(
         id: String,
@@ -1836,7 +1847,10 @@ public struct MulticaIssueNode: Codable, Hashable, Sendable, Identifiable {
         statusCategory: String? = nil,
         parentIssueId: String? = nil,
         assignee: String? = nil,
-        depth: Int = 0
+        depth: Int = 0,
+        ownership: MulticaOwnership? = nil,
+        ownerUserId: String? = nil,
+        ownerName: String? = nil
     ) {
         self.id = id
         self.identifier = identifier
@@ -1846,10 +1860,14 @@ public struct MulticaIssueNode: Codable, Hashable, Sendable, Identifiable {
         self.parentIssueId = parentIssueId
         self.assignee = assignee
         self.depth = depth
+        self.ownership = ownership
+        self.ownerUserId = ownerUserId
+        self.ownerName = ownerName
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, identifier, title, status, statusCategory, parentIssueId, assignee, depth
+        case ownership, ownerUserId, ownerName
     }
 
     public init(from decoder: Decoder) throws {
@@ -1862,6 +1880,9 @@ public struct MulticaIssueNode: Codable, Hashable, Sendable, Identifiable {
         parentIssueId = container.tolerant(String.self, forKey: .parentIssueId)
         assignee = container.tolerant(String.self, forKey: .assignee)
         depth = container.tolerant(Int.self, forKey: .depth) ?? 0
+        ownership = container.tolerant(MulticaOwnership.self, forKey: .ownership)
+        ownerUserId = container.tolerant(String.self, forKey: .ownerUserId)
+        ownerName = container.tolerant(String.self, forKey: .ownerName)
     }
 
     public var isCompleted: Bool {
@@ -1991,10 +2012,10 @@ public struct MulticaIssueContext: Codable, Hashable, Sendable {
 
     public var triggerLabel: String? {
         switch triggerKind?.lowercased() {
-        case "wakeup": return "唤醒"
-        case "comment": return "新评论"
-        case "ownership": return "新指派"
-        case "run": return "执行"
+        case "wakeup": return "定时唤醒"
+        case "comment": return "由新评论触发"
+        case "ownership": return "新指派任务"
+        case "run": return "自动执行"
         default: return nil
         }
     }
@@ -6198,6 +6219,7 @@ public struct HarnessPlaybookAgentState: Codable, Sendable, Equatable, Identifia
     public let abBeforeComplianceRate: Double?
     public let abComplianceRate: Double?
     public let abNetBenefitScore: Double?
+    public let abEvidenceSummary: String?
     public let abRecommendation: String?
 
     public init(
@@ -6211,6 +6233,7 @@ public struct HarnessPlaybookAgentState: Codable, Sendable, Equatable, Identifia
         abBeforeComplianceRate: Double? = nil,
         abComplianceRate: Double? = nil,
         abNetBenefitScore: Double? = nil,
+        abEvidenceSummary: String? = nil,
         abRecommendation: String? = nil,
         recommended: Bool? = nil,
         recommendReason: String? = nil
@@ -6227,13 +6250,14 @@ public struct HarnessPlaybookAgentState: Codable, Sendable, Equatable, Identifia
         self.abBeforeComplianceRate = abBeforeComplianceRate
         self.abComplianceRate = abComplianceRate
         self.abNetBenefitScore = abNetBenefitScore
+        self.abEvidenceSummary = abEvidenceSummary
         self.abRecommendation = abRecommendation
     }
 
     private enum CodingKeys: String, CodingKey {
         case sourceId, enabled, targetPath, rulePreview
         case recommended, recommendReason
-        case abStatus, abVerdict, abSampleProgress, abBeforeComplianceRate, abComplianceRate, abNetBenefitScore, abRecommendation
+        case abStatus, abVerdict, abSampleProgress, abBeforeComplianceRate, abComplianceRate, abNetBenefitScore, abEvidenceSummary, abRecommendation
     }
 
     public init(from decoder: Decoder) throws {
@@ -6250,6 +6274,7 @@ public struct HarnessPlaybookAgentState: Codable, Sendable, Equatable, Identifia
         abBeforeComplianceRate = container.tolerant(Double.self, forKey: .abBeforeComplianceRate)
         abComplianceRate = container.tolerant(Double.self, forKey: .abComplianceRate)
         abNetBenefitScore = container.tolerant(Double.self, forKey: .abNetBenefitScore)
+        abEvidenceSummary = container.tolerant(String.self, forKey: .abEvidenceSummary)
         abRecommendation = container.tolerant(String.self, forKey: .abRecommendation)
     }
 }

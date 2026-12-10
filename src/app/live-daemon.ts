@@ -955,7 +955,7 @@ interface FocusFilterConfig {
 }
 
 const DEFAULT_FOCUS_FILTER: FocusFilterConfig = {
-  focusMineOnly: false,
+  focusMineOnly: true,
   claimedKeys: [],
   identityAliases: [],
 };
@@ -2105,7 +2105,7 @@ export class LiveDaemon {
   ): Promise<{ readonly ok: boolean; readonly review?: AssetAiReview; readonly error?: string }> {
     const reviewer = this.activeAssetReviewer;
     if (reviewer === undefined) {
-      const error = '当前未配置可用 AI 模型（请用 --llm auto 或配置模型后重试）';
+      const error = '当前未配置可用 AI 模型，请前往设置「模型接入」完成配置后重试';
       this.options.ipc.broadcast({
         type: 'asset_ai_review_result',
         candidateId,
@@ -2367,7 +2367,10 @@ export class LiveDaemon {
       }
       const rec = parsed as Record<string, unknown>;
       return {
-        focusMineOnly: rec['focusMineOnly'] === true,
+        focusMineOnly:
+          typeof rec['focusMineOnly'] === 'boolean'
+            ? rec['focusMineOnly']
+            : DEFAULT_FOCUS_FILTER.focusMineOnly,
         claimedKeys: sanitizeFocusStringList(rec['claimedKeys']),
         identityAliases: sanitizeFocusStringList(rec['identityAliases']),
       };
@@ -3258,11 +3261,13 @@ export class LiveDaemon {
         error: 'UNSUPPORTED_PROVIDER',
       };
     }
+    const workspaceId = this.resolveMulticaWorkspaceIdForComment(req.issueId, req.cwd);
     const result = await bridge.postFollowUpComment({
       provider: req.provider,
       issueId: req.issueId,
       content: req.content,
       ...(req.cwd === undefined ? {} : { cwd: req.cwd }),
+      ...(workspaceId === undefined ? {} : { workspaceId }),
     });
     if (result.ok) {
       const cwdKey = req.cwd !== undefined ? normalizeCwdKey(req.cwd) : '';
@@ -3286,6 +3291,42 @@ export class LiveDaemon {
       summary: result.summary,
       ...(result.error === undefined ? {} : { error: result.error }),
     };
+  }
+
+  private resolveMulticaWorkspaceIdForComment(issueId: string, cwd?: string): string | undefined {
+    const fromCwd = cwd !== undefined ? parseMulticaWorkdirPath(cwd)?.workspaceId : undefined;
+    if (fromCwd !== undefined && fromCwd.length > 0) {
+      return fromCwd;
+    }
+    const targetLower = issueId.trim().toLowerCase();
+    if (targetLower.length === 0) {
+      return undefined;
+    }
+    for (const record of this.records.values()) {
+      const issue = record.multicaIssue;
+      if (issue === undefined) {
+        continue;
+      }
+      const matches =
+        issue.issueId.toLowerCase() === targetLower ||
+        issue.identifier?.toLowerCase() === targetLower ||
+        issue.rootIssueId?.toLowerCase() === targetLower ||
+        issue.rootIdentifier?.toLowerCase() === targetLower ||
+        (issue.issueTree ?? []).some(
+          (node) =>
+            node.id.toLowerCase() === targetLower ||
+            node.identifier.toLowerCase() === targetLower,
+        );
+      if (matches) {
+        const wsId =
+          nonEmpty(issue.workspaceId) ??
+          nonEmpty(parseMulticaWorkdirPath(record.cwd)?.workspaceId);
+        if (wsId !== undefined) {
+          return wsId;
+        }
+      }
+    }
+    return undefined;
   }
 
   private resolveWaveCwd(ws: WorkspaceSummary, wave: WorkWave): string | undefined {

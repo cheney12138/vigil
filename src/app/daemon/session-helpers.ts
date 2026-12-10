@@ -14,6 +14,8 @@ import type {
   SessionEnginePort,
   TerminalRoutingHint,
 } from '../../ports/index.js';
+import { resolveProjectNameFromCwd } from '../../domain/multica.js';
+import { humanizeToolInfo } from '../../domain/turn-projector.js';
 
 export const DEFAULT_STALL_TIMEOUT_MS = 150_000;
 export const DEFAULT_THINKING_STALL_TIMEOUT_MS = 10 * 60 * 1000;
@@ -136,16 +138,7 @@ export function normalizeCwdKey(cwd: string): string {
 
 /** Readable project label: turn bare home dir (`/Users/foo`) into `~ 主目录` instead of username. */
 export function projectNameOf(cwd: string): string {
-  const normalized = cwd.replace(/\\/g, '/').replace(/\/+$/u, '');
-  if (normalized.length === 0) {
-    return 'unknown';
-  }
-  if (/^\/(?:Users|home)\/[^/]+$/u.test(normalized)) {
-    return '~ 主目录';
-  }
-  const index = normalized.lastIndexOf('/');
-  const tail = index >= 0 ? normalized.slice(index + 1) : normalized;
-  return tail.length === 0 ? normalized : tail;
+  return resolveProjectNameFromCwd(cwd);
 }
 
 export function toolDetailOf(event: BeaconEvent): string | undefined {
@@ -340,10 +333,13 @@ export function computeSessionHeadline(
   // headline 仍由确定性阶段摘要/护栏/beacon 工具描述决定（保持既有行为不回归）。
   const activeTool = record.activeToolFromFacts ? undefined : record.activeTool;
   if (activeTool !== undefined) {
+    const info = humanizeToolInfo(activeTool.toolName);
+    const prefix =
+      info.kind === 'other' ? `正在${info.actionPhrase}` : `正在${info.actionPhrase}`;
     const detail = nonEmpty(activeTool.detail);
     return detail === undefined
-      ? `正在 ${activeTool.toolName}`
-      : `正在 ${activeTool.toolName} · ${collapse(detail).slice(0, 60)}`;
+      ? prefix
+      : `${prefix} · ${collapse(detail).slice(0, 60)}`;
   }
 
   if (latestTurn?.isRunning === true) {

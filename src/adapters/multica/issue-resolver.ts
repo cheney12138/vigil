@@ -7,7 +7,11 @@ import {
   parseMulticaWorkdirPath,
   resolveMulticaIssueOwnership,
 } from '../../domain/multica.js';
-import type { MulticaIssueContext, MulticaIssueNode } from '../../domain/types.js';
+import type {
+  MulticaIssueContext,
+  MulticaIssueNode,
+  MulticaOwnership,
+} from '../../domain/types.js';
 import type { MulticaIssueLookupInput, MulticaIssueResolverPort } from '../../ports/live.js';
 
 const DEFAULT_CLI_TIMEOUT_MS = 3500;
@@ -19,6 +23,7 @@ const ISSUE_ACTIVE_TTL_MS = 90 * 1000;
 const ISSUE_DONE_TTL_MS = 15 * 60 * 1000;
 const NEGATIVE_TTL_MS = 45 * 1000;
 const MAX_PARENT_DEPTH = 4;
+const MAX_TREE_OWNERSHIP_NODES = 20;
 
 const ISSUE_CONTEXT_ID_RE = /\*\*Issue ID:\*\*\s*([0-9a-fA-F-]{8,})/iu;
 const ISSUE_CONTEXT_FALLBACK_RE = /^Issue ID:\s*([0-9a-fA-F-]{8,})/imu;
@@ -293,6 +298,18 @@ function matchCurrentUserId(
   return undefined;
 }
 
+function hasIssueRecordOwnershipSignals(record: ParsedIssueRecord): boolean {
+  return (
+    record.responsibleUserId !== undefined ||
+    record.initiatorUserId !== undefined ||
+    record.assigneeType !== undefined ||
+    record.assigneeId !== undefined ||
+    record.creatorType !== undefined ||
+    record.creatorId !== undefined ||
+    (record.labels !== undefined && record.labels.length > 0)
+  );
+}
+
 function hasOwnershipResolutionSignals(
   currentIssue: ParsedIssueRecord,
   rootIssue: ParsedIssueRecord,
@@ -302,16 +319,68 @@ function hasOwnershipResolutionSignals(
     return true;
   }
   return (
-    currentIssue.responsibleUserId !== undefined ||
+    hasIssueRecordOwnershipSignals(currentIssue) ||
     rootIssue.responsibleUserId !== undefined ||
-    currentIssue.initiatorUserId !== undefined ||
-    rootIssue.initiatorUserId !== undefined ||
-    currentIssue.assigneeType !== undefined ||
-    currentIssue.assigneeId !== undefined ||
-    currentIssue.creatorType !== undefined ||
-    currentIssue.creatorId !== undefined ||
-    (currentIssue.labels !== undefined && currentIssue.labels.length > 0)
+    rootIssue.initiatorUserId !== undefined
   );
+}
+
+interface OwnershipResolutionContext {
+  readonly currentUserId?: string;
+  readonly authIdentity: AuthIdentity | null;
+  readonly membersByUserId: Map<string, WorkspaceMemberInfo> | null;
+  readonly identityAliases?: readonly string[];
+}
+
+interface ResolvedOwnershipFields {
+  readonly ownership: MulticaOwnership;
+  readonly ownerUserId?: string;
+  readonly ownerName?: string;
+}
+
+function resolveRecordOwnershipFields(
+  record: ParsedIssueRecord,
+  ctx: OwnershipResolutionContext,
+  fallbacks?: {
+    readonly responsibleUserId?: string;
+    readonly initiatorUserId?: string;
+  },
+): ResolvedOwnershipFields {
+  const responsibleUserId = record.responsibleUserId ?? fallbacks?.responsibleUserId;
+  const initiatorUserId = record.initiatorUserId ?? fallbacks?.initiatorUserId;
+  const resolved = resolveMulticaIssueOwnership({
+    ...(ctx.currentUserId === undefined ? {} : { currentUserId: ctx.currentUserId }),
+    ...(ctx.authIdentity?.email === undefined ? {} : { currentUserEmail: ctx.authIdentity.email }),
+    ...(ctx.authIdentity?.name === undefined ? {} : { currentUserName: ctx.authIdentity.name }),
+    ...(responsibleUserId === undefined ? {} : { responsibleUserId }),
+    ...(initiatorUserId === undefined ? {} : { initiatorUserId }),
+    ...(record.assigneeType === undefined ? {} : { assigneeType: record.assigneeType }),
+    ...(record.assigneeId === undefined ? {} : { assigneeId: record.assigneeId }),
+    ...(record.assignee === undefined ? {} : { assigneeName: record.assignee }),
+    ...(record.creatorType === undefined ? {} : { creatorType: record.creatorType }),
+    ...(record.creatorId === undefined ? {} : { creatorId: record.creatorId }),
+    ...(record.labels === undefined ? {} : { labels: record.labels }),
+    ...(ctx.identityAliases === undefined ? {} : { identityAliases: ctx.identityAliases }),
+  });
+
+  const ownerMember =
+    resolved.ownerUserId !== undefined
+      ? ctx.membersByUserId?.get(resolved.ownerUserId)
+      : undefined;
+  const ownerName =
+    asString(ownerMember?.name) ??
+    asString(ownerMember?.email) ??
+    (resolved.ownerUserId !== undefined && resolved.ownerUserId === record.assigneeId
+      ? record.assignee
+      : resolved.ownership === 'mine'
+        ? (ctx.authIdentity?.name ?? record.assignee)
+        : undefined);
+
+  return {
+    ownership: resolved.ownership,
+    ...(resolved.ownerUserId === undefined ? {} : { ownerUserId: resolved.ownerUserId }),
+    ...(ownerName === undefined ? {} : { ownerName }),
+  };
 }
 
 function parseIssuePayload(parsedJson: unknown): ParsedIssueRecord | undefined {
@@ -700,6 +769,7 @@ export class MulticaIssueResolver implements MulticaIssueResolverPort {
     // 沿 parent_issue_id 向上最多追溯 4 层定位根需求 Issue（Depth 0）
     let rootIssue = currentIssue;
     const visited = new Set<string>([currentIssue.id]);
+    const knownIssues = new Map<string, ParsedIssueRecord>([[currentIssue.id, currentIssue]]);
     for (let step = 0; step < MAX_PARENT_DEPTH; step += 1) {
       const parentId = rootIssue.parentIssueId;
       if (parentId === undefined || visited.has(parentId)) {
@@ -710,10 +780,12 @@ export class MulticaIssueResolver implements MulticaIssueResolverPort {
       if (parent === null) {
         break;
       }
+      knownIssues.set(parent.id, parent);
       rootIssue = parent;
     }
 
-    const issueTree = await this.getIssueTree(rootIssue, effectiveWorkspaceId);
+    const rawIssueTree = await this.getIssueTree(rootIssue, effectiveWorkspaceId);
+    let issueTree = rawIssueTree;
 
     let ownershipFields: {
       readonly ownership?: MulticaIssueContext['ownership'];
@@ -728,50 +800,26 @@ export class MulticaIssueResolver implements MulticaIssueResolverPort {
           : Promise.resolve(null),
       ]);
       const currentUserId = matchCurrentUserId(authIdentity, membersByUserId);
-      const resolvedOwnership = resolveMulticaIssueOwnership({
+      const ownershipCtx: OwnershipResolutionContext = {
         ...(currentUserId === undefined ? {} : { currentUserId }),
-        ...(authIdentity?.email === undefined ? {} : { currentUserEmail: authIdentity.email }),
-        ...(authIdentity?.name === undefined ? {} : { currentUserName: authIdentity.name }),
-        ...((currentIssue.responsibleUserId ?? rootIssue.responsibleUserId) === undefined
-          ? {}
-          : { responsibleUserId: currentIssue.responsibleUserId ?? rootIssue.responsibleUserId }),
-        ...((currentIssue.initiatorUserId ?? rootIssue.initiatorUserId) === undefined
-          ? {}
-          : { initiatorUserId: currentIssue.initiatorUserId ?? rootIssue.initiatorUserId }),
-        ...(currentIssue.assigneeType === undefined
-          ? {}
-          : { assigneeType: currentIssue.assigneeType }),
-        ...(currentIssue.assigneeId === undefined ? {} : { assigneeId: currentIssue.assigneeId }),
-        ...(currentIssue.assignee === undefined ? {} : { assigneeName: currentIssue.assignee }),
-        ...(currentIssue.creatorType === undefined
-          ? {}
-          : { creatorType: currentIssue.creatorType }),
-        ...(currentIssue.creatorId === undefined ? {} : { creatorId: currentIssue.creatorId }),
-        ...(currentIssue.labels === undefined ? {} : { labels: currentIssue.labels }),
+        authIdentity,
+        membersByUserId,
         ...(identityAliases === undefined ? {} : { identityAliases }),
-      });
-
-      const ownerMember =
-        resolvedOwnership.ownerUserId !== undefined
-          ? membersByUserId?.get(resolvedOwnership.ownerUserId)
-          : undefined;
-      const ownerName =
-        asString(ownerMember?.name) ??
-        asString(ownerMember?.email) ??
-        (resolvedOwnership.ownerUserId !== undefined &&
-        resolvedOwnership.ownerUserId === currentIssue.assigneeId
-          ? currentIssue.assignee
-          : resolvedOwnership.ownership === 'mine'
-            ? (authIdentity?.name ?? currentIssue.assignee)
-            : undefined);
-
-      ownershipFields = {
-        ownership: resolvedOwnership.ownership,
-        ...(resolvedOwnership.ownerUserId === undefined
-          ? {}
-          : { ownerUserId: resolvedOwnership.ownerUserId }),
-        ...(ownerName === undefined ? {} : { ownerName }),
       };
+      ownershipFields = resolveRecordOwnershipFields(currentIssue, ownershipCtx, {
+        ...(rootIssue.responsibleUserId === undefined
+          ? {}
+          : { responsibleUserId: rootIssue.responsibleUserId }),
+        ...(rootIssue.initiatorUserId === undefined
+          ? {}
+          : { initiatorUserId: rootIssue.initiatorUserId }),
+      });
+      issueTree = await this.enrichIssueTreeOwnership(
+        rawIssueTree,
+        knownIssues,
+        effectiveWorkspaceId,
+        ownershipCtx,
+      );
     }
 
     const baseAppUrl = appUrl?.replace(/\/+$/u, '');
@@ -811,6 +859,49 @@ export class MulticaIssueResolver implements MulticaIssueResolverPort {
       : ISSUE_ACTIVE_TTL_MS;
     this.setCached(this.contextCache, cacheKey, context, ttl);
     return context;
+  }
+
+  private async enrichIssueTreeOwnership(
+    issueTree: readonly MulticaIssueNode[] | null,
+    knownIssues: ReadonlyMap<string, ParsedIssueRecord>,
+    effectiveWorkspaceId: string | undefined,
+    ctx: OwnershipResolutionContext,
+  ): Promise<readonly MulticaIssueNode[] | null> {
+    if (issueTree === null || issueTree.length === 0) {
+      return issueTree;
+    }
+    const hasIdentityContext =
+      ctx.authIdentity !== null ||
+      (ctx.membersByUserId !== null && ctx.membersByUserId.size > 0) ||
+      (ctx.identityAliases !== undefined && ctx.identityAliases.length > 0);
+    const limit = Math.min(issueTree.length, MAX_TREE_OWNERSHIP_NODES);
+    const enrichedHead = await Promise.all(
+      issueTree.slice(0, limit).map(async (node) => {
+        let record = knownIssues.get(node.id);
+        if (record === undefined) {
+          if (!hasIdentityContext) {
+            return node;
+          }
+          const fetched = await this.getIssue(node.id, effectiveWorkspaceId).catch(() => null);
+          if (fetched === null) {
+            return node;
+          }
+          record = fetched;
+        }
+        if (!hasIdentityContext && !hasIssueRecordOwnershipSignals(record)) {
+          return node;
+        }
+        const fields = resolveRecordOwnershipFields(record, ctx);
+        return {
+          ...node,
+          ...fields,
+        };
+      }),
+    );
+    if (issueTree.length <= limit) {
+      return enrichedHead;
+    }
+    return [...enrichedHead, ...issueTree.slice(limit)];
   }
 
   private async readLocalFallbacks(

@@ -122,6 +122,28 @@ struct CollapsedPillView: View {
         return .still
     }
 
+    private var collapsedHelpText: String {
+        guard store.isConnected else {
+            return "后台监听服务未启动 · 点击展开"
+        }
+        if hasActiveFileConflict || isAlerting {
+            return "有文件修改冲突或高危告警 · 点击查看"
+        }
+        if isWaitingUser {
+            return "有待你确认的操作 · 点击审批"
+        }
+        if workerCount > 1 {
+            return "\(workerCount) 个 AI 任务并行运行中 · 点击展开"
+        }
+        if isWatching {
+            return "有代码改动尚未验证 · 点击查看"
+        }
+        if logoIsProcessing {
+            return "AI 任务运行中 · 点击展开"
+        }
+        return "Vigil 监听就绪 · 点击展开"
+    }
+
     // MARK: - Body
 
     var body: some View {
@@ -134,7 +156,7 @@ struct CollapsedPillView: View {
             .animation(.easeOut(duration: 0.14), value: isHovered)
             .contentShape(Rectangle())
             .onTapGesture { onTap() }
-            .help("悬停或点击展开 Vigil 任务看板")
+            .help(collapsedHelpText)
     }
 
     // MARK: - 有刘海：紧贴物理刘海的极简对称微耳
@@ -204,6 +226,7 @@ struct CollapsedPillView: View {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 10, weight: .bold))
                 .foregroundStyle(PulsePalette.coral)
+                .help("有文件修改冲突或高危告警 · 点击查看")
         } else if workerCount > 1 {
             let badgeColor = isAlerting ? PulsePalette.coral : PulsePalette.sky
             Text("×\(workerCount)")
@@ -217,18 +240,26 @@ struct CollapsedPillView: View {
                         .fill(badgeColor.opacity(isAlerting ? 0.22 : 0.16))
                 )
                 .fixedSize()
+                .help(
+                    isAlerting
+                        ? "有文件修改冲突或高危告警 · 点击查看"
+                        : "\(workerCount) 个 AI 任务并行运行中 · 点击展开"
+                )
         } else if isAlerting {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 10, weight: .bold))
                 .foregroundStyle(PulsePalette.coral)
+                .help("有文件修改冲突或高危告警 · 点击查看")
         } else if logoIsProcessing && isWaitingUser {
             Image(systemName: "hand.raised.fill")
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(PulsePalette.amber.opacity(0.95))
+                .help("有待你确认的操作 · 点击审批")
         } else if logoIsProcessing && isWatching {
-            Image(systemName: "eye.fill")
+            Image(systemName: "exclamationmark.circle.fill")
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(PulsePalette.warn.opacity(0.9))
+                .help("有代码改动尚未验证 · 点击查看")
         }
     }
 }

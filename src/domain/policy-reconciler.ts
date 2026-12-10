@@ -75,7 +75,7 @@ function reconcileRunningWave(
       code: 'policy_violation',
       severity: 'red',
       proactiveBanner: true,
-      reason: `红线违约：${firstRed.reason}`,
+      reason: `违反项目规则：${firstRed.reason}`,
       steeringPrompt: firstRed.fixPrompt,
     };
     const shouldElevate =
@@ -143,7 +143,7 @@ function reconcileFinishedWave(
       ...baseReceipt,
       verdict: 'failing_exit',
       mutatedSourceFiles,
-      summary: `改 ${mutatedSourceFiles} 文件 · 红线违约：${firstRed.reason}`,
+      summary: `改 ${mutatedSourceFiles} 文件 · 违反项目规则：${firstRed.reason}`,
       followUpPrompt: firstRed.fixPrompt,
       policyViolationCount: allViolations.length,
     };

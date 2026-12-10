@@ -60,28 +60,28 @@ public enum LocalApprovalBriefAnalyzer {
                     targets: targets,
                     riskHighlights: highlights,
                     reversibility: .localStateChange,
-                    reversibilityReason: "修改工作区外或敏感文件"
+                    reversibilityReason: "修改项目外或敏感文件"
                 )
             }
             if isOutside {
                 return ApprovalDecisionBrief(
                     riskLevel: .medium,
                     headline: "修改项目代码文件",
-                    factors: ["修改工作区"],
+                    factors: ["修改本地文件"],
                     targets: targets,
                     riskHighlights: highlights,
                     reversibility: .localStateChange,
-                    reversibilityReason: "修改工作区外或敏感文件"
+                    reversibilityReason: "修改项目外或敏感文件"
                 )
             }
             return ApprovalDecisionBrief(
                 riskLevel: .medium,
                 headline: "修改项目代码文件",
-                factors: ["修改工作区"],
+                factors: ["修改本地文件"],
                 targets: targets,
                 riskHighlights: highlights,
                 reversibility: .reversibleLocal,
-                reversibilityReason: "仅改本地工作区，可 Git 撤回"
+                reversibilityReason: "仅改本地代码，可用 Git 撤销"
             ).upgradedForActiveWaveCheckpoint(hasActiveWaveCheckpoint)
         }
 
@@ -105,7 +105,7 @@ public enum LocalApprovalBriefAnalyzer {
                 targets: extractNonShellTargets(trimmedCommand),
                 riskHighlights: [],
                 reversibility: .localStateChange,
-                reversibilityReason: "调用扩展工具，可能变更外部或本地状态"
+                reversibilityReason: "调用扩展工具，可能修改本地或外部数据"
             )
         }
 
@@ -238,7 +238,7 @@ public enum LocalApprovalBriefAnalyzer {
             targets: [],
             riskHighlights: [],
             reversibility: .localStateChange,
-            reversibilityReason: "未知操作，无法确认可回退"
+            reversibilityReason: "未知操作，无法确认能否撤销"
         )
     }
 
@@ -732,7 +732,7 @@ public enum LocalApprovalBriefAnalyzer {
                 targets: [],
                 riskHighlights: [],
                 reversibility: .localStateChange,
-                reversibilityReason: "执行终端命令，可能变更本地状态"
+                reversibilityReason: "执行终端命令，可能修改本地文件或配置"
             )
         }
 
@@ -741,9 +741,9 @@ public enum LocalApprovalBriefAnalyzer {
         if overallRisk == .medium && hasGitCommit {
             orderedFactors.append("写入本地仓库")
             if hasGitAddAll {
-                orderedFactors.append("暂存全部变更")
+                orderedFactors.append("准备提交全部改动")
             } else if hasGitAdd {
-                orderedFactors.append("修改暂存区")
+                orderedFactors.append("准备提交部分改动")
             }
         }
 
@@ -893,7 +893,7 @@ public enum LocalApprovalBriefAnalyzer {
         if hasWriteRedir {
             risk = maxRisk(risk, .medium)
             priority = max(priority, 45)
-            factors.append("修改工作区")
+            factors.append("修改本地文件")
             if headlineHint == nil {
                 headlineHint = "修改或移动本地文件"
             }
@@ -923,7 +923,7 @@ public enum LocalApprovalBriefAnalyzer {
             var mergedFactors = ["系统提权"] + factors
             var resolvedHeadline = "以管理员权限执行系统命令"
             var resolvedTargets = targets
-            var mergedRev = maxReversibility(rev, (.localStateChange, "变更系统、权限或进程状态"))
+            var mergedRev = maxReversibility(rev, (.localStateChange, "会修改系统设置、文件权限或后台进程"))
             if innerIdx < tokens.count {
                 let inner = evaluateSingleCommand(
                     rawSegment: rawSegment,
@@ -1003,7 +1003,7 @@ public enum LocalApprovalBriefAnalyzer {
             return SegmentEval(
                 risk: maxRisk(risk, .medium),
                 priority: max(priority, 55),
-                factors: ["修改工作区"] + factors,
+                factors: ["修改本地文件"] + factors,
                 targets: targets,
                 highlight: exactHighlight(rawSegment),
                 headlineHint: headlineHint ?? "删除本地文件",
@@ -1024,7 +1024,7 @@ public enum LocalApprovalBriefAnalyzer {
                 arg == "777" || arg == "0777" || arg.hasSuffix(",777") || arg.hasSuffix(",0777") || arg == "a+rwx" || arg == "+s"
             }
             targets.append(contentsOf: extractNonFlagArgs(args).map(formatDisplayTarget))
-            let permRev = maxReversibility(rev, (.localStateChange, "变更系统、权限或进程状态"))
+            let permRev = maxReversibility(rev, (.localStateChange, "会修改系统设置、文件权限或后台进程"))
             if is777 {
                 return SegmentEval(
                     risk: .high,
@@ -1046,7 +1046,7 @@ public enum LocalApprovalBriefAnalyzer {
             return SegmentEval(
                 risk: maxRisk(risk, .medium),
                 priority: max(priority, 50),
-                factors: ["修改工作区"] + factors,
+                factors: ["修改本地文件"] + factors,
                 targets: targets,
                 highlight: exactHighlight(rawSegment),
                 headlineHint: headlineHint ?? "修改或移动本地文件",
@@ -1063,7 +1063,7 @@ public enum LocalApprovalBriefAnalyzer {
 
         if bin == "chown" {
             targets.append(contentsOf: extractNonFlagArgs(args).map(formatDisplayTarget))
-            let permRev = maxReversibility(rev, (.localStateChange, "变更系统、权限或进程状态"))
+            let permRev = maxReversibility(rev, (.localStateChange, "会修改系统设置、文件权限或后台进程"))
             return SegmentEval(
                 risk: .high,
                 priority: 90,
@@ -1086,7 +1086,7 @@ public enum LocalApprovalBriefAnalyzer {
         if bin == "kill" || bin == "pkill" || bin == "killall" {
             let isSigKill = hasSigKillFlag(argTexts)
             targets.append(contentsOf: extractNonFlagArgsSkippingValues(args, valueFlags: ["-s", "-u", "-t", "-U", "-g"]))
-            let procRev = maxReversibility(rev, (.localStateChange, "变更系统、权限或进程状态"))
+            let procRev = maxReversibility(rev, (.localStateChange, "会修改系统设置、文件权限或后台进程"))
             if isSigKill {
                 return SegmentEval(
                     risk: .high,
@@ -1125,7 +1125,7 @@ public enum LocalApprovalBriefAnalyzer {
 
         if bin == "launchctl" || bin == "systemctl" || bin == "open" || bin == "tccutil" {
             targets.append(contentsOf: extractNonFlagArgs(args).map(formatDisplayTarget))
-            let procRev = maxReversibility(rev, (.localStateChange, "变更系统、权限或进程状态"))
+            let procRev = maxReversibility(rev, (.localStateChange, "会修改系统设置、文件权限或后台进程"))
             return SegmentEval(
                 risk: maxRisk(risk, .medium),
                 priority: max(priority, 46),
@@ -1165,7 +1165,7 @@ public enum LocalApprovalBriefAnalyzer {
                     reversibilityReason: rev.1
                 )
             }
-            let sysRev = maxReversibility(rev, (.localStateChange, "变更系统、权限或进程状态"))
+            let sysRev = maxReversibility(rev, (.localStateChange, "会修改系统设置、文件权限或后台进程"))
             return SegmentEval(
                 risk: maxRisk(risk, .medium),
                 priority: max(priority, 52),
@@ -1207,14 +1207,14 @@ public enum LocalApprovalBriefAnalyzer {
                     reversibilityReason: rev.1
                 )
             }
-            let sysRev = maxReversibility(rev, (.localStateChange, "变更系统、权限或进程状态"))
+            let sysRev = maxReversibility(rev, (.localStateChange, "会修改系统设置、文件权限或后台进程"))
             return SegmentEval(
                 risk: maxRisk(risk, .medium),
                 priority: max(priority, 55),
                 factors: ["签名与安全"] + factors,
                 targets: targets,
                 highlight: exactHighlight(rawSegment),
-                headlineHint: headlineHint ?? "变更代码签名或系统安全配置",
+                headlineHint: headlineHint ?? "修改代码签名或系统安全设置",
                 isTestSuite: false,
                 isBuildCheck: false,
                 isGitRead: false,
@@ -1267,7 +1267,7 @@ public enum LocalApprovalBriefAnalyzer {
                     reversibilityReason: rev.1
                 )
             }
-            let mcakRev = maxReversibility(rev, (.localStateChange, "变更本地签名、构建或应用进程状态"))
+            let mcakRev = maxReversibility(rev, (.localStateChange, "会重新构建、签名或重启本地应用"))
             return SegmentEval(
                 risk: maxRisk(risk, .medium),
                 priority: max(priority, 52),
@@ -1307,7 +1307,7 @@ public enum LocalApprovalBriefAnalyzer {
                 targets.append(url)
             }
             if hasOutboundNetworkFlag(argTexts) {
-                let netRev = maxReversibility(rev, (.irreversibleExternal, "向外部服务发送变更请求"))
+                let netRev = maxReversibility(rev, (.irreversibleExternal, "向外部服务发送修改请求"))
                 return SegmentEval(
                     risk: .high,
                     priority: 88,
@@ -1390,7 +1390,7 @@ public enum LocalApprovalBriefAnalyzer {
                 rev,
                 isIrreversibleGh
                     ? (.irreversibleExternal, "向远端代码托管平台提交不可逆操作")
-                    : (.localStateChange, "变更 GitHub 认证或本地配置状态")
+                    : (.localStateChange, "修改 GitHub 登录或本地配置")
             )
             return SegmentEval(
                 risk: maxRisk(risk, isIrreversibleGh ? .high : .medium),
@@ -1398,7 +1398,7 @@ public enum LocalApprovalBriefAnalyzer {
                 factors: [isIrreversibleGh ? "远端写入" : "访问网络"] + factors,
                 targets: targets,
                 highlight: exactHighlight(rawSegment),
-                headlineHint: headlineHint ?? "访问或变更远端 GitHub 资源",
+                headlineHint: headlineHint ?? "访问或修改远端 GitHub 资源",
                 isTestSuite: false,
                 isBuildCheck: false,
                 isGitRead: false,
@@ -1412,7 +1412,7 @@ public enum LocalApprovalBriefAnalyzer {
 
         if bin == "ssh" || bin == "scp" || bin == "sftp" {
             targets.append(contentsOf: extractNonFlagArgs(args).map(formatDisplayTarget))
-            let remoteRev = maxReversibility(rev, (.localStateChange, "连接远端主机，可能产生远端或本地变更"))
+            let remoteRev = maxReversibility(rev, (.localStateChange, "连接远端主机，可能修改远端或本地文件"))
             return SegmentEval(
                 risk: maxRisk(risk, .medium),
                 priority: max(priority, 44),
@@ -1473,7 +1473,7 @@ public enum LocalApprovalBriefAnalyzer {
                 )
             }
             if ["install", "i", "add", "uninstall", "remove", "rm", "update", "upgrade", "ci"].contains(sub) {
-                let pkgRev = maxReversibility(rev, (.localStateChange, "变更依赖与包状态，非纯源码修改"))
+                let pkgRev = maxReversibility(rev, (.localStateChange, "会安装或更新依赖包，不仅修改源码"))
                 return SegmentEval(
                     risk: maxRisk(risk, .medium),
                     priority: max(priority, 62),
@@ -1533,7 +1533,7 @@ public enum LocalApprovalBriefAnalyzer {
                 if isBuildCheckScriptName(lowerScript) {
                     let isGeneratorBuild = lowerScript == "build" || lowerScript.hasPrefix("build:")
                     let checkRev = isGeneratorBuild
-                        ? maxReversibility(rev, (.reversibleLocal, "仅改本地工作区，可 Git 撤回"))
+                        ? maxReversibility(rev, (.reversibleLocal, "仅改本地代码，可用 Git 撤销"))
                         : rev
                     return SegmentEval(
                         risk: risk,
@@ -1553,7 +1553,7 @@ public enum LocalApprovalBriefAnalyzer {
                     )
                 }
                 if lowerScript == "format" || lowerScript == "fmt" || lowerScript.hasPrefix("format:") {
-                    let fmtRev = maxReversibility(rev, (.reversibleLocal, "仅改本地工作区，可 Git 撤回"))
+                    let fmtRev = maxReversibility(rev, (.reversibleLocal, "仅改本地代码，可用 Git 撤销"))
                     return SegmentEval(
                         risk: maxRisk(risk, .medium),
                         priority: max(priority, 40),
@@ -1571,7 +1571,7 @@ public enum LocalApprovalBriefAnalyzer {
                         reversibilityReason: fmtRev.1
                     )
                 }
-                let scriptRev = maxReversibility(rev, (.localStateChange, "执行自定义脚本，可能变更本地状态"))
+                let scriptRev = maxReversibility(rev, (.localStateChange, "执行自定义脚本，可能修改本地文件或配置"))
                 return SegmentEval(
                     risk: maxRisk(risk, .medium),
                     priority: max(priority, 40),
@@ -1589,7 +1589,7 @@ public enum LocalApprovalBriefAnalyzer {
                     reversibilityReason: scriptRev.1
                 )
             }
-            let npmFallbackRev = maxReversibility(rev, (.localStateChange, "执行包管理器命令，可能变更本地状态"))
+            let npmFallbackRev = maxReversibility(rev, (.localStateChange, "执行包管理器命令，可能修改本地依赖或文件"))
             return SegmentEval(
                 risk: maxRisk(risk, .medium),
                 priority: max(priority, 40),
@@ -1714,7 +1714,7 @@ public enum LocalApprovalBriefAnalyzer {
             }
             if sub == "build" || sub == "check" || sub == "clippy" || sub == "vet" {
                 let buildRev = sub == "build"
-                    ? maxReversibility(rev, (.reversibleLocal, "仅改本地工作区，可 Git 撤回"))
+                    ? maxReversibility(rev, (.reversibleLocal, "仅改本地代码，可用 Git 撤销"))
                     : rev
                 return SegmentEval(
                     risk: risk,
@@ -1753,7 +1753,7 @@ public enum LocalApprovalBriefAnalyzer {
                 )
             }
             if bin == "cargo" && ["add", "remove", "update"].contains(sub) {
-                let pkgRev = maxReversibility(rev, (.localStateChange, "变更依赖与包状态，非纯源码修改"))
+                let pkgRev = maxReversibility(rev, (.localStateChange, "会安装或更新依赖包，不仅修改源码"))
                 return SegmentEval(
                     risk: maxRisk(risk, .medium),
                     priority: max(priority, 62),
@@ -1776,7 +1776,7 @@ public enum LocalApprovalBriefAnalyzer {
         if bin == "pip" || bin == "pip3" || bin == "brew" || bin == "uv" || bin == "poetry" {
             let sub = argTexts.first ?? ""
             if ["install", "add", "uninstall", "remove", "upgrade", "reinstall", "update"].contains(sub) {
-                let pkgRev = maxReversibility(rev, (.localStateChange, "变更依赖与包状态，非纯源码修改"))
+                let pkgRev = maxReversibility(rev, (.localStateChange, "会安装或更新依赖包，不仅修改源码"))
                 return SegmentEval(
                     risk: maxRisk(risk, .medium),
                     priority: max(priority, 62),
@@ -1888,7 +1888,7 @@ public enum LocalApprovalBriefAnalyzer {
             return SegmentEval(
                 risk: isCheckOnly ? risk : maxRisk(risk, .medium),
                 priority: max(priority, isCheckOnly ? 18 : 48),
-                factors: factors + [isCheckOnly ? "编译与校验" : "修改工作区"],
+                factors: factors + [isCheckOnly ? "编译与校验" : "修改本地文件"],
                 targets: targets + fileTargets.map(formatDisplayTarget),
                 highlight: isCheckOnly ? highlight : (highlight ?? exactHighlight(rawSegment)),
                 headlineHint: isCheckOnly ? headlineHint : (headlineHint ?? "格式化或生成本地项目文件"),
@@ -1919,7 +1919,7 @@ public enum LocalApprovalBriefAnalyzer {
             return SegmentEval(
                 risk: maxRisk(risk, .medium),
                 priority: max(priority, 52),
-                factors: ["修改工作区"] + factors,
+                factors: ["修改本地文件"] + factors,
                 targets: targets,
                 highlight: exactHighlight(rawSegment),
                 headlineHint: headlineHint ?? "修改或移动本地文件",
@@ -1951,7 +1951,7 @@ public enum LocalApprovalBriefAnalyzer {
                 return SegmentEval(
                     risk: maxRisk(risk, .medium),
                     priority: max(priority, 52),
-                    factors: ["修改工作区"] + factors,
+                    factors: ["修改本地文件"] + factors,
                     targets: targets,
                     highlight: exactHighlight(rawSegment),
                     headlineHint: headlineHint ?? "修改或移动本地文件",
@@ -2009,11 +2009,11 @@ public enum LocalApprovalBriefAnalyzer {
                 )
             }
             if hasExec {
-                let execRev = maxReversibility(rev, (.localStateChange, "批量执行查找命令，可能变更本地状态"))
+                let execRev = maxReversibility(rev, (.localStateChange, "批量执行命令，可能修改本地文件或配置"))
                 return SegmentEval(
                     risk: maxRisk(risk, .medium),
                     priority: max(priority, 50),
-                    factors: ["修改工作区"] + factors,
+                    factors: ["修改本地文件"] + factors,
                     targets: targets,
                     highlight: exactHighlight(rawSegment),
                     headlineHint: headlineHint ?? "批量执行查找命令",
@@ -2082,7 +2082,7 @@ public enum LocalApprovalBriefAnalyzer {
             fallbackHeadline = "执行终端命令"
         }
 
-        let fallbackRev = maxReversibility(rev, (.localStateChange, "执行未知终端命令，可能变更本地状态"))
+        let fallbackRev = maxReversibility(rev, (.localStateChange, "执行未知命令，可能修改本地文件或环境"))
         return SegmentEval(
             risk: maxRisk(risk, .medium),
             priority: max(priority, 35),
@@ -2138,7 +2138,7 @@ public enum LocalApprovalBriefAnalyzer {
                     reversibility: rev.0, reversibilityReason: rev.1
                 )
             }
-            let rev = maxReversibility(baseReversibility, (.localStateChange, "执行部署预览或远端状态查询"))
+            let rev = maxReversibility(baseReversibility, (.localStateChange, "执行部署预览或查询远端环境"))
             return SegmentEval(
                 risk: maxRisk(baseRisk, .medium),
                 priority: max(basePriority, 52),
@@ -2157,7 +2157,7 @@ public enum LocalApprovalBriefAnalyzer {
                 baseReversibility,
                 isDeploy
                     ? (.irreversibleExternal, "部署到远端线上环境，无法本地撤回")
-                    : (.localStateChange, "变更云服务配置或状态")
+                    : (.localStateChange, "修改云服务配置或部署状态")
             )
             return SegmentEval(
                 risk: maxRisk(baseRisk, isDeploy ? .high : .medium),
@@ -2187,14 +2187,14 @@ public enum LocalApprovalBriefAnalyzer {
                 )
             }
             if mutatingSubs.contains(sub) {
-                let rev = maxReversibility(baseReversibility, (.irreversibleExternal, "变更远端 Kubernetes 集群状态"))
+                let rev = maxReversibility(baseReversibility, (.irreversibleExternal, "修改远端 Kubernetes 集群资源"))
                 return SegmentEval(
                     risk: .high,
                     priority: 90,
-                    factors: ["远端集群变更"] + baseFactors,
+                    factors: ["修改远端集群"] + baseFactors,
                     targets: targets,
                     highlight: exactHighlight(rawSegment),
-                    headlineHint: "变更 Kubernetes 集群资源",
+                    headlineHint: "修改 Kubernetes 集群资源",
                     isTestSuite: false, isBuildCheck: false, isGitRead: false, isGitAdd: false, isGitAddAll: false, isGitCommit: false,
                     reversibility: rev.0, reversibilityReason: rev.1
                 )
@@ -2217,14 +2217,14 @@ public enum LocalApprovalBriefAnalyzer {
                 )
             }
             if mutatingSubs.contains(sub) {
-                let rev = maxReversibility(baseReversibility, (.irreversibleExternal, "变更远端 Helm 发布状态"))
+                let rev = maxReversibility(baseReversibility, (.irreversibleExternal, "修改远端 Helm 发布内容"))
                 return SegmentEval(
                     risk: .high,
                     priority: 90,
-                    factors: ["远端集群变更"] + baseFactors,
+                    factors: ["修改远端集群"] + baseFactors,
                     targets: targets,
                     highlight: exactHighlight(rawSegment),
-                    headlineHint: "变更 Helm 发布状态",
+                    headlineHint: "修改 Helm 发布内容",
                     isTestSuite: false, isBuildCheck: false, isGitRead: false, isGitAdd: false, isGitAddAll: false, isGitCommit: false,
                     reversibility: rev.0, reversibilityReason: rev.1
                 )
@@ -2247,14 +2247,14 @@ public enum LocalApprovalBriefAnalyzer {
                 )
             }
             if mutatingSubs.contains(sub) {
-                let rev = maxReversibility(baseReversibility, (.irreversibleExternal, "变更基础设施状态，影响远端云资源"))
+                let rev = maxReversibility(baseReversibility, (.irreversibleExternal, "修改云端基础设施，可能影响线上环境"))
                 return SegmentEval(
                     risk: .high,
                     priority: 91,
-                    factors: ["云基础设施变更"] + baseFactors,
+                    factors: ["修改云基础设施"] + baseFactors,
                     targets: targets,
                     highlight: exactHighlight(rawSegment),
-                    headlineHint: "变更云基础设施资源",
+                    headlineHint: "修改云端基础设施资源",
                     isTestSuite: false, isBuildCheck: false, isGitRead: false, isGitAdd: false, isGitAddAll: false, isGitCommit: false,
                     reversibility: rev.0, reversibilityReason: rev.1
                 )
@@ -2288,7 +2288,7 @@ public enum LocalApprovalBriefAnalyzer {
                     reversibility: baseReversibility.0, reversibilityReason: baseReversibility.1
                 )
             }
-            let rev = maxReversibility(baseReversibility, (.localStateChange, "变更本地容器或镜像状态"))
+            let rev = maxReversibility(baseReversibility, (.localStateChange, "修改本地容器或镜像"))
             return SegmentEval(
                 risk: maxRisk(baseRisk, .medium),
                 priority: max(basePriority, 52),
@@ -2321,14 +2321,14 @@ public enum LocalApprovalBriefAnalyzer {
                     reversibility: baseReversibility.0, reversibilityReason: baseReversibility.1
                 )
             }
-            let rev = maxReversibility(baseReversibility, (.irreversibleExternal, "变更 AWS 云端资源，无法本地撤回"))
+            let rev = maxReversibility(baseReversibility, (.irreversibleExternal, "修改 AWS 云端资源，无法在本地撤销"))
             return SegmentEval(
                 risk: .high,
                 priority: 89,
-                factors: ["云资源变更"] + baseFactors,
+                factors: ["修改云端资源"] + baseFactors,
                 targets: targets,
                 highlight: exactHighlight(rawSegment),
-                headlineHint: "变更 AWS 云端资源",
+                headlineHint: "修改 AWS 云端资源",
                 isTestSuite: false, isBuildCheck: false, isGitRead: false, isGitAdd: false, isGitAddAll: false, isGitCommit: false,
                 reversibility: rev.0, reversibilityReason: rev.1
             )
@@ -2350,14 +2350,14 @@ public enum LocalApprovalBriefAnalyzer {
                     reversibility: baseReversibility.0, reversibilityReason: baseReversibility.1
                 )
             }
-            let rev = maxReversibility(baseReversibility, (.irreversibleExternal, "变更 GCP 云端资源，无法本地撤回"))
+            let rev = maxReversibility(baseReversibility, (.irreversibleExternal, "修改 GCP 云端资源，无法在本地撤销"))
             return SegmentEval(
                 risk: .high,
                 priority: 89,
-                factors: ["云资源变更"] + baseFactors,
+                factors: ["修改云端资源"] + baseFactors,
                 targets: targets,
                 highlight: exactHighlight(rawSegment),
-                headlineHint: "变更 GCP 云端资源",
+                headlineHint: "修改 GCP 云端资源",
                 isTestSuite: false, isBuildCheck: false, isGitRead: false, isGitAdd: false, isGitAddAll: false, isGitCommit: false,
                 reversibility: rev.0, reversibilityReason: rev.1
             )
@@ -2369,7 +2369,7 @@ public enum LocalApprovalBriefAnalyzer {
                 return SegmentEval(
                     risk: .high,
                     priority: 92,
-                    factors: ["数据库变更"] + baseFactors,
+                    factors: ["修改数据库"] + baseFactors,
                     targets: targets,
                     highlight: exactHighlight(rawSegment),
                     headlineHint: "直接修改数据库结构或数据",
@@ -2389,7 +2389,7 @@ public enum LocalApprovalBriefAnalyzer {
                     reversibility: baseReversibility.0, reversibilityReason: baseReversibility.1
                 )
             }
-            let rev = maxReversibility(baseReversibility, (.localStateChange, "连接数据库会话，可能产生状态变更"))
+            let rev = maxReversibility(baseReversibility, (.localStateChange, "连接数据库，可能修改数据或表结构"))
             return SegmentEval(
                 risk: maxRisk(baseRisk, .medium),
                 priority: max(basePriority, 52),
@@ -2409,7 +2409,7 @@ public enum LocalApprovalBriefAnalyzer {
                 return SegmentEval(
                     risk: .high,
                     priority: 91,
-                    factors: ["数据库变更"] + baseFactors,
+                    factors: ["修改数据库"] + baseFactors,
                     targets: targets,
                     highlight: exactHighlight(rawSegment),
                     headlineHint: "执行 Prisma 数据库结构迁移",
@@ -2430,7 +2430,7 @@ public enum LocalApprovalBriefAnalyzer {
                 return SegmentEval(
                     risk: maxRisk(baseRisk, .medium),
                     priority: max(basePriority, 46),
-                    factors: ["修改工作区"] + baseFactors,
+                    factors: ["修改本地文件"] + baseFactors,
                     targets: targets,
                     highlight: exactHighlight(rawSegment),
                     headlineHint: baseHeadlineHint ?? "生成或格式化 Prisma 代码",
@@ -2521,18 +2521,18 @@ public enum LocalApprovalBriefAnalyzer {
 
         case "reset":
             targets.append(contentsOf: extractNonFlagArgs(subArgs).map(formatDisplayTarget))
-            rev = maxReversibility(rev, (.localStateChange, "变更 Git 历史、分支或暂存区"))
+            rev = maxReversibility(rev, (.localStateChange, "会修改 Git 提交历史、分支或待提交区"))
             if subArgTexts.contains("--hard") || subArgTexts.contains("--merge") {
                 risk = .high
                 priority = max(priority, 95)
                 factors.append("破坏性重置")
-                headlineHint = "回退或清空本地工作区改动"
+                headlineHint = "撤销或清空本地未提交的代码改动"
                 highlight = exactHighlight(rawSegment)
             } else {
                 risk = maxRisk(risk, .medium)
                 priority = max(priority, 58)
-                factors.append("Git 变更")
-                headlineHint = headlineHint ?? "重置 Git 暂存区或分支"
+                factors.append("Git 操作")
+                headlineHint = headlineHint ?? "撤销已选中的待提交改动或回退分支"
                 highlight = highlight ?? exactHighlight(rawSegment)
             }
 
@@ -2540,17 +2540,17 @@ public enum LocalApprovalBriefAnalyzer {
             let isForceClean = subArgTexts.contains { arg in
                 arg == "--force" || (arg.hasPrefix("-") && !arg.hasPrefix("--") && arg.contains("f"))
             }
-            rev = maxReversibility(rev, (.localStateChange, "变更 Git 历史、分支或暂存区"))
+            rev = maxReversibility(rev, (.localStateChange, "会修改 Git 提交历史、分支或待提交区"))
             if isForceClean {
                 risk = .high
                 priority = max(priority, 95)
                 factors.append("破坏性重置")
-                headlineHint = "回退或清空本地工作区改动"
+                headlineHint = "撤销或清空本地未提交的代码改动"
                 highlight = exactHighlight(rawSegment)
             } else {
                 risk = maxRisk(risk, .medium)
                 priority = max(priority, 55)
-                factors.append("Git 变更")
+                factors.append("Git 操作")
                 headlineHint = headlineHint ?? "清理 Git 未跟踪文件"
                 highlight = highlight ?? exactHighlight(rawSegment)
             }
@@ -2558,17 +2558,17 @@ public enum LocalApprovalBriefAnalyzer {
         case "checkout":
             let discardsWorktree = subArgTexts.contains("--") || subArgTexts.contains(".")
             targets.append(contentsOf: extractNonFlagArgs(subArgs).map(formatDisplayTarget))
-            rev = maxReversibility(rev, (.localStateChange, "变更 Git 历史、分支或暂存区"))
+            rev = maxReversibility(rev, (.localStateChange, "会修改 Git 提交历史、分支或待提交区"))
             if discardsWorktree {
                 risk = .high
                 priority = max(priority, 94)
                 factors.append("破坏性重置")
-                headlineHint = "回退或清空本地工作区改动"
+                headlineHint = "撤销或清空本地未提交的代码改动"
                 highlight = exactHighlight(rawSegment)
             } else {
                 risk = maxRisk(risk, .medium)
                 priority = max(priority, 58)
-                factors.append("Git 变更")
+                factors.append("Git 操作")
                 headlineHint = headlineHint ?? "切换或检出 Git 分支"
                 highlight = highlight ?? exactHighlight(rawSegment)
             }
@@ -2576,18 +2576,18 @@ public enum LocalApprovalBriefAnalyzer {
         case "restore":
             let discardsWorktree = !subArgTexts.contains("--staged") || subArgTexts.contains("--worktree") || subArgTexts.contains(".")
             targets.append(contentsOf: extractNonFlagArgs(subArgs).map(formatDisplayTarget))
-            rev = maxReversibility(rev, (.localStateChange, "变更 Git 历史、分支或暂存区"))
+            rev = maxReversibility(rev, (.localStateChange, "会修改 Git 提交历史、分支或待提交区"))
             if discardsWorktree {
                 risk = .high
                 priority = max(priority, 94)
                 factors.append("破坏性重置")
-                headlineHint = "回退或清空本地工作区改动"
+                headlineHint = "撤销或清空本地未提交的代码改动"
                 highlight = exactHighlight(rawSegment)
             } else {
                 risk = maxRisk(risk, .medium)
                 priority = max(priority, 56)
-                factors.append("Git 变更")
-                headlineHint = headlineHint ?? "恢复 Git 暂存区文件"
+                factors.append("Git 操作")
+                headlineHint = headlineHint ?? "撤回已准备提交的 Git 文件"
                 highlight = highlight ?? exactHighlight(rawSegment)
             }
 
@@ -2596,9 +2596,9 @@ public enum LocalApprovalBriefAnalyzer {
             risk = maxRisk(risk, .medium)
             priority = max(priority, 68)
             factors.append("写入本地仓库")
-            headlineHint = headlineHint ?? "提交 Git 变更"
+            headlineHint = headlineHint ?? "创建新的 Git 本地提交"
             highlight = highlight ?? "git commit"
-            rev = maxReversibility(rev, (.localStateChange, "变更 Git 历史、分支或暂存区"))
+            rev = maxReversibility(rev, (.localStateChange, "会修改 Git 提交历史、分支或待提交区"))
             let commitPaths = extractNonFlagArgsSkippingValues(
                 subArgs,
                 valueFlags: ["-m", "--message", "-F", "--file", "-C", "--reuse-message", "-c", "--reedit-message", "--author", "--date", "-t", "--template", "-S", "--gpg-sign"]
@@ -2610,37 +2610,37 @@ public enum LocalApprovalBriefAnalyzer {
             isGitAddAll = subArgTexts.contains { $0 == "-A" || $0 == "--all" || $0 == "." || $0 == "-u" || $0 == "--update" }
             risk = maxRisk(risk, .medium)
             priority = max(priority, 56)
-            factors.append(isGitAddAll ? "暂存全部变更" : "修改暂存区")
-            headlineHint = headlineHint ?? "暂存工作区变更到 Git"
+            factors.append(isGitAddAll ? "准备提交全部改动" : "准备提交部分改动")
+            headlineHint = headlineHint ?? "将本地改动加入待提交清单"
             highlight = highlight ?? exactHighlight(rawSegment)
-            rev = maxReversibility(rev, (.localStateChange, "变更 Git 历史、分支或暂存区"))
+            rev = maxReversibility(rev, (.localStateChange, "会修改 Git 提交历史、分支或待提交区"))
             targets.append(contentsOf: extractNonFlagArgs(subArgs).filter { $0 != "." }.map(formatDisplayTarget))
 
         case "switch":
             risk = maxRisk(risk, .medium)
             priority = max(priority, 58)
-            factors.append("Git 变更")
+            factors.append("Git 操作")
             headlineHint = headlineHint ?? "切换 Git 分支"
             highlight = highlight ?? exactHighlight(rawSegment)
-            rev = maxReversibility(rev, (.localStateChange, "变更 Git 历史、分支或暂存区"))
+            rev = maxReversibility(rev, (.localStateChange, "会修改 Git 提交历史、分支或待提交区"))
             targets.append(contentsOf: extractNonFlagArgs(subArgs).map(formatDisplayTarget))
 
         case "merge", "rebase", "cherry-pick":
             risk = maxRisk(risk, .medium)
             priority = max(priority, 64)
-            factors.append("Git 变更")
+            factors.append("Git 操作")
             headlineHint = headlineHint ?? "合并或变基 Git 分支"
             highlight = highlight ?? exactHighlight(rawSegment)
-            rev = maxReversibility(rev, (.localStateChange, "变更 Git 历史、分支或暂存区"))
+            rev = maxReversibility(rev, (.localStateChange, "会修改 Git 提交历史、分支或待提交区"))
             targets.append(contentsOf: extractNonFlagArgs(subArgs).map(formatDisplayTarget))
 
         case "stash":
             risk = maxRisk(risk, .medium)
             priority = max(priority, 58)
-            factors.append("Git 变更")
-            headlineHint = headlineHint ?? "暂存或恢复 Git 工作区"
+            factors.append("Git 操作")
+            headlineHint = headlineHint ?? "临时保存或恢复本地代码改动"
             highlight = highlight ?? exactHighlight(rawSegment)
-            rev = maxReversibility(rev, (.localStateChange, "变更 Git 历史、分支或暂存区"))
+            rev = maxReversibility(rev, (.localStateChange, "会修改 Git 提交历史、分支或待提交区"))
             targets.append(contentsOf: extractNonFlagArgsSkippingValues(subArgs, valueFlags: ["-m", "--message"]).map(formatDisplayTarget))
 
         case "branch":
@@ -2651,10 +2651,10 @@ public enum LocalApprovalBriefAnalyzer {
             if isMutating {
                 risk = maxRisk(risk, .medium)
                 priority = max(priority, 58)
-                factors.append("Git 变更")
+                factors.append("Git 操作")
                 headlineHint = headlineHint ?? "修改或删除 Git 分支"
                 highlight = highlight ?? exactHighlight(rawSegment)
-                rev = maxReversibility(rev, (.localStateChange, "变更 Git 历史、分支或暂存区"))
+                rev = maxReversibility(rev, (.localStateChange, "会修改 Git 提交历史、分支或待提交区"))
             } else {
                 factors.append("纯只读")
                 isGitRead = risk == .low
@@ -2667,10 +2667,10 @@ public enum LocalApprovalBriefAnalyzer {
             if ["add", "remove", "rm", "rename", "set-url", "prune"].contains(remoteAction) {
                 risk = maxRisk(risk, .medium)
                 priority = max(priority, 55)
-                factors.append("Git 变更")
+                factors.append("Git 操作")
                 headlineHint = headlineHint ?? "修改 Git 远程仓库配置"
                 highlight = highlight ?? exactHighlight(rawSegment)
-                rev = maxReversibility(rev, (.localStateChange, "变更 Git 历史、分支或暂存区"))
+                rev = maxReversibility(rev, (.localStateChange, "会修改 Git 提交历史、分支或待提交区"))
             } else {
                 factors.append("纯只读")
                 isGitRead = risk == .low
@@ -2690,10 +2690,10 @@ public enum LocalApprovalBriefAnalyzer {
             } else if gitMutationSubcmds.contains(subcmd) || !subcmd.isEmpty {
                 risk = maxRisk(risk, .medium)
                 priority = max(priority, 55)
-                factors.append("Git 变更")
-                headlineHint = headlineHint ?? "执行 Git 仓库变更操作"
+                factors.append("Git 操作")
+                headlineHint = headlineHint ?? "执行会修改 Git 仓库的操作"
                 highlight = highlight ?? exactHighlight(rawSegment)
-                rev = maxReversibility(rev, (.localStateChange, "变更 Git 历史、分支或暂存区"))
+                rev = maxReversibility(rev, (.localStateChange, "会修改 Git 提交历史、分支或待提交区"))
                 targets.append(contentsOf: extractNonFlagArgs(subArgs).map(formatDisplayTarget))
             } else {
                 factors.append("纯只读")
@@ -2739,7 +2739,7 @@ public enum LocalApprovalBriefAnalyzer {
 
         if overallRisk == .medium {
             if hasGitCommit {
-                return hasGitAdd ? "暂存并提交 Git 变更" : "提交 Git 变更"
+                return hasGitAdd ? "把本地改动提交到 Git 仓库" : "创建新的 Git 本地提交"
             }
             let bestMedium = evals
                 .filter { $0.risk == .medium }
@@ -3011,9 +3011,9 @@ public enum LocalApprovalBriefAnalyzer {
     ) -> (ApprovalReversibility, String) {
         if isSensitivePathText(rawSegment)
             || targets.contains(where: { isOutsideWorkspace($0, currentCwd: currentCwd, workspaceCwd: workspaceCwd) }) {
-            return (.localStateChange, "修改工作区外或敏感文件")
+            return (.localStateChange, "修改项目外或敏感文件")
         }
-        return (.reversibleLocal, "仅改本地工作区，可 Git 撤回")
+        return (.reversibleLocal, "仅改本地代码，可用 Git 撤销")
     }
 
     private static func isCacheDirectoryTarget(_ rawTarget: String) -> Bool {

@@ -1189,7 +1189,7 @@ describe('evaluateSessionHygiene', () => {
     expect(watchA1.level).toBe('watch');
     expect(watchA1.headline).toBe('长会话留意收口');
     expect(watchA1.reasons.map((r) => r.code)).toEqual(['compaction_floor_high']);
-    expect(watchA1.summary).toBe('底噪 38% (压缩 1 次)');
+    expect(watchA1.summary).toBe('历史冗余 38% (压缩 1 次)');
 
     const watchCountOnly = evaluateSessionHygiene({
       sessionId: 'sess-c4-low',
@@ -1219,7 +1219,7 @@ describe('evaluateSessionHygiene', () => {
     expect(alertR1a.level).toBe('rollover_recommended');
     expect(alertR1a.headline).toBe('建议切换新会话');
     expect(alertR1a.reasons.map((r) => r.code)).toEqual(['compaction_floor_high']);
-    expect(alertR1a.summary).toBe('底噪 45% (压缩 2 次)');
+    expect(alertR1a.summary).toBe('历史冗余 45% (压缩 2 次)');
 
     const alertR1b = evaluateSessionHygiene({
       sessionId: 'sess-r1b',
@@ -1235,7 +1235,7 @@ describe('evaluateSessionHygiene', () => {
     });
     expect(alertR1b.level).toBe('rollover_recommended');
     expect(alertR1b.reasons.map((r) => r.code)).toEqual(['compaction_floor_high']);
-    expect(alertR1b.summary).toBe('底噪 36% (压缩 3 次)');
+    expect(alertR1b.summary).toBe('历史冗余 36% (压缩 3 次)');
   });
 
   it('applies V4 dynamic floor thresholds (22% watch / 30% rollover) for 1M context windows', () => {
@@ -1318,7 +1318,7 @@ describe('evaluateSessionHygiene', () => {
     expect(watch4LowFloor.level).toBe('watch');
     expect(watch4LowFloor.reasons.map((r) => r.code)).toEqual(['compaction_count_high']);
     expect(watch4LowFloor.summary).toBe('已压缩 4 次 · 细节易失真');
-    expect(watch4LowFloor.summary).not.toContain('底噪 3%');
+    expect(watch4LowFloor.summary).not.toContain('历史冗余 3%');
 
     const watch6LowFloor = evaluateSessionHygiene({
       sessionId: 'sess-c6-low',

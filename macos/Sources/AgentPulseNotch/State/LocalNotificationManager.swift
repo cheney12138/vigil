@@ -89,7 +89,7 @@ public final class LocalNotificationManager: NSObject, UNUserNotificationCenterD
            !subtitle.isEmpty {
             content.subtitle = subtitle
         }
-        content.body = payload.body
+        content.body = Self.formattedBody(for: payload)
         content.sound = .default
 
         var userInfo: [String: String] = [
@@ -116,6 +116,38 @@ public final class LocalNotificationManager: NSObject, UNUserNotificationCenterD
             : payload.id
         let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
         deliveryClient.add(request)
+    }
+
+    /// 为本地通知正文补充简洁明确的点击预期，帮助用户在切回前预判行动。
+    public static func formattedBody(for payload: LocalNotificationPayload) -> String {
+        let trimmed = payload.body.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.contains("切回") || trimmed.contains("原窗口") || trimmed.contains("点击") {
+            return trimmed
+        }
+
+        let actionHint: String
+        switch payload.eventKind {
+        case "approval_pending":
+            actionHint = "点击前往确认"
+        case "stalled_or_red_alert":
+            actionHint = "点击切回原窗口排查"
+        case "long_wave_settled":
+            actionHint = "点击切回原窗口查看"
+        default:
+            if payload.severity == "critical" || payload.severity == "warning" {
+                actionHint = "点击切回原窗口排查"
+            } else {
+                actionHint = "点击切回原窗口"
+            }
+        }
+
+        guard !trimmed.isEmpty else {
+            return actionHint
+        }
+        if trimmed.hasSuffix("。") || trimmed.hasSuffix("！") || trimmed.hasSuffix("？") {
+            return "\(trimmed)\(actionHint)"
+        }
+        return "\(trimmed) · \(actionHint)"
     }
 
     /// 供 `UNUserNotificationCenterDelegate` 与单元测试统一触发通知点击直达。

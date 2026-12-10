@@ -390,12 +390,13 @@ export function extractMutatedFilesFromToolInput(
 }
 
 function formatRedViolation(v: PolicyViolation): string {
-  const filePart = v.filePath !== undefined ? ` · 文件 ${v.filePath}` : '';
-  return `[Vigil 物理红线拦截] ${v.reason}（规则 ${v.ruleId}${filePart}）。${v.fixPrompt}`;
+  const filePart = v.filePath !== undefined ? `（文件：${v.filePath}）` : '';
+  return `安全规则拦截：${v.reason}${filePart}。${v.fixPrompt}`;
 }
 
 function formatAmberViolation(v: PolicyViolation): string {
-  return `[Vigil 代码红线提醒] ${v.reason}（规则 ${v.ruleId}）。${v.fixPrompt}`;
+  const filePart = v.filePath !== undefined ? `（文件：${v.filePath}）` : '';
+  return `代码规范提醒：${v.reason}${filePart}。${v.fixPrompt}`;
 }
 
 /**

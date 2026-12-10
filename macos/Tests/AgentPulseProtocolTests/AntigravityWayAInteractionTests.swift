@@ -125,7 +125,7 @@ final class AntigravityWayAInteractionTests: XCTestCase {
         )
         XCTAssertEqual(
             InteractionPromptCard.openHostOnlyNoticeText(isAccessibilityTrusted: false),
-            "未开启辅助功能，无法读取原窗口确认状态，请切回原窗口查看"
+            "开启系统「辅助功能」权限后，即可直接在灵动岛点允许/拒绝，不必切回原窗口"
         )
     }
 

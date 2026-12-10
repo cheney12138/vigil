@@ -647,7 +647,7 @@ describe('P1-15: handleCodexHook parses stringified tool_input and always emits 
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
         permissionDecision: 'deny',
-        permissionDecisionReason: '【仓库红线拦截 · deny-force-push】Force push blocked',
+        permissionDecisionReason: '【仓库安全拦截】Force push blocked',
       },
     });
     // P1-16: locally denied PreToolUse must not emit a ghost tool_start beacon

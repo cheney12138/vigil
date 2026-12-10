@@ -655,7 +655,7 @@ export class AnomalyEngine {
         severity: peak.severity,
         episodeId,
         title: '连续修改无实证',
-        detail: `连续 ${peak.metric} 次修改动作之间没有任何 probe / verify 证据。`,
+        detail: `连续 ${peak.metric} 次修改动作之间没有任何校验或测试证据。`,
         factIds: peak.factIds,
         metricValue: peak.metric,
         threshold: peak.severity === 'alert' ? alertAt : watch,

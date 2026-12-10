@@ -356,7 +356,7 @@ final class Phase3CheckpointAndReversibilityTests: XCTestCase {
             hasActiveWaveCheckpoint: true
         )
         XCTAssertEqual(sensitiveEdit.reversibility, .localStateChange)
-        XCTAssertEqual(sensitiveEdit.reversibilityReason, "修改工作区外或敏感文件")
+        XCTAssertEqual(sensitiveEdit.reversibilityReason, "修改项目外或敏感文件")
 
         let outsideCwdEdit = LocalApprovalBriefAnalyzer.analyze(
             command: "/tmp/external-output.txt",

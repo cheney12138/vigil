@@ -201,6 +201,7 @@ export interface OrchestratorCommentRequest {
   readonly issueId: string;
   readonly content: string;
   readonly cwd?: string;
+  readonly workspaceId?: string;
 }
 
 export interface OrchestratorCommentResult {

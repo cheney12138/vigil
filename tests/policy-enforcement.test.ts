@@ -167,6 +167,32 @@ describe('declarative policy enforcement', () => {
       line: 3,
     });
     expect(hits[0]?.reason).toContain('pure.ts:3');
+    expect(hits[0]?.fixPrompt).toContain('触发仓库安全规则');
+    expect(hits[0]?.fixPrompt).toContain('领域内核严禁引入 node:fs');
+    expect(hits[0]?.fixPrompt).not.toContain('no-node-fs');
+
+    const protectHits = evaluateCodeRules(
+      [{ path: '.env.production', content: 'SECRET=1' }],
+      {
+        version: 1,
+        commandGuards: [],
+        deliveryContracts: [],
+        codeRules: [
+          {
+            id: 'vigil-preset-protect-env',
+            files: ['.env.*'],
+            protectPath: true,
+            severity: 'red',
+            reason: '禁止修改生产环境配置',
+          },
+        ],
+      },
+    );
+    expect(protectHits).toHaveLength(1);
+    expect(protectHits[0]?.ruleId).toBe('vigil-preset-protect-env');
+    expect(protectHits[0]?.fixPrompt).toContain('命中受保护路径规则');
+    expect(protectHits[0]?.fixPrompt).toContain('禁止修改生产环境配置');
+    expect(protectHits[0]?.fixPrompt).not.toContain('vigil-preset-');
   });
 
   it('handleAgyPreToolUse 对 commandGuards 执行 0ms deny 与 confirm 交互卡片路由', async () => {
@@ -189,7 +215,8 @@ describe('declarative policy enforcement', () => {
     );
     expect(denied.decision).toBe('deny');
     if (denied.decision === 'deny') {
-      expect(denied.reason).toContain('block-push');
+      expect(denied.reason).toBe('【仓库安全拦截】禁止自动 push');
+      expect(denied.reason).not.toContain('block-push');
       expect(denied.reason).toContain('禁止自动 push');
     }
     expect(requestInteraction).not.toHaveBeenCalled();
@@ -238,7 +265,8 @@ describe('declarative policy enforcement', () => {
     expect(finishedRed.evidenceLevel).toBe('failing_loop');
     expect(finishedRed.deliveryReceipt?.verdict).toBe('failing_exit');
     expect(finishedRed.deliveryReceipt?.policyViolationCount).toBe(1);
-    expect(finishedRed.handoffSummary).toContain('带伤停机');
+    expect(finishedRed.handoffSummary).toContain('结束（测试未通过）');
+    expect(finishedRed.deliveryReceipt?.summary).toContain('违反项目规则：');
 
     const contractGapWave = reconcileWaveWithPolicy(makeWave(), {
       waveId: 'wave-1',

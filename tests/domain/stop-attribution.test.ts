@@ -65,8 +65,8 @@ describe('evaluateStopAttribution', () => {
     expect(attr?.kind).toBe('llm_empty_stop');
     expect(attr?.blame).toBe('llm');
     expect(attr?.severity).toBe('amber');
-    expect(attr?.label).toBe('LLM 空回早停');
-    expect(attr?.reason).toContain('1 tok');
+    expect(attr?.label).toBe('模型未执行动作提前结束');
+    expect(attr?.reason).toContain('1 tokens');
     expect(attr?.reason).toContain('deepseek-v4.1-flash');
     expect(attr?.reason).toContain('280K 上下文');
     expect(attr?.resumePrompt).toContain('工具返回后');
@@ -117,7 +117,7 @@ describe('evaluateStopAttribution', () => {
     expect(attr?.kind).toBe('llm_thinking_only_stop');
     expect(attr?.blame).toBe('llm');
     expect(attr?.severity).toBe('amber');
-    expect(attr?.label).toBe('LLM 思考后空回');
+    expect(attr?.label).toBe('模型未执行动作提前结束');
     expect(attr?.reason).toContain('2215 字');
     expect(attr?.reason).toContain('claude-opus-4');
     expect(attr?.reason).toContain('120K 上下文');
@@ -500,7 +500,7 @@ describe('evaluateStopAttribution', () => {
     expect(releaseAttr?.completedBeforeStop).toBe(true);
     expect(releaseAttr?.irreversibleCommand).toBe('mcak release 0.1.3');
     expect(releaseAttr?.retryable).toBe(false);
-    expect(releaseAttr?.label).toBe('收尾流中断（产物已落地）');
+    expect(releaseAttr?.label).toBe('输出提前中断（改动已保存）');
     expect(releaseAttr?.reason).toContain('`mcak release 0.1.3`');
     expect(releaseAttr?.resumePrompt).toContain('切勿重复执行已完成的推送/发版等不可逆操作');
 

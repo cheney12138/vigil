@@ -1290,7 +1290,9 @@ export function buildStalledCommandDiagnosis(
       ? `子任务「${workerRoleTitle.trim().slice(0, 24)}」的 `
       : '';
 
-  const diagnosisHeadline = `${prefix}${evaluation.commandKey} 已跑 ${elapsedLabel}${baselinePart} · ${cause}`;
+  const commandDisplay =
+    evaluation.commandKey === 'shell' ? '命令' : `${evaluation.commandKey} `;
+  const diagnosisHeadline = `${prefix}${commandDisplay}已运行 ${elapsedLabel}${baselinePart} · ${cause}`;
 
   const fixPart =
     evaluation.targetedFixHint ??
@@ -1300,7 +1302,9 @@ export function buildStalledCommandDiagnosis(
         ? '请检查是否在阻塞等待标准输入、交互确认或网络响应，加上非交互/超时参数后重试'
         : '请先说明卡住原因，缩小范围或改用更快、带超时的命令重试');
 
-  const steeringPrompt = `刚才卡住的命令（${evaluation.commandKey}，已耗时 ${elapsedLabel}${baselinePart}，${cause}）已手动中止。${fixPart}。`;
+  const cmdPromptSubject =
+    evaluation.commandKey === 'shell' ? '当前命令' : `「${evaluation.commandKey}」`;
+  const steeringPrompt = `${cmdPromptSubject}已运行 ${elapsedLabel}${baselinePart}仍无响应（${cause}），请先说明当前进展或中止后重试：${fixPart}。`;
 
   return {
     commandKey: evaluation.commandKey,

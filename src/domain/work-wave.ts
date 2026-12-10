@@ -10,6 +10,7 @@ import type {
   HealthLevel,
   LifecycleState,
   MulticaIssueContext,
+  MulticaIssueNode,
   NotchDotTone,
   NotchPillState,
   PendingHeadlessSteeringSummary,
@@ -44,9 +45,12 @@ import type {
 import { cleanPromptText, extractWorkerRoleTitle } from './prompt-cleaner.js';
 import {
   deriveMulticaContextFromFacts,
+  isNoiseProjectSegment,
   parseMulticaWorkdirPath,
+  resolveProjectNameFromCwd,
   resolveWorkspaceOwnership,
 } from './multica.js';
+import { humanizeToolInfo, stripLeadingCdPrefix } from './turn-projector.js';
 import { detectExecutionSurface, resolveWaveSteeringCapabilities } from './headless-control.js';
 import { isNoiseFilePath } from './code-change-analyzer.js';
 import {
@@ -185,6 +189,24 @@ const LIVE_STATE_TEXT: Readonly<Record<LifecycleState, string>> = {
   stalled: '疑似卡住',
 };
 
+const LIVE_STATE_VALUES: ReadonlySet<string> = new Set(Object.values(LIVE_STATE_TEXT));
+
+function isGenericLiveStateHeadline(text: string | undefined): boolean {
+  const trimmed = nonEmpty(text);
+  if (trimmed === undefined) {
+    return false;
+  }
+  if (LIVE_STATE_VALUES.has(trimmed)) {
+    return true;
+  }
+  for (const label of LIVE_STATE_VALUES) {
+    if (trimmed.startsWith(`${label} · `)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 const PHASE_TEXT: Readonly<Record<EpisodePhase, string>> = {
   exploring: '探索代码',
   mutating: '修改实现',
@@ -279,10 +301,90 @@ function mergeEvidenceLevels(levels: readonly EvidenceLevel[]): EvidenceLevel {
   return 'static_only';
 }
 
+function scoreIssueNodeOwnership(node: MulticaIssueNode): number {
+  let score = 0;
+  if (node.ownership === 'mine' || node.ownership === 'others') {
+    score += 4;
+  } else if (node.ownership === 'unknown') {
+    score += 1;
+  }
+  if (nonEmpty(node.ownerUserId) !== undefined) score += 2;
+  if (nonEmpty(node.ownerName) !== undefined) score += 1;
+  return score;
+}
+
+function mergeIssueTreeNodes(
+  baseTree: readonly MulticaIssueNode[] | undefined,
+  contexts: readonly (MulticaIssueContext | undefined)[],
+): readonly MulticaIssueNode[] | undefined {
+  if (baseTree === undefined || baseTree.length === 0) {
+    return baseTree;
+  }
+  const candidatesByNodeId = new Map<string, MulticaIssueNode[]>();
+  for (const ctx of contexts) {
+    if (ctx?.issueTree === undefined) continue;
+    for (const node of ctx.issueTree) {
+      const key = nonEmpty(node.id);
+      if (key === undefined) continue;
+      const list = candidatesByNodeId.get(key);
+      if (list === undefined) {
+        candidatesByNodeId.set(key, [node]);
+      } else {
+        list.push(node);
+      }
+    }
+  }
+  let changed = false;
+  const merged = baseTree.map((node) => {
+    const candidates = candidatesByNodeId.get(node.id);
+    if (candidates === undefined || candidates.length === 0) {
+      return node;
+    }
+    let winner = node;
+    let winnerScore = scoreIssueNodeOwnership(node);
+    for (const candidate of candidates) {
+      const candidateScore = scoreIssueNodeOwnership(candidate);
+      if (candidateScore > winnerScore) {
+        winner = candidate;
+        winnerScore = candidateScore;
+      }
+    }
+    const ownership = winner.ownership ?? node.ownership;
+    const ownerUserId =
+      nonEmpty(winner.ownerUserId) ??
+      nonEmpty(node.ownerUserId) ??
+      candidates.map((c) => nonEmpty(c.ownerUserId)).find((v) => v !== undefined);
+    const ownerName =
+      nonEmpty(winner.ownerName) ??
+      nonEmpty(node.ownerName) ??
+      candidates.map((c) => nonEmpty(c.ownerName)).find((v) => v !== undefined);
+    if (
+      ownership === node.ownership &&
+      ownerUserId === node.ownerUserId &&
+      ownerName === node.ownerName
+    ) {
+      return node;
+    }
+    changed = true;
+    return {
+      ...node,
+      ...(ownership === undefined ? {} : { ownership }),
+      ...(ownerUserId === undefined ? {} : { ownerUserId }),
+      ...(ownerName === undefined ? {} : { ownerName }),
+    };
+  });
+  return changed ? merged : baseTree;
+}
+
 function scoreMulticaContext(ctx: MulticaIssueContext): number {
   let score = 0;
   if (ctx.issueTree !== undefined && ctx.issueTree.length > 0) {
     score += 1000 + ctx.issueTree.length * 10;
+    for (const node of ctx.issueTree) {
+      if (scoreIssueNodeOwnership(node) > 0) {
+        score += 1;
+      }
+    }
   }
   if (nonEmpty(ctx.rootTitle) !== undefined) score += 100;
   if (nonEmpty(ctx.rootIdentifier) !== undefined) score += 50;
@@ -321,10 +423,12 @@ function pickBestMulticaContext(
   const ownership = ownerCandidate?.ownership ?? best.ownership;
   const ownerUserId = nonEmpty(best.ownerUserId) ?? nonEmpty(ownerCandidate?.ownerUserId);
   const ownerName = nonEmpty(best.ownerName) ?? nonEmpty(ownerCandidate?.ownerName);
+  const mergedTree = mergeIssueTreeNodes(best.issueTree, contexts);
   if (
     ownership === best.ownership &&
     ownerUserId === best.ownerUserId &&
-    ownerName === best.ownerName
+    ownerName === best.ownerName &&
+    mergedTree === best.issueTree
   ) {
     return best;
   }
@@ -333,6 +437,7 @@ function pickBestMulticaContext(
     ...(ownership === undefined ? {} : { ownership }),
     ...(ownerUserId === undefined ? {} : { ownerUserId }),
     ...(ownerName === undefined ? {} : { ownerName }),
+    ...(mergedTree === undefined ? {} : { issueTree: mergedTree }),
   };
 }
 
@@ -440,7 +545,11 @@ function applyLiveIssueTreeStatus(
 
 function isGenericMulticaPrompt(text: string): boolean {
   const trimmed = text.trim();
-  return trimmed === '处理新指派 Issue 任务' || trimmed === '处理收件箱里的消息';
+  return (
+    trimmed === '处理新指派 Issue 任务' ||
+    trimmed === '处理收件箱里的消息' ||
+    trimmed === '执行 Multica 任务'
+  );
 }
 
 function multicaSubIssueKey(session: WorkWaveSessionInput): string {
@@ -519,16 +628,7 @@ function normalizeWorkspaceId(cwd: string, sessionId: string): string {
 
 /** Readable project label: turn bare home dir (`/Users/foo`) into `~ 主目录` instead of username. */
 function projectNameOf(cwd: string): string {
-  const normalized = cwd.replace(/\\/gu, '/').replace(/\/+$/u, '');
-  if (normalized.length === 0) {
-    return UNKNOWN_PROJECT_NAME;
-  }
-  if (/^\/(?:Users|home)\/[^/]+$/u.test(normalized)) {
-    return '~ 主目录';
-  }
-  const index = normalized.lastIndexOf('/');
-  const tail = index >= 0 ? normalized.slice(index + 1) : normalized;
-  return tail.length === 0 ? normalized : tail;
+  return resolveProjectNameFromCwd(cwd);
 }
 
 /**
@@ -852,9 +952,10 @@ function buildWorker(
           : isRunning
             ? session.liveState
             : 'idle';
-  const safeHeadline = isLegacyAlertRatioHeadline(session.headline)
-    ? undefined
-    : nonEmpty(session.headline);
+  const safeHeadline =
+    isLegacyAlertRatioHeadline(session.headline) || isGenericLiveStateHeadline(session.headline)
+      ? undefined
+      : nonEmpty(session.headline);
   const phaseLabel =
     turn !== undefined
       ? PHASE_TEXT[turn.dominantPhase]
@@ -862,11 +963,13 @@ function buildWorker(
         ? PHASE_TEXT[lastEpisode.phase]
         : undefined;
   const fallbackSnippet =
-    nonEmpty(turn?.liveProgressNote) ?? safeHeadline ?? phaseLabel ?? LIVE_STATE_TEXT[liveState];
+    nonEmpty(turn?.liveProgressNote) ?? safeHeadline ?? phaseLabel;
   const promptSnippet =
     cleanedPrompt.length > 0
       ? clip(cleanedPrompt, MAX_PROMPT_SNIPPET_CHARS)
-      : clip(fallbackSnippet, MAX_PROMPT_SNIPPET_CHARS);
+      : fallbackSnippet === undefined
+        ? ''
+        : clip(fallbackSnippet, MAX_PROMPT_SNIPPET_CHARS);
   const health = turnHealthFor(projection, turn);
   const startedAt = turn?.startedAt ?? episodes[0]?.startedAt ?? session.lastActivityAt;
   const endedAt =
@@ -1108,7 +1211,11 @@ function buildFactualTurnSummary(
     if (changed.length > 0) {
       return clip(`进行中 · ${changed}`, MAX_WAVE_SUMMARY_CHARS);
     }
-    return clip(`进行中 · 已执行 ${worker.actionCount} 次动作`, MAX_WAVE_SUMMARY_CHARS);
+    const inspected = describeFiles('已查阅', worker.inspectedFiles);
+    if (inspected.length > 0) {
+      return clip(`进行中 · ${inspected}`, MAX_WAVE_SUMMARY_CHARS);
+    }
+    return '正在分析与执行';
   }
 
   const assistantSummary = nonEmpty(turn?.assistantSummary);
@@ -1456,11 +1563,14 @@ function buildLiveSteering(input: {
   }
 
   if (input.liveState === 'stalled') {
-    const step = nonEmpty(turn?.currentStepLabel) ?? '当前步骤';
+    const step = nonEmpty(turn?.currentStepLabel);
     return {
       decision: 'intervene',
       headline: '当前步骤长时间无响应',
-      detail: `${step}已经很久没有回响应，可能卡在交互提示或长命令上。`,
+      detail:
+        step === undefined
+          ? '当前任务已经很久没有回响应，可能卡在交互提示或长命令上。'
+          : `${step}已经很久没有回响应，可能卡在交互提示或长命令上。`,
       recommendedAction: LIVE_INTERVENE_ACTION,
       steeringPrompt:
         '请汇报当前进度：卡在哪一步、已经等了多久；如果卡在长命令上就中止它，换一条更短、能输出中间结果的命令重试。',
@@ -1734,42 +1844,35 @@ function shortToolTarget(detail: string): string {
 }
 
 function formatLiveToolStep(tool: WorkWaveActiveToolInput): string {
-  const name = tool.toolName.trim().toLowerCase();
+  const info = humanizeToolInfo(tool.toolName);
   const detail = nonEmpty(tool.detail);
-  if (name === 'subagent') {
-    return detail === undefined ? '等待子任务返回' : `等待子任务：${clip(collapse(detail), 36)}`;
+  switch (info.kind) {
+    case 'subagent':
+      return detail === undefined
+        ? info.actionPhrase
+        : `等待子任务：${clip(collapse(detail), 36)}`;
+    case 'verify':
+      return detail === undefined
+        ? '执行校验命令'
+        : `执行校验：${clip(stripLeadingCdPrefix(detail), 42)}`;
+    case 'command':
+      return detail === undefined
+        ? '执行终端命令'
+        : `调用命令：${clip(stripLeadingCdPrefix(detail), 42)}`;
+    case 'edit':
+      return detail === undefined
+        ? info.actionPhrase
+        : `${info.actionPhrase}：${shortToolTarget(detail)}`;
+    case 'read':
+    case 'search':
+      return detail === undefined
+        ? info.actionPhrase
+        : `${info.actionPhrase}：${shortToolTarget(detail)}`;
+    case 'other':
+      return detail === undefined
+        ? `调用工具：${info.displayName}`
+        : `调用工具：${info.displayName}（${shortToolTarget(detail)}）`;
   }
-  if (
-    name === 'bash' ||
-    name === 'run_command' ||
-    name === 'run_shell_command' ||
-    name.includes('run_checks')
-  ) {
-    return detail === undefined ? '执行终端命令' : `调用命令：${clip(collapse(detail), 42)}`;
-  }
-  if (
-    name === 'edit' ||
-    name === 'edit_file' ||
-    name === 'write' ||
-    name === 'write_file' ||
-    name.includes('apply_edits')
-  ) {
-    return detail === undefined ? '修改代码文件' : `修改文件：${shortToolTarget(detail)}`;
-  }
-  if (
-    name === 'read' ||
-    name === 'read_file' ||
-    name === 'grep' ||
-    name === 'find' ||
-    name.includes('search') ||
-    name.includes('outline') ||
-    name.includes('read_slices')
-  ) {
-    return detail === undefined ? '检索代码文件' : `检索阅读：${shortToolTarget(detail)}`;
-  }
-  return detail === undefined
-    ? `调用工具：${tool.toolName.trim() || 'tool'}`
-    : `调用工具：${tool.toolName.trim()}（${shortToolTarget(detail)}）`;
 }
 
 function isUserQuestionToolName(toolName: string): boolean {
@@ -1808,6 +1911,19 @@ function resolveEntryCurrentStep(entry: WorkerEntry): {
       currentStepLabel: formatLiveToolStep(activeTool),
     };
   }
+  const rawTurnLabel = nonEmpty(turn?.currentStepLabel);
+  if (session.liveState === 'thinking' && activeTool === undefined) {
+    const progressNote = nonEmpty(turn?.liveProgressNote);
+    const thinkingTs =
+      rawTurnLabel !== undefined && THINKING_STEP_LABELS.has(rawTurnLabel)
+        ? (turn?.currentStepStartedAt ?? session.lastActivityAt)
+        : session.lastActivityAt;
+    return {
+      currentStepStartedAt: thinkingTs,
+      currentStepLabel:
+        progressNote !== undefined ? clip(collapse(progressNote), 60) : 'LLM 深度思考中',
+    };
+  }
   const runningTimelineStep = (turn?.timeline ?? []).find(
     (step) => step.status === 'running' && !THINKING_STEP_LABELS.has(step.label),
   );
@@ -1818,7 +1934,6 @@ function resolveEntryCurrentStep(entry: WorkerEntry): {
     };
   }
   const fallbackTs = turn?.currentStepStartedAt ?? session.lastActivityAt;
-  const rawTurnLabel = nonEmpty(turn?.currentStepLabel);
   // 思考类标签只是占位：下面按 liveState 重新定档，避免「思考」盖掉「压缩/等回答」。
   const turnLabel =
     rawTurnLabel !== undefined && !THINKING_STEP_LABELS.has(rawTurnLabel)
@@ -2315,25 +2430,37 @@ function buildStalledGuardrail(
     };
   }
   let reason: string;
+  let steeringPrompt: string;
   if (isChildWorker && workerName !== undefined) {
     reason = `子任务「${clip(workerName, 28)}」${detail}`;
+    steeringPrompt = `${reason}，请先说明当前进展，或中止后换用更轻量的命令重试。`;
   } else if (errMsg !== undefined) {
     reason = detail;
+    steeringPrompt = `${reason}，请先说明当前进展，或中止后换用更轻量的命令重试。`;
   } else {
-    const stepLabel = concreteStep ?? '当前步骤';
     const elapsedMs =
       nowMs === undefined ? undefined : Math.max(0, nowMs - entry.session.lastActivityAt);
-    reason =
-      elapsedMs !== undefined && elapsedMs >= STALL_DURATION_DISPLAY_THRESHOLD_MS
-        ? `当前步骤「${stepLabel}」 · 已停滞 ${formatStallDuration(elapsedMs)}`
-        : `当前步骤「${stepLabel}」长时间无响应`;
+    if (concreteStep === undefined) {
+      reason =
+        elapsedMs !== undefined && elapsedMs >= STALL_DURATION_DISPLAY_THRESHOLD_MS
+          ? `当前任务已停滞 ${formatStallDuration(elapsedMs)}`
+          : '当前任务长时间无响应';
+      steeringPrompt =
+        '当前任务已长时间无响应，请先说明当前进展，或中止后缩小范围、换用更轻量的命令重试。';
+    } else {
+      reason =
+        elapsedMs !== undefined && elapsedMs >= STALL_DURATION_DISPLAY_THRESHOLD_MS
+          ? `当前步骤「${concreteStep}」 · 已停滞 ${formatStallDuration(elapsedMs)}`
+          : `当前步骤「${concreteStep}」长时间无响应`;
+      steeringPrompt = `「${concreteStep}」已长时间无响应，请先说明当前进展，或中止后缩小范围、换用更轻量的命令重试。`;
+    }
   }
   return {
     code: 'stalled',
     severity: 'red',
     proactiveBanner: true,
     reason,
-    steeringPrompt: `刚才${reason}，已手动中止该命令。请先说明卡住原因，然后缩小范围或改用更快、带排除目录/超时的命令重试。`,
+    steeringPrompt,
   };
 }
 
@@ -4652,13 +4779,18 @@ function buildWorkspaceSummary(
     ...(multicaRequirement === undefined ? {} : { multicaRequirement }),
     waveIssues: enrichedWaves.map((wave) => wave.multicaIssue),
   });
+  const rawOwnerProjectName = nonEmpty(workspaceOwner.projectName);
+  const safeOwnerProjectName =
+    rawOwnerProjectName !== undefined && !isNoiseProjectSegment(rawOwnerProjectName)
+      ? rawOwnerProjectName
+      : undefined;
   const projectName = isMulticaWorkspace
     ? resolveMulticaWorkspaceProjectName(
         multicaRequirement,
         workspaceOwner.multicaIssue,
         workspaceOwner.cwd,
       )
-    : (nonEmpty(workspaceOwner.projectName) ?? projectNameOf(workspaceOwner.cwd));
+    : (safeOwnerProjectName ?? projectNameOf(workspaceOwner.cwd));
 
   return {
     id: workspaceId,

@@ -44,6 +44,11 @@ private struct LlmProfileEditorDraft: Equatable {
     }
 }
 
+private enum LlmSaveOrigin {
+    case assignment
+    case providerList
+}
+
 struct LlmSettingsView: View {
     let store: PulseStore
     var showPageHeader: Bool = true
@@ -64,9 +69,11 @@ struct LlmSettingsView: View {
     @State private var expandedProfileIds: Set<String> = []
     @State private var confirmingDeleteProfileId: String? = nil
     @State private var isEditorOpen: Bool = false
+    @State private var isAdvancedProtocolExpanded: Bool = false
     @State private var editorDraft: LlmProfileEditorDraft = LlmProfileEditorDraft()
     @State private var revealApiKeyInEditor: Bool = false
     @State private var closeEditorOnNextSaveSuccess: Bool = false
+    @State private var lastSaveOrigin: LlmSaveOrigin = .assignment
 
     private var snapshot: LlmConfigSnapshot? {
         store.llmConfig
@@ -93,8 +100,8 @@ struct LlmSettingsView: View {
         VStack(alignment: .leading, spacing: 0) {
             if showPageHeader {
                 SettingsPageHeader(
-                    title: "模型接入",
-                    subtitle: "自动发现本机已登录模型渠道，为「手办解读」与「经验复核」独立指定模型，或按厂商预设接入外部与本地模型，修改后实时热生效。"
+                    title: "外部模型配置",
+                    subtitle: "自动发现本机已登录模型渠道，为「灵动岛异常解读」与「经验复核」独立指定模型，或接入外部与本地模型。灵动岛异常解读仅在点击灵动岛任务卡左侧 AI 图标时触发，不点不调用不花钱。"
                 )
             }
 
@@ -145,8 +152,8 @@ struct LlmSettingsView: View {
             profile: assetProfile
         )
 
-        let masterTitle = "启用外部模型（手办解读与 AI 复核）"
-        let masterDescription = "开启后将按下方场景分配自动调用外部或本地模型；关闭时仅运行本地 0-Token 规则引擎。"
+        let masterTitle = "启用外部模型（灵动岛异常解读与 AI 复核）"
+        let masterDescription = "开启后按下方场景分配调用外部或本地模型；关闭时仅运行本地 0-Token 规则引擎。"
 
         return VigilSettingsSection("外部模型与场景分配", isFirst: true) {
             // Row 1：总控行（右侧仅保留开关）
@@ -159,6 +166,7 @@ struct LlmSettingsView: View {
                     accessibilityTitle: masterTitle,
                     isDisabled: !store.isConnected || store.isLlmConfigSaving
                 ) { nextValue in
+                    lastSaveOrigin = .assignment
                     store.saveLlmConfig(["enabled": nextValue])
                 }
             } footer: {
@@ -181,17 +189,19 @@ struct LlmSettingsView: View {
                 connectionPendingRow
             }
 
-            if let feedback = store.lastLlmSaveFeedback, !feedback.message.isEmpty {
+            if let feedback = store.lastLlmSaveFeedback,
+               !feedback.message.isEmpty,
+               lastSaveOrigin == .assignment {
                 VigilSettingsDivider()
                 saveFeedbackBanner(ok: feedback.ok, message: feedback.message)
             }
 
             VigilSettingsDivider()
 
-            // Row 2：手办解读 & 异常诊断（行内分配 + 实时测试）
+            // Row 2：灵动岛异常解读（行内分配 + 实时测试）
             roleAssignmentBlock(
-                title: "手办解读 & 异常诊断",
-                description: "用于生成灵动岛高光叙事、卡死诊断与根因提示，建议选用低延迟模型。",
+                title: "灵动岛异常解读",
+                description: "点击灵动岛任务卡左侧 AI 图标时触发，不点不调用不花钱；用于生成卡死诊断、异常归因与高光叙事，建议选用低延迟模型。",
                 testTargetKey: "diagnosis",
                 profileId: $draftDiagnosisProfileId,
                 modelId: $draftDiagnosisModel,
@@ -207,12 +217,13 @@ struct LlmSettingsView: View {
             VigilSettingsRow(
                 title: "经验沉淀 · AI 复核与改写",
                 description: shareAssetReviewWithDiagnosis
-                    ? "与手办解读共用：当前沿用 \(sharedDiagnosisSummary(diagnosisProfile: diagnosisProfile))"
+                    ? "与灵动岛异常解读共用：当前沿用 \(sharedDiagnosisSummary(diagnosisProfile: diagnosisProfile))"
                     : "独立指定用于单卡 AI 复核与改写的推理模型"
             ) {
                 VigilAnimatedToggle(
                     isOn: shareAssetReviewWithDiagnosis,
-                    accessibilityTitle: "与手办解读共用同一模型"
+                    accessibilityTitle: "与灵动岛异常解读共用同一模型",
+                    isDisabled: !store.isConnected || store.isLlmConfigSaving
                 ) { nextValue in
                     shareAssetReviewWithDiagnosis = nextValue
                     if !nextValue && draftAssetReviewProfileId.isEmpty {
@@ -222,6 +233,7 @@ struct LlmSettingsView: View {
                             draftAssetReviewApiFormat = first.apiFormat
                         }
                     }
+                    applyRoleAssignmentsIfValid()
                 }
             }
 
@@ -270,7 +282,7 @@ struct LlmSettingsView: View {
             HStack(spacing: 10) {
                 ProgressView()
                     .controlSize(.small)
-                Text("正在扫描本机已登录渠道与 `~/.vigil/models.json` 配置…")
+                Text("正在扫描本机已登录的模型渠道与本地配置…")
                     .font(VigilSettingsTypography.body)
                     .foregroundStyle(VigilSettingsTheme.rowDescription)
                     .fixedSize(horizontal: false, vertical: true)
@@ -350,6 +362,7 @@ struct LlmSettingsView: View {
                                 modelId.wrappedValue = item.defaultModel
                                 let matchingOption = item.models.first { $0.id == item.defaultModel }
                                 apiFormat.wrappedValue = matchingOption?.apiFormat ?? item.apiFormat
+                                applyRoleAssignmentsIfValid()
                             } label: {
                                 Text("\(item.name) (\(item.sourceBadgeLabel))")
                             }
@@ -397,6 +410,9 @@ struct LlmSettingsView: View {
                                 apiFormat.wrappedValue = selectedProfile?.apiFormat
                             }
                         }
+                        .onSubmit {
+                            applyRoleAssignmentsIfValid()
+                        }
 
                     if let options = selectedProfile?.models, !options.isEmpty {
                         Menu {
@@ -404,6 +420,7 @@ struct LlmSettingsView: View {
                                 Button {
                                     modelId.wrappedValue = option.id
                                     apiFormat.wrappedValue = option.apiFormat ?? selectedProfile?.apiFormat
+                                    applyRoleAssignmentsIfValid()
                                 } label: {
                                     let fmtLabel = LlmApiFormat.shortBadge(
                                         for: option.apiFormat ?? selectedProfile?.apiFormat ?? LlmApiFormat.openaiCompletions.rawValue
@@ -459,7 +476,8 @@ struct LlmSettingsView: View {
         let baseUrl = selectedProfile?.baseUrl ?? fallbackActive?.baseUrl ?? ""
         let rawSource = selectedProfile?.source ?? fallbackActive?.source ?? ""
         let rawSourceDetail = selectedProfile?.sourceDetail ?? fallbackActive?.sourceDetail ?? ""
-        let sourceText = rawSourceDetail.isEmpty ? sourceDisplayLabel(rawSource) : rawSourceDetail
+        let friendlySource = sourceDisplayLabel(rawSource)
+        let sourceText = friendlySource.isEmpty ? rawSourceDetail : friendlySource
         let hasApiKey = selectedProfile?.hasApiKey ?? fallbackActive?.hasApiKey ?? false
         let maskedApiKey = selectedProfile?.maskedApiKey ?? fallbackActive?.maskedApiKey
 
@@ -483,6 +501,7 @@ struct LlmSettingsView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .frame(minWidth: 0, alignment: .leading)
+                    .help(rawSourceDetail.isEmpty ? baseUrl : "配置来源：\(rawSourceDetail)")
 
                 Text("·")
                     .font(VigilSettingsTypography.code)
@@ -507,42 +526,34 @@ struct LlmSettingsView: View {
         if !resolvedModel.isEmpty {
             return resolvedModel
         }
-        return "当前手办解读模型"
+        return "当前灵动岛异常解读模型"
     }
 
     private var unsavedAssignmentBar: some View {
-        let canApply = store.isConnected
-            && !store.isLlmConfigSaving
-            && !draftDiagnosisProfileId.isEmpty
-            && !draftDiagnosisModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && (shareAssetReviewWithDiagnosis
-                || (!draftAssetReviewProfileId.isEmpty
-                    && !draftAssetReviewModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+        let canApply = canApplyRoleAssignments
 
         return HStack(spacing: 10) {
             HStack(spacing: 6) {
-                Circle()
-                    .fill(PulsePalette.amber)
-                    .frame(width: 5.5, height: 5.5)
-                Text("有未应用的模型分配变更")
+                Image(systemName: "exclamationmark.circle.fill")
+                    .font(VigilSettingsTypography.controlStrong)
+                    .foregroundStyle(PulsePalette.amber)
+                Text("有未保存修改：点击「保存并生效」或按回车后才会应用")
                     .font(VigilSettingsTypography.control)
                     .foregroundStyle(PulsePalette.warn)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .frame(minWidth: 0, alignment: .leading)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
-            Spacer(minLength: 4)
-
-            VigilActionButton(title: "还原", tone: .neutral) {
+            VigilActionButton(title: "还原", tone: .neutral, compact: true) {
                 syncDraftsFromSnapshot(force: true)
             }
             .disabled(store.isLlmConfigSaving)
 
             VigilActionButton(
-                title: store.isLlmConfigSaving ? "应用中…" : "应用并热生效",
+                title: store.isLlmConfigSaving ? "保存中…" : "保存并生效",
                 icon: store.isLlmConfigSaving ? "hourglass" : "checkmark.circle",
-                tone: isEditorOpen ? .accent : .primary
+                tone: isEditorOpen ? .accent : .primary,
+                compact: true
             ) {
                 applyRoleAssignments()
             }
@@ -551,14 +562,25 @@ struct LlmSettingsView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 11)
+        .background(PulsePalette.amber.opacity(0.11))
+        .overlay(
+            Rectangle()
+                .fill(PulsePalette.amber.opacity(0.32))
+                .frame(height: 1),
+            alignment: .top
+        )
     }
 
     private func saveFeedbackBanner(ok: Bool, message: String) -> some View {
-        HStack(spacing: 8) {
+        let displayMessage = (ok && message == "模型配置已保存")
+            ? "模型配置已保存并立即生效"
+            : message
+
+        return HStack(spacing: 8) {
             Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                 .font(VigilSettingsTypography.controlStrong)
 
-            Text(message)
+            Text(displayMessage)
                 .font(VigilSettingsTypography.control)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -611,10 +633,17 @@ struct LlmSettingsView: View {
                         .monospacedDigit()
                         .foregroundStyle(VigilSettingsTheme.rowTitle)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text("本机渠道自动读取自 ~/.pi/agent/models.json、Claude Code、Codex、CC Switch 与环境变量；自定义渠道保存在 ~/.vigil/models.json。")
-                        .font(VigilSettingsTypography.body)
-                        .foregroundStyle(VigilSettingsTheme.rowDescription)
-                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 5) {
+                        Text("自动扫描本机已登录 AI 工具与环境变量，也支持手动添加外部模型。")
+                            .font(VigilSettingsTypography.body)
+                            .foregroundStyle(VigilSettingsTheme.rowDescription)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Image(systemName: "info.circle")
+                            .font(VigilSettingsTypography.caption)
+                            .foregroundStyle(VigilSettingsTheme.metaText)
+                            .help("自动读取 ~/.pi/agent/models.json、Claude Code、Codex、CC Switch 与环境变量；自定义渠道保存在 ~/.vigil/models.json。")
+                    }
                 }
                 .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
@@ -636,6 +665,7 @@ struct LlmSettingsView: View {
                     ) {
                         if isEditorOpen && !editorDraft.isEditingExisting {
                             isEditorOpen = false
+                            isAdvancedProtocolExpanded = false
                         } else {
                             openNewProfileEditor()
                         }
@@ -645,6 +675,13 @@ struct LlmSettingsView: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 13)
+
+            if let feedback = store.lastLlmSaveFeedback,
+               !feedback.message.isEmpty,
+               lastSaveOrigin == .providerList {
+                VigilSettingsDivider()
+                saveFeedbackBanner(ok: feedback.ok, message: feedback.message)
+            }
 
             if isEditorOpen {
                 VigilSettingsDivider()
@@ -734,7 +771,7 @@ struct LlmSettingsView: View {
                                 Circle()
                                     .fill(PulsePalette.emerald)
                                     .frame(width: 5.5, height: 5.5)
-                                Text("解读中")
+                                Text("灵动岛异常解读")
                                     .font(VigilSettingsTypography.captionMedium)
                                     .foregroundStyle(PulsePalette.emerald.opacity(0.92))
                             }
@@ -799,12 +836,12 @@ struct LlmSettingsView: View {
                             Button("编辑") {
                                 openEditEditor(for: profile)
                             }
-                            Button("设为解读模型") {
+                            Button("设为灵动岛异常解读") {
                                 setAsDiagnosis(profile: profile)
                             }
                             .disabled(!store.isConnected || store.isLlmConfigSaving)
 
-                            Button("设为复核模型") {
+                            Button("设为经验复核模型") {
                                 setAsAssetReview(profile: profile)
                             }
                             .disabled(!store.isConnected || store.isLlmConfigSaving)
@@ -817,14 +854,17 @@ struct LlmSettingsView: View {
                         }
                     } else {
                         if isDiagnosis {
-                            Text("当前解读")
-                                .font(VigilSettingsTypography.captionMedium)
-                                .foregroundStyle(VigilSettingsTheme.metaText)
-                                .fixedSize(horizontal: true, vertical: false)
-                                .padding(.horizontal, 6)
+                            VigilActionButton(
+                                title: isTesting(key: targetKey) ? "测试中…" : "测试",
+                                tone: .neutral
+                            ) {
+                                store.testLlmConfig(["profileId": profile.id], targetKey: targetKey)
+                            }
+                            .disabled(!store.isConnected || store.isLlmConfigTesting)
+                            .opacity((!store.isConnected || store.isLlmConfigTesting) ? 0.56 : 1.0)
                         } else {
                             VigilActionButton(
-                                title: "设为解读",
+                                title: "设为灵动岛异常解读",
                                 tone: .neutral
                             ) {
                                 setAsDiagnosis(profile: profile)
@@ -838,6 +878,11 @@ struct LlmSettingsView: View {
                                 store.testLlmConfig(["profileId": profile.id], targetKey: targetKey)
                             }
                             .disabled(!store.isConnected || store.isLlmConfigTesting)
+
+                            Button("设为经验复核模型") {
+                                setAsAssetReview(profile: profile)
+                            }
+                            .disabled(!store.isConnected || store.isLlmConfigSaving)
 
                             Button("复制为自定义渠道") {
                                 openCopyEditor(from: profile)
@@ -863,6 +908,7 @@ struct LlmSettingsView: View {
                     }
                     VigilActionButton(title: "确认删除", tone: .destructive) {
                         confirmingDeleteProfileId = nil
+                        lastSaveOrigin = .providerList
                         store.saveLlmConfig(["deleteProfileId": profile.id])
                     }
                     .disabled(!store.isConnected || store.isLlmConfigSaving)
@@ -1036,21 +1082,9 @@ struct LlmSettingsView: View {
                     }
                     .padding(.vertical, 1)
                 }
-
-                if editorDraft.docsHint != nil || editorDraft.envVarHint != nil {
-                    let parts = [editorDraft.docsHint, editorDraft.envVarHint.map { "环境变量：\($0)" }]
-                        .compactMap { $0 }
-                        .filter { !$0.isEmpty }
-                    if !parts.isEmpty {
-                        Text(parts.joined(separator: "  ·  "))
-                            .font(VigilSettingsTypography.caption)
-                            .foregroundStyle(VigilSettingsTheme.rowDescription)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
             }
 
-            // 表单字段区
+            // 表单字段区（主表单精简为名称 / Base URL / API Key / 默认模型，底层协议收入折叠区）
             VStack(alignment: .leading, spacing: 10) {
                 formFieldRow(label: "渠道名称") {
                     TextField("例如：DeepSeek 主力", text: $editorDraft.name)
@@ -1060,30 +1094,6 @@ struct LlmSettingsView: View {
                         .padding(.horizontal, 10)
                         .padding(.vertical, 7)
                         .background(inputFieldBackground)
-                }
-
-                formFieldRow(label: "协议格式") {
-                    VigilSegmentedPicker(
-                        options: LlmApiFormat.allCases.map(\.rawValue),
-                        selection: editorDraft.apiFormat,
-                        titleForOption: { LlmApiFormat.shortBadge(for: $0) }
-                    ) { nextFormat in
-                        editorDraft.apiFormat = nextFormat
-                        if nextFormat == LlmApiFormat.anthropicMessages.rawValue
-                            && editorDraft.authHeaderMode == LlmAuthHeaderMode.bearer.rawValue {
-                            editorDraft.authHeaderMode = LlmAuthHeaderMode.xApiKey.rawValue
-                        }
-                    }
-                }
-
-                formFieldRow(label: "鉴权方式") {
-                    VigilSegmentedPicker(
-                        options: LlmAuthHeaderMode.allCases.map(\.rawValue),
-                        selection: editorDraft.authHeaderMode,
-                        titleForOption: { LlmAuthHeaderMode.displayLabel(for: $0) }
-                    ) { nextMode in
-                        editorDraft.authHeaderMode = nextMode
-                    }
                 }
 
                 formFieldRow(label: "Base URL") {
@@ -1213,6 +1223,50 @@ struct LlmSettingsView: View {
                         }
                     }
                 }
+                DisclosureGroup("高级协议设置（选填，已按服务商自动匹配）", isExpanded: $isAdvancedProtocolExpanded) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        formFieldRow(label: "协议格式") {
+                            VigilSegmentedPicker(
+                                options: LlmApiFormat.allCases.map(\.rawValue),
+                                selection: editorDraft.apiFormat,
+                                titleForOption: { LlmApiFormat.shortBadge(for: $0) }
+                            ) { nextFormat in
+                                editorDraft.apiFormat = nextFormat
+                                if nextFormat == LlmApiFormat.anthropicMessages.rawValue
+                                    && editorDraft.authHeaderMode == LlmAuthHeaderMode.bearer.rawValue {
+                                    editorDraft.authHeaderMode = LlmAuthHeaderMode.xApiKey.rawValue
+                                }
+                            }
+                        }
+
+                        formFieldRow(label: "鉴权方式") {
+                            VigilSegmentedPicker(
+                                options: LlmAuthHeaderMode.allCases.map(\.rawValue),
+                                selection: editorDraft.authHeaderMode,
+                                titleForOption: { LlmAuthHeaderMode.displayLabel(for: $0) }
+                            ) { nextMode in
+                                editorDraft.authHeaderMode = nextMode
+                            }
+                        }
+
+                        if editorDraft.docsHint != nil || editorDraft.envVarHint != nil {
+                            let parts = [editorDraft.docsHint, editorDraft.envVarHint.map { "环境变量：\($0)" }]
+                                .compactMap { $0 }
+                                .filter { !$0.isEmpty }
+                            if !parts.isEmpty {
+                                Text(parts.joined(separator: "  ·  "))
+                                    .font(VigilSettingsTypography.caption)
+                                    .foregroundStyle(VigilSettingsTheme.metaText)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    .padding(.top, 10)
+                }
+                .font(VigilSettingsTypography.control)
+                .foregroundStyle(VigilSettingsTheme.rowDescription)
+                .tint(VigilSettingsTheme.rowDescription)
+                .padding(.top, 2)
             }
 
             if store.testingLlmTargetKey == "form_draft" {
@@ -1235,6 +1289,7 @@ struct LlmSettingsView: View {
 
                 VigilActionButton(title: "取消", tone: .neutral) {
                     isEditorOpen = false
+                    isAdvancedProtocolExpanded = false
                     revealApiKeyInEditor = false
                     closeEditorOnNextSaveSuccess = false
                 }
@@ -1423,6 +1478,21 @@ struct LlmSettingsView: View {
         }
     }
 
+    private var canApplyRoleAssignments: Bool {
+        store.isConnected
+            && !store.isLlmConfigSaving
+            && !draftDiagnosisProfileId.isEmpty
+            && !draftDiagnosisModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && (shareAssetReviewWithDiagnosis
+                || (!draftAssetReviewProfileId.isEmpty
+                    && !draftAssetReviewModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+    }
+
+    private func applyRoleAssignmentsIfValid() {
+        guard canApplyRoleAssignments else { return }
+        applyRoleAssignments()
+    }
+
     private func applyRoleAssignments() {
         let diagModel = draftDiagnosisModel.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !draftDiagnosisProfileId.isEmpty, !diagModel.isEmpty else { return }
@@ -1459,6 +1529,7 @@ struct LlmSettingsView: View {
             ]
         }
 
+        lastSaveOrigin = .assignment
         store.saveLlmConfig(payload)
     }
 
@@ -1475,6 +1546,7 @@ struct LlmSettingsView: View {
         draftDiagnosisModel = model
         draftDiagnosisApiFormat = fmt
 
+        lastSaveOrigin = .providerList
         store.saveLlmConfig([
             "diagnosis": [
                 "profileId": profile.id,
@@ -1496,6 +1568,7 @@ struct LlmSettingsView: View {
         draftAssetReviewModel = model
         draftAssetReviewApiFormat = fmt
 
+        lastSaveOrigin = .providerList
         store.saveLlmConfig([
             "assetReview": [
                 "profileId": profile.id,
@@ -1507,6 +1580,7 @@ struct LlmSettingsView: View {
 
     private func openNewProfileEditor() {
         revealApiKeyInEditor = false
+        isAdvancedProtocolExpanded = false
         closeEditorOnNextSaveSuccess = false
         editorDraft = LlmProfileEditorDraft()
         if let firstPreset = presets.first {
@@ -1517,6 +1591,7 @@ struct LlmSettingsView: View {
 
     private func openCopyEditor(from profile: LlmProviderProfileView) {
         revealApiKeyInEditor = false
+        isAdvancedProtocolExpanded = false
         closeEditorOnNextSaveSuccess = false
         editorDraft = LlmProfileEditorDraft(
             editingProfileId: nil,
@@ -1538,6 +1613,7 @@ struct LlmSettingsView: View {
 
     private func openEditEditor(for profile: LlmProviderProfileView) {
         revealApiKeyInEditor = false
+        isAdvancedProtocolExpanded = false
         closeEditorOnNextSaveSuccess = false
         let presetHint = presets.first { $0.id == profile.presetId }
         let suggested = !profile.models.isEmpty
@@ -1635,6 +1711,7 @@ struct LlmSettingsView: View {
         }
 
         closeEditorOnNextSaveSuccess = true
+        lastSaveOrigin = .providerList
         store.saveLlmConfig(["upsertProfile": upsert])
     }
 

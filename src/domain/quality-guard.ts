@@ -781,8 +781,8 @@ export function evaluateDeliveryReceipt(input: DeliveryReceiptInput): DeliveryRe
       mutatedSourceFiles: mutatedCount,
       followUpPrompt:
         shortCmd !== undefined
-          ? `本轮修改了 ${topFiles}，校验命令 \`${shortCmd}\` 因沙箱权限受限中断。请在沙箱外放行（BypassSandbox）后重跑该校验命令，确认全绿后再交付。`
-          : `本轮修改了 ${topFiles}，末次校验因沙箱权限受限中断。请在沙箱外放行（BypassSandbox）后重跑编译/测试校验，确认全绿后再交付。`,
+          ? `本轮修改了 ${topFiles}，校验命令 \`${shortCmd}\` 因沙箱权限受限中断。请关闭沙箱限制后重新运行该校验命令，确认通过后再交付。`
+          : `本轮修改了 ${topFiles}，末次校验因沙箱权限受限中断。请关闭沙箱限制后重新运行编译或测试校验，确认通过后再交付。`,
     };
   }
 
@@ -1047,13 +1047,16 @@ export function evaluateRuntimeGuardrails(
 ): GuardrailAlert | undefined {
   // 1. stalled (red)
   if (input.stalledInfo !== undefined) {
-    const stepLabel = nonEmptyText(input.stalledInfo.stepLabel) ?? '当前步骤';
+    const stepLabel = nonEmptyText(input.stalledInfo.stepLabel);
+    const reason =
+      stepLabel === undefined ? '当前任务长时间无响应' : `当前步骤「${stepLabel}」长时间无响应`;
+    const subject = stepLabel === undefined ? '当前任务' : `「${stepLabel}」`;
     return {
       code: 'stalled',
       severity: 'red',
       proactiveBanner: true,
-      reason: `当前步骤「${stepLabel}」长时间无响应`,
-      steeringPrompt: `刚才卡住的步骤「${stepLabel}」已手动中止（命令长时间无响应）。请先说明卡住原因，然后缩小范围或改用更快、带排除目录/超时的命令重试。`,
+      reason,
+      steeringPrompt: `${subject}已长时间无响应，请先说明当前进展，或中止后缩小范围、换用更轻量的命令重试。`,
     };
   }
 

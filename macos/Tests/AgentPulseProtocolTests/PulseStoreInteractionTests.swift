@@ -858,6 +858,7 @@ final class PulseStoreInteractionTests: XCTestCase {
           "health": "healthy",
           "lastActivityAt": 1759260120000,
           "headline": "running",
+          "ownership": "mine",
           "multicaRequirement": {
             "issueId": "issue-root",
             "identifier": "TRA-1600",
@@ -910,6 +911,7 @@ final class PulseStoreInteractionTests: XCTestCase {
           "health": "healthy",
           "lastActivityAt": 1759260125000,
           "headline": "running",
+          "ownership": "mine",
           "multicaRequirement": {
             "issueId": "issue-root",
             "identifier": "TRA-1600",

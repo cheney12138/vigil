@@ -356,7 +356,7 @@ describe('buildWaveHandoffSummary', () => {
     });
 
     const unverifiedMd = buildWaveHandoffSummary(unverified)!;
-    expect(unverifiedMd).toContain('⚠️ 未验证交付');
+    expect(unverifiedMd).toContain('⚠️ 改动后未跑测试');
     expect(unverifiedMd).toContain('…');
     expect(unverifiedMd).toContain('  - …其余 2 个文件');
 
@@ -368,7 +368,7 @@ describe('buildWaveHandoffSummary', () => {
       },
       codeChanges: [manyChanges[0]!],
     });
-    expect(buildWaveHandoffSummary(failing)).toContain('❌ 带伤停机');
+    expect(buildWaveHandoffSummary(failing)).toContain('❌ 结束（测试未通过）');
   });
 
   it('包含来源会话（Agent + Session ID）、会话路径与原项目目录，且正确过滤占位 ID 与 <memory>', () => {

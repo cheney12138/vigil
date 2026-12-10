@@ -214,7 +214,7 @@ struct OnboardingCoachmarkBubble: View {
                         HStack(spacing: 4) {
                             Image(systemName: "map")
                                 .font(.system(size: 10, weight: .semibold))
-                            Text("看完整设置导览")
+                            Text("查看功能使用指南")
                                 .font(NotchTypography.rowSecondaryStrong)
                         }
                         .foregroundStyle(PulsePalette.sky)

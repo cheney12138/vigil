@@ -438,7 +438,7 @@ final class Phase7NotifyTests: XCTestCase {
         XCTAssertEqual(delivered.identifier, "notif-delivery-1")
         XCTAssertEqual(delivered.content.title, "Wave 执行异常")
         XCTAssertEqual(delivered.content.subtitle, "Vigil")
-        XCTAssertEqual(delivered.content.body, "检测到连续 3 次构建失败")
+        XCTAssertEqual(delivered.content.body, "检测到连续 3 次构建失败 · 点击切回原窗口排查")
         XCTAssertEqual(delivered.content.userInfo["workspaceId"] as? String, "ws-vigil")
         XCTAssertEqual(delivered.content.userInfo["cwd"] as? String, "/Users/dev/vigil")
         XCTAssertEqual(delivered.content.userInfo["requestId"] as? String, "req-alert-9")

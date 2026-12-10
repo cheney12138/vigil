@@ -297,7 +297,7 @@ describe('claude & workbuddy hook fixes', () => {
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
         permissionDecision: 'deny',
-        permissionDecisionReason: '【仓库红线拦截 · deny-push】禁止自动 push',
+        permissionDecisionReason: '【仓库安全拦截】禁止自动 push',
       },
     });
 

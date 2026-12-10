@@ -637,7 +637,7 @@ function buildHygieneSummary(params: {
         addedCompaction = true;
         if (params.postCompactionFloorRatio !== undefined) {
           const pct = Math.round(params.postCompactionFloorRatio * 100);
-          parts.push(`底噪 ${pct}% (压缩 ${params.compactionCount} 次)`);
+          parts.push(`历史冗余 ${pct}% (压缩 ${params.compactionCount} 次)`);
         } else {
           parts.push(`已压缩 ${params.compactionCount} 次`);
         }
@@ -790,7 +790,7 @@ export function evaluateSessionHygiene(input: {
     const hitPct = recentCacheHitRatio !== undefined ? Math.round(recentCacheHitRatio * 100) : 0;
     const detail =
       recentUncachedTokens !== undefined && recentCacheHitRatio !== undefined
-        ? `近 3 步硬算未命中上下文 ${formatCompactTokens(recentUncachedTokens)}（命中率 ${hitPct}%），每轮重算严重拖慢响应`
+        ? `近 3 步未命中缓存 ${formatCompactTokens(recentUncachedTokens)}（命中率 ${hitPct}%），每轮重算严重拖慢响应`
         : `连续 ${cacheMissStreak} 步缓存命中率仅 ${hitPct}%，每轮重算严重拖慢响应`;
     reasons.push({
       code: 'cache_thrashing',
@@ -842,7 +842,7 @@ export function evaluateSessionHygiene(input: {
       reasons.push({
         code: 'compaction_floor_high',
         severity: 'alert',
-        label: '压缩后底噪偏高',
+        label: '压缩后历史冗余偏高',
         detail: `已压缩 ${compactionCount} 次，压缩后残留上下文仍占 ${floorPct}%`,
       });
     } else if (compactionCount >= 1 && postCompactionFloorRatio >= effectiveFloorWatch) {
@@ -850,7 +850,7 @@ export function evaluateSessionHygiene(input: {
       reasons.push({
         code: 'compaction_floor_high',
         severity: 'watch',
-        label: '压缩后底噪偏高',
+        label: '压缩后历史冗余偏高',
         detail: `已压缩 ${compactionCount} 次，压缩后残留上下文占 ${floorPct}%`,
       });
     }

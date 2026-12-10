@@ -471,7 +471,7 @@ final class Phase4RulesAndAuditTests: XCTestCase {
         )
         XCTAssertTrue(SettingsTab.primaryTabs.contains(.rulesAndAudit))
         XCTAssertTrue(SettingsTab.primaryTabs.contains(.assets))
-        XCTAssertEqual(SettingsTab.rulesAndAudit.title, "审批与门禁")
+        XCTAssertEqual(SettingsTab.rulesAndAudit.title, "安全拦截")
         XCTAssertEqual(SettingsTab.automation.title, "运行与守护")
     }
 
@@ -1123,20 +1123,20 @@ final class Phase4RulesAndAuditTests: XCTestCase {
 
         nav.selectRulesSubtab(.hostNativeForward)
         XCTAssertTrue(nav.canGoBack)
-        XCTAssertEqual(nav.previousRouteLabel, "审批与门禁 · Vigil 前置拦截")
+        XCTAssertEqual(nav.previousRouteLabel, "安全拦截 · Vigil 前置拦截")
 
         nav.focusAgentSource("claude-code")
         XCTAssertEqual(nav.selectedTab, .dataSources)
         XCTAssertEqual(nav.dataSourcesSubtab, .agents)
         XCTAssertEqual(nav.focusedSourceId, "claude-code")
-        XCTAssertEqual(nav.previousRouteLabel, "审批与门禁 · 原生弹窗与 Hook")
+        XCTAssertEqual(nav.previousRouteLabel, "安全拦截 · 原生弹窗与 Hook")
 
         nav.goBack()
         XCTAssertEqual(nav.selectedTab, .rulesAndAudit)
         XCTAssertEqual(nav.rulesSubtab, .hostNativeForward)
         XCTAssertNil(nav.focusedSourceId)
         XCTAssertTrue(nav.canGoForward)
-        XCTAssertEqual(nav.nextRouteLabel, "数据源与模型 · Agent 接入")
+        XCTAssertEqual(nav.nextRouteLabel, "AI 工具与模型 · AI 工具接入")
 
         nav.goForward()
         XCTAssertEqual(nav.selectedTab, .dataSources)
@@ -1153,12 +1153,12 @@ final class Phase4RulesAndAuditTests: XCTestCase {
 
         nav.goBack()
         XCTAssertTrue(nav.canGoForward)
-        XCTAssertEqual(nav.nextRouteLabel, "耗能透视")
+        XCTAssertEqual(nav.nextRouteLabel, "用量与费用")
 
         nav.navigate(to: .automation)
         XCTAssertFalse(nav.canGoForward)
         XCTAssertNil(nav.nextRouteLabel)
-        XCTAssertEqual(nav.previousRouteLabel, "审批与门禁 · Vigil 前置拦截")
+        XCTAssertEqual(nav.previousRouteLabel, "安全拦截 · Vigil 前置拦截")
     }
 
     @MainActor

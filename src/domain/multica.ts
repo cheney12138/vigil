@@ -78,6 +78,9 @@ const EXCLUDED_REPO_SEGMENTS: ReadonlySet<string> = new Set([
   'attachments',
   'tmp',
   'temp',
+  'workdir',
+  'workspace',
+  'multica_workspaces',
   'reply.md',
   'agents.md',
   'delivery.md',
@@ -86,6 +89,27 @@ const EXCLUDED_REPO_SEGMENTS: ReadonlySet<string> = new Set([
 ]);
 
 const DOC_OR_DATA_FILE_EXT_RE = /\.(?:md|txt|json|ya?ml|log|lock|toml)$/iu;
+const UUID_SEGMENT_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+const LONG_HEX_SEGMENT_RE = /^[0-9a-f]{16,}$/iu;
+const OPAQUE_DIR_SEGMENTS: ReadonlySet<string> = new Set([
+  'workdir',
+  'multica_workspaces',
+]);
+const SYSTEM_ROOT_SEGMENTS: ReadonlySet<string> = new Set([
+  'users',
+  'home',
+  'tmp',
+  'var',
+  'private',
+  'volumes',
+  'opt',
+  'etc',
+  'usr',
+  'system',
+  'library',
+  'applications',
+]);
 
 function nonEmpty(value: string | undefined): string | undefined {
   if (value === undefined) {
@@ -107,6 +131,81 @@ function clipSummary(text: string, max = MAX_TRIGGER_SUMMARY_CHARS): string {
   return `${collapsed.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
 }
 
+export function isNoiseProjectSegment(segment: string | undefined): boolean {
+  if (segment === undefined) {
+    return true;
+  }
+  const trimmed = segment.trim();
+  if (trimmed.length === 0 || trimmed === '.' || trimmed === '..' || trimmed.startsWith('.')) {
+    return true;
+  }
+  if (UUID_SEGMENT_RE.test(trimmed) || LONG_HEX_SEGMENT_RE.test(trimmed)) {
+    return true;
+  }
+  return OPAQUE_DIR_SEGMENTS.has(trimmed.toLowerCase());
+}
+
+/**
+ * 从工作目录推导可读项目名：过滤 UUID、长 hex 串及 `workdir`/`multica_workspaces` 占位目录，
+ * 必要时向上查找有意义的父目录，找不到时兜底为 `'Multica 工作区'` 或 `'工作区'`。
+ */
+export function resolveProjectNameFromCwd(cwd: string): string {
+  const normalized = cwd.replace(/\\/gu, '/').replace(/\/+$/u, '').trim();
+  if (normalized.length === 0) {
+    return 'unknown';
+  }
+  if (/^\/(?:Users|home)\/[^/]+$/u.test(normalized)) {
+    return '~ 主目录';
+  }
+  const segments = normalized.split('/').filter((segment) => segment.length > 0);
+  if (segments.length === 0) {
+    return 'unknown';
+  }
+  const tail = segments[segments.length - 1]!;
+  if (!isNoiseProjectSegment(tail)) {
+    return tail;
+  }
+
+  const multicaIndex = segments.findIndex(
+    (segment) => segment.toLowerCase() === 'multica_workspaces',
+  );
+  if (multicaIndex >= 0) {
+    const workdirIndex = segments.findIndex(
+      (segment, index) => index > multicaIndex && segment.toLowerCase() === 'workdir',
+    );
+    if (workdirIndex >= 0) {
+      for (let index = segments.length - 1; index > workdirIndex; index -= 1) {
+        const candidate = segments[index]!;
+        if (!isNoiseProjectSegment(candidate) && candidate.toLowerCase() !== 'workspace') {
+          return candidate;
+        }
+      }
+    }
+    return 'Multica 工作区';
+  }
+
+  const isPosixHomeRoot =
+    normalized.startsWith('/') &&
+    segments.length >= 2 &&
+    (segments[0] === 'Users' || segments[0] === 'home');
+
+  for (let index = segments.length - 2; index >= 0; index -= 1) {
+    if (isPosixHomeRoot && index <= 1) {
+      continue;
+    }
+    const candidate = segments[index]!;
+    if (
+      isNoiseProjectSegment(candidate) ||
+      SYSTEM_ROOT_SEGMENTS.has(candidate.toLowerCase())
+    ) {
+      continue;
+    }
+    return candidate;
+  }
+
+  return '工作区';
+}
+
 function isValidRepoSegment(segment: string | undefined): segment is string {
   if (segment === undefined) {
     return false;
@@ -116,6 +215,9 @@ function isValidRepoSegment(segment: string | undefined): segment is string {
     return false;
   }
   if (trimmed.startsWith('.')) {
+    return false;
+  }
+  if (UUID_SEGMENT_RE.test(trimmed) || LONG_HEX_SEGMENT_RE.test(trimmed)) {
     return false;
   }
   if (EXCLUDED_REPO_SEGMENTS.has(trimmed.toLowerCase())) {
@@ -421,7 +523,10 @@ export function deriveMulticaContextFromFacts(
   const triggerKind = latestTriggerKind ?? existing?.triggerKind;
   const triggerSummary = latestTriggerSummary ?? nonEmpty(existing?.triggerSummary);
   const subRepo = isValidRepoSegment(pathInfo?.subRepo) ? pathInfo.subRepo : undefined;
-  const targetRepo = subRepo ?? actionTargetRepo ?? nonEmpty(existing?.targetRepo);
+  const existingTargetRepo = isValidRepoSegment(existing?.targetRepo)
+    ? nonEmpty(existing?.targetRepo)
+    : undefined;
+  const targetRepo = subRepo ?? actionTargetRepo ?? existingTargetRepo;
   const issueUrl = nonEmpty(existing?.issueUrl);
   const rootIssueId = nonEmpty(existing?.rootIssueId);
   const rootIdentifier = nonEmpty(existing?.rootIdentifier);

@@ -169,52 +169,58 @@ describe('Command guard originScope formatting and 3-layer tagging', () => {
     }
   });
 
-  it('formats scope-specific prefix for global, private_project, repo, and undefined', () => {
+  it('formats scope-specific prefix for global, private_project, repo, and undefined without rule.id', () => {
     expect(
       formatCommandGuardReason(
-        { id: 'r1', reason: '禁止强推', originScope: 'global' },
+        { id: 'vigil-preset-deny-force-push', reason: '禁止强推', originScope: 'global' },
         'confirm',
       ),
-    ).toBe('【全局门禁 · r1】禁止强推');
+    ).toBe('【全局安全确认】禁止强推');
     expect(
       formatCommandGuardReason(
-        { id: 'r1', reason: '禁止强推', originScope: 'global' },
+        { id: 'vigil-preset-deny-force-push', reason: '禁止强推', originScope: 'global' },
         'deny',
       ),
-    ).toBe('【全局红线拦截 · r1】禁止强推');
+    ).toBe('【全局安全拦截】禁止强推');
 
     expect(
       formatCommandGuardReason(
         { id: 'r2', reason: '项目需确认', originScope: 'private_project' },
         'confirm',
       ),
-    ).toBe('【项目门禁 · r2】项目需确认');
+    ).toBe('【项目安全确认】项目需确认');
     expect(
       formatCommandGuardReason(
         { id: 'r2', reason: '项目红线', originScope: 'private_project' },
         'deny',
       ),
-    ).toBe('【项目红线拦截 · r2】项目红线');
+    ).toBe('【项目安全拦截】项目红线');
 
     expect(
       formatCommandGuardReason(
         { id: 'r3', reason: '仓库需确认', originScope: 'repo' },
         'confirm',
       ),
-    ).toBe('【仓库门禁 · r3】仓库需确认');
+    ).toBe('【仓库安全确认】仓库需确认');
     expect(
       formatCommandGuardReason(
         { id: 'r3', reason: '仓库红线', originScope: 'repo' },
         'deny',
       ),
-    ).toBe('【仓库红线拦截 · r3】仓库红线');
+    ).toBe('【仓库安全拦截】仓库红线');
 
     expect(
       formatCommandGuardReason({ id: 'r4', reason: '默认兼容' }, 'confirm'),
-    ).toBe('【仓库门禁 · r4】默认兼容');
+    ).toBe('【仓库安全确认】默认兼容');
     expect(
       formatCommandGuardReason({ id: 'r4', reason: '默认兼容' }, 'deny'),
-    ).toBe('【仓库红线拦截 · r4】默认兼容');
+    ).toBe('【仓库安全拦截】默认兼容');
+
+    const presetFormatted = formatCommandGuardReason(
+      { id: 'vigil-preset-confirm-git-push', reason: '推送代码前请确认', originScope: 'global' },
+      'confirm',
+    );
+    expect(presetFormatted).not.toContain('vigil-preset-');
   });
 
   it('tags originScope across 3 layers in loadMergedPolicySync and respects overrides', async () => {

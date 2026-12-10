@@ -29,6 +29,27 @@ private struct DrawerScrollContentHeightKey: PreferenceKey {
     }
 }
 
+/// ScrollView 可视视口高度（用于精确判断底部是否仍有隐藏溢出内容）。
+private struct DrawerScrollViewportHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+/// ScrollView 内容相对滚动视口坐标系的顶部/底部位置。
+private struct DrawerScrollBounds: Equatable {
+    var minY: CGFloat = 0
+    var maxY: CGFloat = 0
+}
+
+private struct DrawerScrollBoundsKey: PreferenceKey {
+    static let defaultValue = DrawerScrollBounds()
+    static func reduce(value: inout DrawerScrollBounds, nextValue: () -> DrawerScrollBounds) {
+        value = nextValue()
+    }
+}
+
 /// 顶栏 + 分隔线实测高度。
 private struct DrawerHeaderHeightKey: PreferenceKey {
     static let defaultValue: CGFloat = 0
@@ -65,6 +86,8 @@ struct ExpandedDrawerView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var measuredContentHeight: CGFloat = 0
     @State private var measuredHeaderHeight: CGFloat = drawerHeaderHeightFallback
+    @State private var scrollViewportHeight: CGFloat = 0
+    @State private var scrollBounds = DrawerScrollBounds()
     @State private var heightReportTask: Task<Void, Never>?
     @State private var selectedMulticaIssueId: String? = nil
     @State private var lastAppliedFocusWorkspaceId: String? = nil
@@ -78,8 +101,11 @@ struct ExpandedDrawerView: View {
     // MARK: - Body
 
     var body: some View {
+        let drawerWidth = metrics.expandedSize.width
         VStack(spacing: 0) {
             DrawerHeaderView(store: store, onCollapse: onCollapse)
+                .frame(width: drawerWidth, alignment: .leading)
+                .clipped()
                 .background(sectionHeightReader(DrawerHeaderHeightKey.self))
 
             Hairline()
@@ -145,13 +171,31 @@ struct ExpandedDrawerView: View {
                 }
                 .padding(.horizontal, 18)
                 .padding(.top, 12)
-                .padding(.bottom, 14)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(sectionHeightReader(DrawerScrollContentHeightKey.self))
+                .padding(.bottom, 18)
+                .frame(width: drawerWidth, alignment: .leading)
+                .clipped()
+                .background(
+                    GeometryReader { proxy in
+                        let frame = proxy.frame(in: .named("drawerVerticalScroll"))
+                        Color.clear
+                            .preference(key: DrawerScrollContentHeightKey.self, value: proxy.size.height)
+                            .preference(
+                                key: DrawerScrollBoundsKey.self,
+                                value: DrawerScrollBounds(minY: frame.minY, maxY: frame.maxY)
+                            )
+                    }
+                )
             }
+            .coordinateSpace(name: "drawerVerticalScroll")
+            .frame(width: drawerWidth)
+            .background(sectionHeightReader(DrawerScrollViewportHeightKey.self))
+            .overlay(alignment: .top) { verticalScrollTopFade }
+            .overlay(alignment: .bottom) { verticalScrollBottomFade }
         }
         .padding(.top, topInset)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .frame(width: drawerWidth, alignment: .top)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .clipped()
         .environment(\.vigilDrawerVisible, store.isExpanded)
         .overlay(alignment: .bottom) { toastLayer }
         .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.9), value: store.toastMessage)
@@ -186,6 +230,17 @@ struct ExpandedDrawerView: View {
                 selectedMulticaIssueId = nil
             }
         }
+        .onChange(of: store.focusMineOnly) { _, isFocused in
+            guard isFocused,
+                  let selectedId = selectedMulticaIssueId,
+                  let workspace = store.selectedWorkspace,
+                  let tree = workspace.multicaRequirement?.issueTree,
+                  let node = tree.first(where: { $0.id == selectedId }),
+                  !store.isIssueNodeFocused(node, in: workspace.waves) else {
+                return
+            }
+            selectedMulticaIssueId = nil
+        }
         .onChange(of: store.isAnimatingExpansion) { _, animating in
             if !animating {
                 scheduleDesiredHeightReport()
@@ -200,6 +255,17 @@ struct ExpandedDrawerView: View {
             guard abs(height - measuredContentHeight) >= 0.5 else { return }
             measuredContentHeight = height
             scheduleDesiredHeightReport()
+        }
+        .onPreferenceChange(DrawerScrollViewportHeightKey.self) { height in
+            guard height > 0, abs(height - scrollViewportHeight) >= 0.5 else { return }
+            scrollViewportHeight = height
+        }
+        .onPreferenceChange(DrawerScrollBoundsKey.self) { bounds in
+            guard abs(bounds.minY - scrollBounds.minY) >= 1
+                || abs(bounds.maxY - scrollBounds.maxY) >= 1 else {
+                return
+            }
+            scrollBounds = bounds
         }
         .onDisappear {
             heightReportTask?.cancel()
@@ -233,10 +299,14 @@ struct ExpandedDrawerView: View {
         }
         if let selectedId = selectedMulticaIssueId,
            let tree = workspace.multicaRequirement?.issueTree,
-           let activeIssueNode = tree.first(where: { $0.id == selectedId }) {
+           let activeIssueNode = tree.first(where: { $0.id == selectedId }),
+           (!store.focusMineOnly || store.isIssueNodeFocused(activeIssueNode, in: workspace.waves)) {
             return workspace.waves.contains { MulticaIssueWaveMatcher.wave($0, matches: activeIssueNode) }
         }
-        return !workspace.waves.isEmpty
+        let visibleWaves = (store.focusMineOnly && workspace.multicaRequirement != nil)
+            ? workspace.waves.filter { store.isWaveFocused($0) }
+            : workspace.waves
+        return !visibleWaves.isEmpty
     }
 
     private func triggerOnboardingIfNeeded() {
@@ -291,22 +361,37 @@ struct ExpandedDrawerView: View {
     /// - 全部空闲时只展示最新刚刚结束的那 1 张焦点卡（历史回放留给未来桌面 GUI）。
     private func wavesSection(for workspace: WorkspaceSummary) -> some View {
         let issueTree = workspace.multicaRequirement?.issueTree ?? []
+        let isFilteringMine = store.focusMineOnly && workspace.multicaRequirement != nil
+        let focusedWaves = isFilteringMine
+            ? workspace.waves.filter { store.isWaveFocused($0) }
+            : workspace.waves
         let activeIssueNode: MulticaIssueNode? = selectedMulticaIssueId.flatMap { selectedId in
-            issueTree.first(where: { $0.id == selectedId })
+            guard let node = issueTree.first(where: { $0.id == selectedId }) else { return nil }
+            if isFilteringMine && !store.isIssueNodeFocused(node, in: workspace.waves) {
+                return nil
+            }
+            return node
         }
         let primaryWaves: [WorkWave]
         if let activeIssueNode {
             let matchedWaves = workspace.waves.filter { MulticaIssueWaveMatcher.wave($0, matches: activeIssueNode) }
             let matchedRunning = matchedWaves.filter(\.isRunning)
-            primaryWaves = matchedRunning.isEmpty ? Array(matchedWaves.prefix(2)) : matchedRunning
+            // 同一子任务同一时间只展示最新 1 张焦点卡：有在跑只看最新运行中，全结束只看最新 1 轮。
+            primaryWaves = matchedRunning.isEmpty
+                ? Array(matchedWaves.prefix(1))
+                : Array(matchedRunning.prefix(1))
         } else {
-            let runningWaves = workspace.waves.filter(\.isRunning)
+            let runningWaves = focusedWaves.filter(\.isRunning)
             if !runningWaves.isEmpty {
-                primaryWaves = runningWaves
-            } else if workspace.multicaRequirement != nil {
-                primaryWaves = distinctMulticaFocusWaves(in: workspace.waves, limit: 4)
+                if workspace.multicaRequirement != nil {
+                    // Multica 需求聚合态：每个活跃子任务最多展示最新 1 张运行中卡片，避免同子单重复堆叠。
+                    primaryWaves = distinctMulticaFocusWaves(in: runningWaves, limit: runningWaves.count)
+                } else {
+                    primaryWaves = runningWaves
+                }
             } else {
-                primaryWaves = Array(workspace.waves.prefix(1))
+                // 全部空闲时统一只展示最新 1 张焦点卡（其余子任务直接通过上方子任务胶囊切换）。
+                primaryWaves = Array(focusedWaves.prefix(1))
             }
         }
         // 告警 / 干预建议只保留一份：第一张活跃卡自己没有的就拿工作区级 / 其它波次的补上。
@@ -325,12 +410,27 @@ struct ExpandedDrawerView: View {
                 MulticaRequirementStrip(
                     req: req,
                     waves: workspace.waves,
+                    displayedWave: primaryWaves.first,
                     selectedIssueId: $selectedMulticaIssueId,
                     ownership: effectiveOwnership,
                     ownerName: effectiveOwnerName,
                     isClaimed: store.isWorkspaceClaimed(workspace),
+                    focusMineOnly: store.focusMineOnly,
+                    hiddenWorkspaceCount: store.hiddenUnfocusedWorkspaceCount,
+                    isNodeFocused: { node in
+                        store.isIssueNodeFocused(node, in: workspace.waves)
+                    },
+                    isNodeClaimed: { node in
+                        store.isIssueNodeClaimed(node)
+                    },
+                    onToggleFocusMine: {
+                        store.toggleFocusMineOnly()
+                    },
                     onToggleClaim: {
                         store.toggleClaimWorkspace(workspace)
+                    },
+                    onToggleClaimNode: { node in
+                        store.toggleClaimIssueNode(node)
                     },
                     onOpenURL: { urlString in
                         store.openExternalURL(urlString)
@@ -588,7 +688,7 @@ struct ExpandedDrawerView: View {
                     Image(systemName: "hourglass")
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(PulsePalette.tertiaryText)
-                    Text("会话刚接入，还没有形成任务轮次。Agent 动起来后这里会长出 R01、R02 …")
+                    Text("AI 开始工作后，这里会实时记录每一步进展")
                         .font(NotchTypography.rowSecondaryRegular)
                         .lineSpacing(2)
                         .foregroundStyle(PulsePalette.secondaryText)
@@ -671,13 +771,13 @@ struct ExpandedDrawerView: View {
                 Image(systemName: "tray")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(PulsePalette.secondaryText)
-                Text("Daemon 已连接，暂无活跃会话")
+                Text("监听已就绪，等待 AI 开始工作")
                     .font(NotchTypography.compactTitle)
                     .foregroundStyle(PulsePalette.primaryText)
                 Spacer(minLength: 0)
             }
 
-            Text("在任意项目目录里跑一次 Agent（或重放一段历史），会话会自动出现在这里。")
+            Text("在任意项目目录里运行一次 AI 编程工具，工作进展会自动出现在这里。")
                 .font(NotchTypography.rowSecondaryRegular)
                 .lineSpacing(2)
                 .foregroundStyle(PulsePalette.secondaryText)
@@ -696,13 +796,13 @@ struct ExpandedDrawerView: View {
                 Image(systemName: "bolt.horizontal.circle")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(PulsePalette.warn)
-                Text("未连接到 Vigil Daemon")
+                Text("后台监听服务未启动")
                     .font(NotchTypography.compactTitle)
                     .foregroundStyle(PulsePalette.primaryText)
                 Spacer(minLength: 0)
             }
 
-            Text("无需手动敲命令，点击下方按钮即可自动拉起本地守护进程并接入 Unix Socket。")
+            Text("点击下方按钮即可自动启动本地后台监听服务。")
                 .font(NotchTypography.rowSecondaryRegular)
                 .lineSpacing(2)
                 .foregroundStyle(PulsePalette.secondaryText)
@@ -715,8 +815,9 @@ struct ExpandedDrawerView: View {
                     HStack(alignment: .center, spacing: 4) {
                         Image(systemName: store.isDaemonActionInFlight ? "hourglass" : "play.fill")
                             .font(.system(size: 9, weight: .bold))
-                        Text(store.isDaemonActionInFlight ? "正在启动…" : "一键启动守护进程")
+                        Text(store.isDaemonActionInFlight ? "正在启动…" : "启动后台监听")
                             .font(NotchTypography.rowSecondaryStrong)
+                            .lineLimit(1)
                     }
                     .foregroundStyle(Color(agentPulseHex: 0x071018))
                     .padding(.horizontal, 10)
@@ -726,6 +827,7 @@ struct ExpandedDrawerView: View {
                             .fill(PulsePalette.emerald.opacity(store.isDaemonActionInFlight ? 0.55 : 0.94))
                     )
                     .contentShape(Capsule(style: .continuous))
+                    .fixedSize()
                 }
                 .buttonStyle(.plain)
                 .disabled(store.isDaemonActionInFlight)
@@ -738,12 +840,14 @@ struct ExpandedDrawerView: View {
                             .font(.system(size: 9, weight: .bold))
                         Text("重新连接")
                             .font(NotchTypography.rowSecondaryStrong)
+                            .lineLimit(1)
                     }
                     .foregroundStyle(PulsePalette.primaryText)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 4.5)
                     .background(Capsule(style: .continuous).fill(PulsePalette.cardFillStrong))
                     .contentShape(Capsule(style: .continuous))
+                    .fixedSize()
                 }
                 .buttonStyle(.plain)
 
@@ -751,12 +855,14 @@ struct ExpandedDrawerView: View {
                     Button {
                         store.setLaunchAgentEnabled(true)
                     } label: {
-                        Text("开启开机自启")
+                        Text("后台服务开机自启")
                             .font(NotchTypography.rowSecondary)
+                            .lineLimit(1)
                             .foregroundStyle(PulsePalette.sky.opacity(store.isDaemonActionInFlight ? 0.45 : 0.90))
                             .padding(.horizontal, 4)
                             .padding(.vertical, 4)
                             .contentShape(Rectangle())
+                            .fixedSize()
                     }
                     .buttonStyle(.plain)
                     .disabled(store.isDaemonActionInFlight)
@@ -850,6 +956,76 @@ struct ExpandedDrawerView: View {
         }
     }
 
+    /// 是否已向上滚离顶部（用于按需显示顶部轻渐隐）。
+    private var canScrollUp: Bool {
+        scrollBounds.minY < -8
+    }
+
+    /// 底部是否仍有未显示的溢出内容（用于按需显示柔和底部渐隐与「下滑查看更多」轻提示）。
+    private var canScrollDown: Bool {
+        guard scrollViewportHeight > 24 else { return false }
+        let effectiveMaxY = scrollBounds.maxY > 0 ? scrollBounds.maxY : measuredContentHeight
+        return (effectiveMaxY - scrollViewportHeight) > 10
+    }
+
+    @ViewBuilder
+    private var verticalScrollTopFade: some View {
+        LinearGradient(
+            colors: [
+                PulsePalette.island.opacity(0.92),
+                PulsePalette.island.opacity(0.42),
+                PulsePalette.island.opacity(0)
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+        .frame(height: 18)
+        .opacity(canScrollUp ? 1 : 0)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: canScrollUp)
+        .allowsHitTesting(false)
+    }
+
+    @ViewBuilder
+    private var verticalScrollBottomFade: some View {
+        ZStack(alignment: .bottom) {
+            LinearGradient(
+                stops: [
+                    .init(color: PulsePalette.island.opacity(0), location: 0),
+                    .init(color: PulsePalette.island.opacity(0.45), location: 0.35),
+                    .init(color: PulsePalette.island.opacity(0.86), location: 0.72),
+                    .init(color: PulsePalette.island.opacity(0.98), location: 1.0)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: 46)
+
+            if store.toastMessage == nil {
+                HStack(spacing: 4) {
+                    Image(systemName: "chevron.compact.down")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text("下滑查看更多")
+                        .font(.system(size: 10, weight: .medium, design: .rounded))
+                }
+                .foregroundStyle(Color.white.opacity(0.68))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(PulsePalette.island.opacity(0.88))
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .stroke(Color.white.opacity(0.11), lineWidth: 0.75)
+                )
+                .padding(.bottom, 7)
+            }
+        }
+        .opacity(canScrollDown ? 1 : 0)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: canScrollDown)
+        .allowsHitTesting(false)
+    }
+
     @ViewBuilder
     private var toastLayer: some View {
         if let message = store.toastMessage, !message.isEmpty {
@@ -927,11 +1103,18 @@ enum MulticaIssueWaveMatcher {
 private struct MulticaRequirementStrip: View {
     let req: MulticaIssueContext
     let waves: [WorkWave]
+    let displayedWave: WorkWave?
     @Binding var selectedIssueId: String?
     let ownership: MulticaOwnership?
     let ownerName: String?
     let isClaimed: Bool
+    let focusMineOnly: Bool
+    let hiddenWorkspaceCount: Int
+    let isNodeFocused: (MulticaIssueNode) -> Bool
+    let isNodeClaimed: (MulticaIssueNode) -> Bool
+    let onToggleFocusMine: () -> Void
     let onToggleClaim: () -> Void
+    let onToggleClaimNode: (MulticaIssueNode) -> Void
     let onOpenURL: (String) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -960,15 +1143,17 @@ private struct MulticaRequirementStrip: View {
 
     var body: some View {
         let tree = issueTreeNodes
+        let visibleTree = focusMineOnly ? tree.filter { isNodeFocused($0) } : tree
+        let hiddenSubIssueCount = max(0, tree.count - visibleTree.count)
         let activeNode: MulticaIssueNode? = selectedIssueId.flatMap { id in
-            tree.first(where: { $0.id == id })
+            visibleTree.first(where: { $0.id == id })
         }
         let displayIdentifier = activeNode.flatMap { Self.nonEmpty($0.identifier) } ?? rootIdentifier
         let displayTitle = activeNode.flatMap { Self.nonEmpty($0.title) } ?? rootTitle
         let targetURL = activeNode.flatMap { resolvedNodeURL(for: $0) } ?? boardURL
 
         VStack(alignment: .leading, spacing: 7) {
-            // 第一行：当前聚焦 Issue 标识胶囊（可点击跳转）+ 标题 + 完成进度 + 看板直达
+            // 第一行：当前聚焦 Issue 标识胶囊（可点击跳转）+ 标题 + 完成进度 + 只看我的 + 认领/看板
             HStack(spacing: 6) {
                 let badgeLabel = HStack(spacing: 4) {
                     Image(systemName: "square.stack.3d.up.fill")
@@ -1016,17 +1201,17 @@ private struct MulticaRequirementStrip: View {
 
                 Spacer(minLength: 4)
 
-                if tree.count > 1 {
-                    let completedCount = tree.filter(\.isCompleted).count
-                    let runningCount = tree.filter {
+                if !visibleTree.isEmpty && (visibleTree.count > 1 || hiddenSubIssueCount > 0) {
+                    let completedCount = visibleTree.filter(\.isCompleted).count
+                    let runningCount = visibleTree.filter {
                         if case .running = MulticaIssueWaveMatcher.status(for: $0, in: waves) {
                             return true
                         }
                         return false
                     }.count
                     let statsText = runningCount > 0
-                        ? "\(runningCount) 运行中 · \(completedCount)/\(tree.count) 完成"
-                        : "\(completedCount)/\(tree.count) 完成"
+                        ? "\(runningCount) 运行中 · \(completedCount)/\(visibleTree.count) 完成"
+                        : "\(completedCount)/\(visibleTree.count) 完成"
                     Text(statsText)
                         .font(.system(size: 9, weight: .medium, design: .rounded))
                         .monospacedDigit()
@@ -1034,9 +1219,26 @@ private struct MulticaRequirementStrip: View {
                         .fixedSize()
                 }
 
-                if ownership != .mine {
+                if let activeNode {
+                    if activeNode.ownership != .mine && (!focusMineOnly || isNodeClaimed(activeNode)) {
+                        let nodeOwnerName = Self.nonEmpty(activeNode.ownerName) ?? Self.nonEmpty(activeNode.assignee)
+                        let nodeClaimed = isNodeClaimed(activeNode)
+                        if let nodeOwnerName {
+                            Text("负责人 · \(nodeOwnerName)")
+                                .font(NotchTypography.microBadgeMedium)
+                                .foregroundStyle(PulsePalette.metaText)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .frame(maxWidth: 96, alignment: .trailing)
+                                .help("负责人：\(nodeOwnerName)")
+                        }
+                        claimButton(isClaimed: nodeClaimed) {
+                            onToggleClaimNode(activeNode)
+                        }
+                    }
+                } else if ownership != .mine {
                     if let ownerName, !ownerName.isEmpty {
-                        Text("Owner · \(ownerName)")
+                        Text("负责人 · \(ownerName)")
                             .font(NotchTypography.microBadgeMedium)
                             .foregroundStyle(PulsePalette.metaText)
                             .lineLimit(1)
@@ -1044,38 +1246,12 @@ private struct MulticaRequirementStrip: View {
                             .frame(maxWidth: 96, alignment: .trailing)
                             .help("负责人：\(ownerName)")
                     }
-
-                    Button {
+                    claimButton(isClaimed: isClaimed) {
                         onToggleClaim()
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: isClaimed ? "pin.fill" : "pin")
-                                .font(.system(size: 8, weight: .semibold))
-                            Text(isClaimed ? "已认领" : "认领")
-                                .font(isClaimed ? NotchTypography.microBadge : NotchTypography.microBadgeMedium)
-                        }
-                        .foregroundStyle(isClaimed ? PulsePalette.sky : PulsePalette.secondaryText)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2.5)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(isClaimed ? PulsePalette.sky.opacity(0.15) : Color.white.opacity(0.05))
-                        )
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .stroke(
-                                    isClaimed ? PulsePalette.sky.opacity(0.34) : Color.white.opacity(0.14),
-                                    lineWidth: 0.75
-                                )
-                        )
-                        .contentShape(Capsule(style: .continuous))
-                        .fixedSize()
                     }
-                    .buttonStyle(.plain)
-                    .focusable(false)
-                    .focusEffectDisabled()
-                    .help(isClaimed ? "点击取消认领" : "认领后在「只看我的」中会持续显示")
                 }
+
+                focusMinePill(totalHidden: hiddenSubIssueCount + hiddenWorkspaceCount)
 
                 if displayIdentifier == nil, let targetURL {
                     Button {
@@ -1106,13 +1282,35 @@ private struct MulticaRequirementStrip: View {
                 }
             }
 
-            // 第二行：存在父子多 Issue 拆解时展示岛内 Tab 切换链（仅切换不外跳）
-            if tree.count > 1 {
+            // 第二行：存在多个可见子 Issue 拆解时展示岛内 Tab 切换链（仅切换不外跳）
+            // 仅当同时有 >= 2 个子任务并行运行时才出现「并行中 (N)」多卡视图入口；
+            // 平时单卡聚焦态不放多余的「全部子任务」按钮，直接高亮当前展示卡片对应的子任务。
+            if visibleTree.count > 1 {
+                let runningSubIssueCount = visibleTree.filter {
+                    if case .running = MulticaIssueWaveMatcher.status(for: $0, in: waves) {
+                        return true
+                    }
+                    return false
+                }.count
+                let showParallelOverviewPill = runningSubIssueCount >= 2
+                let autoHighlightedNodeId: String? = {
+                    guard activeNode == nil, !showParallelOverviewPill, let displayedWave else {
+                        return nil
+                    }
+                    return visibleTree.first(where: {
+                        MulticaIssueWaveMatcher.wave(displayedWave, matches: $0)
+                    })?.id
+                }()
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 5) {
-                        allIssuesPill(isSelected: activeNode == nil)
-                        ForEach(tree, id: \.id) { node in
-                            issueNodePill(node, isSelected: activeNode?.id == node.id)
+                        if showParallelOverviewPill {
+                            parallelRunningPill(count: runningSubIssueCount, isSelected: activeNode == nil)
+                        }
+                        ForEach(visibleTree, id: \.id) { node in
+                            let isHighlighted = activeNode != nil
+                                ? activeNode?.id == node.id
+                                : (autoHighlightedNodeId == node.id)
+                            issueNodePill(node, isSelected: isHighlighted)
                         }
                     }
                     .padding(.vertical, 1)
@@ -1121,7 +1319,8 @@ private struct MulticaRequirementStrip: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        .clipped()
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(Color.white.opacity(0.038))
@@ -1132,13 +1331,97 @@ private struct MulticaRequirementStrip: View {
         )
     }
 
-    private func allIssuesPill(isSelected: Bool) -> some View {
+    private func claimButton(isClaimed: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 3) {
+                Image(systemName: isClaimed ? "pin.fill" : "pin")
+                    .font(.system(size: 8, weight: .semibold))
+                Text(isClaimed ? "已关注" : "关注")
+                    .font(isClaimed ? NotchTypography.microBadge : NotchTypography.microBadgeMedium)
+                    .lineLimit(1)
+            }
+            .foregroundStyle(isClaimed ? PulsePalette.sky : PulsePalette.secondaryText)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2.5)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(isClaimed ? PulsePalette.sky.opacity(0.15) : Color.white.opacity(0.05))
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .stroke(
+                        isClaimed ? PulsePalette.sky.opacity(0.34) : Color.white.opacity(0.14),
+                        lineWidth: 0.75
+                    )
+            )
+            .contentShape(Capsule(style: .continuous))
+            .fixedSize()
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
+        .help(isClaimed ? "取消本机关注（不影响线上负责人）" : "仅在本机 Vigil 标记关注，不修改线上负责人")
+    }
+
+    private func focusMinePill(totalHidden: Int) -> some View {
+        Button {
+            if reduceMotion {
+                onToggleFocusMine()
+            } else {
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                    onToggleFocusMine()
+                }
+            }
+        } label: {
+            HStack(spacing: 3.5) {
+                Image(systemName: focusMineOnly ? "person.fill" : "person")
+                    .font(.system(size: 8.5, weight: .semibold))
+                Text(focusMineOnly ? "只看我的" : "看全队")
+                    .font(focusMineOnly ? NotchTypography.microBadge : NotchTypography.microBadgeMedium)
+                    .lineLimit(1)
+                if focusMineOnly && totalHidden > 0 {
+                    Text("· 隐\(totalHidden)")
+                        .font(NotchTypography.microBadgeMedium)
+                        .monospacedDigit()
+                        .foregroundStyle(PulsePalette.sky.opacity(0.88))
+                        .lineLimit(1)
+                }
+            }
+            .foregroundStyle(focusMineOnly ? PulsePalette.sky : PulsePalette.secondaryText)
+            .padding(.horizontal, 6.5)
+            .padding(.vertical, 2.5)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(focusMineOnly ? PulsePalette.sky.opacity(0.14) : Color.white.opacity(0.05))
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .stroke(
+                        focusMineOnly ? PulsePalette.sky.opacity(0.28) : Color.white.opacity(0.12),
+                        lineWidth: 0.75
+                    )
+            )
+            .contentShape(Capsule(style: .continuous))
+            .fixedSize()
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
+        .help(
+            focusMineOnly
+                ? "当前仅看本人及已关注任务，点击切换看全队任务"
+                : "当前看全队任务，点击切换为仅看本人任务"
+        )
+        .accessibilityLabel(focusMineOnly ? "只看我的，点击看全队" : "看全队，点击切换只看我的")
+    }
+
+    private func parallelRunningPill(count: Int, isSelected: Bool) -> some View {
         Button {
             withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.88)) {
                 selectedIssueId = nil
             }
         } label: {
-            Text("全部")
+            Text("并行中 (\(count))")
                 .font(isSelected ? NotchTypography.microBadge : NotchTypography.microBadgeMedium)
                 .foregroundStyle(isSelected ? PulsePalette.primaryText : PulsePalette.secondaryText)
                 .lineLimit(1)
@@ -1156,7 +1439,7 @@ private struct MulticaRequirementStrip: View {
                 .fixedSize()
         }
         .buttonStyle(.plain)
-        .help("查看全部子 Issue 概览")
+        .help("同时查看 \(count) 个正在并行运行的子任务")
     }
 
     private func issueNodePill(_ node: MulticaIssueNode, isSelected: Bool) -> some View {
@@ -1168,7 +1451,7 @@ private struct MulticaRequirementStrip: View {
             return false
         }()
         let textColor: Color = (isRunning || isSelected) ? PulsePalette.primaryText : PulsePalette.secondaryText
-        let tooltipText: String = {
+        let statusTooltip: String = {
             switch liveStatus {
             case .running:
                 return "\(nodeLabel) · 本机运行中"
@@ -1179,6 +1462,14 @@ private struct MulticaRequirementStrip: View {
             case .pending:
                 return "\(nodeLabel) · 本机未执行"
             }
+        }()
+        let nodeOwnerName = Self.nonEmpty(node.ownerName) ?? Self.nonEmpty(node.assignee)
+        let tooltipText: String = {
+            guard !focusMineOnly, node.ownership != .mine else {
+                return statusTooltip
+            }
+            let ownerTag = nodeOwnerName.map { "Owner · \($0)" } ?? "Owner · 其他成员"
+            return "\(statusTooltip) · \(ownerTag)"
         }()
 
         return Button {

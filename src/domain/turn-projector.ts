@@ -296,6 +296,103 @@ const WAITING_USER_STEP_LABEL = '等待你确认操作';
 const ASYNC_LAUNCH_HINT =
   /(?:^|[\s(（\[])(?:still\s+)?(?:running|started|background|bg)\b|(?:^|\s)id\s*[:：]|\basync\s+subagent\b/iu;
 
+const MCP_TOOL_PREFIX_RE = /^mcp_(?:agy-fast_fast|billion-context_acp|[^_]+)_/iu;
+
+export type HumanizedToolKind =
+  | 'subagent'
+  | 'verify'
+  | 'command'
+  | 'edit'
+  | 'read'
+  | 'search'
+  | 'other';
+
+export interface HumanizedToolInfo {
+  readonly kind: HumanizedToolKind;
+  readonly actionPhrase: string;
+  readonly displayName: string;
+}
+
+const TOOL_PHRASE_TABLE: Readonly<Record<string, HumanizedToolInfo>> = {
+  subagent: { kind: 'subagent', actionPhrase: '等待子任务返回', displayName: '子任务' },
+  invoke_subagent: { kind: 'subagent', actionPhrase: '调度子任务', displayName: '子任务' },
+  task: { kind: 'subagent', actionPhrase: '等待子任务返回', displayName: '子任务' },
+  send_message: { kind: 'subagent', actionPhrase: '向子任务发消息', displayName: '子任务通信' },
+  manage_subagents: { kind: 'subagent', actionPhrase: '管理子任务', displayName: '子任务管理' },
+  run_checks: { kind: 'verify', actionPhrase: '执行校验命令', displayName: '校验命令' },
+  bash: { kind: 'command', actionPhrase: '执行终端命令', displayName: '终端命令' },
+  run_command: { kind: 'command', actionPhrase: '执行终端命令', displayName: '终端命令' },
+  run_shell_command: { kind: 'command', actionPhrase: '执行终端命令', displayName: '终端命令' },
+  exec_command: { kind: 'command', actionPhrase: '执行终端命令', displayName: '终端命令' },
+  shell_command: { kind: 'command', actionPhrase: '执行终端命令', displayName: '终端命令' },
+  shell: { kind: 'command', actionPhrase: '执行终端命令', displayName: '终端命令' },
+  terminal: { kind: 'command', actionPhrase: '执行终端命令', displayName: '终端命令' },
+  write: { kind: 'edit', actionPhrase: '写入文件', displayName: '写入文件' },
+  write_file: { kind: 'edit', actionPhrase: '写入文件', displayName: '写入文件' },
+  write_to_file: { kind: 'edit', actionPhrase: '写入文件', displayName: '写入文件' },
+  edit: { kind: 'edit', actionPhrase: '修改文件', displayName: '修改文件' },
+  edit_file: { kind: 'edit', actionPhrase: '修改文件', displayName: '修改文件' },
+  multiedit: { kind: 'edit', actionPhrase: '修改文件', displayName: '修改文件' },
+  replace_file_content: { kind: 'edit', actionPhrase: '修改文件', displayName: '修改文件' },
+  multi_replace_file_content: { kind: 'edit', actionPhrase: '修改文件', displayName: '修改文件' },
+  apply_edits: { kind: 'edit', actionPhrase: '修改文件', displayName: '修改文件' },
+  apply_patch: { kind: 'edit', actionPhrase: '修改文件', displayName: '修改文件' },
+  patch_file: { kind: 'edit', actionPhrase: '修改文件', displayName: '修改文件' },
+  notebookedit: { kind: 'edit', actionPhrase: '修改文件', displayName: '修改文件' },
+  read: { kind: 'read', actionPhrase: '查阅代码', displayName: '查阅代码' },
+  read_file: { kind: 'read', actionPhrase: '查阅代码', displayName: '查阅代码' },
+  view_file: { kind: 'read', actionPhrase: '查阅代码', displayName: '查阅代码' },
+  view_file_outline: { kind: 'read', actionPhrase: '查阅代码', displayName: '查阅代码' },
+  view_code_item: { kind: 'read', actionPhrase: '查阅代码', displayName: '查阅代码' },
+  read_slices: { kind: 'read', actionPhrase: '查阅代码', displayName: '查阅代码' },
+  quick_outline: { kind: 'read', actionPhrase: '查阅代码', displayName: '查阅代码' },
+  list_dir: { kind: 'search', actionPhrase: '检索文件', displayName: '检索文件' },
+  find_by_name: { kind: 'search', actionPhrase: '检索文件', displayName: '检索文件' },
+  find: { kind: 'search', actionPhrase: '检索文件', displayName: '检索文件' },
+  grep: { kind: 'search', actionPhrase: '检索文件', displayName: '检索文件' },
+  grep_search: { kind: 'search', actionPhrase: '检索文件', displayName: '检索文件' },
+  glob: { kind: 'search', actionPhrase: '检索文件', displayName: '检索文件' },
+  batch_search: { kind: 'search', actionPhrase: '检索文件', displayName: '检索文件' },
+  search_context: { kind: 'search', actionPhrase: '检索上下文', displayName: '检索上下文' },
+  search_web: { kind: 'search', actionPhrase: '检索资料', displayName: '检索资料' },
+  read_url_content: { kind: 'search', actionPhrase: '检索资料', displayName: '检索资料' },
+  web_fetch: { kind: 'search', actionPhrase: '检索资料', displayName: '检索资料' },
+  update_steps: { kind: 'other', actionPhrase: '更新任务进度', displayName: '更新进度' },
+  update_focus: { kind: 'other', actionPhrase: '更新任务进度', displayName: '更新进度' },
+};
+
+/** 将宿主/MCP 原始工具名映射为面向用户的人类化中文短语（剥离 `mcp_<server>_` 前缀）。 */
+export function humanizeToolInfo(rawToolName: string): HumanizedToolInfo {
+  const trimmed = rawToolName.trim();
+  if (trimmed.length === 0) {
+    return { kind: 'other', actionPhrase: '执行工具', displayName: '工具' };
+  }
+  const stripped = trimmed.replace(MCP_TOOL_PREFIX_RE, '');
+  const lower = stripped.toLowerCase();
+  const exact = TOOL_PHRASE_TABLE[lower];
+  if (exact !== undefined) {
+    return exact;
+  }
+  if (lower.includes('run_checks')) {
+    return TOOL_PHRASE_TABLE.run_checks!;
+  }
+  if (lower.includes('apply_edits')) {
+    return TOOL_PHRASE_TABLE.apply_edits!;
+  }
+  if (lower.includes('read_slices') || lower.includes('outline')) {
+    return TOOL_PHRASE_TABLE.read_slices!;
+  }
+  if (lower.includes('search')) {
+    return TOOL_PHRASE_TABLE.batch_search!;
+  }
+  const friendly = stripped.replace(/[_-]+/gu, ' ').replace(/\s+/gu, ' ').trim() || '工具';
+  return {
+    kind: 'other',
+    actionPhrase: `调用 ${friendly}`,
+    displayName: friendly,
+  };
+}
+
 function basenameOfPath(filePath: string): string {
   const normalized = filePath.trim().replace(/\\/gu, '/');
   const index = normalized.lastIndexOf('/');
@@ -351,11 +448,27 @@ function fallbackCommandLabel(raw: string): string {
   return clipText(combined, 24);
 }
 
+/** 剥离命令行前导的 `cd <path> && ` / `cd <path>; ` 前缀，直接露出实际执行的命令。 */
+const LEADING_CD_PREFIX_RE =
+  /^\s*cd(?:\s+(?:-[PL]|--))?\s+(?:"[^"]*"|'[^']*'|(?:\\.|[^\s;&|\\])+)\s*(?:&&|;)\s*/u;
+
+export function stripLeadingCdPrefix(command: string): string {
+  let current = command.replace(/\s+/gu, ' ').trim();
+  while (LEADING_CD_PREFIX_RE.test(current)) {
+    const next = current.replace(LEADING_CD_PREFIX_RE, '').trim();
+    if (next.length === 0) {
+      break;
+    }
+    current = next;
+  }
+  return current;
+}
+
 /** 精简命令名（`cd x && npm run test -- --foo` -> `npm run test`；`cd x && mvn -q -o compile ...` -> `mvn compile`）。 */
 function commandLabel(started: ActionStartedFact): string {
-  const raw = (started.command ?? '').replace(/\s+/gu, ' ').trim();
+  const raw = stripLeadingCdPrefix(started.command ?? '');
   if (raw.length === 0) {
-    return started.tool.trim().length === 0 ? '验证' : started.tool.trim();
+    return started.tool.trim().length === 0 ? '验证' : humanizeToolInfo(started.tool).displayName;
   }
   const lowered = raw.toLowerCase();
   const pkg = /\b(npm|pnpm|yarn|bun)\s+(run\s+)?([a-z0-9:_][a-z0-9:_-]*)/u.exec(lowered);
@@ -389,8 +502,8 @@ function commandLabel(started: ActionStartedFact): string {
   return fallbackCommandLabel(raw);
 }
 
-function editStepLabel(targetPath: string, added: number, removed: number): string {
-  const base = `修改 ${basenameOfPath(targetPath)}`;
+function editStepLabel(targetPath: string | undefined, added: number, removed: number): string {
+  const base = targetPath === undefined ? '修改代码' : `修改 ${basenameOfPath(targetPath)}`;
   return added + removed > 0 ? `${base} (+${added}/-${removed})` : base;
 }
 
@@ -713,9 +826,10 @@ function appendEditStep(
   finished: ActionFinishedFact,
 ): void {
   const target = nonEmptyText(started.targetPath);
-  if (target === undefined || isNoiseFilePath(target)) {
+  if (target !== undefined && isNoiseFilePath(target)) {
     return;
   }
+  const pathKey = target ?? '__no_target__';
   let added = Math.max(0, started.addedLines ?? 0);
   let removed = Math.max(0, started.removedLines ?? 0);
   if (added === 0 && removed === 0) {
@@ -733,7 +847,7 @@ function appendEditStep(
   if (
     previous !== undefined &&
     previous.kind === 'edit' &&
-    previous.pathKey === target &&
+    previous.pathKey === pathKey &&
     previous.status === (finished.isError ? 'fail' : 'ok')
   ) {
     // 相邻连续修改同一文件：合并计数与行数，避免 10 张「修改 X」刷屏。
@@ -759,7 +873,7 @@ function appendEditStep(
       status: finished.isError ? 'fail' : 'ok',
       count: 1,
       ...(finished.durationMs === undefined ? {} : { durationMs: finished.durationMs }),
-      pathKey: target,
+      pathKey,
       added,
       removed,
       symbols,
@@ -874,7 +988,7 @@ function runningStepOf(started: ActionStartedFact): { label: string; kind: Timel
   switch (started.category) {
     case 'mutate': {
       return {
-        label: `正在修改 ${target === undefined ? '文件' : basenameOfPath(target)}`,
+        label: target === undefined ? '正在修改代码' : `正在修改 ${basenameOfPath(target)}`,
         kind: 'edit',
       };
     }
@@ -889,14 +1003,19 @@ function runningStepOf(started: ActionStartedFact): { label: string; kind: Timel
         };
       }
       return {
-        label: `正在阅读 ${target === undefined ? '文件' : basenameOfPath(target)}`,
+        label: target === undefined ? '正在检索代码' : `正在阅读 ${basenameOfPath(target)}`,
         kind: 'command',
       };
     }
     default: {
+      const info = humanizeToolInfo(started.tool);
+      const label =
+        info.kind === 'other'
+          ? `正在${info.actionPhrase}`
+          : `正在${info.actionPhrase}`;
       return {
-        label: `正在执行 ${started.tool.trim().length === 0 ? '工具' : started.tool.trim()}`,
-        kind: 'command',
+        label,
+        kind: info.kind === 'edit' ? 'edit' : info.kind === 'verify' ? 'verify' : 'command',
       };
     }
   }
@@ -980,7 +1099,7 @@ function buildTimeline(
           id: `step-${lastInspect.started.id}`,
           ts: lastInspect.started.ts,
           kind: 'command',
-          label: `阅读 ${target === undefined ? '文件' : basenameOfPath(target)}`,
+          label: target === undefined ? '检索代码' : `阅读 ${basenameOfPath(target)}`,
           status: 'ok',
         }),
       );

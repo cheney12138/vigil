@@ -1,8 +1,10 @@
+import { spawn } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -416,7 +418,7 @@ describe('Pi beacon 高危拦截开关与来源标注', () => {
 // ============================================================================
 
 describe('AGY hook 高危拦截开关与来源标注', () => {
-  it('默认关闭内置高危弹窗；开启后豁免 /tmp 并按规则拦截标明「Vigil 高危拦截（非宿主原生弹窗）」', async () => {
+  it('默认关闭内置高危弹窗；开启后豁免 /tmp 并按规则拦截标明「高危命令安全确认」', async () => {
     const dir = await makeTempDir();
     const guardConfigPath = path.join(dir, 'guard-config.json');
     const seen: InteractionRequest[] = [];
@@ -474,7 +476,7 @@ describe('AGY hook 高危拦截开关与来源标注', () => {
     );
     expect(dangerDecision).toEqual({ decision: 'deny', reason: '不要删源码' });
     expect(seen).toHaveLength(1);
-    expect(seen[0]?.reason).toBe('Vigil 高危拦截（非宿主原生弹窗）');
+    expect(seen[0]?.reason).toBe('高危命令安全确认');
   });
 });
 
@@ -908,6 +910,39 @@ describe('Pi beacon — policy_hits 落库、soft_inject 与 runtimeHint', () =>
       const timedOut = await sendBeaconWithHint({ kind: 'tool_start', sessionId: 'pi-steer-1' }, 500);
       expect(timedOut).toBeUndefined();
       expect(Date.now() - t0).toBeLessThan(280);
+
+      // 回归验证：无 TTY 的独立子进程在仅挂起 await sendBeaconWithHint（且服务端沉默不回 ack）时，
+      // 绝不能因 timer + socket 同时 unref 导致 Node 事件循环直接静默 exit 0 跳过后续代码！
+      const beaconUrl = pathToFileURL(path.resolve('extensions/pi/agent-pulse-beacon.ts')).href;
+      const childResult = await new Promise<{ code: number | null; stdout: string; stderr: string }>(
+        (resolve) => {
+          const child = spawn(
+            process.execPath,
+            [
+              '--input-type=module',
+              '-e',
+              `import { sendBeaconWithHint } from ${JSON.stringify(beaconUrl)};
+const hint = await sendBeaconWithHint({ kind: 'tool_start', sessionId: 'headless-silent-exit' }, 60);
+process.stdout.write('RESOLVED:' + String(hint));`,
+            ],
+            {
+              env: { ...process.env, AGENT_PULSE_SOCKET_PATH: slowSock },
+              stdio: ['ignore', 'pipe', 'pipe'],
+            },
+          );
+          let stdout = '';
+          let stderr = '';
+          child.stdout.on('data', (chunk) => {
+            stdout += String(chunk);
+          });
+          child.stderr.on('data', (chunk) => {
+            stderr += String(chunk);
+          });
+          child.on('close', (code) => resolve({ code, stdout, stderr }));
+        },
+      );
+      expect(childResult.code).toBe(0);
+      expect(childResult.stdout).toBe('RESOLVED:undefined');
     } finally {
       if (prevHome === undefined) delete process.env.HOME;
       else process.env.HOME = prevHome;

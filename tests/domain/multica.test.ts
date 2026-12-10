@@ -4,6 +4,7 @@ import {
   deriveMulticaContextFromFacts,
   parseMulticaPromptMeta,
   parseMulticaWorkdirPath,
+  resolveProjectNameFromCwd,
 } from '../../src/domain/multica.js';
 import { cleanPromptText } from '../../src/domain/prompt-cleaner.js';
 import { buildWorkspaceSummaries, type WorkWaveSessionInput } from '../../src/domain/work-wave.js';
@@ -305,6 +306,78 @@ describe('Multica 路径与 Prompt 纯领域解析', () => {
 
     const derived = deriveMulticaContextFromFacts(cwd, events);
     expect(derived?.targetRepo).toBe('billing-api');
+  });
+
+  it('过滤 UUID、长 hex 串、workdir/workspace/multica_workspaces 不作为 targetRepo 透出', () => {
+    const cwd = `/Users/dev/multica_workspaces/${WS_ID}/a1b2c3d4/workdir`;
+    const longHex = '0123456789abcdef0123456789abcdef';
+    const events: FactEvent[] = [
+      {
+        kind: 'action_started',
+        id: 'f1',
+        parentId: null,
+        ts: TS,
+        callId: 'c1',
+        tool: 'read',
+        category: 'inspect',
+        targetPath: `${cwd}/${WS_ID}/src/a.ts`,
+      },
+      {
+        kind: 'action_started',
+        id: 'f2',
+        parentId: 'f1',
+        ts: TS + 1000,
+        callId: 'c2',
+        tool: 'read',
+        category: 'inspect',
+        targetPath: `${cwd}/${longHex}/src/b.ts`,
+      },
+      {
+        kind: 'action_started',
+        id: 'f3',
+        parentId: 'f2',
+        ts: TS + 2000,
+        callId: 'c3',
+        tool: 'read',
+        category: 'inspect',
+        targetPath: `${cwd}/workspace/src/c.ts`,
+      },
+      {
+        kind: 'action_started',
+        id: 'f4',
+        parentId: 'f3',
+        ts: TS + 3000,
+        callId: 'c4',
+        tool: 'bash',
+        category: 'probe',
+        command: `git -C /Users/dev/multica_workspaces/${WS_ID}/.repos/${WS_ID}/workdir.git status`,
+      },
+    ];
+
+    const derived = deriveMulticaContextFromFacts(cwd, events, {
+      workspaceId: WS_ID,
+      issueId: ISSUE_101_ID,
+      targetRepo: WS_ID,
+    });
+    expect(derived?.targetRepo).toBeUndefined();
+  });
+
+  it('resolveProjectNameFromCwd 禁止把 UUID / 长 hex / workdir 透出为项目名', () => {
+    expect(
+      resolveProjectNameFromCwd(`/Users/dev/multica_workspaces/${WS_ID}/a1b2c3d4/workdir`),
+    ).toBe('Multica 工作区');
+    expect(
+      resolveProjectNameFromCwd(
+        `/Users/dev/multica_workspaces/${WS_ID}/a1b2c3d4/workdir/billing-api`,
+      ),
+    ).toBe('billing-api');
+    expect(resolveProjectNameFromCwd(`/Users/dev/work/agentBuild/${WS_ID}`)).toBe('agentBuild');
+    expect(
+      resolveProjectNameFromCwd('/Users/dev/work/agentBuild/0123456789abcdef0123456789abcdef'),
+    ).toBe('agentBuild');
+    expect(resolveProjectNameFromCwd('/Users/dev/work/agentBuild/workdir')).toBe('agentBuild');
+    expect(resolveProjectNameFromCwd(`/Users/dev/${WS_ID}`)).toBe('工作区');
+    expect(resolveProjectNameFromCwd('/tmp/workdir')).toBe('工作区');
   });
 });
 

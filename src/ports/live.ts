@@ -453,6 +453,7 @@ export interface HarnessPlaybookAgentState {
   readonly abComplianceRate?: number;
   readonly abBeforeComplianceRate?: number;
   readonly abNetBenefitScore?: number;
+  readonly abEvidenceSummary?: string;
   readonly abRecommendation?: string;
 }
 

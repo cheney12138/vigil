@@ -816,7 +816,8 @@ describe('SessionEngine · 交付质检单与证据一致性', () => {
     expect(vitestReceipt.sandboxBlocked).toBe(true);
     expect(vitestReceipt.sandboxBlockedCommand).toBe('npx vitest run tests/server.test.ts');
     expect(vitestReceipt.summary).toBe('改 1 文件 · 校验因沙箱受限中断（待放行重跑）');
-    expect(vitestReceipt.followUpPrompt).toContain('BypassSandbox');
+    expect(vitestReceipt.followUpPrompt).not.toContain('BypassSandbox');
+    expect(vitestReceipt.followUpPrompt).toContain('关闭沙箱限制');
     expect(vitestReceipt.followUpPrompt).toContain('npx vitest run tests/server.test.ts');
 
     // Also test adapter-flagged sandboxBlocked when errorSummary was denoised to a clean runtime error
@@ -848,6 +849,18 @@ describe('SessionEngine · 交付质检单与证据一致性', () => {
     expect(swiftReceipt.verdict).toBe('unverified_mutation');
     expect(swiftReceipt.sandboxBlocked).toBe(true);
     expect(swiftReceipt.sandboxBlockedCommand).toBe('swift test');
+  });
+
+  it('stalledInfo 缺失 stepLabel 时输出「当前任务长时间无响应」且不含「已手动中止」', () => {
+    const guardrail = evaluateRuntimeGuardrails({
+      facts: [],
+      userPrompt: '排查问题',
+      stalledInfo: {},
+    });
+    expect(guardrail?.code).toBe('stalled');
+    expect(guardrail?.reason).toBe('当前任务长时间无响应');
+    expect(guardrail?.reason).not.toContain('当前步骤「当前步骤」');
+    expect(guardrail?.steeringPrompt).not.toContain('已手动中止');
   });
 
   it('即使附带 AGY 沙箱提示，真实 TS/Swift 编译错误仍严格保持红灯 failing_exit', () => {

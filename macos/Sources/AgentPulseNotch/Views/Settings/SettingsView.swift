@@ -37,8 +37,8 @@ enum DataSourcesSubtab: String, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .agents: return "Agent 接入"
-        case .models: return "模型接入"
+        case .agents: return "AI 工具接入"
+        case .models: return "外部模型"
         }
     }
 }
@@ -313,12 +313,12 @@ enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
     var title: String {
         switch self {
         case .islandScreen: return "灵动岛与提醒"
-        case .rulesAndAudit: return "审批与门禁"
-        case .assets: return "经验资产库"
+        case .rulesAndAudit: return "安全拦截"
+        case .assets: return "规范与规则沉淀"
         case .automation: return "运行与守护"
-        case .dataSources: return "数据源与模型"
-        case .costAudit: return "耗能透视"
-        case .about: return "关于与卸载"
+        case .dataSources: return "AI 工具与模型"
+        case .costAudit: return "用量与费用"
+        case .about: return "已装文件与卸载"
         }
     }
 
@@ -1347,12 +1347,12 @@ private struct IslandScreenSettingsTab: View {
                 VigilSettingsDivider()
 
                 VigilSettingsRow(
-                    title: "夜间勿扰（23:00–08:00）",
-                    description: "在 23:00 至次日 08:00 之间自动静音全部事件提示音。"
+                    title: "本地提示音勿扰（23:00–08:00）",
+                    description: "在 23:00 至次日 08:00 之间自动静音全部本地事件提示音。"
                 ) {
                     VigilAnimatedToggle(
                         isOn: quietHoursEnabled,
-                        accessibilityTitle: "夜间勿扰 23:00 到 08:00"
+                        accessibilityTitle: "本地提示音勿扰 23:00 到 08:00"
                     ) { enabled in
                         quietHoursEnabled = enabled
                     }
@@ -1447,7 +1447,7 @@ private struct AutomationSettingsTab: View {
             VigilSettingsDivider()
 
             VigilSettingsRow(
-                title: "审批规则、原生转发与审计账本已统一收口至「审批与门禁」",
+                title: "审批规则、原生转发与审计账本已统一收口至「安全拦截」",
                 description: "集中管理 Vigil 前置拦截、宿主原生弹窗转发策略与审批拦截审计记录。"
             ) {
                 VigilActionButton(
@@ -1495,12 +1495,12 @@ private struct AutomationSettingsTab: View {
 
         VigilSettingsSection("系统启动") {
             VigilSettingsRow(
-                title: "登录 macOS 时自动启动",
-                description: "开机进入桌面后自动在顶部菜单栏与灵动岛启动 Vigil 监护面板。"
+                title: "开机启动 Vigil 桌面界面（系统登录项）",
+                description: "控制开机后自动打开灵动岛与菜单栏图标。"
             ) {
                 VigilAnimatedToggle(
                     isOn: loginItemModel.isEnabled,
-                    accessibilityTitle: "登录 macOS 时自动启动"
+                    accessibilityTitle: "开机启动 Vigil 桌面界面（系统登录项）"
                 ) { enabled in
                     loginItemModel.setEnabled(enabled)
                 }
@@ -1605,12 +1605,12 @@ struct DaemonLifecycleSettingsSection: View {
             VigilSettingsDivider()
 
             VigilSettingsRow(
-                title: "开机自启与崩溃保活（LaunchAgent）",
-                description: "随 macOS 登录自动启动并在异常退出后 3 秒内自动拉起"
+                title: "后台监听服务常驻与崩溃自拉起（写入 ~/Library/LaunchAgents）",
+                description: "控制后台服务开机运行与异常 3 秒重启。"
             ) {
                 VigilAnimatedToggle(
                     isOn: store.daemonProbe.launchAgentInstalled,
-                    accessibilityTitle: "开机自启与崩溃保活（LaunchAgent）",
+                    accessibilityTitle: "后台监听服务常驻与崩溃自拉起",
                     isDisabled: !store.daemonProbe.canManageLocally || store.isDaemonActionInFlight
                 ) { next in
                     store.setLaunchAgentEnabled(next)
@@ -1775,6 +1775,11 @@ private struct RemoteNotifyChannelDraft: Equatable {
 }
 
 private struct RemoteNotifySettingsSection: View {
+    private enum PendingTestTarget: Equatable {
+        case all
+        case channel(String)
+    }
+
     let store: PulseStore
 
     @State private var draft: RemoteNotifyConfig
@@ -1782,6 +1787,9 @@ private struct RemoteNotifySettingsSection: View {
     @State private var revealSecretInEditor = false
     @State private var revealDingtalkStreamSecret = false
     @State private var dingtalkTargetUserIdsText: String
+    @State private var pendingTestAfterSave: PendingTestTarget?
+    @State private var isDingtalkAdvancedExpanded: Bool
+    @State private var hasToggledDingtalkDisclosure = false
 
     private static let channelKindOrder = ["feishu", "wecom", "dingtalk"]
     private static let awayThresholdOptions = [180, 300, 600, 900]
@@ -1793,9 +1801,21 @@ private struct RemoteNotifySettingsSection: View {
     init(store: PulseStore) {
         self.store = store
         self._draft = State(initialValue: store.remoteNotifyConfig)
+        let initialStream = store.remoteNotifyConfig.resolvedDingtalkStream
         self._dingtalkTargetUserIdsText = State(
-            initialValue: store.remoteNotifyConfig.resolvedDingtalkStream.targetUserIds.joined(separator: ", ")
+            initialValue: initialStream.targetUserIds.joined(separator: ", ")
         )
+        self._isDingtalkAdvancedExpanded = State(
+            initialValue: Self.shouldExpandDingtalkAdvanced(initialStream)
+        )
+    }
+
+    private static func shouldExpandDingtalkAdvanced(_ stream: DingtalkStreamConfig) -> Bool {
+        if stream.enabled { return true }
+        let hasClientId = !(stream.clientId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let hasClientSecret = !(stream.clientSecret?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let hasTemplate = !(stream.cardTemplateId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        return hasClientId || hasClientSecret || hasTemplate || !stream.targetUserIds.isEmpty
     }
 
     private var presenceBadge: (title: String, tint: Color) {
@@ -1815,6 +1835,11 @@ private struct RemoteNotifySettingsSection: View {
 
     var body: some View {
         VigilSettingsSection("离桌值守与远程通知") {
+            if hasUnsavedChanges {
+                unsavedDraftReminderBanner()
+                VigilSettingsDivider()
+            }
+
             VigilSettingsRow(
                 title: "启用远程出站值守通知",
                 description: "离桌、锁屏或息屏时，将待审批、红灯卡死与长波次完成事件推送到外部 IM 通道。"
@@ -1922,12 +1947,12 @@ private struct RemoteNotifySettingsSection: View {
             VigilSettingsDivider()
 
             VigilSettingsRow(
-                title: "夜间勿扰时段",
+                title: "远程推送勿扰时段",
                 description: "在指定小时区间内静默远程出站通知，避免深夜打扰。"
             ) {
                 VigilAnimatedToggle(
                     isOn: draft.quietHours.enabled,
-                    accessibilityTitle: "夜间勿扰时段"
+                    accessibilityTitle: "远程推送勿扰时段"
                 ) { next in
                     updateConfig(
                         quietHours: RemoteNotifyQuietHours(
@@ -2090,10 +2115,15 @@ private struct RemoteNotifySettingsSection: View {
 
             VigilSettingsDivider()
 
+            if hasUnsavedChanges {
+                unsavedDraftReminderBanner()
+                VigilSettingsDivider()
+            }
+
             VigilSettingsRow(
-                title: hasUnsavedChanges ? "有未保存的更改" : "配置与连通性测试",
+                title: hasUnsavedChanges ? "保存配置并测试连通性" : "配置与连通性测试",
                 description: hasUnsavedChanges
-                    ? "请先点击「保存配置」使修改生效于后台守护进程。"
+                    ? "有未保存修改，点击下方「保存配置」后生效；直接点击「发送测试通知」会先自动保存。"
                     : "可随时发送一条测试通知验证各启用通道的可达性与延迟。"
             ) {
                 HStack(spacing: 8) {
@@ -2102,16 +2132,18 @@ private struct RemoteNotifySettingsSection: View {
                         icon: "paperplane",
                         tone: .neutral
                     ) {
-                        store.sendTestNotification()
+                        triggerTestNotification(channelId: nil)
                     }
                     .disabled(store.notifyActionBusy)
                     .opacity(store.notifyActionBusy ? 0.55 : 1.0)
+                    .help(hasUnsavedChanges ? "将先保存当前修改，再发送测试通知" : "发送测试通知验证各启用通道")
 
                     VigilActionButton(
                         title: store.notifyActionBusy ? "保存中…" : "保存配置",
                         icon: "checkmark.circle",
                         tone: hasUnsavedChanges ? .emerald : .accent
                     ) {
+                        pendingTestAfterSave = nil
                         store.saveRemoteNotifyConfig(draft)
                     }
                     .disabled(store.notifyActionBusy)
@@ -2182,17 +2214,77 @@ private struct RemoteNotifySettingsSection: View {
         }
         .onAppear {
             draft = store.remoteNotifyConfig
-            dingtalkTargetUserIdsText = store.remoteNotifyConfig.resolvedDingtalkStream.targetUserIds.joined(separator: ", ")
+            let loadedStream = store.remoteNotifyConfig.resolvedDingtalkStream
+            dingtalkTargetUserIdsText = loadedStream.targetUserIds.joined(separator: ", ")
+            if !hasToggledDingtalkDisclosure {
+                isDingtalkAdvancedExpanded = Self.shouldExpandDingtalkAdvanced(loadedStream)
+            }
             if store.isConnected {
                 store.refreshRemoteNotifyConfig()
             }
         }
+        .onDisappear {
+            pendingTestAfterSave = nil
+        }
         .onChange(of: store.remoteNotifyConfig) { _, next in
             draft = next
-            let incomingIds = next.resolvedDingtalkStream.targetUserIds
+            let nextStream = next.resolvedDingtalkStream
+            let incomingIds = nextStream.targetUserIds
             if Self.parseCommaSeparatedIds(dingtalkTargetUserIdsText) != incomingIds {
                 dingtalkTargetUserIdsText = incomingIds.joined(separator: ", ")
             }
+            if !hasToggledDingtalkDisclosure && Self.shouldExpandDingtalkAdvanced(nextStream) {
+                isDingtalkAdvancedExpanded = true
+            }
+        }
+        .onChange(of: store.notifyActionBusy) { wasBusy, isBusy in
+            guard wasBusy && !isBusy, let pending = pendingTestAfterSave else { return }
+            pendingTestAfterSave = nil
+            guard !store.notifyFeedbackIsError else { return }
+            switch pending {
+            case .all:
+                store.sendTestNotification()
+            case let .channel(channelId):
+                store.sendTestNotification(channelId: channelId)
+            }
+        }
+    }
+
+    private func unsavedDraftReminderBanner() -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(VigilSettingsTypography.controlStrong)
+                .foregroundStyle(PulsePalette.amber)
+
+            Text("有未保存修改，点击下方「保存配置」后生效")
+                .font(VigilSettingsTypography.body)
+                .foregroundStyle(PulsePalette.amber.opacity(0.96))
+                .fixedSize(horizontal: false, vertical: true)
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                .fill(PulsePalette.amber.opacity(0.10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                        .stroke(PulsePalette.amber.opacity(0.32), lineWidth: 1)
+                )
+        )
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+    }
+
+    private func triggerTestNotification(channelId: String?) {
+        if hasUnsavedChanges {
+            pendingTestAfterSave = channelId.map(PendingTestTarget.channel) ?? .all
+            store.saveRemoteNotifyConfig(draft)
+        } else {
+            pendingTestAfterSave = nil
+            store.sendTestNotification(channelId: channelId)
         }
     }
 
@@ -2234,7 +2326,7 @@ private struct RemoteNotifySettingsSection: View {
                     tone: .neutral,
                     compact: true
                 ) {
-                    store.sendTestNotification(channelId: channel.id)
+                    triggerTestNotification(channelId: channel.id)
                 }
                 .disabled(store.notifyActionBusy)
                 .opacity(store.notifyActionBusy ? 0.55 : 1.0)
@@ -2453,32 +2545,47 @@ private struct RemoteNotifySettingsSection: View {
             }
         )
 
-        VigilSettingsRow(
-            title: "启用钉钉 Stream 长连接互动卡片",
-            description: "钉钉 Stream 互动卡片审批：零公网端口，支持在手机钉钉点击「允许本次 / 拒绝 / 紧急刹车」按钮并原地刷新卡片，且支持发消息实时微调；严禁触发始终允许。"
-        ) {
-            HStack(spacing: 8) {
-                if !stream.targetUserIds.isEmpty {
-                    VigilSoftTag(title: "已绑 \(stream.targetUserIds.count) 人", tint: PulsePalette.emerald)
-                }
-                VigilAnimatedToggle(
-                    isOn: stream.enabled,
-                    accessibilityTitle: "启用钉钉 Stream 长连接互动卡片"
-                ) { next in
-                    updateDingtalkStream { $0.enabled = next }
-                }
+        let disclosureExpandedBinding = Binding<Bool>(
+            get: { isDingtalkAdvancedExpanded },
+            set: { next in
+                hasToggledDingtalkDisclosure = true
+                isDingtalkAdvancedExpanded = next
             }
-        }
+        )
 
-        VigilCollapsibleSubRow(isVisible: stream.enabled) {
-            VigilSettingsStackedRow(
-                title: "钉钉 Stream 互动卡片审批",
-                description: "配置企业自建应用凭证与互动卡片模板，保存后守护进程将建立出站长连接并接收卡片回调。"
-            ) {
-                if stream.clientSecret?.isEmpty == false {
-                    VigilSoftTag(title: "已配密钥", tint: PulsePalette.emerald)
+        let hasCredentialsConfigured = Self.shouldExpandDingtalkAdvanced(stream)
+
+        DisclosureGroup(isExpanded: disclosureExpandedBinding) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("启用钉钉 Stream 长连接互动卡片")
+                            .font(VigilSettingsTypography.rowTitle)
+                            .foregroundStyle(VigilSettingsTheme.rowTitle)
+                        Text("零公网端口，支持在手机钉钉点击「允许本次 / 拒绝 / 紧急刹车」并实时刷新卡片；严禁触发始终允许。")
+                            .font(VigilSettingsTypography.body)
+                            .foregroundStyle(VigilSettingsTheme.rowDescription)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    HStack(spacing: 8) {
+                        if !stream.targetUserIds.isEmpty {
+                            VigilSoftTag(title: "已绑 \(stream.targetUserIds.count) 人", tint: PulsePalette.emerald)
+                        }
+                        VigilAnimatedToggle(
+                            isOn: stream.enabled,
+                            accessibilityTitle: "启用钉钉 Stream 长连接互动卡片"
+                        ) { next in
+                            updateDingtalkStream { $0.enabled = next }
+                            if next {
+                                isDingtalkAdvancedExpanded = true
+                            }
+                        }
+                    }
                 }
-            } control: {
+                .padding(.top, 8)
+
                 VStack(alignment: .leading, spacing: 10) {
                     channelFieldRow(label: "Client ID (AppKey)", labelWidth: 116) {
                         TextField("dingxxxxxxxxxxxx 或 ${DINGTALK_CLIENT_ID}", text: clientIdBinding)
@@ -2620,7 +2727,7 @@ private struct RemoteNotifySettingsSection: View {
                             tone: .neutral,
                             compact: true
                         ) {
-                            store.sendTestNotification(channelId: "dingtalk_stream")
+                            triggerTestNotification(channelId: "dingtalk_stream")
                         }
                         .disabled(store.notifyActionBusy)
                         .opacity(store.notifyActionBusy ? 0.55 : 1.0)
@@ -2636,7 +2743,27 @@ private struct RemoteNotifySettingsSection: View {
                         )
                 )
             }
+        } label: {
+            HStack(spacing: 8) {
+                Text("高级：钉钉企业应用双向互动卡片")
+                    .font(VigilSettingsTypography.rowTitle)
+                    .foregroundStyle(VigilSettingsTheme.rowTitle)
+
+                if stream.enabled {
+                    VigilSoftTag(title: "已启用", tint: PulsePalette.emerald)
+                } else if hasCredentialsConfigured {
+                    VigilSoftTag(title: "已填凭证", tint: PulsePalette.sky)
+                }
+
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
         }
+        .tint(Color.white.opacity(0.68))
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .focusable(false)
+        .focusEffectDisabled()
     }
 
     private func channelFieldRow<Field: View>(
@@ -2927,15 +3054,15 @@ private struct DataSourcesSettingsTab: View {
     private var pageSubtitle: String {
         switch navigation.dataSourcesSubtab {
         case .agents:
-            return "统一管理 \(orderedAgentSources.count) 类 Coding Agent 的实时会话监听、审批 Hook 与全局规范文件入口。"
+            return "统一管理 \(orderedAgentSources.count) 类 AI 编程工具的实时会话监听、审批 Hook 与全局规范文件入口。"
         case .models:
-            return "自动发现本机已登录模型渠道，为「手办解读」与「经验复核」指定模型或接入外部 API，修改后实时热生效。"
+            return "自动发现本机已登录模型渠道，为「AI 解读」与「经验复核」指定模型或接入外部 API，修改后实时热生效。"
         }
     }
 
     var body: some View {
         SettingsPageHeader(
-            title: "数据源与模型",
+            title: "AI 工具与模型",
             subtitle: pageSubtitle
         )
 
@@ -2970,7 +3097,7 @@ private struct DataSourcesSettingsTab: View {
                     .padding(.top, 12)
             }
 
-            Text("Agent 数据源与交互 Hook")
+            Text("AI 工具接入与交互 Hook")
                 .font(VigilSettingsTypography.sectionTitle)
                 .tracking(0.2)
                 .foregroundStyle(VigilSettingsTheme.sectionTitle)
@@ -3136,9 +3263,13 @@ private struct DataSourcesSettingsTab: View {
     @ViewBuilder
     private func mascotVariantPill(for brand: AgentBrand) -> some View {
         if let title = variantTitle(for: brand) {
+            let supportsAutoMode = (brand == .claude || brand == .copilot)
+            let tooltip = supportsAutoMode
+                ? "在灵动岛上点击 AI 图标触发 AI 解读；在此处点击可切换造型（右键可设自动态），当前为 \(title)"
+                : "在灵动岛上点击 AI 图标触发 AI 解读；在此处点击可切换造型，当前为 \(title)"
             MascotVariantSwitchButton(
                 title: title,
-                tooltip: "点击切换手办造型：当前为 \(title)",
+                tooltip: tooltip,
                 onToggle: {
                     withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
                         cycleMascotVariant(for: brand)
@@ -3307,11 +3438,18 @@ private struct DataSourcesSettingsTab: View {
 
                     Spacer(minLength: 4)
 
-                    CompactSourceSwitch(
-                        isOn: source.monitoringEnabled,
-                        accessibilityTitle: "监听 \(meta.title)"
-                    ) { enabled in
-                        store.setAgentSourceMonitoring(sourceId: source.id, enabled: enabled)
+                    HStack(spacing: 5) {
+                        Text("监听")
+                            .font(VigilSettingsTypography.captionMedium)
+                            .foregroundStyle(source.monitoringEnabled ? VigilSettingsTheme.rowDescription : VigilSettingsTheme.metaText)
+                            .fixedSize(horizontal: true, vertical: false)
+
+                        CompactSourceSwitch(
+                            isOn: source.monitoringEnabled,
+                            accessibilityTitle: "监听 \(meta.title)"
+                        ) { enabled in
+                            store.setAgentSourceMonitoring(sourceId: source.id, enabled: enabled)
+                        }
                     }
                     .layoutPriority(1)
                 }
@@ -3350,6 +3488,23 @@ private struct DataSourcesSettingsTab: View {
                     }
                 }
                 .frame(height: 22, alignment: .leading)
+
+                let shortPath = compactConfigPath(source.hookConfigPath)
+                let pathText = source.hookSupported
+                    ? (shortPath.map { "写入 \($0)，可随时卸载" } ?? "写入本机 Hook 配置，可随时卸载")
+                    : (shortPath.map { "只读监听 \($0)，不改写配置" } ?? "只读监听本地日志，不改写配置")
+                let pathTooltip = source.hookSupported
+                    ? "仅向 \(shortPath ?? "本机配置文件") 增量写入 Vigil Hook 配置，不影响你原有的设置与其他插件，可随时卸载。"
+                    : "仅只读监听 \(shortPath ?? "本地日志目录")，不会修改你原有的配置文件。"
+
+                Text(pathText)
+                    .font(VigilSettingsTypography.code)
+                    .foregroundStyle(VigilSettingsTheme.metaText)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(height: 14, alignment: .leading)
+                    .help(pathTooltip)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
@@ -3408,27 +3563,11 @@ private struct DataSourcesSettingsTab: View {
             }
         } else {
             HStack(spacing: 5) {
-                if activity.text != "--" {
-                    Text("最近 \(activity.text)")
-                        .font(VigilSettingsTypography.captionMedium)
-                        .monospacedDigit()
-                        .foregroundStyle(Color.white.opacity(0.54))
-                        .lineLimit(1)
-                    if let shortPath = compactConfigPath(source.hookConfigPath) {
-                        compactDotSeparator
-                        Text(shortPath)
-                            .font(VigilSettingsTypography.code)
-                            .foregroundStyle(VigilSettingsTheme.metaText)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                } else {
-                    Text(compactConfigPath(source.hookConfigPath) ?? "暂无会话记录")
-                        .font(VigilSettingsTypography.code)
-                        .foregroundStyle(VigilSettingsTheme.metaText)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
+                Text(activity.text != "--" ? "最近 \(activity.text)" : "暂无会话记录")
+                    .font(VigilSettingsTypography.captionMedium)
+                    .monospacedDigit()
+                    .foregroundStyle(activity.text != "--" ? Color.white.opacity(0.54) : VigilSettingsTheme.metaText)
+                    .lineLimit(1)
             }
         }
     }
@@ -3468,7 +3607,8 @@ private struct DataSourcesSettingsTab: View {
         CompactHookActionChip(
             isInstalled: source.hookInstalled,
             isInFlight: isInFlight,
-            isDrifted: source.hookDrifted && !source.hookInstalled
+            isDrifted: source.hookDrifted && !source.hookInstalled,
+            configPath: compactConfigPath(source.hookConfigPath)
         ) {
             store.toggleAgentSourceHook(sourceId: source.id, install: !source.hookInstalled)
         }
@@ -3803,6 +3943,10 @@ private struct DataSourcesSettingsTab: View {
             // 绝对 C 位：90pt 大尺寸 3D 手办（面积为原 64pt 的 2 倍；支持换肤的品牌点击手办本身也能切换）
             Group {
                 if let currentVariantTitle = variantTitle(for: brand) {
+                    let supportsAutoMode = (brand == .claude || brand == .copilot)
+                    let mascotTooltip = supportsAutoMode
+                        ? "在灵动岛上点击 AI 图标触发 AI 解读；在此处点击可切换造型（右键可设自动态），当前为 \(currentVariantTitle)"
+                        : "在灵动岛上点击 AI 图标触发 AI 解读；在此处点击可切换造型，当前为 \(currentVariantTitle)"
                     Button {
                         withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
                             cycleMascotVariant(for: brand)
@@ -3818,13 +3962,25 @@ private struct DataSourcesSettingsTab: View {
                     .buttonStyle(.plain)
                     .focusable(false)
                     .focusEffectDisabled()
-                    .help("点击切换造型：当前为 \(currentVariantTitle)")
+                    .contextMenu {
+                        if brand == .claude {
+                            Button(claudeVariant == .auto ? "✓ 运行时自动亮灯" : "运行时自动亮灯（空闲呆萌 / 运行台灯）") {
+                                claudeVariantRaw = ClaudeMascotVariant.auto.rawValue
+                            }
+                        } else if brand == .copilot {
+                            Button(copilotVariant == .auto ? "✓ 运行时自动浮空" : "运行时自动浮空（空闲平视 / 运行仰视）") {
+                                copilotVariantRaw = CopilotMascotVariant.auto.rawValue
+                            }
+                        }
+                    }
+                    .help(mascotTooltip)
                 } else {
                     AgentLogoView(
                         agentType: source.id,
                         isProcessing: isProcessing,
                         size: 90
                     )
+                    .help("在灵动岛上点击 AI 图标触发 AI 解读")
                 }
             }
             .padding(.top, 8)
@@ -3898,7 +4054,7 @@ private struct DataSourcesSettingsTab: View {
     }
 }
 
-// MARK: - Tab 5: 关于与卸载
+// MARK: - Tab 5: 已装文件与卸载
 
 private struct AboutSettingsTab: View {
     let store: PulseStore
@@ -3919,7 +4075,42 @@ private struct AboutSettingsTab: View {
             versionText: formattedBundleVersion
         )
 
-        VigilSettingsSection("系统权限体检", isFirst: true) {
+        VigilSettingsSection("已装文件与一键卸载", isFirst: true) {
+            VigilSettingsRow(
+                title: "查看已写入本机的全部文件与一键卸载",
+                description: "实时盘点本机已写入的 Hook、后台服务、规范手册与拦截规则，支持单条撤回或一键无痕卸载。"
+            ) {
+                VigilActionButton(
+                    title: showManagedArtifacts ? "收起清单" : "查看与卸载",
+                    icon: showManagedArtifacts ? "chevron.up" : "tray.full",
+                    tone: showManagedArtifacts ? .neutral : .accent
+                ) {
+                    withAnimation(
+                        reduceMotion
+                            ? .easeOut(duration: 0.14)
+                            : .spring(response: 0.26, dampingFraction: 0.86)
+                    ) {
+                        showManagedArtifacts.toggle()
+                    }
+                }
+            }
+        }
+
+        if showManagedArtifacts {
+            ManagedArtifactsView(
+                store: store,
+                showPageHeader: false,
+                onUpgradeToL3: { draft in
+                    navigation.openPolicyRuleDraft(draft)
+                },
+                onNarrowPolicyGuard: { item in
+                    navigation.inspectPolicyGuardArtifact(item)
+                }
+            )
+            .padding(.top, 14)
+        }
+
+        VigilSettingsSection("系统权限体检", isFirst: false) {
             VigilSettingsRow(
                 title: "macOS 辅助功能（Accessibility）",
                 description: "用于感知宿主前台窗口状态、检测待确认提醒，以及一键精准跳转回对应终端 Tab / IDE 会话窗口。"
@@ -3954,8 +4145,8 @@ private struct AboutSettingsTab: View {
             onboardingTutorialRow(
                 icon: "sparkles",
                 tint: PulsePalette.sky,
-                title: "戳 3D 手办触发 AI 解读",
-                description: "运行中或结束后随时点击 3D 手办，按需让模型帮你解读当前态势、卡点或验收风险（不点不花钱，也不会生成新任务）。"
+                title: "在灵动岛上点击 AI 图标触发 AI 解读",
+                description: "在灵动岛上点击 AI 图标即可按需解读当前态势与风险（不点不花钱）；在「AI 工具接入」页点击手办可切换造型（右键可设自动态）。"
             )
 
             VigilSettingsDivider()
@@ -3980,7 +4171,7 @@ private struct AboutSettingsTab: View {
 
             VigilSettingsRow(
                 title: "设置面板功能导览（10 步）",
-                description: "带聚光灯高亮逐页讲解 Agent 接入、模型配置、安全门禁、耗能透视与系统权限。"
+                description: "带聚光灯高亮逐页讲解 AI 工具接入、外部模型、安全拦截、用量与费用及系统权限。"
             ) {
                 VigilActionButton(
                     title: "开始聚光灯导览",
@@ -4084,7 +4275,7 @@ private struct AboutSettingsTab: View {
 
             VigilSettingsRow(
                 title: "恢复默认配置",
-                description: "将灵动岛停靠、微展时长、自动回切与自动重试等偏好全部还原为出厂推荐值。"
+                description: "将灵动岛停靠、微展时长与自动重试等偏好全部还原为出厂推荐值。"
             ) {
                 VigilTwoStepResetControl {
                     store.resetPreferencesToDefaults()
@@ -4093,41 +4284,6 @@ private struct AboutSettingsTab: View {
         }
         .sheet(item: $diagnosticPreview) { preview in
             DiagnosticBundlePreviewSheet(preview: preview, store: store)
-        }
-
-        VigilSettingsSection("托管与卸载") {
-            VigilSettingsRow(
-                title: "白盒托管盘点与无痕卸载",
-                description: "实时盘点本机已写入的 Hook、LaunchAgent 与 rules.json 等托管资产，支持单条撤回或一键无痕卸载。"
-            ) {
-                VigilActionButton(
-                    title: showManagedArtifacts ? "收起托管盘点" : "查看与卸载",
-                    icon: showManagedArtifacts ? "chevron.up" : "tray.full",
-                    tone: .neutral
-                ) {
-                    withAnimation(
-                        reduceMotion
-                            ? .easeOut(duration: 0.14)
-                            : .spring(response: 0.26, dampingFraction: 0.86)
-                    ) {
-                        showManagedArtifacts.toggle()
-                    }
-                }
-            }
-        }
-
-        if showManagedArtifacts {
-            ManagedArtifactsView(
-                store: store,
-                showPageHeader: false,
-                onUpgradeToL3: { draft in
-                    navigation.openPolicyRuleDraft(draft)
-                },
-                onNarrowPolicyGuard: { item in
-                    navigation.inspectPolicyGuardArtifact(item)
-                }
-            )
-            .padding(.top, 16)
         }
     }
 
@@ -4435,7 +4591,7 @@ private struct MascotInstructionFileButton: View {
             HStack(spacing: 4) {
                 Image(systemName: existsOnDisk ? "doc.text" : "doc.badge.plus")
                     .font(VigilSettingsTypography.captionStrong)
-                Text(spec.shortLabel)
+                Text(existsOnDisk ? "打开 \(spec.shortLabel)" : "新建 \(spec.shortLabel)")
                     .font(VigilSettingsTypography.codeMedium)
                     .lineLimit(1)
             }
@@ -4554,6 +4710,7 @@ private struct CompactHookActionChip: View {
     let isInstalled: Bool
     let isInFlight: Bool
     var isDrifted: Bool = false
+    var configPath: String? = nil
     let action: () -> Void
 
     @State private var isHovered = false
@@ -4644,10 +4801,17 @@ private struct CompactHookActionChip: View {
                 NSCursor.arrow.set()
             }
         }
-        .help(
-            isInstalled
-                ? "点击卸载审批 Hook"
-                : (isDrifted ? "原已开启的 Hook 似乎被外部配置移除，点击一键恢复" : "点击挂载审批 Hook")
-        )
+        .help(hookHelpText)
+    }
+
+    private var hookHelpText: String {
+        let target = configPath ?? "本机 Hook 配置文件"
+        if isInstalled {
+            return "点击从 \(target) 卸载 Vigil Hook，不影响你原有的配置。"
+        }
+        if isDrifted {
+            return "原已开启的 Hook 似乎被外部配置移除，点击一键恢复到 \(target)（不影响原有配置）。"
+        }
+        return "点击将 Vigil Hook 写入 \(target)，不影响你原有的设置与插件，可随时卸载。"
     }
 }

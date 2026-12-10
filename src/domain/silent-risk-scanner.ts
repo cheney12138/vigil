@@ -115,6 +115,55 @@ const ENTITLEMENTS_RE = /\.entitlements$/iu;
 const BUILD_APP_SCRIPT_RE = /build-app\.sh$/iu;
 const VITE_CONFIG_RE = /^(?:vite|vitest)\.config\.[^/]+$/iu;
 
+// Rule 6: Hardcoded secrets & security/TLS bypasses
+const EXAMPLE_OR_FIXTURE_PATH_RE =
+  /(?:^|\/)(?:fixtures?|examples?|samples?|mocks?)\/|(?:\.example|\.sample)$/iu;
+const PLACEHOLDER_TOKEN_RE =
+  /test|example|dummy|placeholder|fake|sample|redacted|your_|xxxx|000000/iu;
+const ALL_SAME_CHAR_RE = /^(.)\1+$/u;
+
+interface SecretPatternSpec {
+  readonly regex: RegExp;
+  readonly keepPrefixGroup1?: boolean;
+}
+
+const SECRET_PATTERN_SPECS: readonly SecretPatternSpec[] = [
+  { regex: /\b(sk-(?:proj-|ant-)?)([A-Za-z0-9_-]{20,})\b/gu },
+  { regex: /\b((?:ghp|gho|ghu|ghs|ghr)_)([A-Za-z0-9]{30,})\b/gu },
+  { regex: /\b(AKIA)([0-9A-Z]{16})\b/gu },
+  { regex: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/gu },
+  { regex: /\b(SEC)([0-9a-f]{40,})\b/gu },
+  { regex: /(access_token=)([0-9a-f]{32,})/gu, keepPrefixGroup1: true },
+];
+
+const TLS_BYPASS_RE =
+  /\brejectUnauthorized\s*:\s*false\b|\bNODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['"]?0\b|\bInsecureSkipVerify\s*:\s*true\b/u;
+const PYTHON_VERIFY_FALSE_RE = /\bverify\s*=\s*False\b/u;
+
+// Rule 7: Placeholder or stub added
+const GENERIC_THROW_STUB_RE =
+  /\bthrow\s+new\s+Error\s*\(\s*['"](?:not\s+implemented|todo|unimplemented|stub|placeholder)[^'"]*['"]/iu;
+const RUST_STUB_MACRO_RE = /\b(?:todo|unimplemented)!\s*\(/u;
+const SWIFT_FATAL_STUB_RE =
+  /\bfatalError\s*\(\s*"(?:TODO|FIXME|not\s+implemented|unimplemented)[^"]*"/iu;
+const PYTHON_NOT_IMPLEMENTED_RE = /\braise\s+NotImplementedError\b/u;
+const EXPLICIT_UNIMPLEMENTED_COMMENT_RE =
+  /(?:\/\/|#)\s*(?:TODO|FIXME)\s*[:：]\s*(?:implement|finish|stub|placeholder|not\s+implemented|待实现|占位|先占位|后续补)/iu;
+
+// Rule 8: Debug leftovers
+const JS_DEBUGGER_RE = /^\s*debugger\s*;?\s*$/u;
+const JS_CONSOLE_DEBUG_RE = /\bconsole\.(?:log|debug|trace)\s*\(/u;
+const CONSOLE_EXEMPT_PATH_RE = /(?:^|\/)(?:cli|bin|scripts?)\//iu;
+const CONSOLE_EXEMPT_BASENAMES: ReadonlySet<string> = new Set([
+  'cli.ts',
+  'cli.js',
+  'logger.ts',
+]);
+const PYTHON_DEBUG_RE = /\b(?:pdb\.set_trace|breakpoint)\s*\(/u;
+const RUST_DEBUG_RE = /\bdbg!\s*\(/u;
+const SWIFT_DEBUG_RE = /\b(?:debugPrint|NSLog)\s*\(/u;
+const JAVA_KT_DEBUG_RE = /\bSystem\.out\.println\s*\(/u;
+
 function normalizeRelativePath(filePath: string): string {
   return filePath
     .trim()
@@ -231,6 +280,103 @@ function isEmptyCatchInAddedLines(
     }
   }
   return undefined;
+}
+
+function isPlaceholderSecret(fullMatch: string, secretBody: string): boolean {
+  if (PLACEHOLDER_TOKEN_RE.test(fullMatch)) {
+    return true;
+  }
+  return secretBody.length > 0 && ALL_SAME_CHAR_RE.test(secretBody);
+}
+
+function maskSecretToken(token: string): string {
+  if (token.length <= 8) {
+    return '***';
+  }
+  return `${token.slice(0, 4)}***${token.slice(-4)}`;
+}
+
+function scanAndRedactSecretLine(lineText: string): string | undefined {
+  let hasRealSecret = false;
+  let redacted = lineText;
+
+  for (const spec of SECRET_PATTERN_SPECS) {
+    spec.regex.lastIndex = 0;
+    redacted = redacted.replace(
+      spec.regex,
+      (fullMatch: string, g1?: string, g2?: string): string => {
+        const body = g2 ?? g1 ?? fullMatch;
+        if (isPlaceholderSecret(fullMatch, body)) {
+          return fullMatch;
+        }
+        hasRealSecret = true;
+        if (spec.keepPrefixGroup1 && g1 !== undefined && g2 !== undefined) {
+          return `${g1}${maskSecretToken(g2)}`;
+        }
+        return maskSecretToken(fullMatch);
+      },
+    );
+  }
+
+  return hasRealSecret ? clipSnippet(redacted) : undefined;
+}
+
+function matchesTlsBypassForExt(lineText: string, ext: string): boolean {
+  if (TLS_BYPASS_RE.test(lineText)) {
+    return true;
+  }
+  return ext === '.py' && PYTHON_VERIFY_FALSE_RE.test(lineText);
+}
+
+function matchesPlaceholderOrStub(lineText: string, ext: string): boolean {
+  if (EXPLICIT_UNIMPLEMENTED_COMMENT_RE.test(lineText)) {
+    return true;
+  }
+  if (isPureCommentLine(lineText, true)) {
+    return false;
+  }
+  if (GENERIC_THROW_STUB_RE.test(lineText)) {
+    return true;
+  }
+  if (ext === '.rs' && RUST_STUB_MACRO_RE.test(lineText)) {
+    return true;
+  }
+  if (ext === '.swift' && SWIFT_FATAL_STUB_RE.test(lineText)) {
+    return true;
+  }
+  if (ext === '.py' && PYTHON_NOT_IMPLEMENTED_RE.test(lineText)) {
+    return true;
+  }
+  return false;
+}
+
+function isConsoleDebugExemptPath(normPath: string): boolean {
+  if (CONSOLE_EXEMPT_PATH_RE.test(normPath)) {
+    return true;
+  }
+  return CONSOLE_EXEMPT_BASENAMES.has(basenameOf(normPath).toLowerCase());
+}
+
+function matchesDebugLeftover(lineText: string, normPath: string, ext: string): boolean {
+  if (TS_JS_EXTS.has(ext)) {
+    if (JS_DEBUGGER_RE.test(lineText)) {
+      return true;
+    }
+    return !isConsoleDebugExemptPath(normPath) && JS_CONSOLE_DEBUG_RE.test(lineText);
+  }
+  if (ext === '.py') {
+    return PYTHON_DEBUG_RE.test(lineText);
+  }
+  if (ext === '.rs') {
+    return RUST_DEBUG_RE.test(lineText);
+  }
+  if (ext === '.swift') {
+    return SWIFT_DEBUG_RE.test(lineText);
+  }
+  if (JAVA_KT_EXTS.has(ext)) {
+    return JAVA_KT_DEBUG_RE.test(lineText);
+  }
+  return false;
 }
 
 /**
@@ -352,7 +498,7 @@ function scanDiffBasedRulesForFile(
           severity: 'high',
           filePath: normPath,
           line: entry.line,
-          label: '改公共签名',
+          label: '修改对外接口',
           detail: `修改或删除了导出/公共接口声明：${snippet}`,
           snippet,
         });
@@ -460,6 +606,90 @@ function scanDiffBasedRulesForFile(
     }
   }
 
+  // Rule 6: hardcoded_secret_or_bypass (non-test, non-example/fixture paths, added lines only)
+  if (!isTest && !EXAMPLE_OR_FIXTURE_PATH_RE.test(normPath)) {
+    let secretHit: { line: number; snippet: string } | undefined;
+    for (const entry of addedLines) {
+      if (isPureCommentLine(entry.text, true)) {
+        continue;
+      }
+      const redactedSnippet = scanAndRedactSecretLine(entry.text);
+      if (redactedSnippet !== undefined) {
+        secretHit = { line: entry.line, snippet: redactedSnippet };
+        break;
+      }
+    }
+
+    if (secretHit !== undefined) {
+      findings.push({
+        code: 'hardcoded_secret_or_bypass',
+        severity: 'high',
+        filePath: normPath,
+        line: secretHit.line,
+        label: '疑含硬编码密钥',
+        detail: '新增疑似硬编码 API 密钥或私钥凭证',
+        snippet: secretHit.snippet,
+      });
+    } else if (isCode) {
+      for (const entry of addedLines) {
+        if (isPureCommentLine(entry.text, true)) {
+          continue;
+        }
+        if (matchesTlsBypassForExt(entry.text, ext)) {
+          findings.push({
+            code: 'hardcoded_secret_or_bypass',
+            severity: 'high',
+            filePath: normPath,
+            line: entry.line,
+            label: '弱化安全校验',
+            detail: '新增关闭 TLS/证书校验的绕过配置',
+            snippet: clipSnippet(entry.text),
+          });
+          break;
+        }
+      }
+    }
+  }
+
+  // Rule 7: placeholder_or_stub_added (non-test code files, added lines only)
+  if (!isTest && isCode) {
+    for (const entry of addedLines) {
+      if (matchesPlaceholderOrStub(entry.text, ext)) {
+        findings.push({
+          code: 'placeholder_or_stub_added',
+          severity: 'high',
+          filePath: normPath,
+          line: entry.line,
+          label: '疑似未实现占位',
+          detail: '新增未实现存根或占位实现，可能存在未真正生效的风险',
+          snippet: clipSnippet(entry.text),
+        });
+        break;
+      }
+    }
+  }
+
+  // Rule 8: debug_leftover (non-test code files, added lines only, skip pure comments)
+  if (!isTest && isCode) {
+    for (const entry of addedLines) {
+      if (isPureCommentLine(entry.text, true)) {
+        continue;
+      }
+      if (matchesDebugLeftover(entry.text, normPath, ext)) {
+        findings.push({
+          code: 'debug_leftover',
+          severity: 'medium',
+          filePath: normPath,
+          line: entry.line,
+          label: '残留调试输出',
+          detail: '新增调试断点或临时控制台打印语句',
+          snippet: clipSnippet(entry.text),
+        });
+        break;
+      }
+    }
+  }
+
   return findings;
 }
 
@@ -479,11 +709,11 @@ function buildReportSummary(
   const substantiveTotal = codeHighCount + codeMediumCount;
   let core = '';
   if (codeHighCount > 0 && codeMediumCount > 0) {
-    core = `含 ${codeHighCount} 处高危静默风险（共 ${substantiveTotal} 处待复核）`;
+    core = `含 ${codeHighCount} 处高风险隐患（共 ${substantiveTotal} 处待复核）`;
   } else if (codeHighCount > 0) {
-    core = `含 ${codeHighCount} 处高危静默风险待复核`;
+    core = `含 ${codeHighCount} 处高风险隐患待复核`;
   } else if (codeMediumCount > 0) {
-    core = `含 ${codeMediumCount} 处静默风险待复核`;
+    core = `含 ${codeMediumCount} 处代码隐患待复核`;
   }
 
   if (unverifiedCount === 0) {
@@ -495,7 +725,7 @@ function buildReportSummary(
     return unverifiedPart;
   }
   if (codeHighCount > 0 && codeMediumCount === 0) {
-    return `含 ${codeHighCount} 处高危静默风险 · ${unverifiedPart}`;
+    return `含 ${codeHighCount} 处高风险隐患 · ${unverifiedPart}`;
   }
   return `${core} · ${unverifiedPart}`;
 }
@@ -562,7 +792,7 @@ export function scanWaveSilentRisks(input: {
         code: 'config_or_guard_modified',
         severity: 'medium',
         filePath: normPath,
-        label: '动配置/门禁',
+        label: '修改构建或配置',
         detail: '修改了项目配置、构建或门禁边界文件',
       });
     }
@@ -601,7 +831,7 @@ export function scanWaveSilentRisks(input: {
             code: 'unverified_source_mutation',
             severity: 'medium',
             filePath: normPath,
-            label: '无验证背书',
+            label: '缺少测试验证',
             detail: '本轮修改后缺少匹配的编译或测试通过记录',
           });
         }
@@ -713,12 +943,27 @@ export function reconcileWaveWithSilentRisk(
 
   let updatedReceipt: DeliveryReceipt | undefined;
   if (wave.deliveryReceipt !== undefined) {
+    const isUnverifiedNoSandbox =
+      wave.deliveryReceipt.verdict === 'unverified_mutation' &&
+      wave.deliveryReceipt.sandboxBlocked !== true;
+    const summaryForReceipt = isUnverifiedNoSandbox
+      ? buildReportSummary(
+          report.highCount,
+          report.findings.filter(
+            (finding) =>
+              finding.severity === 'medium' && finding.code !== 'unverified_source_mutation',
+          ).length,
+          0,
+          false,
+        )
+      : report.summary;
     const currentSummary = wave.deliveryReceipt.summary;
-    const nextSummary = currentSummary.includes(report.summary)
-      ? currentSummary
-      : currentSummary.length > 0
-        ? `${currentSummary} · ${report.summary}`
-        : report.summary;
+    const nextSummary =
+      summaryForReceipt.length === 0 || currentSummary.includes(summaryForReceipt)
+        ? currentSummary
+        : currentSummary.length > 0
+          ? `${currentSummary} · ${summaryForReceipt}`
+          : summaryForReceipt;
     if (nextSummary !== currentSummary) {
       updatedReceipt = {
         ...wave.deliveryReceipt,

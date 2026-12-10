@@ -2788,8 +2788,11 @@ export function sendBeaconWithHint(event, timeoutMs = HINT_BEACON_TIMEOUT_MS) {
       resolveHint(hint);
     };
 
+    // 超时定时器必须保持 ref：它是 fail-open 的唯一保活兜底。
+    // 若与 socket 同时 unref()，在无 TTY 的 headless Pi 进程中（LLM 流结束 → 工具尚未执行），
+    // Node.js 事件循环会因 0 个活跃句柄直接 exit 0，导致工具永不执行而静默早退。
+    // finish() 一定会 clearTimeout(timer) 并销毁 socket，因此绝不会吊住进程。
     const timer = setTimeout(() => finish(undefined), effectiveTimeout);
-    timer.unref?.();
     if (typeof socket.unref === 'function') socket.unref();
 
     try {
@@ -2864,8 +2867,9 @@ export function requestInteraction(request, timeoutMs, signal) {
 
     let settled = false;
     let buffer = '';
+    // 保持超时定时器 ref，避免无 TTY 进程在等待审批响应期间因句柄归零提前退出；
+    // finish() / onAbort() 都会 clearTimeout(timer)，最长不超过 timeoutMs。
     const timer = setTimeout(() => finish(fallback), Math.max(1, timeoutMs));
-    timer.unref?.();
 
     function onAbort() {
       finish(fallback);

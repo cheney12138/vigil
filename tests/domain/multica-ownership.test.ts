@@ -381,6 +381,200 @@ describe('MulticaIssueResolver · 身份与成员归属解析 + 30 分钟缓存'
     expect(ctx?.ownership).toBe('unknown');
     expect(ctx?.ownerUserId).toBe('u-bob');
   });
+
+  it('共享父需求下按节点自身负责人独立富化 issueTree 归属（TRA-1847 others / TRA-1851 mine / TRA-1854 others），复用已拉取节点不重复调 CLI', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'vigil-multica-tree-own-'));
+    tempDirs.push(tmp);
+    const root1847Id = '18470000-0000-0000-0000-000000001847';
+    const child1851Id = '18510000-0000-0000-0000-000000001851';
+    const child1854Id = '18540000-0000-0000-0000-000000001854';
+    const child1855FailId = '18550000-0000-0000-0000-000000001855';
+
+    const execCli = vi.fn(async (args: readonly string[]) => {
+      if (args[0] === 'workspace' && args[1] === 'list') {
+        return JSON.stringify([{ id: WS_ID, slug: 'demo-ws' }]);
+      }
+      if (args[0] === 'auth' && args[1] === 'status') {
+        return 'Logged in\nUser: Alice (alice@example.com)\n';
+      }
+      if (args[0] === 'workspace' && args[1] === 'member' && args[2] === 'list') {
+        return JSON.stringify([
+          { user_id: 'u-alice', name: 'Alice', email: 'alice@example.com' },
+          { user_id: 'u-bob', name: 'Bob', email: 'bob@example.com' },
+        ]);
+      }
+      if (args[0] === 'issue' && args[1] === 'get') {
+        const id = args[2];
+        if (id === child1851Id) {
+          return JSON.stringify({
+            id: child1851Id,
+            identifier: 'TRA-1851',
+            title: '我的子任务',
+            status: 'in_progress',
+            status_category: 'started',
+            parent_issue_id: root1847Id,
+            responsible_party: { user_id: 'u-alice' },
+          });
+        }
+        if (id === root1847Id) {
+          return JSON.stringify({
+            id: root1847Id,
+            identifier: 'TRA-1847',
+            title: '共享父需求',
+            status: 'in_progress',
+            status_category: 'started',
+            responsible_party: { user_id: 'u-bob' },
+          });
+        }
+        if (id === child1854Id) {
+          return JSON.stringify({
+            id: child1854Id,
+            identifier: 'TRA-1854',
+            title: '同事子任务',
+            status: 'in_progress',
+            status_category: 'started',
+            parent_issue_id: root1847Id,
+            responsible_party: { user_id: 'u-bob' },
+          });
+        }
+        if (id === child1855FailId) {
+          throw new Error('child issue fetch timeout');
+        }
+      }
+      if (args[0] === 'issue' && args[1] === 'tree') {
+        return JSON.stringify({
+          issues: [
+            {
+              id: child1851Id,
+              identifier: 'TRA-1851',
+              title: '我的子任务',
+              status: 'in_progress',
+              status_category: 'started',
+              parent_issue_id: root1847Id,
+            },
+            {
+              id: child1854Id,
+              identifier: 'TRA-1854',
+              title: '同事子任务',
+              status: 'in_progress',
+              status_category: 'started',
+              parent_issue_id: root1847Id,
+            },
+            {
+              id: child1855FailId,
+              identifier: 'TRA-1855',
+              title: '拉取失败子任务',
+              status: 'todo',
+              status_category: 'todo',
+              parent_issue_id: root1847Id,
+            },
+          ],
+        });
+      }
+      throw new Error(`unexpected args: ${args.join(' ')}`);
+    });
+
+    const resolver = new MulticaIssueResolver({
+      configPath: join(tmp, 'missing.json'),
+      execCli,
+    });
+    const ctx = await resolver.resolveIssueContext({
+      cwd: `/Users/dev/multica_workspaces/${WS_ID}/1851aaaa/workdir`,
+      issueId: child1851Id,
+    });
+
+    expect(ctx).toBeDefined();
+    expect(ctx?.ownership).toBe('mine');
+    expect(ctx?.ownerUserId).toBe('u-alice');
+    expect(ctx?.ownerName).toBe('Alice');
+
+    const byIdentifier = new Map((ctx?.issueTree ?? []).map((node) => [node.identifier, node]));
+    expect(byIdentifier.get('TRA-1847')).toMatchObject({
+      ownership: 'others',
+      ownerUserId: 'u-bob',
+      ownerName: 'Bob',
+    });
+    expect(byIdentifier.get('TRA-1851')).toMatchObject({
+      ownership: 'mine',
+      ownerUserId: 'u-alice',
+      ownerName: 'Alice',
+    });
+    expect(byIdentifier.get('TRA-1854')).toMatchObject({
+      ownership: 'others',
+      ownerUserId: 'u-bob',
+      ownerName: 'Bob',
+    });
+    // 单节点 getIssue 失败时不抛错，保持该节点原样
+    expect(byIdentifier.get('TRA-1855')).toMatchObject({
+      id: child1855FailId,
+      identifier: 'TRA-1855',
+    });
+    expect(byIdentifier.get('TRA-1855')?.ownership).toBeUndefined();
+
+    // currentIssue (TRA-1851) 与 rootIssue (TRA-1847) 必须直接复用，不重复调用 issue get
+    const issueGetIds = execCli.mock.calls
+      .filter((call) => call[0][0] === 'issue' && call[0][1] === 'get')
+      .map((call) => call[0][2]);
+    expect(issueGetIds.filter((id) => id === child1851Id)).toHaveLength(1);
+    expect(issueGetIds.filter((id) => id === root1847Id)).toHaveLength(1);
+    expect(issueGetIds.filter((id) => id === child1854Id)).toHaveLength(1);
+    expect(issueGetIds.filter((id) => id === child1855FailId)).toHaveLength(1);
+
+    // buildWorkspaceSummaries 合并同根需求会话时，优先保留带节点归属信息的 issueTree 节点
+    const baseCwd = `/Users/dev/multica_workspaces/${WS_ID}`;
+    const sessWithoutNodeOwnership: WorkWaveSessionInput = {
+      sessionId: 'sess-1854',
+      agentType: 'pi',
+      cwd: `${baseCwd}/1854bbbb/workdir`,
+      projectName: 'workdir',
+      liveState: 'idle',
+      lastActivityAt: TS,
+      headline: '已完成',
+      multicaIssue: {
+        workspaceId: WS_ID,
+        issueId: child1854Id,
+        identifier: 'TRA-1854',
+        rootIssueId: root1847Id,
+        rootIdentifier: 'TRA-1847',
+        rootTitle: '共享父需求',
+        ownership: 'others',
+        ownerUserId: 'u-bob',
+        ownerName: 'Bob',
+        issueTree: [
+          { id: root1847Id, identifier: 'TRA-1847', title: '共享父需求', depth: 0 },
+          { id: child1851Id, identifier: 'TRA-1851', title: '我的子任务', depth: 1 },
+          { id: child1854Id, identifier: 'TRA-1854', title: '同事子任务', depth: 1 },
+        ],
+      },
+      projection: makeProjection({ sessionId: 'sess-1854' }),
+    };
+    const sessWithNodeOwnership: WorkWaveSessionInput = {
+      sessionId: 'sess-1851',
+      agentType: 'pi',
+      cwd: `${baseCwd}/1851aaaa/workdir`,
+      projectName: 'workdir',
+      liveState: 'executing_tool',
+      lastActivityAt: TS + 10_000,
+      headline: '进行中',
+      multicaIssue: ctx!,
+      projection: makeProjection({
+        sessionId: 'sess-1851',
+        lifecycleState: 'executing_tool',
+        turns: [makeTurn({ isRunning: true })],
+      }),
+    };
+    const summaries = buildWorkspaceSummaries([sessWithoutNodeOwnership, sessWithNodeOwnership]);
+    expect(summaries).toHaveLength(1);
+    const mergedTree = new Map(
+      (summaries[0]?.multicaRequirement?.issueTree ?? []).map((node) => [node.identifier, node]),
+    );
+    expect(mergedTree.get('TRA-1847')?.ownership).toBe('others');
+    expect(mergedTree.get('TRA-1847')?.ownerName).toBe('Bob');
+    expect(mergedTree.get('TRA-1851')?.ownership).toBe('mine');
+    expect(mergedTree.get('TRA-1851')?.ownerName).toBe('Alice');
+    expect(mergedTree.get('TRA-1854')?.ownership).toBe('others');
+    expect(mergedTree.get('TRA-1854')?.ownerName).toBe('Bob');
+  });
 });
 
 describe('LiveDaemon · 只看我的聚焦过滤、持久化、折叠态与远程告警静默联动', () => {
@@ -584,11 +778,37 @@ describe('LiveDaemon · 只看我的聚焦过滤、持久化、折叠态与远�
     });
     await flushMicrotasks();
 
-    // 未开启「只看我的」时：折叠态应反映同事忙碌任务（activeTaskCount === 1）
-    expect(daemon.getNotchPillState().activeTaskCount).toBe(1);
-    expect(daemon.getNotchPillState().workspaceCount).toBe(2);
+    // 默认开启「只看我的」（focusMineOnly: true）：折叠态跳过同事忙碌任务（activeTaskCount === 0, workspaceCount === 1）
+    const daemonInternals = daemon as unknown as {
+      focusFilter: { focusMineOnly: boolean };
+    };
+    expect(daemonInternals.focusFilter.focusMineOnly).toBe(true);
+    expect(daemon.getNotchPillState().activeTaskCount).toBe(0);
+    expect(daemon.getNotchPillState().workspaceCount).toBe(1);
 
-    // 发送 focus_filter_update 开启 focusMineOnly
+    // 显式关闭「只看我的」（focusMineOnly: false）后：折叠态应反映同事忙碌任务（activeTaskCount === 1, workspaceCount === 2）
+    const filterPath = join(homeDir, '.agentpulse', 'focus-filter.json');
+    client.write(
+      `${JSON.stringify({
+        type: 'focus_filter_update',
+        focusMineOnly: false,
+        claimedKeys: [],
+        identityAliases: [],
+      })}\n`,
+    );
+    await vi.waitFor(() => {
+      const lastSnap = [...receivedMessages].reverse().find((m) => m.type === 'snapshot');
+      expect(lastSnap?.type).toBe('snapshot');
+      expect(lastSnap?.notch?.activeTaskCount).toBe(1);
+      expect(lastSnap?.notch?.workspaceCount).toBe(2);
+      expect(daemon.getNotchPillState().activeTaskCount).toBe(1);
+    });
+    const savedOff = JSON.parse(readFileSync(filterPath, 'utf8')) as {
+      focusMineOnly: boolean;
+    };
+    expect(savedOff.focusMineOnly).toBe(false);
+
+    // 发送 focus_filter_update 重新开启 focusMineOnly
     client.write(
       `${JSON.stringify({
         type: 'focus_filter_update',
@@ -606,7 +826,6 @@ describe('LiveDaemon · 只看我的聚焦过滤、持久化、折叠态与远�
     });
 
     // 验证配置文件原子落盘且权限 0o600
-    const filterPath = join(homeDir, '.agentpulse', 'focus-filter.json');
     const saved = JSON.parse(readFileSync(filterPath, 'utf8')) as {
       focusMineOnly: boolean;
       identityAliases: string[];

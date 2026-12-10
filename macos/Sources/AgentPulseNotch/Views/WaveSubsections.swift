@@ -461,7 +461,10 @@ struct WaveCodeChangesSection: View {
     var isCheckpointBusy: Bool = false
     var onRollbackFile: ((String) -> Void)? = nil
     var onOpenFile: ((URL) -> Void)? = nil
+    var onOpenFileAtLine: ((URL, Int?) -> Void)? = nil
     var onFileOpened: ((String, String) -> Void)? = nil
+    var onRequestRiskFix: (([SilentRiskFinding]) -> Void)? = nil
+    var riskFixButtonLabel: String = "复制修复指令"
 
     @State private var internalSelectedDiffPath: String? = nil
     @State private var diffCache: [String: FileDiffPreview] = [:]
@@ -684,7 +687,7 @@ struct WaveCodeChangesSection: View {
     ) -> some View {
         let helpSummary = risk.summary.trimmingCharacters(in: .whitespacesAndNewlines)
         let isSandbox = isSandboxUnverifiedBucket(partitioned)
-        let unverifiedNoun = isSandbox ? "沙箱待重跑" : "待验证"
+        let unverifiedNoun = isSandbox ? "沙箱受限未验证" : "未跑测试"
 
         if !partitioned.focusFiles.isEmpty {
             let hasFocusHigh = risk.hasHighRisk || partitioned.focusFiles.contains { change in
@@ -696,7 +699,7 @@ struct WaveCodeChangesSection: View {
                 HStack(spacing: 3) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 8, weight: .bold))
-                    Text("\(partitioned.focusFiles.count) 重点复核")
+                    Text("\(partitioned.focusFiles.count) 扫出隐患")
                         .font(NotchTypography.microBadge)
                         .monospacedDigit()
                 }
@@ -712,7 +715,7 @@ struct WaveCodeChangesSection: View {
                         .stroke(tint.opacity(0.32), lineWidth: 0.75)
                 )
                 .fixedSize()
-                .help(helpSummary.isEmpty ? "存在实质性静默风险，建议重点复核" : helpSummary)
+                .help(helpSummary.isEmpty ? "扫描出高风险代码隐患，建议确认" : helpSummary)
 
                 if !partitioned.unverifiedFiles.isEmpty {
                     Text("· \(partitioned.unverifiedFiles.count) \(unverifiedNoun)")
@@ -745,14 +748,14 @@ struct WaveCodeChangesSection: View {
                     .stroke(tint.opacity(0.26), lineWidth: 0.75)
             )
             .fixedSize()
-            .help(helpSummary.isEmpty ? "仅含待验证源码改动，无高危静默风险" : helpSummary)
+            .help(helpSummary.isEmpty ? "仅含改动后未跑测试的文件，未发现高风险隐患" : helpSummary)
         }
     }
 
     @ViewBuilder
     private func focusReviewBucketsView(_ partitioned: SilentRiskReviewBucketer.PartitionedChanges) -> some View {
         let isSandbox = isSandboxUnverifiedBucket(partitioned)
-        let unverifiedTitle = isSandbox ? "沙箱待重跑" : "待验证改动"
+        let unverifiedTitle = isSandbox ? "沙箱受限未验证" : "改动后未跑测试"
 
         VStack(alignment: .leading, spacing: 4) {
             if !partitioned.focusFiles.isEmpty {
@@ -766,7 +769,7 @@ struct WaveCodeChangesSection: View {
                     Circle()
                         .fill(subheaderTint)
                         .frame(width: 5, height: 5)
-                    Text("重点复核 · \(partitioned.focusFiles.count)")
+                    Text("扫出隐患 · \(partitioned.focusFiles.count)")
                         .font(NotchTypography.rowSecondaryStrong)
                         .monospacedDigit()
                         .foregroundStyle(subheaderTint)
@@ -776,17 +779,17 @@ struct WaveCodeChangesSection: View {
 
                 ForEach(visibleFocusFiles) { change in
                     let fileFindings = findings(for: change, in: partitioned)
-                    codeChangeEntry(change, findings: fileFindings)
+                    codeChangeEntry(change, findings: fileFindings, alwaysShowRowActions: true)
                 }
 
                 if partitioned.focusFiles.count > Self.maxCodeChangeRows {
-                    Text("另有 \(partitioned.focusFiles.count - Self.maxCodeChangeRows) 个重点文件未展开")
+                    Text("另有 \(partitioned.focusFiles.count - Self.maxCodeChangeRows) 个隐患文件未展开")
                         .font(NotchTypography.rowSecondaryRegular)
                         .foregroundStyle(PulsePalette.metaText)
                 }
 
                 if !partitioned.unverifiedFiles.isEmpty {
-                    let disclosureLabel = "\(unverifiedTitle) · \(partitioned.unverifiedFiles.count) 个文件（无高危静默风险，点击展开）"
+                    let disclosureLabel = "\(unverifiedTitle) · \(partitioned.unverifiedFiles.count) 个文件（无高风险隐患，点击展开）"
 
                     Button {
                         runAnimatedChange {
@@ -850,8 +853,8 @@ struct WaveCodeChangesSection: View {
 
             if !partitioned.routineFiles.isEmpty {
                 let routineLabel = isVerifiedDelivery
-                    ? "常规已验证 · \(partitioned.routineFiles.count) 个文件（已通过测试，点击展开）"
-                    : "常规改动 · \(partitioned.routineFiles.count) 个文件"
+                    ? "已通过测试 · \(partitioned.routineFiles.count) 个文件（点击展开）"
+                    : "其他改动 · \(partitioned.routineFiles.count) 个文件（点击展开）"
 
                 Button {
                     runAnimatedChange {
@@ -933,7 +936,8 @@ struct WaveCodeChangesSection: View {
     private func codeChangeEntry(
         _ change: FileChangeSummary,
         findings: [SilentRiskFinding] = [],
-        showRiskTags: Bool = true
+        showRiskTags: Bool = true,
+        alwaysShowRowActions: Bool = false
     ) -> some View {
         let canConfirmRollback = Self.isFileRollbackEligible(
             path: change.path,
@@ -941,7 +945,12 @@ struct WaveCodeChangesSection: View {
             hasRollbackHandler: onRollbackFile != nil
         )
         VStack(alignment: .leading, spacing: 3) {
-            codeChangeRow(change, findings: findings, showRiskTags: showRiskTags)
+            codeChangeRow(
+                change,
+                findings: findings,
+                showRiskTags: showRiskTags,
+                alwaysShowRowActions: alwaysShowRowActions
+            )
             if canConfirmRollback && confirmingRollbackPath == change.path {
                 inlineRollbackConfirmStrip(for: change)
             }
@@ -954,7 +963,8 @@ struct WaveCodeChangesSection: View {
     private func codeChangeRow(
         _ change: FileChangeSummary,
         findings: [SilentRiskFinding] = [],
-        showRiskTags: Bool = true
+        showRiskTags: Bool = true,
+        alwaysShowRowActions: Bool = false
     ) -> some View {
         let isRowExpanded = canInspectDiff && activeDiffPath == change.path
         let safeURL = existingFileURL(for: change.path)
@@ -967,6 +977,12 @@ struct WaveCodeChangesSection: View {
         )
         let isConfirmingThisFile = isRollbackEligible && confirmingRollbackPath == change.path
         let showRollbackButton = isRollbackEligible && (isHovered || isConfirmingThisFile)
+        let rollbackOpacity: Double = alwaysShowRowActions
+            ? ((isHovered || isConfirmingThisFile) ? 1.0 : 0.45)
+            : (showRollbackButton ? 0.92 : 0.0)
+        let openOpacity: Double = alwaysShowRowActions
+            ? ((isHovered || isRowExpanded) ? 1.0 : 0.45)
+            : (showOpenButton ? 0.92 : 0.0)
         let riskTags = showRiskTags ? compactRiskTags(for: findings) : []
 
         return HStack(alignment: .center, spacing: 5) {
@@ -1061,10 +1077,10 @@ struct WaveCodeChangesSection: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(isCheckpointBusy)
-                .opacity(showRollbackButton ? 0.92 : 0.0)
-                .allowsHitTesting(showRollbackButton && !isCheckpointBusy)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: showRollbackButton)
-                .help("仅撤回此文件改动")
+                .opacity(rollbackOpacity)
+                .allowsHitTesting((alwaysShowRowActions || showRollbackButton) && !isCheckpointBusy)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: rollbackOpacity)
+                .help("仅撤销此文件本轮改动")
             }
 
             if let url = safeURL {
@@ -1078,9 +1094,9 @@ struct WaveCodeChangesSection: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .opacity(showOpenButton ? 0.92 : 0.0)
-                .allowsHitTesting(showOpenButton)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: showOpenButton)
+                .opacity(openOpacity)
+                .allowsHitTesting(alwaysShowRowActions || showOpenButton)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: openOpacity)
                 .help("在编辑器中打开完整文件")
             }
         }
@@ -1116,7 +1132,7 @@ struct WaveCodeChangesSection: View {
                     .foregroundStyle(PulsePalette.amber)
             }
 
-            Text("撤回 \(baseName)？不影响其他文件")
+            Text("撤销 \(baseName) 本轮改动？不影响其他修改")
                 .font(NotchTypography.rowSecondary)
                 .foregroundStyle(Color.white.opacity(0.9))
                 .lineLimit(1)
@@ -1158,7 +1174,7 @@ struct WaveCodeChangesSection: View {
                             .scaleEffect(0.55)
                             .frame(width: 9, height: 9)
                     }
-                    Text("确认撤回")
+                    Text("确认撤销")
                         .font(NotchTypography.rowSecondaryStrong)
                         .lineLimit(1)
                 }
@@ -1196,10 +1212,18 @@ struct WaveCodeChangesSection: View {
     private func inlineDiffPanel(for change: FileChangeSummary, findings: [SilentRiskFinding] = []) -> some View {
         let preview = diffCache[change.path]
         let isLoading = loadingDiffPath == change.path || preview == nil
+        let riskSeverityByLine: [Int: Bool] = {
+            var map: [Int: Bool] = [:]
+            for finding in findings where !finding.isUnverifiedOnlyCode {
+                guard let line = finding.line, line > 0 else { continue }
+                map[line] = (map[line] ?? false) || finding.isHigh
+            }
+            return map
+        }()
 
         VStack(alignment: .leading, spacing: 5) {
             if !findings.isEmpty {
-                findingCalloutStrip(findings)
+                findingCalloutStrip(findings, changePath: change.path)
             }
 
             if isLoading {
@@ -1219,7 +1243,7 @@ struct WaveCodeChangesSection: View {
                     ScrollView([.vertical, .horizontal], showsIndicators: true) {
                         VStack(alignment: .leading, spacing: 1) {
                             ForEach(preview.lines) { line in
-                                diffLineRow(line)
+                                diffLineRow(line, riskSeverityByLine: riskSeverityByLine)
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1250,38 +1274,97 @@ struct WaveCodeChangesSection: View {
         )
     }
 
-    private func findingCalloutStrip(_ findings: [SilentRiskFinding]) -> some View {
+    private func findingCalloutStrip(_ findings: [SilentRiskFinding], changePath: String) -> some View {
         let hasHigh = findings.contains(where: \.isHigh)
         let accentTint = hasHigh ? PulsePalette.coral : PulsePalette.warn
+        let fileURL = existingFileURL(for: changePath)
+        let substantiveFindings = findings.filter { !$0.isUnverifiedOnlyCode }
+        let isCommentAction = riskFixButtonLabel.contains("发评论") || riskFixButtonLabel.contains("评论") || riskFixButtonLabel.contains("回评")
 
-        return VStack(alignment: .leading, spacing: 3) {
-            ForEach(findings) { finding in
-                let rowTint = finding.isHigh ? PulsePalette.coral : PulsePalette.warn
-                let iconName = finding.isUnverifiedOnlyCode
-                    ? (finding.label == "沙箱待重跑" ? "lock.shield.fill" : "clock.badge.questionmark")
-                    : "exclamationmark.triangle.fill"
-                HStack(alignment: .top, spacing: 4) {
-                    Image(systemName: iconName)
-                        .font(.system(size: 8, weight: .bold))
-                        .foregroundStyle(rowTint)
-                        .padding(.top, 2)
+        return HStack(alignment: .top, spacing: 6) {
+            VStack(alignment: .leading, spacing: 3) {
+                ForEach(findings) { finding in
+                    let rowTint = finding.isHigh ? PulsePalette.coral : PulsePalette.warn
+                    let iconName = finding.isUnverifiedOnlyCode
+                        ? (finding.label == "沙箱待重跑" ? "lock.shield.fill" : "clock.badge.questionmark")
+                        : "exclamationmark.triangle.fill"
+                    HStack(alignment: .top, spacing: 4) {
+                        Image(systemName: iconName)
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(rowTint)
+                            .padding(.top, 2)
 
-                    HStack(alignment: .firstTextBaseline, spacing: 4) {
-                        Text("\(finding.label) · \(finding.detail)")
-                            .font(NotchTypography.rowSecondary)
-                            .foregroundStyle(PulsePalette.bodyText)
-                            .fixedSize(horizontal: false, vertical: true)
+                        HStack(alignment: .firstTextBaseline, spacing: 4) {
+                            Text("\(finding.label) · \(finding.detail)")
+                                .font(NotchTypography.rowSecondary)
+                                .foregroundStyle(PulsePalette.bodyText)
+                                .fixedSize(horizontal: false, vertical: true)
 
-                        if let line = finding.line, line > 0 {
-                            Text("L\(line)")
-                                .font(NotchTypography.microBadgeMonoStrong)
-                                .foregroundStyle(rowTint)
-                                .fixedSize()
+                            if let line = finding.line, line > 0 {
+                                if let fileURL {
+                                    Button {
+                                        openFile(fileURL, line: line)
+                                    } label: {
+                                        Text("L\(line) ↗")
+                                            .font(NotchTypography.microBadgeMonoStrong)
+                                            .foregroundStyle(rowTint)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(
+                                                Capsule(style: .continuous)
+                                                    .fill(rowTint.opacity(0.14))
+                                            )
+                                            .overlay(
+                                                Capsule(style: .continuous)
+                                                    .stroke(rowTint.opacity(0.32), lineWidth: 0.75)
+                                            )
+                                            .contentShape(Capsule())
+                                            .fixedSize()
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("在编辑器中打开第 \(line) 行")
+                                } else {
+                                    Text("L\(line)")
+                                        .font(NotchTypography.microBadgeMonoStrong)
+                                        .foregroundStyle(rowTint)
+                                        .fixedSize()
+                                }
+                            }
                         }
-                    }
 
-                    Spacer(minLength: 0)
+                        Spacer(minLength: 0)
+                    }
                 }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if !substantiveFindings.isEmpty, let onRequestRiskFix {
+                Button {
+                    onRequestRiskFix(substantiveFindings)
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: isCommentAction ? "arrow.uturn.forward" : "wrench.and.screwdriver")
+                            .font(.system(size: 8, weight: .semibold))
+                        Text(riskFixButtonLabel)
+                            .font(NotchTypography.microBadge)
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(accentTint)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2.5)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(accentTint.opacity(0.14))
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .stroke(accentTint.opacity(0.34), lineWidth: 0.75)
+                    )
+                    .contentShape(Capsule())
+                    .fixedSize()
+                }
+                .buttonStyle(.plain)
+                .help(isCommentAction ? "带入该文件隐患说明并展开评论框，发送后将公开发表到 Multica Issue 并唤醒 AI 重跑" : "复制该文件代码隐患修复指令")
             }
         }
         .padding(.horizontal, 8)
@@ -1351,7 +1434,7 @@ struct WaveCodeChangesSection: View {
         .padding(.top, 6)
     }
 
-    private func diffLineRow(_ line: GitDiffLine) -> some View {
+    private func diffLineRow(_ line: GitDiffLine, riskSeverityByLine: [Int: Bool] = [:]) -> some View {
         let textColor: Color = {
             switch line.kind {
             case .meta: return PulsePalette.sky.opacity(0.75)
@@ -1360,22 +1443,50 @@ struct WaveCodeChangesSection: View {
             case .context: return PulsePalette.primaryText.opacity(0.72)
             }
         }()
-        let rowBackground: Color = {
+        let baseBackground: Color = {
             switch line.kind {
             case .added: return PulsePalette.emerald.opacity(0.08)
             case .removed: return PulsePalette.coral.opacity(0.08)
             case .meta, .context: return Color.clear
             }
         }()
+        let matchedRiskIsHigh: Bool? = {
+            if let newLine = line.newLineNumber, let isHigh = riskSeverityByLine[newLine] {
+                return isHigh
+            }
+            if let oldLine = line.oldLineNumber, let isHigh = riskSeverityByLine[oldLine] {
+                return isHigh
+            }
+            return nil
+        }()
+        let riskTint: Color? = matchedRiskIsHigh.map { $0 ? PulsePalette.coral : PulsePalette.amber }
+        let rowBackground = riskTint.map { $0.opacity(0.16) } ?? baseBackground
+        let lineNumberText = line.kind == .meta ? "" : (line.displayLineNumber.map(String.init) ?? "")
+        let gutterColor = riskTint ?? PulsePalette.metaText.opacity(0.72)
 
-        return Text(line.text)
-            .font(NotchTypography.rowSecondaryMono)
-            .foregroundStyle(textColor)
-            .fixedSize(horizontal: true, vertical: false)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 0.75)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(rowBackground)
+        return HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(lineNumberText)
+                .font(NotchTypography.microBadgeMono)
+                .monospacedDigit()
+                .foregroundStyle(gutterColor)
+                .frame(width: 32, alignment: .trailing)
+
+            Text(line.text)
+                .font(NotchTypography.rowSecondaryMono)
+                .foregroundStyle(textColor)
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 0.75)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(rowBackground)
+        .overlay(alignment: .leading) {
+            if let riskTint {
+                Rectangle()
+                    .fill(riskTint)
+                    .frame(width: 2)
+            }
+        }
     }
 
     private func existingFileURL(for path: String) -> URL? {
@@ -1386,11 +1497,18 @@ struct WaveCodeChangesSection: View {
         return target.url
     }
 
-    private func openFile(_ url: URL) {
-        if let onOpenFile {
+    private func openFile(_ url: URL, line: Int? = nil) {
+        if let onOpenFileAtLine {
+            onOpenFileAtLine(url, line)
+        } else if line == nil, let onOpenFile {
             onOpenFile(url)
-        } else if let appName = FileEditorLauncher.openFile(url, preferredAgentType: preferredAgentType) {
-            onFileOpened?(url.lastPathComponent, appName)
+        } else if let appName = FileEditorLauncher.openFile(
+            url,
+            preferredAgentType: preferredAgentType,
+            line: line
+        ) {
+            let label = (line ?? 0) > 0 ? "\(url.lastPathComponent):L\(line!)" : url.lastPathComponent
+            onFileOpened?(label, appName)
         }
     }
 
@@ -1783,6 +1901,21 @@ struct WaveConclusionSection: View {
             if change != nil || tradeoff != nil {
                 let styles = narrativeLensStyles
                 VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 8, weight: .semibold))
+                        Text("AI 解读")
+                            .font(NotchTypography.microBadge)
+                    }
+                    .foregroundStyle(PulsePalette.sky.opacity(0.92))
+                    .padding(.horizontal, 5.5)
+                    .padding(.vertical, 1.5)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(PulsePalette.sky.opacity(0.12))
+                    )
+                    .fixedSize()
+
                     if let change {
                         conclusionNarrativeLine(
                             icon: styles.primary.icon,
@@ -1839,7 +1972,7 @@ struct WaveConclusionSection: View {
         }
         return (
             primary: ("checkmark.seal.fill", "验收结论", PulsePalette.emerald),
-            secondary: ("eye.fill", "重点复核", PulsePalette.violet)
+            secondary: ("eye.fill", "AI 建议关注", PulsePalette.violet)
         )
     }
 

@@ -757,9 +757,55 @@ test("12. medianTokensPerFile and verifiedPassRate propagate to AdoptionScaleDel
   assert.equal(ev.mlDelta.before.verifiedPassRate, 0);
   assert.equal(ev.mlDelta.after.verifiedPassRate, 1);
   assert.equal(ev.mlDelta.verifiedPassRateDelta, 1);
-  // verifiedPassRateDelta (+1 * 0.15) lifts neutral rework/duration into effective
-  assert.equal(ev.netBenefitScore, 0.15);
+  // verifiedPassRateDelta (+1 * 0.25) lifts neutral rework/duration into effective
+  assert.equal(ev.netBenefitScore, 0.25);
   assert.equal(ev.verdict, "effective");
+  const pbEv = report.playbookEvaluations.find(
+    (p) => p.playbookId === "checklist-anchoring",
+  );
+  assert.ok(pbEv?.evidenceSummary?.includes("验证通过率 +100%"));
+});
+
+test("12b. Parallel subagents playbook waives raw token penalty when verifiedPassRate jumps >= 15% and emits evidenceSummary", () => {
+  const adoptTs = T0 + 10 * DAY;
+  const events = [
+    makeAdoption("a1", "antigravity", "enabled", adoptTs, "v2:disjoint-parallel-subagents"),
+  ];
+  const episodes: HarnessEpisode[] = [
+    // Before: 5 episodes, verifiedPass=60% (3/5), 1_000 tokens/file, 40s (10s/file)
+    ...Array.from({ length: 5 }, (_, i) =>
+      makeEpisode(`b${i}`, {
+        agent: "antigravity",
+        startedAt: T0 + i * DAY,
+        fileCount: 4,
+        durationMs: 40_000,
+        totalInputTokens: 4_000,
+        verifiedPass: i < 3,
+      }),
+    ),
+    // After: 5 episodes, parallel subagent used, verifiedPass=80% (+20%), token +95%, duration +40%
+    ...Array.from({ length: 5 }, (_, i) =>
+      makeEpisode(`a${i}`, {
+        agent: "antigravity",
+        startedAt: adoptTs + (i + 1) * DAY,
+        fileCount: 4,
+        durationMs: 56_000,
+        totalInputTokens: 7_800,
+        usedSubagent: true,
+        verifiedPass: i < 4,
+      }),
+    ),
+  ];
+
+  const report = evaluateHarnessAdoptions(episodes, events, { minSamples: 5 });
+  const parEv = report.playbookEvaluations.find(
+    (p) => p.playbookId === "disjoint-parallel-subagents",
+  )!;
+  assert.equal(parEv.status, "evaluated");
+  assert.notEqual(parEv.verdict, "rollback_recommended");
+  assert.ok(parEv.evidenceSummary?.includes("验证通过率 +20%"));
+  assert.ok(parEv.evidenceSummary?.includes("单文件耗时 +40%"));
+  assert.ok(parEv.evidenceSummary?.includes("Token +95%"));
 });
 
 test("13. Token cost inflation penalty blocks 4x token-burning strategy from scoring effective and emits warning when active", () => {

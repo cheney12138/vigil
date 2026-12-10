@@ -96,7 +96,7 @@ struct InteractionPromptCard: View {
     nonisolated static func remoteNotifiedBadgeSpec(
         for payload: InteractionRemoteNotifiedPayload
     ) -> (title: String, helpText: String) {
-        let title = "已推送远程值守"
+        let title = "已发远程提醒"
         let channelList = payload.channels
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
@@ -115,7 +115,7 @@ struct InteractionPromptCard: View {
             : hostName
         return isAccessibilityTrusted
             ? "\(resolvedHost) 原生权限请求，请点下方按钮切回原窗口确认"
-            : "未开启辅助功能，无法读取原窗口确认状态，请切回原窗口查看"
+            : "开启系统「辅助功能」权限后，即可直接在灵动岛点允许/拒绝，不必切回原窗口"
     }
 
     private nonisolated static let sessionAlwaysAllowAgentTypes: Set<String> = [
@@ -284,7 +284,7 @@ private struct InteractionCardBody: View {
     private var originBadgeSpec: (symbol: String, title: String, tint: Color) {
         switch pipeline.origin {
         case .vigilPolicyHook:
-            return ("shield.lefthalf.filled", "Vigil 门禁", PulsePalette.amber)
+            return ("shield.lefthalf.filled", "安全拦截", PulsePalette.amber)
         case .hostNativePrompt:
             switch pipeline.transport {
             case .protocolHook:
@@ -308,7 +308,7 @@ private struct InteractionCardBody: View {
         case .policyGate:
             return ""
         case .hostPermission:
-            return pipeline.transport == .backgroundHint ? "· 切窗提交" : ""
+            return pipeline.transport == .backgroundHint ? "· 需回原窗口" : ""
         case .singleSelect:
             return "· 单选"
         case .multiSelect:
@@ -428,10 +428,12 @@ private struct InteractionCardBody: View {
             pagerArrow("chevron.left", enabled: clampedQuestionIndex > 0) {
                 stepQuestion(-1)
             }
-            Text("\(clampedQuestionIndex + 1)/\(questions.count)")
+            Text("第 \(clampedQuestionIndex + 1)/\(questions.count) 题")
                 .font(NotchTypography.rowSecondaryMono)
                 .monospacedDigit()
                 .foregroundStyle(PulsePalette.secondaryText)
+                .lineLimit(1)
+                .fixedSize()
             pagerArrow("chevron.right", enabled: clampedQuestionIndex < questions.count - 1) {
                 stepQuestion(1)
             }
@@ -442,10 +444,11 @@ private struct InteractionCardBody: View {
     private var requestPager: some View {
         HStack(spacing: 2) {
             pagerArrow("chevron.left", enabled: total > 1) { onStep(-1) }
-            Text("\(position)/\(total)")
+            Text("待审 \(position)/\(total)")
                 .font(NotchTypography.rowSecondaryMono)
                 .monospacedDigit()
                 .foregroundStyle(PulsePalette.metaText)
+                .lineLimit(1)
                 .fixedSize()
             pagerArrow("chevron.right", enabled: total > 1) { onStep(1) }
         }
@@ -623,6 +626,9 @@ private struct InteractionCardBody: View {
         let reason = cleanText(brief.reversibilityReason)
         switch reversibility {
         case .irreversibleExternal:
+            if permissionHeadlineText.contains("不可撤回") {
+                return nil
+            }
             let label = if let reason, !reason.isEmpty, reason != "不可逆外部副作用" {
                 "不可逆外部副作用 · \(reason)"
             } else {
@@ -785,14 +791,15 @@ private struct InteractionCardBody: View {
     }
 
     private var headlineTextView: Text {
-        var base = Text(permissionHeadlineText)
+        let headline = permissionHeadlineText
+        var base = Text(headline)
             .font(NotchTypography.cardTitle)
             .foregroundStyle(PulsePalette.primaryText)
 
         let isHigh = effectiveBrief?.riskLevel == .high
         let rev = effectiveBrief?.reversibility
 
-        if rev == .irreversibleExternal {
+        if rev == .irreversibleExternal && !headline.contains("不可撤回") {
             let label = isHigh ? "  高危 · 不可撤回" : "  不可撤回"
             let badge = Text(label)
                 .font(NotchTypography.rowSecondaryStrong)
@@ -1010,7 +1017,7 @@ private struct InteractionCardBody: View {
                             .opacity(persistDenyRuleChecked ? 1 : 0)
                     )
 
-                Text("拒绝并写入拦截底线（以后自动拦 \(suggestion.displayLabel)）")
+                Text("以后自动拦截此类命令（可在设置「安全拦截」取消）")
                     .font(NotchTypography.rowSecondaryRegular)
                     .foregroundStyle(persistDenyRuleChecked ? PulsePalette.primaryText : PulsePalette.secondaryText)
                     .lineLimit(1)
@@ -1236,7 +1243,7 @@ private struct InteractionCardBody: View {
             if isOpenHostOnlyMode {
                 if !AXIsProcessTrusted() {
                     InteractionActionButton(
-                        title: "开启辅助功能",
+                        title: "去系统设置授权",
                         tint: PulsePalette.amber,
                         style: .outline
                     ) {
@@ -1245,12 +1252,13 @@ private struct InteractionCardBody: View {
                 }
 
                 InteractionActionButton(
-                    title: "去原窗口确认",
+                    title: "交回原窗口处理",
                     tint: PulsePalette.sky,
                     style: .filled
                 ) {
                     openHostPanel()
                 }
+                .help("关闭此提醒卡片，并切回原终端或 IDE 窗口操作")
             } else if isAxDrivenTransport {
                 let radioOptions = questions.first?.options ?? []
 
@@ -1269,7 +1277,7 @@ private struct InteractionCardBody: View {
                 if effectiveBrief?.riskLevel != .high,
                    radioOptions.contains(where: { $0.localizedCaseInsensitiveContains("always allow") }) {
                     InteractionActionButton(
-                        title: "始终允许",
+                        title: "原窗口永久允许",
                         tint: PulsePalette.sky,
                         style: .outline
                     ) {
@@ -1278,6 +1286,7 @@ private struct InteractionCardBody: View {
                             choice: .allowAlways
                         )
                     }
+                    .help("代点击原窗口的 Always Allow，以后同类操作不再询问")
                 }
 
                 InteractionActionButton(
@@ -1300,19 +1309,26 @@ private struct InteractionCardBody: View {
                         isDenyReasonFocused = true
                     }
                 } label: {
-                    Image(systemName: showDenyReasonField ? "text.bubble.fill" : "text.bubble")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(showDenyReasonField ? PulsePalette.coral : PulsePalette.secondaryText)
-                        .frame(width: 24, height: 24)
-                        .background(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(showDenyReasonField ? PulsePalette.coral.opacity(0.14) : Color.white.opacity(0.05))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .stroke(showDenyReasonField ? PulsePalette.coral.opacity(0.45) : Color.white.opacity(0.10), lineWidth: 1)
-                        )
-                        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    HStack(spacing: 3.5) {
+                        Image(systemName: showDenyReasonField ? "text.bubble.fill" : "text.bubble")
+                            .font(.system(size: 10, weight: .medium))
+                        Text("附理由")
+                            .font(NotchTypography.rowSecondary)
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(showDenyReasonField ? PulsePalette.coral : PulsePalette.secondaryText)
+                    .padding(.horizontal, 7)
+                    .frame(height: 24)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(showDenyReasonField ? PulsePalette.coral.opacity(0.14) : Color.white.opacity(0.05))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .stroke(showDenyReasonField ? PulsePalette.coral.opacity(0.45) : Color.white.opacity(0.10), lineWidth: 1)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .fixedSize()
                 }
                 .buttonStyle(.plain)
                 .help("附理由拒绝")
@@ -1332,21 +1348,17 @@ private struct InteractionCardBody: View {
                     riskLevel: effectiveBrief?.riskLevel
                 ) {
                     let allowRawLabel = cleanText(effectiveBrief?.allowPattern?.displayLabel)
-                    let allowButtonTitle: String = {
-                        guard let allowRawLabel else { return "始终允许" }
-                        let truncated = allowRawLabel.count > 20
-                            ? String(allowRawLabel.prefix(20)) + "…"
-                            : allowRawLabel
-                        return "放行 \(truncated)"
-                    }()
                     InteractionActionButton(
-                        title: allowButtonTitle,
+                        title: "本会话同类免审",
                         tint: PulsePalette.sky,
                         style: .outline
                     ) {
                         respond(action: .alwaysAllow)
                     }
-                    .help(allowRawLabel.map { "本会话自动放行匹配 \($0) 的安全命令" } ?? "本会话始终允许同类安全请求")
+                    .help(
+                        allowRawLabel.map { "本次会话内自动放行匹配该规则的同类命令（\($0)）" }
+                            ?? "本次会话内自动放行匹配该规则的同类命令"
+                    )
                 }
 
                 InteractionActionButton(
@@ -1417,7 +1429,7 @@ private struct InteractionCardBody: View {
     }
 
     private var noQuestionFallback: some View {
-        Text("这条请求没有可展示的选项，点击右上角「去原窗口」处理。")
+        Text("这条请求没有可展示的选项，点击右上角「交回原窗口处理」。")
             .font(NotchTypography.rowSecondaryRegular)
             .lineSpacing(2)
             .foregroundStyle(PulsePalette.secondaryText)
@@ -1544,6 +1556,7 @@ private struct InteractionCardBody: View {
     /// 底部：补充输入 + [跳过] + [下一题 →] / [提交]
     private func questionBottomBar(questionIndex: Int) -> some View {
         let isLast = questionIndex >= questions.count - 1
+        let isSingleOrLast = isLast || questions.count == 1
         let ready = hasAnswer(questionIndex: questionIndex)
 
         return HStack(spacing: 8) {
@@ -1566,16 +1579,19 @@ private struct InteractionCardBody: View {
             Button {
                 skipCurrent()
             } label: {
-                Text("跳过")
+                Text(isSingleOrLast ? "跳过并继续" : "跳过")
                     .font(NotchTypography.rowSecondary)
+                    .lineLimit(1)
                     .foregroundStyle(PulsePalette.secondaryText)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 5)
                     .contentShape(Rectangle())
+                    .fixedSize()
             }
             .buttonStyle(.plain)
+            .help(isSingleOrLast ? "不作选择，直接让 AI 自行决定并关闭卡片" : "跳过此题，继续下一题")
 
-            if isLast || questions.count == 1 {
+            if isSingleOrLast {
                 InteractionActionButton(
                     title: "提交",
                     tint: PulsePalette.sky,
@@ -1654,7 +1670,7 @@ private struct InteractionCardBody: View {
         Button {
             openHostPanel()
         } label: {
-            Text("去原窗口")
+            Text("交回原窗口处理")
                 .font(NotchTypography.rowSecondary)
                 .lineLimit(1)
                 .foregroundStyle(PulsePalette.secondaryText)
@@ -1672,6 +1688,7 @@ private struct InteractionCardBody: View {
                 .fixedSize()
         }
         .buttonStyle(.plain)
+        .help("关闭此提醒卡片，并切回原终端或 IDE 窗口操作")
     }
 
     private func respond(
@@ -1935,7 +1952,7 @@ private struct InteractionCountdownText: View {
         let effectivelyPaused = isPaused || !(store?.visualExpanded ?? true)
         TimelineView(.animation(minimumInterval: 1.0, paused: effectivelyPaused)) { context in
             let remaining = Self.remainingSeconds(expiresAtMs: expiresAtMs, now: context.date)
-            Text(remaining > 0 ? "\(remaining)s" : "已超时")
+            Text(remaining > 0 ? "剩余 \(remaining)s" : "已超时（交回原窗口）")
                 .font(NotchTypography.rowSecondaryMono)
                 .monospacedDigit()
                 .foregroundStyle(remaining <= 10 ? PulsePalette.coral : PulsePalette.secondaryText)
