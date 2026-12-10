@@ -16,6 +16,7 @@ import SwiftUI
 struct InteractionPromptCard: View {
     let store: PulseStore
     let requests: [InteractionRequest]
+    var remoteNotified: InteractionRemoteNotifiedPayload? = nil
 
     /// 用户手动翻到的那一条（nil = 用默认排序的第一条）。
     @State private var selectedRequestId: String?
@@ -58,9 +59,11 @@ struct InteractionPromptCard: View {
         let list = orderedRequests
         if let index = resolvedIndex(in: list) {
             let request = list[index]
+            let resolvedRemoteNotified = remoteNotified ?? store.remoteNotifiedByRequestId[request.requestId]
             InteractionCardBody(
                 store: store,
                 request: request,
+                remoteNotified: resolvedRemoteNotified,
                 position: index + 1,
                 total: list.count,
                 onStep: { delta in step(delta, in: list, from: index) }
@@ -90,6 +93,19 @@ struct InteractionPromptCard: View {
         origin != .vigilPolicyHook && mode != .openHostOnly
     }
 
+    nonisolated static func remoteNotifiedBadgeSpec(
+        for payload: InteractionRemoteNotifiedPayload
+    ) -> (title: String, helpText: String) {
+        let title = "已推送远程值守"
+        let channelList = payload.channels
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let helpText = channelList.isEmpty
+            ? title
+            : "已推送至：\(channelList.joined(separator: "、"))"
+        return (title, helpText)
+    }
+
     nonisolated static func openHostOnlyNoticeText(
         isAccessibilityTrusted: Bool,
         hostName: String = "Antigravity"
@@ -100,6 +116,29 @@ struct InteractionPromptCard: View {
         return isAccessibilityTrusted
             ? "\(resolvedHost) 原生权限请求，请点下方按钮切回原窗口确认"
             : "未开启辅助功能，无法读取原窗口确认状态，请切回原窗口查看"
+    }
+
+    private nonisolated static let sessionAlwaysAllowAgentTypes: Set<String> = [
+        "claude-code",
+        "claude",
+        "codex",
+        "workbuddy",
+        "dsh",
+        "pi",
+        "copilot",
+        "antigravity",
+    ]
+
+    nonisolated static func supportsSessionAlwaysAllow(agentType: String) -> Bool {
+        let normalized = agentType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return sessionAlwaysAllowAgentTypes.contains(normalized)
+    }
+
+    nonisolated static func showsSessionAlwaysAllowButton(
+        agentType: String,
+        riskLevel: ApprovalRiskLevel?
+    ) -> Bool {
+        supportsSessionAlwaysAllow(agentType: agentType) && riskLevel != .high
     }
 }
 
@@ -128,6 +167,7 @@ private struct InteractionCommandHeightKey: PreferenceKey {
 private struct InteractionCardBody: View {
     let store: PulseStore
     let request: InteractionRequest
+    let remoteNotified: InteractionRemoteNotifiedPayload?
     let position: Int
     let total: Int
     let onStep: (Int) -> Void
@@ -183,11 +223,7 @@ private struct InteractionCardBody: View {
         return hostDisplayName
     }
     private var supportsAlwaysAllowHook: Bool {
-        let normalized = request.agentType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return normalized == "claude-code"
-            || normalized == "claude"
-            || normalized == "codex"
-            || normalized == "workbuddy"
+        InteractionPromptCard.supportsSessionAlwaysAllow(agentType: request.agentType)
     }
 
     private var effectiveBrief: ApprovalDecisionBrief? {
@@ -307,6 +343,31 @@ private struct InteractionCardBody: View {
         .fixedSize()
     }
 
+    private func remoteNotifiedBadgePill(_ payload: InteractionRemoteNotifiedPayload) -> some View {
+        let spec = InteractionPromptCard.remoteNotifiedBadgeSpec(for: payload)
+        let tint = payload.supportsRemoteDecision ? PulsePalette.emerald : PulsePalette.sky
+        return HStack(spacing: 3.5) {
+            Image(systemName: "iphone.radiowaves.left.and.right")
+                .font(.system(size: 9, weight: .semibold))
+            Text(spec.title)
+                .font(NotchTypography.microBadge)
+                .lineLimit(1)
+        }
+        .foregroundStyle(tint)
+        .padding(.horizontal, 5.5)
+        .padding(.vertical, 2)
+        .background(
+            Capsule(style: .continuous)
+                .fill(tint.opacity(0.13))
+        )
+        .overlay(
+            Capsule(style: .continuous)
+                .stroke(tint.opacity(0.32), lineWidth: 0.75)
+        )
+        .fixedSize()
+        .help(spec.helpText)
+    }
+
     private var header: some View {
         HStack(alignment: .center, spacing: 7) {
             AgentLogoView(agentType: request.agentType, isProcessing: false, size: 26)
@@ -321,6 +382,10 @@ private struct InteractionCardBody: View {
                     .truncationMode(.middle)
 
                 originBadgePill
+
+                if let remoteNotified {
+                    remoteNotifiedBadgePill(remoteNotified)
+                }
 
                 if !headerStatusSuffix.isEmpty {
                     Text(headerStatusSuffix)
@@ -1262,7 +1327,10 @@ private struct InteractionCardBody: View {
                     submitDeny()
                 }
 
-                if supportsAlwaysAllowHook && effectiveBrief?.riskLevel != .high {
+                if InteractionPromptCard.showsSessionAlwaysAllowButton(
+                    agentType: request.agentType,
+                    riskLevel: effectiveBrief?.riskLevel
+                ) {
                     let allowRawLabel = cleanText(effectiveBrief?.allowPattern?.displayLabel)
                     let allowButtonTitle: String = {
                         guard let allowRawLabel else { return "始终允许" }

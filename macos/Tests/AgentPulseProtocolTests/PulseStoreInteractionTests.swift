@@ -1960,15 +1960,8 @@ final class PulseStoreInteractionTests: XCTestCase {
         }
 
         XCTAssertTrue(store.mountedCleanAntigravitySessionIds.contains("agy-turbo-cmd"), "挂载观测仍须正常更新")
-        // 普通未提权会话（agy-turbo-cmd / agy-turbo-subagent-ordinary / agy-turbo-file）仍严禁合成；
-        // 仅已确认未挂载且带 requiresApprovalHint=true 的会话推送 .openHostOnly 回窗口提醒。
-        let pendingSessionIds = Set(store.pendingInteractions.map(\.sessionId))
-        XCTAssertFalse(pendingSessionIds.contains("agy-turbo-cmd"))
-        XCTAssertFalse(pendingSessionIds.contains("agy-turbo-subagent-ordinary"))
-        XCTAssertFalse(pendingSessionIds.contains("agy-turbo-file"))
-        XCTAssertTrue(pendingSessionIds.contains("agy-turbo-subagent"))
-        XCTAssertTrue(pendingSessionIds.contains("agy-turbo-hinted"))
-        XCTAssertTrue(store.pendingInteractions.allSatisfy { $0.presentationMode == .openHostOnly })
+        // 关闭无物理 AX 卡的后台猜想合成后，任何无物理 AX 审批卡的会话均严禁合成假弹窗。
+        XCTAssertTrue(store.pendingInteractions.isEmpty)
     }
 
     func testCompletionPeekDoesNotPrematurelyFireOnSubagentFinishOrIncompletePlanSteps() throws {
@@ -4163,10 +4156,9 @@ final class PulseStoreInteractionTests: XCTestCase {
         store.syncNativeAxInteractions([])
         XCTAssertTrue(store.pendingInteractions.isEmpty)
         XCTAssertFalse(store.isExpanded)
-        XCTAssertEqual(
+        XCTAssertNil(
             store.toastMessage,
-            "原操作已自行完成或已在原窗口处理，无需再确认",
-            "未经过用户点击而外部消退时，应给出澄清 Toast 说明 Vigil 未静默放行"
+            "外部消退时应安静收起卡片，不再弹出易引发误解的自动放行 Toast"
         )
 
         // 2) 用户主动点击批准后，不应弹出外部消退澄清 Toast
@@ -4437,6 +4429,66 @@ final class PulseStoreInteractionTests: XCTestCase {
             let renderer = ImageRenderer(content: view)
             renderer.scale = 2.0
             XCTAssertNotNil(renderer.cgImage, "请求 \(req.requestId) 应能离屏渲染")
+        }
+    }
+
+    func testSessionAlwaysAllowSupportsAllSevenAgentsAndForbidsHighRiskCommands() {
+        let supportedAgents = [
+            "claude-code",
+            "claude",
+            "codex",
+            "workbuddy",
+            "dsh",
+            "pi",
+            "copilot",
+            "antigravity",
+        ]
+
+        for agent in supportedAgents {
+            XCTAssertTrue(
+                InteractionPromptCard.supportsSessionAlwaysAllow(agentType: agent),
+                "\(agent) 应支持会话级 always_allow 放行前缀"
+            )
+            XCTAssertTrue(
+                InteractionPromptCard.supportsSessionAlwaysAllow(agentType: " \(agent.uppercased()) "),
+                "\(agent) 大小写与前后空白归一化后应支持 always_allow"
+            )
+        }
+        XCTAssertFalse(InteractionPromptCard.supportsSessionAlwaysAllow(agentType: "unknown-agent"))
+
+        let safeBrief = LocalApprovalBriefAnalyzer.analyze(
+            command: "npm test",
+            toolName: "bash",
+            reason: "Run tests",
+            cwd: "/Users/dev/agentBuild",
+            hasActiveWaveCheckpoint: false
+        )
+        XCTAssertNotEqual(safeBrief.riskLevel, .high)
+
+        let highRiskBrief = LocalApprovalBriefAnalyzer.analyze(
+            command: "rm -rf /tmp/prod && git push --force origin main",
+            toolName: "bash",
+            reason: "Dangerous operation",
+            cwd: "/Users/dev/agentBuild",
+            hasActiveWaveCheckpoint: false
+        )
+        XCTAssertEqual(highRiskBrief.riskLevel, .high)
+
+        for agent in supportedAgents {
+            XCTAssertTrue(
+                InteractionPromptCard.showsSessionAlwaysAllowButton(
+                    agentType: agent,
+                    riskLevel: safeBrief.riskLevel
+                ),
+                "\(agent) 对安全命令应展示「放行前缀」按钮"
+            )
+            XCTAssertFalse(
+                InteractionPromptCard.showsSessionAlwaysAllowButton(
+                    agentType: agent,
+                    riskLevel: highRiskBrief.riskLevel
+                ),
+                "\(agent) 对高危命令绝不可展示「始终允许/放行前缀」按钮"
+            )
         }
     }
 }

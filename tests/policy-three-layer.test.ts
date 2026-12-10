@@ -4,6 +4,8 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { evaluateCommandGuards, type AgentPulsePolicy } from '@agentpulse/policy';
+
 // @ts-expect-error -- JS/untyped Pi extension with @ts-nocheck
 import agentPulseBeacon, {
   buildPrivateProjectHandbookHintSync,
@@ -422,5 +424,56 @@ describe('3 层策略合并（Global → Private Project → Repo）', () => {
       | { message?: { content?: string } }
       | undefined;
     expect(afterRestart?.message?.content).toContain('2 条规则');
+  });
+
+  it('evaluateCommandGuards 忽略裸 # 注释与 --comment/--reason/--label，不误伤正常字符并仍拦截真实执行', () => {
+    const policy: AgentPulsePolicy = {
+      version: 1,
+      codeRules: [],
+      deliveryContracts: [],
+      commandGuards: [
+        {
+          id: 'deny-force-push',
+          pattern: '\\bgit\\s+push\\b[^\\n]*(?:--force\\b|--force-with-lease\\b|-f\\b)',
+          action: 'deny',
+          reason: '禁止强推',
+        },
+        {
+          id: 'no-git-commit-push',
+          pattern: '\\bgit\\s+(?:commit|push)\\b',
+          action: 'confirm',
+          reason: '禁止擅自 commit/push',
+        },
+        {
+          id: 'deny-rm-rf',
+          pattern: '\\brm\\s+-rf\\b',
+          action: 'deny',
+          reason: '禁止 rm -rf',
+        },
+      ],
+    };
+
+    expect(evaluateCommandGuards('# 不要 git push -f\ngit status', policy)).toBeUndefined();
+    expect(evaluateCommandGuards('git status # 勿执行 rm -rf /', policy)).toBeUndefined();
+    expect(evaluateCommandGuards('# $(git push -f)\ngit status', policy)).toBeUndefined();
+    expect(
+      evaluateCommandGuards(
+        'gh pr comment --comment "avoid git push" --reason "no rm -rf" --label "git push"',
+        policy,
+      ),
+    ).toBeUndefined();
+    expect(
+      evaluateCommandGuards('echo ${#HOME} && echo foo#bar && git status', policy),
+    ).toBeUndefined();
+
+    expect(evaluateCommandGuards('git commit -m "fix #123"', policy)?.rule.id).toBe(
+      'no-git-commit-push',
+    );
+    expect(evaluateCommandGuards('# comment\ngit push --force', policy)?.rule.id).toBe(
+      'deny-force-push',
+    );
+    expect(evaluateCommandGuards('echo "$(git push -f)"', policy)?.rule.id).toBe(
+      'deny-force-push',
+    );
   });
 });

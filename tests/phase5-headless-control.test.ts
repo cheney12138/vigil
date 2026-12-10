@@ -376,17 +376,9 @@ describe('Phase 5 适配器：MulticaOrchestratorBridge', () => {
 // ============================================================================
 
 describe('Phase 5 隔离红线：Claude / Codex / Pi Hook 与 WorkWave', () => {
-  it('交互式目录完全跳过 P7 与 S4；无窗 Multica 目录完整触发 P7 门禁与 S4 纠偏', async () => {
+  it('交互式目录完全跳过 P7 无窗防乱推护栏（且支持 Phase 6A 主动纠偏）；无窗 Multica 目录完整触发 P7 门禁与 S4 纠偏', async () => {
     const fakeHome = await makeTempDir();
     const emptyPolicyPath = path.join(fakeHome, 'missing-rules.json');
-
-    // 即使在交互式目录写入 steering 文件，也不得被消费或拦截
-    enqueueHeadlessSteeringSync({
-      cwd: INTERACTIVE_REPO,
-      mode: 'hard_brake',
-      message: '不应在交互式会话生效',
-      steeringDir: path.join(fakeHome, '.agentpulse', 'steering'),
-    });
 
     const interactiveInteractions: InteractionRequest[] = [];
     const claudeInteractive = await handleClaudeHook(
@@ -408,6 +400,41 @@ describe('Phase 5 隔离红线：Claude / Codex / Pi Hook 与 WorkWave', () => {
       },
     );
     expect(claudeInteractive).toEqual({});
+    expect(interactiveInteractions).toHaveLength(0);
+
+    // Phase 6A：用户在常规交互式会话主动下发实时急停时应准确消费，且仍不触发 P7 弹窗
+    enqueueHeadlessSteeringSync({
+      cwd: INTERACTIVE_REPO,
+      sessionId: 'claude-interactive',
+      mode: 'hard_brake',
+      message: '交互式会话主动急停',
+      steeringDir: path.join(fakeHome, '.agentpulse', 'steering'),
+    });
+    const claudeInteractiveBrake = await handleClaudeHook(
+      {
+        hook_event_name: 'PreToolUse',
+        session_id: 'claude-interactive',
+        cwd: INTERACTIVE_REPO,
+        tool_name: 'Bash',
+        tool_input: { command: 'git status' },
+      },
+      {
+        homeDir: fakeHome,
+        globalPolicyPath: emptyPolicyPath,
+        sendBeacon: async () => true,
+        requestInteraction: async (req) => {
+          interactiveInteractions.push(req);
+          return { requestId: req.requestId, action: 'allow' };
+        },
+      },
+    );
+    expect(claudeInteractiveBrake.stdoutJson).toMatchObject({
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: expect.stringContaining('交互式会话主动急停'),
+      },
+    });
     expect(interactiveInteractions).toHaveLength(0);
 
     const codexInteractive = await handleCodexHook(

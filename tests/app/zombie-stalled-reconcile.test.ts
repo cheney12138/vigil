@@ -1,0 +1,514 @@
+import { afterEach, describe, expect, it } from 'vitest';
+
+import { IDLE_INACTIVE_AFTER_MS } from '../../src/app/daemon/session-helpers.js';
+import { LiveDaemon } from '../../src/app/live-daemon.js';
+import { SessionEngine } from '../../src/domain/index.js';
+import type {
+  Episode,
+  FactEvent,
+  SessionProjection,
+  SessionSummary,
+  TurnProjection,
+} from '../../src/domain/types.js';
+import {
+  buildWorkspaceSummaries,
+  type WorkWaveSessionInput,
+} from '../../src/domain/work-wave.js';
+import type {
+  IpcServerHandlers,
+  IpcServerMessage,
+  IpcServerPort,
+  L2DiagnosisRequest,
+  LiveFactsBatch,
+  LiveIngestionPort,
+  ProcessProbePort,
+  SemanticAnnotation,
+  SemanticDiagnoserPort,
+  TraceRecorderPort,
+} from '../../src/ports/index.js';
+
+const TS = 1_736_000_000_000;
+const CWD = '/Users/dev/zombie-reconcile-proj';
+const CLEANUP: Array<() => Promise<void> | void> = [];
+
+afterEach(async () => {
+  for (const fn of CLEANUP.splice(0).reverse()) {
+    await fn();
+  }
+});
+
+class NoopIngestion implements LiveIngestionPort {
+  async start(onBatch: (batch: LiveFactsBatch) => void): Promise<void> {
+    void onBatch;
+  }
+  async stop(): Promise<void> {}
+}
+
+class NoopDiagnoser implements SemanticDiagnoserPort {
+  readonly name = 'noop-diagnoser';
+
+  async diagnose(request: L2DiagnosisRequest): Promise<SemanticAnnotation> {
+    return {
+      id: `noop:${request.sessionId}`,
+      targetEpisodeId: request.episode.id,
+      verdict: 'uncertain',
+      confidence: 'low',
+      citedFactIds: [],
+      verificationStatus: 'degraded_offline',
+      oneLineSummary: 'noop',
+      createdAt: TS,
+    };
+  }
+}
+
+class MockIpc implements IpcServerPort {
+  readonly broadcasts: IpcServerMessage[] = [];
+  handlers: IpcServerHandlers | null = null;
+
+  async start(handlers: IpcServerHandlers): Promise<void> {
+    this.handlers = handlers;
+  }
+  async stop(): Promise<void> {
+    this.handlers = null;
+  }
+  broadcast(message: IpcServerMessage): void {
+    this.broadcasts.push(message);
+  }
+  getSubscriberCount(): number {
+    return 1;
+  }
+}
+
+class RecordingTrace implements TraceRecorderPort {
+  readonly entries: Array<{ event: string; data: Readonly<Record<string, unknown>> | undefined }> =
+    [];
+
+  record(event: string, data?: Readonly<Record<string, unknown>>): void {
+    this.entries.push({ event, data });
+  }
+}
+
+const EMPTY_SUMMARY: SessionSummary = {
+  totalTurns: 0,
+  totalFacts: 0,
+  totalActions: 0,
+  totalMutations: 0,
+  totalVerifies: 0,
+  verifyPassCount: 0,
+  verifyFailCount: 0,
+  probeCount: 0,
+  errorCount: 0,
+  compactionCount: 0,
+  uniqueTouchedFiles: [],
+  durationMs: 0,
+  unverifiedMutationsRemaining: 0,
+};
+
+function makeTurn(overrides: Partial<TurnProjection> = {}): TurnProjection {
+  return {
+    id: 'turn-1',
+    turnIndex: 0,
+    userPrompt: '查找代码文件',
+    startedAt: TS,
+    endedAt: undefined,
+    isRunning: true,
+    dominantPhase: 'exploring',
+    evidenceLevel: 'static_only',
+    microSteps: [],
+    episodeIds: ['ep-1'],
+    representativeEpisodeId: 'ep-1',
+    actionCount: 1,
+    mutationCount: 0,
+    verifyPassCount: 0,
+    verifyFailCount: 0,
+    probeCount: 0,
+    toolsUsed: { find: 1 },
+    touchedFiles: [],
+    inspectedFiles: [],
+    activeAlertCount: 0,
+    contentHash: 'hash-1',
+    ...overrides,
+  };
+}
+
+function makeEpisode(overrides: Partial<Episode> = {}): Episode {
+  return {
+    id: 'ep-1',
+    turnId: 'turn-1',
+    index: 0,
+    phase: 'exploring',
+    startedAt: TS,
+    endedAt: undefined,
+    factIds: ['f1'],
+    actionCount: 1,
+    mutateCount: 0,
+    verifyCount: 0,
+    verifyPassCount: 0,
+    verifyFailCount: 0,
+    probeCount: 0,
+    errorCount: 0,
+    touchedFiles: [],
+    inspectedFiles: [],
+    summary: '正在 find',
+    evidenceLevel: 'static_only',
+    ...overrides,
+  };
+}
+
+function makeProjection(overrides: Partial<SessionProjection> = {}): SessionProjection {
+  return {
+    sessionId: 'tra-1847',
+    agentType: 'pi',
+    cwd: CWD,
+    lifecycleState: 'stalled',
+    health: 'alert',
+    currentTurnPrompt: '查找代码文件',
+    episodes: [makeEpisode()],
+    turns: [makeTurn()],
+    alerts: [],
+    annotations: [],
+    summary: EMPTY_SUMMARY,
+    pendingL2Triggers: [],
+    ...overrides,
+  };
+}
+
+describe('僵尸停滞与孤儿工具清理（LiveDaemon + WorkWave）', () => {
+  it('初始回放超龄且未写 action_finished 的崩溃 JSONL 会话直接收口为 aborted/inactive，不触发 stalled，新事件追加后正常复活', async () => {
+    const staleTs = TS;
+    let now = staleTs + 2 * 60 * 60 * 1000; // 2 hours later (> IDLE_INACTIVE_AFTER_MS)
+    const trace = new RecordingTrace();
+    const stalledNotices: string[] = [];
+
+    const daemon = new LiveDaemon({
+      ingestion: new NoopIngestion(),
+      ipc: new MockIpc(),
+      diagnoser: new NoopDiagnoser(),
+      createEngine: () => new SessionEngine(),
+      traceRecorder: trace,
+      onSessionStalled: (_snap, msg) => {
+        stalledNotices.push(msg);
+      },
+      now: () => now,
+    });
+    await daemon.start();
+    CLEANUP.push(() => daemon.stop());
+
+    const crashEvents: FactEvent[] = [
+      {
+        kind: 'session_meta',
+        id: 'm1',
+        parentId: null,
+        ts: staleTs,
+        sessionId: 'tra-1847',
+        cwd: CWD,
+        agentType: 'pi',
+      },
+      {
+        kind: 'user_prompt',
+        id: 'u1',
+        parentId: 'm1',
+        ts: staleTs + 100,
+        text: 'TRA-1847 查找仓库里的配置文件',
+      },
+      {
+        kind: 'action_started',
+        id: 'a1',
+        parentId: 'u1',
+        ts: staleTs + 500,
+        callId: 'call-find-1',
+        tool: 'bash',
+        category: 'read',
+        command: 'find . -name "*.json"',
+      },
+    ];
+
+    daemon.handleBatch({
+      sessionId: 'tra-1847',
+      agentType: 'pi',
+      cwd: CWD,
+      sourcePath: '/tmp/tra-1847.jsonl',
+      reset: true,
+      events: crashEvents,
+    });
+
+    const replayed = daemon.getSnapshots().find((s) => s.sessionId === 'tra-1847');
+    expect(replayed).toBeDefined();
+    expect(replayed?.isActive).toBe(false);
+    expect(replayed?.liveState).toBe('aborted');
+    expect(replayed?.activeTool).toBeUndefined();
+    expect(replayed?.stalledDiagnosis).toBeUndefined();
+    expect(replayed?.waitingPrompt).toBeUndefined();
+
+    // 即使跑多次 checkStalled()，也绝不能触发 stalled 告警
+    daemon.checkStalled();
+    daemon.checkStalled();
+    expect(stalledNotices).toHaveLength(0);
+    expect(trace.entries.filter((e) => e.event === 'stalled_triggered')).toHaveLength(0);
+    const afterCheck = daemon.getSnapshots().find((s) => s.sessionId === 'tra-1847');
+    expect(afterCheck?.isActive).toBe(false);
+    expect(afterCheck?.liveState).toBe('aborted');
+    expect(afterCheck?.activeTool).toBeUndefined();
+
+    // 后续文件真的追加新事件（reset !== true）：立即恢复 isActive = true 与实时状态
+    now += 1_000;
+    daemon.handleBatch({
+      sessionId: 'tra-1847',
+      agentType: 'pi',
+      cwd: CWD,
+      sourcePath: '/tmp/tra-1847.jsonl',
+      reset: false,
+      events: [
+        {
+          kind: 'user_prompt',
+          id: 'u2',
+          parentId: 'a1',
+          ts: now,
+          text: '继续排查下一个问题',
+        },
+        {
+          kind: 'action_started',
+          id: 'a2',
+          parentId: 'u2',
+          ts: now + 50,
+          callId: 'call-grep-2',
+          tool: 'bash',
+          category: 'read',
+          command: 'rg foo src',
+        },
+      ],
+    });
+
+    const revived = daemon.getSnapshots().find((s) => s.sessionId === 'tra-1847');
+    expect(revived?.isActive).toBe(true);
+    expect(revived?.liveState).toBe('executing_tool');
+    expect(revived?.activeTool?.callId).toBe('call-grep-2');
+  });
+
+  it('运行中标为 stalled 的会话超过 IDLE_INACTIVE_AFTER_MS 后收口为 aborted 并清空孤儿 activeTool 与 stalledDiagnosis', async () => {
+    let now = TS;
+    const trace = new RecordingTrace();
+    const probePort: ProcessProbePort = {
+      probeCommand: async () => ({ verdict: 'not_found' }),
+    };
+
+    const daemon = new LiveDaemon({
+      ingestion: new NoopIngestion(),
+      ipc: new MockIpc(),
+      diagnoser: new NoopDiagnoser(),
+      createEngine: () => new SessionEngine(),
+      processProbe: probePort,
+      traceRecorder: trace,
+      now: () => now,
+    });
+    await daemon.start();
+    CLEANUP.push(() => daemon.stop());
+
+    daemon.handleBatch({
+      sessionId: 'pi-stalled-1',
+      agentType: 'pi',
+      cwd: CWD,
+      events: [
+        {
+          kind: 'session_meta',
+          id: 'm1',
+          parentId: null,
+          ts: now,
+          sessionId: 'pi-stalled-1',
+          cwd: CWD,
+          agentType: 'pi',
+        },
+        {
+          kind: 'user_prompt',
+          id: 'u1',
+          parentId: 'm1',
+          ts: now + 100,
+          text: '执行长查找',
+        },
+        {
+          kind: 'action_started',
+          id: 'a1',
+          parentId: 'u1',
+          ts: now + 200,
+          callId: 'call-find-run',
+          tool: 'bash',
+          category: 'read',
+          command: 'find / -name something',
+        },
+      ],
+    });
+
+    // 超过 command SLO（触发探针并进入 stalled）
+    now = TS + 180_000;
+    daemon.checkStalled();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const stalledSnap = daemon.getSnapshots().find((s) => s.sessionId === 'pi-stalled-1');
+    expect(stalledSnap?.liveState).toBe('stalled');
+    expect(stalledSnap?.isActive).toBe(true);
+    expect(stalledSnap?.activeTool?.callId).toBe('call-find-run');
+    expect(stalledSnap?.stalledDiagnosis).toBeDefined();
+
+    // 静默超过 IDLE_INACTIVE_AFTER_MS：watchdog 第 3 步必须收口为 aborted + 清空孤儿字段 + 记录 stalled_retired
+    now = TS + 200 + IDLE_INACTIVE_AFTER_MS + 5_000;
+    daemon.checkStalled();
+
+    const retiredSnap = daemon.getSnapshots().find((s) => s.sessionId === 'pi-stalled-1');
+    expect(retiredSnap?.isActive).toBe(false);
+    expect(retiredSnap?.liveState).toBe('aborted');
+    expect(retiredSnap?.activeTool).toBeUndefined();
+    expect(retiredSnap?.stalledDiagnosis).toBeUndefined();
+    const retiredTrace = trace.entries.find((e) => e.event === 'stalled_retired');
+    expect(retiredTrace?.data).toMatchObject({
+      sessionId: 'pi-stalled-1',
+      reason: 'inactive_aborted',
+    });
+  });
+
+  it('evaluateCommandStall 在 OS 探针返回 not_found 且静默超过 IDLE_INACTIVE_AFTER_MS 时直接收口为 aborted（排除 AGY 原生确认）', async () => {
+    let now = TS;
+    const trace = new RecordingTrace();
+    const probePort: ProcessProbePort = {
+      probeCommand: async () => ({ verdict: 'not_found' }),
+    };
+
+    const daemon = new LiveDaemon({
+      ingestion: new NoopIngestion(),
+      ipc: new MockIpc(),
+      diagnoser: new NoopDiagnoser(),
+      createEngine: () => new SessionEngine(),
+      processProbe: probePort,
+      traceRecorder: trace,
+      now: () => now,
+    });
+    await daemon.start();
+    CLEANUP.push(() => daemon.stop());
+
+    daemon.handleBatch({
+      sessionId: 'pi-jump-stale',
+      agentType: 'pi',
+      cwd: CWD,
+      events: [
+        {
+          kind: 'session_meta',
+          id: 'm1',
+          parentId: null,
+          ts: now,
+          sessionId: 'pi-jump-stale',
+          cwd: CWD,
+          agentType: 'pi',
+        },
+        {
+          kind: 'user_prompt',
+          id: 'u1',
+          parentId: 'm1',
+          ts: now + 100,
+          text: '跑构建命令',
+        },
+        {
+          kind: 'action_started',
+          id: 'a1',
+          parentId: 'u1',
+          ts: now + 200,
+          callId: 'call-cmd-stale',
+          tool: 'bash',
+          category: 'verify',
+          command: 'npm test',
+        },
+      ],
+    });
+
+    // 时钟直接跨过 IDLE_INACTIVE_AFTER_MS（模拟休眠唤醒后直接进入 evaluateCommandStall）
+    now = TS + 200 + IDLE_INACTIVE_AFTER_MS + 10_000;
+    daemon.checkStalled();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const snap = daemon.getSnapshots().find((s) => s.sessionId === 'pi-jump-stale');
+    expect(snap?.liveState).toBe('aborted');
+    expect(snap?.isActive).toBe(false);
+    expect(snap?.activeTool).toBeUndefined();
+    expect(snap?.stalledDiagnosis).toBeUndefined();
+    expect(trace.entries.filter((e) => e.event === 'stalled_triggered')).toHaveLength(0);
+    expect(
+      trace.entries.find((e) => e.event === 'stalled_retired')?.data,
+    ).toMatchObject({
+      sessionId: 'pi-jump-stale',
+      reason: 'probe_not_found_inactive_aborted',
+    });
+  });
+
+  it('WorkWave 对已失活历史波次（isActive: false）绝不挂出 stalled 红框，活跃 stalled 仍正常告警', () => {
+    const inactiveSession: WorkWaveSessionInput = {
+      sessionId: 'tra-1847-inactive',
+      agentType: 'pi',
+      cwd: CWD,
+      projectName: 'zombie-reconcile-proj',
+      isActive: false,
+      liveState: 'stalled',
+      lastActivityAt: TS,
+      headline: '正在 bash · find .',
+      activeTool: {
+        toolName: 'bash',
+        startedAt: TS,
+        detail: 'find .',
+      },
+      stalledDiagnosis: {
+        commandKey: 'find',
+        tier: 'fast',
+        elapsedMs: 78 * 60 * 1000,
+        effectiveTimeoutMs: 60_000,
+        antiPatterns: [],
+        diagnosisHeadline: 'find 响应停滞 78m',
+        steeringPrompt: '请中止命令',
+      },
+      projection: makeProjection({
+        sessionId: 'tra-1847-inactive',
+        lifecycleState: 'stalled',
+        turns: [
+          makeTurn({
+            isRunning: true,
+            endedAt: undefined,
+            activeGuardrail: {
+              code: 'stalled',
+              severity: 'red',
+              proactiveBanner: true,
+              reason: 'find 响应停滞 78m',
+              steeringPrompt: '请中止命令',
+            },
+          }),
+        ],
+      }),
+    };
+
+    const inactiveWorkspace = buildWorkspaceSummaries([inactiveSession], {
+      nowMs: TS + 78 * 60 * 1000,
+    })[0]!;
+    const inactiveWave = inactiveWorkspace.waves[0]!;
+    expect(inactiveWave.isRunning).toBe(false);
+    expect(inactiveWave.activeGuardrail).toBeUndefined();
+    expect(inactiveWave.activeAlertBanner).toBeUndefined();
+    expect(inactiveWave.steeringGuidance).toBeUndefined();
+    expect(inactiveWave.health).toBe('healthy');
+
+    // 对照组：活跃的 stalled 会话仍正常挂出 stalled 红框
+    const activeStalledSession: WorkWaveSessionInput = {
+      ...inactiveSession,
+      sessionId: 'tra-1847-active',
+      isActive: true,
+      projection: makeProjection({
+        sessionId: 'tra-1847-active',
+        lifecycleState: 'stalled',
+        turns: inactiveSession.projection.turns,
+      }),
+    };
+    const activeWorkspace = buildWorkspaceSummaries([activeStalledSession], {
+      nowMs: TS + 5 * 60 * 1000,
+    })[0]!;
+    const activeWave = activeWorkspace.waves[0]!;
+    expect(activeWave.activeGuardrail?.code).toBe('stalled');
+    expect(activeWave.activeAlertBanner).toContain('响应停滞');
+    expect(activeWave.health).toBe('alert');
+  });
+});

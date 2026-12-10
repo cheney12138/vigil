@@ -3,7 +3,10 @@ import { readFile, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
-import { parseMulticaWorkdirPath } from '../../domain/multica.js';
+import {
+  parseMulticaWorkdirPath,
+  resolveMulticaIssueOwnership,
+} from '../../domain/multica.js';
 import type { MulticaIssueContext, MulticaIssueNode } from '../../domain/types.js';
 import type { MulticaIssueLookupInput, MulticaIssueResolverPort } from '../../ports/live.js';
 
@@ -11,6 +14,7 @@ const DEFAULT_CLI_TIMEOUT_MS = 3500;
 const DEFAULT_MAX_CONCURRENCY = 2;
 const DEFAULT_MAX_BUFFER_BYTES = 2 * 1024 * 1024;
 const WORKSPACE_LIST_TTL_MS = 10 * 60 * 1000;
+const IDENTITY_TTL_MS = 30 * 60 * 1000;
 const ISSUE_ACTIVE_TTL_MS = 90 * 1000;
 const ISSUE_DONE_TTL_MS = 15 * 60 * 1000;
 const NEGATIVE_TTL_MS = 45 * 1000;
@@ -18,6 +22,10 @@ const MAX_PARENT_DEPTH = 4;
 
 const ISSUE_CONTEXT_ID_RE = /\*\*Issue ID:\*\*\s*([0-9a-fA-F-]{8,})/iu;
 const ISSUE_CONTEXT_FALLBACK_RE = /^Issue ID:\s*([0-9a-fA-F-]{8,})/imu;
+const AUTH_STATUS_USER_PAREN_RE = /User:\s*(.+?)\s*\(([^)]+)\)/iu;
+const AUTH_STATUS_USER_LINE_RE = /^\s*User\s*:\s*(.+)$/imu;
+const AUTH_STATUS_EMAIL_LINE_RE = /^\s*Email\s*:\s*(.+)$/imu;
+const SIMPLE_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/u;
 
 export type MulticaCliExecutor = (args: readonly string[], timeoutMs: number) => Promise<string>;
 
@@ -54,6 +62,23 @@ interface ParsedIssueRecord {
   readonly parentIssueId?: string;
   readonly workspaceId?: string;
   readonly assignee?: string;
+  readonly responsibleUserId?: string;
+  readonly initiatorUserId?: string;
+  readonly assigneeType?: string;
+  readonly assigneeId?: string;
+  readonly creatorType?: string;
+  readonly creatorId?: string;
+  readonly labels?: readonly string[];
+}
+
+interface AuthIdentity {
+  readonly name?: string;
+  readonly email?: string;
+}
+
+interface WorkspaceMemberInfo {
+  readonly name?: string;
+  readonly email?: string;
 }
 
 type JsonObject = Record<string, unknown>;
@@ -123,6 +148,25 @@ function parseIssueObject(raw: unknown): ParsedIssueRecord | undefined {
     extractAssignee(obj['assignee']) ??
     asString(obj['assignee_name']) ??
     asString(obj['assigneeName']);
+  const responsibleParty =
+    asObject(obj['responsible_party']) ?? asObject(obj['responsibleParty']);
+  const responsibleUserId =
+    asString(responsibleParty?.['user_id']) ?? asString(responsibleParty?.['userId']);
+  const initiatorUserId =
+    asString(obj['initiator_user_id']) ?? asString(obj['initiatorUserId']);
+  const assigneeType = asString(obj['assignee_type']) ?? asString(obj['assigneeType']);
+  const assigneeId = asString(obj['assignee_id']) ?? asString(obj['assigneeId']);
+  const creatorType = asString(obj['creator_type']) ?? asString(obj['creatorType']);
+  const creatorId = asString(obj['creator_id']) ?? asString(obj['creatorId']);
+  const labels: string[] = [];
+  if (Array.isArray(obj['labels'])) {
+    for (const item of obj['labels']) {
+      const label = asString(item) ?? asString(asObject(item)?.['name']);
+      if (label !== undefined) {
+        labels.push(label);
+      }
+    }
+  }
 
   return {
     id,
@@ -133,7 +177,141 @@ function parseIssueObject(raw: unknown): ParsedIssueRecord | undefined {
     ...(parentIssueId === undefined ? {} : { parentIssueId }),
     ...(workspaceId === undefined ? {} : { workspaceId }),
     ...(assignee === undefined ? {} : { assignee }),
+    ...(responsibleUserId === undefined ? {} : { responsibleUserId }),
+    ...(initiatorUserId === undefined ? {} : { initiatorUserId }),
+    ...(assigneeType === undefined ? {} : { assigneeType }),
+    ...(assigneeId === undefined ? {} : { assigneeId }),
+    ...(creatorType === undefined ? {} : { creatorType }),
+    ...(creatorId === undefined ? {} : { creatorId }),
+    ...(labels.length === 0 ? {} : { labels }),
   };
+}
+
+function parseAuthStatusOutput(stdout: string): AuthIdentity | null {
+  const parenMatch = AUTH_STATUS_USER_PAREN_RE.exec(stdout);
+  if (parenMatch !== null) {
+    const rawFirst = asString(parenMatch[1]);
+    const rawSecond = asString(parenMatch[2]);
+    const email =
+      rawSecond !== undefined && SIMPLE_EMAIL_RE.test(rawSecond)
+        ? rawSecond
+        : rawFirst !== undefined && SIMPLE_EMAIL_RE.test(rawFirst)
+          ? rawFirst
+          : rawSecond;
+    const name = rawFirst !== undefined && rawFirst !== email ? rawFirst : undefined;
+    if (name !== undefined || email !== undefined) {
+      return {
+        ...(name === undefined ? {} : { name }),
+        ...(email === undefined ? {} : { email }),
+      };
+    }
+  }
+
+  const userLine = asString(AUTH_STATUS_USER_LINE_RE.exec(stdout)?.[1]);
+  const emailLine = asString(AUTH_STATUS_EMAIL_LINE_RE.exec(stdout)?.[1]);
+  let name: string | undefined;
+  let email = emailLine;
+  if (userLine !== undefined) {
+    if (SIMPLE_EMAIL_RE.test(userLine)) {
+      email ??= userLine;
+    } else {
+      name = userLine;
+    }
+  }
+  if (name === undefined && email === undefined) {
+    return null;
+  }
+  return {
+    ...(name === undefined ? {} : { name }),
+    ...(email === undefined ? {} : { email }),
+  };
+}
+
+function parseWorkspaceMembersPayload(parsedJson: unknown): Map<string, WorkspaceMemberInfo> {
+  const byUserId = new Map<string, WorkspaceMemberInfo>();
+  let items: readonly unknown[] = [];
+  if (Array.isArray(parsedJson)) {
+    items = parsedJson;
+  } else {
+    const obj = asObject(parsedJson);
+    if (obj !== undefined) {
+      const nested = obj['members'] ?? obj['items'] ?? obj['data'] ?? obj['users'];
+      if (Array.isArray(nested)) {
+        items = nested;
+      }
+    }
+  }
+  for (const item of items) {
+    const obj = asObject(item);
+    if (obj === undefined) continue;
+    const userObj = asObject(obj['user']);
+    const userId =
+      asString(obj['user_id']) ??
+      asString(obj['userId']) ??
+      asString(obj['id']) ??
+      asString(userObj?.['id']);
+    if (userId === undefined) continue;
+    const name =
+      asString(obj['name']) ??
+      asString(obj['display_name']) ??
+      asString(obj['displayName']) ??
+      asString(userObj?.['name']) ??
+      asString(userObj?.['display_name']) ??
+      asString(userObj?.['displayName']);
+    const email = asString(obj['email']) ?? asString(userObj?.['email']);
+    byUserId.set(userId, {
+      ...(name === undefined ? {} : { name }),
+      ...(email === undefined ? {} : { email }),
+    });
+  }
+  return byUserId;
+}
+
+function matchCurrentUserId(
+  auth: AuthIdentity | null,
+  members: Map<string, WorkspaceMemberInfo> | null,
+): string | undefined {
+  if (auth === null || members === null || members.size === 0) {
+    return undefined;
+  }
+  const targetEmail = auth.email?.trim().toLowerCase();
+  if (targetEmail !== undefined && targetEmail.length > 0) {
+    for (const [userId, info] of members) {
+      if (info.email?.trim().toLowerCase() === targetEmail) {
+        return userId;
+      }
+    }
+  }
+  const targetName = auth.name?.trim().toLowerCase();
+  if (targetName !== undefined && targetName.length > 0) {
+    for (const [userId, info] of members) {
+      if (info.name?.trim().toLowerCase() === targetName) {
+        return userId;
+      }
+    }
+  }
+  return undefined;
+}
+
+function hasOwnershipResolutionSignals(
+  currentIssue: ParsedIssueRecord,
+  rootIssue: ParsedIssueRecord,
+  identityAliases?: readonly string[],
+): boolean {
+  if (identityAliases !== undefined && identityAliases.length > 0) {
+    return true;
+  }
+  return (
+    currentIssue.responsibleUserId !== undefined ||
+    rootIssue.responsibleUserId !== undefined ||
+    currentIssue.initiatorUserId !== undefined ||
+    rootIssue.initiatorUserId !== undefined ||
+    currentIssue.assigneeType !== undefined ||
+    currentIssue.assigneeId !== undefined ||
+    currentIssue.creatorType !== undefined ||
+    currentIssue.creatorId !== undefined ||
+    (currentIssue.labels !== undefined && currentIssue.labels.length > 0)
+  );
 }
 
 function parseIssuePayload(parsedJson: unknown): ParsedIssueRecord | undefined {
@@ -347,12 +525,12 @@ function defaultExecCli(args: readonly string[], timeoutMs: number): Promise<str
       'multica',
       [...args],
       { timeout: timeoutMs, maxBuffer: DEFAULT_MAX_BUFFER_BYTES },
-      (error, stdout) => {
+      (error, stdout, stderr) => {
         if (error !== null) {
           reject(error);
           return;
         }
-        resolve(stdout);
+        resolve(stdout.trim().length > 0 ? stdout : stderr);
       },
     );
   });
@@ -374,6 +552,18 @@ export class MulticaIssueResolver implements MulticaIssueResolverPort {
   private configCache: MulticaConfigSnapshot | undefined;
   private workspaceListCache: CacheEntry<Map<string, string> | null> | undefined;
   private workspaceListInFlight: Promise<Map<string, string> | null> | undefined;
+
+  private authIdentityCache: CacheEntry<AuthIdentity | null> | undefined;
+  private authIdentityInFlight: Promise<AuthIdentity | null> | undefined;
+
+  private readonly workspaceMembersCache = new Map<
+    string,
+    CacheEntry<Map<string, WorkspaceMemberInfo> | null>
+  >();
+  private readonly workspaceMembersInFlight = new Map<
+    string,
+    Promise<Map<string, WorkspaceMemberInfo> | null>
+  >();
 
   private readonly issueCache = new Map<string, CacheEntry<ParsedIssueRecord | null>>();
   private readonly issueInFlight = new Map<string, Promise<ParsedIssueRecord | null>>();
@@ -422,7 +612,14 @@ export class MulticaIssueResolver implements MulticaIssueResolverPort {
         localMeta.workspaceId ??
         config.workspaceId;
       const taskShortId = asString(input.taskShortId) ?? pathInfo?.taskShortId;
-      const cacheKey = `${workspaceId ?? ''}::${issueId}`;
+      const identityAliases = input.identityAliases
+        ?.map((alias) => asString(alias))
+        .filter((alias): alias is string => alias !== undefined);
+      const aliasSuffix =
+        identityAliases !== undefined && identityAliases.length > 0
+          ? `::${identityAliases.join(',')}`
+          : '';
+      const cacheKey = `${workspaceId ?? ''}::${issueId}${aliasSuffix}`;
 
       const cached = this.getCached(this.contextCache, cacheKey);
       if (cached !== undefined) {
@@ -447,6 +644,7 @@ export class MulticaIssueResolver implements MulticaIssueResolverPort {
         pathInfo?.subRepo,
         config.appUrl,
         cacheKey,
+        identityAliases,
       ).finally(() => {
         this.contextInFlight.delete(cacheKey);
       });
@@ -481,6 +679,7 @@ export class MulticaIssueResolver implements MulticaIssueResolverPort {
     subRepo: string | undefined,
     appUrl: string | undefined,
     cacheKey: string,
+    identityAliases?: readonly string[],
   ): Promise<MulticaIssueContext | undefined> {
     const [workspaceSlugs, currentIssue] = await Promise.all([
       this.getWorkspaceSlugMap(),
@@ -516,6 +715,65 @@ export class MulticaIssueResolver implements MulticaIssueResolverPort {
 
     const issueTree = await this.getIssueTree(rootIssue, effectiveWorkspaceId);
 
+    let ownershipFields: {
+      readonly ownership?: MulticaIssueContext['ownership'];
+      readonly ownerUserId?: string;
+      readonly ownerName?: string;
+    } = {};
+    if (hasOwnershipResolutionSignals(currentIssue, rootIssue, identityAliases)) {
+      const [authIdentity, membersByUserId] = await Promise.all([
+        this.getCurrentAuthIdentity(),
+        effectiveWorkspaceId !== undefined
+          ? this.getWorkspaceMembers(effectiveWorkspaceId)
+          : Promise.resolve(null),
+      ]);
+      const currentUserId = matchCurrentUserId(authIdentity, membersByUserId);
+      const resolvedOwnership = resolveMulticaIssueOwnership({
+        ...(currentUserId === undefined ? {} : { currentUserId }),
+        ...(authIdentity?.email === undefined ? {} : { currentUserEmail: authIdentity.email }),
+        ...(authIdentity?.name === undefined ? {} : { currentUserName: authIdentity.name }),
+        ...((currentIssue.responsibleUserId ?? rootIssue.responsibleUserId) === undefined
+          ? {}
+          : { responsibleUserId: currentIssue.responsibleUserId ?? rootIssue.responsibleUserId }),
+        ...((currentIssue.initiatorUserId ?? rootIssue.initiatorUserId) === undefined
+          ? {}
+          : { initiatorUserId: currentIssue.initiatorUserId ?? rootIssue.initiatorUserId }),
+        ...(currentIssue.assigneeType === undefined
+          ? {}
+          : { assigneeType: currentIssue.assigneeType }),
+        ...(currentIssue.assigneeId === undefined ? {} : { assigneeId: currentIssue.assigneeId }),
+        ...(currentIssue.assignee === undefined ? {} : { assigneeName: currentIssue.assignee }),
+        ...(currentIssue.creatorType === undefined
+          ? {}
+          : { creatorType: currentIssue.creatorType }),
+        ...(currentIssue.creatorId === undefined ? {} : { creatorId: currentIssue.creatorId }),
+        ...(currentIssue.labels === undefined ? {} : { labels: currentIssue.labels }),
+        ...(identityAliases === undefined ? {} : { identityAliases }),
+      });
+
+      const ownerMember =
+        resolvedOwnership.ownerUserId !== undefined
+          ? membersByUserId?.get(resolvedOwnership.ownerUserId)
+          : undefined;
+      const ownerName =
+        asString(ownerMember?.name) ??
+        asString(ownerMember?.email) ??
+        (resolvedOwnership.ownerUserId !== undefined &&
+        resolvedOwnership.ownerUserId === currentIssue.assigneeId
+          ? currentIssue.assignee
+          : resolvedOwnership.ownership === 'mine'
+            ? (authIdentity?.name ?? currentIssue.assignee)
+            : undefined);
+
+      ownershipFields = {
+        ownership: resolvedOwnership.ownership,
+        ...(resolvedOwnership.ownerUserId === undefined
+          ? {}
+          : { ownerUserId: resolvedOwnership.ownerUserId }),
+        ...(ownerName === undefined ? {} : { ownerName }),
+      };
+    }
+
     const baseAppUrl = appUrl?.replace(/\/+$/u, '');
     const canBuildUrls =
       baseAppUrl !== undefined && baseAppUrl.length > 0 && workspaceSlug !== undefined;
@@ -538,6 +796,7 @@ export class MulticaIssueResolver implements MulticaIssueResolverPort {
         ? {}
         : { statusCategory: currentIssue.statusCategory }),
       ...(currentIssue.assignee === undefined ? {} : { assignee: currentIssue.assignee }),
+      ...ownershipFields,
       ...(subRepo === undefined ? {} : { targetRepo: subRepo }),
       ...(issueUrl === undefined ? {} : { issueUrl }),
       rootIssueId: rootIssue.id,
@@ -672,6 +931,76 @@ export class MulticaIssueResolver implements MulticaIssueResolverPort {
     })();
 
     this.workspaceListInFlight = promise;
+    return await promise;
+  }
+
+  private async getCurrentAuthIdentity(): Promise<AuthIdentity | null> {
+    const now = this.now();
+    if (this.authIdentityCache !== undefined && now < this.authIdentityCache.expiresAt) {
+      return this.authIdentityCache.value;
+    }
+    if (this.authIdentityInFlight !== undefined) {
+      return await this.authIdentityInFlight;
+    }
+
+    const promise = (async (): Promise<AuthIdentity | null> => {
+      try {
+        const stdout = await this.runCli(['auth', 'status']);
+        const parsed = parseAuthStatusOutput(stdout);
+        this.authIdentityCache = {
+          value: parsed,
+          expiresAt: this.now() + (parsed === null ? NEGATIVE_TTL_MS : IDENTITY_TTL_MS),
+        };
+        return parsed;
+      } catch {
+        this.authIdentityCache = {
+          value: null,
+          expiresAt: this.now() + NEGATIVE_TTL_MS,
+        };
+        return null;
+      } finally {
+        this.authIdentityInFlight = undefined;
+      }
+    })();
+
+    this.authIdentityInFlight = promise;
+    return await promise;
+  }
+
+  private async getWorkspaceMembers(
+    workspaceId: string,
+  ): Promise<Map<string, WorkspaceMemberInfo> | null> {
+    const cached = this.getCached(this.workspaceMembersCache, workspaceId);
+    if (cached !== undefined) {
+      return cached.value;
+    }
+    const existing = this.workspaceMembersInFlight.get(workspaceId);
+    if (existing !== undefined) {
+      return await existing;
+    }
+
+    const promise = (async (): Promise<Map<string, WorkspaceMemberInfo> | null> => {
+      try {
+        const stdout = await this.runCli([
+          'workspace',
+          'member',
+          'list',
+          workspaceId,
+          '--output',
+          'json',
+        ]);
+        const members = parseWorkspaceMembersPayload(JSON.parse(stdout) as unknown);
+        this.setCached(this.workspaceMembersCache, workspaceId, members, IDENTITY_TTL_MS);
+        return members;
+      } catch {
+        this.setCached(this.workspaceMembersCache, workspaceId, null, NEGATIVE_TTL_MS);
+        return null;
+      } finally {
+        this.workspaceMembersInFlight.delete(workspaceId);
+      }
+    })();
+
+    this.workspaceMembersInFlight.set(workspaceId, promise);
     return await promise;
   }
 

@@ -961,7 +961,7 @@ describe('交互总线与 Daemon 稳定性加固', () => {
     expect(healedZombie?.liveState).toBe('idle');
     expect(healedZombie?.waitingPrompt).toBeUndefined();
 
-    // 4) 长时间无活动的 stalled 会话超过 IDLE_INACTIVE_AFTER_MS 自动退居 isActive = false
+    // 4) 长时间无活动的 stalled 会话超过 IDLE_INACTIVE_AFTER_MS 自动收口为 aborted 并退居 isActive = false
     daemon.handleBeacon({
       kind: 'user_prompt_submit',
       agentType: 'pi',
@@ -978,7 +978,8 @@ describe('交互总线与 Daemon 稳定性加固', () => {
     now += IDLE_INACTIVE_AFTER_MS + 1_000;
     daemon.checkStalled();
     const stalledRetired = daemon.getSnapshots().find((s) => s.sessionId === 'sess-killed-stalled');
-    expect(stalledRetired?.liveState).toBe('stalled');
+    expect(stalledRetired?.liveState).toBe('aborted');
     expect(stalledRetired?.isActive).toBe(false);
+    expect(stalledRetired?.activeTool).toBeUndefined();
   });
 });

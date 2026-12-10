@@ -143,6 +143,8 @@ struct FileConflictBanner: View {
     var onCopyPrompt: (String) -> Void
     var onOpenFile: ((String) -> Void)? = nil
     var onFocusSession: ((String) -> Void)? = nil
+    var onIsolateWorktree: (() -> Void)? = nil
+    var isIsolatingWorktree: Bool = false
 
     @State private var hoveredFileId: String? = nil
     @State private var hoveredSessionId: String? = nil
@@ -220,7 +222,8 @@ struct FileConflictBanner: View {
 
     var body: some View {
         let files = uniqueFiles
-        let visibleFiles = Array(files.prefix(3))
+        let maxVisibleFiles = onIsolateWorktree != nil ? 2 : 3
+        let visibleFiles = Array(files.prefix(maxVisibleFiles))
         let labels = uniqueAgentLabels
         let agentTargets = Array(uniqueAgentTargets.prefix(3))
 
@@ -239,7 +242,7 @@ struct FileConflictBanner: View {
                     fileCapsule(item)
                 }
 
-                if files.count > 3 {
+                if files.count > maxVisibleFiles {
                     Text("等 \(files.count) 个")
                         .font(NotchTypography.microBadgeMedium)
                         .foregroundStyle(PulsePalette.secondaryText)
@@ -247,6 +250,44 @@ struct FileConflictBanner: View {
                 }
 
                 Spacer(minLength: 4)
+
+                if let onIsolateWorktree {
+                    Button {
+                        onIsolateWorktree()
+                    } label: {
+                        HStack(alignment: .center, spacing: 3) {
+                            if isIsolatingWorktree {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .scaleEffect(0.6)
+                                    .frame(width: 9, height: 9)
+                            } else {
+                                Image(systemName: "arrow.triangle.branch")
+                                    .font(.system(size: 9, weight: .bold))
+                            }
+                            Text("隔离到 Worktree")
+                                .font(NotchTypography.microBadge)
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(PulsePalette.sky)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(PulsePalette.sky.opacity(0.15))
+                        )
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .stroke(PulsePalette.sky.opacity(0.28), lineWidth: 1)
+                        )
+                        .contentShape(Capsule(style: .continuous))
+                        .fixedSize()
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isIsolatingWorktree)
+                    .opacity(isIsolatingWorktree ? 0.6 : 1.0)
+                    .help("创建独立 Git Worktree 并自动复制隔离交接包，避免继续踩踏冲突文件")
+                }
 
                 if let prompt = trimmedPrompt {
                     Button {
@@ -394,6 +435,98 @@ struct FileConflictBanner: View {
             }
         }
         .help("切到 \(target.label) 对应窗口")
+    }
+}
+
+/// Phase 6B: 同仓不同 Worktree 触及相同文件的轻量温和提醒条（琥珀/柔和信息色，绝不用红色报错风格）。
+struct SiblingWorktreeOverlapBanner: View {
+    let overlaps: [SiblingWorktreeOverlap]
+    var onOpenFile: ((String) -> Void)? = nil
+
+    private struct OverlapSummaryItem: Identifiable {
+        var id: String { "\(branchLabel)::\(fileName)" }
+        let branchLabel: String
+        let fileName: String
+        let filePath: String
+    }
+
+    private var summaryItems: [OverlapSummaryItem] {
+        var seen = Set<String>()
+        var items: [OverlapSummaryItem] = []
+        for overlap in overlaps {
+            let trimmedBranch = overlap.siblingBranch?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let trimmedWorkspace = overlap.siblingWorkspaceName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let branchLabel = !trimmedBranch.isEmpty
+                ? trimmedBranch
+                : (!trimmedWorkspace.isEmpty ? trimmedWorkspace : "兄弟工作区")
+            let trimmedName = overlap.fileName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedFile = !trimmedName.isEmpty ? trimmedName : fileName(overlap.filePath)
+            let dedupe = "\(branchLabel)::\(resolvedFile)"
+            guard !resolvedFile.isEmpty, seen.insert(dedupe).inserted else { continue }
+            items.append(
+                OverlapSummaryItem(
+                    branchLabel: branchLabel,
+                    fileName: resolvedFile,
+                    filePath: overlap.filePath
+                )
+            )
+        }
+        return items
+    }
+
+    var body: some View {
+        let items = summaryItems
+        if !items.isEmpty {
+            let primary = items[0]
+            let extraCount = max(0, items.count - 1)
+            let message = extraCount == 0
+                ? "另一 Worktree (\(primary.branchLabel)) 也改了 \(primary.fileName)，合并时注意冲突"
+                : "另一 Worktree (\(primary.branchLabel)) 等也改了 \(primary.fileName) 等 \(items.count) 个文件，合并时注意冲突"
+
+            HStack(alignment: .center, spacing: 6) {
+                Image(systemName: "arrow.triangle.branch")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(PulsePalette.amber)
+
+                Text(message)
+                    .font(NotchTypography.rowSecondary)
+                    .foregroundStyle(PulsePalette.bodyText)
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                if let onOpenFile, !primary.filePath.isEmpty {
+                    Button {
+                        onOpenFile(primary.filePath)
+                    } label: {
+                        Text(primary.fileName)
+                            .font(NotchTypography.microBadgeMono)
+                            .foregroundStyle(PulsePalette.amber)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 2)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(PulsePalette.amber.opacity(0.12))
+                            )
+                            .fixedSize()
+                    }
+                    .buttonStyle(.plain)
+                    .help("打开重叠文件 \(primary.filePath)")
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6.5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(PulsePalette.amber.opacity(0.06))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(PulsePalette.amber.opacity(0.20), lineWidth: 1)
+            )
+        }
     }
 }
 
@@ -1136,6 +1269,9 @@ struct UnifiedAlertEntry: Identifiable, Equatable {
 struct UnifiedAlertPanel: View {
     let entries: [UnifiedAlertEntry]
     var onCopyPrompt: (String) -> Void
+    var actionLabelOverride: String? = nil
+    var actionIconOverride: String? = nil
+    var actionHelpOverride: String? = nil
 
     private var hasRed: Bool {
         entries.contains(where: \.isRed)
@@ -1167,10 +1303,41 @@ struct UnifiedAlertPanel: View {
         entries.count > 1 ? "复制全部纠偏 (\(entries.count))" : "复制纠偏"
     }
 
+    private var resolvedActionLabelOverride: String? {
+        guard let raw = actionLabelOverride?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        return raw
+    }
+
+    private var resolvedActionLabel: String {
+        resolvedActionLabelOverride ?? buttonLabel
+    }
+
+    private var resolvedActionIcon: String {
+        guard resolvedActionLabelOverride != nil else { return "doc.on.doc" }
+        if let icon = actionIconOverride?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !icon.isEmpty {
+            return icon
+        }
+        return "doc.on.doc"
+    }
+
+    private var resolvedActionHelp: String {
+        if resolvedActionLabelOverride != nil,
+           let help = actionHelpOverride?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !help.isEmpty {
+            return help
+        }
+        return entries.count > 1 ? "将全部 \(entries.count) 条异常合并为一条编号指令复制到剪贴板" : "复制纠偏指令，直接粘给 Agent 修复"
+    }
+
     var body: some View {
         if !entries.isEmpty {
             let visible = Array(entries.prefix(3))
             let overflowCount = max(0, entries.count - visible.count)
+            let actionPayload: String? = combinedPrompt ?? (resolvedActionLabelOverride != nil ? entries.map(\.reason).joined(separator: "；") : nil)
 
             HStack(alignment: .top, spacing: 8) {
                 VStack(alignment: .leading, spacing: 4.5) {
@@ -1187,14 +1354,14 @@ struct UnifiedAlertPanel: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                if let prompt = combinedPrompt {
+                if let prompt = actionPayload {
                     Button {
                         onCopyPrompt(prompt)
                     } label: {
                         HStack(spacing: 3.5) {
-                            Image(systemName: "doc.on.doc")
+                            Image(systemName: resolvedActionIcon)
                                 .font(.system(size: 9, weight: .semibold))
-                            Text(buttonLabel)
+                            Text(resolvedActionLabel)
                                 .font(NotchTypography.microBadge)
                                 .lineLimit(1)
                         }
@@ -1207,7 +1374,7 @@ struct UnifiedAlertPanel: View {
                         .fixedSize()
                     }
                     .buttonStyle(.plain)
-                    .help(entries.count > 1 ? "将全部 \(entries.count) 条异常合并为一条编号指令复制到剪贴板" : "复制纠偏指令，直接粘给 Agent 修复")
+                    .help(resolvedActionHelp)
                 }
             }
             .padding(.horizontal, 10)

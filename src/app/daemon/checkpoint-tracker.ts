@@ -680,12 +680,11 @@ export class WaveCheckpointTracker {
   }
 
   private async hydrateCwd(cwd: string, cwdKey: string): Promise<void> {
-    const listForRepo = this.checkpointPort.listForRepo;
-    if (listForRepo === undefined || this.stopped) {
+    if (this.checkpointPort.listForRepo === undefined || this.stopped) {
       return;
     }
     try {
-      const summaries = await listForRepo(cwd);
+      const summaries = await this.checkpointPort.listForRepo(cwd);
       if (this.stopped || summaries.length === 0) {
         return;
       }

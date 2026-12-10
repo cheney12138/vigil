@@ -258,7 +258,7 @@ describe('P1-16: PreToolUse 本地/交互拦截不产生幽灵 executing_tool，
       },
       { homeDir: fakeHome, steeringDir, policy: TEST_POLICY, sendBeacon: () => undefined },
     );
-    expect(peekHeadlessSteeringSync(headlessCwd, { steeringDir })?.mode).toBe('soft_inject');
+    expect(peekHeadlessSteeringSync(headlessCwd, { sessionId: 'cl-steer', steeringDir })?.mode).toBe('soft_inject');
 
     // 命中 commandGuards deny -> soft_inject 仍保留
     await handleClaudeHook(
@@ -271,7 +271,7 @@ describe('P1-16: PreToolUse 本地/交互拦截不产生幽灵 executing_tool，
       },
       { homeDir: fakeHome, steeringDir, policy: TEST_POLICY, sendBeacon: () => undefined },
     );
-    expect(peekHeadlessSteeringSync(headlessCwd, { steeringDir })?.mode).toBe('soft_inject');
+    expect(peekHeadlessSteeringSync(headlessCwd, { sessionId: 'cl-steer', steeringDir })?.mode).toBe('soft_inject');
 
     // 命中交互 confirm 并被拒绝 -> soft_inject 仍保留
     await handleClaudeHook(
@@ -290,7 +290,7 @@ describe('P1-16: PreToolUse 本地/交互拦截不产生幽灵 executing_tool，
         requestInteraction: async (req) => ({ requestId: req.requestId, action: 'deny', reason: 'no' }),
       },
     );
-    expect(peekHeadlessSteeringSync(headlessCwd, { steeringDir })?.mode).toBe('soft_inject');
+    expect(peekHeadlessSteeringSync(headlessCwd, { sessionId: 'cl-steer', steeringDir })?.mode).toBe('soft_inject');
 
     // 下一次合法 PreToolUse -> 成功消费并注入 additionalContext，同时发出 tool_start
     const okBeacons: BeaconEvent[] = [];
@@ -392,7 +392,7 @@ describe('P1-16: PreToolUse 本地/交互拦截不产生幽灵 executing_tool，
       hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny' },
     });
     expect(beacons).toHaveLength(0);
-    expect(peekHeadlessSteeringSync(headlessCwd, { steeringDir })?.mode).toBe('soft_inject');
+    expect(peekHeadlessSteeringSync(headlessCwd, { sessionId: 'cx-1', steeringDir })?.mode).toBe('soft_inject');
 
     // 2. commandGuards deny -> 无 tool_start, 保留 soft_inject
     const cmdDeny = await handleCodexHook(
@@ -417,7 +417,7 @@ describe('P1-16: PreToolUse 本地/交互拦截不产生幽灵 executing_tool，
       hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny' },
     });
     expect(beacons).toHaveLength(0);
-    expect(peekHeadlessSteeringSync(headlessCwd, { steeringDir })?.mode).toBe('soft_inject');
+    expect(peekHeadlessSteeringSync(headlessCwd, { sessionId: 'cx-1', steeringDir })?.mode).toBe('soft_inject');
 
     // 3. request_user_input 在 PreToolUse 中被回答（返回 deny 回灌）-> 无 tool_start, 保留 soft_inject
     const qaDeny = await handleCodexHook(
@@ -449,7 +449,7 @@ describe('P1-16: PreToolUse 本地/交互拦截不产生幽灵 executing_tool，
       hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny' },
     });
     expect(beacons).toHaveLength(0);
-    expect(peekHeadlessSteeringSync(headlessCwd, { steeringDir })?.mode).toBe('soft_inject');
+    expect(peekHeadlessSteeringSync(headlessCwd, { sessionId: 'cx-1', steeringDir })?.mode).toBe('soft_inject');
 
     // 4. 交互 confirm 被拒 -> 无 tool_start, 保留 soft_inject
     const confirmDeny = await handleCodexHook(
@@ -475,7 +475,7 @@ describe('P1-16: PreToolUse 本地/交互拦截不产生幽灵 executing_tool，
       hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny' },
     });
     expect(beacons).toHaveLength(0);
-    expect(peekHeadlessSteeringSync(headlessCwd, { steeringDir })?.mode).toBe('soft_inject');
+    expect(peekHeadlessSteeringSync(headlessCwd, { sessionId: 'cx-1', steeringDir })?.mode).toBe('soft_inject');
 
     // 5. 合法 shell 命令放行 -> 注入 soft_inject 且发出 tool_start
     const shellAllow = await handleCodexHook(

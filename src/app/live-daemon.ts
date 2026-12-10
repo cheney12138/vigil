@@ -1,4 +1,13 @@
-import { existsSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, posix } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -44,14 +53,34 @@ import type {
 import { buildStalledCommandDiagnosis, evaluateCommandSlo } from '../domain/command-slo.js';
 import { isNoiseFilePath } from '../domain/code-change-analyzer.js';
 import { deriveMulticaContextFromFacts, parseMulticaWorkdirPath } from '../domain/multica.js';
+import { isHeadlessOrchestratedWorkdir } from '../domain/headless-control.js';
 import {
   buildNotchPillState,
   buildWorkspaceSummaries,
   isOrchestratorAgent,
 } from '../domain/work-wave.js';
+import {
+  DEFAULT_REMOTE_NOTIFY_CONFIG,
+  isUserAway,
+  sanitizeRemoteNotifyConfig,
+} from '../domain/remote-notify.js';
+import {
+  FileRemoteNotifyConfigStore,
+  defaultNotifyConfigPath,
+} from '../adapters/notifier/notify-config-store.js';
+import type { WebSocketFactory } from '../adapters/notifier/dingtalk-stream-bridge.js';
+import { WebhookOutboundNotifier } from '../adapters/notifier/webhook-notifier.js';
+import type {
+  DingtalkCardDecisionAck,
+  DingtalkCardDecisionEvent,
+  DingtalkInboundMessageEvent,
+  OutboundNotifierPort,
+  RemoteNotifyConfigStorePort,
+} from '../ports/notifier.js';
 import { createDefaultSessionFootprintProbe } from '../adapters/session-footprint/index.js';
 import { GitWaveCheckpointAdapter } from '../adapters/git-ground-truth/wave-checkpoint.js';
 import { GitWaveDiffFetcher } from '../adapters/git-ground-truth/wave-diff-fetcher.js';
+import { GitWorktreeManager } from '../adapters/git-ground-truth/worktree-manager.js';
 import type { FsPolicyEvaluator } from '../adapters/policy/fs-policy-loader.js';
 import {
   deleteCommandGuardRuleSync,
@@ -74,6 +103,7 @@ import {
   defaultSteeringDir,
   enqueueHeadlessSteeringSync,
   isRuntimeGuardrailHintsEnabledSync,
+  normalizeSessionId,
   peekHeadlessSteeringSync,
   persistGuardConfigFieldsSync,
 } from '../adapters/headless-steering/fs-steering-store.js';
@@ -87,9 +117,11 @@ import type {
   BeaconEvent,
   ClientFocusState,
   CostAuditSnapshot,
+  GitWorktreePort,
   GroundTruthPort,
   HandbookStorePort,
   HarnessWorkshopSnapshot,
+  HeadlessControlActionResult,
   InteractionRequest,
   InteractionResponse,
   IpcServerPort,
@@ -140,6 +172,7 @@ import {
 import { GitWorkspaceTracker } from './daemon/git-tracker.js';
 import { SessionFootprintTracker } from './daemon/footprint-tracker.js';
 import { InteractionBroker } from './daemon/interaction-broker.js';
+import { NotifyCoordinator } from './daemon/notify-coordinator.js';
 import { L2Coordinator, type L2AutoMode } from './daemon/l2-coordinator.js';
 import { PolicyWorkspaceTracker } from './daemon/policy-tracker.js';
 import { SilentRiskTracker } from './daemon/silent-risk-tracker.js';
@@ -532,6 +565,8 @@ export interface LiveDaemonOptions {
   readonly waveDiffFetcher?: WaveDiffFetcherPort | false;
   /** Optional wave semantic Git checkpoint port (`false` disables; defaults to `GitWaveCheckpointAdapter` when `groundTruth` is set). */
   readonly waveCheckpoint?: WaveCheckpointPort | false;
+  /** Optional isolated Git worktree manager (defaults to `GitWorktreeManager`). */
+  readonly worktreeManager?: GitWorktreePort;
   /** Optional read-only historical trap memory adapter (SmartFlow trace.db). */
   readonly trapMemory?: TrapMemoryPort;
   /** Optional read-only session disk footprint probe (defaults to createDefaultSessionFootprintProbe). */
@@ -627,6 +662,11 @@ export interface LiveDaemonOptions {
   ) => Promise<LlmConfigSaveResult> | LlmConfigSaveResult;
   readonly onLlmConfigTest?: (req: LlmConfigTestRequest) => Promise<LlmConnectivityTestResult>;
   readonly traceRecorder?: TraceRecorderPort;
+  readonly notifyConfigPath?: string;
+  readonly notifyConfigStore?: RemoteNotifyConfigStorePort;
+  readonly outboundNotifier?: OutboundNotifierPort;
+  readonly dingtalkBridgeFetchFn?: typeof fetch;
+  readonly dingtalkBridgeWebSocketFactory?: WebSocketFactory;
   readonly onLog?: (message: string) => void;
   readonly now?: () => number;
 }
@@ -908,6 +948,40 @@ export function createManagedArtifactServices(
   return { handbookStore, artifactRegistry };
 }
 
+interface FocusFilterConfig {
+  readonly focusMineOnly: boolean;
+  readonly claimedKeys: readonly string[];
+  readonly identityAliases: readonly string[];
+}
+
+const DEFAULT_FOCUS_FILTER: FocusFilterConfig = {
+  focusMineOnly: false,
+  claimedKeys: [],
+  identityAliases: [],
+};
+
+const DINGTALK_EXPLICIT_ISSUE_COMMENT_RE = /^(?:回评|重跑|评论)?\s*([A-Z]{2,10}-\d+)\s+(.+)$/su;
+const DINGTALK_QUICK_COMMENT_RE = /^(?:回评|重跑|评论)\s+(.+)$/su;
+
+function sanitizeFocusStringList(raw: unknown): readonly string[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'string') continue;
+    const trimmed = entry.trim();
+    if (trimmed.length === 0) continue;
+    const key = trimmed.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
 export class LiveDaemon {
   private readonly options: LiveDaemonOptions;
   private readonly records = new Map<string, SessionRecord>();
@@ -917,13 +991,16 @@ export class LiveDaemon {
   private readonly thinkingStallTimeoutMs: number;
   private readonly useCommandSlo: boolean;
   private readonly interactions: InteractionBroker;
+  private readonly notifyCoordinator: NotifyCoordinator;
   private activeDiagnoser: SemanticDiagnoserPort;
   private activeAssetReviewer: AssetReviewerPort | undefined;
   private readonly l2: L2Coordinator;
   private readonly gitTracker: GitWorkspaceTracker | undefined;
   private readonly policyTracker: PolicyWorkspaceTracker | undefined;
   private readonly silentRiskTracker: SilentRiskTracker | undefined;
+  private readonly waveCheckpointAdapter: WaveCheckpointPort | undefined;
   private readonly checkpointTracker: WaveCheckpointTracker | undefined;
+  private readonly worktreeManager: GitWorktreePort;
   private readonly trapTracker: TrapLookupTracker | undefined;
   private readonly footprintTracker: SessionFootprintTracker;
   private readonly runtimeStateStore: RuntimeStateStore | undefined;
@@ -957,6 +1034,9 @@ export class LiveDaemon {
   private readonly recordedVerdicts = new Set<string>();
   private readonly recordedStopAttributions = new Set<string>();
   private readonly activeConflictFingerprints = new Map<string, string>();
+  private readonly notifiedAlertFingerprints = new Set<string>();
+  private readonly notifiedSettledWaveIds = new Set<string>();
+  private readonly notifiedStalledSessionKeys = new Set<string>();
   private idleWorkspaceWindowMs = 2 * 60 * 60 * 1000;
   private maxWorkspaces = 4;
   private readonly dismissedCompletedWorkspaces = new Map<string, number>();
@@ -971,6 +1051,9 @@ export class LiveDaemon {
   private readonly recordedKillAllByParent = new Map<string, number>();
   private readonly orchestratorBridges: readonly OrchestratorBridgePort[];
   private readonly pendingSteeringByCwd = new Map<string, PendingHeadlessSteeringSummary>();
+  private readonly pendingSteeringBySessionId = new Map<string, PendingHeadlessSteeringSummary>();
+  private readonly pendingSteeringCwdBySessionId = new Map<string, string>();
+  private focusFilter: FocusFilterConfig = DEFAULT_FOCUS_FILTER;
   private static readonly MAX_RECORDED_VERDICTS = 256;
   private static readonly MIN_IDLE_RETENTION_MINUTES = 5;
   private static readonly MAX_IDLE_RETENTION_MINUTES = 720;
@@ -979,6 +1062,7 @@ export class LiveDaemon {
 
   constructor(options: LiveDaemonOptions) {
     this.options = options;
+    this.focusFilter = this.loadFocusFilterSync();
     this.runtimeGuardrailHintsEnabled =
       options.runtimeGuardrailHintsEnabled ??
       isRuntimeGuardrailHintsEnabledSync(options.homeDir, options.guardConfigPath);
@@ -1007,11 +1091,78 @@ export class LiveDaemon {
         : Math.max(1, Math.floor(maxTurns));
 
     this.paneFocusProber = options.paneFocusProber ?? createDefaultPaneFocusProber();
+    const hasIsolatedNotifyTarget =
+      nonEmpty(options.notifyConfigPath) !== undefined ||
+      nonEmpty(options.homeDir) !== undefined ||
+      nonEmpty(options.vigilRoot) !== undefined ||
+      nonEmpty(process.env['VIGIL_HOME']) !== undefined;
+    const isTestEnv = process.env['VITEST'] === 'true' || process.env['NODE_ENV'] === 'test';
+    const notifyConfigStore: RemoteNotifyConfigStorePort =
+      options.notifyConfigStore ??
+      (hasIsolatedNotifyTarget || !isTestEnv
+        ? new FileRemoteNotifyConfigStore({
+            ...(nonEmpty(options.notifyConfigPath) !== undefined
+              ? { configPath: nonEmpty(options.notifyConfigPath)! }
+              : nonEmpty(options.homeDir) !== undefined
+                ? { configPath: defaultNotifyConfigPath(nonEmpty(options.homeDir)!) }
+                : nonEmpty(options.vigilRoot) !== undefined
+                  ? { configPath: join(nonEmpty(options.vigilRoot)!, 'notify-config.json') }
+                  : {}),
+          })
+        : (() => {
+            let inMemory = sanitizeRemoteNotifyConfig(DEFAULT_REMOTE_NOTIFY_CONFIG);
+            return {
+              load: () => inMemory,
+              save: (next) => {
+                inMemory = sanitizeRemoteNotifyConfig(next);
+                return inMemory;
+              },
+            };
+          })());
+    this.notifyCoordinator = new NotifyCoordinator({
+      configStore: notifyConfigStore,
+      notifier: options.outboundNotifier ?? new WebhookOutboundNotifier(),
+      getFocusState: () => this.getEffectiveClientFocusState(),
+      emitLocalNotification: (msg) => this.options.ipc.broadcast(msg),
+      emitRemoteNotified: (msg) => this.options.ipc.broadcast(msg),
+      isInteractionPending: (requestId) =>
+        this.interactions.getPendingInteractions().some((item) => item.requestId === requestId),
+      ...(options.dingtalkBridgeFetchFn !== undefined
+        ? { dingtalkBridgeFetchFn: options.dingtalkBridgeFetchFn }
+        : {}),
+      ...(options.dingtalkBridgeWebSocketFactory !== undefined
+        ? { dingtalkBridgeWebSocketFactory: options.dingtalkBridgeWebSocketFactory }
+        : {}),
+      onDingtalkCardDecision: (event) => this.handleDingtalkCardDecision(event),
+      onDingtalkInboundMessage: (event) => this.handleDingtalkInboundMessage(event),
+      onConfigChanged: (snapshot) => {
+        this.options.ipc.broadcast({
+          type: 'notify_config_snapshot',
+          config: snapshot.config,
+          presenceState: snapshot.presenceState,
+        });
+      },
+      now: () => this.now(),
+      log: (message) => this.log(message),
+    });
     this.interactions = new InteractionBroker({
       findSession: (request) => this.findSessionForInteraction(request),
       getSessionByKey: (key) => this.records.get(key),
       onSessionUpdated: (record) => this.broadcastUpdate(record),
       broadcast: (message) => this.options.ipc.broadcast(message),
+      onRequestEnqueued: (request) => {
+        if (this.focusFilter.focusMineOnly) {
+          const record = this.findSessionForInteraction(request);
+          if (record !== undefined && !this.isSessionFocused(record)) {
+            return;
+          }
+        }
+        this.notifyCoordinator.onInteractionPending(request);
+      },
+      onRequestSettled: (requestId) => this.notifyCoordinator.onInteractionSettled(requestId),
+      hasRemoteFallbackSubscribers: () =>
+        this.notifyCoordinator.hasEnabledRemoteChannels() &&
+        (!this.hasIpcSubscribers() || isUserAway(this.getEffectiveClientFocusState(), this.now())),
       shouldDeferToForeground: (request) =>
         evaluateForegroundDeferral(
           request,
@@ -1140,6 +1291,15 @@ export class LiveDaemon {
         ? undefined
         : (options.waveCheckpoint ??
           (this.gitTracker !== undefined ? new GitWaveCheckpointAdapter() : undefined));
+    this.waveCheckpointAdapter = checkpointPort;
+    this.worktreeManager =
+      options.worktreeManager ??
+      new GitWorktreeManager({
+        ...(this.waveCheckpointAdapter === undefined
+          ? {}
+          : { checkpointAdapter: this.waveCheckpointAdapter }),
+        now: () => this.now(),
+      });
     this.checkpointTracker =
       checkpointPort === undefined
         ? undefined
@@ -1315,6 +1475,9 @@ export class LiveDaemon {
               updatedAt: this.now(),
             };
       },
+      onFocusFilterUpdate: (filter) => {
+        this.updateFocusFilter(filter);
+      },
       ...(this.options.onHarnessWorkshopRefresh === undefined
         ? {}
         : { onHarnessWorkshopRefresh: this.options.onHarnessWorkshopRefresh }),
@@ -1445,36 +1608,7 @@ export class LiveDaemon {
         this.scheduleAsyncAssetCandidatesRefresh();
       },
       onHeadlessSteerEnqueue: (req) => {
-        const steeringDir = this.resolveSteeringDir();
-        const summary = enqueueHeadlessSteeringSync({
-          cwd: req.cwd,
-          ...(req.sessionId === undefined ? {} : { sessionId: req.sessionId }),
-          mode: req.mode,
-          message: req.message,
-          nowMs: this.now(),
-          steeringDir,
-        });
-        const cwdKey = normalizeCwdKey(req.cwd) || req.cwd;
-        this.pendingSteeringByCwd.set(cwdKey, summary);
-        const best = cwdKey.length > 0 ? this.findBestRecordForCwd(cwdKey) : undefined;
-        recordLiveCorrectionBestEffort(
-          {
-            kind: 'manual_interrupt',
-            agent: best?.agentType ?? 'headless',
-            cwd: req.cwd,
-            projectName: projectNameOf(req.cwd),
-            title: req.mode === 'hard_brake' ? '无窗紧急叫停' : '无窗实时纠偏',
-            reason: req.message,
-            ...(req.sessionId !== undefined
-              ? { sessionId: req.sessionId }
-              : best?.sessionId !== undefined
-                ? { sessionId: best.sessionId }
-                : {}),
-          },
-          this.resolveSmartFlowTraceDbPath(),
-        );
-        this.scheduleAsyncAssetCandidatesRefresh();
-        this.broadcastSnapshot();
+        this.applyHeadlessSteeringDirective(req);
         return {
           ok: true,
           summary:
@@ -1485,60 +1619,70 @@ export class LiveDaemon {
       },
       onHeadlessSteerClear: (req) => {
         const steeringDir = this.resolveSteeringDir();
-        const removed = clearHeadlessSteeringSync(req.cwd, { steeringDir });
-        const cwdKey = normalizeCwdKey(req.cwd) || req.cwd;
-        this.pendingSteeringByCwd.delete(cwdKey);
+        const normSid = normalizeSessionId(req.sessionId);
+        const removed = clearHeadlessSteeringSync(req.cwd, {
+          steeringDir,
+          ...(normSid === undefined ? {} : { sessionId: normSid }),
+        });
+        if (normSid !== undefined) {
+          this.pendingSteeringBySessionId.delete(normSid);
+          this.pendingSteeringCwdBySessionId.delete(normSid);
+        } else {
+          const cwdKey = normalizeCwdKey(req.cwd) || req.cwd;
+          this.pendingSteeringByCwd.delete(cwdKey);
+        }
         this.broadcastSnapshot();
         return {
           ok: true,
           summary: removed ? '已撤销待发送纠偏指令' : '当前无待发送纠偏指令',
         };
       },
-      onOrchestratorPostComment: async (req) => {
-        const bridge =
-          this.orchestratorBridges.find(
-            (candidate) =>
-              candidate.provider === req.provider &&
-              candidate.canHandle({
-                ...(req.cwd === undefined ? {} : { cwd: req.cwd }),
-                issueId: req.issueId,
-              }),
-          ) ?? this.orchestratorBridges.find((candidate) => candidate.provider === req.provider);
-        if (bridge === undefined) {
-          return {
-            ok: false,
-            summary: `未找到编排器适配器：${req.provider}`,
-            error: 'UNSUPPORTED_PROVIDER',
-          };
-        }
-        const result = await bridge.postFollowUpComment({
-          provider: req.provider,
-          issueId: req.issueId,
-          content: req.content,
-          ...(req.cwd === undefined ? {} : { cwd: req.cwd }),
-        });
+      onOrchestratorPostComment: (req) => this.handleOrchestratorPostComment(req),
+      onNotifyConfigGet: () => this.notifyCoordinator.getMaskedConfigSnapshot(),
+      onNotifyConfigUpdate: (config) => this.notifyCoordinator.updateConfig(config),
+      onNotifyTest: (channelId) => this.notifyCoordinator.sendTestNotification(channelId),
+      onWorktreeCreate: async (input) => {
+        const result = await this.worktreeManager.createIsolatedWorktree(input);
         if (result.ok) {
-          const cwdKey = req.cwd !== undefined ? normalizeCwdKey(req.cwd) : '';
-          const best = cwdKey.length > 0 ? this.findBestRecordForCwd(cwdKey) : undefined;
-          recordLiveCorrectionBestEffort(
-            {
-              kind: 'copy_steering',
-              agent: best?.agentType ?? req.provider,
-              ...(req.cwd === undefined ? {} : { cwd: req.cwd, projectName: projectNameOf(req.cwd) }),
-              title: '无窗编排平台追评纠偏',
-              detail: req.issueId,
-              reason: req.content,
-              ...(best?.sessionId === undefined ? {} : { sessionId: best.sessionId }),
-            },
-            this.resolveSmartFlowTraceDbPath(),
-          );
-          this.scheduleAsyncAssetCandidatesRefresh();
+          const refreshDirs = new Set<string>([input.repoRoot]);
+          if (result.mainRepoRoot !== undefined) refreshDirs.add(result.mainRepoRoot);
+          if (result.worktreePath !== undefined) refreshDirs.add(result.worktreePath);
+          for (const dir of refreshDirs) {
+            this.gitTracker?.observeWorkspace(dir, { isBusy: false, forceRefresh: true });
+          }
+          this.broadcastSnapshot();
         }
-        return {
-          ok: result.ok,
-          summary: result.summary,
-          ...(result.error === undefined ? {} : { error: result.error }),
-        };
+        return result;
+      },
+      onWorktreeInspect: (input) => this.worktreeManager.inspectWorktreeDiff(input),
+      onWorktreeMergeBack: async (input) => {
+        const result = await this.worktreeManager.mergeWorktreeBack(input);
+        if (result.ok) {
+          const targetRoot = result.mainRepoRoot ?? input.mainRepoRoot;
+          if (targetRoot !== input.mainRepoRoot) {
+            this.gitTracker?.observeWorkspace(input.mainRepoRoot, {
+              isBusy: false,
+              forceRefresh: true,
+            });
+          }
+          this.refreshAfterCheckpointMutation(targetRoot);
+        }
+        return result;
+      },
+      onWorktreeRemove: async (input) => {
+        const result = await this.worktreeManager.removeWorktree(input);
+        if (result.ok) {
+          const targetRoot = result.mainRepoRoot ?? input.mainRepoRoot;
+          this.gitTracker?.observeWorkspace(targetRoot, { isBusy: false, forceRefresh: true });
+          if (targetRoot !== input.mainRepoRoot) {
+            this.gitTracker?.observeWorkspace(input.mainRepoRoot, {
+              isBusy: false,
+              forceRefresh: true,
+            });
+          }
+          this.broadcastSnapshot();
+        }
+        return result;
       },
     });
     await this.options.ingestion.start((batch) => this.handleBatch(batch));
@@ -1728,6 +1872,7 @@ export class LiveDaemon {
   async stop(): Promise<void> {
     // 挂起的交互请求必须先收口：hook 的阻塞 Promise 绝不能跟着 Daemon 一起悬置。
     this.interactions.clearAll('daemon_stopped');
+    this.notifyCoordinator.dispose();
     this.gitTracker?.stop();
     this.policyTracker?.stop();
     this.silentRiskTracker?.stop();
@@ -2113,6 +2258,7 @@ export class LiveDaemon {
   getWorkspaces(): readonly WorkspaceSummary[] {
     const workspaces = this.buildVisibleWorkspaces(true);
     this.recordWorkspaceTraces(workspaces);
+    this.observeOutboundNotifySignals(workspaces);
     return workspaces;
   }
 
@@ -2145,7 +2291,7 @@ export class LiveDaemon {
         ? {}
         : { historicalTrapByCwd: this.trapTracker.getHistoricalTrapMap() }),
       sessionFootprintBySessionId: this.footprintTracker.getFootprintMap(),
-      pendingSteeringByCwd: this.getEffectivePendingSteeringMap(),
+      ...this.getEffectivePendingSteeringMaps(),
     });
 
     if (this.dismissedCompletedWorkspaces.size === 0) {
@@ -2187,7 +2333,193 @@ export class LiveDaemon {
   }
 
   getNotchPillState(): NotchPillState {
-    return buildNotchPillState(this.getWorkspaces());
+    return this.computeNotchPillState(this.getWorkspaces());
+  }
+
+  private computeNotchPillState(workspaces: readonly WorkspaceSummary[]): NotchPillState {
+    const scoped = this.focusFilter.focusMineOnly
+      ? workspaces.filter((ws) => this.isWorkspaceFocused(ws))
+      : workspaces;
+    return buildNotchPillState(scoped);
+  }
+
+  private resolveFocusFilterPath(): string | undefined {
+    const explicitHome = nonEmpty(this.options.homeDir);
+    const hasIsolatedHome =
+      explicitHome !== undefined || nonEmpty(process.env['VIGIL_HOME']) !== undefined;
+    const isTestEnv = process.env['VITEST'] === 'true' || process.env['NODE_ENV'] === 'test';
+    if (!hasIsolatedHome && isTestEnv) {
+      return undefined;
+    }
+    return join(explicitHome ?? homedir(), '.agentpulse', 'focus-filter.json');
+  }
+
+  private loadFocusFilterSync(): FocusFilterConfig {
+    const filePath = this.resolveFocusFilterPath();
+    if (filePath === undefined || !existsSync(filePath)) {
+      return DEFAULT_FOCUS_FILTER;
+    }
+    try {
+      const raw = readFileSync(filePath, 'utf8');
+      const parsed = JSON.parse(raw) as unknown;
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+        return DEFAULT_FOCUS_FILTER;
+      }
+      const rec = parsed as Record<string, unknown>;
+      return {
+        focusMineOnly: rec['focusMineOnly'] === true,
+        claimedKeys: sanitizeFocusStringList(rec['claimedKeys']),
+        identityAliases: sanitizeFocusStringList(rec['identityAliases']),
+      };
+    } catch {
+      return DEFAULT_FOCUS_FILTER;
+    }
+  }
+
+  private saveFocusFilterSync(config: FocusFilterConfig): void {
+    const filePath = this.resolveFocusFilterPath();
+    if (filePath === undefined) {
+      return;
+    }
+    const dir = dirname(filePath);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
+    const payload = `${JSON.stringify(config, null, 2)}\n`;
+    try {
+      writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
+      try {
+        chmodSync(tmpPath, 0o600);
+      } catch {
+        /* 平台不支持时忽略 */
+      }
+      renameSync(tmpPath, filePath);
+      try {
+        chmodSync(filePath, 0o600);
+      } catch {
+        /* 平台不支持时忽略 */
+      }
+    } catch (error) {
+      try {
+        rmSync(tmpPath, { force: true });
+      } catch {
+        /* 清理临时文件失败可忽略 */
+      }
+      this.log(`保存 focus-filter.json 失败：${errorMessage(error)}`);
+    }
+  }
+
+  private updateFocusFilter(update: {
+    readonly focusMineOnly: boolean;
+    readonly claimedKeys?: readonly string[];
+    readonly identityAliases?: readonly string[];
+  }): void {
+    const nextClaimedKeys =
+      update.claimedKeys !== undefined
+        ? sanitizeFocusStringList(update.claimedKeys)
+        : this.focusFilter.claimedKeys;
+    const nextIdentityAliases =
+      update.identityAliases !== undefined
+        ? sanitizeFocusStringList(update.identityAliases)
+        : this.focusFilter.identityAliases;
+    const aliasesChanged =
+      nextIdentityAliases.join('\0').toLowerCase() !==
+      this.focusFilter.identityAliases.join('\0').toLowerCase();
+    const nextConfig: FocusFilterConfig = {
+      focusMineOnly: update.focusMineOnly,
+      claimedKeys: nextClaimedKeys,
+      identityAliases: nextIdentityAliases,
+    };
+    this.focusFilter = nextConfig;
+    this.saveFocusFilterSync(nextConfig);
+    if (aliasesChanged) {
+      for (const record of this.records.values()) {
+        if (
+          parseMulticaWorkdirPath(record.cwd) !== undefined ||
+          record.multicaIssue !== undefined
+        ) {
+          record.multicaResolvedAt = undefined;
+          this.observeMulticaForRecord(record);
+        }
+      }
+    }
+    this.broadcastSnapshot();
+  }
+
+  private isWorkspaceFocused(workspace: WorkspaceSummary): boolean {
+    if (!this.focusFilter.focusMineOnly) {
+      return true;
+    }
+    if (workspace.ownership === 'mine') {
+      return true;
+    }
+    if (this.focusFilter.claimedKeys.length > 0) {
+      const claimedSet = new Set(
+        this.focusFilter.claimedKeys.map((key) => key.trim().toLowerCase()),
+      );
+      const keyCandidates = [
+        workspace.id,
+        workspace.multicaRequirement?.rootIssueId,
+        workspace.multicaRequirement?.issueId,
+        workspace.multicaRequirement?.identifier,
+        workspace.multicaRequirement?.rootIdentifier,
+      ];
+      for (const candidate of keyCandidates) {
+        const clean = nonEmpty(candidate);
+        if (clean !== undefined && claimedSet.has(clean.toLowerCase())) {
+          return true;
+        }
+      }
+    }
+    if (this.focusFilter.identityAliases.length > 0) {
+      const aliasSet = new Set(
+        this.focusFilter.identityAliases.map((alias) =>
+          alias.trim().replace(/^@+/u, '').toLowerCase(),
+        ),
+      );
+      const nameCandidates = [
+        workspace.ownerName,
+        workspace.multicaRequirement?.ownerName,
+        workspace.multicaRequirement?.assignee,
+        workspace.projectName,
+      ];
+      for (const candidate of nameCandidates) {
+        const clean = nonEmpty(candidate);
+        if (clean !== undefined && aliasSet.has(clean.replace(/^@+/u, '').toLowerCase())) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private isSessionFocused(
+    record: SessionRecord,
+    workspaces?: readonly WorkspaceSummary[],
+  ): boolean {
+    if (!this.focusFilter.focusMineOnly) {
+      return true;
+    }
+    const list = workspaces ?? this.buildVisibleWorkspaces(false);
+    const matched = list.find(
+      (ws) =>
+        ws.primarySessionId === record.sessionId ||
+        record.aliases.has(ws.primarySessionId) ||
+        ws.waves.some(
+          (wave) =>
+            wave.primarySessionId === record.sessionId ||
+            record.aliases.has(wave.primarySessionId) ||
+            wave.workers.some(
+              (worker) =>
+                worker.sessionId === record.sessionId || record.aliases.has(worker.sessionId),
+            ),
+        ),
+    );
+    if (matched !== undefined) {
+      return this.isWorkspaceFocused(matched);
+    }
+    const isMultica =
+      parseMulticaWorkdirPath(record.cwd) !== undefined || record.multicaIssue !== undefined;
+    return !isMultica;
   }
 
   // --- interaction bus: hook ⇄ daemon ⇄ notch ------------------------------
@@ -2514,13 +2846,17 @@ export class LiveDaemon {
       typeof lastEventTs === 'number' &&
       Number.isFinite(lastEventTs) &&
       lastEventTs > 0;
+    const isStaleReplayReset =
+      isReplayReset && now - lastEventTs > IDLE_INACTIVE_AFTER_MS;
     if (isReplayReset) {
       // Initial replay of an existing JSONL file: preserve its real last activity time
       // so hours-old settled sessions do not pretend to be freshly active.
       record.lastActivityAt = lastEventTs;
       const settled =
         projection.lifecycleState === 'idle' || projection.lifecycleState === 'aborted';
-      record.isActive = !(settled && now - lastEventTs > IDLE_INACTIVE_AFTER_MS);
+      record.isActive = isStaleReplayReset
+        ? false
+        : !(settled && now - lastEventTs > IDLE_INACTIVE_AFTER_MS);
     } else {
       record.lastActivityAt = Math.max(now, record.lastActivityAt);
       record.isActive = true;
@@ -2566,7 +2902,7 @@ export class LiveDaemon {
           record.activeToolFromFacts = false;
           record.pendingToolCalls.clear();
           record.waitingPrompt = undefined;
-        } else {
+        } else if (!isStaleReplayReset) {
           record.isActive = true;
           if (lifecycle.state !== 'waiting_user') {
             record.waitingPrompt = undefined;
@@ -2574,9 +2910,20 @@ export class LiveDaemon {
         }
       }
     }
+    if (isStaleReplayReset) {
+      record.isActive = false;
+      const settledAfterReplay =
+        record.liveState === 'idle' || record.liveState === 'aborted';
+      if (!settledAfterReplay) {
+        record.liveState = 'aborted';
+      }
+      this.retireOrphanExecutionState(record);
+    }
     // 跟踪未收尾的 action_started：活跃工具保留**真实的 startedAt**，
     // 绝不因为后续批次到来就把「已耗时」重置为 now()。
-    trackPendingToolCalls(record.pendingToolCalls, batch.events);
+    if (!isStaleReplayReset) {
+      trackPendingToolCalls(record.pendingToolCalls, batch.events);
+    }
     deriveActiveToolFromFacts(record, isReplayReset ? lastEventTs : now);
     if (batch.events.length > 0) {
       record.stalledDiagnosis = undefined;
@@ -2811,6 +3158,442 @@ export class LiveDaemon {
     this.log(`Vigil 无窗防乱推护栏已${enabled ? '开启' : '关闭'}（已落盘 guard-config.json）`);
   }
 
+  private applyHeadlessSteeringDirective(req: {
+    readonly cwd: string;
+    readonly sessionId?: string;
+    readonly mode: 'soft_inject' | 'hard_brake';
+    readonly message: string;
+  }): void {
+    const steeringDir = this.resolveSteeringDir();
+    const normSid = normalizeSessionId(req.sessionId);
+    const summary = enqueueHeadlessSteeringSync({
+      cwd: req.cwd,
+      ...(normSid === undefined ? {} : { sessionId: normSid }),
+      mode: req.mode,
+      message: req.message,
+      nowMs: this.now(),
+      steeringDir,
+    });
+    const cwdKey = normalizeCwdKey(req.cwd) || req.cwd;
+    if (normSid !== undefined) {
+      this.pendingSteeringBySessionId.set(normSid, summary);
+      this.pendingSteeringCwdBySessionId.set(normSid, cwdKey);
+    } else {
+      this.pendingSteeringByCwd.set(cwdKey, summary);
+    }
+    const sidRecord = normSid !== undefined ? this.records.get(normSid) : undefined;
+    const best = sidRecord ?? (cwdKey.length > 0 ? this.findBestRecordForCwd(cwdKey) : undefined);
+    const isHeadless =
+      isHeadlessOrchestratedWorkdir(req.cwd) || best?.multicaIssue !== undefined;
+    recordLiveCorrectionBestEffort(
+      {
+        kind: 'manual_interrupt',
+        agent: best?.agentType ?? (isHeadless ? 'headless' : 'interactive'),
+        cwd: req.cwd,
+        projectName: projectNameOf(req.cwd),
+        title: isHeadless
+          ? req.mode === 'hard_brake'
+            ? '无窗紧急叫停'
+            : '无窗实时纠偏'
+          : req.mode === 'hard_brake'
+            ? '紧急叫停'
+            : '实时纠偏',
+        reason: req.message,
+        ...(normSid !== undefined
+          ? { sessionId: normSid }
+          : best?.sessionId !== undefined
+            ? { sessionId: best.sessionId }
+            : {}),
+      },
+      this.resolveSmartFlowTraceDbPath(),
+    );
+    this.scheduleAsyncAssetCandidatesRefresh();
+    this.broadcastSnapshot();
+  }
+
+  private findMostRecentActiveSession(): SessionRecord | undefined {
+    const workspaces = this.focusFilter.focusMineOnly
+      ? this.buildVisibleWorkspaces(false)
+      : undefined;
+    let bestBusy: SessionRecord | undefined;
+    let bestActive: SessionRecord | undefined;
+    for (const record of this.records.values()) {
+      if (!record.isActive || record.draining || record.cwd.trim().length === 0) {
+        continue;
+      }
+      if (this.focusFilter.focusMineOnly && !this.isSessionFocused(record, workspaces)) {
+        continue;
+      }
+      if (isBusyState(record.liveState)) {
+        if (bestBusy === undefined || record.lastActivityAt > bestBusy.lastActivityAt) {
+          bestBusy = record;
+        }
+      } else if (bestActive === undefined || record.lastActivityAt > bestActive.lastActivityAt) {
+        bestActive = record;
+      }
+    }
+    return bestBusy ?? bestActive;
+  }
+
+  private async handleOrchestratorPostComment(req: {
+    readonly requestId: string;
+    readonly provider: string;
+    readonly issueId: string;
+    readonly cwd?: string;
+    readonly content: string;
+  }): Promise<HeadlessControlActionResult> {
+    const bridge =
+      this.orchestratorBridges.find(
+        (candidate) =>
+          candidate.provider === req.provider &&
+          candidate.canHandle({
+            ...(req.cwd === undefined ? {} : { cwd: req.cwd }),
+            issueId: req.issueId,
+          }),
+      ) ?? this.orchestratorBridges.find((candidate) => candidate.provider === req.provider);
+    if (bridge === undefined) {
+      return {
+        ok: false,
+        summary: `未找到编排器适配器：${req.provider}`,
+        error: 'UNSUPPORTED_PROVIDER',
+      };
+    }
+    const result = await bridge.postFollowUpComment({
+      provider: req.provider,
+      issueId: req.issueId,
+      content: req.content,
+      ...(req.cwd === undefined ? {} : { cwd: req.cwd }),
+    });
+    if (result.ok) {
+      const cwdKey = req.cwd !== undefined ? normalizeCwdKey(req.cwd) : '';
+      const best = cwdKey.length > 0 ? this.findBestRecordForCwd(cwdKey) : undefined;
+      recordLiveCorrectionBestEffort(
+        {
+          kind: 'copy_steering',
+          agent: best?.agentType ?? req.provider,
+          ...(req.cwd === undefined ? {} : { cwd: req.cwd, projectName: projectNameOf(req.cwd) }),
+          title: '无窗编排平台追评纠偏',
+          detail: req.issueId,
+          reason: req.content,
+          ...(best?.sessionId === undefined ? {} : { sessionId: best.sessionId }),
+        },
+        this.resolveSmartFlowTraceDbPath(),
+      );
+      this.scheduleAsyncAssetCandidatesRefresh();
+    }
+    return {
+      ok: result.ok,
+      summary: result.summary,
+      ...(result.error === undefined ? {} : { error: result.error }),
+    };
+  }
+
+  private resolveWaveCwd(ws: WorkspaceSummary, wave: WorkWave): string | undefined {
+    const waveRecord = this.findRecord(wave.primarySessionId);
+    return nonEmpty(waveRecord?.cwd) ?? nonEmpty(ws.cwd);
+  }
+
+  private resolveMulticaCommentTargetByIdentifier(
+    identifier: string,
+    workspaces: readonly WorkspaceSummary[],
+  ): { readonly issueId: string; readonly displayIdentifier: string; readonly cwd?: string } | undefined {
+    const targetLower = identifier.trim().toLowerCase();
+    const targetUpper = identifier.trim().toUpperCase();
+    const ordered = [
+      ...workspaces.filter((ws) => this.isWorkspaceFocused(ws)),
+      ...workspaces.filter((ws) => !this.isWorkspaceFocused(ws)),
+    ];
+
+    for (const ws of ordered) {
+      for (const wave of ws.waves) {
+        const waveIssue = wave.multicaIssue;
+        if (waveIssue?.identifier?.trim().toLowerCase() === targetLower) {
+          const cwd = this.resolveWaveCwd(ws, wave);
+          return {
+            issueId: nonEmpty(waveIssue.issueId) ?? targetUpper,
+            displayIdentifier: nonEmpty(waveIssue.identifier) ?? targetUpper,
+            ...(cwd === undefined ? {} : { cwd }),
+          };
+        }
+      }
+      const req = ws.multicaRequirement;
+      if (req?.identifier?.trim().toLowerCase() === targetLower) {
+        const cwd = nonEmpty(ws.cwd);
+        return {
+          issueId: nonEmpty(req.issueId) ?? targetUpper,
+          displayIdentifier: nonEmpty(req.identifier) ?? targetUpper,
+          ...(cwd === undefined ? {} : { cwd }),
+        };
+      }
+      if (req?.rootIdentifier?.trim().toLowerCase() === targetLower) {
+        const cwd = nonEmpty(ws.cwd);
+        return {
+          issueId: nonEmpty(req.rootIssueId) ?? nonEmpty(req.issueId) ?? targetUpper,
+          displayIdentifier: nonEmpty(req.rootIdentifier) ?? targetUpper,
+          ...(cwd === undefined ? {} : { cwd }),
+        };
+      }
+      for (const wave of ws.waves) {
+        const waveIssue = wave.multicaIssue;
+        if (waveIssue?.rootIdentifier?.trim().toLowerCase() === targetLower) {
+          const cwd = this.resolveWaveCwd(ws, wave);
+          return {
+            issueId: nonEmpty(waveIssue.rootIssueId) ?? nonEmpty(waveIssue.issueId) ?? targetUpper,
+            displayIdentifier: nonEmpty(waveIssue.rootIdentifier) ?? targetUpper,
+            ...(cwd === undefined ? {} : { cwd }),
+          };
+        }
+      }
+      const treeMatch = req?.issueTree?.find(
+        (node) => node.identifier.trim().toLowerCase() === targetLower,
+      );
+      if (treeMatch !== undefined) {
+        const cwd = nonEmpty(ws.cwd);
+        return {
+          issueId: nonEmpty(treeMatch.id) ?? targetUpper,
+          displayIdentifier: nonEmpty(treeMatch.identifier) ?? targetUpper,
+          ...(cwd === undefined ? {} : { cwd }),
+        };
+      }
+    }
+    return undefined;
+  }
+
+  private resolveLatestFocusedMulticaTarget(
+    workspaces: readonly WorkspaceSummary[],
+  ): { readonly issueId: string; readonly displayIdentifier: string; readonly cwd?: string } | undefined {
+    for (const ws of workspaces) {
+      if (!this.isWorkspaceFocused(ws)) {
+        continue;
+      }
+      const waveWithIssue = ws.waves.find((wave) => wave.multicaIssue !== undefined);
+      const issue = waveWithIssue?.multicaIssue ?? ws.multicaRequirement;
+      if (issue === undefined) {
+        continue;
+      }
+      const issueId =
+        nonEmpty(issue.issueId) ??
+        nonEmpty(issue.identifier) ??
+        nonEmpty(issue.rootIssueId) ??
+        nonEmpty(issue.rootIdentifier);
+      if (issueId === undefined) {
+        continue;
+      }
+      const displayIdentifier =
+        nonEmpty(issue.identifier) ?? nonEmpty(issue.rootIdentifier) ?? issueId;
+      const cwd =
+        waveWithIssue !== undefined ? this.resolveWaveCwd(ws, waveWithIssue) : nonEmpty(ws.cwd);
+      return {
+        issueId,
+        displayIdentifier,
+        ...(cwd === undefined ? {} : { cwd }),
+      };
+    }
+    return undefined;
+  }
+
+  private handleDingtalkCardDecision(event: DingtalkCardDecisionEvent): DingtalkCardDecisionAck {
+    if (event.isTestCard === true) {
+      return {
+        applied: true,
+        message: `测试按钮回调成功：已收到 ${event.action}`,
+      };
+    }
+
+    const pending = this.interactions
+      .getPendingInteractions()
+      .find((item) => item.requestId === event.requestId);
+    if (pending === undefined) {
+      return {
+        applied: false,
+        message: '该审批已在桌面端处理，无需重复操作',
+      };
+    }
+
+    if (event.action === 'hard_brake') {
+      const targetCwd = nonEmpty(pending.cwd) ?? nonEmpty(event.cwd);
+      if (targetCwd !== undefined) {
+        this.applyHeadlessSteeringDirective({
+          cwd: targetCwd,
+          sessionId: pending.sessionId || event.sessionId,
+          mode: 'hard_brake',
+          message: event.reason,
+        });
+      }
+      this.interactions.handleResponse({
+        requestId: event.requestId,
+        action: 'deny',
+        reason: event.reason,
+      });
+      return {
+        applied: true,
+        message: '已下发紧急刹车指令并拒绝当前操作',
+      };
+    }
+
+    this.interactions.handleResponse({
+      requestId: event.requestId,
+      action: event.action,
+      reason: event.reason,
+    });
+    return {
+      applied: true,
+      message: event.action === 'allow' ? '已远程允许本次执行' : '已远程拒绝本次操作',
+    };
+  }
+
+  private async handleDingtalkInboundMessage(event: DingtalkInboundMessageEvent): Promise<void> {
+    const text = event.text.trim();
+    const lower = text.toLowerCase();
+    const targetUserIds = this.notifyCoordinator.getConfig().dingtalkStream?.targetUserIds ?? [];
+    const isBindOrTest =
+      lower === '绑定' ||
+      lower === 'bind' ||
+      lower === '测试' ||
+      lower === 'test' ||
+      (event.conversationType === '1' && targetUserIds.length === 0);
+
+    if (isBindOrTest) {
+      const staffId = nonEmpty(event.senderStaffId);
+      if (staffId !== undefined) {
+        this.notifyCoordinator.bindDingtalkUser(staffId);
+      }
+      const webhook = nonEmpty(event.sessionWebhook);
+      if (webhook !== undefined) {
+        const nickSuffix =
+          nonEmpty(event.senderNick) !== undefined ? `（${event.senderNick!.trim()}）` : '';
+        await this.notifyCoordinator.replyDingtalkMessage(
+          webhook,
+          `已绑定钉钉账号${nickSuffix}，正在推送互动测试卡片，请点击按钮验收审批回调。`,
+        );
+      }
+      const testRes = await this.notifyCoordinator.sendTestNotification('dingtalk_stream');
+      if (!testRes.ok) {
+        this.log(`钉钉互动测试卡片发送失败：${testRes.summary}`);
+        if (webhook !== undefined) {
+          await this.notifyCoordinator.replyDingtalkMessage(
+            webhook,
+            `互动测试卡片发送失败：${testRes.summary}`,
+          );
+        }
+      }
+      return;
+    }
+
+    if (text.length === 0) {
+      return;
+    }
+
+    const webhook = nonEmpty(event.sessionWebhook);
+    const workspaces = this.buildVisibleWorkspaces(false);
+
+    const explicitMatch = DINGTALK_EXPLICIT_ISSUE_COMMENT_RE.exec(text);
+    if (explicitMatch !== null) {
+      const identifier = explicitMatch[1]!.trim();
+      const content = explicitMatch[2]!.trim();
+      const target = this.resolveMulticaCommentTargetByIdentifier(identifier, workspaces);
+      if (target === undefined) {
+        if (webhook !== undefined) {
+          await this.notifyCoordinator.replyDingtalkMessage(
+            webhook,
+            `未在当前工作区中找到 Multica Issue（${identifier.toUpperCase()}），评论未发送。`,
+          );
+        }
+        return;
+      }
+      const result = await this.handleOrchestratorPostComment({
+        requestId: `dt-comment-${this.now()}`,
+        provider: 'multica',
+        issueId: target.issueId,
+        ...(target.cwd === undefined ? {} : { cwd: target.cwd }),
+        content,
+      });
+      if (webhook !== undefined) {
+        await this.notifyCoordinator.replyDingtalkMessage(
+          webhook,
+          result.ok
+            ? `已将评论回写到 Multica（${target.displayIdentifier}），正在唤醒返工。`
+            : `回写 Multica（${target.displayIdentifier}）评论失败：${result.error ?? result.summary}`,
+        );
+      }
+      return;
+    }
+
+    const quickMatch = DINGTALK_QUICK_COMMENT_RE.exec(text);
+    if (quickMatch !== null) {
+      const content = quickMatch[1]!.trim();
+      const target = this.resolveLatestFocusedMulticaTarget(workspaces);
+      if (target === undefined) {
+        if (webhook !== undefined) {
+          await this.notifyCoordinator.replyDingtalkMessage(
+            webhook,
+            '当前没有可回写评论的 Multica 任务。',
+          );
+        }
+        return;
+      }
+      const result = await this.handleOrchestratorPostComment({
+        requestId: `dt-comment-${this.now()}`,
+        provider: 'multica',
+        issueId: target.issueId,
+        ...(target.cwd === undefined ? {} : { cwd: target.cwd }),
+        content,
+      });
+      if (webhook !== undefined) {
+        await this.notifyCoordinator.replyDingtalkMessage(
+          webhook,
+          result.ok
+            ? `已将评论回写到 Multica（${target.displayIdentifier}），正在唤醒返工。`
+            : `回写 Multica（${target.displayIdentifier}）评论失败：${result.error ?? result.summary}`,
+        );
+      }
+      return;
+    }
+
+    const active = this.findMostRecentActiveSession();
+    if (active === undefined) {
+      if (webhook !== undefined) {
+        const latestMultica = this.resolveLatestFocusedMulticaTarget(workspaces);
+        const replyText =
+          latestMultica !== undefined
+            ? `当前没有运行中的本机会话。如需回写评论唤醒 Multica（如 ${latestMultica.displayIdentifier}），请回复「回评 你的说明」或「${latestMultica.displayIdentifier} 你的说明」。`
+            : '当前没有活跃的运行中 Agent 会话，指令未下发。';
+        await this.notifyCoordinator.replyDingtalkMessage(webhook, replyText);
+      }
+      return;
+    }
+
+    const isStop = lower === '急停' || lower === '停' || lower === 'stop';
+    if (isStop) {
+      this.applyHeadlessSteeringDirective({
+        cwd: active.cwd,
+        sessionId: active.sessionId,
+        mode: 'hard_brake',
+        message: '钉钉指令触发紧急刹车，立即停止当前操作',
+      });
+      if (webhook !== undefined) {
+        await this.notifyCoordinator.replyDingtalkMessage(
+          webhook,
+          `已向「${active.projectName}」（${active.agentType}）下发紧急刹车（hard_brake），将在下次工具调用拦截生效。`,
+        );
+      }
+      return;
+    }
+
+    this.applyHeadlessSteeringDirective({
+      cwd: active.cwd,
+      sessionId: active.sessionId,
+      mode: 'soft_inject',
+      message: text,
+    });
+    if (webhook !== undefined) {
+      await this.notifyCoordinator.replyDingtalkMessage(
+        webhook,
+        `已向「${active.projectName}」（${active.agentType}）下发实时纠偏（soft_inject），将在下次工具调用注入模型。`,
+      );
+    }
+  }
+
   private resolveSteeringDir(): string {
     if (this.options.steeringDir !== undefined) {
       return this.options.steeringDir;
@@ -2821,9 +3604,15 @@ export class LiveDaemon {
     return defaultSteeringDir();
   }
 
-  private getEffectivePendingSteeringMap(): ReadonlyMap<string, PendingHeadlessSteeringSummary> {
-    if (this.pendingSteeringByCwd.size === 0) {
-      return this.pendingSteeringByCwd;
+  private getEffectivePendingSteeringMaps(): {
+    readonly pendingSteeringByCwd: ReadonlyMap<string, PendingHeadlessSteeringSummary>;
+    readonly pendingSteeringBySessionId: ReadonlyMap<string, PendingHeadlessSteeringSummary>;
+  } {
+    if (this.pendingSteeringByCwd.size === 0 && this.pendingSteeringBySessionId.size === 0) {
+      return {
+        pendingSteeringByCwd: this.pendingSteeringByCwd,
+        pendingSteeringBySessionId: this.pendingSteeringBySessionId,
+      };
     }
     const steeringDir = this.resolveSteeringDir();
     const nowMs = this.now();
@@ -2835,7 +3624,29 @@ export class LiveDaemon {
         this.pendingSteeringByCwd.set(cwdKey, latest);
       }
     }
-    return this.pendingSteeringByCwd;
+    for (const [sid] of this.pendingSteeringBySessionId) {
+      const cwdKey = this.pendingSteeringCwdBySessionId.get(sid);
+      if (cwdKey === undefined) {
+        this.pendingSteeringBySessionId.delete(sid);
+        continue;
+      }
+      const latest = peekHeadlessSteeringSync(cwdKey, {
+        nowMs,
+        steeringDir,
+        sessionId: sid,
+        fallbackToCwdWildcard: false,
+      });
+      if (latest === undefined) {
+        this.pendingSteeringBySessionId.delete(sid);
+        this.pendingSteeringCwdBySessionId.delete(sid);
+      } else {
+        this.pendingSteeringBySessionId.set(sid, latest);
+      }
+    }
+    return {
+      pendingSteeringByCwd: this.pendingSteeringByCwd,
+      pendingSteeringBySessionId: this.pendingSteeringBySessionId,
+    };
   }
 
   isRuntimeGuardrailHintsEnabled(): boolean {
@@ -3411,13 +4222,29 @@ export class LiveDaemon {
 
       // 3) Mark long-settled idle/aborted or long-inactive stalled sessions as inactive so the header count stays truthful.
       if (
-        record.isActive &&
-        (record.liveState === 'idle' ||
-          record.liveState === 'aborted' ||
+        ((record.isActive &&
+          (record.liveState === 'idle' ||
+            record.liveState === 'aborted' ||
+            record.liveState === 'stalled')) ||
           record.liveState === 'stalled') &&
         now - record.lastActivityAt > IDLE_INACTIVE_AFTER_MS
       ) {
+        const wasStalled = record.liveState === 'stalled';
         record.isActive = false;
+        if (wasStalled) {
+          record.liveState = 'aborted';
+          this.retireOrphanExecutionState(record);
+          this.log(
+            `${record.projectName} 停滞会话超过 ${Math.round(IDLE_INACTIVE_AFTER_MS / 60_000)}m 无新活动，自动收口为 aborted`,
+          );
+          this.trace('stalled_retired', {
+            sessionId: record.sessionId,
+            project: record.projectName,
+            agentType: record.agentType,
+            elapsedMs: now - record.lastActivityAt,
+            reason: 'inactive_aborted',
+          });
+        }
         this.broadcastUpdate(record);
         continue;
       }
@@ -3493,6 +4320,10 @@ export class LiveDaemon {
         effectiveTimeoutMs,
         reason: 'generic_timeout',
       });
+      this.notifySessionStalled(
+        record,
+        `${record.projectName} 已 ${Math.round((now - record.lastActivityAt) / 1000)}s 无响应`,
+      );
       this.broadcastUpdate(record);
     }
   }
@@ -3596,6 +4427,27 @@ export class LiveDaemon {
         this.enterCommandWaitingUser(record, callKey);
         return;
       }
+      if (probe?.verdict === 'not_found' && silenceMs > IDLE_INACTIVE_AFTER_MS) {
+        const wasBusy = isBusyState(record.liveState);
+        record.liveState = 'aborted';
+        record.isActive = false;
+        this.retireOrphanExecutionState(record);
+        this.log(
+          `${record.projectName} 命令进程已消失且静默超过 ${Math.round(IDLE_INACTIVE_AFTER_MS / 60_000)}m，自动收口为 aborted`,
+        );
+        this.trace('stalled_retired', {
+          sessionId: record.sessionId,
+          project: record.projectName,
+          agentType: record.agentType,
+          commandKey: slo.commandKey,
+          elapsedMs,
+          silenceMs,
+          reason: 'probe_not_found_inactive_aborted',
+        });
+        this.broadcastUpdate(record);
+        this.notifySessionSettled(wasBusy, record);
+        return;
+      }
     }
 
     record.stalledDiagnosis = buildStalledCommandDiagnosis({
@@ -3624,7 +4476,20 @@ export class LiveDaemon {
         : { probeDetail: record.stalledDiagnosis.probeDetail }),
       diagnosisHeadline: record.stalledDiagnosis.diagnosisHeadline,
     });
+    this.notifySessionStalled(record, record.stalledDiagnosis.diagnosisHeadline);
     this.broadcastUpdate(record);
+  }
+
+  private retireOrphanExecutionState(record: SessionRecord): void {
+    record.activeTool = undefined;
+    record.activeToolObservedAt = undefined;
+    record.activeToolFromFacts = false;
+    record.pendingToolCalls.clear();
+    record.stalledDiagnosis = undefined;
+    record.waitingPrompt = undefined;
+    record.nativeConfirmProbeCallId = undefined;
+    clearStaleProbeState(record);
+    this.clearApprovalTimer(record.key);
   }
 
   private currentProbeSeq(recordKey: string): number {
@@ -4282,7 +5147,7 @@ export class LiveDaemon {
       new Set([...this.records.values()].map((entry) => entry.sessionId)),
     );
     const workspaces = this.getWorkspaces();
-    const notch = buildNotchPillState(workspaces);
+    const notch = this.computeNotchPillState(workspaces);
     this.options.ipc.broadcast({
       type: 'session_removed',
       sessionId: record.sessionId,
@@ -4802,12 +5667,15 @@ export class LiveDaemon {
     record.multicaResolveInFlight = true;
     const workspaceId = nonEmpty(record.multicaIssue?.workspaceId) ?? pathInfo?.workspaceId;
     const taskShortId = nonEmpty(record.multicaIssue?.taskShortId) ?? pathInfo?.taskShortId;
+    const identityAliases =
+      this.focusFilter.identityAliases.length > 0 ? this.focusFilter.identityAliases : undefined;
     void resolver
       .resolveIssueContext({
         cwd: record.cwd,
         ...(workspaceId === undefined ? {} : { workspaceId }),
         ...(taskShortId === undefined ? {} : { taskShortId }),
         ...(currentIssueId === undefined ? {} : { issueId: currentIssueId }),
+        ...(identityAliases === undefined ? {} : { identityAliases }),
       })
       .then((resolved) => {
         record.multicaResolveInFlight = false;
@@ -4846,7 +5714,7 @@ export class LiveDaemon {
       type: 'snapshot',
       sessions: this.getSnapshots().map((snapshot) => this.compactSnapshotForWire(snapshot)),
       workspaces,
-      notch: buildNotchPillState(workspaces),
+      notch: this.computeNotchPillState(workspaces),
       ...(llmUsage === undefined ? {} : { llmUsage }),
       pendingInteractions,
       ...(this.assetCandidatesCache.length === 0
@@ -4867,7 +5735,7 @@ export class LiveDaemon {
 
   private broadcastUpdate(record: SessionRecord): void {
     const workspaces = this.getWorkspaces();
-    const notch = buildNotchPillState(workspaces);
+    const notch = this.computeNotchPillState(workspaces);
     const llmUsage = this.getUsageSummary();
     this.options.ipc.broadcast({
       type: 'session_update',
@@ -5244,6 +6112,129 @@ export class LiveDaemon {
     for (const wsId of this.activeConflictFingerprints.keys()) {
       if (!activeWorkspaceIds.has(wsId)) {
         this.activeConflictFingerprints.delete(wsId);
+      }
+    }
+  }
+
+  private notifySessionStalled(record: SessionRecord, summary: string): void {
+    if (!this.isSessionFocused(record)) {
+      return;
+    }
+    this.notifiedStalledSessionKeys.add(record.sessionId);
+    const fingerprint = `stalled:${record.sessionId}:${record.activeTool?.callId ?? record.lastActivityAt}`;
+    this.notifyCoordinator.onStalledOrRedAlert({
+      sessionKey: record.key,
+      fingerprint,
+      projectName: record.projectName,
+      agentType: record.agentType,
+      title: `任务疑似卡住 · ${record.projectName}`,
+      summary,
+      ...(record.cwd.trim().length > 0 ? { cwd: record.cwd } : {}),
+      sessionId: record.sessionId,
+    });
+  }
+
+  private observeOutboundNotifySignals(workspaces: readonly WorkspaceSummary[]): void {
+    const nowMs = this.now();
+    const activeAlertFingerprints = new Set<string>();
+
+    for (const record of this.records.values()) {
+      if (record.liveState !== 'stalled') {
+        this.notifiedStalledSessionKeys.delete(record.sessionId);
+      }
+    }
+
+    for (const workspace of workspaces) {
+      if (!this.isWorkspaceFocused(workspace)) {
+        continue;
+      }
+      const conflicts = workspace.fileConflicts ?? [];
+      if (conflicts.length > 0) {
+        const files = conflicts.map((conflict) => conflict.filePath).sort();
+        const fp = `conflict:${workspace.id}:${files.join(',')}`;
+        activeAlertFingerprints.add(fp);
+        if (!this.notifiedAlertFingerprints.has(fp)) {
+          this.markRecorded(this.notifiedAlertFingerprints, fp);
+          this.notifyCoordinator.onStalledOrRedAlert({
+            sessionKey: workspace.primarySessionId,
+            fingerprint: fp,
+            projectName: workspace.projectName,
+            ...(workspace.agentTypes[0] !== undefined
+              ? { agentType: workspace.agentTypes[0] }
+              : {}),
+            title: `跨 Agent 文件冲突 · ${workspace.projectName}`,
+            summary:
+              workspace.activeConflictPrompt ??
+              `并发写入冲突：${files.slice(0, 3).join(', ')}`,
+            workspaceId: workspace.id,
+            cwd: workspace.cwd,
+            sessionId: workspace.primarySessionId,
+          });
+        }
+      }
+
+      for (const wave of workspace.waves) {
+        if (wave.activeGuardrail?.severity === 'red') {
+          const alreadyNotifiedStall =
+            wave.activeGuardrail.code === 'stalled' &&
+            wave.workers.some((worker) => this.notifiedStalledSessionKeys.has(worker.sessionId));
+          if (!alreadyNotifiedStall) {
+            const fp = `guardrail:${workspace.id}:${wave.id}:${wave.activeGuardrail.code}`;
+            activeAlertFingerprints.add(fp);
+            if (!this.notifiedAlertFingerprints.has(fp)) {
+              this.markRecorded(this.notifiedAlertFingerprints, fp);
+              this.notifyCoordinator.onStalledOrRedAlert({
+                sessionKey: wave.primarySessionId,
+                fingerprint: fp,
+                projectName: workspace.projectName,
+                ...(wave.agentTypes[0] !== undefined
+                  ? { agentType: wave.agentTypes[0] }
+                  : {}),
+                title: `高危告警 · ${workspace.projectName}`,
+                summary: wave.activeGuardrail.reason,
+                workspaceId: workspace.id,
+                cwd: workspace.cwd,
+                sessionId: wave.primarySessionId,
+              });
+            }
+          }
+        }
+
+        if (
+          !wave.isRunning &&
+          wave.endedAt !== undefined &&
+          nowMs - wave.endedAt <= 120_000 &&
+          !this.notifiedSettledWaveIds.has(wave.id)
+        ) {
+          this.markRecorded(this.notifiedSettledWaveIds, wave.id);
+          const durationSec = Math.max(0, Math.round((wave.endedAt - wave.startedAt) / 1000));
+          const failed =
+            wave.health === 'alert' ||
+            wave.deliveryReceipt?.verdict === 'failing_exit' ||
+            wave.stopAttribution?.blame === 'llm' ||
+            wave.verifyFailCount > 0;
+          this.notifyCoordinator.onWaveSettled({
+            sessionKey: wave.primarySessionId,
+            waveId: wave.id,
+            projectName: workspace.projectName,
+            ...(wave.agentTypes[0] !== undefined ? { agentType: wave.agentTypes[0] } : {}),
+            durationSec,
+            failed,
+            title: failed
+              ? `长任务结束（需关注）· ${workspace.projectName}`
+              : `长任务已完成 · ${workspace.projectName}`,
+            summary: wave.title || workspace.headline,
+            workspaceId: workspace.id,
+            cwd: workspace.cwd,
+            sessionId: wave.primarySessionId,
+          });
+        }
+      }
+    }
+
+    for (const fp of [...this.notifiedAlertFingerprints]) {
+      if (!activeAlertFingerprints.has(fp)) {
+        this.notifiedAlertFingerprints.delete(fp);
       }
     }
   }

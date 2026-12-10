@@ -192,6 +192,10 @@ public final class PulseStore {
     public var headlessGitGuardEnabled: Bool
     /// 任务卡片状态栏是否显示会话累计 Token 与估算费用（默认关闭）。
     public var showSessionTokenUsage: Bool
+    /// 「只看我的」聚焦开关：仅展示本机项目、归属自己的 Multica 任务及已认领任务。
+    public var focusMineOnly: Bool
+    /// 用户手动认领的工作区 / Issue 标识集合（在「只看我的」下持续保留可见）。
+    public var claimedWorkspaceKeys: Set<String>
     @ObservationIgnored public var onScreenPlacementChanged: (() -> Void)?
     @ObservationIgnored public var onWindowPreferencesChanged: (() -> Void)?
     /// 展开态内容自适应高度：由 `ExpandedDrawerView` 实测内容自然高度后回调，
@@ -348,6 +352,24 @@ public final class PulseStore {
     public private(set) var checkpointBusyWaveIds: Set<String> = []
     /// Phase 5 (S4): 正在执行无窗实时纠偏或平台评论操作的工作区 cwd 集合。
     public private(set) var headlessControlBusyCwds: Set<String> = []
+    /// Phase 6A: 按 `cwd + sessionId` 隔离的实时纠偏忙态键集合，防止同目录多会话互相锁死按钮。
+    public private(set) var steeringBusyKeys: Set<String> = []
+    /// Phase 6B: Worktree 创建 / 差异检查 / 合回 / 清理忙态路径集合与最近一次回执。
+    public private(set) var worktreeBusyPaths: Set<String> = []
+    public private(set) var lastWorktreeActionResult: WorktreeActionResult?
+    public private(set) var lastCreatedWorktreePath: String?
+    public private(set) var lastCreatedWorktreeBranch: String?
+    public private(set) var lastCreatedWorktreeHandoff: String?
+
+    /// Phase 7A: 离桌值守与远程/本地通知配置、实时在桌状态与测试回执。
+    public private(set) var remoteNotifyConfig: RemoteNotifyConfig = .default
+    public private(set) var currentPresenceState: String = "active"
+    public private(set) var notifyActionBusy: Bool = false
+    public private(set) var notifyFeedbackMessage: String?
+    public private(set) var notifyFeedbackIsError: Bool = false
+    public private(set) var lastNotifyTestResults: [OutboundChannelDispatchResult] = []
+    /// Phase 7B: 已推送至远程值守/审批渠道的交互请求状态（按 requestId 索引）。
+    public private(set) var remoteNotifiedByRequestId: [String: InteractionRemoteNotifiedPayload] = [:]
 
     /// 本地 Daemon 生命周期探测与批量 Hook 安装状态。
     public private(set) var daemonProbe: DaemonInstallationProbe = DaemonInstallationProbe(
@@ -372,16 +394,30 @@ public final class PulseStore {
     @ObservationIgnored private let client: PulseSocketClient
     @ObservationIgnored private let userDefaults: UserDefaults
     @ObservationIgnored private let soundManager: VigilSoundManager
+    @ObservationIgnored private let sceneMonitor: SceneMuteMonitor
+    @ObservationIgnored private let localNotificationManager: LocalNotificationManager
+    @ObservationIgnored public var idleSecondsProvider: () -> Double
+    @ObservationIgnored public var onNotificationActivated: (() -> Void)?
     @ObservationIgnored private let guardConfigURL: URL?
     @ObservationIgnored private(set) var isRunning = false
+    @ObservationIgnored private var presenceTimerTask: Task<Void, Never>?
+    @ObservationIgnored private var activeNotifyRequestId: String?
+    @ObservationIgnored private var activeNotifyRequestIsUpdate: Bool = false
+    @ObservationIgnored private var notifyActionTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var inFlightSourceTimeoutTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var inFlightHarnessPackTimeoutTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var inFlightHookCleanupTimeoutTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var inFlightPlaybookTimeoutTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var assetReviewTimeoutTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var checkpointTimeoutTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var worktreeTimeoutTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var worktreeBusyKeyByRequestId: [String: String] = [:]
+    @ObservationIgnored private var worktreeCreateContextByRequestId: [String: WorktreeCreateContext] = [:]
     @ObservationIgnored private var headlessControlTimeoutTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var headlessControlBusyKeyByRequestId: [String: String] = [:]
+    @ObservationIgnored private var headlessControlCwdByRequestId: [String: String] = [:]
+    @ObservationIgnored private var previousPendingSteeringByWaveKey: [String: PendingSteeringSnapshot] = [:]
+    @ObservationIgnored private var userClearedSteeringUntilByKey: [String: Date] = [:]
     @ObservationIgnored private var managedArtifactsActionTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var managedArtifactsRefreshTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var pendingBatchHookInstallSourceIds: Set<String> = []
@@ -431,6 +467,11 @@ public final class PulseStore {
     @ObservationIgnored private var lastSentFocusSignature: String?
     @ObservationIgnored private var lastSentWorkspaceDisplayConfigSignature: String?
     @ObservationIgnored private var lastSentRuntimeGuardrailConfigSignature: String?
+    @ObservationIgnored private var lastSentFocusFilterSignature: String?
+    @ObservationIgnored private var hasSyncedFocusFilterOnSnapshot = false
+
+    private static let focusMineOnlyDefaultsKey = "vigil.focusMineOnly"
+    private static let claimedWorkspaceKeysDefaultsKey = "vigil.claimedWorkspaceKeys"
 
     var rawSessionsForAxBridge: [LiveSessionSnapshot] { rawSessions }
 
@@ -440,6 +481,18 @@ public final class PulseStore {
         let multicaIssueKey: String?
         let multicaIssueId: String?
         let multicaIssueTitle: String?
+    }
+
+    private struct PendingSteeringSnapshot: Equatable {
+        let isRunning: Bool
+        let summary: PendingHeadlessSteeringSummary
+    }
+
+    private struct WorktreeCreateContext {
+        let projectName: String
+        let sourceCwd: String
+        let goal: String?
+        let conflictingFiles: [String]
     }
 
     @ObservationIgnored private var hasSeededRunningUnits = false
@@ -478,12 +531,19 @@ public final class PulseStore {
         client: PulseSocketClient? = nil,
         userDefaults: UserDefaults = .standard,
         soundManager: VigilSoundManager? = nil,
-        guardConfigURL: URL? = nil
+        guardConfigURL: URL? = nil,
+        sceneMonitor: SceneMuteMonitor? = nil,
+        localNotificationManager: LocalNotificationManager? = nil,
+        idleSecondsProvider: (() -> Double)? = nil
     ) {
         self.socketPath = socketPath
         self.client = client ?? PulseSocketClient(socketPath: socketPath)
         self.userDefaults = userDefaults
-        self.soundManager = soundManager ?? .shared
+        let resolvedSoundManager = soundManager ?? .shared
+        self.soundManager = resolvedSoundManager
+        self.sceneMonitor = sceneMonitor ?? resolvedSoundManager.sceneMonitor
+        self.localNotificationManager = localNotificationManager ?? .shared
+        self.idleSecondsProvider = idleSecondsProvider ?? { SceneMuteMonitor.systemIdleSeconds() }
         self.guardConfigURL = guardConfigURL
         self.screenPlacementMode = Self.readRawEnum(
             from: userDefaults,
@@ -585,7 +645,28 @@ public final class PulseStore {
             forKey: VigilPreferenceKeys.showSessionTokenUsage,
             defaultValue: false
         )
+        self.focusMineOnly = Self.readBool(
+            from: userDefaults,
+            forKey: Self.focusMineOnlyDefaultsKey,
+            defaultValue: false
+        )
+        let savedClaimed = userDefaults.stringArray(forKey: Self.claimedWorkspaceKeysDefaultsKey) ?? []
+        self.claimedWorkspaceKeys = Set(
+            savedClaimed
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        )
         self.axApprovalBridge = AntigravityAXApprovalBridge(store: self)
+        if localNotificationManager != nil {
+            self.localNotificationManager.onNotificationActivated = { [weak self] workspaceId, cwd, sessionId, requestId in
+                self?.handleLocalNotificationActivated(
+                    workspaceId: workspaceId,
+                    cwd: cwd,
+                    sessionId: sessionId,
+                    requestId: requestId
+                )
+            }
+        }
     }
 
     deinit {
@@ -620,6 +701,18 @@ public final class PulseStore {
     public func start() {
         guard !isRunning else { return }
         isRunning = true
+        localNotificationManager.onNotificationActivated = { [weak self] workspaceId, cwd, sessionId, requestId in
+            self?.handleLocalNotificationActivated(
+                workspaceId: workspaceId,
+                cwd: cwd,
+                sessionId: sessionId,
+                requestId: requestId
+            )
+        }
+        localNotificationManager.start()
+        sceneMonitor.onPresenceSignalChanged = { [weak self] _ in
+            self?.pushClientFocusState()
+        }
         if frontmostAppObserver == nil {
             frontmostAppObserver = NSWorkspace.shared.notificationCenter.addObserver(
                 forName: NSWorkspace.didActivateApplicationNotification,
@@ -643,6 +736,7 @@ public final class PulseStore {
                 }
             }
         )
+        startPresenceTimer()
         syncAxApprovalBridgePolling()
         if !Self.isRunningUnderXCTest {
             refreshDaemonLifecycle()
@@ -658,18 +752,26 @@ public final class PulseStore {
             pushClientFocusState(force: true)
             pushWorkspaceDisplayConfig(force: true)
             pushRuntimeGuardrailConfig(force: true)
+            hasSyncedFocusFilterOnSnapshot = false
+            lastSentFocusFilterSignature = nil
+            syncFocusFilterToDaemon()
             refreshLlmConfig()
+            refreshRemoteNotifyConfig()
         } else {
             notchState = nil
             inFlightAssetIds.removeAll()
             clearInFlightAssetReviews()
             clearInFlightSources()
             clearInFlightLlmRequests()
+            clearInFlightNotifyRequests()
             resetCompletionPeekTracking()
             resetRedAlertSoundTracking()
+            resetPendingSteeringTracking()
             lastSentFocusSignature = nil
             lastSentWorkspaceDisplayConfigSignature = nil
             lastSentRuntimeGuardrailConfigSignature = nil
+            lastSentFocusFilterSignature = nil
+            hasSyncedFocusFilterOnSnapshot = false
             clearDaemonPendingInteractionsOnDisconnect()
         }
         syncAxApprovalBridgePolling()
@@ -678,6 +780,8 @@ public final class PulseStore {
     public func stop() {
         guard isRunning else { return }
         isRunning = false
+        presenceTimerTask?.cancel()
+        presenceTimerTask = nil
         if !activeInlineInputIds.isEmpty {
             activeInlineInputIds.removeAll()
         }
@@ -689,6 +793,8 @@ public final class PulseStore {
         lastSentFocusSignature = nil
         lastSentWorkspaceDisplayConfigSignature = nil
         lastSentRuntimeGuardrailConfigSignature = nil
+        lastSentFocusFilterSignature = nil
+        hasSyncedFocusFilterOnSnapshot = false
         client.stop()
         isConnected = false
         notchState = nil
@@ -696,8 +802,11 @@ public final class PulseStore {
         clearInFlightAssetReviews()
         clearInFlightSources()
         clearInFlightLlmRequests()
+        clearInFlightNotifyRequests()
+        clearInFlightWorktreeRequests()
         resetCompletionPeekTracking()
         resetRedAlertSoundTracking()
+        resetPendingSteeringTracking()
         dismissCompletionPeek()
         clearDaemonPendingInteractionsOnDisconnect()
         syncAxApprovalBridgePolling()
@@ -806,7 +915,8 @@ public final class PulseStore {
     /// 收起态 → 展开态瞬间：若当前停留工作区处于闲置无事态，
     /// 按「待确认 > 红色异常 > 正在运行」优先级自动切焦到第一个需要关注的工作区。
     private func autoFocusActiveWorkspaceOnExpandIfNeeded() {
-        guard !workspaces.isEmpty else { return }
+        let visibleWorkspaces = focusMineOnly ? displayWorkspaces : workspaces
+        guard !visibleWorkspaces.isEmpty else { return }
         if let current = selectedWorkspace {
             let currentRunning = current.isBusy && current.waves.contains(where: \.isRunning)
             if currentRunning
@@ -817,9 +927,9 @@ public final class PulseStore {
             }
         }
 
-        let target = workspaces.first { workspaceHasPendingInteraction($0) || $0.hasWaitingUser }
-            ?? workspaces.first { $0.hasVisibleRedAlert }
-            ?? workspaces.first { $0.isBusy && $0.waves.contains(where: \.isRunning) }
+        let target = visibleWorkspaces.first { workspaceHasPendingInteraction($0) || $0.hasWaitingUser }
+            ?? visibleWorkspaces.first { $0.hasVisibleRedAlert }
+            ?? visibleWorkspaces.first { $0.isBusy && $0.waves.contains(where: \.isRunning) }
 
         if let target, target.id != selectedWorkspaceId {
             applyWorkspaceSelection(target)
@@ -1293,11 +1403,11 @@ public final class PulseStore {
         }
 
         let selectedWasRemoved = selectedWorkspaceId.map { currentId in
-            !workspaces.contains(where: { $0.id == currentId })
+            !displayWorkspaces.contains(where: { $0.id == currentId })
         } ?? true
         if selectedWasRemoved {
-            selectedWorkspaceId = workspaces.first?.id
-            if let nextWorkspace = workspaces.first {
+            selectedWorkspaceId = displayWorkspaces.first?.id
+            if let nextWorkspace = displayWorkspaces.first {
                 syncSelectedSession(with: nextWorkspace)
             }
         }
@@ -1371,18 +1481,63 @@ public final class PulseStore {
         guard sessions.contains(where: { $0.sessionId == sessionId }) else { return }
         selectedSessionId = sessionId
         // 点击会话时让工作区 Tab 跟着走，避免「Tab 指着 A、内容却是 B」。
-        if let owner = workspaces.first(where: { workspaceContains($0, sessionId: sessionId) }) {
+        if let owner = workspaces.first(where: { workspaceContains($0, sessionId: sessionId) }),
+           (!focusMineOnly || isWorkspaceFocused(owner)) {
             selectedWorkspaceId = owner.id
         }
     }
 
-    /// 顶栏展示的项目工作区列表（与 DrawerHeaderView 同源去重：同名项目只留一个 Tab，Multica 需求按 id 独立保留）。
-    public var displayWorkspaces: [WorkspaceSummary] {
+    // MARK: - 「只看我的」聚焦过滤与手动认领
+
+    /// 提取某个工作区可用于持久化认领匹配的唯一标识列表（去重、去空白、保持顺序）。
+    public static func claimKeys(for workspace: WorkspaceSummary) -> [String] {
+        let candidates: [String?] = [
+            workspace.id,
+            workspace.multicaRequirement?.rootIssueId,
+            workspace.multicaRequirement?.issueId,
+            workspace.multicaRequirement?.rootIdentifier,
+            workspace.multicaRequirement?.identifier,
+        ]
+        var seen = Set<String>()
+        var result: [String] = []
+        for raw in candidates {
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty else {
+                continue
+            }
+            if seen.insert(trimmed).inserted {
+                result.append(trimmed)
+            }
+        }
+        return result
+    }
+
+    /// 该工作区是否已被用户手动认领。
+    public func isWorkspaceClaimed(_ workspace: WorkspaceSummary) -> Bool {
+        Self.claimKeys(for: workspace).contains { claimedWorkspaceKeys.contains($0) }
+    }
+
+    /// 在「只看我的」模式下，判断该工作区是否应当展示。
+    public func isWorkspaceFocused(_ workspace: WorkspaceSummary) -> Bool {
+        if !workspace.isMulticaWorkspace {
+            return true
+        }
+        let ownership = workspace.ownership ?? workspace.multicaRequirement?.ownership
+        if ownership == .mine {
+            return true
+        }
+        if isWorkspaceClaimed(workspace) {
+            return true
+        }
+        return false
+    }
+
+    /// 全量去重后的项目工作区列表（与 DrawerHeaderView 同源去重：同名项目只留一个 Tab，Multica 需求按 id 独立保留）。
+    public var allDeduplicatedWorkspaces: [WorkspaceSummary] {
         var seen = Set<String>()
         var unique: [WorkspaceSummary] = []
         for workspace in workspaces {
-            let isMultica = workspace.id.hasPrefix("multica:") || workspace.multicaRequirement != nil
-            let key: String = if isMultica {
+            let key: String = if workspace.isMulticaWorkspace {
                 workspace.id
             } else {
                 workspace.projectName.isEmpty ? workspace.cwd : workspace.projectName
@@ -1392,6 +1547,103 @@ public final class PulseStore {
             }
         }
         return unique
+    }
+
+    /// 顶栏实际展示的项目工作区列表（开启「只看我的」后仅保留归属自己或已认领的工作区）。
+    public var displayWorkspaces: [WorkspaceSummary] {
+        let all = allDeduplicatedWorkspaces
+        guard focusMineOnly else { return all }
+        return all.filter { isWorkspaceFocused($0) }
+    }
+
+    public var hasAnyMulticaWorkspace: Bool {
+        allDeduplicatedWorkspaces.contains(where: \.isMulticaWorkspace)
+    }
+
+    public var hiddenUnfocusedWorkspaceCount: Int {
+        guard focusMineOnly else { return 0 }
+        return max(0, allDeduplicatedWorkspaces.count - displayWorkspaces.count)
+    }
+
+    /// 切换「只看我的」聚焦开关并同步至 UserDefaults 与 Daemon。
+    public func toggleFocusMineOnly() {
+        focusMineOnly.toggle()
+        userDefaults.set(focusMineOnly, forKey: Self.focusMineOnlyDefaultsKey)
+
+        if focusMineOnly {
+            if let current = selectedWorkspace {
+                if !isWorkspaceFocused(current) {
+                    if let firstVisible = displayWorkspaces.first {
+                        applyWorkspaceSelection(firstVisible)
+                    } else {
+                        selectedWorkspaceId = nil
+                    }
+                }
+            } else if let firstVisible = displayWorkspaces.first {
+                applyWorkspaceSelection(firstVisible)
+            } else {
+                selectedWorkspaceId = nil
+            }
+        } else {
+            reconcileWorkspaceSelection()
+        }
+
+        syncFocusFilterToDaemon()
+        showToast(focusMineOnly ? "已只看我的任务" : "已显示全部任务")
+    }
+
+    /// 手动认领或取消认领一个 Multica 工作区。
+    public func toggleClaimWorkspace(_ workspace: WorkspaceSummary) {
+        if isWorkspaceClaimed(workspace) {
+            let keysToRemove = Set(Self.claimKeys(for: workspace))
+            claimedWorkspaceKeys.subtract(keysToRemove)
+            persistClaimedWorkspaceKeys()
+            if focusMineOnly {
+                reconcileWorkspaceSelection()
+            }
+            syncFocusFilterToDaemon()
+            showToast("已取消认领")
+        } else {
+            let trimmedId = workspace.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedId.isEmpty {
+                claimedWorkspaceKeys.insert(trimmedId)
+            }
+            if let issueKey = [workspace.multicaRequirement?.rootIssueId, workspace.multicaRequirement?.issueId]
+                .compactMap({ $0?.trimmingCharacters(in: .whitespacesAndNewlines) })
+                .first(where: { !$0.isEmpty }) {
+                claimedWorkspaceKeys.insert(issueKey)
+            }
+            persistClaimedWorkspaceKeys()
+            syncFocusFilterToDaemon()
+            showToast("已认领，在「只看我的」中会持续显示")
+        }
+    }
+
+    /// 向 Daemon 同步当前「只看我的」开关与已认领工作区标识列表。
+    public func syncFocusFilterToDaemon() {
+        syncFocusFilterToDaemon(force: true)
+    }
+
+    private func syncFocusFilterToDaemon(force: Bool) {
+        let sortedKeys = claimedWorkspaceKeys
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .sorted()
+        let signature = "\(focusMineOnly)|\(sortedKeys.joined(separator: ","))"
+        if !force, lastSentFocusFilterSignature == signature {
+            return
+        }
+        lastSentFocusFilterSignature = signature
+        hasSyncedFocusFilterOnSnapshot = true
+        client.send(.focusFilterUpdate(focusMineOnly: focusMineOnly, claimedKeys: sortedKeys))
+    }
+
+    private func persistClaimedWorkspaceKeys() {
+        let sortedKeys = claimedWorkspaceKeys
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .sorted()
+        userDefaults.set(sortedKeys, forKey: Self.claimedWorkspaceKeysDefaultsKey)
     }
 
     /// 顶栏当前可循环切换的 Tab 总数（优先工作区 Tab，无工作区时回落最近 6 个顶层会话）。
@@ -1428,11 +1680,17 @@ public final class PulseStore {
     public func selectWorkspace(_ workspaceId: String) {
         workspaceIdBeforeInteractionAutoFocus = nil
         guard let workspace = workspaces.first(where: { $0.id == workspaceId }) else { return }
+        if focusMineOnly && !isWorkspaceFocused(workspace) {
+            return
+        }
         applyWorkspaceSelection(workspace)
     }
 
     private func focusWorkspaceForInteraction(_ workspaceId: String) {
         guard let workspace = workspaces.first(where: { $0.id == workspaceId }) else { return }
+        if focusMineOnly && !isWorkspaceFocused(workspace) {
+            return
+        }
         if let current = selectedWorkspaceId,
            current != workspace.id,
            workspaceIdBeforeInteractionAutoFocus == nil {
@@ -2670,7 +2928,224 @@ public final class PulseStore {
         }
     }
 
+    // MARK: - 离桌值守与远程/本地通知（Phase 7A）
+
+    public func refreshRemoteNotifyConfig() {
+        client.send(.notifyConfigGet(requestId: UUID().uuidString))
+    }
+
+    public func saveRemoteNotifyConfig(_ config: RemoteNotifyConfig) {
+        let requestId = UUID().uuidString
+        activeNotifyRequestId = requestId
+        activeNotifyRequestIsUpdate = true
+        notifyActionBusy = true
+        notifyFeedbackMessage = nil
+        notifyFeedbackIsError = false
+        if config.macosLocalNotificationsEnabled {
+            localNotificationManager.requestAuthorizationIfNeeded()
+        }
+        scheduleNotifyActionTimeout(
+            for: requestId,
+            timeoutSeconds: 15,
+            timeoutMessage: "保存通知配置超时，请确认守护进程正在运行"
+        )
+        client.send(.notifyConfigUpdate(requestId: requestId, config: config))
+    }
+
+    public func sendTestNotification(channelId: String? = nil) {
+        let requestId = UUID().uuidString
+        activeNotifyRequestId = requestId
+        activeNotifyRequestIsUpdate = false
+        notifyActionBusy = true
+        notifyFeedbackMessage = nil
+        notifyFeedbackIsError = false
+        scheduleNotifyActionTimeout(
+            for: requestId,
+            timeoutSeconds: 20,
+            timeoutMessage: "发送测试通知超时，请检查网络或通道配置"
+        )
+        client.send(.notifyTest(requestId: requestId, channelId: channelId))
+    }
+
+    public func handleLocalNotificationActivated(
+        workspaceId: String?,
+        cwd: String?,
+        sessionId: String? = nil,
+        requestId: String? = nil
+    ) {
+        let trimmedSessionId = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedSessionId = (trimmedSessionId?.isEmpty == false) ? trimmedSessionId : nil
+        let trimmedRequestId = requestId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedRequestId = (trimmedRequestId?.isEmpty == false) ? trimmedRequestId : nil
+
+        let matchedInteraction = resolvedRequestId.flatMap { reqId in
+            pendingInteractions.first(where: { $0.requestId == reqId })
+        }
+
+        let matchedWorkspace: WorkspaceSummary? = {
+            if let workspaceId, !workspaceId.isEmpty,
+               let ws = workspaces.first(where: { $0.id == workspaceId }) {
+                return ws
+            }
+            if let cwd, !cwd.isEmpty,
+               let ws = workspaces.first(where: { $0.cwd == cwd }) {
+                return ws
+            }
+            if let resolvedSessionId,
+               let ws = workspaces.first(where: { ws in
+                   ws.primarySessionId == resolvedSessionId
+                       || ws.waves.contains(where: {
+                           $0.primarySessionId == resolvedSessionId
+                               || $0.workers.contains(where: { $0.sessionId == resolvedSessionId })
+                       })
+               }) {
+                return ws
+            }
+            if let interactionCwd = matchedInteraction?.cwd, !interactionCwd.isEmpty {
+                return workspaces.first(where: { $0.cwd == interactionCwd })
+            }
+            return nil
+        }()
+
+        if let matchedWorkspace {
+            selectWorkspace(matchedWorkspace.id)
+        }
+        if drawerMode != .runtime {
+            drawerMode = .runtime
+        }
+        dismissTransientAlertBanner()
+        lastAutoExpandAt = Date()
+
+        // 点击通知优先直接跳转到对应宿主窗口与 Panel；如为待处理审批则同时展开灵动岛。
+        var jumpedToHostPanel = false
+        if !Self.isRunningUnderXCTest {
+            if let interaction = matchedInteraction {
+                let candidateIds = interaction.sessionId.isEmpty ? [] : [interaction.sessionId]
+                activateSessionPanel(
+                    sessionIds: candidateIds,
+                    projectName: interaction.displayProjectName,
+                    cwd: interaction.cwd,
+                    agentType: interaction.agentType,
+                    terminal: interaction.terminal
+                )
+                jumpedToHostPanel = true
+            } else if let resolvedSessionId,
+                      let session = sessions.first(where: { $0.sessionId == resolvedSessionId }) {
+                let targetCwd = !session.cwd.isEmpty
+                    ? session.cwd
+                    : (matchedWorkspace?.cwd ?? cwd ?? "")
+                activateSessionPanel(
+                    sessionIds: [session.sessionId],
+                    projectName: matchedWorkspace?.projectName ?? session.projectName,
+                    cwd: targetCwd,
+                    agentType: session.agentType,
+                    terminal: session.terminal
+                )
+                jumpedToHostPanel = true
+            } else if let ws = matchedWorkspace {
+                let targetWave = resolvedSessionId.flatMap { sid in
+                    ws.waves.first(where: {
+                        $0.primarySessionId == sid
+                            || $0.workers.contains(where: { $0.sessionId == sid })
+                    })
+                }
+                    ?? ws.waves.first(where: \.isRunning)
+                    ?? ws.waves.max(by: { ($0.endedAt ?? $0.startedAt) < ($1.endedAt ?? $1.startedAt) })
+                if let targetWave {
+                    activateWavePanel(targetWave, workspace: ws)
+                    jumpedToHostPanel = true
+                } else {
+                    let relatedSessions = sessions.filter { s in
+                        (!ws.primarySessionId.isEmpty && s.sessionId == ws.primarySessionId)
+                            || (!ws.cwd.isEmpty && s.cwd == ws.cwd)
+                    }
+                    let bestSession = relatedSessions.first(where: { $0.liveState.isBusy })
+                        ?? relatedSessions.max(by: { $0.lastActivityAt < $1.lastActivityAt })
+                    let candidateIds = [resolvedSessionId, bestSession?.sessionId, ws.primarySessionId]
+                        .compactMap { $0 }
+                        .filter { !$0.isEmpty }
+                    activateSessionPanel(
+                        sessionIds: candidateIds,
+                        projectName: ws.projectName,
+                        cwd: ws.cwd,
+                        agentType: bestSession?.agentType ?? ws.agentTypes.first ?? "antigravity",
+                        terminal: bestSession?.terminal
+                    )
+                    jumpedToHostPanel = true
+                }
+            }
+        }
+
+        if !isExpanded && (Self.isRunningUnderXCTest || matchedInteraction != nil || !jumpedToHostPanel) {
+            setExpanded(true, autoFocusActiveWorkspace: false)
+        }
+        onNotificationActivated?()
+    }
+
+    private func scheduleNotifyActionTimeout(
+        for requestId: String,
+        timeoutSeconds: UInt64,
+        timeoutMessage: String
+    ) {
+        notifyActionTimeoutTask?.cancel()
+        notifyActionTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: timeoutSeconds * 1_000_000_000)
+            guard !Task.isCancelled, let self, self.activeNotifyRequestId == requestId else { return }
+            self.activeNotifyRequestId = nil
+            self.activeNotifyRequestIsUpdate = false
+            self.notifyActionTimeoutTask = nil
+            self.notifyActionBusy = false
+            self.notifyFeedbackMessage = timeoutMessage
+            self.notifyFeedbackIsError = true
+        }
+    }
+
+    private func clearInFlightNotifyRequests() {
+        notifyActionTimeoutTask?.cancel()
+        notifyActionTimeoutTask = nil
+        activeNotifyRequestId = nil
+        activeNotifyRequestIsUpdate = false
+        notifyActionBusy = false
+    }
+
+    private func startPresenceTimer() {
+        presenceTimerTask?.cancel()
+        presenceTimerTask = Task { @MainActor [weak self] in
+            while let self, !Task.isCancelled, self.isRunning {
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                guard !Task.isCancelled, self.isRunning else { break }
+                self.pushPresenceHeartbeat()
+            }
+        }
+    }
+
+    internal func pushPresenceHeartbeat() {
+        let sceneState = sceneMonitor.state
+        let idleSeconds = max(0, idleSecondsProvider())
+        let presenceState = SceneMuteMonitor.computePresenceState(
+            screenLocked: sceneState.screenLocked,
+            displaysAsleep: sceneState.displaysAsleep,
+            screensaverRunning: sceneState.screensaverRunning,
+            idleSeconds: idleSeconds,
+            awayThresholdSec: Double(remoteNotifyConfig.awayIdleThresholdSec)
+        )
+        pushClientFocusState(force: presenceState != "active")
+    }
+
     public func pushClientFocusState(force: Bool = false) {
+        let sceneState = sceneMonitor.state
+        let idleSeconds = max(0, idleSecondsProvider())
+        let presenceState = SceneMuteMonitor.computePresenceState(
+            screenLocked: sceneState.screenLocked,
+            displaysAsleep: sceneState.displaysAsleep,
+            screensaverRunning: sceneState.screensaverRunning,
+            idleSeconds: idleSeconds,
+            awayThresholdSec: Double(remoteNotifyConfig.awayIdleThresholdSec)
+        )
+        if currentPresenceState != presenceState {
+            currentPresenceState = presenceState
+        }
+
         guard isConnected else { return }
         let frontmost = NSWorkspace.shared.frontmostApplication
         let bundleId = frontmost?.bundleIdentifier
@@ -2678,7 +3153,7 @@ public final class PulseStore {
         let pid = frontmost.map { Int($0.processIdentifier) }
         let sortedMounted = allMountedAntigravitySessionIds.sorted()
         let modeRaw = foregroundDeferralMode.rawValue
-        let signature = "\(bundleId ?? "")|\(appName ?? "")|\(pid.map(String.init) ?? "")|\(sortedMounted.joined(separator: ","))|\(modeRaw)"
+        let signature = "\(bundleId ?? "")|\(appName ?? "")|\(pid.map(String.init) ?? "")|\(sortedMounted.joined(separator: ","))|\(modeRaw)|\(sceneState.screenLocked)|\(sceneState.displaysAsleep)|\(sceneState.screensaverRunning)|\(presenceState)"
         if !force, lastSentFocusSignature == signature {
             return
         }
@@ -2689,7 +3164,12 @@ public final class PulseStore {
             frontmostPid: pid,
             mountedAntigravitySessionIds: sortedMounted,
             deferralMode: modeRaw,
-            updatedAt: Date().timeIntervalSince1970 * 1000
+            updatedAt: Date().timeIntervalSince1970 * 1000,
+            isScreenLocked: sceneState.screenLocked,
+            isDisplaysAsleep: sceneState.displaysAsleep,
+            isScreensaverRunning: sceneState.screensaverRunning,
+            idleSeconds: idleSeconds,
+            presenceState: presenceState
         )
         client.send(.clientFocusState(state))
     }
@@ -3035,7 +3515,248 @@ public final class PulseStore {
         }
     }
 
-    // MARK: - Phase 5 (S4): Headless In-Flight Steering & Orchestrator Follow-Up Comment
+    // MARK: - Phase 6B: Worktree Isolation, Merge-Back & Removal
+
+    public func createIsolatedWorktree(
+        repoRoot: String,
+        projectName: String,
+        branchSlug: String,
+        goal: String? = nil,
+        conflictingFiles: [String] = []
+    ) {
+        let trimmedRepoRoot = repoRoot.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSlug = branchSlug.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedRepoRoot.isEmpty, !trimmedSlug.isEmpty else { return }
+        guard !worktreeBusyPaths.contains(trimmedRepoRoot) else { return }
+
+        let requestId = UUID().uuidString
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "worktree_create",
+                "repoRoot": trimmedRepoRoot,
+                "branchSlug": trimmedSlug,
+            ]
+        )
+
+        worktreeBusyPaths.insert(trimmedRepoRoot)
+        worktreeBusyKeyByRequestId[requestId] = trimmedRepoRoot
+        worktreeCreateContextByRequestId[requestId] = WorktreeCreateContext(
+            projectName: projectName,
+            sourceCwd: trimmedRepoRoot,
+            goal: goal,
+            conflictingFiles: conflictingFiles
+        )
+        scheduleWorktreeTimeout(
+            for: trimmedRepoRoot,
+            requestId: requestId,
+            timeoutMessage: "创建隔离 Worktree 超时，请稍后重试"
+        )
+        client.send(
+            .worktreeCreate(
+                requestId: requestId,
+                repoRoot: trimmedRepoRoot,
+                baseRef: nil,
+                branchSlug: trimmedSlug,
+                targetDir: nil
+            )
+        )
+    }
+
+    public func inspectWorktreeDiff(worktreePath: String, baseRef: String? = nil) {
+        let trimmedPath = worktreePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPath.isEmpty else { return }
+        guard !worktreeBusyPaths.contains(trimmedPath) else { return }
+
+        let requestId = UUID().uuidString
+        worktreeBusyPaths.insert(trimmedPath)
+        worktreeBusyKeyByRequestId[requestId] = trimmedPath
+        scheduleWorktreeTimeout(
+            for: trimmedPath,
+            requestId: requestId,
+            timeoutMessage: "检查 Worktree 差异超时，请稍后重试"
+        )
+        client.send(
+            .worktreeInspect(
+                requestId: requestId,
+                worktreePath: trimmedPath,
+                baseRef: baseRef
+            )
+        )
+    }
+
+    public func mergeWorktreeBack(
+        mainRepoRoot: String,
+        worktreePath: String,
+        branch: String,
+        strategy: String = "merge_no_ff"
+    ) {
+        let trimmedMainRepo = mainRepoRoot.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedWorktree = worktreePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBranch = branch.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedStrategy = strategy.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedStrategy = trimmedStrategy.isEmpty ? "merge_no_ff" : trimmedStrategy
+        guard !trimmedMainRepo.isEmpty, !trimmedWorktree.isEmpty, !trimmedBranch.isEmpty else { return }
+        guard !worktreeBusyPaths.contains(trimmedWorktree) else { return }
+
+        let requestId = UUID().uuidString
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "worktree_merge_back",
+                "mainRepoRoot": trimmedMainRepo,
+                "worktreePath": trimmedWorktree,
+                "branch": trimmedBranch,
+            ]
+        )
+
+        worktreeBusyPaths.insert(trimmedWorktree)
+        worktreeBusyKeyByRequestId[requestId] = trimmedWorktree
+        scheduleWorktreeTimeout(
+            for: trimmedWorktree,
+            requestId: requestId,
+            timeoutMessage: "合回主分支超时，请稍后重试"
+        )
+        client.send(
+            .worktreeMergeBack(
+                requestId: requestId,
+                mainRepoRoot: trimmedMainRepo,
+                worktreePath: trimmedWorktree,
+                branch: trimmedBranch,
+                strategy: resolvedStrategy
+            )
+        )
+    }
+
+    public func removeWorktree(
+        mainRepoRoot: String,
+        worktreePath: String,
+        deleteBranch: Bool = true,
+        force: Bool = false
+    ) {
+        let trimmedMainRepo = mainRepoRoot.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedWorktree = worktreePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedMainRepo.isEmpty, !trimmedWorktree.isEmpty else { return }
+        guard !worktreeBusyPaths.contains(trimmedWorktree) else { return }
+
+        let requestId = UUID().uuidString
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "worktree_remove",
+                "mainRepoRoot": trimmedMainRepo,
+                "worktreePath": trimmedWorktree,
+                "deleteBranch": deleteBranch ? "1" : "0",
+            ]
+        )
+
+        worktreeBusyPaths.insert(trimmedWorktree)
+        worktreeBusyKeyByRequestId[requestId] = trimmedWorktree
+        scheduleWorktreeTimeout(
+            for: trimmedWorktree,
+            requestId: requestId,
+            timeoutMessage: "清理 Worktree 超时，请稍后重试"
+        )
+        client.send(
+            .worktreeRemove(
+                requestId: requestId,
+                mainRepoRoot: trimmedMainRepo,
+                worktreePath: trimmedWorktree,
+                deleteBranch: deleteBranch,
+                force: force
+            )
+        )
+    }
+
+    public func openWorktreeInFinder(_ path: String) {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !Self.isRunningUnderXCTest else { return }
+        let url = URL(fileURLWithPath: trimmed)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            showToast("Worktree 目录已不存在")
+            return
+        }
+        if !NSWorkspace.shared.open(url) {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        }
+    }
+
+    public func openWorktreeInTerminal(_ path: String) {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !Self.isRunningUnderXCTest else { return }
+        let url = URL(fileURLWithPath: trimmed)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            showToast("Worktree 目录已不存在")
+            return
+        }
+        if let terminalURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") {
+            let config = NSWorkspace.OpenConfiguration()
+            NSWorkspace.shared.open([url], withApplicationAt: terminalURL, configuration: config)
+        } else {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private func scheduleWorktreeTimeout(
+        for pathKey: String,
+        requestId: String,
+        timeoutMessage: String
+    ) {
+        worktreeTimeoutTasks[pathKey]?.cancel()
+        worktreeTimeoutTasks[pathKey] = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 30_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.worktreeBusyKeyByRequestId.removeValue(forKey: requestId)
+            self.worktreeCreateContextByRequestId.removeValue(forKey: requestId)
+            if self.worktreeBusyPaths.remove(pathKey) != nil {
+                self.showToast(timeoutMessage)
+            }
+            self.worktreeTimeoutTasks.removeValue(forKey: pathKey)
+        }
+    }
+
+    private func clearInFlightWorktreeRequests() {
+        for task in worktreeTimeoutTasks.values {
+            task.cancel()
+        }
+        worktreeTimeoutTasks.removeAll()
+        worktreeBusyKeyByRequestId.removeAll()
+        worktreeCreateContextByRequestId.removeAll()
+        worktreeBusyPaths.removeAll()
+    }
+
+    private func copyToPasteboardSafely(_ text: String, toast: String) {
+        guard !text.isEmpty else { return }
+        if !Self.isRunningUnderXCTest {
+            copyToClipboard(text, toast: toast)
+        } else {
+            AppTraceRecorder.shared.record("user_action", data: ["action": "copy_to_clipboard"])
+            showToast(toast)
+        }
+    }
+
+    // MARK: - Phase 5 (S4) / 6A: In-Flight Steering & Orchestrator Follow-Up Comment
+
+    public static func steeringBusyKey(cwd: String, sessionId: String?) -> String {
+        let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSessionId = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let sid = trimmedSessionId, !sid.isEmpty {
+            return "\(trimmedCwd)#\(sid)"
+        }
+        return trimmedCwd
+    }
+
+    public func isSteeringBusy(cwd: String, sessionId: String? = nil) -> Bool {
+        let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedCwd.isEmpty else { return false }
+        let key = Self.steeringBusyKey(cwd: trimmedCwd, sessionId: sessionId)
+        if steeringBusyKeys.contains(key) { return true }
+        let trimmedSessionId = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedSessionId == nil || trimmedSessionId?.isEmpty == true {
+            return headlessControlBusyCwds.contains(trimmedCwd)
+        }
+        return false
+    }
 
     public func enqueueHeadlessSteering(
         cwd: String,
@@ -3046,25 +3767,35 @@ public final class PulseStore {
         let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedMessage = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedCwd.isEmpty, !trimmedMessage.isEmpty else { return }
-        guard !headlessControlBusyCwds.contains(trimmedCwd) else { return }
 
         let trimmedSessionId = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedSessionId = (trimmedSessionId?.isEmpty == false) ? trimmedSessionId : nil
+        let busyKey = Self.steeringBusyKey(cwd: trimmedCwd, sessionId: resolvedSessionId)
+        guard !steeringBusyKeys.contains(busyKey) else { return }
+
         let requestId = UUID().uuidString
 
-        AppTraceRecorder.shared.record(
-            "user_action",
-            data: [
-                "action": "headless_steer_enqueue",
-                "cwd": trimmedCwd,
-                "mode": mode.rawValue,
-            ]
-        )
+        var traceData: [String: String] = [
+            "action": "headless_steer_enqueue",
+            "cwd": trimmedCwd,
+            "mode": mode.rawValue,
+        ]
+        if let resolvedSessionId {
+            traceData["sessionId"] = resolvedSessionId
+        }
+        AppTraceRecorder.shared.record("user_action", data: traceData)
 
+        userClearedSteeringUntilByKey.removeValue(forKey: busyKey)
+        if resolvedSessionId == nil {
+            userClearedSteeringUntilByKey.removeValue(forKey: trimmedCwd)
+        }
+        steeringBusyKeys.insert(busyKey)
         headlessControlBusyCwds.insert(trimmedCwd)
-        headlessControlBusyKeyByRequestId[requestId] = trimmedCwd
+        headlessControlBusyKeyByRequestId[requestId] = busyKey
+        headlessControlCwdByRequestId[requestId] = trimmedCwd
         scheduleHeadlessControlTimeout(
-            for: trimmedCwd,
+            for: busyKey,
+            cwd: trimmedCwd,
             requestId: requestId,
             timeoutMessage: "无窗纠偏请求超时，请稍后重试"
         )
@@ -3079,28 +3810,48 @@ public final class PulseStore {
         )
     }
 
-    public func clearHeadlessSteering(cwd: String) {
+    public func clearHeadlessSteering(cwd: String, sessionId: String? = nil) {
         let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedCwd.isEmpty else { return }
-        guard !headlessControlBusyCwds.contains(trimmedCwd) else { return }
+
+        let trimmedSessionId = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedSessionId = (trimmedSessionId?.isEmpty == false) ? trimmedSessionId : nil
+        let busyKey = Self.steeringBusyKey(cwd: trimmedCwd, sessionId: resolvedSessionId)
+        guard !steeringBusyKeys.contains(busyKey) else { return }
 
         let requestId = UUID().uuidString
-        AppTraceRecorder.shared.record(
-            "user_action",
-            data: [
-                "action": "headless_steer_clear",
-                "cwd": trimmedCwd,
-            ]
-        )
+        var traceData: [String: String] = [
+            "action": "headless_steer_clear",
+            "cwd": trimmedCwd,
+        ]
+        if let resolvedSessionId {
+            traceData["sessionId"] = resolvedSessionId
+        }
+        AppTraceRecorder.shared.record("user_action", data: traceData)
 
+        let clearSuppressionExpiry = Date().addingTimeInterval(15)
+        userClearedSteeringUntilByKey[busyKey] = clearSuppressionExpiry
+        if resolvedSessionId == nil {
+            userClearedSteeringUntilByKey[trimmedCwd] = clearSuppressionExpiry
+        }
+
+        steeringBusyKeys.insert(busyKey)
         headlessControlBusyCwds.insert(trimmedCwd)
-        headlessControlBusyKeyByRequestId[requestId] = trimmedCwd
+        headlessControlBusyKeyByRequestId[requestId] = busyKey
+        headlessControlCwdByRequestId[requestId] = trimmedCwd
         scheduleHeadlessControlTimeout(
-            for: trimmedCwd,
+            for: busyKey,
+            cwd: trimmedCwd,
             requestId: requestId,
             timeoutMessage: "撤回纠偏超时，请稍后重试"
         )
-        client.send(.headlessSteerClear(requestId: requestId, cwd: trimmedCwd))
+        client.send(
+            .headlessSteerClear(
+                requestId: requestId,
+                cwd: trimmedCwd,
+                sessionId: resolvedSessionId
+            )
+        )
     }
 
     public func postOrchestratorComment(
@@ -3132,8 +3883,10 @@ public final class PulseStore {
 
         headlessControlBusyCwds.insert(busyKey)
         headlessControlBusyKeyByRequestId[requestId] = busyKey
+        headlessControlCwdByRequestId[requestId] = busyKey
         scheduleHeadlessControlTimeout(
             for: busyKey,
+            cwd: busyKey,
             requestId: requestId,
             timeoutMessage: "回写平台评论超时，请稍后重试"
         )
@@ -3150,6 +3903,7 @@ public final class PulseStore {
 
     private func scheduleHeadlessControlTimeout(
         for key: String,
+        cwd: String,
         requestId: String,
         timeoutMessage: String
     ) {
@@ -3158,10 +3912,30 @@ public final class PulseStore {
             try? await Task.sleep(nanoseconds: 12_000_000_000)
             guard !Task.isCancelled, let self else { return }
             self.headlessControlBusyKeyByRequestId.removeValue(forKey: requestId)
-            if self.headlessControlBusyCwds.remove(key) != nil {
+            self.headlessControlCwdByRequestId.removeValue(forKey: requestId)
+            let removedSteering = self.steeringBusyKeys.remove(key) != nil
+            let removedLegacy = self.headlessControlBusyCwds.contains(cwd)
+            self.releaseLegacyHeadlessBusyCwdIfIdle(cwd)
+            if removedSteering || (key == cwd && removedLegacy) {
                 self.showToast(timeoutMessage)
             }
             self.headlessControlTimeoutTasks.removeValue(forKey: key)
+        }
+    }
+
+    private func releaseLegacyHeadlessBusyCwdIfIdle(_ cwd: String) {
+        let trimmed = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let normalized = Self.normalizedCheckpointCwd(trimmed)
+        let stillBusy = headlessControlCwdByRequestId.values.contains { activeCwd in
+            activeCwd == trimmed
+                || (!normalized.isEmpty && Self.normalizedCheckpointCwd(activeCwd) == normalized)
+        }
+        if !stillBusy {
+            headlessControlBusyCwds.remove(trimmed)
+            if !normalized.isEmpty, normalized != trimmed {
+                headlessControlBusyCwds.remove(normalized)
+            }
         }
     }
 
@@ -3187,6 +3961,7 @@ public final class PulseStore {
             }
         }
         pendingInteractions.removeAll { $0.requestId == response.requestId }
+        remoteNotifiedByRequestId.removeValue(forKey: response.requestId)
         if focusedInteractionRequestId == response.requestId { focusedInteractionRequestId = nil }
         if transientAlertBanner?.requestId == response.requestId {
             dismissTransientAlertBanner()
@@ -3306,13 +4081,6 @@ public final class PulseStore {
             !$0.requestId.hasPrefix(Self.nativeAxRequestPrefix)
         }
         let previousAxIds = Set(currentAx.map(\.requestId))
-        let vanishedExternally = !suppressedByForeground && currentAx.contains { request in
-            !activeAxIds.contains(request.requestId)
-                && !request.isExpired()
-                && seenInteractionIds.contains(request.requestId)
-                && !userRespondedInteractionIds.contains(request.requestId)
-        }
-        let shouldShowExternalDismissToast = vanishedExternally && (isExpanded || autoExpandedForInteraction)
 
         if suppressedByForeground {
             let suppressedIds = previousAxIds.subtracting(activeAxIds)
@@ -3348,9 +4116,6 @@ public final class PulseStore {
         autoCollapseIfInteractionsCleared()
         restoreWorkspaceAfterInteractionsIfNeeded()
         syncInteractionBanner()
-        if shouldShowExternalDismissToast {
-            showToast("原操作已自行完成或已在原窗口处理，无需再确认")
-        }
     }
 
     /// 用户在灵动岛卡片上点击原生 AX 授权按钮后，乐观移除卡片并异步驱动宿主 AX 元素（或直达原面板）。
@@ -3373,6 +4138,7 @@ public final class PulseStore {
         }
         recordUserRespondedInteraction(requestId)
         pendingInteractions.removeAll { $0.requestId == requestId }
+        remoteNotifiedByRequestId.removeValue(forKey: requestId)
         seenInteractionIds.remove(requestId)
         if focusedInteractionRequestId == requestId { focusedInteractionRequestId = nil }
         if transientAlertBanner?.requestId == requestId {
@@ -3509,9 +4275,13 @@ public final class PulseStore {
     /// 过期请求清扫（显示时 / 每 5 秒各做一次，绝不让僵尸卡片长期占位）。
     public func pruneExpiredInteractions() {
         guard !pendingInteractions.isEmpty else { return }
-        let alive = pendingInteractions.filter { !$0.isExpired() }
-        guard alive.count != pendingInteractions.count else { return }
-        pendingInteractions = alive
+        let expiredIds = pendingInteractions.filter { $0.isExpired() }.map(\.requestId)
+        guard !expiredIds.isEmpty else { return }
+        let expiredSet = Set(expiredIds)
+        pendingInteractions.removeAll { expiredSet.contains($0.requestId) }
+        for id in expiredIds {
+            remoteNotifiedByRequestId.removeValue(forKey: id)
+        }
         reconcileDisplayedSnapshots()
         autoCollapseIfInteractionsCleared()
         restoreWorkspaceAfterInteractionsIfNeeded()
@@ -3537,6 +4307,7 @@ public final class PulseStore {
     public func removeInteraction(_ requestId: String) {
         guard !requestId.isEmpty else { return }
         seenInteractionIds.remove(requestId)
+        remoteNotifiedByRequestId.removeValue(forKey: requestId)
         pendingInteractions.removeAll { $0.requestId == requestId }
         if focusedInteractionRequestId == requestId { focusedInteractionRequestId = nil }
         if transientAlertBanner?.requestId == requestId {
@@ -3621,9 +4392,13 @@ public final class PulseStore {
     /// 与 `pruneExpiredInteractions` 同口径，但不递归回调（供 sync 内部使用）。
     private func pruneExpiredInteractionsShallow() {
         guard !pendingInteractions.isEmpty else { return }
-        let alive = pendingInteractions.filter { !$0.isExpired() }
-        guard alive.count != pendingInteractions.count else { return }
-        pendingInteractions = alive
+        let expiredIds = pendingInteractions.filter { $0.isExpired() }.map(\.requestId)
+        guard !expiredIds.isEmpty else { return }
+        let expiredSet = Set(expiredIds)
+        pendingInteractions.removeAll { expiredSet.contains($0.requestId) }
+        for id in expiredIds {
+            remoteNotifiedByRequestId.removeValue(forKey: id)
+        }
     }
 
     /// 冒泡优先选中的项目里的请求，其次队列里的第一条。
@@ -3708,6 +4483,9 @@ public final class PulseStore {
 
     public var selectedWorkspace: WorkspaceSummary? {
         guard let selectedWorkspaceId else { return nil }
+        if focusMineOnly {
+            return workspaces.first { $0.id == selectedWorkspaceId && isWorkspaceFocused($0) }
+        }
         return workspaces.first { $0.id == selectedWorkspaceId }
     }
 
@@ -3719,7 +4497,8 @@ public final class PulseStore {
             return notch.activeTaskCount
         }
         if !workspaces.isEmpty {
-            return workspaces.reduce(0) { $0 + ($1.isBusy ? max(1, $1.activeWorkerCount) : 0) }
+            let pool = focusMineOnly ? displayWorkspaces : workspaces
+            return pool.reduce(0) { $0 + ($1.isBusy ? max(1, $1.activeWorkerCount) : 0) }
         }
         return sessions.reduce(into: 0) { count, session in
             if session.liveState.isBusy { count += 1 }
@@ -3752,6 +4531,9 @@ public final class PulseStore {
     public func handle(_ message: IpcServerMessage) {
         switch message {
         case let .snapshot(incoming, incomingWorkspaces, usage, incomingInteractions, incomingNotch, incomingAgentSources, incomingHarnessWorkshop, incomingManagedArtifacts, incomingApprovalAudit, _):
+            if !hasSyncedFocusFilterOnSnapshot {
+                syncFocusFilterToDaemon(force: false)
+            }
             applySnapshot(
                 sessions: incoming,
                 workspaces: incomingWorkspaces,
@@ -3888,18 +4670,54 @@ public final class PulseStore {
             refreshSnapshot()
 
         case let .headlessControlResult(result):
-            if let trackedKey = headlessControlBusyKeyByRequestId.removeValue(forKey: result.requestId) {
-                headlessControlTimeoutTasks.removeValue(forKey: trackedKey)?.cancel()
-                headlessControlBusyCwds.remove(trackedKey)
-            }
+            let trackedKey = headlessControlBusyKeyByRequestId.removeValue(forKey: result.requestId)
+            let trackedCwd = headlessControlCwdByRequestId.removeValue(forKey: result.requestId)
             let trimmedCwd = result.cwd.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedCwd.isEmpty {
+            if let trackedKey {
+                headlessControlTimeoutTasks.removeValue(forKey: trackedKey)?.cancel()
+                steeringBusyKeys.remove(trackedKey)
+                let cwdToRelease = trackedCwd ?? trimmedCwd
+                releaseLegacyHeadlessBusyCwdIfIdle(cwdToRelease)
+                if trackedKey == cwdToRelease {
+                    let stillBusy = headlessControlCwdByRequestId.values.contains(trackedKey)
+                    if !stillBusy {
+                        headlessControlBusyCwds.remove(trackedKey)
+                    }
+                }
+            } else if !trimmedCwd.isEmpty {
+                let normalizedCwd = Self.normalizedCheckpointCwd(trimmedCwd)
+                let matchingKeys = steeringBusyKeys.filter { key in
+                    key == trimmedCwd
+                        || key.hasPrefix("\(trimmedCwd)#")
+                        || (!normalizedCwd.isEmpty && (key == normalizedCwd || key.hasPrefix("\(normalizedCwd)#")))
+                }
+                for key in matchingKeys {
+                    headlessControlTimeoutTasks.removeValue(forKey: key)?.cancel()
+                    steeringBusyKeys.remove(key)
+                }
                 headlessControlTimeoutTasks.removeValue(forKey: trimmedCwd)?.cancel()
                 headlessControlBusyCwds.remove(trimmedCwd)
-                let normalizedCwd = Self.normalizedCheckpointCwd(trimmedCwd)
                 if !normalizedCwd.isEmpty, normalizedCwd != trimmedCwd {
                     headlessControlTimeoutTasks.removeValue(forKey: normalizedCwd)?.cancel()
                     headlessControlBusyCwds.remove(normalizedCwd)
+                }
+            }
+            if result.action == "steer_clear" {
+                let targetKey = trackedKey ?? (trimmedCwd.isEmpty ? nil : trimmedCwd)
+                if result.ok {
+                    if let targetKey {
+                        userClearedSteeringUntilByKey[targetKey] = Date().addingTimeInterval(5)
+                    }
+                    if !trimmedCwd.isEmpty {
+                        userClearedSteeringUntilByKey[trimmedCwd] = Date().addingTimeInterval(5)
+                    }
+                } else {
+                    if let targetKey {
+                        userClearedSteeringUntilByKey.removeValue(forKey: targetKey)
+                    }
+                    if !trimmedCwd.isEmpty {
+                        userClearedSteeringUntilByKey.removeValue(forKey: trimmedCwd)
+                    }
                 }
             }
             if result.ok {
@@ -3908,6 +4726,141 @@ public final class PulseStore {
             } else {
                 let detail = (result.error ?? result.summary).trimmingCharacters(in: .whitespacesAndNewlines)
                 showToast("操作失败：\(detail.isEmpty ? "未知错误" : detail)")
+            }
+            refreshSnapshot()
+
+        case let .notifyConfigSnapshot(requestId, config, presenceState, error):
+            remoteNotifyConfig = config
+            if let presenceState, !presenceState.isEmpty {
+                currentPresenceState = presenceState
+            }
+            if activeNotifyRequestId == nil || requestId == nil || activeNotifyRequestId == requestId {
+                let wasUpdate = activeNotifyRequestIsUpdate
+                clearInFlightNotifyRequests()
+                if let error, !error.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    notifyFeedbackMessage = error
+                    notifyFeedbackIsError = true
+                } else if wasUpdate {
+                    notifyFeedbackMessage = "通知配置已保存"
+                    notifyFeedbackIsError = false
+                }
+            } else if let error, !error.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                notifyFeedbackMessage = error
+                notifyFeedbackIsError = true
+            }
+            pushClientFocusState()
+
+        case let .notifyTestResult(requestId, ok, summary, results):
+            if activeNotifyRequestId == nil || activeNotifyRequestId == requestId {
+                clearInFlightNotifyRequests()
+            }
+            lastNotifyTestResults = results
+            notifyFeedbackIsError = !ok
+            let trimmed = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            notifyFeedbackMessage = trimmed.isEmpty
+                ? (ok ? "测试通知已发送" : "测试通知发送失败")
+                : trimmed
+
+        case let .localNotification(payload):
+            if remoteNotifyConfig.macosLocalNotificationsEnabled {
+                localNotificationManager.deliver(payload)
+            }
+
+        case let .interactionRemoteNotified(payload):
+            if !payload.requestId.isEmpty {
+                remoteNotifiedByRequestId[payload.requestId] = payload
+            }
+
+        case let .worktreeActionResult(requestId, result):
+            if let trackedKey = worktreeBusyKeyByRequestId.removeValue(forKey: requestId) {
+                worktreeTimeoutTasks.removeValue(forKey: trackedKey)?.cancel()
+                worktreeBusyPaths.remove(trackedKey)
+            }
+            if let wp = result.worktreePath?.trimmingCharacters(in: .whitespacesAndNewlines), !wp.isEmpty {
+                worktreeTimeoutTasks.removeValue(forKey: wp)?.cancel()
+                worktreeBusyPaths.remove(wp)
+            }
+            if let mr = result.mainRepoRoot?.trimmingCharacters(in: .whitespacesAndNewlines), !mr.isEmpty {
+                worktreeTimeoutTasks.removeValue(forKey: mr)?.cancel()
+                worktreeBusyPaths.remove(mr)
+            }
+
+            let createContext = worktreeCreateContextByRequestId.removeValue(forKey: requestId)
+            lastWorktreeActionResult = result
+
+            switch result.action {
+            case "create":
+                if result.ok,
+                   let worktreePath = result.worktreePath?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !worktreePath.isEmpty,
+                   let branch = result.branch?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !branch.isEmpty {
+                    lastCreatedWorktreePath = worktreePath
+                    lastCreatedWorktreeBranch = branch
+                    let resolvedSourceCwd = createContext?.sourceCwd
+                        ?? result.mainRepoRoot?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        ?? selectedWorkspace?.cwd
+                        ?? ""
+                    let resolvedProject = createContext?.projectName
+                        ?? selectedWorkspace?.projectName
+                        ?? URL(fileURLWithPath: resolvedSourceCwd).lastPathComponent
+                    let handoff = CrossAgentHandoffBuilder.buildWorktreeIsolationHandoff(
+                        projectName: resolvedProject,
+                        sourceCwd: resolvedSourceCwd,
+                        worktreePath: worktreePath,
+                        branch: branch,
+                        goal: createContext?.goal,
+                        conflictingFiles: createContext?.conflictingFiles ?? []
+                    )
+                    lastCreatedWorktreeHandoff = handoff
+                    copyToPasteboardSafely(handoff, toast: "已创建隔离 Worktree 并复制交接包")
+                } else {
+                    let detail = (result.error ?? result.summary).trimmingCharacters(in: .whitespacesAndNewlines)
+                    showToast("创建 Worktree 失败：\(detail.isEmpty ? "未知错误" : detail)")
+                }
+
+            case "merge_back":
+                if result.ok {
+                    showToast("已拍照并安全合回主分支")
+                } else if let conflicts = result.conflictFiles?
+                    .map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+                    .filter({ !$0.isEmpty }),
+                    !conflicts.isEmpty {
+                    let names = conflicts.prefix(3).map { ($0 as NSString).lastPathComponent }.joined(separator: "、")
+                    let suffix = conflicts.count > 3 ? " 等 \(conflicts.count) 个文件" : ""
+                    showToast("合回存在冲突：\(names)\(suffix)")
+                } else {
+                    let detail = (result.error ?? result.summary).trimmingCharacters(in: .whitespacesAndNewlines)
+                    showToast("合回主分支失败：\(detail.isEmpty ? "未知错误" : detail)")
+                }
+
+            case "remove":
+                if result.ok {
+                    if let removedPath = result.worktreePath?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !removedPath.isEmpty,
+                       lastCreatedWorktreePath == removedPath {
+                        lastCreatedWorktreePath = nil
+                        lastCreatedWorktreeBranch = nil
+                        lastCreatedWorktreeHandoff = nil
+                    }
+                    let summary = result.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+                    showToast(summary.isEmpty ? "已清理 Worktree" : summary)
+                } else {
+                    let detail = (result.error ?? result.summary).trimmingCharacters(in: .whitespacesAndNewlines)
+                    showToast("清理 Worktree 失败：\(detail.isEmpty ? "未知错误" : detail)")
+                }
+
+            case "inspect":
+                if !result.ok {
+                    let detail = (result.error ?? result.summary).trimmingCharacters(in: .whitespacesAndNewlines)
+                    showToast("检查 Worktree 差异失败：\(detail.isEmpty ? "未知错误" : detail)")
+                }
+
+            default:
+                let summary = result.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !summary.isEmpty {
+                    showToast(summary)
+                }
             }
             refreshSnapshot()
 
@@ -3963,6 +4916,7 @@ public final class PulseStore {
                 pendingInteractions = nextPending
             }
             seenInteractionIds = seenInteractionIds.intersection(nextIds.union(foregroundSuppressedNativeAxIds))
+            remoteNotifiedByRequestId = remoteNotifiedByRequestId.filter { nextIds.contains($0.key) }
             if let focused = focusedInteractionRequestId, !nextIds.contains(focused) {
                 focusedInteractionRequestId = nil
             }
@@ -3976,6 +4930,7 @@ public final class PulseStore {
             pruneExpiredInteractionsShallow()
         }
         reconcileDisplayedSnapshots()
+        evaluatePendingSteeringDeliveries()
         reconcileWorkspaceSelection()
         reconcileSelection()
         evaluateAlertBanners()
@@ -4003,6 +4958,7 @@ public final class PulseStore {
         }
         let remainingIds = Set(remainingNativeAx.map(\.requestId))
         seenInteractionIds = seenInteractionIds.intersection(remainingIds.union(foregroundSuppressedNativeAxIds))
+        remoteNotifiedByRequestId = remoteNotifiedByRequestId.filter { remainingIds.contains($0.key) }
         if let focused = focusedInteractionRequestId, !remainingIds.contains(focused) {
             focusedInteractionRequestId = nil
         }
@@ -4149,7 +5105,11 @@ public final class PulseStore {
                 fileConflicts: workspace.fileConflicts,
                 activeConflictPrompt: workspace.activeConflictPrompt,
                 gitSummary: workspace.gitSummary,
-                multicaRequirement: workspace.multicaRequirement
+                multicaRequirement: workspace.multicaRequirement,
+                worktreeMeta: workspace.worktreeMeta,
+                siblingWorktreeOverlaps: workspace.siblingWorktreeOverlaps,
+                ownership: workspace.ownership,
+                ownerName: workspace.ownerName
             )
         }
         if workspaces != projectedWorkspaces {
@@ -4169,6 +5129,7 @@ public final class PulseStore {
         // 1) 收集当前所有活跃告警（带指纹）。
         var active: [(wave: WorkWave, fingerprint: String, signal: AlertSignal, workspaceId: String, projectName: String)] = []
         for workspace in workspaces {
+            if focusMineOnly && !isWorkspaceFocused(workspace) { continue }
             for wave in workspace.waves {
                 guard let signal = alertBannerSignal(for: wave, in: workspace) else { continue }
                 active.append(
@@ -4231,8 +5192,76 @@ public final class PulseStore {
         previousRedAlertWorkspaceIds.removeAll()
     }
 
+    private func resetPendingSteeringTracking() {
+        previousPendingSteeringByWaveKey.removeAll()
+        userClearedSteeringUntilByKey.removeAll()
+    }
+
+    private func evaluatePendingSteeringDeliveries() {
+        let now = Date()
+        userClearedSteeringUntilByKey = userClearedSteeringUntilByKey.filter { $0.value > now }
+
+        var nextPendingByWaveKey: [String: PendingSteeringSnapshot] = [:]
+        var deliveredToast: String?
+
+        for workspace in workspaces {
+            let trimmedCwd = workspace.cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedCwd = Self.normalizedCheckpointCwd(trimmedCwd)
+
+            for wave in workspace.waves {
+                let waveKey = "\(workspace.id)|\(wave.id)"
+                if let pending = wave.pendingHeadlessSteering {
+                    nextPendingByWaveKey[waveKey] = PendingSteeringSnapshot(
+                        isRunning: wave.isRunning,
+                        summary: pending
+                    )
+                    continue
+                }
+
+                guard wave.isRunning,
+                      let previous = previousPendingSteeringByWaveKey[waveKey],
+                      previous.isRunning else {
+                    continue
+                }
+
+                let candidateSessionId = (previous.summary.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                    ? previous.summary.sessionId
+                    : (wave.primarySessionId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : wave.primarySessionId)
+
+                let candidateKeys = [
+                    Self.steeringBusyKey(cwd: trimmedCwd, sessionId: candidateSessionId),
+                    Self.steeringBusyKey(cwd: trimmedCwd, sessionId: nil),
+                    Self.steeringBusyKey(cwd: normalizedCwd, sessionId: candidateSessionId),
+                    Self.steeringBusyKey(cwd: normalizedCwd, sessionId: nil),
+                ].filter { !$0.isEmpty }
+
+                let wasClearedByUser = candidateKeys.contains { key in
+                    (userClearedSteeringUntilByKey[key] ?? .distantPast) > now
+                }
+                if wasClearedByUser {
+                    for key in candidateKeys {
+                        userClearedSteeringUntilByKey.removeValue(forKey: key)
+                    }
+                    continue
+                }
+
+                if deliveredToast == nil {
+                    deliveredToast = previous.summary.mode == .hardBrake
+                        ? "急停指令已触发"
+                        : "纠偏已送达"
+                }
+            }
+        }
+
+        previousPendingSteeringByWaveKey = nextPendingByWaveKey
+        if let deliveredToast {
+            showToast(deliveredToast)
+        }
+    }
+
     private func evaluateRedAlertSoundTransitions(presentedCriticalBanner: Bool) {
-        let currentRedIds = Set(workspaces.filter(\.hasVisibleRedAlert).map(\.id))
+        let visibleWorkspaces = focusMineOnly ? workspaces.filter { isWorkspaceFocused($0) } : workspaces
+        let currentRedIds = Set(visibleWorkspaces.filter(\.hasVisibleRedAlert).map(\.id))
         guard hasSeededRedAlertWorkspaces else {
             previousRedAlertWorkspaceIds = currentRedIds
             if !workspaces.isEmpty {
@@ -4486,13 +5515,14 @@ public final class PulseStore {
     /// 工作区选择的合法性维护：用户显式选过就保留（除非该工作区消失），
     /// 否则自动落到「最忙 / 最新」的项目上，并把会话选择同步到该项目主会话。
     private func reconcileWorkspaceSelection() {
-        guard !workspaces.isEmpty else {
+        let candidates = focusMineOnly ? displayWorkspaces : workspaces
+        guard !candidates.isEmpty else {
             selectedWorkspaceId = nil
             return
         }
 
         if let current = selectedWorkspaceId,
-           let workspace = workspaces.first(where: { $0.id == current }) {
+           let workspace = candidates.first(where: { $0.id == current }) {
             // 用户手动挑过的会话（包括子会话）不被流式快照反复抢回去，
             // 只有当它已经不属于这个项目时才对齐回主会话。
             let keepSession = selectedSessionId.map { existing in
@@ -4505,7 +5535,7 @@ public final class PulseStore {
             return
         }
 
-        let fallback = workspaces.max { lhs, rhs in
+        let fallback = candidates.max { lhs, rhs in
             if lhs.isBusy != rhs.isBusy { return !lhs.isBusy }
             if lhs.liveWorkerCount != rhs.liveWorkerCount {
                 return lhs.liveWorkerCount < rhs.liveWorkerCount
@@ -4689,6 +5719,7 @@ public final class PulseStore {
 
         for (unitKey, prevUnit) in previousUnits where currentUnits[unitKey] == nil {
             guard let workspace = workspaceById[prevUnit.workspaceId] else { continue }
+            if focusMineOnly && !isWorkspaceFocused(workspace) { continue }
             let finishedWave: WorkWave?
             if let issueKey = prevUnit.multicaIssueKey {
                 finishedWave = workspace.waves.first(where: { !$0.isRunning && waveIssueKey($0) == issueKey })

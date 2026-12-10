@@ -289,11 +289,11 @@ final class AntigravityAXApprovalBridge {
     /// 彻底关闭普通命令的启发式「AGY 后台待确认」瞎猜合成（避免 `mcak dev` 等普通沙箱命令误报假警报）。
     nonisolated static let enableHeuristicBackgroundSynthesis = false
 
-    /// Electron 会卸载非激活会话 Tab/面板的 AXWebArea DOM，仅当前可见面板会出现在 `mountedConversationIds` 中。
-    /// 配合 TS 解析层/Daemon 已豁免技能/插件/内置只读路径，重新开启「未挂载显式提权确认提醒」：
-    /// 仅当 `requiresApprovalHint == true`、OS 探针确认 `waitingUser`、AX 在线且该会话确实未挂载在当前 DOM 时，
-    /// 经 dwell 防抖后推送 `.openHostOnly` 提醒，避免切到其他面板时漏掉真实外部权限弹窗。
-    nonisolated static let enableExplicitApprovalUnmountedReminder = true
+    /// 彻底关闭未挂载后台 Tab / 子代理的 transcript 猜想提醒：
+    /// Antigravity 的已授权白名单与自动放行状态无法从 transcript 观测，仅凭 `requiresApprovalHint`
+    /// 合成 `.openHostOnly` 卡片会导致「点跳转无卡片」与「几秒后自行消失误报自动放行」的假弹窗。
+    /// 严格以真实 AX 物理审批卡片为唯一真源，宁可不瞎猜、绝不弹假卡。
+    nonisolated static let enableExplicitApprovalUnmountedReminder = false
 
     /// 取消前台免打扰退让：无论 Antigravity 是否在前台，只要宿主挂载了原生审批卡，
     /// 均在灵动岛镜像展示以便用户随时通过卡片或全局快捷键静默放行/拒绝。

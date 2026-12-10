@@ -23,6 +23,7 @@ import {
   type AgentPulsePolicy,
 } from '@agentpulse/policy';
 
+import { consumeHeadlessSteeringSync } from '../adapters/headless-steering/fs-steering-store.js';
 import { defaultSocketPath } from '../adapters/ipc/index.js';
 import { buildPrivateProjectHandbookHintSync } from '../adapters/managed-artifacts/fs-handbook-store.js';
 import { formatDisplayPath, vigilProjectPolicyPath } from '../adapters/managed-artifacts/paths.js';
@@ -272,6 +273,7 @@ export interface CopilotHookDeps {
   readonly terminal?: TerminalRoutingHint;
   readonly homeDir?: string;
   readonly vigilRoot?: string;
+  readonly steeringDir?: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly policyDbPath?: string;
 }
@@ -502,6 +504,32 @@ export async function handleCopilotHook(
     }
 
     if (isPreToolUse) {
+      // 0) 实时纠偏硬叫停 (hard_brake)：仅消费 hard_brake，绝不误吞 soft_inject
+      const steeringDir =
+        deps.steeringDir ??
+        (deps.homeDir !== undefined ? join(deps.homeDir, '.agentpulse', 'steering') : undefined);
+      const hardBrakeDirective = consumeHeadlessSteeringSync(cwd, {
+        callerSessionId: sessionId,
+        nowMs: nowFn(),
+        modes: ['hard_brake'],
+        ...(steeringDir === undefined ? {} : { steeringDir }),
+      });
+      if (hardBrakeDirective?.mode === 'hard_brake') {
+        recordCopilotDecision(deps, {
+          action: 'deny',
+          ruleId: 'headless_hard_brake',
+          reason: hardBrakeDirective.formattedHookMessage,
+          command: toolName || 'tool',
+          cwd,
+        });
+        return {
+          stdoutJson: {
+            permissionDecision: 'deny',
+            permissionDecisionReason: hardBrakeDirective.formattedHookMessage,
+          },
+        };
+      }
+
       // 1) File-mutation physical guard (protectPath / forbidPattern)
       const fileGuardResult = evaluateFileMutationPreToolGuard({
         cwd,

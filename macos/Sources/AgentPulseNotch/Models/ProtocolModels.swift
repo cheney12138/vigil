@@ -1877,6 +1877,17 @@ public struct MulticaIssueNode: Codable, Hashable, Sendable, Identifiable {
     }
 }
 
+public enum MulticaOwnership: String, Codable, Hashable, Sendable {
+    case mine
+    case others
+    case unknown
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = MulticaOwnership(rawValue: raw) ?? .unknown
+    }
+}
+
 public struct MulticaIssueContext: Codable, Hashable, Sendable {
     public let workspaceId: String?
     public let workspaceSlug: String?
@@ -1896,6 +1907,9 @@ public struct MulticaIssueContext: Codable, Hashable, Sendable {
     public let rootTitle: String?
     public let rootIssueUrl: String?
     public let issueTree: [MulticaIssueNode]?
+    public let ownership: MulticaOwnership?
+    public let ownerUserId: String?
+    public let ownerName: String?
 
     public init(
         workspaceId: String? = nil,
@@ -1915,7 +1929,10 @@ public struct MulticaIssueContext: Codable, Hashable, Sendable {
         rootIdentifier: String? = nil,
         rootTitle: String? = nil,
         rootIssueUrl: String? = nil,
-        issueTree: [MulticaIssueNode]? = nil
+        issueTree: [MulticaIssueNode]? = nil,
+        ownership: MulticaOwnership? = nil,
+        ownerUserId: String? = nil,
+        ownerName: String? = nil
     ) {
         self.workspaceId = workspaceId
         self.workspaceSlug = workspaceSlug
@@ -1935,12 +1952,16 @@ public struct MulticaIssueContext: Codable, Hashable, Sendable {
         self.rootTitle = rootTitle
         self.rootIssueUrl = rootIssueUrl
         self.issueTree = issueTree
+        self.ownership = ownership
+        self.ownerUserId = ownerUserId
+        self.ownerName = ownerName
     }
 
     private enum CodingKeys: String, CodingKey {
         case workspaceId, workspaceSlug, taskShortId, issueId, identifier, title
         case status, statusCategory, assignee, triggerKind, triggerSummary, targetRepo
         case issueUrl, rootIssueId, rootIdentifier, rootTitle, rootIssueUrl, issueTree
+        case ownership, ownerUserId, ownerName
     }
 
     public init(from decoder: Decoder) throws {
@@ -1963,6 +1984,9 @@ public struct MulticaIssueContext: Codable, Hashable, Sendable {
         rootTitle = container.tolerant(String.self, forKey: .rootTitle)
         rootIssueUrl = container.tolerant(String.self, forKey: .rootIssueUrl)
         issueTree = container.tolerant([MulticaIssueNode].self, forKey: .issueTree)
+        ownership = container.tolerant(MulticaOwnership.self, forKey: .ownership)
+        ownerUserId = container.tolerant(String.self, forKey: .ownerUserId)
+        ownerName = container.tolerant(String.self, forKey: .ownerName)
     }
 
     public var triggerLabel: String? {
@@ -2569,6 +2593,12 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
     public let executionSurface: ExecutionSurface?
     /// Phase 5: 无窗任务排队的在途实时纠偏摘要。旧版 daemon 不发该字段 → nil。
     public let pendingHeadlessSteering: PendingHeadlessSteeringSummary?
+    /// Phase 6A: 当前波次的实时微调 / 急停能力声明。旧版 daemon 不发该字段 → nil。
+    public let steeringCapabilities: WaveSteeringCapabilities?
+    /// Phase 6B: Worktree 隔离元数据。旧版 daemon 不发该字段 → nil。
+    public let worktreeMeta: WorktreeMeta?
+    /// Phase 6B: 同仓兄弟 Worktree 触及相同文件的柔和提示列表。旧版 daemon 不发该字段 → nil。
+    public let siblingWorktreeOverlaps: [SiblingWorktreeOverlap]?
     /// 来源会话本地文件路径（由 daemon 透传）。旧版 daemon 不发该字段 → nil。
     public let primarySourcePath: String?
 
@@ -2583,7 +2613,8 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         case activeAlertBanner, liveProgressNote, planSteps, deliveryReceipt, activeGuardrail
         case fileConflicts, handoffSummary, policyViolations, historicalTrap, stopAttribution
         case multicaIssue, liveTelemetry, sessionHygiene, silentRisk, checkpoint
-        case executionSurface, pendingHeadlessSteering, primarySourcePath
+        case executionSurface, pendingHeadlessSteering, steeringCapabilities, worktreeMeta
+        case siblingWorktreeOverlaps, primarySourcePath
     }
 
     public init(from decoder: Decoder) throws {
@@ -2647,11 +2678,26 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         checkpoint = container.tolerant(WaveCheckpointInfo.self, forKey: .checkpoint)
         executionSurface = container.tolerant(ExecutionSurface.self, forKey: .executionSurface)
         pendingHeadlessSteering = container.tolerant(PendingHeadlessSteeringSummary.self, forKey: .pendingHeadlessSteering)
+        steeringCapabilities = container.tolerant(WaveSteeringCapabilities.self, forKey: .steeringCapabilities)
+        worktreeMeta = container.tolerant(WorktreeMeta.self, forKey: .worktreeMeta)
+        siblingWorktreeOverlaps = container.lossyOptionalArray(SiblingWorktreeOverlap.self, forKey: .siblingWorktreeOverlaps)
         primarySourcePath = container.tolerant(String.self, forKey: .primarySourcePath)
     }
 
     public var isHeadlessOrchestrated: Bool {
         executionSurface == .headlessOrchestrated || multicaIssue != nil
+    }
+
+    public var canSoftInjectSteering: Bool {
+        steeringCapabilities?.canSoftInject ?? isHeadlessOrchestrated
+    }
+
+    public var canHardBrakeSteering: Bool {
+        steeringCapabilities?.canHardBrake ?? isHeadlessOrchestrated
+    }
+
+    public var supportsLiveSteering: Bool {
+        canSoftInjectSteering || canHardBrakeSteering
     }
 
     /// 是否真的跑过并落地了 AI 解读（`nil` / `false` 都算没跑过）。
@@ -2797,6 +2843,9 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
             checkpoint: checkpoint,
             executionSurface: executionSurface,
             pendingHeadlessSteering: pendingHeadlessSteering,
+            steeringCapabilities: steeringCapabilities,
+            worktreeMeta: worktreeMeta,
+            siblingWorktreeOverlaps: siblingWorktreeOverlaps,
             primarySourcePath: primarySourcePath
         )
     }
@@ -2854,6 +2903,9 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         checkpoint: WaveCheckpointInfo? = nil,
         executionSurface: ExecutionSurface? = nil,
         pendingHeadlessSteering: PendingHeadlessSteeringSummary? = nil,
+        steeringCapabilities: WaveSteeringCapabilities? = nil,
+        worktreeMeta: WorktreeMeta? = nil,
+        siblingWorktreeOverlaps: [SiblingWorktreeOverlap]? = nil,
         primarySourcePath: String? = nil
     ) {
         self.id = id
@@ -2908,7 +2960,38 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         self.checkpoint = checkpoint
         self.executionSurface = executionSurface
         self.pendingHeadlessSteering = pendingHeadlessSteering
+        self.steeringCapabilities = steeringCapabilities
+        self.worktreeMeta = worktreeMeta
+        self.siblingWorktreeOverlaps = siblingWorktreeOverlaps
         self.primarySourcePath = primarySourcePath
+    }
+}
+
+/// Phase 6A: 当前波次的实时微调 / 急停能力声明。
+public struct WaveSteeringCapabilities: Codable, Equatable, Sendable {
+    public let canSoftInject: Bool
+    public let canHardBrake: Bool
+    public let note: String?
+
+    public init(
+        canSoftInject: Bool,
+        canHardBrake: Bool,
+        note: String? = nil
+    ) {
+        self.canSoftInject = canSoftInject
+        self.canHardBrake = canHardBrake
+        self.note = note
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case canSoftInject, canHardBrake, note
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        canSoftInject = container.tolerant(Bool.self, forKey: .canSoftInject) ?? false
+        canHardBrake = container.tolerant(Bool.self, forKey: .canHardBrake) ?? false
+        note = container.tolerant(String.self, forKey: .note)
     }
 }
 
@@ -2930,21 +3013,24 @@ public struct PendingHeadlessSteeringSummary: Codable, Sendable, Equatable {
     public let mode: HeadlessSteeringMode
     public let message: String
     public let createdAt: Double
+    public let sessionId: String?
 
     public init(
         id: String,
         mode: HeadlessSteeringMode,
         message: String,
-        createdAt: Double = 0
+        createdAt: Double = 0,
+        sessionId: String? = nil
     ) {
         self.id = id
         self.mode = mode
         self.message = message
         self.createdAt = createdAt
+        self.sessionId = sessionId
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, mode, message, createdAt
+        case id, mode, message, createdAt, sessionId
     }
 
     public init(from decoder: Decoder) throws {
@@ -2953,6 +3039,7 @@ public struct PendingHeadlessSteeringSummary: Codable, Sendable, Equatable {
         mode = container.tolerant(HeadlessSteeringMode.self, forKey: .mode) ?? .softInject
         message = container.tolerant(String.self, forKey: .message) ?? ""
         createdAt = container.tolerant(Double.self, forKey: .createdAt) ?? 0
+        sessionId = container.tolerant(String.self, forKey: .sessionId)
     }
 }
 
@@ -3167,6 +3254,183 @@ public struct WorkspaceGitSummary: Codable, Equatable, Sendable {
     }
 }
 
+/// Phase 6B: Git Worktree 隔离工作区元数据。
+public struct WorktreeMeta: Codable, Equatable, Sendable {
+    public let isWorktree: Bool
+    public let mainRepoRoot: String
+    public let branch: String?
+    public let siblingWorkspaceIds: [String]
+
+    public init(
+        isWorktree: Bool = false,
+        mainRepoRoot: String = "",
+        branch: String? = nil,
+        siblingWorkspaceIds: [String] = []
+    ) {
+        self.isWorktree = isWorktree
+        self.mainRepoRoot = mainRepoRoot
+        self.branch = branch
+        self.siblingWorkspaceIds = siblingWorkspaceIds
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case isWorktree, mainRepoRoot, branch, siblingWorkspaceIds
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        isWorktree = container.tolerant(Bool.self, forKey: .isWorktree) ?? false
+        mainRepoRoot = container.tolerant(String.self, forKey: .mainRepoRoot) ?? ""
+        branch = container.tolerant(String.self, forKey: .branch)
+        siblingWorkspaceIds = container.tolerant([String].self, forKey: .siblingWorkspaceIds) ?? []
+    }
+}
+
+/// Phase 6B: 同仓兄弟 Worktree 触及相同文件的轻量重叠提示。
+public struct SiblingWorktreeOverlap: Codable, Equatable, Sendable, Identifiable {
+    public let filePath: String
+    public let fileName: String
+    public let siblingWorkspaceId: String
+    public let siblingWorkspaceName: String
+    public let siblingBranch: String?
+    public var id: String { "\(siblingWorkspaceId)::\(filePath)" }
+
+    public init(
+        filePath: String,
+        fileName: String,
+        siblingWorkspaceId: String,
+        siblingWorkspaceName: String,
+        siblingBranch: String? = nil
+    ) {
+        self.filePath = filePath
+        self.fileName = fileName
+        self.siblingWorkspaceId = siblingWorkspaceId
+        self.siblingWorkspaceName = siblingWorkspaceName
+        self.siblingBranch = siblingBranch
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case filePath, fileName, siblingWorkspaceId, siblingWorkspaceName, siblingBranch
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedPath = container.tolerant(String.self, forKey: .filePath) ?? ""
+        filePath = decodedPath
+        let decodedName = container.tolerant(String.self, forKey: .fileName) ?? ""
+        fileName = decodedName.isEmpty ? (decodedPath as NSString).lastPathComponent : decodedName
+        siblingWorkspaceId = container.tolerant(String.self, forKey: .siblingWorkspaceId) ?? ""
+        siblingWorkspaceName = container.tolerant(String.self, forKey: .siblingWorkspaceName) ?? ""
+        siblingBranch = container.tolerant(String.self, forKey: .siblingBranch)
+    }
+}
+
+/// Phase 6B: Worktree 相对基线的差异摘要。
+public struct WorktreeDiffSummary: Codable, Equatable, Sendable {
+    public let worktreePath: String
+    public let branch: String?
+    public let baseRef: String
+    public let aheadCommitCount: Int
+    public let dirtyFileCount: Int
+    public let changedFiles: [String]
+    public let addedLines: Int
+    public let removedLines: Int
+
+    public init(
+        worktreePath: String,
+        branch: String? = nil,
+        baseRef: String = "",
+        aheadCommitCount: Int = 0,
+        dirtyFileCount: Int = 0,
+        changedFiles: [String] = [],
+        addedLines: Int = 0,
+        removedLines: Int = 0
+    ) {
+        self.worktreePath = worktreePath
+        self.branch = branch
+        self.baseRef = baseRef
+        self.aheadCommitCount = aheadCommitCount
+        self.dirtyFileCount = dirtyFileCount
+        self.changedFiles = changedFiles
+        self.addedLines = addedLines
+        self.removedLines = removedLines
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case worktreePath, branch, baseRef, aheadCommitCount, dirtyFileCount
+        case changedFiles, addedLines, removedLines
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        worktreePath = container.tolerant(String.self, forKey: .worktreePath) ?? ""
+        branch = container.tolerant(String.self, forKey: .branch)
+        baseRef = container.tolerant(String.self, forKey: .baseRef) ?? ""
+        aheadCommitCount = container.tolerant(Int.self, forKey: .aheadCommitCount) ?? 0
+        dirtyFileCount = container.tolerant(Int.self, forKey: .dirtyFileCount) ?? 0
+        changedFiles = container.tolerant([String].self, forKey: .changedFiles) ?? []
+        addedLines = container.tolerant(Int.self, forKey: .addedLines) ?? 0
+        removedLines = container.tolerant(Int.self, forKey: .removedLines) ?? 0
+    }
+}
+
+/// Phase 6B: Daemon 回执的 Worktree 创建 / 检查 / 合回 / 清理结果。
+public struct WorktreeActionResult: Codable, Equatable, Sendable {
+    public let action: String // "create" | "inspect" | "merge_back" | "remove"
+    public let ok: Bool
+    public let summary: String
+    public let worktreePath: String?
+    public let mainRepoRoot: String?
+    public let branch: String?
+    public let checkpointRef: String?
+    public let conflictFiles: [String]?
+    public let diffSummary: WorktreeDiffSummary?
+    public let error: String?
+
+    public init(
+        action: String,
+        ok: Bool,
+        summary: String,
+        worktreePath: String? = nil,
+        mainRepoRoot: String? = nil,
+        branch: String? = nil,
+        checkpointRef: String? = nil,
+        conflictFiles: [String]? = nil,
+        diffSummary: WorktreeDiffSummary? = nil,
+        error: String? = nil
+    ) {
+        self.action = action
+        self.ok = ok
+        self.summary = summary
+        self.worktreePath = worktreePath
+        self.mainRepoRoot = mainRepoRoot
+        self.branch = branch
+        self.checkpointRef = checkpointRef
+        self.conflictFiles = conflictFiles
+        self.diffSummary = diffSummary
+        self.error = error
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case action, ok, summary, worktreePath, mainRepoRoot, branch
+        case checkpointRef, conflictFiles, diffSummary, error
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        action = container.tolerant(String.self, forKey: .action) ?? ""
+        ok = container.tolerant(Bool.self, forKey: .ok) ?? false
+        summary = container.tolerant(String.self, forKey: .summary) ?? ""
+        worktreePath = container.tolerant(String.self, forKey: .worktreePath)
+        mainRepoRoot = container.tolerant(String.self, forKey: .mainRepoRoot)
+        branch = container.tolerant(String.self, forKey: .branch)
+        checkpointRef = container.tolerant(String.self, forKey: .checkpointRef)
+        conflictFiles = container.tolerant([String].self, forKey: .conflictFiles)
+        diffSummary = container.tolerant(WorktreeDiffSummary.self, forKey: .diffSummary)
+        error = container.tolerant(String.self, forKey: .error)
+    }
+}
+
 /// 一个项目目录的工作区视角摘要（顶部 Tab 的数据源）。
 public struct WorkspaceSummary: Codable, Sendable, Identifiable, Equatable {
     public let id: String
@@ -3192,6 +3456,14 @@ public struct WorkspaceSummary: Codable, Sendable, Identifiable, Equatable {
     public let gitSummary: WorkspaceGitSummary?
     /// Multica 需求上下文。旧版 daemon 不发 → nil。
     public let multicaRequirement: MulticaIssueContext?
+    /// Phase 6B: Worktree 隔离元数据。旧版 daemon 不发 → nil。
+    public let worktreeMeta: WorktreeMeta?
+    /// Phase 6B: 同仓兄弟 Worktree 触及相同文件的柔和提示列表。旧版 daemon 不发 → nil。
+    public let siblingWorktreeOverlaps: [SiblingWorktreeOverlap]?
+    /// Multica 任务归属视角。旧版 daemon 不发 → nil。
+    public let ownership: MulticaOwnership?
+    /// Multica 任务归属人展示名。旧版 daemon 不发 → nil。
+    public let ownerName: String?
 
     public init(
         id: String,
@@ -3211,7 +3483,11 @@ public struct WorkspaceSummary: Codable, Sendable, Identifiable, Equatable {
         fileConflicts: [FileConflictDetail]? = nil,
         activeConflictPrompt: String? = nil,
         gitSummary: WorkspaceGitSummary? = nil,
-        multicaRequirement: MulticaIssueContext? = nil
+        multicaRequirement: MulticaIssueContext? = nil,
+        worktreeMeta: WorktreeMeta? = nil,
+        siblingWorktreeOverlaps: [SiblingWorktreeOverlap]? = nil,
+        ownership: MulticaOwnership? = nil,
+        ownerName: String? = nil
     ) {
         self.id = id
         self.projectName = projectName
@@ -3231,13 +3507,18 @@ public struct WorkspaceSummary: Codable, Sendable, Identifiable, Equatable {
         self.activeConflictPrompt = activeConflictPrompt
         self.gitSummary = gitSummary
         self.multicaRequirement = multicaRequirement
+        self.worktreeMeta = worktreeMeta
+        self.siblingWorktreeOverlaps = siblingWorktreeOverlaps
+        self.ownership = ownership
+        self.ownerName = ownerName
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, projectName, cwd, agentTypes, primarySessionId, isBusy, activeWorkerCount
         case totalSessionCount, health, lastActivityAt, headline, waves, steeringGuidance
         case activeAlertBanner, fileConflicts, activeConflictPrompt, gitSummary
-        case multicaRequirement
+        case multicaRequirement, worktreeMeta, siblingWorktreeOverlaps
+        case ownership, ownerName
     }
 
     public init(from decoder: Decoder) throws {
@@ -3262,6 +3543,14 @@ public struct WorkspaceSummary: Codable, Sendable, Identifiable, Equatable {
         activeConflictPrompt = container.tolerant(String.self, forKey: .activeConflictPrompt)
         gitSummary = container.tolerant(WorkspaceGitSummary.self, forKey: .gitSummary)
         multicaRequirement = container.tolerant(MulticaIssueContext.self, forKey: .multicaRequirement)
+        worktreeMeta = container.tolerant(WorktreeMeta.self, forKey: .worktreeMeta)
+        siblingWorktreeOverlaps = container.lossyOptionalArray(SiblingWorktreeOverlap.self, forKey: .siblingWorktreeOverlaps)
+        ownership = container.tolerant(MulticaOwnership.self, forKey: .ownership)
+        ownerName = container.tolerant(String.self, forKey: .ownerName)
+    }
+
+    public var isMulticaWorkspace: Bool {
+        id.hasPrefix("multica:") || multicaRequirement != nil
     }
 
     private static func fallbackProjectName(_ cwd: String) -> String {
@@ -5368,6 +5657,11 @@ public struct ClientFocusState: Codable, Sendable, Equatable {
     public let mountedAntigravitySessionIds: [String]?
     public let deferralMode: String?
     public let updatedAt: Double?
+    public let isScreenLocked: Bool?
+    public let isDisplaysAsleep: Bool?
+    public let isScreensaverRunning: Bool?
+    public let idleSeconds: Double?
+    public let presenceState: String?
 
     public init(
         frontmostBundleId: String? = nil,
@@ -5375,7 +5669,12 @@ public struct ClientFocusState: Codable, Sendable, Equatable {
         frontmostPid: Int? = nil,
         mountedAntigravitySessionIds: [String]? = nil,
         deferralMode: String? = nil,
-        updatedAt: Double? = nil
+        updatedAt: Double? = nil,
+        isScreenLocked: Bool? = nil,
+        isDisplaysAsleep: Bool? = nil,
+        isScreensaverRunning: Bool? = nil,
+        idleSeconds: Double? = nil,
+        presenceState: String? = nil
     ) {
         self.frontmostBundleId = frontmostBundleId
         self.frontmostAppName = frontmostAppName
@@ -5383,11 +5682,18 @@ public struct ClientFocusState: Codable, Sendable, Equatable {
         self.mountedAntigravitySessionIds = mountedAntigravitySessionIds
         self.deferralMode = deferralMode
         self.updatedAt = updatedAt
+        self.isScreenLocked = isScreenLocked
+        self.isDisplaysAsleep = isDisplaysAsleep
+        self.isScreensaverRunning = isScreensaverRunning
+        self.idleSeconds = idleSeconds
+        self.presenceState = presenceState
     }
 
     private enum CodingKeys: String, CodingKey {
         case frontmostBundleId, frontmostAppName, frontmostPid
         case mountedAntigravitySessionIds, deferralMode, updatedAt
+        case isScreenLocked, isDisplaysAsleep, isScreensaverRunning
+        case idleSeconds, presenceState
     }
 
     public init(from decoder: Decoder) throws {
@@ -5398,6 +5704,396 @@ public struct ClientFocusState: Codable, Sendable, Equatable {
         mountedAntigravitySessionIds = container.tolerant([String].self, forKey: .mountedAntigravitySessionIds)
         deferralMode = container.tolerant(String.self, forKey: .deferralMode)
         updatedAt = container.tolerant(Double.self, forKey: .updatedAt)
+        isScreenLocked = container.tolerant(Bool.self, forKey: .isScreenLocked)
+        isDisplaysAsleep = container.tolerant(Bool.self, forKey: .isDisplaysAsleep)
+        isScreensaverRunning = container.tolerant(Bool.self, forKey: .isScreensaverRunning)
+        idleSeconds = container.tolerant(Double.self, forKey: .idleSeconds)
+        presenceState = container.tolerant(String.self, forKey: .presenceState)
+    }
+}
+
+// ============================================================================
+// Away Presence & Remote/Local Notifications (Phase 7A)
+// ============================================================================
+
+public struct OutboundNotifyChannelConfig: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    /// "feishu" | "wecom" | "dingtalk"
+    public let kind: String
+    public let name: String
+    public let enabled: Bool
+    public let webhookUrl: String?
+    public let secret: String?
+
+    public init(
+        id: String = UUID().uuidString,
+        kind: String,
+        name: String,
+        enabled: Bool = true,
+        webhookUrl: String? = nil,
+        secret: String? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.name = name
+        self.enabled = enabled
+        self.webhookUrl = webhookUrl
+        self.secret = secret
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, name, enabled, webhookUrl, secret
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = container.tolerant(String.self, forKey: .id) ?? UUID().uuidString
+        kind = container.tolerant(String.self, forKey: .kind) ?? "feishu"
+        name = container.tolerant(String.self, forKey: .name) ?? ""
+        enabled = container.tolerant(Bool.self, forKey: .enabled) ?? true
+        webhookUrl = container.tolerant(String.self, forKey: .webhookUrl)
+        secret = container.tolerant(String.self, forKey: .secret)
+    }
+}
+
+public struct RemoteNotifyQuietHours: Codable, Sendable, Equatable {
+    public let enabled: Bool
+    public let startHour: Int
+    public let endHour: Int
+
+    public static let `default` = RemoteNotifyQuietHours(
+        enabled: false,
+        startHour: 23,
+        endHour: 8
+    )
+
+    public init(
+        enabled: Bool = false,
+        startHour: Int = 23,
+        endHour: Int = 8
+    ) {
+        self.enabled = enabled
+        self.startHour = startHour
+        self.endHour = endHour
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled, startHour, endHour
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = container.tolerant(Bool.self, forKey: .enabled) ?? false
+        startHour = container.tolerant(Int.self, forKey: .startHour) ?? 23
+        endHour = container.tolerant(Int.self, forKey: .endHour) ?? 8
+    }
+}
+
+public struct RemoteNotifyEvents: Codable, Sendable, Equatable {
+    public let approvalPending: Bool
+    public let stalledOrRedAlert: Bool
+    public let longWaveSettled: Bool
+
+    public static let `default` = RemoteNotifyEvents(
+        approvalPending: true,
+        stalledOrRedAlert: true,
+        longWaveSettled: true
+    )
+
+    public init(
+        approvalPending: Bool = true,
+        stalledOrRedAlert: Bool = true,
+        longWaveSettled: Bool = true
+    ) {
+        self.approvalPending = approvalPending
+        self.stalledOrRedAlert = stalledOrRedAlert
+        self.longWaveSettled = longWaveSettled
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case approvalPending = "approval_pending"
+        case stalledOrRedAlert = "stalled_or_red_alert"
+        case longWaveSettled = "long_wave_settled"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        approvalPending = container.tolerant(Bool.self, forKey: .approvalPending) ?? true
+        stalledOrRedAlert = container.tolerant(Bool.self, forKey: .stalledOrRedAlert) ?? true
+        longWaveSettled = container.tolerant(Bool.self, forKey: .longWaveSettled) ?? true
+    }
+}
+
+public struct InteractionRemoteNotifiedPayload: Codable, Equatable, Sendable {
+    public let requestId: String
+    public let channels: [String]
+    public let supportsRemoteDecision: Bool
+    public let sentAt: Double
+
+    public init(
+        requestId: String,
+        channels: [String] = [],
+        supportsRemoteDecision: Bool = false,
+        sentAt: Double = 0
+    ) {
+        self.requestId = requestId
+        self.channels = channels
+        self.supportsRemoteDecision = supportsRemoteDecision
+        self.sentAt = sentAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case requestId
+        case channels
+        case supportsRemoteDecision
+        case sentAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        requestId = container.tolerant(String.self, forKey: .requestId) ?? ""
+        channels = container.lossyArray(String.self, forKey: .channels)
+        supportsRemoteDecision = container.tolerant(Bool.self, forKey: .supportsRemoteDecision) ?? false
+        sentAt = container.tolerant(Double.self, forKey: .sentAt) ?? 0
+    }
+}
+
+public struct DingtalkStreamConfig: Codable, Equatable, Sendable {
+    public var enabled: Bool
+    public var clientId: String?
+    public var clientSecret: String?
+    public var cardTemplateId: String?
+    public var robotCode: String?
+    public var targetUserIds: [String]
+    public var targetOpenConversationIds: [String]
+    public var allowHighRiskRemoteAllow: Bool
+    public var tokenTtlSec: Int
+
+    public static let `default` = DingtalkStreamConfig()
+
+    public init(
+        enabled: Bool = false,
+        clientId: String? = nil,
+        clientSecret: String? = nil,
+        cardTemplateId: String? = nil,
+        robotCode: String? = nil,
+        targetUserIds: [String] = [],
+        targetOpenConversationIds: [String] = [],
+        allowHighRiskRemoteAllow: Bool = false,
+        tokenTtlSec: Int = 120
+    ) {
+        self.enabled = enabled
+        self.clientId = clientId
+        self.clientSecret = clientSecret
+        self.cardTemplateId = cardTemplateId
+        self.robotCode = robotCode
+        self.targetUserIds = targetUserIds
+        self.targetOpenConversationIds = targetOpenConversationIds
+        self.allowHighRiskRemoteAllow = allowHighRiskRemoteAllow
+        self.tokenTtlSec = tokenTtlSec
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled
+        case clientId
+        case clientSecret
+        case cardTemplateId
+        case robotCode
+        case targetUserIds
+        case targetOpenConversationIds
+        case allowHighRiskRemoteAllow
+        case tokenTtlSec
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = container.tolerant(Bool.self, forKey: .enabled) ?? false
+        clientId = container.tolerant(String.self, forKey: .clientId)
+        clientSecret = container.tolerant(String.self, forKey: .clientSecret)
+        cardTemplateId = container.tolerant(String.self, forKey: .cardTemplateId)
+        robotCode = container.tolerant(String.self, forKey: .robotCode)
+        targetUserIds = container.lossyArray(String.self, forKey: .targetUserIds)
+        targetOpenConversationIds = container.lossyArray(String.self, forKey: .targetOpenConversationIds)
+        allowHighRiskRemoteAllow = container.tolerant(Bool.self, forKey: .allowHighRiskRemoteAllow) ?? false
+        tokenTtlSec = container.tolerant(Int.self, forKey: .tokenTtlSec) ?? 120
+    }
+}
+
+public struct RemoteNotifyConfig: Codable, Sendable, Equatable {
+    public let enabled: Bool
+    public let macosLocalNotificationsEnabled: Bool
+    public let awayIdleThresholdSec: Int
+    public let approvalGraceAwaySec: Int
+    public let approvalGraceActiveSec: Int
+    public let minWaveDurationSec: Int
+    public let cooldownSec: Int
+    public let events: RemoteNotifyEvents
+    public let quietHours: RemoteNotifyQuietHours
+    public let channels: [OutboundNotifyChannelConfig]
+    public var dingtalkStream: DingtalkStreamConfig?
+
+    public static let `default` = RemoteNotifyConfig()
+
+    public var resolvedDingtalkStream: DingtalkStreamConfig {
+        dingtalkStream ?? .default
+    }
+
+    public init(
+        enabled: Bool = false,
+        macosLocalNotificationsEnabled: Bool = false,
+        awayIdleThresholdSec: Int = 300,
+        approvalGraceAwaySec: Int = 5,
+        approvalGraceActiveSec: Int = 0,
+        minWaveDurationSec: Int = 120,
+        cooldownSec: Int = 180,
+        events: RemoteNotifyEvents = .default,
+        quietHours: RemoteNotifyQuietHours = .default,
+        channels: [OutboundNotifyChannelConfig] = [],
+        dingtalkStream: DingtalkStreamConfig? = nil
+    ) {
+        self.enabled = enabled
+        self.macosLocalNotificationsEnabled = macosLocalNotificationsEnabled
+        self.awayIdleThresholdSec = awayIdleThresholdSec
+        self.approvalGraceAwaySec = approvalGraceAwaySec
+        self.approvalGraceActiveSec = approvalGraceActiveSec
+        self.minWaveDurationSec = minWaveDurationSec
+        self.cooldownSec = cooldownSec
+        self.events = events
+        self.quietHours = quietHours
+        self.channels = channels
+        self.dingtalkStream = dingtalkStream
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled
+        case macosLocalNotificationsEnabled
+        case awayIdleThresholdSec
+        case approvalGraceAwaySec
+        case approvalGraceActiveSec
+        case minWaveDurationSec
+        case cooldownSec
+        case events
+        case quietHours
+        case channels
+        case dingtalkStream
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = container.tolerant(Bool.self, forKey: .enabled) ?? false
+        macosLocalNotificationsEnabled = container.tolerant(Bool.self, forKey: .macosLocalNotificationsEnabled) ?? false
+        awayIdleThresholdSec = container.tolerant(Int.self, forKey: .awayIdleThresholdSec) ?? 300
+        approvalGraceAwaySec = container.tolerant(Int.self, forKey: .approvalGraceAwaySec) ?? 5
+        approvalGraceActiveSec = container.tolerant(Int.self, forKey: .approvalGraceActiveSec) ?? 0
+        minWaveDurationSec = container.tolerant(Int.self, forKey: .minWaveDurationSec) ?? 120
+        cooldownSec = container.tolerant(Int.self, forKey: .cooldownSec) ?? 180
+        events = container.tolerant(RemoteNotifyEvents.self, forKey: .events) ?? .default
+        quietHours = container.tolerant(RemoteNotifyQuietHours.self, forKey: .quietHours) ?? .default
+        channels = container.lossyArray(OutboundNotifyChannelConfig.self, forKey: .channels)
+        dingtalkStream = container.tolerant(DingtalkStreamConfig.self, forKey: .dingtalkStream)
+    }
+}
+
+public struct OutboundChannelDispatchResult: Codable, Sendable, Equatable {
+    public let channelId: String
+    public let channelName: String
+    /// "feishu" | "wecom" | "dingtalk" | "dingtalk_stream"
+    public let kind: String
+    public let ok: Bool
+    public let statusCode: Int?
+    public let latencyMs: Int
+    public let error: String?
+
+    public init(
+        channelId: String,
+        channelName: String,
+        kind: String,
+        ok: Bool,
+        statusCode: Int? = nil,
+        latencyMs: Int = 0,
+        error: String? = nil
+    ) {
+        self.channelId = channelId
+        self.channelName = channelName
+        self.kind = kind
+        self.ok = ok
+        self.statusCode = statusCode
+        self.latencyMs = latencyMs
+        self.error = error
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case channelId, channelName, kind, ok, statusCode, latencyMs, error
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        channelId = container.tolerant(String.self, forKey: .channelId) ?? ""
+        channelName = container.tolerant(String.self, forKey: .channelName) ?? ""
+        kind = container.tolerant(String.self, forKey: .kind) ?? "feishu"
+        ok = container.tolerant(Bool.self, forKey: .ok) ?? false
+        statusCode = container.tolerant(Int.self, forKey: .statusCode)
+        latencyMs = container.tolerant(Int.self, forKey: .latencyMs) ?? 0
+        error = container.tolerant(String.self, forKey: .error)
+    }
+}
+
+public struct LocalNotificationPayload: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let eventKind: String
+    public let title: String
+    public let subtitle: String?
+    public let body: String
+    public let workspaceId: String?
+    public let cwd: String?
+    public let sessionId: String?
+    public let requestId: String?
+    public let severity: String
+    public let createdAt: Double
+
+    public init(
+        id: String = UUID().uuidString,
+        eventKind: String,
+        title: String,
+        subtitle: String? = nil,
+        body: String,
+        workspaceId: String? = nil,
+        cwd: String? = nil,
+        sessionId: String? = nil,
+        requestId: String? = nil,
+        severity: String = "info",
+        createdAt: Double = 0
+    ) {
+        self.id = id
+        self.eventKind = eventKind
+        self.title = title
+        self.subtitle = subtitle
+        self.body = body
+        self.workspaceId = workspaceId
+        self.cwd = cwd
+        self.sessionId = sessionId
+        self.requestId = requestId
+        self.severity = severity
+        self.createdAt = createdAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, eventKind, title, subtitle, body, workspaceId, cwd, sessionId, requestId, severity, createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = container.tolerant(String.self, forKey: .id) ?? UUID().uuidString
+        eventKind = container.tolerant(String.self, forKey: .eventKind) ?? "info"
+        title = container.tolerant(String.self, forKey: .title) ?? ""
+        subtitle = container.tolerant(String.self, forKey: .subtitle)
+        body = container.tolerant(String.self, forKey: .body) ?? ""
+        workspaceId = container.tolerant(String.self, forKey: .workspaceId)
+        cwd = container.tolerant(String.self, forKey: .cwd)
+        sessionId = container.tolerant(String.self, forKey: .sessionId)
+        requestId = container.tolerant(String.self, forKey: .requestId)
+        severity = container.tolerant(String.self, forKey: .severity) ?? "info"
+        createdAt = container.tolerant(Double.self, forKey: .createdAt) ?? 0
     }
 }
 
@@ -7352,6 +8048,26 @@ public enum IpcServerMessage: Sendable, Equatable {
     case waveCheckpointResult(WaveCheckpointActionResult)
     /// Phase 5 (P7/S4): 无窗纠偏排队、撤回或平台评论回执。
     case headlessControlResult(HeadlessControlActionResult)
+    /// Phase 7A: 远程/本地通知配置快照与在线状态回执。
+    case notifyConfigSnapshot(
+        requestId: String?,
+        config: RemoteNotifyConfig,
+        presenceState: String?,
+        error: String?
+    )
+    /// Phase 7A: 远程出站通道测试回执。
+    case notifyTestResult(
+        requestId: String,
+        ok: Bool,
+        summary: String,
+        results: [OutboundChannelDispatchResult]
+    )
+    /// Phase 7A: 守护进程触发的 macOS 本地系统通知。
+    case localNotification(LocalNotificationPayload)
+    /// Phase 7B: 该交互请求已推送至远程值守/审批渠道。
+    case interactionRemoteNotified(InteractionRemoteNotifiedPayload)
+    /// Phase 6B: Worktree 创建 / 检查 / 合回 / 清理结果回执。
+    case worktreeActionResult(requestId: String, result: WorktreeActionResult)
 }
 
 extension IpcServerMessage: Decodable {
@@ -7364,6 +8080,7 @@ extension IpcServerMessage: Decodable {
         case managedArtifacts, snapshot, lastActionMessage, lastActionOk
         case llmConfig, result
         case approvalAudit, audit, lastRuleNotice
+        case config, presenceState, summary, results, payload, notification
     }
 
     public init(from decoder: Decoder) throws {
@@ -7519,6 +8236,55 @@ extension IpcServerMessage: Decodable {
                 result = try HeadlessControlActionResult(from: decoder)
             }
             self = .headlessControlResult(result)
+        case "notify_config_snapshot":
+            let requestId = container.tolerant(String.self, forKey: .requestId)
+            let config = container.tolerant(RemoteNotifyConfig.self, forKey: .config) ?? .default
+            let presenceState = container.tolerant(String.self, forKey: .presenceState)
+            let error = container.tolerant(String.self, forKey: .error)
+            self = .notifyConfigSnapshot(
+                requestId: requestId,
+                config: config,
+                presenceState: presenceState,
+                error: error
+            )
+        case "notify_test_result":
+            let requestId = container.tolerant(String.self, forKey: .requestId) ?? ""
+            let ok = container.tolerant(Bool.self, forKey: .ok) ?? false
+            let summary = container.tolerant(String.self, forKey: .summary) ?? ""
+            let results = container.lossyArray(OutboundChannelDispatchResult.self, forKey: .results)
+            self = .notifyTestResult(
+                requestId: requestId,
+                ok: ok,
+                summary: summary,
+                results: results
+            )
+        case "local_notification":
+            let payload: LocalNotificationPayload
+            if let nestedPayload = container.tolerant(LocalNotificationPayload.self, forKey: .payload) {
+                payload = nestedPayload
+            } else if let nestedNotification = container.tolerant(LocalNotificationPayload.self, forKey: .notification) {
+                payload = nestedNotification
+            } else {
+                payload = try LocalNotificationPayload(from: decoder)
+            }
+            self = .localNotification(payload)
+        case "interaction_remote_notified":
+            let payload: InteractionRemoteNotifiedPayload
+            if let nestedPayload = container.tolerant(InteractionRemoteNotifiedPayload.self, forKey: .payload) {
+                payload = nestedPayload
+            } else {
+                payload = try InteractionRemoteNotifiedPayload(from: decoder)
+            }
+            self = .interactionRemoteNotified(payload)
+        case "worktree_action_result":
+            let requestId = container.tolerant(String.self, forKey: .requestId) ?? ""
+            let result: WorktreeActionResult
+            if let nested = container.tolerant(WorktreeActionResult.self, forKey: .result) {
+                result = nested
+            } else {
+                result = try WorktreeActionResult(from: decoder)
+            }
+            self = .worktreeActionResult(requestId: requestId, result: result)
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .type,
@@ -7587,8 +8353,8 @@ public enum IpcClientMessage: Sendable, Encodable {
         mode: HeadlessSteeringMode,
         message: String
     )
-    /// Phase 5 (S4): 撤回排队中的无窗纠偏指令。
-    case headlessSteerClear(requestId: String, cwd: String)
+    /// Phase 5 (S4) / 6A: 撤回排队中的实时纠偏指令（可选按 sessionId 精准定位）。
+    case headlessSteerClear(requestId: String, cwd: String, sessionId: String? = nil)
     /// Phase 5 (S4): 任务结束后直接向外部编排平台回写评论唤醒重跑。
     case orchestratorPostComment(
         requestId: String,
@@ -7640,6 +8406,44 @@ public enum IpcClientMessage: Sendable, Encodable {
         reason: String?,
         sessionId: String?
     )
+    /// Phase 7A: 查询远程/本地通知配置。
+    case notifyConfigGet(requestId: String)
+    /// Phase 7A: 更新远程/本地通知配置。
+    case notifyConfigUpdate(requestId: String, config: RemoteNotifyConfig)
+    /// Phase 7A: 发送远程出站通知测试消息。
+    case notifyTest(requestId: String, channelId: String? = nil)
+    /// Phase 6B: 创建独立 Git Worktree 隔离冲突会话。
+    case worktreeCreate(
+        requestId: String,
+        repoRoot: String,
+        baseRef: String?,
+        branchSlug: String,
+        targetDir: String?
+    )
+    /// Phase 6B: 检查 Worktree 相对基线的差异摘要。
+    case worktreeInspect(
+        requestId: String,
+        worktreePath: String,
+        baseRef: String?
+    )
+    /// Phase 6B: 安全拍快照并将 Worktree 分支合回主仓。
+    case worktreeMergeBack(
+        requestId: String,
+        mainRepoRoot: String,
+        worktreePath: String,
+        branch: String,
+        strategy: String
+    )
+    /// Phase 6B: 清理并移除 Worktree（可选删除分支）。
+    case worktreeRemove(
+        requestId: String,
+        mainRepoRoot: String,
+        worktreePath: String,
+        deleteBranch: Bool,
+        force: Bool
+    )
+    /// 同步「只看我的」聚焦开关与已认领工作区标识集合。
+    case focusFilterUpdate(focusMineOnly: Bool, claimedKeys: [String])
 
     private enum CodingKeys: String, CodingKey {
         case type, ts, sessionId, episodeId, turnId, response, decision, control, state, days, sync
@@ -7652,6 +8456,10 @@ public enum IpcClientMessage: Sendable, Encodable {
         case scope, ruleId, pattern, action, reason, filePath
         case kind, agent, projectName, title, detail, command
         case message, provider, issueId, content
+        case channelId
+        case repoRoot, baseRef, branchSlug, targetDir, worktreePath, mainRepoRoot, branch, strategy
+        case deleteBranch
+        case focusMineOnly, claimedKeys
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -7730,10 +8538,14 @@ public enum IpcClientMessage: Sendable, Encodable {
             try container.encodeIfPresent(sessionId, forKey: .sessionId)
             try container.encode(mode, forKey: .mode)
             try container.encode(message, forKey: .message)
-        case let .headlessSteerClear(requestId, cwd):
+        case let .headlessSteerClear(requestId, cwd, sessionId):
             try container.encode("headless_steer_clear", forKey: .type)
             try container.encode(requestId, forKey: .requestId)
             try container.encode(cwd, forKey: .cwd)
+            if let trimmedSessionId = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !trimmedSessionId.isEmpty {
+                try container.encode(trimmedSessionId, forKey: .sessionId)
+            }
         case let .orchestratorPostComment(requestId, provider, issueId, cwd, content):
             try container.encode("orchestrator_post_comment", forKey: .type)
             try container.encode(requestId, forKey: .requestId)
@@ -7785,6 +8597,47 @@ public enum IpcClientMessage: Sendable, Encodable {
             try container.encodeIfPresent(command, forKey: .command)
             try container.encodeIfPresent(reason, forKey: .reason)
             try container.encodeIfPresent(sessionId, forKey: .sessionId)
+        case let .notifyConfigGet(requestId):
+            try container.encode("notify_config_get", forKey: .type)
+            try container.encode(requestId, forKey: .requestId)
+        case let .notifyConfigUpdate(requestId, config):
+            try container.encode("notify_config_update", forKey: .type)
+            try container.encode(requestId, forKey: .requestId)
+            try container.encode(config, forKey: .config)
+        case let .notifyTest(requestId, channelId):
+            try container.encode("notify_test", forKey: .type)
+            try container.encode(requestId, forKey: .requestId)
+            try container.encodeIfPresent(channelId, forKey: .channelId)
+        case let .worktreeCreate(requestId, repoRoot, baseRef, branchSlug, targetDir):
+            try container.encode("worktree_create", forKey: .type)
+            try container.encode(requestId, forKey: .requestId)
+            try container.encode(repoRoot, forKey: .repoRoot)
+            try container.encodeIfPresent(baseRef, forKey: .baseRef)
+            try container.encode(branchSlug, forKey: .branchSlug)
+            try container.encodeIfPresent(targetDir, forKey: .targetDir)
+        case let .worktreeInspect(requestId, worktreePath, baseRef):
+            try container.encode("worktree_inspect", forKey: .type)
+            try container.encode(requestId, forKey: .requestId)
+            try container.encode(worktreePath, forKey: .worktreePath)
+            try container.encodeIfPresent(baseRef, forKey: .baseRef)
+        case let .worktreeMergeBack(requestId, mainRepoRoot, worktreePath, branch, strategy):
+            try container.encode("worktree_merge_back", forKey: .type)
+            try container.encode(requestId, forKey: .requestId)
+            try container.encode(mainRepoRoot, forKey: .mainRepoRoot)
+            try container.encode(worktreePath, forKey: .worktreePath)
+            try container.encode(branch, forKey: .branch)
+            try container.encode(strategy, forKey: .strategy)
+        case let .worktreeRemove(requestId, mainRepoRoot, worktreePath, deleteBranch, force):
+            try container.encode("worktree_remove", forKey: .type)
+            try container.encode(requestId, forKey: .requestId)
+            try container.encode(mainRepoRoot, forKey: .mainRepoRoot)
+            try container.encode(worktreePath, forKey: .worktreePath)
+            try container.encode(deleteBranch, forKey: .deleteBranch)
+            try container.encode(force, forKey: .force)
+        case let .focusFilterUpdate(focusMineOnly, claimedKeys):
+            try container.encode("focus_filter_update", forKey: .type)
+            try container.encode(focusMineOnly, forKey: .focusMineOnly)
+            try container.encode(claimedKeys, forKey: .claimedKeys)
         }
     }
 }

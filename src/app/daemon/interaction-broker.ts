@@ -139,6 +139,9 @@ export interface InteractionBrokerOptions {
     request: InteractionRequest,
   ) => readonly ActivePeerMutation[];
   readonly hasActiveWaveCheckpoint?: (cwd: string) => boolean;
+  readonly onRequestEnqueued?: (request: InteractionRequest) => void;
+  readonly onRequestSettled?: (requestId: string, response: InteractionResponse) => void;
+  readonly hasRemoteFallbackSubscribers?: () => boolean;
 }
 
 /**
@@ -355,7 +358,7 @@ export class InteractionBroker {
         reason: '已命中本次会话始终允许规则',
       };
     }
-    if (!context.hasSubscribers) {
+    if (!context.hasSubscribers && !(this.options.hasRemoteFallbackSubscribers?.() ?? false)) {
       return {
         requestId: enriched.requestId,
         action: 'fallback_native',
@@ -513,6 +516,11 @@ export class InteractionBroker {
         request: enriched,
         ts: this.options.now(),
       });
+      try {
+        this.options.onRequestEnqueued?.(enriched);
+      } catch {
+        // Fail-open: never break interaction queueing on notification callback
+      }
     });
   }
 
@@ -828,6 +836,11 @@ export class InteractionBroker {
     });
     if (shouldEmitAudit) {
       this.emitAuditChanged(lastRuleNotice);
+    }
+    try {
+      this.options.onRequestSettled?.(requestId, effectiveResponse);
+    } catch {
+      // Fail-open: never break interaction settle on notification callback
     }
     entry.resolve(effectiveResponse);
     return effectiveResponse;

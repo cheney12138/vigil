@@ -6,6 +6,7 @@ import type {
   ExecutionSurface,
   HeadlessSteeringMode,
   PendingHeadlessSteeringSummary,
+  WaveSteeringCapabilities,
 } from './headless-control.js';
 
 export type {
@@ -13,6 +14,7 @@ export type {
   HeadlessGitGuardMatch,
   HeadlessSteeringMode,
   PendingHeadlessSteeringSummary,
+  WaveSteeringCapabilities,
 } from './headless-control.js';
 
 export type ActionCategory = 'inspect' | 'probe' | 'mutate' | 'verify' | 'other';
@@ -728,6 +730,9 @@ export interface WorkspaceGroundTruth {
   readonly isGitRepo: boolean;
   readonly branch?: string;
   readonly headCommit?: string;
+  readonly gitCommonDir?: string;
+  readonly isWorktree?: boolean;
+  readonly mainRepoRoot?: string;
   readonly modifiedFiles: readonly string[];
   readonly untrackedFiles: readonly string[];
   /** Per-file line deltas from `git diff --numstat` (+ capped line counts for untracked text files). */
@@ -752,6 +757,21 @@ export interface WorkspaceGitSummary {
   readonly totalAddedLines: number;
   readonly totalRemovedLines: number;
   readonly capturedAt: number;
+}
+
+export interface WorktreeMeta {
+  readonly isWorktree: boolean;
+  readonly mainRepoRoot: string;
+  readonly branch?: string;
+  readonly siblingWorkspaceIds: readonly string[];
+}
+
+export interface SiblingWorktreeOverlap {
+  readonly filePath: string;
+  readonly fileName: string;
+  readonly siblingWorkspaceId: string;
+  readonly siblingWorkspaceName: string;
+  readonly siblingBranch?: string;
 }
 
 // ============================================================================
@@ -898,6 +918,9 @@ export interface WorkWave {
   readonly multicaIssue?: MulticaIssueContext;
   readonly executionSurface?: ExecutionSurface;
   readonly pendingHeadlessSteering?: PendingHeadlessSteeringSummary;
+  readonly steeringCapabilities?: WaveSteeringCapabilities;
+  readonly worktreeMeta?: WorktreeMeta;
+  readonly siblingWorktreeOverlaps?: readonly SiblingWorktreeOverlap[];
 }
 
 export type MulticaTriggerKind = 'ownership' | 'comment' | 'wakeup' | 'run';
@@ -913,6 +936,8 @@ export interface MulticaIssueNode {
   readonly depth: number;
 }
 
+export type MulticaOwnership = 'mine' | 'others' | 'unknown';
+
 export interface MulticaIssueContext {
   readonly workspaceId?: string;
   readonly workspaceSlug?: string;
@@ -923,6 +948,9 @@ export interface MulticaIssueContext {
   readonly status?: string;
   readonly statusCategory?: string;
   readonly assignee?: string;
+  readonly ownership?: MulticaOwnership;
+  readonly ownerUserId?: string;
+  readonly ownerName?: string;
   readonly triggerKind?: MulticaTriggerKind;
   readonly triggerSummary?: string;
   readonly targetRepo?: string;
@@ -956,7 +984,11 @@ export interface WorkspaceSummary {
   readonly activeConflictPrompt?: string;
   /** Concise read-only Git worktree digest for Git repositories (0-Token). */
   readonly gitSummary?: WorkspaceGitSummary;
+  readonly worktreeMeta?: WorktreeMeta;
+  readonly siblingWorktreeOverlaps?: readonly SiblingWorktreeOverlap[];
   readonly multicaRequirement?: MulticaIssueContext;
+  readonly ownership?: MulticaOwnership;
+  readonly ownerName?: string;
 }
 
 export type NotchDotTone = 'idle' | 'active' | 'watch' | 'alert';

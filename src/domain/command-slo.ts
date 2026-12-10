@@ -49,6 +49,24 @@ const WRAPPER_BINS = new Set([
   'exec',
 ]);
 
+const XARGS_VALUE_FLAGS = new Set([
+  '-n',
+  '-P',
+  '-I',
+  '-J',
+  '-L',
+  '-s',
+  '-d',
+  '-E',
+  '--max-args',
+  '--max-procs',
+  '--replace',
+  '--delimiter',
+  '--eof',
+  '--max-chars',
+  '--max-lines',
+]);
+
 const SETUP_OR_SINK_BINS = new Set([
   'cd',
   'pushd',
@@ -317,6 +335,44 @@ const T3_COMMANDS = new Set([
 
 const T4_DEV_SCRIPTS = new Set(['dev', 'start', 'serve', 'watch', 'preview', 'storybook']);
 
+const NON_COMMAND_TOKENS = new Set([
+  '#',
+  '{',
+  '}',
+  '(',
+  ')',
+  '!',
+  'if',
+  'then',
+  'elif',
+  'else',
+  'fi',
+  'for',
+  'in',
+  'do',
+  'done',
+  'while',
+  'until',
+  'case',
+  'esac',
+  'function',
+  'select',
+  'import',
+  'from',
+  'def',
+  'class',
+  'return',
+  'const',
+  'let',
+  'var',
+  'try',
+  'except',
+  'finally',
+  'pass',
+  'break',
+  'continue',
+]);
+
 interface ParsedSegment {
   readonly raw: string;
   readonly tokens: readonly string[];
@@ -329,11 +385,105 @@ interface ParsedSegment {
 }
 
 /**
+ * Finds an unquoted shell heredoc operator (`<<` or `<<-`) outside comments and here-strings (`<<<`).
+ */
+function findUnquotedHeredocOpener(
+  line: string,
+): { readonly allowTabIndent: boolean; readonly delimiter: string } | undefined {
+  let quote: '"' | "'" | null = null;
+  let escaped = false;
+
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]!;
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      escaped = true;
+      continue;
+    }
+    if (quote !== null) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '#' && (i === 0 || /\s/u.test(line[i - 1]!))) {
+      break;
+    }
+    if (
+      ch === '<' &&
+      line[i + 1] === '<' &&
+      line[i + 2] !== '<' &&
+      (i === 0 || line[i - 1] !== '<')
+    ) {
+      const match = /^<<(-?)\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2/u.exec(line.slice(i));
+      if (match !== null) {
+        return {
+          allowTabIndent: match[1] === '-',
+          delimiter: match[3]!,
+        };
+      }
+    }
+  }
+
+  return undefined;
+}
+
+/**
+ * Strips heredoc bodies from a shell command while keeping the opener line
+ * (e.g. `python3 - << 'EOF'`). When a closing delimiter is missing (such as
+ * truncated trace DB commands), drops trailing lines after the opener to avoid
+ * mis-parsing body lines as shell commands.
+ */
+function stripHeredocBodies(rawCommand: string): string {
+  if (!rawCommand.includes('<<')) {
+    return rawCommand;
+  }
+
+  const lines = rawCommand.split('\n');
+  const outLines: string[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i]!;
+    const opener = findUnquotedHeredocOpener(line);
+    if (opener === undefined) {
+      outLines.push(line);
+      i += 1;
+      continue;
+    }
+
+    let endIdx = -1;
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const normalized = lines[j]!.replace(/\r$/u, '');
+      const candidate = opener.allowTabIndent ? normalized.replace(/^\t+/u, '') : normalized;
+      if (candidate === opener.delimiter) {
+        endIdx = j;
+        break;
+      }
+    }
+
+    outLines.push(line);
+    if (endIdx < 0) {
+      break;
+    }
+    i = endIdx + 1;
+  }
+
+  return outLines.join('\n');
+}
+
+/**
  * Splits a shell command line into segments on `;`, `&&`, `||`, `|`, and `\n`
- * in O(N) time while respecting single/double quotes and backslash escapes.
+ * in O(N) time while respecting single/double quotes, backslash escapes,
+ * heredocs, and unquoted `#` comments.
  */
 function splitShellSegments(rawCommand: string): { text: string; fromPipe: boolean; toPipe: boolean }[] {
-  const input = rawCommand.slice(0, 4096);
+  const input = stripHeredocBodies(rawCommand).slice(0, 4096);
   const result: { text: string; fromPipe: boolean; toPipe: boolean }[] = [];
   let buf = '';
   let quote: '"' | "'" | null = null;
@@ -369,6 +519,18 @@ function splitShellSegments(rawCommand: string): { text: string; fromPipe: boole
     if (ch === '"' || ch === "'") {
       quote = ch;
       buf += ch;
+      continue;
+    }
+    if (
+      ch === '#' &&
+      (buf.trim().length === 0 || (i > 0 && /\s/u.test(input[i - 1]!)))
+    ) {
+      while (i < input.length && input[i] !== '\n') {
+        i += 1;
+      }
+      if (buf.trim().length > 0 && i < input.length && input[i] === '\n') {
+        pushSegment(false);
+      }
       continue;
     }
     const next = input[i + 1];
@@ -507,6 +669,21 @@ function classifySegment(
       }
       continue;
     }
+    if (lower === 'xargs') {
+      let nextIdx = idx + 1;
+      while (nextIdx < allTokens.length && allTokens[nextIdx]!.startsWith('-')) {
+        const flag = allTokens[nextIdx]!;
+        nextIdx += 1;
+        if (XARGS_VALUE_FLAGS.has(flag) && nextIdx < allTokens.length) {
+          nextIdx += 1;
+        }
+      }
+      if (nextIdx < allTokens.length) {
+        idx = nextIdx;
+        continue;
+      }
+      break;
+    }
     break;
   }
 
@@ -515,7 +692,17 @@ function classifySegment(
   if (first === undefined) return undefined;
 
   const bin = normalizeBin(first);
-  if (bin.length === 0) return undefined;
+  const isValidExecBin =
+    bin === '.' ||
+    (/^[a-z0-9._:@/+-]+$/u.test(bin) && /[a-z]/u.test(bin) && !bin.startsWith('-'));
+  if (
+    bin.length === 0 ||
+    bin.startsWith('#') ||
+    NON_COMMAND_TOKENS.has(bin) ||
+    !isValidExecBin
+  ) {
+    return undefined;
+  }
 
   // Build normalized command key (bin + meaningful subcommand)
   const subcommand = extractSubcommand(bin, tokens);
@@ -676,6 +863,25 @@ function parseAllSegments(rawCommand: string): ParsedSegment[] {
     }
   }
   return parsed;
+}
+
+/**
+ * Validates whether a normalized command baseline key represents a real executable command
+ * rather than dirty shell comment/syntax/heredoc-body tokens.
+ */
+export function isValidCommandBaselineKey(key: string): boolean {
+  const trimmed = key.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  if (!/^[a-z0-9._:@/-]+(?:\s+[a-z0-9._:@/-]+)*$/u.test(trimmed)) {
+    return false;
+  }
+  const firstToken = trimmed.split(/\s+/u)[0]!;
+  if (firstToken.startsWith('#') || NON_COMMAND_TOKENS.has(firstToken)) {
+    return false;
+  }
+  return /[a-z]/u.test(firstToken);
 }
 
 /**
@@ -851,6 +1057,7 @@ interface AntiPatternFindings {
 function detectAntiPatterns(
   segments: readonly ParsedSegment[],
   cwd: string | undefined,
+  primarySegment?: ParsedSegment,
 ): AntiPatternFindings {
   const codes: CommandAntiPatternCode[] = [];
   let timeoutCapMs: number | undefined;
@@ -864,9 +1071,14 @@ function detectAntiPatterns(
     if (!codes.includes(code)) codes.push(code);
   };
 
-  for (const seg of segments) {
-    // 1. Recursive grep checks
-    if (isRecursiveGrep(seg)) {
+  const orderedSegments =
+    primarySegment !== undefined && segments.includes(primarySegment)
+      ? [primarySegment, ...segments.filter((s) => s !== primarySegment)]
+      : segments;
+
+  for (const seg of orderedSegments) {
+    // 1. Recursive grep checks (skip downstream pipe grep when primary command is `find`)
+    if (isRecursiveGrep(seg) && !(primarySegment?.bin === 'find' && seg.receivesPipeInput)) {
       const paths = extractGrepPathArgs(seg);
       const broadTarget = paths.find((p) => isBroadDirectoryPath(p, cwd));
       const excluded = hasGrepExclude(seg);
@@ -903,10 +1115,18 @@ function detectAntiPatterns(
         cap(20_000);
         reasonSummary ??= `find 正在无限制遍历大目录 ${clipDisplayPath(broadRoot)}`;
         targetedFixHint ??= '请限定 find 的子目录并加上 -maxdepth 或排除 node_modules/.git';
-      }
-      if (seg.pipedToHead) {
-        addCode('pipe_head_full_scan');
-        cap(22_000);
+      } else {
+        const targetsCurrentDir =
+          roots.length === 0 || roots.some((r) => r === '.' || r === './');
+        if (seg.pipedToHead) {
+          addCode('pipe_head_full_scan');
+          cap(22_000);
+          reasonSummary ??= 'find | head 在凑够行数前会持续全量扫盘';
+          targetedFixHint ??= '请限定 find 的子目录并加上 -maxdepth 或排除 node_modules/.git';
+        } else if (targetsCurrentDir || (segments.length > 1 && primarySegment?.bin === 'find')) {
+          reasonSummary ??= 'find 递归扫描未排除 node_modules/.git/dist 等大目录';
+          targetedFixHint ??= '请限定 find 的子目录并加上 -maxdepth 或排除 node_modules/.git';
+        }
       }
     }
 
@@ -1018,7 +1238,7 @@ export function evaluateCommandSlo(
     effectiveTimeoutMs = Math.min(spec.maxMs, Math.max(spec.minMs, adaptive));
   }
 
-  const findings = detectAntiPatterns(segments, cwd);
+  const findings = detectAntiPatterns(segments, cwd, primary);
   if (findings.timeoutCapMs !== undefined) {
     effectiveTimeoutMs = Math.min(effectiveTimeoutMs, findings.timeoutCapMs);
   }

@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { promisify } from 'node:util';
 
 import { isHeadlessOrchestratedWorkdir } from '../../domain/headless-control.js';
+import { isUserAway } from '../../domain/remote-notify.js';
 import type {
   ClientFocusState,
   InteractionRequest,
@@ -514,6 +515,10 @@ export async function evaluateForegroundDeferral(
   const mode = focus.deferralMode ?? 'all';
   if (mode === 'off') {
     return { defer: false, reason: 'deferral_off' };
+  }
+
+  if (isUserAway(focus, Date.now())) {
+    return { defer: false, reason: 'user_away' };
   }
 
   if (

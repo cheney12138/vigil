@@ -19,6 +19,7 @@ import type {
   SemanticAnnotation,
   SessionDiskFootprint,
   SessionProjection,
+  SiblingWorktreeOverlap,
   StalledCommandDiagnosis,
   SteeringGuidance,
   StopAttribution,
@@ -32,6 +33,7 @@ import type {
   WaveCheckpointInfo,
   WaveWorkerSummary,
   WorkWave,
+  WorktreeMeta,
   WorkspaceCheckpointInput,
   WorkspaceGitInput,
   WorkspaceHistoricalTrapInput,
@@ -40,8 +42,12 @@ import type {
   WorkspaceSummary,
 } from './types.js';
 import { cleanPromptText, extractWorkerRoleTitle } from './prompt-cleaner.js';
-import { deriveMulticaContextFromFacts, parseMulticaWorkdirPath } from './multica.js';
-import { detectExecutionSurface } from './headless-control.js';
+import {
+  deriveMulticaContextFromFacts,
+  parseMulticaWorkdirPath,
+  resolveWorkspaceOwnership,
+} from './multica.js';
+import { detectExecutionSurface, resolveWaveSteeringCapabilities } from './headless-control.js';
 import { isNoiseFilePath } from './code-change-analyzer.js';
 import {
   detectFileTechStack,
@@ -53,7 +59,9 @@ import {
   buildFileConflictGuardrail,
   buildWaveHandoffSummary,
   detectFileConflicts,
+  detectSiblingWorktreeOverlaps,
   type ConflictParticipant,
+  type WorktreeOverlapWorkspaceInput,
 } from './conflict-and-handoff.js';
 import {
   buildWorkspaceGitSummary,
@@ -93,6 +101,7 @@ export interface WorkWaveSessionInput {
   readonly parentSessionId?: string;
   readonly subagentType?: string;
   readonly liveState: LifecycleState;
+  readonly isActive?: boolean;
   readonly lastActivityAt: number;
   readonly headline: string;
   readonly activeTool?: WorkWaveActiveToolInput;
@@ -138,6 +147,8 @@ export interface WorkWaveOptions {
   readonly checkpointInputByWaveId?: ReadonlyMap<string, WorkspaceCheckpointInput>;
   /** 可选：按 cwd 归类的无窗托管运行时待消费实时纠偏指令（纯数据，无 I/O）。 */
   readonly pendingSteeringByCwd?: ReadonlyMap<string, PendingHeadlessSteeringSummary>;
+  /** 可选：按 sessionId 归类的实时纠偏指令（优先于按 cwd 归类的通配槽，纯数据，无 I/O）。 */
+  readonly pendingSteeringBySessionId?: ReadonlyMap<string, PendingHeadlessSteeringSummary>;
 }
 
 const DEFAULT_WAVE_GAP_MS = 5 * 60 * 1000;
@@ -294,7 +305,35 @@ function pickBestMulticaContext(
       bestScore = score;
     }
   }
-  return best;
+  if (best === undefined) {
+    return undefined;
+  }
+  const ownerCandidate =
+    best.ownership === 'mine'
+      ? best
+      : (contexts.find((ctx) => ctx?.ownership === 'mine') ??
+          (best.ownership === 'others'
+            ? best
+            : contexts.find((ctx) => ctx?.ownership === 'others')) ??
+          (best.ownership !== undefined
+            ? best
+            : contexts.find((ctx) => ctx?.ownership !== undefined)));
+  const ownership = ownerCandidate?.ownership ?? best.ownership;
+  const ownerUserId = nonEmpty(best.ownerUserId) ?? nonEmpty(ownerCandidate?.ownerUserId);
+  const ownerName = nonEmpty(best.ownerName) ?? nonEmpty(ownerCandidate?.ownerName);
+  if (
+    ownership === best.ownership &&
+    ownerUserId === best.ownerUserId &&
+    ownerName === best.ownerName
+  ) {
+    return best;
+  }
+  return {
+    ...best,
+    ...(ownership === undefined ? {} : { ownership }),
+    ...(ownerUserId === undefined ? {} : { ownerUserId }),
+    ...(ownerName === undefined ? {} : { ownerName }),
+  };
 }
 
 function resolveSessionMulticaContext(
@@ -843,14 +882,17 @@ function buildWorker(
     (file) => !isNoiseFilePath(file),
   );
   const inspectedFiles = (turn?.inspectedFiles ?? []).filter((file) => !isNoiseFilePath(file));
-  // 纠偏卡片严格绑定「当前运行中的这一轮」：已结束的轮次一律不给。
-  const steeringGuidance = buildLiveSteering({
-    liveState,
-    isRunning,
-    projection,
-    turn,
-    timeline: turn?.timeline ?? [],
-  });
+  // 纠偏卡片严格绑定「当前运行中的这一轮」：已结束或已失活的轮次一律不给。
+  const steeringGuidance =
+    session.isActive === false
+      ? undefined
+      : buildLiveSteering({
+          liveState,
+          isRunning,
+          projection,
+          turn,
+          timeline: turn?.timeline ?? [],
+        });
 
   const sourcePath = validSourcePath(session.sourcePath);
 
@@ -895,6 +937,10 @@ interface WorkerEntry {
   readonly session: WorkWaveSessionInput;
   readonly turn: TurnProjection | undefined;
   readonly worker: WaveWorkerSummary;
+}
+
+function isEntrySessionActive(entry: WorkerEntry): boolean {
+  return entry.session.isActive !== false;
 }
 
 function workerIsRunning(entry: WorkerEntry): boolean {
@@ -1474,7 +1520,7 @@ function liveStatesOf(entries: readonly WorkerEntry[]): LifecycleState[] {
   const states: LifecycleState[] = [];
   for (const entry of entries) {
     const state = entry.worker.liveState;
-    if (workerIsRunning(entry) || state === 'stalled') {
+    if (workerIsRunning(entry) || (state === 'stalled' && isEntrySessionActive(entry))) {
       states.push(state);
     }
   }
@@ -1742,7 +1788,7 @@ function resolveEntryCurrentStep(entry: WorkerEntry): {
   readonly currentStepStartedAt?: number;
   readonly currentStepLabel?: string;
 } {
-  if (!workerIsRunning(entry) && entry.worker.liveState !== 'stalled') {
+  if (!workerIsRunning(entry) && !(entry.worker.liveState === 'stalled' && isEntrySessionActive(entry))) {
     return {};
   }
   const { session, turn } = entry;
@@ -1802,7 +1848,7 @@ function mergeCurrentStep(entries: readonly WorkerEntry[]): {
 } {
   let best: { ts: number; label: string; isTool: boolean } | undefined;
   for (const entry of entries) {
-    if (!workerIsRunning(entry) && entry.worker.liveState !== 'stalled') {
+    if (!workerIsRunning(entry) && !(entry.worker.liveState === 'stalled' && isEntrySessionActive(entry))) {
       continue;
     }
     const step = resolveEntryCurrentStep(entry);
@@ -2319,7 +2365,9 @@ function collectGuardrailCandidates(
 ): GuardrailAlert[] {
   const candidates: GuardrailAlert[] = [];
   for (const entry of entries) {
-    const active = entry.worker.isRunning || entry.worker.liveState === 'stalled';
+    const active =
+      entry.worker.isRunning ||
+      (entry.worker.liveState === 'stalled' && isEntrySessionActive(entry));
     if (!active) {
       continue;
     }
@@ -2379,7 +2427,9 @@ function resolveWaveGuardrailAndBanner(
   readonly activeGuardrail?: GuardrailAlert;
   readonly activeAlertBanner?: string;
 } {
-  const hasStalled = entries.some((entry) => entry.worker.liveState === 'stalled');
+  const hasStalled = entries.some(
+    (entry) => entry.worker.liveState === 'stalled' && isEntrySessionActive(entry),
+  );
   if (!isRunning && !hasStalled) {
     return {};
   }
@@ -2666,13 +2716,12 @@ function buildSingleTurnWave(
     (change) => !isNoiseFilePath(change.path),
   );
   const subagents: readonly SubagentActivity[] = turn?.subagents ?? [];
-  const currentStep =
-    isRunning || worker.liveState === 'stalled' ? resolveEntryCurrentStep(entry) : {};
+  const isStalledAndActive = worker.liveState === 'stalled' && isEntrySessionActive(entry);
+  const currentStep = isRunning || isStalledAndActive ? resolveEntryCurrentStep(entry) : {};
   const liveProgressNote = isRunning ? nonEmpty(turn?.liveProgressNote) : undefined;
   const planSteps = pickPlanSteps(turn);
   const deliveryReceipt = turn?.deliveryReceipt;
-  const stopAttribution =
-    isRunning || worker.liveState === 'stalled' ? undefined : turn?.stopAttribution;
+  const stopAttribution = isRunning || isStalledAndActive ? undefined : turn?.stopAttribution;
   const liveTelemetry = turn === undefined ? undefined : buildWaveLiveTelemetry([turn]);
   const { activeGuardrail, activeAlertBanner } = resolveWaveGuardrailAndBanner(
     [entry],
@@ -4126,6 +4175,7 @@ function buildWorkspaceSummary(
   pendingSteeringByCwd?: ReadonlyMap<string, PendingHeadlessSteeringSummary>,
   allSessions: readonly WorkWaveSessionInput[] = sessions,
   checkpointInputByWaveId?: ReadonlyMap<string, WorkspaceCheckpointInput>,
+  pendingSteeringBySessionId?: ReadonlyMap<string, PendingHeadlessSteeringSummary>,
 ): WorkspaceSummary {
   const isMulticaGroup =
     workspaceId.startsWith('multica:') ||
@@ -4241,6 +4291,9 @@ function buildWorkspaceSummary(
 
   const sessionCwdById = new Map<string, string>(
     sessions.map((session) => [session.sessionId, session.cwd]),
+  );
+  const sessionAgentTypeById = new Map<string, string>(
+    sessions.map((session) => [session.sessionId, session.agentType]),
   );
 
   const enrichedWaves: WorkWave[] = trimmedWaves.map((wave) => {
@@ -4480,29 +4533,54 @@ function buildWorkspaceSummary(
       cwd: waveCwd,
       hasMulticaIssue: wave.multicaIssue !== undefined,
     });
-    if (surface !== 'headless_orchestrated') {
-      continue;
-    }
+    const primaryAgentType =
+      nonEmpty(wave.orchestratorAgentType) ??
+      nonEmpty(sessionAgentTypeById.get(wave.primarySessionId)) ??
+      nonEmpty(wave.agentTypes[0]);
+    const steeringCapabilities = resolveWaveSteeringCapabilities(primaryAgentType);
+
     const normWaveCwd = normalizeCwdKey(waveCwd) || workspaceId;
     let pendingHeadlessSteering: PendingHeadlessSteeringSummary | undefined;
-    if (wave.isRunning && !attachedSteeringCwds.has(normWaveCwd)) {
-      pendingHeadlessSteering = lookupWaveByCwdWithFallback(
-        pendingSteeringByCwd,
-        waveCwd,
-        workspaceOwner.cwd,
-        workspaceId,
-      )?.value;
-      if (pendingHeadlessSteering !== undefined) {
-        attachedSteeringCwds.add(normWaveCwd);
+    if (wave.isRunning) {
+      const primarySid = nonEmpty(wave.primarySessionId);
+      if (primarySid !== undefined && primarySid.toLowerCase() !== 'unknown') {
+        pendingHeadlessSteering = pendingSteeringBySessionId?.get(primarySid);
+      }
+      if (pendingHeadlessSteering === undefined && !attachedSteeringCwds.has(normWaveCwd)) {
+        pendingHeadlessSteering = lookupWaveByCwdWithFallback(
+          pendingSteeringByCwd,
+          waveCwd,
+          workspaceOwner.cwd,
+          workspaceId,
+        )?.value;
+        if (pendingHeadlessSteering !== undefined) {
+          attachedSteeringCwds.add(normWaveCwd);
+        }
       }
     }
     enrichedWaves[i] = {
       ...wave,
-      executionSurface: 'headless_orchestrated',
+      ...(surface === 'headless_orchestrated'
+        ? { executionSurface: 'headless_orchestrated' as const }
+        : {}),
+      steeringCapabilities,
       ...(pendingHeadlessSteering === undefined ? {} : { pendingHeadlessSteering }),
     };
   }
   const gitSummary = buildWorkspaceGitSummary(gitInput?.latest);
+  const latestGit = gitInput?.latest;
+  const rawMainRepoRoot =
+    latestGit?.isGitRepo === true ? nonEmpty(latestGit.mainRepoRoot) : undefined;
+  const rawGitBranch = latestGit?.isGitRepo === true ? nonEmpty(latestGit.branch) : undefined;
+  const baseWorktreeMeta: WorktreeMeta | undefined =
+    rawMainRepoRoot === undefined
+      ? undefined
+      : {
+          isWorktree: Boolean(latestGit?.isWorktree),
+          mainRepoRoot: rawMainRepoRoot,
+          ...(rawGitBranch === undefined ? {} : { branch: rawGitBranch }),
+          siblingWorkspaceIds: [],
+        };
 
   const runningWaves = enrichedWaves.filter((wave) => wave.isRunning);
   const stalledWaves = enrichedWaves.filter((wave) => isWaveActivelyStalled(wave));
@@ -4565,6 +4643,15 @@ function buildWorkspaceSummary(
     workspaceId.startsWith('multica:') ||
     multicaRequirement !== undefined ||
     parseMulticaWorkdirPath(workspaceOwner.cwd) !== undefined;
+  const hasInteractiveWave = enrichedWaves.some(
+    (wave) => wave.executionSurface !== 'headless_orchestrated',
+  );
+  const workspaceOwnership = resolveWorkspaceOwnership({
+    isMulticaWorkspace,
+    hasInteractiveWave,
+    ...(multicaRequirement === undefined ? {} : { multicaRequirement }),
+    waveIssues: enrichedWaves.map((wave) => wave.multicaIssue),
+  });
   const projectName = isMulticaWorkspace
     ? resolveMulticaWorkspaceProjectName(
         multicaRequirement,
@@ -4593,7 +4680,12 @@ function buildWorkspaceSummary(
       ? {}
       : { activeConflictPrompt: workspaceConflictGuardrail.steeringPrompt }),
     ...(gitSummary === undefined ? {} : { gitSummary }),
+    ...(baseWorktreeMeta === undefined ? {} : { worktreeMeta: baseWorktreeMeta }),
     ...(multicaRequirement === undefined ? {} : { multicaRequirement }),
+    ownership: workspaceOwnership.ownership,
+    ...(workspaceOwnership.ownerName === undefined
+      ? {}
+      : { ownerName: workspaceOwnership.ownerName }),
   };
 }
 
@@ -4773,6 +4865,114 @@ function findParentOrchestratorWorkspaceId(
   return undefined;
 }
 
+function attachWorktreeRelations(
+  summaries: readonly WorkspaceSummary[],
+  gitTruthByCwd: ReadonlyMap<string, WorkspaceGitInput> | undefined,
+): WorkspaceSummary[] {
+  const groupsByRepoRoot = new Map<string, WorkspaceSummary[]>();
+  for (const summary of summaries) {
+    const meta = summary.worktreeMeta;
+    if (meta === undefined) {
+      continue;
+    }
+    const repoKey = normalizeCwdKey(meta.mainRepoRoot);
+    if (repoKey.length === 0) {
+      continue;
+    }
+    const bucket = groupsByRepoRoot.get(repoKey);
+    if (bucket === undefined) {
+      groupsByRepoRoot.set(repoKey, [summary]);
+    } else {
+      bucket.push(summary);
+    }
+  }
+
+  if (groupsByRepoRoot.size === 0) {
+    return [...summaries];
+  }
+
+  const updatedMetaByWorkspaceId = new Map<string, WorktreeMeta>();
+  const overlapInputs: WorktreeOverlapWorkspaceInput[] = [];
+
+  for (const group of groupsByRepoRoot.values()) {
+    for (const summary of group) {
+      const baseMeta = summary.worktreeMeta!;
+      const siblingWorkspaceIds = group
+        .filter((other) => other.id !== summary.id)
+        .map((other) => other.id);
+      const updatedMeta: WorktreeMeta = {
+        ...baseMeta,
+        siblingWorkspaceIds,
+      };
+      updatedMetaByWorkspaceId.set(summary.id, updatedMeta);
+
+      const gitLatest = lookupByCwd(gitTruthByCwd, summary.cwd, summary.id)?.latest;
+      const mutatedFiles: string[] = [];
+      if (gitLatest !== undefined) {
+        addUnique(mutatedFiles, gitLatest.modifiedFiles);
+        addUnique(mutatedFiles, gitLatest.untrackedFiles);
+      }
+      for (const wave of summary.waves) {
+        if (!wave.isRunning) {
+          continue;
+        }
+        addUnique(mutatedFiles, wave.touchedFiles);
+        if (wave.codeChanges !== undefined) {
+          addUnique(
+            mutatedFiles,
+            wave.codeChanges.map((change) => change.path),
+          );
+        }
+      }
+
+      overlapInputs.push({
+        workspaceId: summary.id,
+        workspaceName: summary.projectName,
+        cwd: summary.cwd,
+        mainRepoRoot: updatedMeta.mainRepoRoot,
+        ...(updatedMeta.branch === undefined ? {} : { branch: updatedMeta.branch }),
+        mutatedFiles,
+      });
+    }
+  }
+
+  const overlapsByWorkspaceId = detectSiblingWorktreeOverlaps(overlapInputs);
+
+  return summaries.map((summary) => {
+    const updatedMeta = updatedMetaByWorkspaceId.get(summary.id);
+    if (updatedMeta === undefined) {
+      return summary;
+    }
+    const overlaps = overlapsByWorkspaceId.get(summary.id) ?? [];
+    const shouldAttachWaveMeta =
+      updatedMeta.isWorktree === true || updatedMeta.siblingWorkspaceIds.length > 0;
+    const shouldAttachWaveOverlaps = overlaps.length > 0;
+
+    const nextWaves =
+      !shouldAttachWaveMeta && !shouldAttachWaveOverlaps
+        ? summary.waves
+        : summary.waves.map((wave, index) => {
+            const attachOverlapsHere =
+              shouldAttachWaveOverlaps && (wave.isRunning || index === 0);
+            if (!shouldAttachWaveMeta && !attachOverlapsHere) {
+              return wave;
+            }
+            return {
+              ...wave,
+              ...(shouldAttachWaveMeta ? { worktreeMeta: updatedMeta } : {}),
+              ...(attachOverlapsHere ? { siblingWorktreeOverlaps: overlaps } : {}),
+            };
+          });
+
+    return {
+      ...summary,
+      worktreeMeta: updatedMeta,
+      ...(overlaps.length === 0 ? {} : { siblingWorktreeOverlaps: overlaps }),
+      waves: nextWaves,
+    };
+  });
+}
+
 /**
  * 把一堆会话折叠成「项目工作区 → 任务波次 → 子任务」三层人类视图。
  *
@@ -4898,6 +5098,7 @@ export function buildWorkspaceSummaries(
         options?.pendingSteeringByCwd,
         enrichedSessions,
         options?.checkpointInputByWaveId,
+        options?.pendingSteeringBySessionId,
       ),
     );
   }
@@ -4912,9 +5113,12 @@ export function buildWorkspaceSummaries(
     return left.id.localeCompare(right.id);
   });
 
-  return nowMs === undefined
-    ? summaries
-    : trimWorkspaces(summaries, nowMs, idleWindowMs, maxWorkspaces);
+  const finalSummaries =
+    nowMs === undefined
+      ? summaries
+      : trimWorkspaces(summaries, nowMs, idleWindowMs, maxWorkspaces);
+
+  return attachWorktreeRelations(finalSummaries, options?.gitTruthByCwd);
 }
 
 /**

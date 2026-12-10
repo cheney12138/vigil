@@ -25,6 +25,7 @@ import {
   type AgentPulsePolicy,
 } from '@agentpulse/policy';
 
+import { consumeHeadlessSteeringSync } from '../adapters/headless-steering/fs-steering-store.js';
 import { defaultSocketPath } from '../adapters/ipc/index.js';
 import { loadMergedPolicySync } from '../adapters/policy/fs-policy-loader.js';
 import { recordPolicyHitBestEffort } from '../adapters/smartflow/policy-hit-recorder.js';
@@ -289,6 +290,8 @@ export interface AgyHookDeps {
   readonly dangerousCommandGuardEnabled?: boolean;
   /** 可选：覆盖 guard-config.json 路径（测试隔离用）。 */
   readonly guardConfigPath?: string;
+  readonly homeDir?: string;
+  readonly steeringDir?: string;
 }
 
 interface ParsedToolCall {
@@ -716,6 +719,31 @@ export async function handleAgyPreToolUse(
   const name = parsed.name;
   if (name.length === 0) return { decision: 'ask' };
 
+  const commandCwd = resolveCwd(payload, parsed, deps);
+  const callerSessionId = resolveSessionId(payload, deps);
+  const steeringDir =
+    deps.steeringDir ??
+    (deps.homeDir !== undefined ? join(deps.homeDir, '.agentpulse', 'steering') : undefined);
+  const hardBrakeDirective = consumeHeadlessSteeringSync(commandCwd, {
+    callerSessionId,
+    nowMs: (deps.now ?? (() => Date.now()))(),
+    modes: ['hard_brake'],
+    ...(steeringDir === undefined ? {} : { steeringDir }),
+  });
+  if (hardBrakeDirective?.mode === 'hard_brake') {
+    recordHookDecision(deps, {
+      action: 'deny',
+      ruleId: 'headless_hard_brake',
+      reason: hardBrakeDirective.formattedHookMessage,
+      command: name,
+      cwd: commandCwd,
+    });
+    return {
+      decision: 'deny',
+      reason: hardBrakeDirective.formattedHookMessage,
+    };
+  }
+
   const isQuestion = QUESTION_TOOL_NAMES.has(name);
   const isCommand = COMMAND_TOOL_NAMES.has(name);
   if (!isQuestion && !isCommand) return { decision: 'ask' };
@@ -743,7 +771,6 @@ export async function handleAgyPreToolUse(
   }
 
   const bypassSandboxRequested = isBypassSandboxRequested(parsed.args);
-  const commandCwd = resolveCwd(payload, parsed, deps);
   const policy = deps.policy ?? loadMergedPolicySync(commandCwd, deps.globalPolicyPath);
   const guardHit = evaluateCommandGuards(command, policy);
   if (guardHit === undefined) {

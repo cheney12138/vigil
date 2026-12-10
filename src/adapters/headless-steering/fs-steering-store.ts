@@ -50,6 +50,20 @@ function defaultGuardConfigPath(homeDir?: string): string {
   return join(homeDir ?? homedir(), '.agentpulse', 'guard-config.json');
 }
 
+/**
+ * 规范化 sessionId：trim 后为空或等于 `'unknown'`（大小写不敏感）一律视为 `undefined`。
+ */
+export function normalizeSessionId(sessionId?: string): string | undefined {
+  if (typeof sessionId !== 'string') {
+    return undefined;
+  }
+  const trimmed = sessionId.trim();
+  if (trimmed.length === 0 || trimmed.toLowerCase() === 'unknown') {
+    return undefined;
+  }
+  return trimmed;
+}
+
 export function steeringFilePathForCwd(
   cwd: string,
   steeringDir = defaultSteeringDir(),
@@ -57,6 +71,24 @@ export function steeringFilePathForCwd(
   const normalized = normalizeCwdKey(cwd);
   const hash = createHash('sha256').update(normalized).digest('hex').slice(0, 16);
   return join(steeringDir, `${hash}.json`);
+}
+
+/**
+ * 计算按 `cwd + sessionId` 隔离的定向槽位路径；无有效 `sessionId` 时回退到通配槽 `steeringFilePathForCwd`。
+ */
+export function steeringFilePathForTarget(
+  cwd: string,
+  sessionId?: string,
+  steeringDir = defaultSteeringDir(),
+): string {
+  const normSid = normalizeSessionId(sessionId);
+  if (normSid === undefined) {
+    return steeringFilePathForCwd(cwd, steeringDir);
+  }
+  const normalizedCwd = normalizeCwdKey(cwd);
+  const cwdHash = createHash('sha256').update(normalizedCwd).digest('hex').slice(0, 16);
+  const sidHash = createHash('sha256').update(normSid).digest('hex').slice(0, 16);
+  return join(steeringDir, `${cwdHash}__sid_${sidHash}.json`);
 }
 
 function isHeadlessSteeringMode(value: unknown): value is HeadlessSteeringMode {
@@ -86,9 +118,7 @@ function readStoredSteeringSync(filePath: string): StoredHeadlessSteering | unde
       return undefined;
     }
     const sessionId =
-      typeof obj.sessionId === 'string' && obj.sessionId.trim().length > 0
-        ? obj.sessionId.trim()
-        : undefined;
+      typeof obj.sessionId === 'string' ? normalizeSessionId(obj.sessionId) : undefined;
     return {
       id: obj.id,
       cwd: obj.cwd,
@@ -327,7 +357,7 @@ function readValidUnexpiredSteeringSync(
 }
 
 /**
- * 原子写入按 cwd 隔离的无窗实时纠偏指令（默认 TTL 15 分钟）。
+ * 原子写入按 cwd + sessionId 隔离的无窗实时纠偏指令（默认 TTL 15 分钟）。
  * 并发下保证 `hard_brake` 绝不被 `soft_inject` 覆盖吞掉。
  */
 export function enqueueHeadlessSteeringSync(input: {
@@ -342,7 +372,8 @@ export function enqueueHeadlessSteeringSync(input: {
   const steeringDir = input.steeringDir ?? defaultSteeringDir();
   mkdirSync(steeringDir, { recursive: true });
 
-  const filePath = steeringFilePathForCwd(input.cwd, steeringDir);
+  const normSessionId = normalizeSessionId(input.sessionId);
+  const filePath = steeringFilePathForTarget(input.cwd, normSessionId, steeringDir);
   const softPath = steeringSoftFilePath(filePath);
   const lockPath = steeringLockFilePath(filePath);
   const createdAt = input.nowMs ?? Date.now();
@@ -351,13 +382,10 @@ export function enqueueHeadlessSteeringSync(input: {
       ? Math.floor(input.ttlMs)
       : DEFAULT_STEERING_TTL_MS;
   const trimmedMessage = input.message.trim();
-  const trimmedSessionId = input.sessionId?.trim();
   const stored: StoredHeadlessSteering = {
     id: randomUUID(),
     cwd: normalizeCwdKey(input.cwd),
-    ...(trimmedSessionId !== undefined && trimmedSessionId.length > 0
-      ? { sessionId: trimmedSessionId }
-      : {}),
+    ...(normSessionId === undefined ? {} : { sessionId: normSessionId }),
     mode: input.mode,
     message: trimmedMessage,
     createdAt,
@@ -389,7 +417,41 @@ export function enqueueHeadlessSteeringSync(input: {
     mode: stored.mode,
     message: stored.message,
     createdAt: stored.createdAt,
+    ...(stored.sessionId === undefined ? {} : { sessionId: stored.sessionId }),
   };
+}
+
+function toSteeringSummary(stored: StoredHeadlessSteering): PendingHeadlessSteeringSummary {
+  return {
+    id: stored.id,
+    mode: stored.mode,
+    message: stored.message,
+    createdAt: stored.createdAt,
+    ...(stored.sessionId === undefined ? {} : { sessionId: stored.sessionId }),
+  };
+}
+
+function peekSlotSync(
+  filePath: string,
+  nowMs: number,
+  expectedSessionId?: string,
+): PendingHeadlessSteeringSummary | undefined {
+  const softPath = steeringSoftFilePath(filePath);
+  for (const candidate of [filePath, softPath]) {
+    const stored = readStoredSteeringSync(candidate);
+    if (stored === undefined || stored.expiresAt <= nowMs) {
+      continue;
+    }
+    if (
+      expectedSessionId !== undefined &&
+      stored.sessionId !== undefined &&
+      stored.sessionId !== expectedSessionId
+    ) {
+      continue;
+    }
+    return toSteeringSummary(stored);
+  }
+  return undefined;
 }
 
 /**
@@ -397,36 +459,43 @@ export function enqueueHeadlessSteeringSync(input: {
  */
 export function peekHeadlessSteeringSync(
   cwd: string,
-  options: { readonly nowMs?: number; readonly steeringDir?: string } = {},
+  options: {
+    readonly nowMs?: number;
+    readonly steeringDir?: string;
+    readonly sessionId?: string;
+    readonly fallbackToCwdWildcard?: boolean;
+  } = {},
 ): PendingHeadlessSteeringSummary | undefined {
   try {
     if (typeof cwd !== 'string' || cwd.trim().length === 0) {
       return undefined;
     }
     const steeringDir = options.steeringDir ?? defaultSteeringDir();
-    const filePath = steeringFilePathForCwd(cwd, steeringDir);
-    const softPath = steeringSoftFilePath(filePath);
     const nowMs = options.nowMs ?? Date.now();
+    const normSid = normalizeSessionId(options.sessionId);
 
-    for (const candidate of [filePath, softPath]) {
-      const stored = readStoredSteeringSync(candidate);
-      if (stored !== undefined && stored.expiresAt > nowMs) {
-        return {
-          id: stored.id,
-          mode: stored.mode,
-          message: stored.message,
-          createdAt: stored.createdAt,
-        };
+    if (normSid !== undefined) {
+      const targetedPath = steeringFilePathForTarget(cwd, normSid, steeringDir);
+      const targeted = peekSlotSync(targetedPath, nowMs, normSid);
+      if (targeted !== undefined) {
+        return targeted;
       }
+      if (options.fallbackToCwdWildcard !== false) {
+        const wildcardPath = steeringFilePathForCwd(cwd, steeringDir);
+        return peekSlotSync(wildcardPath, nowMs, normSid);
+      }
+      return undefined;
     }
-    return undefined;
+
+    const wildcardPath = steeringFilePathForCwd(cwd, steeringDir);
+    return peekSlotSync(wildcardPath, nowMs);
   } catch {
     return undefined;
   }
 }
 
 type ClaimAttemptResult =
-  | { readonly status: 'missing' | 'invalid' | 'expired' | 'mismatch' }
+  | { readonly status: 'missing' | 'invalid' | 'expired' | 'mismatch' | 'mode_mismatch' }
   | { readonly status: 'consumed'; readonly stored: StoredHeadlessSteering };
 
 function restoreClaimedFileSafe(claimPath: string, originalPath: string): void {
@@ -447,6 +516,7 @@ function tryAtomicClaimAndConsume(
   candidatePath: string,
   callerSessionId: string | undefined,
   nowMs: number,
+  allowedModes: ReadonlySet<HeadlessSteeringMode>,
 ): ClaimAttemptResult {
   const claimPath = `${candidatePath}.claiming-${process.pid}-${randomUUID()}`;
   try {
@@ -476,13 +546,15 @@ function tryAtomicClaimAndConsume(
 
   if (
     stored.sessionId !== undefined &&
-    (callerSessionId === undefined ||
-      callerSessionId.length === 0 ||
-      callerSessionId === 'unknown' ||
-      stored.sessionId !== callerSessionId)
+    (callerSessionId === undefined || stored.sessionId !== callerSessionId)
   ) {
     restoreClaimedFileSafe(claimPath, candidatePath);
     return { status: 'mismatch' };
+  }
+
+  if (!allowedModes.has(stored.mode)) {
+    restoreClaimedFileSafe(claimPath, candidatePath);
+    return { status: 'mode_mismatch' };
   }
 
   try {
@@ -493,16 +565,78 @@ function tryAtomicClaimAndConsume(
   return { status: 'consumed', stored };
 }
 
+function consumeFromSlotSync(
+  filePath: string,
+  callerSessionId: string | undefined,
+  nowMs: number,
+  allowedModes: ReadonlySet<HeadlessSteeringMode>,
+): (PendingHeadlessSteeringSummary & { readonly formattedHookMessage: string }) | undefined {
+  const softPath = steeringSoftFilePath(filePath);
+  if (!existsSync(filePath) && !existsSync(softPath)) {
+    return undefined;
+  }
+  const lockPath = steeringLockFilePath(filePath);
+  return withSteeringLockSync(lockPath, () => {
+    const primaryResult = tryAtomicClaimAndConsume(
+      filePath,
+      callerSessionId,
+      nowMs,
+      allowedModes,
+    );
+    if (primaryResult.status === 'consumed') {
+      // Promote queued soft_inject (if any and unexpired) into primary slot
+      const queuedSoft = readValidUnexpiredSteeringSync(softPath, nowMs);
+      if (queuedSoft !== undefined && !existsSync(filePath)) {
+        try {
+          renameSync(softPath, filePath);
+        } catch {
+          /* ignore promotion error */
+        }
+      }
+      const { stored } = primaryResult;
+      return {
+        ...toSteeringSummary(stored),
+        formattedHookMessage: formatHeadlessSteeringMessage({
+          mode: stored.mode,
+          message: stored.message,
+        }),
+      };
+    }
+
+    const softResult = tryAtomicClaimAndConsume(
+      softPath,
+      callerSessionId,
+      nowMs,
+      allowedModes,
+    );
+    if (softResult.status === 'consumed') {
+      const { stored } = softResult;
+      return {
+        ...toSteeringSummary(stored),
+        formattedHookMessage: formatHeadlessSteeringMessage({
+          mode: stored.mode,
+          message: stored.message,
+        }),
+      };
+    }
+
+    return undefined;
+  });
+}
+
 /**
  * 原子消费一次无窗实时纠偏指令（通过 rename claim 消除并发竞态，拒绝空/unknown session 冒领，
- * 优先消费 `hard_brake`）。任意异常均静默返回 `undefined`，绝不阻塞 Hook。
+ * 支持定向槽优先 + 通配槽兜底，优先消费 `hard_brake`，并按 `modes` 过滤且不误删未匹配指令）。
+ * 任意异常均静默返回 `undefined`，绝不阻塞 Hook。
  */
 export function consumeHeadlessSteeringSync(
   cwd: string,
   options: {
     readonly sessionId?: string;
+    readonly callerSessionId?: string;
     readonly nowMs?: number;
     readonly steeringDir?: string;
+    readonly modes?: readonly HeadlessSteeringMode[];
   } = {},
 ): (PendingHeadlessSteeringSummary & { readonly formattedHookMessage: string }) | undefined {
   try {
@@ -510,104 +644,106 @@ export function consumeHeadlessSteeringSync(
       return undefined;
     }
 
-    const hasSessionOption = options.sessionId !== undefined;
-    const callerSessionId = options.sessionId?.trim();
-    if (
-      hasSessionOption &&
-      (callerSessionId === undefined ||
-        callerSessionId.length === 0 ||
-        callerSessionId === 'unknown')
-    ) {
+    const allowedModes = new Set<HeadlessSteeringMode>(
+      options.modes ?? ['hard_brake', 'soft_inject'],
+    );
+    if (allowedModes.size === 0) {
+      return undefined;
+    }
+
+    const hasSessionOption =
+      options.callerSessionId !== undefined || options.sessionId !== undefined;
+    const callerSessionId = normalizeSessionId(options.callerSessionId ?? options.sessionId);
+    if (hasSessionOption && callerSessionId === undefined) {
       return undefined;
     }
 
     const steeringDir = options.steeringDir ?? defaultSteeringDir();
-    const filePath = steeringFilePathForCwd(cwd, steeringDir);
-    const softPath = steeringSoftFilePath(filePath);
-    if (!existsSync(filePath) && !existsSync(softPath)) {
-      return undefined;
-    }
-
-    const lockPath = steeringLockFilePath(filePath);
     const nowMs = options.nowMs ?? Date.now();
 
-    return withSteeringLockSync(lockPath, () => {
-      const primaryResult = tryAtomicClaimAndConsume(filePath, callerSessionId, nowMs);
-      if (primaryResult.status === 'consumed') {
-        // Promote queued soft_inject (if any and unexpired) into primary slot
-        const queuedSoft = readValidUnexpiredSteeringSync(softPath, nowMs);
-        if (queuedSoft !== undefined && !existsSync(filePath)) {
-          try {
-            renameSync(softPath, filePath);
-          } catch {
-            /* ignore promotion error */
-          }
-        }
-        const { stored } = primaryResult;
-        return {
-          id: stored.id,
-          mode: stored.mode,
-          message: stored.message,
-          createdAt: stored.createdAt,
-          formattedHookMessage: formatHeadlessSteeringMessage({
-            mode: stored.mode,
-            message: stored.message,
-          }),
-        };
+    if (callerSessionId !== undefined) {
+      const targetedPath = steeringFilePathForTarget(cwd, callerSessionId, steeringDir);
+      const targeted = consumeFromSlotSync(targetedPath, callerSessionId, nowMs, allowedModes);
+      if (targeted !== undefined) {
+        return targeted;
       }
+    }
 
-      const softResult = tryAtomicClaimAndConsume(softPath, callerSessionId, nowMs);
-      if (softResult.status === 'consumed') {
-        const { stored } = softResult;
-        return {
-          id: stored.id,
-          mode: stored.mode,
-          message: stored.message,
-          createdAt: stored.createdAt,
-          formattedHookMessage: formatHeadlessSteeringMessage({
-            mode: stored.mode,
-            message: stored.message,
-          }),
-        };
-      }
-
-      return undefined;
-    });
+    const wildcardPath = steeringFilePathForCwd(cwd, steeringDir);
+    return consumeFromSlotSync(wildcardPath, callerSessionId, nowMs, allowedModes);
   } catch {
     return undefined;
   }
 }
 
 /**
- * 主动清除指定 cwd 下的待消费无窗纠偏指令。
+ * 主动清除指定 cwd（或特定 sessionId 定向槽）下的待消费无窗纠偏指令。
  */
 export function clearHeadlessSteeringSync(
   cwd: string,
-  options: { readonly steeringDir?: string } = {},
+  options: { readonly steeringDir?: string; readonly sessionId?: string } = {},
 ): boolean {
   try {
     if (typeof cwd !== 'string' || cwd.trim().length === 0) {
       return false;
     }
     const steeringDir = options.steeringDir ?? defaultSteeringDir();
-    const filePath = steeringFilePathForCwd(cwd, steeringDir);
-    const softPath = steeringSoftFilePath(filePath);
-    if (!existsSync(filePath) && !existsSync(softPath)) {
+    const hasSessionOption = options.sessionId !== undefined;
+    const normSid = normalizeSessionId(options.sessionId);
+    if (hasSessionOption && normSid === undefined) {
       return false;
     }
-    const lockPath = steeringLockFilePath(filePath);
-    return withSteeringLockSync(lockPath, () => {
-      let removed = false;
-      for (const candidate of [filePath, softPath]) {
-        try {
-          unlinkSync(candidate);
-          removed = true;
-        } catch {
-          /* ignore missing */
+
+    const unlinkSlot = (filePath: string): boolean => {
+      const softPath = steeringSoftFilePath(filePath);
+      if (!existsSync(filePath) && !existsSync(softPath)) {
+        return false;
+      }
+      const lockPath = steeringLockFilePath(filePath);
+      return withSteeringLockSync(lockPath, () => {
+        let removed = false;
+        for (const candidate of [filePath, softPath]) {
+          try {
+            unlinkSync(candidate);
+            removed = true;
+          } catch {
+            /* ignore missing */
+          }
         }
+        return removed;
+      });
+    };
+
+    if (normSid !== undefined) {
+      const targetedPath = steeringFilePathForTarget(cwd, normSid, steeringDir);
+      let removed = unlinkSlot(targetedPath);
+
+      const wildcardPath = steeringFilePathForCwd(cwd, steeringDir);
+      const wildcardSoftPath = steeringSoftFilePath(wildcardPath);
+      if (existsSync(wildcardPath) || existsSync(wildcardSoftPath)) {
+        const lockPath = steeringLockFilePath(wildcardPath);
+        const removedFromWildcard = withSteeringLockSync(lockPath, () => {
+          let changed = false;
+          for (const candidate of [wildcardPath, wildcardSoftPath]) {
+            const stored = readStoredSteeringSync(candidate);
+            if (stored !== undefined && stored.sessionId === normSid) {
+              try {
+                unlinkSync(candidate);
+                changed = true;
+              } catch {
+                /* ignore missing */
+              }
+            }
+          }
+          return changed;
+        });
+        removed = removed || removedFromWildcard;
       }
       return removed;
-    });
+    }
+
+    const wildcardPath = steeringFilePathForCwd(cwd, steeringDir);
+    return unlinkSlot(wildcardPath);
   } catch {
     return false;
   }

@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 
-import { evaluateCommandSlo, extractCommandKey } from '../../src/domain/command-slo.js';
+import {
+  buildStalledCommandDiagnosis,
+  evaluateCommandSlo,
+  extractCommandKey,
+  isValidCommandBaselineKey,
+} from '../../src/domain/command-slo.js';
 import { EpisodeProjector, buildTurnProjections } from '../../src/domain/index.js';
 import type { FactEvent, LifecycleState } from '../../src/domain/types.js';
 
@@ -131,6 +136,69 @@ describe('command-slo · 复合长命令识别与分级', () => {
     expect(extractCommandKey('cd /workspace/order-service')).toBe('cd');
     expect(evaluateCommandSlo('cd /workspace/order-service', undefined).tier).toBe('T0_instant');
     expect(evaluateCommandSlo('mkdir -p build/out', undefined).tier).toBe('T0_instant');
+  });
+
+  it('剥离 shell 裸注释与 heredoc 正文，过滤非命令语法词，不破坏 ${#var}/foo#bar/引号内 #', () => {
+    expect(extractCommandKey('# 注释\npytest -q tests/unit')).toBe('pytest');
+    expect(extractCommandKey('git status # 勿执行 rm -rf /\necho ok')).toBe('git status');
+    expect(extractCommandKey('echo ${#HOME} && echo foo#bar && git commit -m "fix #123"')).toBe(
+      'git commit',
+    );
+
+    const heredocPy = [
+      "python3 - << 'EOF'",
+      'import json',
+      'def foo():',
+      '  return 1',
+      'EOF',
+    ].join('\n');
+    expect(extractCommandKey(heredocPy)).toBe('python3');
+    expect(evaluateCommandSlo(heredocPy, undefined).tier).toBe('T2_script_net');
+
+    const truncatedHeredocPy = ["python3 - << 'EOF'", 'import json', 'print(123)'].join('\n');
+    expect(extractCommandKey(truncatedHeredocPy)).toBe('python3');
+
+    expect(extractCommandKey('# only comment')).toBe('shell');
+    expect(extractCommandKey('import json\nfor x in items:')).toBe('shell');
+
+    expect(isValidCommandBaselineKey('pytest')).toBe(true);
+    expect(isValidCommandBaselineKey('mvn compile')).toBe(true);
+    expect(isValidCommandBaselineKey('npm run typecheck')).toBe(true);
+    expect(isValidCommandBaselineKey('')).toBe(false);
+    expect(isValidCommandBaselineKey('#')).toBe(false);
+    expect(isValidCommandBaselineKey('# comment')).toBe(false);
+    expect(isValidCommandBaselineKey('import')).toBe(false);
+    expect(isValidCommandBaselineKey('for')).toBe(false);
+    expect(isValidCommandBaselineKey('123')).toBe(false);
+    expect(isValidCommandBaselineKey('.')).toBe(false);
+  });
+
+  it('find ... | xargs grep -rn 归因到 find 而非串台报成递归 grep，纯 grep -r 保持原反模式', () => {
+    const findXargsCmd = "find . -name '*.ts' | xargs grep -rn foo";
+    const findXargsSlo = evaluateCommandSlo(findXargsCmd, '/workspace/order-service');
+    expect(findXargsSlo.commandKey).toBe('find');
+    expect(findXargsSlo.antiPatterns).not.toContain('unexcluded_recursive_grep');
+    expect(findXargsSlo.reasonSummary).toBe('find 递归扫描未排除 node_modules/.git/dist 等大目录');
+    const findDiag = buildStalledCommandDiagnosis({
+      command: findXargsCmd,
+      evaluation: findXargsSlo,
+      elapsedMs: 30_000,
+    });
+    expect(findDiag.diagnosisHeadline).toContain('find');
+    expect(findDiag.diagnosisHeadline).not.toContain('递归 grep');
+
+    const findPipeGrepSlo = evaluateCommandSlo(
+      "find . -name '*.ts' | grep -rn foo",
+      '/workspace/order-service',
+    );
+    expect(findPipeGrepSlo.commandKey).toBe('find');
+    expect(findPipeGrepSlo.antiPatterns).not.toContain('unexcluded_recursive_grep');
+    expect(findPipeGrepSlo.reasonSummary).not.toContain('递归 grep');
+
+    const pureGrepSlo = evaluateCommandSlo('grep -rn foo src/', '/workspace/order-service');
+    expect(pureGrepSlo.commandKey).toBe('grep');
+    expect(pureGrepSlo.antiPatterns).toContain('unexcluded_recursive_grep');
+    expect(pureGrepSlo.reasonSummary).toBe('递归 grep 未排除 node_modules/.git/dist 等大目录');
   });
 });
 

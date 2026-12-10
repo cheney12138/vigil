@@ -12,7 +12,7 @@
 // ============================================================================
 
 import { execFile } from 'node:child_process';
-import { readFile, stat } from 'node:fs/promises';
+import { readFile, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 
 import type { GitFileDelta, GitFileStatus, WorkspaceGroundTruth } from '../../domain/types.js';
@@ -97,6 +97,33 @@ async function isExistingDirectory(target: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+async function realpathSafe(targetPath: string): Promise<string> {
+  const resolved = path.resolve(targetPath);
+  try {
+    return await realpath(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+async function resolveGitDirPath(
+  target: string,
+  flag: '--git-dir' | '--git-common-dir',
+  timeoutMs: number,
+  prefetched: GitResult,
+): Promise<string | undefined> {
+  const rawAbs = prefetched.ok ? prefetched.stdout.trim() : '';
+  if (rawAbs.length > 0) {
+    return realpathSafe(path.resolve(target, rawAbs));
+  }
+  const fallback = await runGit(target, ['rev-parse', flag], timeoutMs);
+  const rawRel = fallback.ok ? fallback.stdout.trim() : '';
+  if (rawRel.length === 0) {
+    return undefined;
+  }
+  return realpathSafe(path.resolve(target, rawRel));
 }
 
 function sortPaths(paths: Iterable<string>): string[] {
@@ -376,6 +403,8 @@ export class GitGroundTruthAdapter implements GroundTruthPort {
         branchResult,
         headCommitResult,
         topLevelResult,
+        gitDirResult,
+        gitCommonDirResult,
         statusResult,
         diffResult,
         numstatHeadResult,
@@ -383,6 +412,8 @@ export class GitGroundTruthAdapter implements GroundTruthPort {
         runGit(target, ['rev-parse', '--abbrev-ref', 'HEAD'], this.timeoutMs),
         runGit(target, ['rev-parse', '--short', 'HEAD'], this.timeoutMs),
         runGit(target, ['rev-parse', '--show-toplevel'], this.timeoutMs),
+        runGit(target, ['rev-parse', '--path-format=absolute', '--git-dir'], this.timeoutMs),
+        runGit(target, ['rev-parse', '--path-format=absolute', '--git-common-dir'], this.timeoutMs),
         runGit(target, ['status', '--porcelain=v1', '-uall', '-z'], this.timeoutMs),
         runGit(target, ['diff', '--stat'], this.timeoutMs),
         runGit(
@@ -404,6 +435,24 @@ export class GitGroundTruthAdapter implements GroundTruthPort {
         topLevelResult.ok && topLevelResult.stdout.trim().length > 0
           ? topLevelResult.stdout.trim()
           : target;
+
+      const [resolvedGitDir, resolvedGitCommonDir, canonicalRepoRoot] = await Promise.all([
+        resolveGitDirPath(target, '--git-dir', this.timeoutMs, gitDirResult),
+        resolveGitDirPath(target, '--git-common-dir', this.timeoutMs, gitCommonDirResult),
+        realpathSafe(repoRoot),
+      ]);
+      const isWorktree =
+        resolvedGitDir !== undefined && resolvedGitCommonDir !== undefined
+          ? resolvedGitDir !== resolvedGitCommonDir
+          : undefined;
+      const mainRepoRoot =
+        isWorktree === false
+          ? canonicalRepoRoot
+          : isWorktree === true && resolvedGitCommonDir !== undefined
+            ? path.basename(resolvedGitCommonDir) === '.git'
+              ? path.dirname(resolvedGitCommonDir)
+              : resolvedGitCommonDir
+            : undefined;
 
       const digest: StatusDigest = statusResult.ok
         ? parsePorcelainStatus(statusResult.stdout)
@@ -451,6 +500,9 @@ export class GitGroundTruthAdapter implements GroundTruthPort {
         isGitRepo: true,
         ...(branch !== undefined ? { branch } : {}),
         ...(headCommit !== undefined ? { headCommit } : {}),
+        ...(resolvedGitCommonDir !== undefined ? { gitCommonDir: resolvedGitCommonDir } : {}),
+        ...(isWorktree !== undefined ? { isWorktree } : {}),
+        ...(mainRepoRoot !== undefined ? { mainRepoRoot } : {}),
         modifiedFiles: digest.modifiedFiles,
         untrackedFiles: digest.untrackedFiles,
         fileDeltas,

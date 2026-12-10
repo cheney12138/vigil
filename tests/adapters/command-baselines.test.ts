@@ -109,4 +109,69 @@ describe('SqliteCommandBaselinesAdapter', () => {
     });
     expect(baselines.has(extractCommandKey('cat package.json'))).toBe(false);
   });
+
+  it('filters out dirty comment/syntax/heredoc-body keys while preserving valid commands preceded by comments or heredoc', () => {
+    const dbPath = makeTempDbPath();
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE tool_invocations (
+          tool_name TEXT,
+          cmd_skeleton TEXT,
+          raw_command TEXT,
+          duration_ms INTEGER,
+          timestamp INTEGER
+        );
+      `);
+
+      const nowMs = Date.now();
+      const insert = db.prepare(
+        'INSERT INTO tool_invocations (tool_name, cmd_skeleton, raw_command, duration_ms, timestamp) VALUES (?, ?, ?, ?, ?)',
+      );
+
+      const dirtyCommands = [
+        '# comment only',
+        'import json',
+        'for x in items:',
+        '12345',
+      ];
+      for (const cmd of dirtyCommands) {
+        for (let i = 0; i < 6; i += 1) {
+          insert.run('bash', null, cmd, 100 + i * 10, nowMs);
+        }
+      }
+
+      for (let i = 0; i < 5; i += 1) {
+        insert.run('bash', null, '# run unit tests\npytest -q tests/', 800 + i * 100, nowMs);
+        insert.run(
+          'bash',
+          null,
+          "python3 - << 'EOF'\nimport json\nprint(1)\nEOF",
+          1500 + i * 100,
+          nowMs,
+        );
+      }
+    } finally {
+      db.close();
+    }
+
+    const adapter = new SqliteCommandBaselinesAdapter({ dbPath, lookbackDays: 30 });
+    const baselines = adapter.loadBaselines();
+
+    expect(baselines.has('#')).toBe(false);
+    expect(baselines.has('import')).toBe(false);
+    expect(baselines.has('for')).toBe(false);
+    expect(baselines.has('12345')).toBe(false);
+    expect(baselines.has('shell')).toBe(false);
+    expect(baselines.get('pytest')).toEqual({
+      sampleCount: 5,
+      p50Ms: 1000,
+      p95Ms: 1180,
+    });
+    expect(baselines.get('python3')).toEqual({
+      sampleCount: 5,
+      p50Ms: 1700,
+      p95Ms: 1880,
+    });
+  });
 });

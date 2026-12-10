@@ -1,8 +1,41 @@
 import type {
   FactEvent,
   MulticaIssueContext,
+  MulticaOwnership,
   MulticaTriggerKind,
 } from './types.js';
+
+export interface ResolveMulticaIssueOwnershipInput {
+  readonly currentUserId?: string;
+  readonly currentUserEmail?: string;
+  readonly currentUserName?: string;
+  readonly responsibleUserId?: string;
+  readonly initiatorUserId?: string;
+  readonly assigneeType?: string;
+  readonly assigneeId?: string;
+  readonly assigneeName?: string;
+  readonly creatorType?: string;
+  readonly creatorId?: string;
+  readonly labels?: readonly string[];
+  readonly identityAliases?: readonly string[];
+}
+
+export interface MulticaOwnershipResolution {
+  readonly ownership: MulticaOwnership;
+  readonly ownerUserId?: string;
+}
+
+export interface ResolveWorkspaceOwnershipInput {
+  readonly isMulticaWorkspace: boolean;
+  readonly hasInteractiveWave: boolean;
+  readonly multicaRequirement?: MulticaIssueContext;
+  readonly waveIssues: readonly (MulticaIssueContext | undefined)[];
+}
+
+export interface WorkspaceOwnershipResolution {
+  readonly ownership: MulticaOwnership;
+  readonly ownerName?: string;
+}
 
 export interface MulticaWorkdirInfo {
   readonly workspaceId: string;
@@ -395,6 +428,9 @@ export function deriveMulticaContextFromFacts(
   const rootTitle = nonEmpty(existing?.rootTitle);
   const rootIssueUrl = nonEmpty(existing?.rootIssueUrl);
   const issueTree = existing?.issueTree;
+  const ownership = existing?.ownership;
+  const ownerUserId = nonEmpty(existing?.ownerUserId);
+  const ownerName = nonEmpty(existing?.ownerName);
 
   return {
     ...(workspaceId === undefined ? {} : { workspaceId }),
@@ -406,6 +442,9 @@ export function deriveMulticaContextFromFacts(
     ...(status === undefined ? {} : { status }),
     ...(statusCategory === undefined ? {} : { statusCategory }),
     ...(assignee === undefined ? {} : { assignee }),
+    ...(ownership === undefined ? {} : { ownership }),
+    ...(ownerUserId === undefined ? {} : { ownerUserId }),
+    ...(ownerName === undefined ? {} : { ownerName }),
     ...(triggerKind === undefined ? {} : { triggerKind }),
     ...(triggerSummary === undefined ? {} : { triggerSummary }),
     ...(targetRepo === undefined ? {} : { targetRepo }),
@@ -415,5 +454,140 @@ export function deriveMulticaContextFromFacts(
     ...(rootTitle === undefined ? {} : { rootTitle }),
     ...(rootIssueUrl === undefined ? {} : { rootIssueUrl }),
     ...(issueTree === undefined ? {} : { issueTree }),
+  };
+}
+
+function normalizeAliasToken(raw: string | undefined): string | undefined {
+  const trimmed = nonEmpty(raw);
+  if (trimmed === undefined) {
+    return undefined;
+  }
+  const stripped = trimmed.replace(/^@+/u, '').trim().toLowerCase();
+  return stripped.length === 0 ? undefined : stripped;
+}
+
+function collectIdentityAliasSet(input: ResolveMulticaIssueOwnershipInput): Set<string> {
+  const aliases = new Set<string>();
+  const addToken = (raw: string | undefined): void => {
+    const token = normalizeAliasToken(raw);
+    if (token !== undefined) {
+      aliases.add(token);
+    }
+  };
+
+  if (input.identityAliases !== undefined) {
+    for (const alias of input.identityAliases) {
+      addToken(alias);
+    }
+  }
+  addToken(input.currentUserName);
+
+  const email = nonEmpty(input.currentUserEmail);
+  if (email !== undefined) {
+    addToken(email);
+    const atIdx = email.indexOf('@');
+    if (atIdx > 0) {
+      addToken(email.slice(0, atIdx));
+    }
+  }
+
+  return aliases;
+}
+
+/**
+ * 纯领域算法：基于责任人、发起人、指派人、创建者与本地身份别名推导 Multica Issue 归属。
+ */
+export function resolveMulticaIssueOwnership(
+  input: ResolveMulticaIssueOwnershipInput,
+): MulticaOwnershipResolution {
+  const currentUserId = nonEmpty(input.currentUserId);
+  const responsibleUserId = nonEmpty(input.responsibleUserId);
+  const initiatorUserId = nonEmpty(input.initiatorUserId);
+  const assigneeType = nonEmpty(input.assigneeType)?.toLowerCase();
+  const assigneeId = assigneeType === 'member' ? nonEmpty(input.assigneeId) : undefined;
+  const creatorType = nonEmpty(input.creatorType)?.toLowerCase();
+  const creatorId = creatorType === 'member' ? nonEmpty(input.creatorId) : undefined;
+
+  const memberCandidates = [
+    responsibleUserId,
+    initiatorUserId,
+    assigneeId,
+    creatorId,
+  ].filter((id): id is string => id !== undefined);
+
+  if (currentUserId !== undefined && memberCandidates.length > 0) {
+    const primaryOwnerId = memberCandidates[0]!;
+    return {
+      ownership: primaryOwnerId === currentUserId ? 'mine' : 'others',
+      ownerUserId: primaryOwnerId,
+    };
+  }
+
+  const fallbackOwnerUserId = memberCandidates[0];
+  const aliases = collectIdentityAliasSet(input);
+  if (aliases.size > 0) {
+    const assigneeToken = normalizeAliasToken(input.assigneeName);
+    if (assigneeToken !== undefined && aliases.has(assigneeToken)) {
+      return {
+        ownership: 'mine',
+        ...(fallbackOwnerUserId === undefined ? {} : { ownerUserId: fallbackOwnerUserId }),
+      };
+    }
+    if (input.labels !== undefined) {
+      for (const label of input.labels) {
+        const labelToken = normalizeAliasToken(label);
+        if (labelToken !== undefined && aliases.has(labelToken)) {
+          return {
+            ownership: 'mine',
+            ...(fallbackOwnerUserId === undefined ? {} : { ownerUserId: fallbackOwnerUserId }),
+          };
+        }
+      }
+    }
+  }
+
+  return {
+    ownership: 'unknown',
+    ...(fallbackOwnerUserId === undefined ? {} : { ownerUserId: fallbackOwnerUserId }),
+  };
+}
+
+/**
+ * 纯领域算法：聚合工作区级 Multica 归属与负责人展示名。
+ */
+export function resolveWorkspaceOwnership(
+  input: ResolveWorkspaceOwnershipInput,
+): WorkspaceOwnershipResolution {
+  if (!input.isMulticaWorkspace || input.hasInteractiveWave) {
+    return { ownership: 'mine' };
+  }
+
+  const ownerName =
+    nonEmpty(input.multicaRequirement?.ownerName) ??
+    nonEmpty(input.waveIssues.find((issue) => nonEmpty(issue?.ownerName) !== undefined)?.ownerName);
+
+  const isMine =
+    input.multicaRequirement?.ownership === 'mine' ||
+    input.waveIssues.some((issue) => issue?.ownership === 'mine');
+  if (isMine) {
+    return {
+      ownership: 'mine',
+      ...(ownerName === undefined ? {} : { ownerName }),
+    };
+  }
+
+  const isOthers =
+    input.multicaRequirement?.ownership === 'others' ||
+    input.waveIssues.some((issue) => issue?.ownership === 'others');
+  if (isOthers) {
+    return {
+      ownership: 'others',
+      ...(ownerName === undefined ? {} : { ownerName }),
+    };
+  }
+
+  return {
+    ownership: 'unknown',
+    ...(ownerName === undefined ? {} : { ownerName }),
   };
 }

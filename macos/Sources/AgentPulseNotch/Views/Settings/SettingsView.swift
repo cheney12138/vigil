@@ -1491,6 +1491,8 @@ private struct AutomationSettingsTab: View {
             }
         }
 
+        RemoteNotifySettingsSection(store: store)
+
         VigilSettingsSection("系统启动") {
             VigilSettingsRow(
                 title: "登录 macOS 时自动启动",
@@ -1685,6 +1687,1133 @@ private struct SoftwareUpdateSettingsSection: View {
             automaticallyChecksForUpdates = VigilUpdater.shared.automaticallyChecksForUpdates
             lastCheckDescription = VigilUpdater.shared.lastCheckDescription
         }
+    }
+}
+
+private struct RemoteNotifyChannelDraft: Equatable {
+    var id: String
+    var kind: String
+    var name: String
+    var enabled: Bool
+    var webhookUrl: String
+    var secret: String
+    var isNew: Bool
+
+    static func template(kind: String) -> RemoteNotifyChannelDraft {
+        let resolvedKind: String
+        let defaultName: String
+        switch kind {
+        case "wecom":
+            resolvedKind = "wecom"
+            defaultName = "企业微信机器人"
+        case "dingtalk":
+            resolvedKind = "dingtalk"
+            defaultName = "钉钉机器人"
+        default:
+            resolvedKind = "feishu"
+            defaultName = "飞书机器人"
+        }
+        return RemoteNotifyChannelDraft(
+            id: UUID().uuidString,
+            kind: resolvedKind,
+            name: defaultName,
+            enabled: true,
+            webhookUrl: "",
+            secret: "",
+            isNew: true
+        )
+    }
+
+    init(
+        id: String,
+        kind: String,
+        name: String,
+        enabled: Bool,
+        webhookUrl: String,
+        secret: String,
+        isNew: Bool
+    ) {
+        self.id = id
+        self.kind = kind
+        self.name = name
+        self.enabled = enabled
+        self.webhookUrl = webhookUrl
+        self.secret = secret
+        self.isNew = isNew
+    }
+
+    init(from config: OutboundNotifyChannelConfig) {
+        self.id = config.id
+        self.kind = ["feishu", "wecom", "dingtalk"].contains(config.kind) ? config.kind : "feishu"
+        self.name = config.name
+        self.enabled = config.enabled
+        self.webhookUrl = config.webhookUrl ?? ""
+        self.secret = config.secret ?? ""
+        self.isNew = false
+    }
+
+    func toConfig() -> OutboundNotifyChannelConfig {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackName: String
+        switch kind {
+        case "wecom": fallbackName = "企业微信机器人"
+        case "dingtalk": fallbackName = "钉钉机器人"
+        default: fallbackName = "飞书机器人"
+        }
+        let trimmedUrl = webhookUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSecret = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return OutboundNotifyChannelConfig(
+            id: id,
+            kind: kind,
+            name: trimmedName.isEmpty ? fallbackName : trimmedName,
+            enabled: enabled,
+            webhookUrl: trimmedUrl.isEmpty ? nil : trimmedUrl,
+            secret: kind == "wecom" ? nil : (trimmedSecret.isEmpty ? nil : trimmedSecret)
+        )
+    }
+}
+
+private struct RemoteNotifySettingsSection: View {
+    let store: PulseStore
+
+    @State private var draft: RemoteNotifyConfig
+    @State private var channelEditorDraft: RemoteNotifyChannelDraft?
+    @State private var revealSecretInEditor = false
+    @State private var revealDingtalkStreamSecret = false
+    @State private var dingtalkTargetUserIdsText: String
+
+    private static let channelKindOrder = ["feishu", "wecom", "dingtalk"]
+    private static let awayThresholdOptions = [180, 300, 600, 900]
+    private static let awayGraceOptions = [0, 15, 30, 60]
+    private static let activeGraceOptions = [30, 60, 90, 180]
+    private static let waveDurationOptions = [60, 120, 300]
+    private static let dingtalkTokenTtlOptions = [60, 120, 180, 300]
+
+    init(store: PulseStore) {
+        self.store = store
+        self._draft = State(initialValue: store.remoteNotifyConfig)
+        self._dingtalkTargetUserIdsText = State(
+            initialValue: store.remoteNotifyConfig.resolvedDingtalkStream.targetUserIds.joined(separator: ", ")
+        )
+    }
+
+    private var presenceBadge: (title: String, tint: Color) {
+        switch store.currentPresenceState {
+        case "away":
+            return ("已离桌", PulsePalette.sky)
+        case "idle":
+            return ("短暂空闲", PulsePalette.amber)
+        default:
+            return ("在桌活跃", PulsePalette.emerald)
+        }
+    }
+
+    private var hasUnsavedChanges: Bool {
+        draft != store.remoteNotifyConfig
+    }
+
+    var body: some View {
+        VigilSettingsSection("离桌值守与远程通知") {
+            VigilSettingsRow(
+                title: "启用远程出站值守通知",
+                description: "离桌、锁屏或息屏时，将待审批、红灯卡死与长波次完成事件推送到外部 IM 通道。"
+            ) {
+                HStack(spacing: 10) {
+                    VigilStatusBadge(title: presenceBadge.title, tint: presenceBadge.tint)
+                    VigilAnimatedToggle(
+                        isOn: draft.enabled,
+                        accessibilityTitle: "启用远程出站值守通知"
+                    ) { next in
+                        updateConfig(enabled: next)
+                    }
+                }
+            }
+
+            VigilSettingsDivider()
+
+            VigilSettingsRow(
+                title: "macOS 离桌系统通知",
+                description: "默认关闭。开启后仅在离桌/锁屏时通过系统通知中心补发提醒（在桌时始终由灵动岛微展负责，不重复打扰）；点击横幅可直达对应宿主窗口与 Panel。"
+            ) {
+                VigilAnimatedToggle(
+                    isOn: draft.macosLocalNotificationsEnabled,
+                    accessibilityTitle: "macOS 本地系统通知"
+                ) { next in
+                    updateConfig(macosLocalNotificationsEnabled: next)
+                }
+            }
+
+            VigilSettingsDivider()
+
+            VigilSettingsRow(
+                title: "离桌空闲判定阈值",
+                description: "连续无键鼠输入达到该时长后自动切换为「已离桌」，提前收窄远程提醒等待时间。"
+            ) {
+                VigilSegmentedPicker(
+                    options: Self.awayThresholdOptions,
+                    selection: normalizedOption(draft.awayIdleThresholdSec, in: Self.awayThresholdOptions, fallback: 300),
+                    titleForOption: { "\($0 / 60) 分钟" },
+                    expands: false
+                ) { sec in
+                    updateConfig(awayIdleThresholdSec: sec)
+                }
+            }
+
+            VigilSettingsDivider()
+
+            VigilSettingsStackedRow(
+                title: "审批等待宽限期与长波次门槛",
+                description: "在桌工作时先给足本地响应缓冲；已离桌或锁屏时缩短宽限，确保尽快转达远程通道。"
+            ) {
+                EmptyView()
+            } control: {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 12) {
+                        Text("离桌审批宽限")
+                            .font(VigilSettingsTypography.captionMedium)
+                            .foregroundStyle(VigilSettingsTheme.rowDescription)
+                            .frame(width: 88, alignment: .leading)
+
+                        VigilSegmentedPicker(
+                            options: Self.awayGraceOptions,
+                            selection: normalizedOption(draft.approvalGraceAwaySec, in: Self.awayGraceOptions, fallback: 15),
+                            titleForOption: { $0 == 0 ? "立即" : "\($0) 秒" },
+                            expands: false
+                        ) { sec in
+                            updateConfig(approvalGraceAwaySec: sec)
+                        }
+                    }
+
+                    HStack(spacing: 12) {
+                        Text("在桌审批宽限")
+                            .font(VigilSettingsTypography.captionMedium)
+                            .foregroundStyle(VigilSettingsTheme.rowDescription)
+                            .frame(width: 88, alignment: .leading)
+
+                        VigilSegmentedPicker(
+                            options: Self.activeGraceOptions,
+                            selection: normalizedOption(draft.approvalGraceActiveSec, in: Self.activeGraceOptions, fallback: 90),
+                            titleForOption: { "\($0) 秒" },
+                            expands: false
+                        ) { sec in
+                            updateConfig(approvalGraceActiveSec: sec)
+                        }
+                    }
+
+                    HStack(spacing: 12) {
+                        Text("长波次播报门槛")
+                            .font(VigilSettingsTypography.captionMedium)
+                            .foregroundStyle(VigilSettingsTheme.rowDescription)
+                            .frame(width: 88, alignment: .leading)
+
+                        VigilSegmentedPicker(
+                            options: Self.waveDurationOptions,
+                            selection: normalizedOption(draft.minWaveDurationSec, in: Self.waveDurationOptions, fallback: 120),
+                            titleForOption: { "\($0 / 60) 分钟" },
+                            expands: false
+                        ) { sec in
+                            updateConfig(minWaveDurationSec: sec)
+                        }
+                    }
+                }
+            }
+
+            VigilSettingsDivider()
+
+            VigilSettingsRow(
+                title: "夜间勿扰时段",
+                description: "在指定小时区间内静默远程出站通知，避免深夜打扰。"
+            ) {
+                VigilAnimatedToggle(
+                    isOn: draft.quietHours.enabled,
+                    accessibilityTitle: "夜间勿扰时段"
+                ) { next in
+                    updateConfig(
+                        quietHours: RemoteNotifyQuietHours(
+                            enabled: next,
+                            startHour: draft.quietHours.startHour,
+                            endHour: draft.quietHours.endHour
+                        )
+                    )
+                }
+            }
+
+            VigilCollapsibleSubRow(isVisible: draft.quietHours.enabled) {
+                VigilSettingsRow(
+                    title: "勿扰起止时间",
+                    description: "支持跨午夜区间（例如 23:00 至次日 08:00）。"
+                ) {
+                    HStack(spacing: 8) {
+                        hourPicker(
+                            label: "开始",
+                            hour: draft.quietHours.startHour
+                        ) { nextStart in
+                            updateConfig(
+                                quietHours: RemoteNotifyQuietHours(
+                                    enabled: draft.quietHours.enabled,
+                                    startHour: nextStart,
+                                    endHour: draft.quietHours.endHour
+                                )
+                            )
+                        }
+
+                        Text("至")
+                            .font(VigilSettingsTypography.caption)
+                            .foregroundStyle(VigilSettingsTheme.metaText)
+
+                        hourPicker(
+                            label: "结束",
+                            hour: draft.quietHours.endHour
+                        ) { nextEnd in
+                            updateConfig(
+                                quietHours: RemoteNotifyQuietHours(
+                                    enabled: draft.quietHours.enabled,
+                                    startHour: draft.quietHours.startHour,
+                                    endHour: nextEnd
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
+            VigilSettingsDivider()
+
+            VigilSettingsStackedRow(
+                title: "触发事件矩阵",
+                description: "选择需要触发远程与系统通知的关键运行态势。"
+            ) {
+                EmptyView()
+            } control: {
+                HStack(spacing: 8) {
+                    eventMatrixPill(
+                        title: "审批挂起超时",
+                        icon: "hand.raised",
+                        isOn: draft.events.approvalPending
+                    ) { next in
+                        updateConfig(
+                            events: RemoteNotifyEvents(
+                                approvalPending: next,
+                                stalledOrRedAlert: draft.events.stalledOrRedAlert,
+                                longWaveSettled: draft.events.longWaveSettled
+                            )
+                        )
+                    }
+
+                    eventMatrixPill(
+                        title: "红灯卡死 / 冲突",
+                        icon: "exclamationmark.triangle",
+                        isOn: draft.events.stalledOrRedAlert
+                    ) { next in
+                        updateConfig(
+                            events: RemoteNotifyEvents(
+                                approvalPending: draft.events.approvalPending,
+                                stalledOrRedAlert: next,
+                                longWaveSettled: draft.events.longWaveSettled
+                            )
+                        )
+                    }
+
+                    eventMatrixPill(
+                        title: "长波次完成 / 失败",
+                        icon: "flag.checkered",
+                        isOn: draft.events.longWaveSettled
+                    ) { next in
+                        updateConfig(
+                            events: RemoteNotifyEvents(
+                                approvalPending: draft.events.approvalPending,
+                                stalledOrRedAlert: draft.events.stalledOrRedAlert,
+                                longWaveSettled: next
+                            )
+                        )
+                    }
+                }
+            }
+
+            VigilSettingsDivider()
+
+            VigilSettingsStackedRow(
+                title: "出站通知渠道",
+                description: "支持飞书、企业微信与钉钉自定义机器人，字段支持 ${ENV_VAR} 环境变量引用。"
+            ) {
+                Text("\(draft.channels.filter(\.enabled).count)/\(draft.channels.count) 已启用")
+                    .font(VigilSettingsTypography.captionMedium)
+                    .monospacedDigit()
+                    .foregroundStyle(VigilSettingsTheme.metaText)
+            } control: {
+                VStack(alignment: .leading, spacing: 10) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(Self.channelKindOrder, id: \.self) { kind in
+                                VigilActionButton(
+                                    title: "添加\(Self.channelKindLabel(kind))",
+                                    icon: "plus",
+                                    tone: .neutral,
+                                    compact: true
+                                ) {
+                                    revealSecretInEditor = false
+                                    channelEditorDraft = RemoteNotifyChannelDraft.template(kind: kind)
+                                }
+                            }
+                        }
+                    }
+
+                    if draft.channels.isEmpty {
+                        Text("尚未配置远程出站通道，点击上方模板按钮即可添加。")
+                            .font(VigilSettingsTypography.caption)
+                            .foregroundStyle(VigilSettingsTheme.metaText)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(
+                                RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                                    .fill(VigilSettingsTheme.insetSurface)
+                            )
+                    } else {
+                        VStack(spacing: 6) {
+                            ForEach(draft.channels) { channel in
+                                channelRow(channel)
+                            }
+                        }
+                    }
+
+                    if channelEditorDraft != nil {
+                        inlineChannelEditor
+                    }
+                }
+            }
+
+            VigilSettingsDivider()
+
+            dingtalkStreamApprovalSection
+
+            VigilSettingsDivider()
+
+            VigilSettingsRow(
+                title: hasUnsavedChanges ? "有未保存的更改" : "配置与连通性测试",
+                description: hasUnsavedChanges
+                    ? "请先点击「保存配置」使修改生效于后台守护进程。"
+                    : "可随时发送一条测试通知验证各启用通道的可达性与延迟。"
+            ) {
+                HStack(spacing: 8) {
+                    VigilActionButton(
+                        title: store.notifyActionBusy ? "处理中…" : "发送测试通知",
+                        icon: "paperplane",
+                        tone: .neutral
+                    ) {
+                        store.sendTestNotification()
+                    }
+                    .disabled(store.notifyActionBusy)
+                    .opacity(store.notifyActionBusy ? 0.55 : 1.0)
+
+                    VigilActionButton(
+                        title: store.notifyActionBusy ? "保存中…" : "保存配置",
+                        icon: "checkmark.circle",
+                        tone: hasUnsavedChanges ? .emerald : .accent
+                    ) {
+                        store.saveRemoteNotifyConfig(draft)
+                    }
+                    .disabled(store.notifyActionBusy)
+                    .opacity(store.notifyActionBusy ? 0.55 : 1.0)
+                }
+            } footer: {
+                VStack(alignment: .leading, spacing: 6) {
+                    if let feedback = store.notifyFeedbackMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !feedback.isEmpty {
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: store.notifyFeedbackIsError ? "exclamationmark.triangle" : "checkmark.circle")
+                                .font(VigilSettingsTypography.captionStrong)
+                                .padding(.top, 1)
+                            Text(feedback)
+                                .font(VigilSettingsTypography.captionMedium)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .foregroundStyle(store.notifyFeedbackIsError ? PulsePalette.coral : PulsePalette.emerald)
+                    }
+
+                    if !store.lastNotifyTestResults.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(Array(store.lastNotifyTestResults.enumerated()), id: \.offset) { _, result in
+                                HStack(spacing: 8) {
+                                    Image(systemName: result.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                        .font(VigilSettingsTypography.captionStrong)
+                                        .foregroundStyle(result.ok ? PulsePalette.emerald : PulsePalette.coral)
+
+                                    Text(result.channelName.isEmpty ? result.channelId : result.channelName)
+                                        .font(VigilSettingsTypography.captionMedium)
+                                        .foregroundStyle(VigilSettingsTheme.rowTitle)
+                                        .lineLimit(1)
+
+                                    VigilSoftTag(title: Self.channelKindLabel(result.kind))
+
+                                    Spacer(minLength: 4)
+
+                                    if let statusCode = result.statusCode {
+                                        Text("HTTP \(statusCode)")
+                                            .font(VigilSettingsTypography.code)
+                                            .foregroundStyle(VigilSettingsTheme.metaText)
+                                    }
+
+                                    Text("\(result.latencyMs)ms")
+                                        .font(VigilSettingsTypography.code)
+                                        .monospacedDigit()
+                                        .foregroundStyle(VigilSettingsTheme.metaText)
+
+                                    if let err = result.error, !err.isEmpty {
+                                        Text(err)
+                                            .font(VigilSettingsTypography.caption)
+                                            .foregroundStyle(PulsePalette.coral)
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                    }
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(
+                                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                        .fill(VigilSettingsTheme.insetSurface)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .onAppear {
+            draft = store.remoteNotifyConfig
+            dingtalkTargetUserIdsText = store.remoteNotifyConfig.resolvedDingtalkStream.targetUserIds.joined(separator: ", ")
+            if store.isConnected {
+                store.refreshRemoteNotifyConfig()
+            }
+        }
+        .onChange(of: store.remoteNotifyConfig) { _, next in
+            draft = next
+            let incomingIds = next.resolvedDingtalkStream.targetUserIds
+            if Self.parseCommaSeparatedIds(dingtalkTargetUserIdsText) != incomingIds {
+                dingtalkTargetUserIdsText = incomingIds.joined(separator: ", ")
+            }
+        }
+    }
+
+    private func channelRow(_ channel: OutboundNotifyChannelConfig) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            CompactSourceSwitch(
+                isOn: channel.enabled,
+                accessibilityTitle: "启用通知渠道 \(channel.name)"
+            ) { nextEnabled in
+                toggleChannelEnabled(id: channel.id, enabled: nextEnabled)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(channel.name.isEmpty ? Self.channelKindLabel(channel.kind) : channel.name)
+                        .font(VigilSettingsTypography.controlStrong)
+                        .foregroundStyle(VigilSettingsTheme.rowTitle)
+                        .lineLimit(1)
+
+                    VigilSoftTag(title: Self.channelKindLabel(channel.kind))
+
+                    if channel.secret?.isEmpty == false {
+                        VigilSoftTag(title: "已配密钥", tint: PulsePalette.emerald)
+                    }
+                }
+
+                Text(Self.channelSummary(channel))
+                    .font(VigilSettingsTypography.code)
+                    .foregroundStyle(VigilSettingsTheme.metaText)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: 4) {
+                VigilActionButton(
+                    title: "测试",
+                    icon: "paperplane",
+                    tone: .neutral,
+                    compact: true
+                ) {
+                    store.sendTestNotification(channelId: channel.id)
+                }
+                .disabled(store.notifyActionBusy)
+                .opacity(store.notifyActionBusy ? 0.55 : 1.0)
+
+                VigilGhostLinkButton(title: "编辑", icon: "pencil") {
+                    revealSecretInEditor = false
+                    channelEditorDraft = RemoteNotifyChannelDraft(from: channel)
+                }
+
+                VigilGhostLinkButton(title: "删除", icon: "trash", tint: PulsePalette.coral) {
+                    removeChannel(id: channel.id)
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                .fill(VigilSettingsTheme.insetSurface)
+                .overlay(
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                        .stroke(VigilSettingsTheme.rowDivider, lineWidth: 1)
+                )
+        )
+    }
+
+    @ViewBuilder
+    private var inlineChannelEditor: some View {
+        if let editor = channelEditorDraft {
+            let kindBinding = Binding<String>(
+                get: { channelEditorDraft?.kind ?? editor.kind },
+                set: { nextKind in
+                    channelEditorDraft?.kind = nextKind
+                }
+            )
+            let nameBinding = Binding<String>(
+                get: { channelEditorDraft?.name ?? "" },
+                set: { channelEditorDraft?.name = $0 }
+            )
+            let webhookBinding = Binding<String>(
+                get: { channelEditorDraft?.webhookUrl ?? "" },
+                set: { channelEditorDraft?.webhookUrl = $0 }
+            )
+            let secretBinding = Binding<String>(
+                get: { channelEditorDraft?.secret ?? "" },
+                set: { channelEditorDraft?.secret = $0 }
+            )
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text(editor.isNew ? "新增通知渠道" : "编辑通知渠道")
+                        .font(VigilSettingsTypography.rowTitleStrong)
+                        .foregroundStyle(VigilSettingsTheme.cardTitle)
+                    Spacer(minLength: 0)
+                }
+
+                VigilSegmentedPicker(
+                    options: Self.channelKindOrder,
+                    selection: kindBinding.wrappedValue,
+                    titleForOption: { Self.channelKindLabel($0) },
+                    expands: false
+                ) { nextKind in
+                    kindBinding.wrappedValue = nextKind
+                }
+
+                channelFieldRow(label: "渠道名称") {
+                    TextField("例如：值守飞书群", text: nameBinding)
+                        .textFieldStyle(.plain)
+                        .font(VigilSettingsTypography.body)
+                        .foregroundStyle(VigilSettingsTheme.rowTitle)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(editorFieldBackground)
+                }
+
+                channelFieldRow(label: "Webhook URL") {
+                    TextField("https://... 或 ${VIGIL_WEBHOOK_URL}", text: webhookBinding)
+                        .textFieldStyle(.plain)
+                        .font(VigilSettingsTypography.bodyCode)
+                        .foregroundStyle(VigilSettingsTheme.rowTitle)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(editorFieldBackground)
+                }
+
+                if kindBinding.wrappedValue != "wecom" {
+                    channelFieldRow(label: "加签密钥（可选）") {
+                        HStack(spacing: 6) {
+                            Group {
+                                if revealSecretInEditor {
+                                    TextField("支持 ${ENV_VAR}，已保存密钥以脱敏形式展示", text: secretBinding)
+                                } else {
+                                    SecureField("支持 ${ENV_VAR}，已保存密钥以脱敏形式展示", text: secretBinding)
+                                }
+                            }
+                            .textFieldStyle(.plain)
+                            .font(VigilSettingsTypography.bodyCode)
+                            .foregroundStyle(VigilSettingsTheme.rowTitle)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(editorFieldBackground)
+
+                            secretRevealToggleButton
+                        }
+                    }
+                }
+
+                if kindBinding.wrappedValue == "feishu" {
+                    Text("飞书接入：群设置 → 群机器人 → 添加自定义机器人，复制 Webhook 地址。安全设置选「自定义关键词」请填 Vigil，选「签名校验」则填写上方加签密钥。")
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if kindBinding.wrappedValue == "wecom" {
+                    Text("企业微信接入：群右上角菜单 → 消息推送（原群机器人）→ 添加，复制完整 Webhook 地址（含 ?key=...）即可，无需加签密钥（单机器人上限 20 条/分钟）。")
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if kindBinding.wrappedValue == "dingtalk" {
+                    Text("钉钉接入：群设置 → 智能群助手 → 添加自定义机器人，复制 Webhook 地址（含 ?access_token=...）。安全设置选「加签」请填 SEC 开头密钥，选「自定义关键词」填 Vigil（上限 20 条/分钟，超限限流 10 分钟）。")
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Text("支持 ${ENV_VAR} 环境变量引用；已保存密钥由守护进程脱敏后下发，保存后生效。")
+                    .font(VigilSettingsTypography.caption)
+                    .foregroundStyle(VigilSettingsTheme.metaText)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 8) {
+                    Spacer(minLength: 0)
+                    VigilActionButton(title: "取消", tone: .neutral, compact: true) {
+                        channelEditorDraft = nil
+                    }
+                    VigilActionButton(
+                        title: editor.isNew ? "添加到列表" : "应用更改",
+                        icon: "checkmark",
+                        tone: .accent,
+                        compact: true
+                    ) {
+                        commitChannelEditor()
+                    }
+                }
+            }
+            .padding(12)
+            .background(
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                    .fill(VigilSettingsTheme.insetSurface)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                            .stroke(PulsePalette.sky.opacity(0.24), lineWidth: 1)
+                    )
+            )
+        }
+    }
+
+    private var secretRevealToggleButton: some View {
+        Button {
+            revealSecretInEditor.toggle()
+        } label: {
+            Image(systemName: revealSecretInEditor ? "eye.slash" : "eye")
+                .font(VigilSettingsTypography.control)
+                .foregroundStyle(VigilSettingsTheme.rowDescription)
+                .frame(width: 28, height: 28)
+                .background(editorFieldBackground)
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
+    }
+
+    private var editorFieldBackground: some View {
+        RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+            .fill(Color.black.opacity(0.26))
+            .overlay(
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                    .stroke(Color.white.opacity(0.10), lineWidth: 1)
+            )
+    }
+
+    private var resolvedDingtalkStream: DingtalkStreamConfig {
+        draft.resolvedDingtalkStream
+    }
+
+    @ViewBuilder
+    private var dingtalkStreamApprovalSection: some View {
+        let stream = resolvedDingtalkStream
+
+        let clientIdBinding = Binding<String>(
+            get: { resolvedDingtalkStream.clientId ?? "" },
+            set: { next in
+                let trimmed = next.trimmingCharacters(in: .whitespacesAndNewlines)
+                updateDingtalkStream { $0.clientId = trimmed.isEmpty ? nil : trimmed }
+            }
+        )
+        let clientSecretBinding = Binding<String>(
+            get: { resolvedDingtalkStream.clientSecret ?? "" },
+            set: { next in
+                let trimmed = next.trimmingCharacters(in: .whitespacesAndNewlines)
+                updateDingtalkStream { $0.clientSecret = trimmed.isEmpty ? nil : trimmed }
+            }
+        )
+        let cardTemplateIdBinding = Binding<String>(
+            get: { resolvedDingtalkStream.cardTemplateId ?? "" },
+            set: { next in
+                let trimmed = next.trimmingCharacters(in: .whitespacesAndNewlines)
+                updateDingtalkStream { $0.cardTemplateId = trimmed.isEmpty ? nil : trimmed }
+            }
+        )
+        let targetUserIdsBinding = Binding<String>(
+            get: { dingtalkTargetUserIdsText },
+            set: { next in
+                dingtalkTargetUserIdsText = next
+                let parsed = Self.parseCommaSeparatedIds(next)
+                updateDingtalkStream { $0.targetUserIds = parsed }
+            }
+        )
+
+        VigilSettingsRow(
+            title: "启用钉钉 Stream 长连接互动卡片",
+            description: "钉钉 Stream 互动卡片审批：零公网端口，支持在手机钉钉点击「允许本次 / 拒绝 / 紧急刹车」按钮并原地刷新卡片，且支持发消息实时微调；严禁触发始终允许。"
+        ) {
+            HStack(spacing: 8) {
+                if !stream.targetUserIds.isEmpty {
+                    VigilSoftTag(title: "已绑 \(stream.targetUserIds.count) 人", tint: PulsePalette.emerald)
+                }
+                VigilAnimatedToggle(
+                    isOn: stream.enabled,
+                    accessibilityTitle: "启用钉钉 Stream 长连接互动卡片"
+                ) { next in
+                    updateDingtalkStream { $0.enabled = next }
+                }
+            }
+        }
+
+        VigilCollapsibleSubRow(isVisible: stream.enabled) {
+            VigilSettingsStackedRow(
+                title: "钉钉 Stream 互动卡片审批",
+                description: "配置企业自建应用凭证与互动卡片模板，保存后守护进程将建立出站长连接并接收卡片回调。"
+            ) {
+                if stream.clientSecret?.isEmpty == false {
+                    VigilSoftTag(title: "已配密钥", tint: PulsePalette.emerald)
+                }
+            } control: {
+                VStack(alignment: .leading, spacing: 10) {
+                    channelFieldRow(label: "Client ID (AppKey)", labelWidth: 116) {
+                        TextField("dingxxxxxxxxxxxx 或 ${DINGTALK_CLIENT_ID}", text: clientIdBinding)
+                            .textFieldStyle(.plain)
+                            .font(VigilSettingsTypography.bodyCode)
+                            .foregroundStyle(VigilSettingsTheme.rowTitle)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(editorFieldBackground)
+                    }
+
+                    channelFieldRow(label: "Client Secret", labelWidth: 116) {
+                        HStack(spacing: 6) {
+                            Group {
+                                if revealDingtalkStreamSecret {
+                                    TextField("支持 ${ENV_VAR}，已保存密钥以脱敏形式展示", text: clientSecretBinding)
+                                } else {
+                                    SecureField("支持 ${ENV_VAR}，已保存密钥以脱敏形式展示", text: clientSecretBinding)
+                                }
+                            }
+                            .textFieldStyle(.plain)
+                            .font(VigilSettingsTypography.bodyCode)
+                            .foregroundStyle(VigilSettingsTheme.rowTitle)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(editorFieldBackground)
+
+                            Button {
+                                revealDingtalkStreamSecret.toggle()
+                            } label: {
+                                Image(systemName: revealDingtalkStreamSecret ? "eye.slash" : "eye")
+                                    .font(VigilSettingsTypography.control)
+                                    .foregroundStyle(VigilSettingsTheme.rowDescription)
+                                    .frame(width: 28, height: 28)
+                                    .background(editorFieldBackground)
+                            }
+                            .buttonStyle(.plain)
+                            .focusable(false)
+                            .focusEffectDisabled()
+                        }
+                    }
+
+                    channelFieldRow(label: "卡片模板 ID", labelWidth: 116) {
+                        TextField("xxxxxxxx.schema", text: cardTemplateIdBinding)
+                            .textFieldStyle(.plain)
+                            .font(VigilSettingsTypography.bodyCode)
+                            .foregroundStyle(VigilSettingsTheme.rowTitle)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(editorFieldBackground)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        channelFieldRow(label: "接收用户 Staff ID", labelWidth: 116) {
+                            TextField("例如：manager01, user02（逗号分隔）", text: targetUserIdsBinding)
+                                .textFieldStyle(.plain)
+                                .font(VigilSettingsTypography.bodyCode)
+                                .foregroundStyle(VigilSettingsTheme.rowTitle)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(editorFieldBackground)
+                        }
+
+                        Text("开启并保存后，直接在手机钉钉给 Vigil 机器人发一句「绑定」即可自动填入，无需手抄。")
+                            .font(VigilSettingsTypography.caption)
+                            .foregroundStyle(VigilSettingsTheme.metaText)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.leading, 126)
+                    }
+
+                    Divider()
+                        .overlay(VigilSettingsTheme.rowDivider)
+
+                    HStack(alignment: .center, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("高危不可逆操作仅允许远程拒绝（推荐）")
+                                .font(VigilSettingsTypography.controlStrong)
+                                .foregroundStyle(VigilSettingsTheme.rowTitle)
+                            Text("开启时，删除、强推等高危动作在手机钉钉仅显示「拒绝 / 紧急刹车」，禁止远程放行。")
+                                .font(VigilSettingsTypography.caption)
+                                .foregroundStyle(VigilSettingsTheme.metaText)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        Spacer(minLength: 8)
+
+                        VigilAnimatedToggle(
+                            isOn: !stream.allowHighRiskRemoteAllow,
+                            accessibilityTitle: "高危不可逆操作仅允许远程拒绝（推荐）"
+                        ) { rejectOnly in
+                            updateDingtalkStream { $0.allowHighRiskRemoteAllow = !rejectOnly }
+                        }
+                    }
+
+                    if stream.allowHighRiskRemoteAllow {
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(VigilSettingsTypography.captionStrong)
+                                .foregroundStyle(PulsePalette.amber)
+                                .padding(.top, 1)
+                            Text("风控提示：当前已允许在手机钉钉远程放行高危不可逆操作（仍严禁触发「始终允许」）。请确认仅向受信任的 Staff ID 推送卡片。")
+                                .font(VigilSettingsTypography.caption)
+                                .foregroundStyle(PulsePalette.amber.opacity(0.95))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                .fill(PulsePalette.amber.opacity(0.10))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                        .stroke(PulsePalette.amber.opacity(0.28), lineWidth: 1)
+                                )
+                        )
+                    }
+
+                    HStack(alignment: .center, spacing: 10) {
+                        Text("卡片审批有效期")
+                            .font(VigilSettingsTypography.captionMedium)
+                            .foregroundStyle(VigilSettingsTheme.rowDescription)
+                            .frame(width: 116, alignment: .leading)
+
+                        VigilSegmentedPicker(
+                            options: Self.dingtalkTokenTtlOptions,
+                            selection: normalizedOption(stream.tokenTtlSec, in: Self.dingtalkTokenTtlOptions, fallback: 120),
+                            titleForOption: { "\($0)s" },
+                            expands: false
+                        ) { ttl in
+                            updateDingtalkStream { $0.tokenTtlSec = ttl }
+                        }
+
+                        Spacer(minLength: 8)
+
+                        VigilActionButton(
+                            title: "发送互动测试卡片",
+                            icon: "paperplane",
+                            tone: .neutral,
+                            compact: true
+                        ) {
+                            store.sendTestNotification(channelId: "dingtalk_stream")
+                        }
+                        .disabled(store.notifyActionBusy)
+                        .opacity(store.notifyActionBusy ? 0.55 : 1.0)
+                    }
+                }
+                .padding(12)
+                .background(
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                        .fill(VigilSettingsTheme.insetSurface)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                                .stroke(VigilSettingsTheme.rowDivider, lineWidth: 1)
+                        )
+                )
+            }
+        }
+    }
+
+    private func channelFieldRow<Field: View>(
+        label: String,
+        labelWidth: CGFloat = 96,
+        @ViewBuilder field: () -> Field
+    ) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            Text(label)
+                .font(VigilSettingsTypography.captionMedium)
+                .foregroundStyle(VigilSettingsTheme.rowDescription)
+                .lineLimit(1)
+                .frame(width: labelWidth, alignment: .leading)
+            field()
+        }
+    }
+
+    private func hourPicker(label: String, hour: Int, onChange: @escaping (Int) -> Void) -> some View {
+        Menu {
+            ForEach(0..<24, id: \.self) { h in
+                Button(String(format: "%02d:00", h)) {
+                    onChange(h)
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text("\(label) \(String(format: "%02d:00", ((hour % 24) + 24) % 24))")
+                    .font(VigilSettingsTypography.codeMedium)
+                    .monospacedDigit()
+                Image(systemName: "chevron.down")
+                    .font(VigilSettingsTypography.caption)
+            }
+            .foregroundStyle(VigilSettingsTheme.rowTitle)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(editorFieldBackground)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func eventMatrixPill(
+        title: String,
+        icon: String,
+        isOn: Bool,
+        onToggle: @escaping (Bool) -> Void
+    ) -> some View {
+        Button {
+            onToggle(!isOn)
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: isOn ? "checkmark.square.fill" : "square")
+                    .font(VigilSettingsTypography.controlStrong)
+                    .foregroundStyle(isOn ? PulsePalette.emerald : VigilSettingsTheme.metaText)
+
+                Image(systemName: icon)
+                    .font(VigilSettingsTypography.captionStrong)
+                    .foregroundStyle(isOn ? VigilSettingsTheme.rowTitle : VigilSettingsTheme.metaText)
+
+                Text(title)
+                    .font(VigilSettingsTypography.captionMedium)
+                    .foregroundStyle(isOn ? VigilSettingsTheme.rowTitle : VigilSettingsTheme.rowDescription)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                    .fill(isOn ? PulsePalette.emerald.opacity(0.10) : VigilSettingsTheme.insetSurface)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                            .stroke(
+                                isOn ? PulsePalette.emerald.opacity(0.30) : VigilSettingsTheme.rowDivider,
+                                lineWidth: 1
+                            )
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
+    }
+
+    private func updateConfig(
+        enabled: Bool? = nil,
+        macosLocalNotificationsEnabled: Bool? = nil,
+        awayIdleThresholdSec: Int? = nil,
+        approvalGraceAwaySec: Int? = nil,
+        approvalGraceActiveSec: Int? = nil,
+        minWaveDurationSec: Int? = nil,
+        events: RemoteNotifyEvents? = nil,
+        quietHours: RemoteNotifyQuietHours? = nil,
+        channels: [OutboundNotifyChannelConfig]? = nil,
+        dingtalkStream: DingtalkStreamConfig? = nil
+    ) {
+        draft = RemoteNotifyConfig(
+            enabled: enabled ?? draft.enabled,
+            macosLocalNotificationsEnabled: macosLocalNotificationsEnabled ?? draft.macosLocalNotificationsEnabled,
+            awayIdleThresholdSec: awayIdleThresholdSec ?? draft.awayIdleThresholdSec,
+            approvalGraceAwaySec: approvalGraceAwaySec ?? draft.approvalGraceAwaySec,
+            approvalGraceActiveSec: approvalGraceActiveSec ?? draft.approvalGraceActiveSec,
+            minWaveDurationSec: minWaveDurationSec ?? draft.minWaveDurationSec,
+            cooldownSec: draft.cooldownSec,
+            events: events ?? draft.events,
+            quietHours: quietHours ?? draft.quietHours,
+            channels: channels ?? draft.channels,
+            dingtalkStream: dingtalkStream ?? draft.dingtalkStream
+        )
+    }
+
+    private func updateDingtalkStream(_ mutate: (inout DingtalkStreamConfig) -> Void) {
+        var next = draft.resolvedDingtalkStream
+        mutate(&next)
+        updateConfig(dingtalkStream: next)
+    }
+
+    private static func parseCommaSeparatedIds(_ raw: String) -> [String] {
+        raw.split { $0 == "," || $0 == "，" }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    private func toggleChannelEnabled(id: String, enabled: Bool) {
+        let updated = draft.channels.map { ch in
+            guard ch.id == id else { return ch }
+            return OutboundNotifyChannelConfig(
+                id: ch.id,
+                kind: ch.kind,
+                name: ch.name,
+                enabled: enabled,
+                webhookUrl: ch.webhookUrl,
+                secret: ch.secret
+            )
+        }
+        updateConfig(channels: updated)
+    }
+
+    private func removeChannel(id: String) {
+        if channelEditorDraft?.id == id {
+            channelEditorDraft = nil
+        }
+        updateConfig(channels: draft.channels.filter { $0.id != id })
+    }
+
+    private func commitChannelEditor() {
+        guard let editor = channelEditorDraft else { return }
+        let nextChannel = editor.toConfig()
+        var nextChannels = draft.channels
+        if let idx = nextChannels.firstIndex(where: { $0.id == nextChannel.id }) {
+            nextChannels[idx] = nextChannel
+        } else {
+            nextChannels.append(nextChannel)
+        }
+        updateConfig(channels: nextChannels)
+        channelEditorDraft = nil
+    }
+
+    private func normalizedOption(_ current: Int, in options: [Int], fallback: Int) -> Int {
+        if options.contains(current) { return current }
+        return options.min(by: { abs($0 - current) < abs($1 - current) }) ?? fallback
+    }
+
+    private static func channelKindLabel(_ kind: String) -> String {
+        switch kind {
+        case "feishu": return "飞书"
+        case "wecom": return "企业微信"
+        case "dingtalk": return "钉钉"
+        case "dingtalk_stream": return "钉钉互动卡片"
+        default: return kind
+        }
+    }
+
+    private static func channelSummary(_ channel: OutboundNotifyChannelConfig) -> String {
+        if let url = channel.webhookUrl, !url.isEmpty {
+            return url
+        }
+        return "未填写 Webhook URL"
     }
 }
 

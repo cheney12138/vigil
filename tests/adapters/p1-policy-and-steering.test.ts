@@ -433,7 +433,7 @@ describe('P1-14: fs-steering-store atomic claim, unknown rejection, and hard_bra
       steeringDir: dir,
     });
 
-    expect(peekHeadlessSteeringSync(cwd, { nowMs: 1_002, steeringDir: dir })?.id).toBe(brake1.id);
+    expect(peekHeadlessSteeringSync(cwd, { sessionId: 'sess-1', nowMs: 1_002, steeringDir: dir })?.id).toBe(brake1.id);
 
     const firstOut = consumeHeadlessSteeringSync(cwd, {
       sessionId: 'sess-1',

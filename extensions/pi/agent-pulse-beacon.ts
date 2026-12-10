@@ -25,7 +25,16 @@
  *            → 等 {"type":"interaction_result","response":{...}}\n
  */
 
-import { existsSync, lstatSync, readFileSync, realpathSync, statSync, unlinkSync } from 'node:fs';
+import {
+  existsSync,
+  linkSync,
+  lstatSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+} from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { connect } from 'node:net';
 import { homedir } from 'node:os';
@@ -403,86 +412,225 @@ function normalizeHeadlessCwdKey(cwd) {
   return normalized.replace(/\/+$/u, '');
 }
 
-function readHeadlessSteeringFileSync(cwd, sessionId, options = {}, consume = false) {
+function normalizeSteeringSessionId(sessionId) {
+  if (typeof sessionId !== 'string') return undefined;
+  const trimmed = sessionId.trim();
+  if (trimmed.length === 0 || trimmed.toLowerCase() === 'unknown') {
+    return undefined;
+  }
+  return trimmed;
+}
+
+function steeringPathsForCwdAndSession(cwd, steeringDir, callerSessionId) {
+  const cwdHash = createHash('sha256')
+    .update(normalizeHeadlessCwdKey(cwd))
+    .digest('hex')
+    .slice(0, 16);
+  const wildcardPrimary = join(steeringDir, `${cwdHash}.json`);
+  const wildcardSoft = join(steeringDir, `${cwdHash}.soft.json`);
+  const normSid = normalizeSteeringSessionId(callerSessionId);
+  if (normSid === undefined) {
+    return {
+      normSid: undefined,
+      wildcardPrimary,
+      wildcardSoft,
+    };
+  }
+  const sidHash = createHash('sha256').update(normSid).digest('hex').slice(0, 16);
+  return {
+    normSid,
+    targetedPrimary: join(steeringDir, `${cwdHash}__sid_${sidHash}.json`),
+    targetedSoft: join(steeringDir, `${cwdHash}__sid_${sidHash}.soft.json`),
+    wildcardPrimary,
+    wildcardSoft,
+  };
+}
+
+function parseValidSteeringPayload(raw) {
+  const parsed = JSON.parse(raw);
+  if (
+    !parsed ||
+    typeof parsed !== 'object' ||
+    Array.isArray(parsed) ||
+    typeof parsed.id !== 'string' ||
+    parsed.id.length === 0 ||
+    (parsed.mode !== 'soft_inject' && parsed.mode !== 'hard_brake') ||
+    typeof parsed.message !== 'string' ||
+    parsed.message.trim().length === 0 ||
+    typeof parsed.createdAt !== 'number' ||
+    !Number.isFinite(parsed.createdAt) ||
+    typeof parsed.expiresAt !== 'number' ||
+    !Number.isFinite(parsed.expiresAt)
+  ) {
+    return undefined;
+  }
+  return parsed;
+}
+
+function restoreClaimedSteeringFileSafe(claimPath, originalPath) {
+  try {
+    linkSync(claimPath, originalPath);
+  } catch {
+    /* 若目标已被并发覆写则不覆盖新写入 */
+  }
+  try {
+    unlinkSync(claimPath);
+  } catch {
+    /* ignore cleanup error */
+  }
+}
+
+function formatPiSteeringDirective(parsed) {
+  const msg = parsed.message.trim();
+  const formattedHookMessage =
+    parsed.mode === 'hard_brake'
+      ? `【Vigil 人类紧急叫停】请立即停止当前方向的改动，严禁继续执行 git commit / git push！人类指令：${msg}。请先汇报当前进度并等待下一步指示。`
+      : `【Vigil 人类实时纠偏】请立刻采纳以下约束并调整当前执行方案：${msg}`;
+  return {
+    id: parsed.id,
+    mode: parsed.mode,
+    message: msg,
+    createdAt: parsed.createdAt,
+    formattedHookMessage,
+  };
+}
+
+function resolveSteeringCallArgs(sessionIdOrOptions, maybeOptions) {
+  if (
+    sessionIdOrOptions !== null &&
+    typeof sessionIdOrOptions === 'object' &&
+    !Array.isArray(sessionIdOrOptions)
+  ) {
+    return {
+      callerSessionId: sessionIdOrOptions.callerSessionId ?? sessionIdOrOptions.sessionId,
+      options: sessionIdOrOptions,
+    };
+  }
+  return {
+    callerSessionId:
+      sessionIdOrOptions ??
+      maybeOptions?.callerSessionId ??
+      maybeOptions?.sessionId,
+    options: maybeOptions ?? {},
+  };
+}
+
+function readHeadlessSteeringFileSync(cwd, sessionIdOrOptions, maybeOptions, consume = false) {
   try {
     if (typeof cwd !== 'string' || cwd.trim().length === 0) {
       return undefined;
     }
+    const { callerSessionId, options } = resolveSteeringCallArgs(
+      sessionIdOrOptions,
+      maybeOptions,
+    );
     const steeringDir =
       options?.steeringDir ?? join(options?.homeDir ?? homedir(), '.agentpulse', 'steering');
-    const hash = createHash('sha256')
-      .update(normalizeHeadlessCwdKey(cwd))
-      .digest('hex')
-      .slice(0, 16);
-    const filePath = join(steeringDir, `${hash}.json`);
-    const raw = readFileSync(filePath, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (
-      !parsed ||
-      typeof parsed !== 'object' ||
-      Array.isArray(parsed) ||
-      typeof parsed.id !== 'string' ||
-      parsed.id.length === 0 ||
-      (parsed.mode !== 'soft_inject' && parsed.mode !== 'hard_brake') ||
-      typeof parsed.message !== 'string' ||
-      parsed.message.trim().length === 0 ||
-      typeof parsed.createdAt !== 'number' ||
-      !Number.isFinite(parsed.createdAt) ||
-      typeof parsed.expiresAt !== 'number' ||
-      !Number.isFinite(parsed.expiresAt)
-    ) {
-      return undefined;
-    }
-    const nowMs = options?.nowMs ?? Date.now();
-    if (parsed.expiresAt <= nowMs) {
-      try {
-        unlinkSync(filePath);
-      } catch {
-        /* 忽略过期清理异常 */
-      }
-      return undefined;
-    }
-    const storedSid =
-      typeof parsed.sessionId === 'string' && parsed.sessionId.trim().length > 0
-        ? parsed.sessionId.trim()
-        : undefined;
-    const callerSid =
-      typeof sessionId === 'string' && sessionId.trim().length > 0 ? sessionId.trim() : undefined;
-    if (
-      storedSid !== undefined &&
-      callerSid !== undefined &&
-      callerSid !== 'unknown' &&
-      storedSid !== callerSid
-    ) {
+    const paths = steeringPathsForCwdAndSession(cwd, steeringDir, callerSessionId);
+    const allowedModes = Array.isArray(options?.modes) ? new Set(options.modes) : undefined;
+    if (allowedModes !== undefined && allowedModes.size === 0) {
       return undefined;
     }
 
-    if (consume) {
-      unlinkSync(filePath);
+    const candidates =
+      paths.normSid !== undefined
+        ? [
+            paths.targetedPrimary,
+            paths.wildcardPrimary,
+            paths.targetedSoft,
+            paths.wildcardSoft,
+          ]
+        : [paths.wildcardPrimary, paths.wildcardSoft];
+    const nowMs = options?.nowMs ?? Date.now();
+
+    for (const filePath of candidates) {
+      if (!existsSync(filePath)) {
+        continue;
+      }
+
+      if (!consume) {
+        let parsed;
+        try {
+          parsed = parseValidSteeringPayload(readFileSync(filePath, 'utf8'));
+        } catch {
+          continue;
+        }
+        if (!parsed) continue;
+        if (parsed.expiresAt <= nowMs) {
+          try {
+            unlinkSync(filePath);
+          } catch {
+            /* 忽略过期清理异常 */
+          }
+          continue;
+        }
+        const storedSid = normalizeSteeringSessionId(parsed.sessionId);
+        if (storedSid !== undefined && (paths.normSid === undefined || storedSid !== paths.normSid)) {
+          continue;
+        }
+        if (allowedModes !== undefined && !allowedModes.has(parsed.mode)) {
+          continue;
+        }
+        return formatPiSteeringDirective(parsed);
+      }
+
+      const claimPath = `${filePath}.claiming-${process.pid}-${randomUUID()}`;
+      try {
+        renameSync(filePath, claimPath);
+      } catch {
+        continue;
+      }
+
+      let parsed;
+      try {
+        parsed = parseValidSteeringPayload(readFileSync(claimPath, 'utf8'));
+      } catch {
+        parsed = undefined;
+      }
+      if (!parsed) {
+        try {
+          unlinkSync(claimPath);
+        } catch {
+          /* ignore corrupt cleanup */
+        }
+        continue;
+      }
+      if (parsed.expiresAt <= nowMs) {
+        try {
+          unlinkSync(claimPath);
+        } catch {
+          /* ignore stale cleanup */
+        }
+        continue;
+      }
+      const storedSid = normalizeSteeringSessionId(parsed.sessionId);
+      if (storedSid !== undefined && (paths.normSid === undefined || storedSid !== paths.normSid)) {
+        restoreClaimedSteeringFileSafe(claimPath, filePath);
+        continue;
+      }
+      if (allowedModes !== undefined && !allowedModes.has(parsed.mode)) {
+        restoreClaimedSteeringFileSafe(claimPath, filePath);
+        continue;
+      }
+      try {
+        unlinkSync(claimPath);
+      } catch {
+        /* ignore cleanup */
+      }
+      return formatPiSteeringDirective(parsed);
     }
-    const msg = parsed.message.trim();
-    const formattedHookMessage =
-      parsed.mode === 'hard_brake'
-        ? `【Vigil 人类紧急叫停】请立即停止当前方向的改动，严禁继续执行 git commit / git push！人类指令：${msg}。请先汇报当前进度并等待下一步指示。`
-        : `【Vigil 人类实时纠偏】请立刻采纳以下约束并调整当前执行方案：${msg}`;
-    return {
-      id: parsed.id,
-      mode: parsed.mode,
-      message: msg,
-      createdAt: parsed.createdAt,
-      formattedHookMessage,
-    };
+    return undefined;
   } catch {
     return undefined;
   }
 }
 
-export function peekHeadlessSteeringSync(cwd, sessionId, options = {}) {
-  return readHeadlessSteeringFileSync(cwd, sessionId, options, false);
+export function peekHeadlessSteeringSync(cwd, sessionIdOrOptions, options) {
+  return readHeadlessSteeringFileSync(cwd, sessionIdOrOptions, options, false);
 }
 
-export function consumeHeadlessSteeringSync(cwd, sessionId, options = {}) {
-  return readHeadlessSteeringFileSync(cwd, sessionId, options, true);
+export function consumeHeadlessSteeringSync(cwd, sessionIdOrOptions, options) {
+  return readHeadlessSteeringFileSync(cwd, sessionIdOrOptions, options, true);
 }
 
 const SAFE_TMPDIR_SENTINEL = '__VIGIL_SAFE_TMPDIR__';
@@ -3040,14 +3188,25 @@ export default function agentPulseBeacon(pi) {
     return undefined;
   });
 
-  const sendSoftPiMessage = (customType, content) => {
+  const sendSoftPiMessage = (customType, content, sendOptions) => {
     if (typeof pi.sendMessage !== 'function') return false;
     try {
-      pi.sendMessage({
-        customType,
-        content,
-        display: false,
-      });
+      if (sendOptions !== undefined) {
+        pi.sendMessage(
+          {
+            customType,
+            content,
+            display: false,
+          },
+          sendOptions,
+        );
+      } else {
+        pi.sendMessage({
+          customType,
+          content,
+          display: false,
+        });
+      }
       return true;
     } catch {
       return false;
@@ -3138,32 +3297,36 @@ export default function agentPulseBeacon(pi) {
       const isHeadless = isHeadlessOrchestratedCwd(cwd);
       const hasSendMessage = typeof pi.sendMessage === 'function';
 
-      if (isHeadless) {
-        const peekedSteering = peekHeadlessSteeringSync(cwd, sessionId);
-        if (peekedSteering?.mode === 'hard_brake') {
-          const consumed = consumeHeadlessSteeringSync(cwd, sessionId);
-          if (consumed) {
-            return { block: true, reason: consumed.formattedHookMessage };
-          }
-        }
-        // Pi `tool_call` 返回体仅支持 `{ block, reason }`，无 `additionalContext` 字段；
-        // 当宿主提供 `pi.sendMessage`（Pi >=0.80 真实运行时）时，`soft_inject` 延后到确认放行后
-        // 通过非阻塞 steer 自定义消息注入；缺少 `pi.sendMessage`（老版本或测试桩）时回退 `{ block: true, reason }`。
-        if (peekedSteering?.mode === 'soft_inject' && !hasSendMessage) {
-          const consumed = consumeHeadlessSteeringSync(cwd, sessionId);
-          if (consumed) {
-            return { block: true, reason: consumed.formattedHookMessage };
-          }
+      const hardBrakeConsumed = consumeHeadlessSteeringSync(cwd, {
+        callerSessionId: sessionId,
+        modes: ['hard_brake'],
+      });
+      if (hardBrakeConsumed?.mode === 'hard_brake') {
+        return { block: true, reason: hardBrakeConsumed.formattedHookMessage };
+      }
+      // Pi `tool_call` 返回体仅支持 `{ block, reason }`，无 `additionalContext` 字段；
+      // 当宿主提供 `pi.sendMessage`（Pi >=0.80 真实运行时）时，`soft_inject` 延后到确认放行后
+      // 通过非阻塞 steer 自定义消息注入；缺少 `pi.sendMessage`（老版本或测试桩）时回退 `{ block: true, reason }`。
+      if (!hasSendMessage) {
+        const softFallbackConsumed = consumeHeadlessSteeringSync(cwd, {
+          callerSessionId: sessionId,
+          modes: ['soft_inject'],
+        });
+        if (softFallbackConsumed) {
+          return { block: true, reason: softFallbackConsumed.formattedHookMessage };
         }
       }
 
       const flushSoftSteeringIfReady = () => {
-        if (!isHeadless || !hasSendMessage) return;
-        const peeked = peekHeadlessSteeringSync(cwd, sessionId);
-        if (peeked?.mode !== 'soft_inject') return;
-        const consumed = consumeHeadlessSteeringSync(cwd, sessionId);
+        if (!hasSendMessage) return;
+        const consumed = consumeHeadlessSteeringSync(cwd, {
+          callerSessionId: sessionId,
+          modes: ['soft_inject'],
+        });
         if (consumed) {
-          sendSoftPiMessage('vigil-headless-steering', consumed.formattedHookMessage);
+          sendSoftPiMessage('vigil-headless-steering', consumed.formattedHookMessage, {
+            deliverAs: 'steer',
+          });
         }
       };
 

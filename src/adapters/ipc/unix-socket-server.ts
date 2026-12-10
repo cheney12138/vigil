@@ -41,9 +41,13 @@ import type {
   LlmConfigSaveRequest,
   LlmConfigTestRequest,
   ManagedAgentSourceId,
+  RemoteNotifyConfig,
   SourceControlAction,
   SourceControlOp,
   TerminalRoutingHint,
+  UserPresenceState,
+  WorktreeActionKind,
+  WorktreeMergeStrategy,
 } from '../../ports/index.js';
 
 const DEFAULT_MAX_LINE_BYTES = 1024 * 1024;
@@ -148,6 +152,7 @@ const ARTIFACT_UNINSTALL_MODES: ReadonlySet<string> = new Set([
   'purge_local_data',
 ]);
 const FOREGROUND_DEFERRAL_MODES: ReadonlySet<string> = new Set(['all', 'gui_only', 'off']);
+const USER_PRESENCE_STATES: ReadonlySet<string> = new Set(['active', 'idle', 'away']);
 /** 探测“残留 socket 文件背后是否还有活着的 Daemon”的超时（毫秒）。 */
 const SOCKET_PROBE_TIMEOUT_MS = 300;
 const WINDOWS_PIPE_PREFIX = '\\\\.\\pipe\\';
@@ -533,6 +538,21 @@ function normalizeClientFocusState(raw: unknown): ClientFocusState | null {
         .map((item) => nonEmptyString(item))
         .filter((item): item is string => item !== undefined)
     : undefined;
+  const isScreenLocked =
+    typeof src.isScreenLocked === 'boolean' ? src.isScreenLocked : undefined;
+  const isDisplaysAsleep =
+    typeof src.isDisplaysAsleep === 'boolean' ? src.isDisplaysAsleep : undefined;
+  const isScreensaverRunning =
+    typeof src.isScreensaverRunning === 'boolean' ? src.isScreensaverRunning : undefined;
+  const idleSeconds =
+    typeof src.idleSeconds === 'number' && Number.isFinite(src.idleSeconds) && src.idleSeconds >= 0
+      ? src.idleSeconds
+      : undefined;
+  const rawPresence = nonEmptyString(src.presenceState);
+  const presenceState =
+    rawPresence !== undefined && USER_PRESENCE_STATES.has(rawPresence)
+      ? (rawPresence as UserPresenceState)
+      : undefined;
   const updatedAt = finiteNumber(src.updatedAt) ?? Date.now();
   return {
     ...(frontmostBundleId === undefined ? {} : { frontmostBundleId }),
@@ -540,6 +560,11 @@ function normalizeClientFocusState(raw: unknown): ClientFocusState | null {
     ...(frontmostPid === undefined ? {} : { frontmostPid }),
     ...(mounted === undefined ? {} : { mountedAntigravitySessionIds: mounted }),
     ...(deferralMode === undefined ? {} : { deferralMode }),
+    ...(isScreenLocked === undefined ? {} : { isScreenLocked }),
+    ...(isDisplaysAsleep === undefined ? {} : { isDisplaysAsleep }),
+    ...(isScreensaverRunning === undefined ? {} : { isScreensaverRunning }),
+    ...(idleSeconds === undefined ? {} : { idleSeconds }),
+    ...(presenceState === undefined ? {} : { presenceState }),
     updatedAt,
   };
 }
@@ -555,6 +580,41 @@ function normalizeWorkspaceDisplayConfig(raw: unknown): {
   return {
     ...(idleRetentionMinutes === undefined ? {} : { idleRetentionMinutes }),
     ...(maxWorkspaces === undefined ? {} : { maxWorkspaces }),
+  };
+}
+
+function normalizeStringArray(raw: unknown): readonly string[] | undefined {
+  if (!Array.isArray(raw)) {
+    return undefined;
+  }
+  const items: string[] = [];
+  for (const entry of raw) {
+    const clean = nonEmptyString(entry);
+    if (clean !== undefined) {
+      items.push(clean);
+    }
+  }
+  return items;
+}
+
+function normalizeFocusFilterUpdate(raw: unknown): {
+  readonly focusMineOnly: boolean;
+  readonly claimedKeys?: readonly string[];
+  readonly identityAliases?: readonly string[];
+} | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return null;
+  }
+  const src = raw as Record<string, unknown>;
+  if (typeof src.focusMineOnly !== 'boolean') {
+    return null;
+  }
+  const claimedKeys = normalizeStringArray(src.claimedKeys);
+  const identityAliases = normalizeStringArray(src.identityAliases);
+  return {
+    focusMineOnly: src.focusMineOnly,
+    ...(claimedKeys === undefined ? {} : { claimedKeys }),
+    ...(identityAliases === undefined ? {} : { identityAliases }),
   };
 }
 
@@ -941,6 +1001,9 @@ export class UnixSocketServer implements IpcServerPort {
       case 'client_focus_state':
         this.handleClientFocusState(state, message);
         return;
+      case 'focus_filter_update':
+        this.handleFocusFilterUpdate(state, message);
+        return;
       case 'harness_workshop_refresh':
         this.handleHarnessWorkshopRefresh(state, message);
         return;
@@ -1003,6 +1066,27 @@ export class UnixSocketServer implements IpcServerPort {
         return;
       case 'orchestrator_post_comment':
         this.handleOrchestratorPostComment(state, message);
+        return;
+      case 'notify_config_get':
+        this.handleNotifyConfigGet(state, message);
+        return;
+      case 'notify_config_update':
+        this.handleNotifyConfigUpdate(state, message);
+        return;
+      case 'notify_test':
+        this.handleNotifyTest(state, message);
+        return;
+      case 'worktree_create':
+        this.handleWorktreeCreate(state, message);
+        return;
+      case 'worktree_inspect':
+        this.handleWorktreeInspect(state, message);
+        return;
+      case 'worktree_merge_back':
+        this.handleWorktreeMergeBack(state, message);
+        return;
+      case 'worktree_remove':
+        this.handleWorktreeRemove(state, message);
         return;
       default:
         this.write(state, {
@@ -1623,6 +1707,19 @@ export class UnixSocketServer implements IpcServerPort {
       this.handlers?.onClientFocusState?.(normalized);
     } catch {
       /* 聚焦上报为尽力而为，不打断连接 */
+    }
+  }
+
+  private handleFocusFilterUpdate(
+    _state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'focus_filter_update' }>,
+  ): void {
+    const normalized = normalizeFocusFilterUpdate(message);
+    if (normalized === null) return;
+    try {
+      this.handlers?.onFocusFilterUpdate?.(normalized);
+    } catch {
+      /* 聚焦过滤更新静默降级，不打断连接 */
     }
   }
 
@@ -2831,8 +2928,15 @@ export class UnixSocketServer implements IpcServerPort {
       return;
     }
 
+    const sessionId = nonEmptyString(raw.sessionId);
     void Promise.resolve()
-      .then(() => handler({ requestId, cwd }))
+      .then(() =>
+        handler({
+          requestId,
+          cwd,
+          ...(sessionId === undefined ? {} : { sessionId }),
+        }),
+      )
       .then((result) => {
         this.write(state, {
           type: 'headless_control_result',
@@ -2938,6 +3042,502 @@ export class UnixSocketServer implements IpcServerPort {
           summary: error instanceof Error ? error.message : String(error),
           error: 'HANDLER_FAILED',
           ts: Date.now(),
+        });
+      });
+  }
+
+  private handleNotifyConfigGet(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'notify_config_get' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const requestId = nonEmptyString(raw.requestId);
+    const handler = this.handlers?.onNotifyConfigGet;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'notify_config_get',
+        ok: false,
+        detail: '远程通知配置服务未启用',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler())
+      .then((snapshot) => {
+        this.write(state, {
+          type: 'notify_config_snapshot',
+          ...(requestId === undefined ? {} : { requestId }),
+          config: snapshot.config,
+          ...(snapshot.presenceState === undefined
+            ? {}
+            : { presenceState: snapshot.presenceState }),
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'notify_config_get',
+          ok: false,
+          detail: error instanceof Error ? error.message : String(error),
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleNotifyConfigUpdate(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'notify_config_update' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const requestId = nonEmptyString(raw.requestId);
+    if (requestId === undefined) {
+      this.write(state, {
+        type: 'error',
+        message: 'notify_config_update 缺少必要字段（requestId）',
+        ts: Date.now(),
+      });
+      return;
+    }
+    if (!isPlainObject(raw.config)) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'notify_config_update',
+        ok: false,
+        detail: 'notify_config_update 缺少有效的 config 对象',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const handler = this.handlers?.onNotifyConfigUpdate;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'notify_config_update',
+        ok: false,
+        detail: '远程通知配置更新服务未启用',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const config = raw.config as unknown as RemoteNotifyConfig;
+    void Promise.resolve()
+      .then(() => handler(config))
+      .then((result) => {
+        if (result.ok && result.config !== undefined) {
+          this.write(state, {
+            type: 'notify_config_snapshot',
+            requestId,
+            config: result.config,
+            ...(result.presenceState === undefined
+              ? {}
+              : { presenceState: result.presenceState }),
+          });
+          this.broadcast({
+            type: 'notify_config_snapshot',
+            config: result.config,
+            ...(result.presenceState === undefined
+              ? {}
+              : { presenceState: result.presenceState }),
+          });
+          return;
+        }
+        if (result.config !== undefined) {
+          this.write(state, {
+            type: 'notify_config_snapshot',
+            requestId,
+            config: result.config,
+            ...(result.presenceState === undefined
+              ? {}
+              : { presenceState: result.presenceState }),
+            error: result.error ?? '保存远程通知配置失败',
+          });
+          return;
+        }
+        this.write(state, {
+          type: 'ack',
+          requestType: 'notify_config_update',
+          ok: false,
+          detail: result.error ?? '保存远程通知配置失败',
+          ts: Date.now(),
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'notify_config_update',
+          ok: false,
+          detail: error instanceof Error ? error.message : String(error),
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleNotifyTest(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'notify_test' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const requestId = nonEmptyString(raw.requestId);
+    if (requestId === undefined) {
+      this.write(state, {
+        type: 'error',
+        message: 'notify_test 缺少必要字段（requestId）',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const handler = this.handlers?.onNotifyTest;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'notify_test_result',
+        requestId,
+        ok: false,
+        summary: '通知测试服务未启用',
+      });
+      return;
+    }
+
+    const channelId = nonEmptyString(raw.channelId);
+    void Promise.resolve()
+      .then(() => handler(channelId))
+      .then((result) => {
+        this.write(state, {
+          type: 'notify_test_result',
+          requestId,
+          ok: result.ok,
+          summary: result.summary,
+          ...(result.results === undefined ? {} : { results: result.results }),
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'notify_test_result',
+          requestId,
+          ok: false,
+          summary: error instanceof Error ? error.message : String(error),
+        });
+      });
+  }
+
+  private writeWorktreeInvalid(
+    state: ClientState,
+    requestId: string,
+    action: WorktreeActionKind,
+    summary: string,
+    extra?: { readonly mainRepoRoot?: string; readonly worktreePath?: string; readonly branch?: string },
+  ): void {
+    this.write(state, {
+      type: 'worktree_action_result',
+      requestId,
+      result: {
+        action,
+        ok: false,
+        summary,
+        ...(extra?.mainRepoRoot === undefined ? {} : { mainRepoRoot: extra.mainRepoRoot }),
+        ...(extra?.worktreePath === undefined ? {} : { worktreePath: extra.worktreePath }),
+        ...(extra?.branch === undefined ? {} : { branch: extra.branch }),
+        error: 'INVALID_REQUEST',
+      },
+    });
+  }
+
+  private writeWorktreeNotEnabled(
+    state: ClientState,
+    requestId: string,
+    action: WorktreeActionKind,
+    extra?: { readonly mainRepoRoot?: string; readonly worktreePath?: string; readonly branch?: string },
+  ): void {
+    this.write(state, {
+      type: 'worktree_action_result',
+      requestId,
+      result: {
+        action,
+        ok: false,
+        summary: 'Worktree 管理服务未启用',
+        ...(extra?.mainRepoRoot === undefined ? {} : { mainRepoRoot: extra.mainRepoRoot }),
+        ...(extra?.worktreePath === undefined ? {} : { worktreePath: extra.worktreePath }),
+        ...(extra?.branch === undefined ? {} : { branch: extra.branch }),
+        error: 'NOT_ENABLED',
+      },
+    });
+  }
+
+  private handleWorktreeCreate(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'worktree_create' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const requestId = nonEmptyString(raw.requestId);
+    if (requestId === undefined) {
+      this.write(state, {
+        type: 'error',
+        message: 'worktree_create 缺少必要字段（requestId）',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const repoRoot = nonEmptyString(raw.repoRoot);
+    const branchSlug = nonEmptyString(raw.branchSlug);
+    if (repoRoot === undefined || branchSlug === undefined) {
+      this.writeWorktreeInvalid(state, requestId, 'create', 'worktree_create 缺少 repoRoot 或 branchSlug');
+      return;
+    }
+
+    const handler = this.handlers?.onWorktreeCreate;
+    if (handler === undefined) {
+      this.writeWorktreeNotEnabled(state, requestId, 'create');
+      return;
+    }
+
+    const baseRef = nonEmptyString(raw.baseRef);
+    const targetDir = nonEmptyString(raw.targetDir);
+    void Promise.resolve()
+      .then(() =>
+        handler({
+          repoRoot,
+          branchSlug,
+          ...(baseRef === undefined ? {} : { baseRef }),
+          ...(targetDir === undefined ? {} : { targetDir }),
+        }),
+      )
+      .then((result) => {
+        this.write(state, {
+          type: 'worktree_action_result',
+          requestId,
+          result,
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'worktree_action_result',
+          requestId,
+          result: {
+            action: 'create',
+            ok: false,
+            summary: error instanceof Error ? error.message : String(error),
+            error: 'HANDLER_FAILED',
+          },
+        });
+      });
+  }
+
+  private handleWorktreeInspect(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'worktree_inspect' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const requestId = nonEmptyString(raw.requestId);
+    if (requestId === undefined) {
+      this.write(state, {
+        type: 'error',
+        message: 'worktree_inspect 缺少必要字段（requestId）',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const worktreePath = nonEmptyString(raw.worktreePath);
+    if (worktreePath === undefined) {
+      this.writeWorktreeInvalid(state, requestId, 'inspect', 'worktree_inspect 缺少 worktreePath');
+      return;
+    }
+
+    const handler = this.handlers?.onWorktreeInspect;
+    if (handler === undefined) {
+      this.writeWorktreeNotEnabled(state, requestId, 'inspect', { worktreePath });
+      return;
+    }
+
+    const baseRef = nonEmptyString(raw.baseRef);
+    void Promise.resolve()
+      .then(() =>
+        handler({
+          worktreePath,
+          ...(baseRef === undefined ? {} : { baseRef }),
+        }),
+      )
+      .then((result) => {
+        this.write(state, {
+          type: 'worktree_action_result',
+          requestId,
+          result,
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'worktree_action_result',
+          requestId,
+          result: {
+            action: 'inspect',
+            ok: false,
+            summary: error instanceof Error ? error.message : String(error),
+            worktreePath,
+            error: 'HANDLER_FAILED',
+          },
+        });
+      });
+  }
+
+  private handleWorktreeMergeBack(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'worktree_merge_back' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const requestId = nonEmptyString(raw.requestId);
+    if (requestId === undefined) {
+      this.write(state, {
+        type: 'error',
+        message: 'worktree_merge_back 缺少必要字段（requestId）',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const mainRepoRoot = nonEmptyString(raw.mainRepoRoot);
+    const worktreePath = nonEmptyString(raw.worktreePath);
+    const branch = nonEmptyString(raw.branch);
+    const strategyRaw = nonEmptyString(raw.strategy);
+    if (
+      mainRepoRoot === undefined ||
+      worktreePath === undefined ||
+      branch === undefined ||
+      (strategyRaw !== undefined && strategyRaw !== 'merge_no_ff' && strategyRaw !== 'squash')
+    ) {
+      this.writeWorktreeInvalid(
+        state,
+        requestId,
+        'merge_back',
+        'worktree_merge_back 参数无效（缺少 mainRepoRoot/worktreePath/branch 或 strategy 非法）',
+        {
+          ...(mainRepoRoot === undefined ? {} : { mainRepoRoot }),
+          ...(worktreePath === undefined ? {} : { worktreePath }),
+          ...(branch === undefined ? {} : { branch }),
+        },
+      );
+      return;
+    }
+
+    const handler = this.handlers?.onWorktreeMergeBack;
+    if (handler === undefined) {
+      this.writeWorktreeNotEnabled(state, requestId, 'merge_back', {
+        mainRepoRoot,
+        worktreePath,
+        branch,
+      });
+      return;
+    }
+
+    const strategy = strategyRaw as WorktreeMergeStrategy | undefined;
+    void Promise.resolve()
+      .then(() =>
+        handler({
+          mainRepoRoot,
+          worktreePath,
+          branch,
+          ...(strategy === undefined ? {} : { strategy }),
+        }),
+      )
+      .then((result) => {
+        this.write(state, {
+          type: 'worktree_action_result',
+          requestId,
+          result,
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'worktree_action_result',
+          requestId,
+          result: {
+            action: 'merge_back',
+            ok: false,
+            summary: error instanceof Error ? error.message : String(error),
+            mainRepoRoot,
+            worktreePath,
+            branch,
+            error: 'HANDLER_FAILED',
+          },
+        });
+      });
+  }
+
+  private handleWorktreeRemove(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'worktree_remove' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const requestId = nonEmptyString(raw.requestId);
+    if (requestId === undefined) {
+      this.write(state, {
+        type: 'error',
+        message: 'worktree_remove 缺少必要字段（requestId）',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const mainRepoRoot = nonEmptyString(raw.mainRepoRoot);
+    const worktreePath = nonEmptyString(raw.worktreePath);
+    if (mainRepoRoot === undefined || worktreePath === undefined) {
+      this.writeWorktreeInvalid(
+        state,
+        requestId,
+        'remove',
+        'worktree_remove 缺少 mainRepoRoot 或 worktreePath',
+        {
+          ...(mainRepoRoot === undefined ? {} : { mainRepoRoot }),
+          ...(worktreePath === undefined ? {} : { worktreePath }),
+        },
+      );
+      return;
+    }
+
+    const handler = this.handlers?.onWorktreeRemove;
+    if (handler === undefined) {
+      this.writeWorktreeNotEnabled(state, requestId, 'remove', {
+        mainRepoRoot,
+        worktreePath,
+      });
+      return;
+    }
+
+    const deleteBranch = typeof raw.deleteBranch === 'boolean' ? raw.deleteBranch : undefined;
+    const force = typeof raw.force === 'boolean' ? raw.force : undefined;
+    void Promise.resolve()
+      .then(() =>
+        handler({
+          mainRepoRoot,
+          worktreePath,
+          ...(deleteBranch === undefined ? {} : { deleteBranch }),
+          ...(force === undefined ? {} : { force }),
+        }),
+      )
+      .then((result) => {
+        this.write(state, {
+          type: 'worktree_action_result',
+          requestId,
+          result,
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'worktree_action_result',
+          requestId,
+          result: {
+            action: 'remove',
+            ok: false,
+            summary: error instanceof Error ? error.message : String(error),
+            mainRepoRoot,
+            worktreePath,
+            error: 'HANDLER_FAILED',
+          },
         });
       });
   }

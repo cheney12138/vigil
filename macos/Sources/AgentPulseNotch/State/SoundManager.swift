@@ -214,6 +214,7 @@ public final class SceneMuteMonitor: NSObject {
     /// 测试或外部探测用锁屏探针；`start()` 时默认注入 `CGSessionCopyCurrentDictionary` 探测。
     public var lockProbe: (() -> Bool?)?
     public var onQuietChanged: ((Bool) -> Void)?
+    public var onPresenceSignalChanged: ((VigilSceneMuteState) -> Void)?
 
     public override init() {
         super.init()
@@ -271,13 +272,52 @@ public final class SceneMuteMonitor: NSObject {
     }
 
     public func apply(_ signal: VigilSceneMuteState.Signal) {
-        guard tracked.apply(signal) else { return }
-        onQuietChanged?(tracked.isQuiet)
+        let previous = tracked
+        let quietChanged = tracked.apply(signal)
+        if quietChanged {
+            onQuietChanged?(tracked.isQuiet)
+        }
+        if tracked != previous {
+            onPresenceSignalChanged?(tracked)
+        }
     }
 
     public func resetForTesting() {
         tracked = VigilSceneMuteState()
         lockProbe = nil
+        onQuietChanged = nil
+        onPresenceSignalChanged = nil
+    }
+
+    /// 零权限探测当前系统距离上次用户键鼠输入经过的秒数。
+    /// 注意：CoreGraphics 中必须传 `kCGAnyInputEventType` (`~0`) 而非 `.null`，否则会返回开机至今的秒数。
+    public nonisolated static func systemIdleSeconds() -> Double {
+        guard let anyInputEventType = CGEventType(rawValue: ~0) else { return 0 }
+        let sec = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyInputEventType)
+        return sec.isFinite && sec >= 0 ? sec : 0
+    }
+
+    /// 根据屏幕/锁屏/屏保信号与系统空闲秒数计算离桌状态（"active" | "idle" | "away"）。
+    public nonisolated static func computePresenceState(
+        screenLocked: Bool,
+        displaysAsleep: Bool,
+        screensaverRunning: Bool,
+        idleSeconds: Double,
+        awayThresholdSec: Double = 300
+    ) -> String {
+        if screenLocked || displaysAsleep || screensaverRunning {
+            return "away"
+        }
+        let effectiveAwayThreshold = max(30, awayThresholdSec)
+        let effectiveIdle = idleSeconds.isFinite && idleSeconds >= 0 ? idleSeconds : 0
+        if effectiveIdle >= effectiveAwayThreshold {
+            return "away"
+        }
+        let idleThreshold = max(15, floor(effectiveAwayThreshold / 3))
+        if effectiveIdle >= idleThreshold {
+            return "idle"
+        }
+        return "active"
     }
 
     /// 零权限探测当前登录会话是否处于锁屏或切走控制台状态。
@@ -293,15 +333,23 @@ public final class SceneMuteMonitor: NSObject {
     }
 
     private func reconcileLock() {
+        let previous = tracked
         guard let locked = lockProbe?(),
-              locked != tracked.screenLocked,
-              tracked.apply(locked ? .screenLocked : .screenUnlocked) else {
+              locked != tracked.screenLocked else {
             return
         }
-        let quiet = tracked.isQuiet
+        let quietChanged = tracked.apply(locked ? .screenLocked : .screenUnlocked)
+        let nextState = tracked
+        guard quietChanged || nextState != previous else { return }
+        let quiet = nextState.isQuiet
         Task { @MainActor [weak self] in
-            guard let self, self.tracked.isQuiet == quiet else { return }
-            self.onQuietChanged?(quiet)
+            guard let self else { return }
+            if quietChanged, self.tracked.isQuiet == quiet {
+                self.onQuietChanged?(quiet)
+            }
+            if self.tracked != previous {
+                self.onPresenceSignalChanged?(self.tracked)
+            }
         }
     }
 

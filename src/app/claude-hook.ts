@@ -29,13 +29,15 @@ import {
   consumeHeadlessSteeringSync,
   isHeadlessGitGuardEnabledSync,
   isHeadlessRuntimeProcess,
-  peekHeadlessSteeringSync,
 } from '../adapters/headless-steering/fs-steering-store.js';
 import { buildPrivateProjectHandbookHintSync } from '../adapters/managed-artifacts/fs-handbook-store.js';
 import { loadMergedPolicySync } from '../adapters/policy/fs-policy-loader.js';
 import { recordPolicyHitBestEffort } from '../adapters/smartflow/policy-hit-recorder.js';
 import { FileTraceRecorder } from '../adapters/trace-recorder/index.js';
-import { matchHeadlessGitWriteGuard } from '../domain/headless-control.js';
+import {
+  matchHeadlessGitWriteGuard,
+  type HeadlessSteeringMode,
+} from '../domain/headless-control.js';
 import type {
   BeaconEvent,
   BeaconEventKind,
@@ -1328,20 +1330,22 @@ export async function handleClaudeCompatibleHook(
     }
   }
 
-  // 3) Phase 5 (严格仅限无窗托管会话): S4 纠偏指令处理
+  // 3) Phase 6A (所有 PreToolUse 会话均生效): 实时纠偏指令处理
   //    - hard_brake 优先拦截；
-  //    - soft_inject 仅在确认不被本地红线/交互拒绝时再消费，避免被 deny 吞掉。
+  //    - soft_inject 仅在确认不被本地红线/交互拒绝时再消费，避免被 deny 吞掉；
+  //    - isHeadlessSession 仍严格限定无窗防乱推护栏 (matchHeadlessGitWriteGuard) 绝不向常规会话扩面。
   const isHeadlessSession =
     hookEventName === 'PreToolUse' &&
     isHeadlessRuntimeProcess(cwd, deps.env ?? process.env);
   const steeringDir =
     deps.steeringDir ??
     (deps.homeDir !== undefined ? join(deps.homeDir, '.agentpulse', 'steering') : undefined);
-  const consumePreToolSteering = () =>
+  const consumePreToolSteering = (modes?: readonly HeadlessSteeringMode[]) =>
     consumeHeadlessSteeringSync(cwd, {
-      sessionId,
+      callerSessionId: sessionId,
       nowMs: nowFn(),
       ...(steeringDir === undefined ? {} : { steeringDir }),
+      ...(modes === undefined ? {} : { modes }),
     });
   let preToolStartEmitted = false;
   const emitPreToolStart = async (): Promise<void> => {
@@ -1391,16 +1395,10 @@ export async function handleClaudeCompatibleHook(
   };
 
   let softSteeringContext: string | undefined;
-  if (isHeadlessSession) {
-    const peekedSteering = peekHeadlessSteeringSync(cwd, {
-      nowMs: nowFn(),
-      ...(steeringDir === undefined ? {} : { steeringDir }),
-    });
-    if (peekedSteering?.mode === 'hard_brake') {
-      const steeringDirective = consumePreToolSteering();
-      if (steeringDirective?.mode === 'hard_brake') {
-        return buildHardBrakeDenyResult(steeringDirective.formattedHookMessage);
-      }
+  if (hookEventName === 'PreToolUse') {
+    const hardBrakeDirective = consumePreToolSteering(['hard_brake']);
+    if (hardBrakeDirective?.mode === 'hard_brake') {
+      return buildHardBrakeDenyResult(hardBrakeDirective.formattedHookMessage);
     }
   }
 
@@ -1577,14 +1575,12 @@ export async function handleClaudeCompatibleHook(
         };
       }
 
-      if (isHeadlessSession) {
-        const steeringDirective = consumePreToolSteering();
-        if (steeringDirective !== undefined) {
-          if (steeringDirective.mode === 'hard_brake') {
-            return buildHardBrakeDenyResult(steeringDirective.formattedHookMessage);
-          }
-          softSteeringContext = steeringDirective.formattedHookMessage;
+      const steeringDirective = consumePreToolSteering();
+      if (steeringDirective !== undefined) {
+        if (steeringDirective.mode === 'hard_brake') {
+          return buildHardBrakeDenyResult(steeringDirective.formattedHookMessage);
         }
+        softSteeringContext = steeringDirective.formattedHookMessage;
       }
 
       await emitPreToolStart();
@@ -1686,14 +1682,12 @@ export async function handleClaudeCompatibleHook(
   }
 
   if (hookEventName === 'PreToolUse') {
-    if (isHeadlessSession) {
-      const steeringDirective = consumePreToolSteering();
-      if (steeringDirective !== undefined) {
-        if (steeringDirective.mode === 'hard_brake') {
-          return buildHardBrakeDenyResult(steeringDirective.formattedHookMessage);
-        }
-        softSteeringContext = steeringDirective.formattedHookMessage;
+    const steeringDirective = consumePreToolSteering();
+    if (steeringDirective !== undefined) {
+      if (steeringDirective.mode === 'hard_brake') {
+        return buildHardBrakeDenyResult(steeringDirective.formattedHookMessage);
       }
+      softSteeringContext = steeringDirective.formattedHookMessage;
     }
 
     await emitPreToolStart();

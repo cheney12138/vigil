@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-import { extractCommandKey } from '../../domain/command-slo.js';
+import { extractCommandKey, isValidCommandBaselineKey } from '../../domain/command-slo.js';
 import type { CommandBaselineStats } from '../../domain/types.js';
 import type { CommandBaselinesPort } from '../../ports/index.js';
 
@@ -186,6 +186,9 @@ export class SqliteCommandBaselinesAdapter implements CommandBaselinesPort {
         }
 
         const key = extractCommandKey(commandText);
+        if (key === 'shell' || !isValidCommandBaselineKey(key)) {
+          continue;
+        }
         let bucket = durationsByKey.get(key);
         if (bucket === undefined) {
           bucket = [];

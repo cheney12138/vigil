@@ -88,7 +88,7 @@ const DYNAMIC_EXEC_BINS: ReadonlySet<string> = new Set([
 
 const ENV_ASSIGNMENT_NAME_RE = /^([A-Za-z_][A-Za-z0-9_]*)=/u;
 const PROSE_FLAG_QUOTED_RE =
-  /(^|\s)(--?(?:m|message|grep|title|notes|body|prompt|description|summary|content))(\s+|=)(?:"(?:\\.|[^"\\])*"|'[^']*')/gu;
+  /(^|\s)(--?(?:m|message|grep|title|notes|body|prompt|description|summary|content|reason|comment|label))(\s+|=)(?:"(?:\\.|[^"\\])*"|'[^']*')/gu;
 
 function tokenizeShellWords(segment: string, maxTokens = 8): string[] {
   const tokens: string[] = [];
@@ -370,6 +370,24 @@ function splitShellSegmentsAndSubstitutions(command: string): {
     }
     if (ch === '"') {
       inDouble = true;
+      continue;
+    }
+    if (
+      ch === '#' &&
+      (i === segStart ||
+        /^\s+$/u.test(command.slice(segStart, i)) ||
+        (i > 0 && /\s/u.test(command[i - 1]!)))
+    ) {
+      const seg = command.slice(segStart, i).trim();
+      if (seg.length > 0) {
+        segments.push(seg);
+      }
+      let endOfComment = i + 1;
+      while (endOfComment < command.length && command[endOfComment] !== '\n') {
+        endOfComment += 1;
+      }
+      segStart = endOfComment < command.length ? endOfComment + 1 : command.length;
+      i = endOfComment;
       continue;
     }
 

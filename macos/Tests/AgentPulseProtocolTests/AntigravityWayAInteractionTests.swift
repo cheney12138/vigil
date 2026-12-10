@@ -131,7 +131,7 @@ final class AntigravityWayAInteractionTests: XCTestCase {
 
     func testUnmountedWaitingUserWithoutPhysicalAxCardNeverSynthesizesForOrdinaryCommands() async throws {
         XCTAssertFalse(AntigravityAXApprovalBridge.enableHeuristicBackgroundSynthesis)
-        XCTAssertTrue(AntigravityAXApprovalBridge.enableExplicitApprovalUnmountedReminder)
+        XCTAssertFalse(AntigravityAXApprovalBridge.enableExplicitApprovalUnmountedReminder)
 
         for (frontmost, trusted) in [(false, true), (false, false), (true, true)] {
             let store = makeStore()
@@ -167,7 +167,7 @@ final class AntigravityWayAInteractionTests: XCTestCase {
         }
     }
 
-    func testExplicitBypassSandboxSubagentAndCrossAppReminderShowsOpenHostOnlyCard() async throws {
+    func testExplicitBypassSandboxSubagentAndCrossAppReminderNeverFabricatesFakeOpenHostCard() async throws {
         let store = makeStore()
         store.autoRetryEnabled = false
         let bridge = AntigravityAXApprovalBridge(store: store)
@@ -178,7 +178,7 @@ final class AntigravityWayAInteractionTests: XCTestCase {
         bridge.mockApprovalCardsForTesting = []
 
         // 1) 主对话在前台、子代理未挂载且带 requiresApprovalHint=true：
-        //    dwell 前不抢跑，过 dwell 后弹出 .openHostOnly 提醒卡，且会话保持 waitingUser
+        //    无物理 AX 审批卡片时绝不合成假 `.openHostOnly` 卡片（避免点击跳转无卡片或自动跑完误报）
         bridge.mockAntigravityFrontmostForTesting = true
         let subagent = try makeAntigravityWaitingSession(
             sessionId: "agy-sub-1",
@@ -190,27 +190,15 @@ final class AntigravityWayAInteractionTests: XCTestCase {
         )
         store.applySnapshot(sessions: [subagent], workspaces: [])
         await bridge.performSingleScanForTesting()
-        XCTAssertTrue(
-            store.pendingInteractions.isEmpty,
-            "未过 dwell 防抖前不得提前弹出未挂载提醒"
-        )
-
         try await Task.sleep(nanoseconds: 80_000_000)
         await bridge.performSingleScanForTesting()
 
-        let subCard = try XCTUnwrap(
-            store.pendingInteractions.first(where: { $0.sessionId == "agy-sub-1" }),
-            "已过 dwell 的未挂载提权子代理会话应推送 .openHostOnly 提醒卡"
-        )
-        XCTAssertEqual(subCard.origin, .hostNativePrompt)
-        XCTAssertEqual(subCard.transport, .backgroundHint)
-        XCTAssertEqual(subCard.presentationMode, .openHostOnly)
-        XCTAssertEqual(
-            store.sessions.first(where: { $0.sessionId == "agy-sub-1" })?.liveState,
-            .waitingUser
+        XCTAssertTrue(
+            store.pendingInteractions.isEmpty,
+            "无真实物理 AX 卡片时，不得对未挂载子代理猜想合成假提醒卡"
         )
 
-        // 2) 用户切到 Antigravity 另一个面板（agy-main-1 在前台可见且无 AX 卡，agy-bg-tab-2 被 Electron 卸载 DOM）
+        // 2) 后台 Tab 同样以真实 AX 物理卡为真源，不凭 transcript 猜想合成假卡
         let mountedMainSession = try makeAntigravityWaitingSession(
             sessionId: "agy-main-1",
             toolName: "run_command",
@@ -228,28 +216,11 @@ final class AntigravityWayAInteractionTests: XCTestCase {
         store.applySnapshot(sessions: [mountedMainSession, unmountedBgMainSession], workspaces: [])
         bridge.mockAntigravityFrontmostForTesting = true
         await bridge.performSingleScanForTesting()
-        XCTAssertNil(
-            store.pendingInteractions.first(where: { $0.sessionId == "agy-main-1" }),
-            "已挂载的主会话无物理 AX 弹窗时，以物理 DOM 为真源不合成假卡"
-        )
-        XCTAssertEqual(
-            store.sessions.first(where: { $0.sessionId == "agy-main-1" })?.liveState,
-            .executingTool,
-            "已挂载且无物理 AX 弹窗的会话应降噪回 executingTool"
-        )
-
         try await Task.sleep(nanoseconds: 80_000_000)
         await bridge.performSingleScanForTesting()
-        let bgTabCard = try XCTUnwrap(
-            store.pendingInteractions.first(where: { $0.sessionId == "agy-bg-tab-2" }),
-            "即使 Antigravity 在前台，切到别的面板导致原等待确认面板 DOM 被卸载时，仍须推送 .openHostOnly 提醒卡"
-        )
-        XCTAssertEqual(bgTabCard.presentationMode, .openHostOnly)
-        XCTAssertEqual(bgTabCard.origin, .hostNativePrompt)
-        XCTAssertEqual(bgTabCard.transport, .backgroundHint)
-        XCTAssertEqual(
-            store.sessions.first(where: { $0.sessionId == "agy-bg-tab-2" })?.liveState,
-            .waitingUser
+        XCTAssertTrue(
+            store.pendingInteractions.isEmpty,
+            "无真实物理 AX 卡片时，后台 Tab 同样不得合成假 .openHostOnly 提醒卡"
         )
     }
 
@@ -682,21 +653,24 @@ final class AntigravityWayAInteractionTests: XCTestCase {
             return .succeeded
         }
 
-        let unmountedSession = try makeAntigravityWaitingSession(
+        let reminder = InteractionRequest(
+            requestId: "\(PulseStore.nativeAxRequestPrefix)open-host-explicit-test",
+            kind: .permission,
+            agentType: "antigravity",
             sessionId: "agy-unmounted-explicit",
-            toolName: "run_command",
-            detail: "npx vitest run",
-            requiresApprovalHint: true,
-            waitingPrompt: "等待你在宿主窗口确认命令执行"
+            cwd: "/Users/dev/projectA",
+            projectName: "projectA",
+            toolName: "等待确认命令执行",
+            command: "npx vitest run",
+            origin: .hostNativePrompt,
+            transport: .backgroundHint,
+            presentationMode: .openHostOnly
         )
-        store.applySnapshot(sessions: [unmountedSession], workspaces: [])
-        await bridge.performSingleScanForTesting()
-
-        let reminder = try XCTUnwrap(store.pendingInteractions.first(where: { $0.sessionId == "agy-unmounted-explicit" }))
+        store.syncNativeAxInteractions([reminder])
         XCTAssertEqual(reminder.presentationMode, .openHostOnly)
         XCTAssertEqual(reminder.transport, .backgroundHint)
 
-        // deny 快捷键不得误拒未挂载的 .openHostOnly 提醒卡
+        // deny 快捷键不得误拒 .openHostOnly 提醒卡
         store.handleHotKeyAction(.deny)
         XCTAssertEqual(store.pendingInteractions.count, 1)
         XCTAssertFalse(directClickCalled)
@@ -705,12 +679,6 @@ final class AntigravityWayAInteractionTests: XCTestCase {
         store.handleHotKeyAction(.approve)
         XCTAssertTrue(store.pendingInteractions.isEmpty)
         XCTAssertFalse(directClickCalled)
-        XCTAssertEqual(store.toastMessage, "已交回原窗口处理")
-
-        // 即使直接调用 bridge.performChoice(.allowOnce, ...)，也必须走回原窗口而不是尝试点击缺失 DOM
-        await bridge.performChoice(.allowOnce, for: reminder.requestId)
-        XCTAssertFalse(directClickCalled)
-        XCTAssertEqual(bridge.mockFallbackPanelActivatedRequestIdsForTesting, [reminder.requestId])
         XCTAssertEqual(store.toastMessage, "已交回原窗口处理")
     }
 

@@ -1,3 +1,33 @@
+import {
+  DEFAULT_DINGTALK_STREAM_CONFIG,
+  type DingtalkStreamConfig,
+  type OutboundChannelDispatchResult,
+  type OutboundNotifyChannelConfig,
+  type OutboundNotifyChannelKind,
+  type OutboundNotifyDispatchKind,
+  type OutboundNotifyEventKind,
+  type OutboundNotifyMessage,
+  type OutboundNotifySeverity,
+  type RemoteNotifyConfig,
+  type RemoteNotifyQuietHours,
+  type UserPresenceState,
+} from '../domain/remote-notify.js';
+
+export { DEFAULT_DINGTALK_STREAM_CONFIG };
+export type {
+  DingtalkStreamConfig,
+  UserPresenceState,
+  OutboundNotifyChannelKind,
+  OutboundNotifyDispatchKind,
+  OutboundNotifyEventKind,
+  OutboundNotifySeverity,
+  OutboundNotifyChannelConfig,
+  RemoteNotifyQuietHours,
+  RemoteNotifyConfig,
+  OutboundNotifyMessage,
+  OutboundChannelDispatchResult,
+};
+
 import type {
   ApprovalAllowPattern,
   ApprovalAuditOutcome,
@@ -396,6 +426,11 @@ export interface ClientFocusState {
   /** Visible/mounted Antigravity conversation IDs observed via AXWebArea. */
   readonly mountedAntigravitySessionIds?: readonly string[];
   readonly deferralMode?: ForegroundDeferralMode;
+  readonly isScreenLocked?: boolean;
+  readonly isDisplaysAsleep?: boolean;
+  readonly isScreensaverRunning?: boolean;
+  readonly idleSeconds?: number;
+  readonly presenceState?: UserPresenceState;
   readonly updatedAt?: number;
 }
 
@@ -729,6 +764,12 @@ export type IpcClientMessage =
       readonly state: ClientFocusState;
     }
   | {
+      readonly type: 'focus_filter_update';
+      readonly focusMineOnly: boolean;
+      readonly claimedKeys?: readonly string[];
+      readonly identityAliases?: readonly string[];
+    }
+  | {
       readonly type: 'harness_workshop_refresh';
       readonly days?: number;
     }
@@ -831,6 +872,7 @@ export type IpcClientMessage =
       readonly type: 'headless_steer_clear';
       readonly requestId: string;
       readonly cwd: string;
+      readonly sessionId?: string;
     }
   | {
       readonly type: 'orchestrator_post_comment';
@@ -839,6 +881,43 @@ export type IpcClientMessage =
       readonly issueId: string;
       readonly cwd?: string;
       readonly content: string;
+    }
+  | { readonly type: 'notify_config_get'; readonly requestId: string }
+  | {
+      readonly type: 'notify_config_update';
+      readonly requestId: string;
+      readonly config: RemoteNotifyConfig;
+    }
+  | { readonly type: 'notify_test'; readonly requestId: string; readonly channelId?: string }
+  | {
+      readonly type: 'worktree_create';
+      readonly requestId: string;
+      readonly repoRoot: string;
+      readonly baseRef?: string;
+      readonly branchSlug: string;
+      readonly targetDir?: string;
+    }
+  | {
+      readonly type: 'worktree_inspect';
+      readonly requestId: string;
+      readonly worktreePath: string;
+      readonly baseRef?: string;
+    }
+  | {
+      readonly type: 'worktree_merge_back';
+      readonly requestId: string;
+      readonly mainRepoRoot: string;
+      readonly worktreePath: string;
+      readonly branch: string;
+      readonly strategy?: WorktreeMergeStrategy;
+    }
+  | {
+      readonly type: 'worktree_remove';
+      readonly requestId: string;
+      readonly mainRepoRoot: string;
+      readonly worktreePath: string;
+      readonly deleteBranch?: boolean;
+      readonly force?: boolean;
     };
 
 export type IpcServerMessage =
@@ -987,6 +1066,46 @@ export type IpcServerMessage =
   | {
       readonly type: 'pong';
       readonly ts: number;
+    }
+  | {
+      readonly type: 'notify_config_snapshot';
+      readonly requestId?: string;
+      readonly config: RemoteNotifyConfig;
+      readonly presenceState?: UserPresenceState;
+      readonly error?: string;
+    }
+  | {
+      readonly type: 'notify_test_result';
+      readonly requestId: string;
+      readonly ok: boolean;
+      readonly summary: string;
+      readonly results?: readonly OutboundChannelDispatchResult[];
+    }
+  | {
+      readonly type: 'local_notification';
+      readonly id: string;
+      readonly eventKind: OutboundNotifyEventKind;
+      readonly title: string;
+      readonly subtitle?: string;
+      readonly body: string;
+      readonly workspaceId?: string;
+      readonly cwd?: string;
+      readonly sessionId?: string;
+      readonly requestId?: string;
+      readonly severity: OutboundNotifySeverity;
+      readonly createdAt: number;
+    }
+  | {
+      readonly type: 'interaction_remote_notified';
+      readonly requestId: string;
+      readonly channels: readonly string[];
+      readonly supportsRemoteDecision: boolean;
+      readonly sentAt: number;
+    }
+  | {
+      readonly type: 'worktree_action_result';
+      readonly requestId: string;
+      readonly result: WorktreeActionResult;
     };
 
 // ============================================================================
@@ -1014,6 +1133,7 @@ export interface MulticaIssueLookupInput {
   readonly workspaceId?: string;
   readonly taskShortId?: string;
   readonly issueId?: string;
+  readonly identityAliases?: readonly string[];
 }
 
 export interface MulticaIssueResolverPort {
@@ -1067,6 +1187,70 @@ export interface HeadlessControlActionResult {
   readonly error?: string;
 }
 
+// ============================================================================
+// Git Worktree Isolation & Safe Merge-Back Port (Phase 6B)
+// ============================================================================
+
+export type WorktreeMergeStrategy = 'merge_no_ff' | 'squash';
+export type WorktreeActionKind = 'create' | 'inspect' | 'merge_back' | 'remove';
+
+export interface WorktreeCreateInput {
+  readonly repoRoot: string;
+  readonly baseRef?: string;
+  readonly branchSlug: string;
+  readonly targetDir?: string;
+}
+
+export interface WorktreeInspectInput {
+  readonly worktreePath: string;
+  readonly baseRef?: string;
+}
+
+export interface WorktreeMergeBackInput {
+  readonly mainRepoRoot: string;
+  readonly worktreePath: string;
+  readonly branch: string;
+  readonly strategy?: WorktreeMergeStrategy;
+}
+
+export interface WorktreeRemoveInput {
+  readonly mainRepoRoot: string;
+  readonly worktreePath: string;
+  readonly deleteBranch?: boolean;
+  readonly force?: boolean;
+}
+
+export interface WorktreeDiffSummary {
+  readonly worktreePath: string;
+  readonly branch?: string;
+  readonly baseRef: string;
+  readonly aheadCommitCount: number;
+  readonly dirtyFileCount: number;
+  readonly changedFiles: readonly string[];
+  readonly addedLines: number;
+  readonly removedLines: number;
+}
+
+export interface WorktreeActionResult {
+  readonly action: WorktreeActionKind;
+  readonly ok: boolean;
+  readonly summary: string;
+  readonly worktreePath?: string;
+  readonly mainRepoRoot?: string;
+  readonly branch?: string;
+  readonly checkpointRef?: string;
+  readonly conflictFiles?: readonly string[];
+  readonly diffSummary?: WorktreeDiffSummary;
+  readonly error?: string;
+}
+
+export interface GitWorktreePort {
+  createIsolatedWorktree(input: WorktreeCreateInput): Promise<WorktreeActionResult>;
+  inspectWorktreeDiff(input: WorktreeInspectInput): Promise<WorktreeActionResult>;
+  mergeWorktreeBack(input: WorktreeMergeBackInput): Promise<WorktreeActionResult>;
+  removeWorktree(input: WorktreeRemoveInput): Promise<WorktreeActionResult>;
+}
+
 export interface IpcServerHandlers {
   readonly getSnapshot: () => readonly LiveSessionSnapshot[];
   readonly getWorkspaces?: () => readonly WorkspaceSummary[];
@@ -1095,6 +1279,11 @@ export interface IpcServerHandlers {
   }) => Promise<{ readonly ok: boolean; readonly review?: AssetAiReview; readonly error?: string }>;
   readonly onSourceControl?: (control: SourceControlAction) => Promise<SourceControlResult> | SourceControlResult;
   readonly onClientFocusState?: (state: ClientFocusState) => void;
+  readonly onFocusFilterUpdate?: (filter: {
+    readonly focusMineOnly: boolean;
+    readonly claimedKeys?: readonly string[];
+    readonly identityAliases?: readonly string[];
+  }) => void;
   readonly onHarnessWorkshopRefresh?: (options?: { readonly days?: number }) => Promise<void> | void;
   readonly onCostAuditRefresh?: (days?: number, sync?: boolean) => void | Promise<void>;
   readonly onClientSubscribed?: () => void;
@@ -1176,6 +1365,7 @@ export interface IpcServerHandlers {
   readonly onHeadlessSteerClear?: (req: {
     readonly requestId: string;
     readonly cwd: string;
+    readonly sessionId?: string;
   }) => Promise<HeadlessControlActionResult> | HeadlessControlActionResult;
   readonly onOrchestratorPostComment?: (req: {
     readonly requestId: string;
@@ -1184,6 +1374,25 @@ export interface IpcServerHandlers {
     readonly cwd?: string;
     readonly content: string;
   }) => Promise<HeadlessControlActionResult> | HeadlessControlActionResult;
+  readonly onNotifyConfigGet?: () => {
+    readonly config: RemoteNotifyConfig;
+    readonly presenceState?: UserPresenceState;
+  };
+  readonly onNotifyConfigUpdate?: (config: RemoteNotifyConfig) => {
+    readonly ok: boolean;
+    readonly config?: RemoteNotifyConfig;
+    readonly presenceState?: UserPresenceState;
+    readonly error?: string;
+  };
+  readonly onNotifyTest?: (channelId?: string) => Promise<{
+    readonly ok: boolean;
+    readonly summary: string;
+    readonly results?: readonly OutboundChannelDispatchResult[];
+  }>;
+  readonly onWorktreeCreate?: (input: WorktreeCreateInput) => Promise<WorktreeActionResult>;
+  readonly onWorktreeInspect?: (input: WorktreeInspectInput) => Promise<WorktreeActionResult>;
+  readonly onWorktreeMergeBack?: (input: WorktreeMergeBackInput) => Promise<WorktreeActionResult>;
+  readonly onWorktreeRemove?: (input: WorktreeRemoveInput) => Promise<WorktreeActionResult>;
 }
 
 export interface IpcServerPort {

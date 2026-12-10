@@ -69,6 +69,9 @@ struct WaveCard: View {
     var suppressFileConflictGuardrail: Bool = false
     /// 仅首位焦点卡允许承载 Step 1 / Step 2 气泡引导，防止多波次并行时重复弹出。
     var allowsOnboardingBubble: Bool = false
+    /// 顶部 Multica 需求条正在展示的 Issue 编号与标题，用于卡片内去重（避免重复渲染编号/标题/外跳图标）。
+    var multicaBannerIdentifier: String? = nil
+    var multicaBannerTitle: String? = nil
 
     /// 已结束卡片默认只展示最后 3 条节点，点开看全部。
     @State private var timelineExpanded = false
@@ -92,12 +95,19 @@ struct WaveCard: View {
         case followUpComment
     }
 
+    private enum WorktreeConfirmMode {
+        case mergeBack
+        case remove
+    }
+
     /// Phase 5 (S4): 无窗托管运行中实时纠偏 / 急停确认 / 结束态评论重跑内联状态。
     @State private var isEditingSoftSteering = false
     @State private var softSteeringText = ""
     @State private var isConfirmingHardBrake = false
     @State private var isEditingFollowUpComment = false
     @State private var followUpCommentText = ""
+    @State private var worktreeConfirmMode: WorktreeConfirmMode? = nil
+    @State private var deleteBranchOnRemove = true
     @FocusState private var focusedInlineField: InlineInputField?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -483,10 +493,16 @@ struct WaveCard: View {
             || (wave.mode == .parallelWave && !(wave.isOrchestrated ? wave.childWorkers : wave.workers).isEmpty)
             || !(wave.subagents ?? []).isEmpty
 
-        let headlineText = primaryHeadlineText
-        let triggerLine = wave.multicaIssue.flatMap { issue in
+        let rawHeadlineText = primaryHeadlineText
+        let rawTriggerLine = wave.multicaIssue.flatMap { issue in
             multicaIssueTitle.flatMap { multicaTriggerLine(issue: issue, issueTitle: $0) }
         }
+        let hideDuplicateHeadline = Self.shouldHideHeadlineAsDuplicate(
+            headlineText: rawHeadlineText,
+            bannerTitle: multicaBannerTitle
+        )
+        let headlineText: String? = hideDuplicateHeadline ? rawTriggerLine : rawHeadlineText
+        let triggerLine: String? = hideDuplicateHeadline ? nil : rawTriggerLine
 
         VStack(alignment: .leading, spacing: 10) {
             // Zone 1: 顶部状态行（含右侧生命体征示波器）+ 任务焦点标题（统一左侧 3D 手办布局）
@@ -530,6 +546,10 @@ struct WaveCard: View {
 
             // Zone 2: 唯一重点结论 / 异常行动带（主操作焦点）
             deliveryReceiptStrip
+            worktreeSettledActionStrip
+            worktreeCreatedQuickAccessStrip
+            siblingWorktreeOverlapStrip
+            fileConflictIsolationStrip
             stopAttributionStrip
             unifiedRunningAlertPanel
             budgetAlertStrip
@@ -631,13 +651,23 @@ struct WaveCard: View {
             }
             if running {
                 isEditingFollowUpComment = false
+                worktreeConfirmMode = nil
             } else {
                 isEditingSoftSteering = false
                 isConfirmingHardBrake = false
             }
         }
+        .onChange(of: wave.id) { _, _ in
+            worktreeConfirmMode = nil
+        }
         .onChange(of: wave.pendingHeadlessSteering?.id) { _, pendingId in
             if pendingId != nil {
+                isEditingSoftSteering = false
+                isConfirmingHardBrake = false
+            }
+        }
+        .onChange(of: wave.supportsLiveSteering) { _, supported in
+            if !supported {
                 isEditingSoftSteering = false
                 isConfirmingHardBrake = false
             }
@@ -668,6 +698,7 @@ struct WaveCard: View {
                 isEditingSoftSteering = false
                 isConfirmingHardBrake = false
                 isEditingFollowUpComment = false
+                worktreeConfirmMode = nil
                 focusedInlineField = nil
                 store.setInlineInputActive(id: "headless-\(wave.id)", active: false)
             }
@@ -889,21 +920,25 @@ struct WaveCard: View {
             if !reason.isEmpty {
                 let trimmedPrompt = attr.resumePrompt?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let prompt = (trimmedPrompt?.isEmpty == false) ? trimmedPrompt : nil
-                let showRetryAction = Self.shouldShowStopAttributionRetryAction(
+                let useMulticaRework = Self.shouldShowSettledMulticaReworkTrigger(for: wave)
+                let showRetryAction = !useMulticaRework && Self.shouldShowStopAttributionRetryAction(
                     attr,
                     isAntigravityWave: isAntigravityWave
                 )
                 CompactAlertStrip(
                     reason: reason,
                     isCritical: attr.isRed && !attr.isCompletedBeforeStop,
-                    steeringPrompt: prompt,
+                    steeringPrompt: useMulticaRework ? nil : prompt,
                     onCopy: { prompt in
                         store.copyToClipboard(prompt, toast: Self.stopAttributionCopyToast(for: attr))
                     },
-                    actionLabel: showRetryAction ? "去窗口重试" : nil,
-                    onAction: showRetryAction
-                        ? { store.activateWavePanel(wave, workspace: store.selectedWorkspace ?? owningWorkspace) }
-                        : nil
+                    actionLabel: useMulticaRework ? "一键打回重跑" : (showRetryAction ? "去窗口重试" : nil),
+                    actionIcon: useMulticaRework ? "arrow.uturn.forward" : "arrow.up.forward.app",
+                    onAction: useMulticaRework
+                        ? { openFollowUpComment(prefill: prompt ?? reason) }
+                        : (showRetryAction
+                            ? { store.activateWavePanel(wave, workspace: store.selectedWorkspace ?? owningWorkspace) }
+                            : nil)
                 )
             }
         }
@@ -927,12 +962,20 @@ struct WaveCard: View {
     private var unifiedRunningAlertPanel: some View {
         let items = unifiedRunningAlertEntries
         if !items.isEmpty {
+            let useMulticaRework = Self.shouldShowSettledMulticaReworkTrigger(for: wave)
             UnifiedAlertPanel(
                 entries: items,
                 onCopyPrompt: { prompt in
-                    let toast = items.count > 1 ? "已复制全部 \(items.count) 条纠偏指令 ✓" : "纠偏指令已复制 ✓"
-                    store.copyToClipboard(prompt, toast: toast)
-                }
+                    if useMulticaRework {
+                        openFollowUpComment(prefill: prompt)
+                    } else {
+                        let toast = items.count > 1 ? "已复制全部 \(items.count) 条纠偏指令 ✓" : "纠偏指令已复制 ✓"
+                        store.copyToClipboard(prompt, toast: toast)
+                    }
+                },
+                actionLabelOverride: useMulticaRework ? "一键打回重跑" : nil,
+                actionIconOverride: useMulticaRework ? "arrow.uturn.forward" : nil,
+                actionHelpOverride: useMulticaRework ? "带入异常诊断说明并展开评论框，回写平台唤醒返工" : nil
             )
         }
     }
@@ -1335,32 +1378,9 @@ struct WaveCard: View {
         guard wave.isRunning || wave.activeGuardrail?.code == "stalled" else { return [] }
         var items: [UnifiedAlertEntry] = []
 
-        // 1. 并发文件撞车（仅当未在工作区顶部单独展示 FileConflictBanner 时并入）
-        let activeConflicts: [FileConflictDetail] = {
-            if let own = wave.fileConflicts, !own.isEmpty { return own }
-            return workspaceFileConflicts ?? []
-        }()
-        if !suppressFileConflictGuardrail, !activeConflicts.isEmpty {
-            let fileNames = Array(activeConflicts.prefix(3).map(\.fileName))
-            let location = fileNames.joined(separator: ", ")
-            let sessionCount = Set(activeConflicts.flatMap(\.sessionIds)).count
-            let reason = sessionCount >= 2
-                ? "\(sessionCount) 个并行任务正在同时修改同一文件，存在互相覆盖风险"
-                : "多个任务正在同时修改同一文件，存在互相覆盖风险"
-            let fallbackPrompt = "检测到并发文件冲突（\(location)），请先暂停继续写入冲突文件，核对 git diff 后再继续。"
-            let prompt = workspaceConflictPrompt?.trimmingCharacters(in: .whitespacesAndNewlines)
-            items.append(
-                UnifiedAlertEntry(
-                    id: "conflict:\(location)",
-                    kind: .conflict,
-                    isRed: true,
-                    badge: "并发撞车",
-                    location: location,
-                    reason: reason,
-                    prompt: (prompt?.isEmpty == false ? prompt! : fallbackPrompt)
-                )
-            )
-        }
+        // 1. 并发文件撞车（仅当未渲染 FileConflictBanner 且未在工作区顶部单独展示时并入）
+        // 当 !suppressFileConflictGuardrail 且 activeConflicts 非空时，卡片上方已渲染带「隔离到 Worktree」的 FileConflictBanner，此处不再重复。
+        _ = workspaceFileConflicts
 
         // 2. 仓库声明式红线违约（去重 location 后缀）
         let violations = wave.policyViolations ?? []
@@ -1382,6 +1402,10 @@ struct WaveCard: View {
         // 3. 其它运行期护栏（如 stalled / error_loop / churn_while_failing / unverified_burst）
         // 严格跳过已被上方并入的 policy_violation 与 file_conflict，杜绝重复渲染！
         // 若当前工作区顶部正展示交互确认卡，则跳过 stalled / 命令卡住告警避免视觉打架。
+        let activeConflicts: [FileConflictDetail] = {
+            if let own = wave.fileConflicts, !own.isEmpty { return own }
+            return workspaceFileConflicts ?? []
+        }()
         if let guardrail = wave.activeGuardrail {
             let coveredByPolicy = guardrail.code == "policy_violation" && !violations.isEmpty
             let coveredByConflict = guardrail.isFileConflict && (!activeConflicts.isEmpty || suppressFileConflictGuardrail)
@@ -1488,6 +1512,10 @@ struct WaveCard: View {
                 headlessOrchestratedPill
             }
 
+            if let worktreeMeta = resolvedWorktreeMeta, worktreeMeta.isWorktree {
+                worktreeHeaderBadge(meta: worktreeMeta)
+            }
+
             liveTelemetryLabel
 
             sessionHygieneLiveCapsule
@@ -1505,7 +1533,13 @@ struct WaveCard: View {
                 .transition(.opacity)
             }
 
-            jumpToHostInlineButton
+            if Self.shouldShowJumpToHostButton(wave: wave, matchesMulticaBanner: isMatchingMulticaBanner) {
+                jumpToHostInlineButton
+            }
+
+            interactiveSteeringInlineTriggers
+
+            settledMulticaReworkInlineTrigger
 
             if let issue = wave.multicaIssue {
                 multicaHeaderBadges(issue)
@@ -1578,55 +1612,130 @@ struct WaveCard: View {
         }
     }
 
+    // MARK: - 静态规则判断（Multica 去重与统一纠偏/返工口径）
+
+    static func matchesMulticaBanner(
+        issue: MulticaIssueContext?,
+        bannerIdentifier: String?,
+        bannerTitle: String?
+    ) -> Bool {
+        guard let issue else { return false }
+        if let issueId = issue.identifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let bannerId = bannerIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !issueId.isEmpty,
+           !bannerId.isEmpty,
+           issueId.caseInsensitiveCompare(bannerId) == .orderedSame {
+            return true
+        }
+        if let issueTitle = issue.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let bannerTitle = bannerTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !issueTitle.isEmpty,
+           !bannerTitle.isEmpty,
+           issueTitle == bannerTitle {
+            return true
+        }
+        return false
+    }
+
+    static func shouldShowJumpToHostButton(wave: WorkWave, matchesMulticaBanner: Bool) -> Bool {
+        !(wave.isHeadlessOrchestrated && matchesMulticaBanner)
+    }
+
+    static func shouldShowMulticaIdentifierBadge(issue: MulticaIssueContext, bannerIdentifier: String?) -> Bool {
+        guard let issueId = issue.identifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !issueId.isEmpty else {
+            return false
+        }
+        guard let bannerId = bannerIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !bannerId.isEmpty else {
+            return true
+        }
+        return issueId.caseInsensitiveCompare(bannerId) != .orderedSame
+    }
+
+    static func shouldHideHeadlineAsDuplicate(headlineText: String?, bannerTitle: String?) -> Bool {
+        guard let headline = headlineText?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let banner = bannerTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !headline.isEmpty,
+              !banner.isEmpty else {
+            return false
+        }
+        return headline.caseInsensitiveCompare(banner) == .orderedSame
+    }
+
+    static func shouldShowUnifiedLiveSteeringTriggers(for wave: WorkWave) -> Bool {
+        wave.isRunning && wave.supportsLiveSteering && wave.pendingHeadlessSteering == nil
+    }
+
+    static func shouldShowSettledMulticaReworkTrigger(for wave: WorkWave) -> Bool {
+        wave.isHeadlessOrchestrated
+            && !wave.isRunning
+            && !(wave.multicaIssue?.issueId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+
+    private var isMatchingMulticaBanner: Bool {
+        Self.matchesMulticaBanner(
+            issue: wave.multicaIssue,
+            bannerIdentifier: multicaBannerIdentifier,
+            bannerTitle: multicaBannerTitle
+        )
+    }
+
     @ViewBuilder
     private func multicaHeaderBadges(_ issue: MulticaIssueContext) -> some View {
-        let identifier = issue.identifier?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let showIdentifier = Self.shouldShowMulticaIdentifierBadge(
+            issue: issue,
+            bannerIdentifier: multicaBannerIdentifier
+        )
+        let identifier = showIdentifier ? issue.identifier?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
         let trigger = issue.triggerLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
         let repo = issue.targetRepo?.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        HStack(spacing: 4) {
-            if let identifier, !identifier.isEmpty {
-                Text(identifier)
-                    .font(NotchTypography.microBadgeMonoStrong)
-                    .foregroundStyle(PulsePalette.sky)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1.5)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(PulsePalette.sky.opacity(0.14))
-                    )
-                    .fixedSize()
-            }
-
-            if let trigger, !trigger.isEmpty {
-                Text(trigger)
-                    .font(NotchTypography.microBadgeMedium)
-                    .foregroundStyle(PulsePalette.secondaryText)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1.5)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(Color.white.opacity(0.07))
-                    )
-                    .fixedSize()
-            }
-
-            if let repo, !repo.isEmpty {
-                HStack(spacing: 2.5) {
-                    Image(systemName: "folder")
-                        .font(.system(size: 8, weight: .medium))
-                    Text(repo)
-                        .font(NotchTypography.microBadgeMedium)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+        if (identifier?.isEmpty == false) || (trigger?.isEmpty == false) || (repo?.isEmpty == false) {
+            HStack(spacing: 4) {
+                if let identifier, !identifier.isEmpty {
+                    Text(identifier)
+                        .font(NotchTypography.microBadgeMonoStrong)
+                        .foregroundStyle(PulsePalette.sky)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(PulsePalette.sky.opacity(0.14))
+                        )
+                        .fixedSize()
                 }
-                .foregroundStyle(PulsePalette.metaText)
-                .padding(.horizontal, 5)
-                .padding(.vertical, 1.5)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(Color.white.opacity(0.05))
-                )
+
+                if let trigger, !trigger.isEmpty {
+                    Text(trigger)
+                        .font(NotchTypography.microBadgeMedium)
+                        .foregroundStyle(PulsePalette.secondaryText)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(Color.white.opacity(0.07))
+                        )
+                        .fixedSize()
+                }
+
+                if let repo, !repo.isEmpty {
+                    HStack(spacing: 2.5) {
+                        Image(systemName: "folder")
+                            .font(.system(size: 8, weight: .medium))
+                        Text(repo)
+                            .font(NotchTypography.microBadgeMedium)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .foregroundStyle(PulsePalette.metaText)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(Color.white.opacity(0.05))
+                    )
+                }
             }
         }
     }
@@ -1862,7 +1971,22 @@ struct WaveCard: View {
         }
     }
 
-    // MARK: - Phase 5 (S4): Headless-Only Controls (Strictly isolated to wave.isHeadlessOrchestrated)
+    // MARK: - Phase 5 (S4) / 6A: Unified Live Steering & Headless Controls
+
+    private var steeringWorkspaceCwd: String {
+        (owningWorkspace?.cwd ?? store.selectedWorkspace?.cwd ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var steeringSessionId: String? {
+        let rawSessionId = wave.primarySessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        return rawSessionId.isEmpty ? nil : rawSessionId
+    }
+
+    private var steeringCapabilityNote: String? {
+        let trimmed = wave.steeringCapabilities?.note?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (trimmed?.isEmpty == false) ? trimmed : nil
+    }
 
     private var headlessOrchestratedPill: some View {
         HStack(spacing: 3) {
@@ -1887,256 +2011,343 @@ struct WaveCard: View {
         .help("由无窗编排器后台托管执行")
     }
 
+    private var resolvedWorktreeMeta: WorktreeMeta? {
+        wave.worktreeMeta ?? owningWorkspace?.worktreeMeta
+    }
+
+    private static func shortWorktreeBranchName(_ rawBranch: String?) -> String {
+        let trimmed = rawBranch?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let stripped = trimmed.hasPrefix("refs/heads/")
+            ? String(trimmed.dropFirst("refs/heads/".count))
+            : trimmed
+        return stripped.isEmpty ? "worktree" : stripped
+    }
+
+    private func worktreeHeaderBadge(meta: WorktreeMeta) -> some View {
+        let shortBranch = Self.shortWorktreeBranchName(meta.branch)
+        return HStack(spacing: 3) {
+            Image(systemName: "arrow.triangle.branch")
+                .font(.system(size: 8, weight: .semibold))
+            Text(shortBranch)
+                .font(NotchTypography.microBadgeMono)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .foregroundStyle(PulsePalette.sky.opacity(0.92))
+        .padding(.horizontal, 5.5)
+        .padding(.vertical, 1.5)
+        .background(
+            Capsule(style: .continuous)
+                .fill(PulsePalette.sky.opacity(0.12))
+        )
+        .overlay(
+            Capsule(style: .continuous)
+                .stroke(PulsePalette.sky.opacity(0.24), lineWidth: 1)
+        )
+        .frame(maxWidth: 132)
+        .fixedSize(horizontal: false, vertical: true)
+        .help("独立 Git Worktree 分支：\(meta.branch ?? shortBranch)")
+    }
+
     @ViewBuilder
-    private var headlessRunningControlStrip: some View {
-        if wave.isHeadlessOrchestrated, wave.isRunning {
-            let workspaceCwd = (owningWorkspace?.cwd ?? store.selectedWorkspace?.cwd ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let isBusy = !workspaceCwd.isEmpty && store.headlessControlBusyCwds.contains(workspaceCwd)
-            let rawSessionId = wave.primarySessionId.trimmingCharacters(in: .whitespacesAndNewlines)
-            let resolvedSessionId = rawSessionId.isEmpty ? nil : rawSessionId
+    private var fileConflictIsolationStrip: some View {
+        let activeConflicts: [FileConflictDetail] = {
+            if let own = wave.fileConflicts, !own.isEmpty { return own }
+            return workspaceFileConflicts ?? []
+        }()
+        if !activeConflicts.isEmpty {
+            let workspaceCwd = steeringWorkspaceCwd
+            let isIsolating = !workspaceCwd.isEmpty && store.worktreeBusyPaths.contains(workspaceCwd)
+            let isolateAction: (() -> Void)? = !workspaceCwd.isEmpty ? {
+                triggerIsolateWorktree(repoRoot: workspaceCwd, conflicts: activeConflicts)
+            } : nil
 
-            if let pending = wave.pendingHeadlessSteering {
-                let isHardBrake = pending.mode == .hardBrake
-                let tint = isHardBrake ? PulsePalette.coral : PulsePalette.amber
-                let icon = isHardBrake ? "hand.raised.fill" : "arrow.turn.down.right"
-                let modeTitle = isHardBrake ? "急停" : "纠偏"
-
+            if !suppressFileConflictGuardrail {
+                let fallbackPrompt = "检测到并发文件冲突（\(activeConflicts.prefix(3).map(\.fileName).joined(separator: ", "))），请先暂停继续写入冲突文件，核对 git diff 后再继续。"
+                let prompt = workspaceConflictPrompt?.trimmingCharacters(in: .whitespacesAndNewlines)
+                FileConflictBanner(
+                    conflicts: activeConflicts,
+                    activeConflictPrompt: (prompt?.isEmpty == false ? prompt : fallbackPrompt),
+                    workspaceCwd: workspaceCwd,
+                    onCopyPrompt: { text in
+                        store.copyToClipboard(text, toast: "冲突协调指令已复制 ✓")
+                    },
+                    onIsolateWorktree: isolateAction,
+                    isIsolatingWorktree: isIsolating
+                )
+            } else if wave.isRunning, isFocusCard, let isolateAction {
                 HStack(alignment: .center, spacing: 6) {
-                    Image(systemName: icon)
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(tint)
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(PulsePalette.sky)
 
-                    Text("已排队\(modeTitle)（下次工具调用自动生效）：\(pending.message)")
+                    Text("并发撞车可一键拆分到独立 Worktree 并生成交接包")
                         .font(NotchTypography.rowSecondary)
-                        .foregroundStyle(PulsePalette.bodyText)
+                        .foregroundStyle(PulsePalette.secondaryText)
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .frame(maxWidth: .infinity, alignment: .leading)
 
                     Button {
-                        store.clearHeadlessSteering(cwd: workspaceCwd)
+                        isolateAction()
                     } label: {
                         HStack(spacing: 3) {
-                            if isBusy {
+                            if isIsolating {
                                 ProgressView()
                                     .controlSize(.mini)
                                     .scaleEffect(0.6)
-                                    .frame(width: 8, height: 8)
+                                    .frame(width: 9, height: 9)
+                            } else {
+                                Image(systemName: "arrow.triangle.branch")
+                                    .font(.system(size: 8.5, weight: .bold))
                             }
-                            Text("撤回")
+                            Text("隔离到 Worktree")
                                 .font(NotchTypography.microBadge)
                                 .lineLimit(1)
                         }
-                        .foregroundStyle(tint)
+                        .foregroundStyle(PulsePalette.sky)
                         .padding(.horizontal, 6.5)
                         .padding(.vertical, 2.5)
                         .background(
                             Capsule(style: .continuous)
-                                .fill(tint.opacity(0.14))
+                                .fill(PulsePalette.sky.opacity(0.14))
                         )
-                        .contentShape(Capsule(style: .continuous))
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .stroke(PulsePalette.sky.opacity(0.28), lineWidth: 1)
+                        )
                         .fixedSize()
                     }
                     .buttonStyle(TactileActionButtonStyle())
                     .focusable(false)
                     .focusEffectDisabled()
-                    .disabled(workspaceCwd.isEmpty || isBusy)
-                    .opacity((workspaceCwd.isEmpty || isBusy) ? 0.5 : 1.0)
-                    .help("撤回尚未注入模型的排队纠偏指令")
+                    .disabled(isIsolating)
+                    .opacity(isIsolating ? 0.6 : 1.0)
+                    .help("创建独立 Git Worktree 并复制隔离交接包")
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(tint.opacity(0.08))
+                        .fill(PulsePalette.sky.opacity(0.06))
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(tint.opacity(0.22), lineWidth: 1)
+                        .stroke(PulsePalette.sky.opacity(0.18), lineWidth: 1)
                 )
-            } else {
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var worktreeCreatedQuickAccessStrip: some View {
+        if let createdPath = store.lastCreatedWorktreePath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !createdPath.isEmpty {
+            let workspaceCwd = steeringWorkspaceCwd
+            let resultMainRepo = store.lastWorktreeActionResult?.mainRepoRoot?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let matchesWorkspace = workspaceCwd.isEmpty
+                || resultMainRepo.isEmpty
+                || resultMainRepo == workspaceCwd
+                || createdPath == workspaceCwd
+            if matchesWorkspace {
+                let branchLabel = Self.shortWorktreeBranchName(store.lastCreatedWorktreeBranch)
+                HStack(alignment: .center, spacing: 6) {
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(PulsePalette.emerald)
+
+                    Text("已隔离至 Worktree · \(branchLabel)")
+                        .font(NotchTypography.rowSecondary)
+                        .foregroundStyle(PulsePalette.bodyText)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Button {
+                        store.openWorktreeInFinder(createdPath)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "folder")
+                                .font(.system(size: 8.5, weight: .semibold))
+                            Text("在 Finder 打开")
+                                .font(NotchTypography.microBadge)
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(PulsePalette.bodyText)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2.5)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(Color.white.opacity(0.07))
+                        )
+                        .fixedSize()
+                    }
+                    .buttonStyle(TactileActionButtonStyle())
+                    .focusable(false)
+                    .focusEffectDisabled()
+                    .help("在 Finder 中打开新建的 Worktree 目录：\(createdPath)")
+
+                    Button {
+                        store.openWorktreeInTerminal(createdPath)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "terminal")
+                                .font(.system(size: 8.5, weight: .semibold))
+                            Text("在终端打开")
+                                .font(NotchTypography.microBadge)
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(PulsePalette.sky)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2.5)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(PulsePalette.sky.opacity(0.14))
+                        )
+                        .fixedSize()
+                    }
+                    .buttonStyle(TactileActionButtonStyle())
+                    .focusable(false)
+                    .focusEffectDisabled()
+                    .help("在终端打开新建的 Worktree 目录：\(createdPath)")
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(PulsePalette.emerald.opacity(0.07))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(PulsePalette.emerald.opacity(0.22), lineWidth: 1)
+                )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var siblingWorktreeOverlapStrip: some View {
+        let overlaps = owningWorkspace?.siblingWorktreeOverlaps ?? wave.siblingWorktreeOverlaps ?? []
+        if !overlaps.isEmpty {
+            SiblingWorktreeOverlapBanner(overlaps: overlaps)
+        }
+    }
+
+    @ViewBuilder
+    private var worktreeSettledActionStrip: some View {
+        if !wave.isRunning,
+           let meta = resolvedWorktreeMeta,
+           meta.isWorktree {
+            let mainRepoRoot = meta.mainRepoRoot.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawBranch = meta.branch?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let branch: String? = rawBranch.isEmpty ? nil : rawBranch
+            if !mainRepoRoot.isEmpty, let branch {
+                let workspaceCwd = steeringWorkspaceCwd
+                let resolvedWorktreePath = !workspaceCwd.isEmpty
+                    ? workspaceCwd
+                    : ((store.lastCreatedWorktreeBranch == branch ? store.lastCreatedWorktreePath : nil) ?? "")
+                let isBusy = !resolvedWorktreePath.isEmpty && store.worktreeBusyPaths.contains(resolvedWorktreePath)
+                let shortBranch = Self.shortWorktreeBranchName(branch)
+                let conflictFiles = Self.matchingWorktreeConflictFiles(
+                    result: store.lastWorktreeActionResult,
+                    worktreePath: resolvedWorktreePath,
+                    branch: branch
+                )
+
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(alignment: .center, spacing: 6) {
-                        Image(systemName: "terminal.fill")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(PulsePalette.sky.opacity(0.88))
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(PulsePalette.sky)
 
-                        Text("无窗托管 · 下次工具调用实时介入")
+                        Text("Worktree · \(shortBranch)")
                             .font(NotchTypography.rowSecondary)
                             .foregroundStyle(PulsePalette.secondaryText)
                             .lineLimit(1)
-                            .truncationMode(.tail)
+                            .truncationMode(.middle)
                             .frame(maxWidth: .infinity, alignment: .leading)
 
                         Button {
-                            withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.9)) {
-                                isEditingSoftSteering.toggle()
-                                if isEditingSoftSteering {
-                                    isConfirmingHardBrake = false
-                                }
+                            withAnimation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.9)) {
+                                worktreeConfirmMode = (worktreeConfirmMode == .mergeBack) ? nil : .mergeBack
                             }
                         } label: {
                             HStack(spacing: 3) {
-                                Image(systemName: "arrow.turn.down.right")
-                                    .font(.system(size: 8, weight: .semibold))
-                                Text("单句纠偏")
-                                    .font(NotchTypography.microBadge)
-                                    .lineLimit(1)
-                            }
-                            .foregroundStyle(isEditingSoftSteering ? PulsePalette.amber : PulsePalette.sky)
-                            .padding(.horizontal, 6.5)
-                            .padding(.vertical, 2.5)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill((isEditingSoftSteering ? PulsePalette.amber : PulsePalette.sky).opacity(0.12))
-                            )
-                            .overlay(
-                                Capsule(style: .continuous)
-                                    .stroke((isEditingSoftSteering ? PulsePalette.amber : PulsePalette.sky).opacity(0.26), lineWidth: 1)
-                            )
-                            .contentShape(Capsule(style: .continuous))
-                            .fixedSize()
-                        }
-                        .buttonStyle(TactileActionButtonStyle())
-                        .focusable(false)
-                        .focusEffectDisabled()
-                        .disabled(workspaceCwd.isEmpty || isBusy)
-                        .opacity((workspaceCwd.isEmpty || isBusy) ? 0.5 : 1.0)
-                        .help("输入单句约束并在下次工具调用时自动注入模型")
-
-                        Button {
-                            withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.9)) {
-                                isConfirmingHardBrake.toggle()
-                                if isConfirmingHardBrake {
-                                    isEditingSoftSteering = false
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 3) {
-                                if isBusy && !isEditingSoftSteering {
+                                if isBusy && worktreeConfirmMode != .remove {
                                     ProgressView()
                                         .controlSize(.mini)
                                         .scaleEffect(0.6)
                                         .frame(width: 8, height: 8)
                                 } else {
-                                    Image(systemName: "hand.raised.fill")
-                                        .font(.system(size: 8, weight: .semibold))
+                                    Image(systemName: "arrow.triangle.merge")
+                                        .font(.system(size: 8.5, weight: .semibold))
                                 }
-                                Text("急停")
+                                Text("合回主分支")
                                     .font(NotchTypography.microBadge)
                                     .lineLimit(1)
                             }
-                            .foregroundStyle(PulsePalette.coral)
+                            .foregroundStyle(worktreeConfirmMode == .mergeBack ? PulsePalette.emerald : PulsePalette.sky)
                             .padding(.horizontal, 6.5)
                             .padding(.vertical, 2.5)
                             .background(
                                 Capsule(style: .continuous)
-                                    .fill(PulsePalette.coral.opacity(isConfirmingHardBrake ? 0.16 : 0.08))
+                                    .fill((worktreeConfirmMode == .mergeBack ? PulsePalette.emerald : PulsePalette.sky).opacity(0.14))
                             )
                             .overlay(
                                 Capsule(style: .continuous)
-                                    .stroke(PulsePalette.coral.opacity(0.32), lineWidth: 1)
+                                    .stroke((worktreeConfirmMode == .mergeBack ? PulsePalette.emerald : PulsePalette.sky).opacity(0.28), lineWidth: 1)
                             )
-                            .contentShape(Capsule(style: .continuous))
                             .fixedSize()
                         }
                         .buttonStyle(TactileActionButtonStyle())
                         .focusable(false)
                         .focusEffectDisabled()
-                        .disabled(workspaceCwd.isEmpty || isBusy)
-                        .opacity((workspaceCwd.isEmpty || isBusy) ? 0.5 : 1.0)
-                        .help("排队急停指令：下次工具调用立即阻断并要求模型汇报现状")
-                    }
+                        .disabled(isBusy)
+                        .opacity(isBusy ? 0.5 : 1.0)
+                        .help("先为主仓拍安全快照，再将此 Worktree 分支合回主仓")
 
-                    if isEditingSoftSteering {
-                        let trimmedSteering = softSteeringText.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let canSend = !workspaceCwd.isEmpty && !trimmedSteering.isEmpty && !isBusy
-
-                        HStack(spacing: 5) {
-                            TextField("输入单句约束（下次工具调用注入模型）", text: $softSteeringText)
-                                .textFieldStyle(.plain)
-                                .font(.system(size: 10))
-                                .foregroundStyle(PulsePalette.primaryText)
-                                .focused($focusedInlineField, equals: .softSteering)
-                                .onSubmit {
-                                    guard canSend else { return }
-                                    store.enqueueHeadlessSteering(
-                                        cwd: workspaceCwd,
-                                        sessionId: resolvedSessionId,
-                                        mode: .softInject,
-                                        message: trimmedSteering
-                                    )
-                                    softSteeringText = ""
-                                    isEditingSoftSteering = false
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4.5)
-                                .frame(maxWidth: .infinity)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .fill(Color.black.opacity(0.32))
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .stroke(PulsePalette.amber.opacity(0.28), lineWidth: 1)
-                                )
-
-                            Button {
-                                guard canSend else { return }
-                                store.enqueueHeadlessSteering(
-                                    cwd: workspaceCwd,
-                                    sessionId: resolvedSessionId,
-                                    mode: .softInject,
-                                    message: trimmedSteering
-                                )
-                                softSteeringText = ""
-                                isEditingSoftSteering = false
-                            } label: {
-                                Text("发送")
-                                    .font(.system(size: 9, weight: .semibold))
-                                    .foregroundStyle(PulsePalette.amber)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                            .fill(PulsePalette.amber.opacity(0.15))
-                                    )
-                                    .fixedSize()
+                        Button {
+                            withAnimation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.9)) {
+                                worktreeConfirmMode = (worktreeConfirmMode == .remove) ? nil : .remove
                             }
-                            .buttonStyle(TactileActionButtonStyle())
-                            .focusable(false)
-                            .focusEffectDisabled()
-                            .disabled(!canSend)
-                            .opacity(canSend ? 1.0 : 0.45)
-
-                            Button {
-                                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
-                                    isEditingSoftSteering = false
-                                    softSteeringText = ""
-                                }
-                            } label: {
-                                Text("取消")
-                                    .font(.system(size: 9, weight: .medium))
-                                    .foregroundStyle(PulsePalette.secondaryText)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 4)
-                                    .fixedSize()
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                Text("清理 Worktree")
+                                    .font(NotchTypography.microBadge)
+                                    .lineLimit(1)
                             }
-                            .buttonStyle(TactileActionButtonStyle())
-                            .focusable(false)
-                            .focusEffectDisabled()
+                            .foregroundStyle(worktreeConfirmMode == .remove ? PulsePalette.coral : PulsePalette.secondaryText)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2.5)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(worktreeConfirmMode == .remove ? PulsePalette.coral.opacity(0.14) : Color.white.opacity(0.06))
+                            )
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .stroke(worktreeConfirmMode == .remove ? PulsePalette.coral.opacity(0.30) : PulsePalette.hairline, lineWidth: 1)
+                            )
+                            .fixedSize()
                         }
+                        .buttonStyle(TactileActionButtonStyle())
+                        .focusable(false)
+                        .focusEffectDisabled()
+                        .disabled(isBusy)
+                        .opacity(isBusy ? 0.5 : 1.0)
+                        .help("清理当前 Worktree 工作目录")
                     }
 
-                    if isConfirmingHardBrake {
-                        HStack(spacing: 6) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(PulsePalette.coral)
+                    if worktreeConfirmMode == .mergeBack {
+                        HStack(alignment: .center, spacing: 6) {
+                            Image(systemName: "camera.aperture")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(PulsePalette.emerald)
 
-                            Text("确认排队急停？下次工具调用立即阻断并要求模型汇报现状")
+                            Text("合回前将自动给主仓拍安全快照")
                                 .font(NotchTypography.rowSecondary)
                                 .foregroundStyle(PulsePalette.bodyText)
                                 .lineLimit(1)
@@ -2144,48 +2355,178 @@ struct WaveCard: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
 
                             Button {
-                                guard !workspaceCwd.isEmpty, !isBusy else { return }
-                                store.enqueueHeadlessSteering(
-                                    cwd: workspaceCwd,
-                                    sessionId: resolvedSessionId,
-                                    mode: .hardBrake,
-                                    message: "请立即停止当前方向的改动，切勿提交或推送，先汇报现状"
-                                )
-                                isConfirmingHardBrake = false
+                                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
+                                    worktreeConfirmMode = nil
+                                }
                             } label: {
-                                Text("确认急停")
+                                Text("取消")
+                                    .font(NotchTypography.microBadgeMedium)
+                                    .foregroundStyle(PulsePalette.secondaryText)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 3)
+                                    .fixedSize()
+                            }
+                            .buttonStyle(TactileActionButtonStyle())
+                            .focusable(false)
+                            .focusEffectDisabled()
+
+                            Button {
+                                worktreeConfirmMode = nil
+                                store.mergeWorktreeBack(
+                                    mainRepoRoot: mainRepoRoot,
+                                    worktreePath: resolvedWorktreePath,
+                                    branch: branch,
+                                    strategy: "merge_no_ff"
+                                )
+                            } label: {
+                                Text("确认合回")
                                     .font(NotchTypography.microBadge)
-                                    .foregroundStyle(PulsePalette.coral)
-                                    .padding(.horizontal, 7)
+                                    .foregroundStyle(PulsePalette.emerald)
+                                    .padding(.horizontal, 7.5)
                                     .padding(.vertical, 3)
                                     .background(
                                         Capsule(style: .continuous)
-                                            .fill(PulsePalette.coral.opacity(0.16))
+                                            .fill(PulsePalette.emerald.opacity(0.16))
+                                    )
+                                    .overlay(
+                                        Capsule(style: .continuous)
+                                            .stroke(PulsePalette.emerald.opacity(0.32), lineWidth: 1)
                                     )
                                     .fixedSize()
                             }
                             .buttonStyle(TactileActionButtonStyle())
                             .focusable(false)
                             .focusEffectDisabled()
-                            .disabled(workspaceCwd.isEmpty || isBusy)
+                            .disabled(resolvedWorktreePath.isEmpty || isBusy)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color.black.opacity(0.28))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .stroke(PulsePalette.emerald.opacity(0.28), lineWidth: 1)
+                        )
+                    }
+
+                    if worktreeConfirmMode == .remove {
+                        HStack(alignment: .center, spacing: 6) {
+                            Button {
+                                deleteBranchOnRemove.toggle()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: deleteBranchOnRemove ? "checkmark.square.fill" : "square")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(deleteBranchOnRemove ? PulsePalette.amber : PulsePalette.secondaryText)
+                                    Text("同时删除分支 \(shortBranch)")
+                                        .font(NotchTypography.rowSecondary)
+                                        .foregroundStyle(PulsePalette.bodyText)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .focusable(false)
+                            .focusEffectDisabled()
+                            .frame(maxWidth: .infinity, alignment: .leading)
 
                             Button {
                                 withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
-                                    isConfirmingHardBrake = false
+                                    worktreeConfirmMode = nil
                                 }
                             } label: {
                                 Text("取消")
                                     .font(NotchTypography.microBadgeMedium)
                                     .foregroundStyle(PulsePalette.secondaryText)
-                                    .padding(.horizontal, 5)
+                                    .padding(.horizontal, 6)
                                     .padding(.vertical, 3)
                                     .fixedSize()
                             }
                             .buttonStyle(TactileActionButtonStyle())
                             .focusable(false)
                             .focusEffectDisabled()
+
+                            Button {
+                                worktreeConfirmMode = nil
+                                store.removeWorktree(
+                                    mainRepoRoot: mainRepoRoot,
+                                    worktreePath: resolvedWorktreePath,
+                                    deleteBranch: deleteBranchOnRemove,
+                                    force: false
+                                )
+                            } label: {
+                                Text("确认清理")
+                                    .font(NotchTypography.microBadge)
+                                    .foregroundStyle(PulsePalette.coral)
+                                    .padding(.horizontal, 7.5)
+                                    .padding(.vertical, 3)
+                                    .background(
+                                        Capsule(style: .continuous)
+                                            .fill(PulsePalette.coral.opacity(0.16))
+                                    )
+                                    .overlay(
+                                        Capsule(style: .continuous)
+                                            .stroke(PulsePalette.coral.opacity(0.32), lineWidth: 1)
+                                    )
+                                    .fixedSize()
+                            }
+                            .buttonStyle(TactileActionButtonStyle())
+                            .focusable(false)
+                            .focusEffectDisabled()
+                            .disabled(resolvedWorktreePath.isEmpty || isBusy)
                         }
-                        .padding(.top, 2)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color.black.opacity(0.28))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .stroke(PulsePalette.coral.opacity(0.28), lineWidth: 1)
+                        )
+                    }
+
+                    if !conflictFiles.isEmpty {
+                        HStack(alignment: .center, spacing: 5) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(PulsePalette.amber)
+
+                            Text("合回冲突：")
+                                .font(NotchTypography.rowSecondary)
+                                .foregroundStyle(PulsePalette.amber)
+                                .fixedSize()
+
+                            ForEach(Array(conflictFiles.prefix(3)), id: \.self) { path in
+                                Text((path as NSString).lastPathComponent)
+                                    .font(NotchTypography.microBadgeMono)
+                                    .foregroundStyle(PulsePalette.primaryText)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1.5)
+                                    .background(
+                                        Capsule(style: .continuous)
+                                            .fill(PulsePalette.amber.opacity(0.14))
+                                    )
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+
+                            if conflictFiles.count > 3 {
+                                Text("等 \(conflictFiles.count) 个")
+                                    .font(NotchTypography.microBadgeMedium)
+                                    .foregroundStyle(PulsePalette.secondaryText)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(PulsePalette.amber.opacity(0.08))
+                        )
                     }
                 }
                 .padding(.horizontal, 10)
@@ -2203,151 +2544,498 @@ struct WaveCard: View {
         }
     }
 
+    private func triggerIsolateWorktree(repoRoot: String, conflicts: [FileConflictDetail]) {
+        let projectName = owningWorkspace?.projectName
+            ?? URL(fileURLWithPath: repoRoot).lastPathComponent
+        let goal = readableWaveText(wave.userPrompt) ?? readableWaveText(wave.title)
+        let conflictingFiles = conflicts.map {
+            $0.filePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? $0.fileName : $0.filePath
+        }
+        let branchSlug = Self.suggestedWorktreeBranchSlug(wave: wave, conflicts: conflicts)
+        store.createIsolatedWorktree(
+            repoRoot: repoRoot,
+            projectName: projectName,
+            branchSlug: branchSlug,
+            goal: goal,
+            conflictingFiles: conflictingFiles
+        )
+    }
+
+    private static func suggestedWorktreeBranchSlug(
+        wave: WorkWave,
+        conflicts: [FileConflictDetail]
+    ) -> String {
+        let rawTitle = (wave.title.isEmpty ? wave.userPrompt : wave.title)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let asciiSlug = rawTitle
+            .lowercased()
+            .replacingOccurrences(of: "[^a-z0-9]+", with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        if !asciiSlug.isEmpty {
+            return String(asciiSlug.prefix(24))
+        }
+        if let firstFile = conflicts.first?.fileName.trimmingCharacters(in: .whitespacesAndNewlines),
+           !firstFile.isEmpty {
+            let fileSlug = firstFile
+                .lowercased()
+                .replacingOccurrences(of: "[^a-z0-9]+", with: "-", options: .regularExpression)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+            if !fileSlug.isEmpty {
+                return "isolate-\(String(fileSlug.prefix(18)))"
+            }
+        }
+        let fallbackId = wave.id
+            .lowercased()
+            .replacingOccurrences(of: "[^a-z0-9]+", with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        return fallbackId.isEmpty ? "isolate-worktree" : "isolate-\(String(fallbackId.prefix(16)))"
+    }
+
+    private static func matchingWorktreeConflictFiles(
+        result: WorktreeActionResult?,
+        worktreePath: String,
+        branch: String
+    ) -> [String] {
+        guard let result,
+              let conflicts = result.conflictFiles?
+                  .map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+                  .filter({ !$0.isEmpty }),
+              !conflicts.isEmpty else {
+            return []
+        }
+        let resultPath = result.worktreePath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !worktreePath.isEmpty && !resultPath.isEmpty {
+            return resultPath == worktreePath ? conflicts : []
+        }
+        let resultBranch = result.branch?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !resultBranch.isEmpty {
+            return resultBranch == branch ? conflicts : []
+        }
+        return conflicts
+    }
+
+    /// 统一有头/无头运行中波次默认折叠态的极轻微胶囊触发器（嵌在状态行内，不额外增加默认卡片高度）。
     @ViewBuilder
-    private var headlessSettledCommentStrip: some View {
-        if wave.isHeadlessOrchestrated,
-           !wave.isRunning,
+    private var interactiveSteeringInlineTriggers: some View {
+        if Self.shouldShowUnifiedLiveSteeringTriggers(for: wave) {
+            let workspaceCwd = steeringWorkspaceCwd
+            let isBusy = !workspaceCwd.isEmpty && store.isSteeringBusy(cwd: workspaceCwd, sessionId: steeringSessionId)
+
+            HStack(spacing: 4) {
+                if wave.canSoftInjectSteering {
+                    Button {
+                        withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.9)) {
+                            isEditingSoftSteering.toggle()
+                            if isEditingSoftSteering {
+                                isConfirmingHardBrake = false
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "arrow.turn.down.right")
+                                .font(.system(size: 8, weight: .semibold))
+                            Text("微调")
+                                .font(NotchTypography.microBadge)
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(isEditingSoftSteering ? PulsePalette.amber : PulsePalette.sky)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill((isEditingSoftSteering ? PulsePalette.amber : PulsePalette.sky).opacity(0.12))
+                        )
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .stroke((isEditingSoftSteering ? PulsePalette.amber : PulsePalette.sky).opacity(0.26), lineWidth: 1)
+                        )
+                        .contentShape(Capsule(style: .continuous))
+                        .fixedSize()
+                    }
+                    .buttonStyle(TactileActionButtonStyle())
+                    .focusable(false)
+                    .focusEffectDisabled()
+                    .disabled(workspaceCwd.isEmpty || isBusy)
+                    .opacity((workspaceCwd.isEmpty || isBusy) ? 0.5 : 1.0)
+                    .help(steeringCapabilityNote ?? "给运行中的 Agent 补一句微调，下次工具调用生效")
+                }
+
+                if wave.canHardBrakeSteering {
+                    let hardBrakeHelp = (!wave.canSoftInjectSteering ? steeringCapabilityNote : nil)
+                        ?? "排队急停指令：下次工具调用立即阻断并要求模型汇报现状"
+
+                    Button {
+                        withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.9)) {
+                            isConfirmingHardBrake.toggle()
+                            if isConfirmingHardBrake {
+                                isEditingSoftSteering = false
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            if isBusy && !isEditingSoftSteering {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .scaleEffect(0.6)
+                                    .frame(width: 8, height: 8)
+                            } else {
+                                Image(systemName: "hand.raised.fill")
+                                    .font(.system(size: 8, weight: .semibold))
+                            }
+                            Text("急停")
+                                .font(NotchTypography.microBadge)
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(PulsePalette.coral)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(PulsePalette.coral.opacity(isConfirmingHardBrake ? 0.16 : 0.08))
+                        )
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .stroke(PulsePalette.coral.opacity(0.32), lineWidth: 1)
+                        )
+                        .contentShape(Capsule(style: .continuous))
+                        .fixedSize()
+                    }
+                    .buttonStyle(TactileActionButtonStyle())
+                    .focusable(false)
+                    .focusEffectDisabled()
+                    .disabled(workspaceCwd.isEmpty || isBusy)
+                    .opacity((workspaceCwd.isEmpty || isBusy) ? 0.5 : 1.0)
+                    .help(hardBrakeHelp)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func pendingSteeringStrip(
+        pending: PendingHeadlessSteeringSummary,
+        workspaceCwd: String,
+        resolvedSessionId: String?,
+        isBusy: Bool
+    ) -> some View {
+        let isHardBrake = pending.mode == .hardBrake
+        let tint = isHardBrake ? PulsePalette.coral : PulsePalette.amber
+        let icon = isHardBrake ? "hand.raised.fill" : "arrow.turn.down.right"
+        let modeTitle = isHardBrake ? "急停" : "纠偏"
+
+        HStack(alignment: .center, spacing: 6) {
+            Image(systemName: icon)
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(tint)
+
+            Text("已排队\(modeTitle)（下次工具调用自动生效）：\(pending.message)")
+                .font(NotchTypography.rowSecondary)
+                .foregroundStyle(PulsePalette.bodyText)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button {
+                store.clearHeadlessSteering(cwd: workspaceCwd, sessionId: resolvedSessionId)
+            } label: {
+                HStack(spacing: 3) {
+                    if isBusy {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.6)
+                            .frame(width: 8, height: 8)
+                    }
+                    Text("撤回")
+                        .font(NotchTypography.microBadge)
+                        .lineLimit(1)
+                }
+                .foregroundStyle(tint)
+                .padding(.horizontal, 6.5)
+                .padding(.vertical, 2.5)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(tint.opacity(0.14))
+                )
+                .contentShape(Capsule(style: .continuous))
+                .fixedSize()
+            }
+            .buttonStyle(TactileActionButtonStyle())
+            .focusable(false)
+            .focusEffectDisabled()
+            .disabled(workspaceCwd.isEmpty || isBusy)
+            .opacity((workspaceCwd.isEmpty || isBusy) ? 0.5 : 1.0)
+            .help("撤回尚未注入模型的排队纠偏指令")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(tint.opacity(0.08))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(tint.opacity(0.22), lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private func softSteeringInputRow(
+        placeholder: String,
+        collapseLabel: String,
+        workspaceCwd: String,
+        resolvedSessionId: String?,
+        isBusy: Bool
+    ) -> some View {
+        let trimmedSteering = softSteeringText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let canSend = !workspaceCwd.isEmpty && !trimmedSteering.isEmpty && !isBusy
+
+        HStack(spacing: 5) {
+            TextField(placeholder, text: $softSteeringText)
+                .textFieldStyle(.plain)
+                .font(.system(size: 10))
+                .foregroundStyle(PulsePalette.primaryText)
+                .focused($focusedInlineField, equals: .softSteering)
+                .onSubmit {
+                    guard canSend else { return }
+                    store.enqueueHeadlessSteering(
+                        cwd: workspaceCwd,
+                        sessionId: resolvedSessionId,
+                        mode: .softInject,
+                        message: trimmedSteering
+                    )
+                    softSteeringText = ""
+                    isEditingSoftSteering = false
+                }
+                .onExitCommand {
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
+                        isEditingSoftSteering = false
+                        softSteeringText = ""
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4.5)
+                .frame(maxWidth: .infinity)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.black.opacity(0.32))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(PulsePalette.amber.opacity(0.28), lineWidth: 1)
+                )
+
+            Button {
+                guard canSend else { return }
+                store.enqueueHeadlessSteering(
+                    cwd: workspaceCwd,
+                    sessionId: resolvedSessionId,
+                    mode: .softInject,
+                    message: trimmedSteering
+                )
+                softSteeringText = ""
+                isEditingSoftSteering = false
+            } label: {
+                Text("发送")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(PulsePalette.amber)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(PulsePalette.amber.opacity(0.15))
+                    )
+                    .fixedSize()
+            }
+            .buttonStyle(TactileActionButtonStyle())
+            .focusable(false)
+            .focusEffectDisabled()
+            .disabled(!canSend)
+            .opacity(canSend ? 1.0 : 0.45)
+
+            Button {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
+                    isEditingSoftSteering = false
+                    softSteeringText = ""
+                }
+            } label: {
+                Text(collapseLabel)
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(PulsePalette.secondaryText)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
+                    .fixedSize()
+            }
+            .buttonStyle(TactileActionButtonStyle())
+            .focusable(false)
+            .focusEffectDisabled()
+        }
+    }
+
+    @ViewBuilder
+    private func hardBrakeConfirmationRow(
+        workspaceCwd: String,
+        resolvedSessionId: String?,
+        isBusy: Bool
+    ) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(PulsePalette.coral)
+
+            Text("确认排队急停？下次工具调用立即阻断并要求模型汇报现状")
+                .font(NotchTypography.rowSecondary)
+                .foregroundStyle(PulsePalette.bodyText)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button {
+                guard !workspaceCwd.isEmpty, !isBusy else { return }
+                store.enqueueHeadlessSteering(
+                    cwd: workspaceCwd,
+                    sessionId: resolvedSessionId,
+                    mode: .hardBrake,
+                    message: "请立即停止当前方向的改动，切勿提交或推送，先汇报现状"
+                )
+                isConfirmingHardBrake = false
+            } label: {
+                Text("确认急停")
+                    .font(NotchTypography.microBadge)
+                    .foregroundStyle(PulsePalette.coral)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(PulsePalette.coral.opacity(0.16))
+                    )
+                    .fixedSize()
+            }
+            .buttonStyle(TactileActionButtonStyle())
+            .focusable(false)
+            .focusEffectDisabled()
+            .disabled(workspaceCwd.isEmpty || isBusy)
+
+            Button {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
+                    isConfirmingHardBrake = false
+                }
+            } label: {
+                Text("取消")
+                    .font(NotchTypography.microBadgeMedium)
+                    .foregroundStyle(PulsePalette.secondaryText)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 3)
+                    .fixedSize()
+            }
+            .buttonStyle(TactileActionButtonStyle())
+            .focusable(false)
+            .focusEffectDisabled()
+        }
+    }
+
+    /// 已结束无头 Multica 波次的轻量状态行胶囊触发器（默认折叠态 0 额外垂直高度）。
+    @ViewBuilder
+    private var settledMulticaReworkInlineTrigger: some View {
+        if Self.shouldShowSettledMulticaReworkTrigger(for: wave),
            let issue = wave.multicaIssue {
             let trimmedIssueId = issue.issueId.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedIssueId.isEmpty {
-                let workspaceCwd = (owningWorkspace?.cwd ?? store.selectedWorkspace?.cwd ?? "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                let resolvedCwd = workspaceCwd.isEmpty ? nil : workspaceCwd
-                let busyKey = resolvedCwd ?? trimmedIssueId
-                let isBusy = store.headlessControlBusyCwds.contains(busyKey)
+            let workspaceCwd = steeringWorkspaceCwd
+            let resolvedCwd = workspaceCwd.isEmpty ? nil : workspaceCwd
+            let busyKey = resolvedCwd ?? trimmedIssueId
+            let isBusy = store.headlessControlBusyCwds.contains(busyKey)
+            let tint = isEditingFollowUpComment ? PulsePalette.amber : PulsePalette.sky
 
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(alignment: .center, spacing: 6) {
-                        Image(systemName: "bubble.left.and.text.bubble.right")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(PulsePalette.sky.opacity(0.88))
-
-                        Text("无窗任务已停机 · 写歪可直接回写平台唤醒返工")
-                            .font(NotchTypography.rowSecondary)
-                            .foregroundStyle(PulsePalette.secondaryText)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-
-                        Button {
-                            withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.9)) {
-                                isEditingFollowUpComment.toggle()
-                            }
-                        } label: {
-                            HStack(spacing: 3) {
-                                if isBusy {
-                                    ProgressView()
-                                        .controlSize(.mini)
-                                        .scaleEffect(0.6)
-                                        .frame(width: 8, height: 8)
-                                } else {
-                                    Image(systemName: "arrow.uturn.forward")
-                                        .font(.system(size: 8, weight: .semibold))
-                                }
-                                Text("评论重跑")
-                                    .font(NotchTypography.microBadge)
-                                    .lineLimit(1)
-                            }
-                            .foregroundStyle(PulsePalette.sky)
-                            .padding(.horizontal, 6.5)
-                            .padding(.vertical, 2.5)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(PulsePalette.sky.opacity(0.12))
-                            )
-                            .overlay(
-                                Capsule(style: .continuous)
-                                    .stroke(PulsePalette.sky.opacity(0.26), lineWidth: 1)
-                            )
-                            .contentShape(Capsule(style: .continuous))
-                            .fixedSize()
-                        }
-                        .buttonStyle(TactileActionButtonStyle())
-                        .focusable(false)
-                        .focusEffectDisabled()
-                        .disabled(isBusy)
-                        .opacity(isBusy ? 0.5 : 1.0)
-                        .help("将纠偏说明回写为 Issue 评论并触发无窗编排器重跑")
+            Button {
+                withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.9)) {
+                    isEditingFollowUpComment.toggle()
+                }
+                if isEditingFollowUpComment {
+                    focusedInlineField = .followUpComment
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    if isBusy {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.6)
+                            .frame(width: 8, height: 8)
+                    } else {
+                        Image(systemName: "arrow.uturn.forward")
+                            .font(.system(size: 8, weight: .semibold))
                     }
+                    Text("追评重跑")
+                        .font(NotchTypography.microBadge)
+                        .lineLimit(1)
+                }
+                .foregroundStyle(tint)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(tint.opacity(0.12))
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .stroke(tint.opacity(0.26), lineWidth: 1)
+                )
+                .contentShape(Capsule(style: .continuous))
+                .fixedSize()
+            }
+            .buttonStyle(TactileActionButtonStyle())
+            .focusable(false)
+            .focusEffectDisabled()
+            .disabled(isBusy)
+            .opacity(isBusy ? 0.5 : 1.0)
+            .help("将纠偏说明回写为 Issue 评论并触发无窗编排器重跑")
+        }
+    }
 
-                    if isEditingFollowUpComment {
-                        let trimmedComment = followUpCommentText.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let canPost = !trimmedComment.isEmpty && !isBusy
+    private func openFollowUpComment(prefill: String? = nil) {
+        withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.9)) {
+            if let prefill {
+                let trimmed = prefill.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    followUpCommentText = trimmed
+                }
+            }
+            isEditingFollowUpComment = true
+        }
+        focusedInlineField = .followUpComment
+    }
 
-                        HStack(spacing: 5) {
-                            TextField("输入纠偏说明，将回写 Issue 评论触发重跑", text: $followUpCommentText)
-                                .textFieldStyle(.plain)
-                                .font(.system(size: 10))
-                                .foregroundStyle(PulsePalette.primaryText)
-                                .focused($focusedInlineField, equals: .followUpComment)
-                                .onSubmit {
-                                    guard canPost else { return }
-                                    store.postOrchestratorComment(
-                                        provider: "multica",
-                                        issueId: trimmedIssueId,
-                                        cwd: resolvedCwd,
-                                        content: trimmedComment
-                                    )
-                                    followUpCommentText = ""
-                                    isEditingFollowUpComment = false
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4.5)
-                                .frame(maxWidth: .infinity)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .fill(Color.black.opacity(0.32))
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .stroke(PulsePalette.sky.opacity(0.28), lineWidth: 1)
-                                )
+    @ViewBuilder
+    private var headlessRunningControlStrip: some View {
+        if wave.isRunning {
+            let workspaceCwd = steeringWorkspaceCwd
+            let resolvedSessionId = steeringSessionId
+            let isBusy = !workspaceCwd.isEmpty && store.isSteeringBusy(cwd: workspaceCwd, sessionId: resolvedSessionId)
 
-                            Button {
-                                guard canPost else { return }
-                                store.postOrchestratorComment(
-                                    provider: "multica",
-                                    issueId: trimmedIssueId,
-                                    cwd: resolvedCwd,
-                                    content: trimmedComment
-                                )
-                                followUpCommentText = ""
-                                isEditingFollowUpComment = false
-                            } label: {
-                                Text("发送评论")
-                                    .font(.system(size: 9, weight: .semibold))
-                                    .foregroundStyle(PulsePalette.sky)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                            .fill(PulsePalette.sky.opacity(0.15))
-                                    )
-                                    .fixedSize()
-                            }
-                            .buttonStyle(TactileActionButtonStyle())
-                            .focusable(false)
-                            .focusEffectDisabled()
-                            .disabled(!canPost)
-                            .opacity(canPost ? 1.0 : 0.45)
-
-                            Button {
-                                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
-                                    isEditingFollowUpComment = false
-                                    followUpCommentText = ""
-                                }
-                            } label: {
-                                Text("取消")
-                                    .font(.system(size: 9, weight: .medium))
-                                    .foregroundStyle(PulsePalette.secondaryText)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 4)
-                                    .fixedSize()
-                            }
-                            .buttonStyle(TactileActionButtonStyle())
-                            .focusable(false)
-                            .focusEffectDisabled()
-                        }
+            if let pending = wave.pendingHeadlessSteering {
+                pendingSteeringStrip(
+                    pending: pending,
+                    workspaceCwd: workspaceCwd,
+                    resolvedSessionId: resolvedSessionId,
+                    isBusy: isBusy
+                )
+            } else if (isEditingSoftSteering && wave.canSoftInjectSteering)
+                        || (isConfirmingHardBrake && wave.canHardBrakeSteering) {
+                VStack(alignment: .leading, spacing: 6) {
+                    if isEditingSoftSteering && wave.canSoftInjectSteering {
+                        softSteeringInputRow(
+                            placeholder: "给运行中的 Agent 补一句微调，下次工具调用生效...",
+                            collapseLabel: "收起",
+                            workspaceCwd: workspaceCwd,
+                            resolvedSessionId: resolvedSessionId,
+                            isBusy: isBusy
+                        )
+                    }
+                    if isConfirmingHardBrake && wave.canHardBrakeSteering {
+                        hardBrakeConfirmationRow(
+                            workspaceCwd: workspaceCwd,
+                            resolvedSessionId: resolvedSessionId,
+                            isBusy: isBusy
+                        )
                     }
                 }
                 .padding(.horizontal, 10)
@@ -2359,9 +3047,116 @@ struct WaveCard: View {
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(PulsePalette.sky.opacity(0.18), lineWidth: 1)
+                        .stroke((isConfirmingHardBrake ? PulsePalette.coral : PulsePalette.sky).opacity(0.22), lineWidth: 1)
                 )
             }
+        }
+    }
+
+    @ViewBuilder
+    private var headlessSettledCommentStrip: some View {
+        if Self.shouldShowSettledMulticaReworkTrigger(for: wave),
+           isEditingFollowUpComment,
+           let issue = wave.multicaIssue {
+            let trimmedIssueId = issue.issueId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let workspaceCwd = steeringWorkspaceCwd
+            let resolvedCwd = workspaceCwd.isEmpty ? nil : workspaceCwd
+            let busyKey = resolvedCwd ?? trimmedIssueId
+            let isBusy = store.headlessControlBusyCwds.contains(busyKey)
+            let trimmedComment = followUpCommentText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let canPost = !trimmedComment.isEmpty && !isBusy
+
+            HStack(spacing: 5) {
+                TextField("输入纠偏说明，将回写 Issue 评论触发重跑", text: $followUpCommentText)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 10))
+                    .foregroundStyle(PulsePalette.primaryText)
+                    .focused($focusedInlineField, equals: .followUpComment)
+                    .onSubmit {
+                        guard canPost else { return }
+                        store.postOrchestratorComment(
+                            provider: "multica",
+                            issueId: trimmedIssueId,
+                            cwd: resolvedCwd,
+                            content: trimmedComment
+                        )
+                        followUpCommentText = ""
+                        isEditingFollowUpComment = false
+                    }
+                    .onExitCommand {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
+                            isEditingFollowUpComment = false
+                            followUpCommentText = ""
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4.5)
+                    .frame(maxWidth: .infinity)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.black.opacity(0.32))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .stroke(PulsePalette.sky.opacity(0.28), lineWidth: 1)
+                    )
+
+                Button {
+                    guard canPost else { return }
+                    store.postOrchestratorComment(
+                        provider: "multica",
+                        issueId: trimmedIssueId,
+                        cwd: resolvedCwd,
+                        content: trimmedComment
+                    )
+                    followUpCommentText = ""
+                    isEditingFollowUpComment = false
+                } label: {
+                    Text("发送评论")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(PulsePalette.sky)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(PulsePalette.sky.opacity(0.15))
+                        )
+                        .fixedSize()
+                }
+                .buttonStyle(TactileActionButtonStyle())
+                .focusable(false)
+                .focusEffectDisabled()
+                .disabled(!canPost)
+                .opacity(canPost ? 1.0 : 0.45)
+
+                Button {
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
+                        isEditingFollowUpComment = false
+                        followUpCommentText = ""
+                    }
+                } label: {
+                    Text("取消")
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(PulsePalette.secondaryText)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
+                        .fixedSize()
+                }
+                .buttonStyle(TactileActionButtonStyle())
+                .focusable(false)
+                .focusEffectDisabled()
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.white.opacity(0.035))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(PulsePalette.sky.opacity(0.22), lineWidth: 1)
+            )
         }
     }
 
@@ -2430,13 +3225,19 @@ struct WaveCard: View {
            wave.deliveryReceipt == nil,
            !(wave.stopAttribution?.isLlmFault == true),
            let reason = alertReason {
+            let useMulticaRework = Self.shouldShowSettledMulticaReworkTrigger(for: wave)
             CompactAlertStrip(
                 reason: reason,
                 isCritical: alertIsCritical,
-                steeringPrompt: steeringPromptText,
+                steeringPrompt: useMulticaRework ? nil : steeringPromptText,
                 onCopy: { prompt in
                     store.copyToClipboard(prompt, toast: "纠偏指令已复制 ✓")
-                }
+                },
+                actionLabel: useMulticaRework ? "一键打回重跑" : nil,
+                actionIcon: useMulticaRework ? "arrow.uturn.forward" : "arrow.up.forward.app",
+                onAction: useMulticaRework
+                    ? { openFollowUpComment(prefill: steeringPromptText ?? reason) }
+                    : nil
             )
         }
     }

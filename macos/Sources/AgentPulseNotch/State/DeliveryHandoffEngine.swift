@@ -1196,6 +1196,55 @@ public enum CrossAgentHandoffBuilder {
         return intro.joined(separator: "\n") + "\n\n" + body
     }
 
+    public static func buildWorktreeIsolationHandoff(
+        projectName: String,
+        sourceCwd: String,
+        worktreePath: String,
+        branch: String,
+        goal: String?,
+        conflictingFiles: [String]
+    ) -> String {
+        let trimmedProject = nonEmptyTrimmed(projectName)
+            ?? nonEmptyTrimmed(sourceCwd.split(separator: "/").last.map(String.init))
+            ?? "当前项目"
+        let trimmedSourceCwd = sourceCwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedWorktreePath = worktreePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBranch = branch.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var lines: [String] = [
+            "# Worktree 隔离工作区交接包 · \(trimmedProject)",
+            "",
+            "- **新隔离 Worktree 路径**：`\(trimmedWorktreePath)`",
+            "- **独立工作分支**：`\(trimmedBranch)`",
+            "- **原主仓路径（只读参考）**：`\(trimmedSourceCwd)`",
+        ]
+
+        if let trimmedGoal = nonEmptyTrimmed(goal) {
+            lines.append("- **当前任务目标**：\(singleLine(trimmedGoal))")
+        }
+
+        let cleanedFiles = conflictingFiles
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if !cleanedFiles.isEmpty {
+            lines.append("- **涉及冲突文件（请在新 Worktree 内独立修改）**：")
+            for file in cleanedFiles.prefix(maxListedFiles) {
+                lines.append("  - `\(file)`")
+            }
+            if cleanedFiles.count > maxListedFiles {
+                lines.append("  - … 其余 \(cleanedFiles.count - maxListedFiles) 个文件未展开")
+            }
+        }
+
+        lines.append("")
+        lines.append("## 执行硬约束")
+        lines.append("- **严禁修改原主仓路径（`\(trimmedSourceCwd)`），所有文件改动与命令执行必须在上述新 Worktree 路径内进行**（工作目录：`\(trimmedWorktreePath)`，分支：`\(trimmedBranch)`）。")
+        lines.append("- 请先切换到新 Worktree 目录并确认当前分支为 `\(trimmedBranch)`，再读取/编辑代码与运行校验。")
+        lines.append("- 完成后无需手动 merge 回主仓，可在 Vigil 任务卡内一键拍安全快照并合回主分支。")
+
+        return lines.joined(separator: "\n")
+    }
+
     private static func buildBody(
         wave: WorkWave,
         workspaceName: String?,

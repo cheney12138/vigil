@@ -20,6 +20,58 @@ export interface PendingHeadlessSteeringSummary {
   readonly mode: HeadlessSteeringMode;
   readonly message: string;
   readonly createdAt: number;
+  readonly sessionId?: string;
+}
+
+export interface WaveSteeringCapabilities {
+  readonly canSoftInject: boolean;
+  readonly canHardBrake: boolean;
+  readonly note?: string;
+}
+
+const FULL_STEERING_AGENTS: ReadonlySet<string> = new Set([
+  'claude',
+  'claude-code',
+  'workbuddy',
+  'dsh',
+  'codex',
+  'pi',
+  'pi-agent',
+]);
+
+const HARD_BRAKE_ONLY_AGENTS: ReadonlySet<string> = new Set([
+  'antigravity',
+  'agy',
+  'copilot',
+  'copilot-cli',
+]);
+
+const HARD_BRAKE_ONLY_NOTE = '当前客户端不支持静默软注入，仅支持工具调用急停';
+
+/**
+ * 解析指定 Agent 类型在运行波次上的实时纠偏与急停能力矩阵。
+ */
+export function resolveWaveSteeringCapabilities(
+  agentType: string | undefined,
+): WaveSteeringCapabilities {
+  if (typeof agentType !== 'string') {
+    return { canSoftInject: false, canHardBrake: false };
+  }
+  const normalized = agentType.trim().toLowerCase();
+  if (normalized.length === 0) {
+    return { canSoftInject: false, canHardBrake: false };
+  }
+  if (FULL_STEERING_AGENTS.has(normalized)) {
+    return { canSoftInject: true, canHardBrake: true };
+  }
+  if (HARD_BRAKE_ONLY_AGENTS.has(normalized)) {
+    return {
+      canSoftInject: false,
+      canHardBrake: true,
+      note: HARD_BRAKE_ONLY_NOTE,
+    };
+  }
+  return { canSoftInject: false, canHardBrake: false };
 }
 
 export interface HeadlessGitGuardMatch {

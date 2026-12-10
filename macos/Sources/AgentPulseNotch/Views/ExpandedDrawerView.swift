@@ -117,7 +117,9 @@ struct ExpandedDrawerView: View {
                         InteractionPromptCard(store: store, requests: store.pendingInteractions)
                     }
 
-                    if let workspace = store.selectedWorkspace {
+                    if store.focusMineOnly && store.displayWorkspaces.isEmpty && !store.workspaces.isEmpty {
+                        emptyFilteredWorkspacesCard
+                    } else if let workspace = store.selectedWorkspace {
                         // 干预告警不再独立成卡：它内嵌在焦点任务卡里（见 WaveCard.alertStrip）。
                         wavesSection(for: workspace)
                     } else if let session = store.selectedSession {
@@ -317,13 +319,23 @@ struct ExpandedDrawerView: View {
 
         return VStack(alignment: .leading, spacing: 8) {
             if let req = workspace.multicaRequirement {
+                let effectiveOwnership = workspace.ownership ?? req.ownership
+                let effectiveOwnerName = Self.nonEmptyTrimmed(workspace.ownerName)
+                    ?? Self.nonEmptyTrimmed(req.ownerName)
                 MulticaRequirementStrip(
                     req: req,
                     waves: workspace.waves,
-                    selectedIssueId: $selectedMulticaIssueId
-                ) { urlString in
-                    store.openExternalURL(urlString)
-                }
+                    selectedIssueId: $selectedMulticaIssueId,
+                    ownership: effectiveOwnership,
+                    ownerName: effectiveOwnerName,
+                    isClaimed: store.isWorkspaceClaimed(workspace),
+                    onToggleClaim: {
+                        store.toggleClaimWorkspace(workspace)
+                    },
+                    onOpenURL: { urlString in
+                        store.openExternalURL(urlString)
+                    }
+                )
             }
 
             if showWorkspaceConflictBanner {
@@ -339,7 +351,23 @@ struct ExpandedDrawerView: View {
                     },
                     onFocusSession: { sessionId in
                         focusConflictSession(sessionId, in: workspace)
-                    }
+                    },
+                    onIsolateWorktree: {
+                        let conflictFiles = workspaceConflicts.map(\.filePath)
+                        let slug = workspaceConflicts.first?.fileName
+                            .replacingOccurrences(of: ".", with: "-")
+                            ?? workspace.projectName
+                        store.createIsolatedWorktree(
+                            repoRoot: workspace.worktreeMeta?.mainRepoRoot ?? workspace.cwd,
+                            projectName: workspace.projectName,
+                            branchSlug: slug,
+                            goal: primaryWaves.first?.userPrompt,
+                            conflictingFiles: conflictFiles
+                        )
+                    },
+                    isIsolatingWorktree: store.worktreeBusyPaths.contains(
+                        workspace.worktreeMeta?.mainRepoRoot ?? workspace.cwd
+                    )
                 )
             }
 
@@ -350,6 +378,17 @@ struct ExpandedDrawerView: View {
                     emptyWavesHint
                 }
             } else {
+                let bannerIdentifier: String? = workspace.multicaRequirement.flatMap { req in
+                    Self.nonEmptyTrimmed(activeIssueNode?.identifier)
+                        ?? Self.nonEmptyTrimmed(req.rootIdentifier)
+                        ?? Self.nonEmptyTrimmed(req.identifier)
+                }
+                let bannerTitle: String? = workspace.multicaRequirement.flatMap { req in
+                    Self.nonEmptyTrimmed(activeIssueNode?.title)
+                        ?? Self.nonEmptyTrimmed(req.rootTitle)
+                        ?? Self.nonEmptyTrimmed(req.title)
+                }
+
                 ForEach(Array(primaryWaves.enumerated()), id: \.element.id) { item in
                     WaveCard(
                         store: store,
@@ -360,11 +399,19 @@ struct ExpandedDrawerView: View {
                         workspaceFileConflicts: workspace.isBusy ? workspaceConflicts : nil,
                         workspaceConflictPrompt: workspace.isBusy ? workspace.activeConflictPrompt : nil,
                         suppressFileConflictGuardrail: showWorkspaceConflictBanner,
-                        allowsOnboardingBubble: item.offset == 0
+                        allowsOnboardingBubble: item.offset == 0,
+                        multicaBannerIdentifier: bannerIdentifier,
+                        multicaBannerTitle: bannerTitle
                     )
                 }
             }
         }
+    }
+
+    private static func nonEmptyTrimmed(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     private func openConflictFile(_ filePath: String, in workspace: WorkspaceSummary) {
@@ -572,6 +619,50 @@ struct ExpandedDrawerView: View {
         } else {
             disconnectedCard
         }
+    }
+
+    private var emptyFilteredWorkspacesCard: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "person.crop.circle.badge.checkmark")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(PulsePalette.sky.opacity(0.85))
+                Text("当前没有归属你的任务（已隐藏 \(store.hiddenUnfocusedWorkspaceCount) 个其他任务）")
+                    .font(NotchTypography.rowSecondary)
+                    .foregroundStyle(PulsePalette.secondaryText)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 6)
+
+            Button {
+                store.toggleFocusMineOnly()
+            } label: {
+                Text("查看全部任务")
+                    .font(NotchTypography.rowSecondaryStrong)
+                    .foregroundStyle(PulsePalette.sky)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(PulsePalette.sky.opacity(0.14))
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .stroke(PulsePalette.sky.opacity(0.30), lineWidth: 0.75)
+                    )
+                    .contentShape(Capsule(style: .continuous))
+                    .fixedSize()
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .focusEffectDisabled()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(drawerCardBackground(radius: 10))
     }
 
     private var connectedEmptyCard: some View {
@@ -837,6 +928,10 @@ private struct MulticaRequirementStrip: View {
     let req: MulticaIssueContext
     let waves: [WorkWave]
     @Binding var selectedIssueId: String?
+    let ownership: MulticaOwnership?
+    let ownerName: String?
+    let isClaimed: Bool
+    let onToggleClaim: () -> Void
     let onOpenURL: (String) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -939,7 +1034,50 @@ private struct MulticaRequirementStrip: View {
                         .fixedSize()
                 }
 
-                if let targetURL {
+                if ownership != .mine {
+                    if let ownerName, !ownerName.isEmpty {
+                        Text("Owner · \(ownerName)")
+                            .font(NotchTypography.microBadgeMedium)
+                            .foregroundStyle(PulsePalette.metaText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: 96, alignment: .trailing)
+                            .help("负责人：\(ownerName)")
+                    }
+
+                    Button {
+                        onToggleClaim()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: isClaimed ? "pin.fill" : "pin")
+                                .font(.system(size: 8, weight: .semibold))
+                            Text(isClaimed ? "已认领" : "认领")
+                                .font(isClaimed ? NotchTypography.microBadge : NotchTypography.microBadgeMedium)
+                        }
+                        .foregroundStyle(isClaimed ? PulsePalette.sky : PulsePalette.secondaryText)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2.5)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(isClaimed ? PulsePalette.sky.opacity(0.15) : Color.white.opacity(0.05))
+                        )
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .stroke(
+                                    isClaimed ? PulsePalette.sky.opacity(0.34) : Color.white.opacity(0.14),
+                                    lineWidth: 0.75
+                                )
+                        )
+                        .contentShape(Capsule(style: .continuous))
+                        .fixedSize()
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .focusEffectDisabled()
+                    .help(isClaimed ? "点击取消认领" : "认领后在「只看我的」中会持续显示")
+                }
+
+                if displayIdentifier == nil, let targetURL {
                     Button {
                         onOpenURL(targetURL)
                     } label: {

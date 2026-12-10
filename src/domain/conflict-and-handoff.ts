@@ -3,6 +3,7 @@ import type {
   FileChangeSummary,
   FileConflictDetail,
   GuardrailAlert,
+  SiblingWorktreeOverlap,
   WorkWave,
 } from './types.js';
 
@@ -13,6 +14,7 @@ import type {
 // ============================================================================
 
 const MAX_CONFLICT_FILES = 8;
+const MAX_SIBLING_WORKTREE_OVERLAPS = 6;
 const MAX_HANDOFF_TITLE_CHARS = 60;
 const MAX_HANDOFF_FILES = 10;
 const MAX_HANDOFF_SYMBOLS_PER_FILE = 4;
@@ -233,6 +235,159 @@ export function detectFileConflicts(
   });
 
   return conflicts.slice(0, MAX_CONFLICT_FILES);
+}
+
+export interface WorktreeOverlapWorkspaceInput {
+  readonly workspaceId: string;
+  readonly workspaceName: string;
+  readonly cwd: string;
+  readonly mainRepoRoot: string;
+  readonly branch?: string;
+  readonly mutatedFiles: readonly string[];
+}
+
+function normalizeDirPath(raw: string): string {
+  return raw.trim().replace(/\\/gu, '/').replace(/\/+/gu, '/').replace(/\/+$/u, '');
+}
+
+function normalizeWorktreeOverlapFile(
+  rawPath: string,
+  workspaceCwd: string,
+): NormalizedFileRef | undefined {
+  const direct = normalizeParticipantFile(rawPath, workspaceCwd);
+  if (direct !== undefined && !direct.filePath.startsWith('/')) {
+    return direct;
+  }
+  const normCwd = normalizeDirPath(workspaceCwd);
+  const aliasCwd = normCwd.startsWith('/private/var/')
+    ? normCwd.slice('/private'.length)
+    : normCwd.startsWith('/var/')
+      ? `/private${normCwd}`
+      : undefined;
+  if (aliasCwd !== undefined) {
+    return normalizeParticipantFile(rawPath, aliasCwd);
+  }
+  return direct;
+}
+
+/**
+ * Detects soft cross-worktree file edit overlaps among sibling workspaces sharing
+ * the same `mainRepoRoot` across distinct physical working trees (`cwd`).
+ *
+ * Returns gentle awareness hints only; never triggers red `fileConflicts`.
+ */
+export function detectSiblingWorktreeOverlaps(
+  workspaces: readonly WorktreeOverlapWorkspaceInput[],
+): Map<string, readonly SiblingWorktreeOverlap[]> {
+  const result = new Map<string, readonly SiblingWorktreeOverlap[]>();
+  if (workspaces.length < 2) {
+    return result;
+  }
+
+  interface PreparedWorkspace {
+    readonly workspaceId: string;
+    readonly workspaceName: string;
+    readonly normCwd: string;
+    readonly branch?: string;
+    readonly filesByPath: Map<string, NormalizedFileRef>;
+  }
+
+  const byRepoRoot = new Map<string, PreparedWorkspace[]>();
+  const seenWorkspaceIds = new Set<string>();
+
+  for (const workspace of workspaces) {
+    const workspaceId = workspace.workspaceId.trim();
+    const normCwd = normalizeDirPath(workspace.cwd);
+    const normRepoRoot = normalizeDirPath(workspace.mainRepoRoot);
+    if (
+      workspaceId.length === 0 ||
+      normCwd.length === 0 ||
+      normRepoRoot.length === 0 ||
+      seenWorkspaceIds.has(workspaceId)
+    ) {
+      continue;
+    }
+    seenWorkspaceIds.add(workspaceId);
+
+    const filesByPath = new Map<string, NormalizedFileRef>();
+    for (const rawFile of workspace.mutatedFiles) {
+      const normalized = normalizeWorktreeOverlapFile(rawFile, workspace.cwd);
+      if (normalized !== undefined && !filesByPath.has(normalized.filePath)) {
+        filesByPath.set(normalized.filePath, normalized);
+      }
+    }
+
+    const branch = workspace.branch?.trim();
+    const prepared: PreparedWorkspace = {
+      workspaceId,
+      workspaceName: collapseWhitespace(workspace.workspaceName) || workspaceId,
+      normCwd,
+      ...(branch !== undefined && branch.length > 0 ? { branch } : {}),
+      filesByPath,
+    };
+
+    const group = byRepoRoot.get(normRepoRoot);
+    if (group === undefined) {
+      byRepoRoot.set(normRepoRoot, [prepared]);
+    } else {
+      group.push(prepared);
+    }
+  }
+
+  for (const group of byRepoRoot.values()) {
+    const distinctCwds = new Set(group.map((entry) => entry.normCwd));
+    if (distinctCwds.size < 2) {
+      continue;
+    }
+
+    for (const current of group) {
+      if (current.filesByPath.size === 0) {
+        continue;
+      }
+      const overlaps: SiblingWorktreeOverlap[] = [];
+      const seenKeys = new Set<string>();
+
+      for (const sibling of group) {
+        if (sibling.workspaceId === current.workspaceId || sibling.normCwd === current.normCwd) {
+          continue;
+        }
+        for (const [filePath, ref] of current.filesByPath) {
+          if (!sibling.filesByPath.has(filePath)) {
+            continue;
+          }
+          const dedupeKey = `${filePath}\0${sibling.workspaceId}`;
+          if (seenKeys.has(dedupeKey)) {
+            continue;
+          }
+          seenKeys.add(dedupeKey);
+          overlaps.push({
+            filePath: ref.filePath,
+            fileName: ref.fileName,
+            siblingWorkspaceId: sibling.workspaceId,
+            siblingWorkspaceName: sibling.workspaceName,
+            ...(sibling.branch === undefined ? {} : { siblingBranch: sibling.branch }),
+          });
+        }
+      }
+
+      if (overlaps.length > 0) {
+        overlaps.sort((left, right) => {
+          const nameCmp = left.fileName.localeCompare(right.fileName);
+          if (nameCmp !== 0) {
+            return nameCmp;
+          }
+          const pathCmp = left.filePath.localeCompare(right.filePath);
+          if (pathCmp !== 0) {
+            return pathCmp;
+          }
+          return left.siblingWorkspaceId.localeCompare(right.siblingWorkspaceId);
+        });
+        result.set(current.workspaceId, overlaps.slice(0, MAX_SIBLING_WORKTREE_OVERLAPS));
+      }
+    }
+  }
+
+  return result;
 }
 
 /**
