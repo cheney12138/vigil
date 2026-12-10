@@ -464,7 +464,36 @@ final class SoundAndShortcutTests: XCTestCase {
             "lastActivityAt": 1759260070000,
             "headline": "m1",
             "ownership": "mine",
-            "waves": []
+            "waves": [
+              {
+                "id": "w-m1",
+                "mode": "single_turn",
+                "title": "m1",
+                "summary": "running",
+                "agentTypes": ["codex"],
+                "startedAt": 1759260060000,
+                "isRunning": true,
+                "runningWorkerCount": 1,
+                "totalWorkerCount": 1,
+                "health": "healthy",
+                "evidenceLevel": "runtime_probed",
+                "actionCount": 1,
+                "mutationCount": 0,
+                "verifyPassCount": 0,
+                "verifyFailCount": 0,
+                "touchedFiles": [],
+                "inspectedFiles": [],
+                "primarySessionId": "s-m1",
+                "dominantPhase": "exploring",
+                "microSteps": [],
+                "workers": [],
+                "executionSurface": "headless_orchestrated",
+                "multicaIssue": {
+                  "issueId": "issue-1",
+                  "ownership": "mine"
+                }
+              }
+            ]
           }
         ]
         """

@@ -1306,6 +1306,7 @@ public enum LocalApprovalBriefAnalyzer {
             if let url = extractUrlTarget(args) {
                 targets.append(url)
             }
+            let outboundHost = extractUrlHost(args)
             if hasOutboundNetworkFlag(argTexts) {
                 let netRev = maxReversibility(rev, (.irreversibleExternal, "向外部服务发送修改请求"))
                 return SegmentEval(
@@ -1314,7 +1315,7 @@ public enum LocalApprovalBriefAnalyzer {
                     factors: ["外发数据"] + factors,
                     targets: targets,
                     highlight: exactHighlight(rawSegment),
-                    headlineHint: "向外部网络发送数据",
+                    headlineHint: outboundHost.map { "向 \($0) 发送数据" } ?? "向外部网络发送数据",
                     isTestSuite: false,
                     isBuildCheck: false,
                     isGitRead: false,
@@ -2871,6 +2872,33 @@ public enum LocalApprovalBriefAnalyzer {
                     return "\(host)\(path.prefix(24))"
                 }
                 return formatDisplayTarget(t)
+            }
+        }
+        return nil
+    }
+
+    private static func extractUrlHost(_ args: [RawToken]) -> String? {
+        for token in args {
+            var t = token.text.trimmingCharacters(in: CharacterSet(charactersIn: "'\""))
+            if let eqRange = t.range(of: #"^--?url="#, options: .regularExpression) {
+                t = String(t[eqRange.upperBound...]).trimmingCharacters(in: CharacterSet(charactersIn: "'\""))
+            }
+            guard t.hasPrefix("http://") || t.hasPrefix("https://") else { continue }
+            if let url = URL(string: t), let host = url.host, !host.isEmpty, !host.contains("$") {
+                if let port = url.port {
+                    return "\(host):\(port)"
+                }
+                return host
+            }
+            let withoutScheme = t.replacingOccurrences(
+                of: #"^https?://"#,
+                with: "",
+                options: .regularExpression
+            )
+            if let hostPart = withoutScheme.split(separator: "/").first.map(String.init),
+               !hostPart.isEmpty,
+               !hostPart.contains("$") {
+                return hostPart
             }
         }
         return nil

@@ -317,7 +317,7 @@ enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
         case .assets: return "规范与规则沉淀"
         case .automation: return "运行与守护"
         case .dataSources: return "AI 工具与模型"
-        case .costAudit: return "用量与费用"
+        case .costAudit: return "省时防浪费"
         case .about: return "已装文件与卸载"
         }
     }
@@ -329,7 +329,7 @@ enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
         case .assets: return "sparkles.rectangle.stack"
         case .automation: return "bolt.shield"
         case .dataSources: return "cable.connector"
-        case .costAudit: return "flame"
+        case .costAudit: return "shield.checkered"
         case .about: return "info.circle"
         }
     }
@@ -4171,7 +4171,7 @@ private struct AboutSettingsTab: View {
 
             VigilSettingsRow(
                 title: "设置面板功能导览（10 步）",
-                description: "带聚光灯高亮逐页讲解 AI 工具接入、外部模型、安全拦截、用量与费用及系统权限。"
+                description: "带聚光灯高亮逐页讲解 AI 工具接入、外部模型、安全拦截、省时防浪费及系统权限。"
             ) {
                 VigilActionButton(
                     title: "开始聚光灯导览",

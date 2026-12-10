@@ -83,13 +83,13 @@ export interface HeadlessGitGuardMatch {
 const GIT_PUSH_MATCH: HeadlessGitGuardMatch = {
   kind: 'git_push',
   label: '无窗运行时推送远端',
-  reason: '无窗托管会话触发 git push，已转灵动岛人工确认（拒绝理由将直接回注模型纠偏）',
+  reason: '后台任务准备推送代码到远程，可先点「查看改动」确认；如有问题点「退回修改」，AI 会按意见继续改',
 };
 
 const GIT_COMMIT_MATCH: HeadlessGitGuardMatch = {
   kind: 'git_commit',
   label: '无窗运行时本地提交',
-  reason: '无窗托管会话触发 git commit，已转灵动岛人工确认（拒绝理由将直接回注模型纠偏）',
+  reason: '后台任务准备提交代码，可先点「查看改动」确认；如有问题点「退回修改」，AI 会按意见继续改',
 };
 
 const MAX_SHELL_UNWRAP_DEPTH = 3;

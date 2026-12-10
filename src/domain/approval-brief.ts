@@ -446,6 +446,7 @@ interface ParsedCommandResult {
   readonly testRunnerName?: string;
   readonly hasGitRead?: boolean;
   readonly headlineHint?: string;
+  readonly outboundHeadlineHint?: string;
   readonly allowPattern?: ApprovalAllowPattern;
 }
 
@@ -742,10 +743,211 @@ function extractNonFlagArgs(args: readonly RawToken[]): string[] {
   return out;
 }
 
+function inlineScriptExecutesStdin(inlineCode: string, isShell: boolean): boolean {
+  if (inlineCode.length === 0) return false;
+  if (
+    /\b(?:exec|eval)\s*\(/u.test(inlineCode) &&
+    /(?:stdin|\/dev\/stdin|readFileSync\s*\(\s*0|open\s*\(\s*0|input\s*\(|fileinput|ARGF)/iu.test(
+      inlineCode,
+    )
+  ) {
+    return true;
+  }
+  if (
+    isShell &&
+    ((/\b(?:eval|source)\b/u.test(inlineCode) &&
+      /(?:\/dev\/stdin|\$\(\s*cat\b|`\s*cat\b|\bstdin\b)/iu.test(inlineCode)) ||
+      /(?:^|[;&|\s])\.\s+\/dev\/stdin\b/u.test(inlineCode))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Pure helper: checks whether a downstream pipe segment belonging to `PIPE_EXEC_TARGETS`
+ * is actually executing stdin as a remote script (e.g. `sh`, `bash -s`, `python3`, `python3 -`),
+ * as opposed to running an inline filter (`python3 -c "json.load(sys.stdin)"`, `python3 -m json.tool`)
+ * or a local script file (`python3 scripts/process.py`) unless inline code explicitly `exec`/`eval`s stdin.
+ */
+function isPipeTargetExecutingStdinScript(
+  bin: string,
+  effectiveTokens: readonly RawToken[],
+): boolean {
+  if (!PIPE_EXEC_TARGETS.has(bin)) return false;
+  const { cleanTokens } = extractRedirections(effectiveTokens);
+  const args = cleanTokens.slice(1);
+  const isShell = SHELL_WRAPPER_BINS.has(bin);
+
+  let endOfOptions = false;
+  let forcedStdin = false;
+  for (let i = 0; i < args.length; i++) {
+    const t = args[i]!.text;
+    if (!endOfOptions && t === '--') {
+      endOfOptions = true;
+      continue;
+    }
+
+    if (!endOfOptions && isShell && (t.startsWith('-') || t.startsWith('+')) && t !== '-') {
+      if (t === '-c' || t === '--command') {
+        return inlineScriptExecutesStdin(args[i + 1]?.text ?? '', true);
+      }
+      if (t.startsWith('--command=')) {
+        return inlineScriptExecutesStdin(t.slice('--command='.length), true);
+      }
+      if ((t.startsWith('-o') || t.startsWith('+o') || t.startsWith('-O') || t.startsWith('+O')) && t.length > 2) {
+        continue;
+      }
+      if (t === '-o' || t === '+o' || t === '-O' || t === '+O') {
+        i++;
+        continue;
+      }
+      if (/^-[A-Za-z]+$/u.test(t)) {
+        if (t.includes('c')) {
+          return inlineScriptExecutesStdin(args[i + 1]?.text ?? '', true);
+        }
+        if (t.includes('s')) forcedStdin = true;
+      }
+      continue;
+    }
+
+    if (!endOfOptions && !isShell && t.startsWith('-') && t !== '-') {
+      if (bin === 'python' || bin === 'python3') {
+        if (t === '-m' || t === '--module') return false;
+        if (t === '-c') {
+          return inlineScriptExecutesStdin(args[i + 1]?.text ?? '', false);
+        }
+        if (t === '-W' || t === '-X' || t === '-Q' || t === '--check-hash-based-pycs') {
+          i++;
+          continue;
+        }
+        if (t.startsWith('-W') || t.startsWith('-X') || t.startsWith('-Q')) {
+          continue;
+        }
+        if (/^-[A-Za-z]*m/u.test(t)) return false;
+        if (/^-[A-Za-z]*c$/u.test(t)) {
+          return inlineScriptExecutesStdin(args[i + 1]?.text ?? '', false);
+        }
+        if (/^-[A-Za-z]*c.+/u.test(t)) {
+          return inlineScriptExecutesStdin(t.slice(t.indexOf('c') + 1), false);
+        }
+        continue;
+      }
+
+      if (bin === 'node') {
+        if (t === '-e' || t === '--eval' || t === '-p' || t === '--print') {
+          return inlineScriptExecutesStdin(args[i + 1]?.text ?? '', false);
+        }
+        if (t.startsWith('--eval=')) {
+          return inlineScriptExecutesStdin(t.slice('--eval='.length), false);
+        }
+        if (t.startsWith('--print=')) {
+          return inlineScriptExecutesStdin(t.slice('--print='.length), false);
+        }
+        if (
+          t === '-r' ||
+          t === '--require' ||
+          t === '--import' ||
+          t === '--loader' ||
+          t === '--conditions' ||
+          t === '-C' ||
+          t === '--env-file' ||
+          t === '--input-type' ||
+          t === '--title' ||
+          t === '--max-old-space-size'
+        ) {
+          i++;
+          continue;
+        }
+        if (/^-[A-Za-z]*[ep]$/u.test(t)) {
+          return inlineScriptExecutesStdin(args[i + 1]?.text ?? '', false);
+        }
+        continue;
+      }
+
+      // ruby / perl
+      if (t === '-m') return false;
+      if (t === '-e' || t === '-E' || t === '--eval') {
+        return inlineScriptExecutesStdin(args[i + 1]?.text ?? '', false);
+      }
+      if (t.startsWith('--eval=')) {
+        return inlineScriptExecutesStdin(t.slice('--eval='.length), false);
+      }
+      if (
+        t === '-I' ||
+        t === '-r' ||
+        t === '-C' ||
+        t === '-F' ||
+        t === '-K' ||
+        t === '-T' ||
+        t === '-W' ||
+        t === '-M' ||
+        t === '-i' ||
+        t === '-x'
+      ) {
+        i++;
+        continue;
+      }
+      if (
+        (t.startsWith('-I') ||
+          t.startsWith('-r') ||
+          t.startsWith('-C') ||
+          t.startsWith('-F') ||
+          t.startsWith('-K') ||
+          t.startsWith('-T') ||
+          t.startsWith('-W') ||
+          t.startsWith('-M') ||
+          t.startsWith('-i') ||
+          t.startsWith('-x')) &&
+        t.length > 2
+      ) {
+        continue;
+      }
+      if (/^-[A-Za-z]*[eE]$/u.test(t)) {
+        return inlineScriptExecutesStdin(args[i + 1]?.text ?? '', false);
+      }
+      continue;
+    }
+
+    if (forcedStdin) return true;
+    return t === '-';
+  }
+
+  return true;
+}
+
+function statementExecutesRemotePipeScript(
+  pipeSegments: readonly string[],
+  vars: Map<string, string>,
+): boolean {
+  if (pipeSegments.length < 2) return false;
+  let hasRemoteFetch = false;
+  let hasShellPipeTarget = false;
+  for (let i = 0; i < pipeSegments.length; i++) {
+    const segTokens = tokenizeSegment(pipeSegments[i]!);
+    const { tokens: stripped } = stripHarmlessPrefixes(segTokens, vars, false);
+    const { innerTokens } = unwrapPrivilegeTokens(stripped);
+    const { tokens: effective } = stripHarmlessPrefixes(innerTokens, vars, false);
+    if (effective.length === 0) continue;
+    const bin = cmdBasename(effective[0]!.text);
+    if (i < pipeSegments.length - 1 && (bin === 'curl' || bin === 'wget' || bin === 'mtcurl')) {
+      hasRemoteFetch = true;
+    }
+    if (i > 0 && isPipeTargetExecutingStdinScript(bin, effective)) {
+      hasShellPipeTarget = true;
+    }
+  }
+  return hasRemoteFetch && hasShellPipeTarget;
+}
+
 function extractUrlTarget(tokens: readonly RawToken[]): string | undefined {
   for (const tok of tokens) {
-    const m = /^https?:\/\/([^/\s'"]+)([^\s'"]*)?/i.exec(tok.text);
-    if (m) return m[1]!;
+    const cleaned = tok.text.trim().replace(/^['"]|['"]$/g, '');
+    const m = /^(?:--?url=)?https?:\/\/([^/\s'"]+)([^\s'"]*)?/i.exec(cleaned);
+    if (m) {
+      const host = m[1]!;
+      if (!host.includes('$')) return host;
+    }
   }
   return undefined;
 }
@@ -1517,8 +1719,8 @@ function evaluateSingleCommand(
     };
   }
 
-  // 4. `curl` / `wget`
-  if (bin === 'curl' || bin === 'wget') {
+  // 4. `curl` / `wget` / `mtcurl`
+  if (bin === 'curl' || bin === 'wget' || bin === 'mtcurl') {
     const urlTarget = extractUrlTarget(args);
     if (urlTarget) targets.push(urlTarget);
     const hasOutboundFlag = argTexts.some((a, idx) => {
@@ -1553,7 +1755,7 @@ function evaluateSingleCommand(
     if (hasOutboundFlag) {
       risk = maxRisk(risk, 'high');
       factors.push('外发数据');
-      headlineHint = '向外部网络发送数据';
+      headlineHint = urlTarget ? `向 ${urlTarget} 发送数据` : '向外部网络发送数据';
     } else {
       risk = maxRisk(risk, 'medium');
       factors.push('访问网络');
@@ -2292,6 +2494,7 @@ function analyzeShellCommandInternal(
   let testRunnerName: string | undefined;
   let hasGitRead = false;
   let headlineHint: string | undefined;
+  let outboundHeadlineHint: string | undefined;
   let forbiddenAllowSeen = false;
 
   const effectiveEvals: SegmentEval[] = [];
@@ -2313,6 +2516,9 @@ function analyzeShellCommandInternal(
           if (subParsed.headlineHint && !headlineHint) {
             headlineHint = subParsed.headlineHint;
           }
+          if (subParsed.outboundHeadlineHint && !outboundHeadlineHint) {
+            outboundHeadlineHint = subParsed.outboundHeadlineHint;
+          }
         } else if (subParsed.risk === 'medium') {
           mediumFactors.push(...subParsed.factors);
           mediumHighlights.push(...subParsed.highlights);
@@ -2327,35 +2533,14 @@ function analyzeShellCommandInternal(
     if (pipeSegments.length === 0) continue;
 
     // Check pipe-level remote script execution: curl/wget/mtcurl ... | [sudo] sh/bash/python...
-    if (pipeSegments.length >= 2) {
-      let hasRemoteFetch = false;
-      let hasShellPipeTarget = false;
-      for (let i = 0; i < pipeSegments.length; i++) {
-        const segTokens = tokenizeSegment(pipeSegments[i]!);
-        const { tokens: stripped } = stripHarmlessPrefixes(segTokens, vars, false);
-        const { innerTokens } = unwrapPrivilegeTokens(stripped);
-        const { tokens: effective } = stripHarmlessPrefixes(innerTokens, vars, false);
-        if (effective.length === 0) continue;
-        const bin = cmdBasename(effective[0]!.text);
-        if (
-          i < pipeSegments.length - 1 &&
-          (bin === 'curl' || bin === 'wget' || bin === 'mtcurl')
-        ) {
-          hasRemoteFetch = true;
-        }
-        if (i > 0 && PIPE_EXEC_TARGETS.has(bin)) {
-          hasShellPipeTarget = true;
-        }
-      }
-      if (hasRemoteFetch && hasShellPipeTarget) {
-        overallRisk = 'high';
-        highFactors.push('远程脚本执行');
-        highHighlights.push(truncateHighlight(stmt));
-        headlineHint = '下载并直接执行远程脚本';
-        forbiddenAllowSeen = true;
-        const url = extractUrlTarget(tokenizeSegment(pipeSegments[0]!));
-        if (url) targets.push(url);
-      }
+    if (statementExecutesRemotePipeScript(pipeSegments, vars)) {
+      overallRisk = 'high';
+      highFactors.push('远程脚本执行');
+      highHighlights.push(truncateHighlight(stmt));
+      headlineHint = '下载并直接执行远程脚本';
+      forbiddenAllowSeen = true;
+      const url = extractUrlTarget(tokenizeSegment(pipeSegments[0]!));
+      if (url) targets.push(url);
     }
 
     let nonSetupSegmentsInStmt = 0;
@@ -2400,6 +2585,14 @@ function analyzeShellCommandInternal(
       if (evalResult.isGitRead) hasGitRead = true;
       if (evalResult.risk === 'high' && evalResult.headlineHint && !headlineHint) {
         headlineHint = evalResult.headlineHint;
+      }
+      if (
+        evalResult.risk === 'high' &&
+        evalResult.factors.includes('外发数据') &&
+        evalResult.headlineHint?.includes('发送数据') &&
+        !outboundHeadlineHint
+      ) {
+        outboundHeadlineHint = evalResult.headlineHint;
       }
 
       overallRisk = maxRisk(overallRisk, evalResult.risk);
@@ -2450,7 +2643,7 @@ function analyzeShellCommandInternal(
       }
       if (riskHighlights.length >= 3) break;
     }
-    if (riskHighlights.length < 3) {
+    if (riskHighlights.length < 3 && overallRisk === 'medium') {
       for (const h of mediumHighlights) {
         if (
           h &&
@@ -2490,6 +2683,7 @@ function analyzeShellCommandInternal(
     testRunnerName,
     hasGitRead,
     headlineHint,
+    outboundHeadlineHint,
     allowPattern,
   };
 }
@@ -2503,7 +2697,12 @@ function buildShellHeadline(parsed: ParsedCommandResult): string {
     if (f.includes('不可逆删除')) return '递归删除工作区目录';
     if (f.includes('强制推送')) return '强制推送代码到远端仓库';
     if (f.includes('丢弃本地变更')) return '不可逆丢弃本地 Git 变更';
-    if (f.includes('外发数据')) return '向外部网络发送数据';
+    if (f.includes('外发数据')) {
+      return (
+        parsed.outboundHeadlineHint ??
+        (parsed.headlineHint?.includes('发送数据') ? parsed.headlineHint : '向外部网络发送数据')
+      );
+    }
     if (f.includes('敏感路径')) return '访问或修改敏感路径文件';
     if (f.includes('危险权限')) return '修改文件高危权限';
     if (f.includes('属主变更')) return '修改文件所有者';
@@ -4999,30 +5198,12 @@ function classifyShellReversibilityRaw(
     const pipeSegments = splitPipeSegments(stmt);
     if (pipeSegments.length === 0) continue;
 
-    if (pipeSegments.length >= 2) {
-      let hasRemoteFetch = false;
-      let hasShellPipeTarget = false;
-      for (let i = 0; i < pipeSegments.length; i++) {
-        const segTokens = tokenizeSegment(pipeSegments[i]!);
-        const { tokens: stripped } = stripHarmlessPrefixes(segTokens, vars, false);
-        const { innerTokens } = unwrapPrivilegeTokens(stripped);
-        const { tokens: effective } = stripHarmlessPrefixes(innerTokens, vars, false);
-        if (effective.length === 0) continue;
-        const bin = cmdBasename(effective[0]!.text);
-        if (i < pipeSegments.length - 1 && (bin === 'curl' || bin === 'wget' || bin === 'mtcurl')) {
-          hasRemoteFetch = true;
-        }
-        if (i > 0 && PIPE_EXEC_TARGETS.has(bin)) {
-          hasShellPipeTarget = true;
-        }
-      }
-      if (hasRemoteFetch && hasShellPipeTarget) {
-        worst = worseVerdict(worst, {
-          level: 'irreversible_external',
-          reason: '下载并直接执行远程脚本，不可撤回',
-          explicit: true,
-        });
-      }
+    if (statementExecutesRemotePipeScript(pipeSegments, vars)) {
+      worst = worseVerdict(worst, {
+        level: 'irreversible_external',
+        reason: '下载并直接执行远程脚本，不可撤回',
+        explicit: true,
+      });
     }
 
     for (const seg of pipeSegments) {

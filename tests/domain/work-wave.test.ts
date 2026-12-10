@@ -6000,4 +6000,119 @@ describe('buildWorkspaceSummaries · P0 止血回归（thinking 防孤儿覆盖 
     expect(noPromptWave.userPrompt).not.toBe('空闲');
     expect(noPromptWave.workers[0]?.promptSnippet).toBe('');
   });
+
+  it('跨目录在真实仓库运行的 Multica 子代理会话通过 prompt 路径引用自动归并回父任务 Workspace，且不误劫持无关老会话', () => {
+    const wsUuid = '019d57d5-a8b9-7e10-810e-a76f9eb2953c';
+    const taskShortId = 'a1b2c3d4';
+    const multicaParent = makeSession({
+      sessionId: 'sess-tra-1851',
+      agentType: 'pi',
+      cwd: `/Users/dev/multica_workspaces/${wsUuid}/${taskShortId}/workdir`,
+      projectName: 'workdir',
+      liveState: 'thinking',
+      isActive: true,
+      lastActivityAt: TS + 20_000,
+      multicaIssue: {
+        workspaceId: wsUuid,
+        taskShortId,
+        issueId: 'issue-1851',
+        identifier: 'TRA-1851',
+        title: '修复抢票页下单逻辑',
+        rootIssueId: 'issue-1847',
+        rootIdentifier: 'TRA-1847',
+        rootTitle: '抢票主需求',
+      },
+      projection: makeProjection({
+        sessionId: 'sess-tra-1851',
+        cwd: `/Users/dev/multica_workspaces/${wsUuid}/${taskShortId}/workdir`,
+        turns: [
+          makeTurn({
+            id: 'turn-parent-1',
+            startedAt: TS,
+            userPrompt: '执行 Multica 任务',
+            isRunning: true,
+            endedAt: undefined,
+          }),
+        ],
+      }),
+    });
+
+    const escapedSubagent = makeSession({
+      sessionId: 'sess-checkout-sub',
+      agentType: 'pi',
+      cwd: '/Users/dev/work/project/web_app_checkout',
+      projectName: 'web_app_checkout',
+      liveState: 'executing_tool',
+      isActive: true,
+      lastActivityAt: TS + 25_000,
+      projection: makeProjection({
+        sessionId: 'sess-checkout-sub',
+        cwd: '/Users/dev/work/project/web_app_checkout',
+        turns: [
+          makeTurn({
+            id: 'turn-sub-1',
+            startedAt: TS + 5_000,
+            userPrompt: `你是子代理，不碰 Multica 和 Jira，只读这两份文件照它做：1. /Users/dev/multica_workspaces/${wsUuid}/${taskShortId}/workdir/SPEC.md`,
+            isRunning: true,
+            endedAt: undefined,
+            inspectedFiles: [
+              `/Users/dev/multica_workspaces/${wsUuid}/${taskShortId}/workdir/SPEC.md`,
+            ],
+          }),
+        ],
+      }),
+    });
+
+    // 不相关的老会话（5 小时前启动、含 /compact 且无子代理信号）：即使读过同类路径也不应被误归并
+    const unrelatedOldSession = makeSession({
+      sessionId: 'sess-old-manual',
+      agentType: 'pi',
+      cwd: '/Users/dev/work/project/manual-repo',
+      projectName: 'manual-repo',
+      liveState: 'idle',
+      lastActivityAt: TS - 3 * 60 * 60 * 1000,
+      projection: makeProjection({
+        sessionId: 'sess-old-manual',
+        cwd: '/Users/dev/work/project/manual-repo',
+        turns: [
+          makeTurn({
+            id: 'turn-old-1',
+            startedAt: TS - 5 * 60 * 60 * 1000,
+            userPrompt: '/compact 整理上下文后继续分析老问题',
+            inspectedFiles: [
+              `/Users/dev/multica_workspaces/${wsUuid}/${taskShortId}/workdir/README.md`,
+            ],
+          }),
+        ],
+      }),
+    });
+
+    const workspaces = buildWorkspaceSummaries([
+      multicaParent,
+      escapedSubagent,
+      unrelatedOldSession,
+    ]);
+
+    expect(workspaces.some((ws) => ws.projectName === 'web_app_checkout')).toBe(false);
+    const multicaWs = workspaces.find((ws) => ws.id === 'multica:TRA-1847');
+    const manualWs = workspaces.find((ws) => ws.projectName === 'manual-repo');
+    expect(multicaWs).toBeDefined();
+    expect(manualWs).toBeDefined();
+    expect(multicaWs?.totalSessionCount).toBe(2);
+    expect(
+      multicaWs?.waves.some((wave) =>
+        wave.workers.some(
+          (worker) =>
+            worker.sessionId === 'sess-checkout-sub' &&
+            worker.multicaIssue?.targetRepo === 'web_app_checkout',
+        ),
+      ),
+    ).toBe(true);
+    expect(multicaWs?.multicaRequirement?.targetRepo).toBe('web_app_checkout');
+    expect(
+      manualWs?.waves.every((wave) =>
+        wave.workers.every((worker) => worker.sessionId === 'sess-old-manual'),
+      ),
+    ).toBe(true);
+  });
 });

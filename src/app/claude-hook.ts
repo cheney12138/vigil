@@ -73,12 +73,16 @@ import {
   evaluateFileMutationPreToolGuard,
   isFileMutationToolName,
 } from './policy-pretool-guard.js';
+import {
+  evaluateEfficiencyPreToolGuard,
+  recordEfficiencyToolOutcomeSync,
+} from './efficiency-pretool-guard.js';
 
 export const CLAUDE_CODE_AGENT_TYPE = 'claude-code';
 export const BEACON_TIMEOUT_MS = 250;
 export const HINT_BEACON_TIMEOUT_MS = 150;
-/** 9 分钟交互等待上限，较宿主 600s 硬杀留出 60s 安全余量以便优雅收口并补发 ui_prompt_end。 */
-export const CLAUDE_PERMISSION_TIMEOUT_MS = 540_000;
+/** 交互等待客户端超时（0 表示无超时，直到用户操作、宿主中止或连接断开）。 */
+export const CLAUDE_PERMISSION_TIMEOUT_MS = 0;
 
 const CLAUDE_MUTATING_FILE_TOOLS: ReadonlySet<string> = new Set([
   'edit',
@@ -112,7 +116,7 @@ const CLAUDE_QUESTION_TOOLS: ReadonlySet<string> = new Set([
 ]);
 
 const HOOK_MARKER_SUBSTRINGS: readonly string[] = ['hook claude', 'vigil-claude-hook'];
-const BLOCKING_HOOK_TIMEOUT_SECONDS = 600;
+const BLOCKING_HOOK_TIMEOUT_SECONDS = 86400;
 const BEACON_HOOK_TIMEOUT_SECONDS = 5;
 const MAX_SNIPPET_LENGTH = 512;
 const WINDOWS_PIPE_PREFIX = '\\\\.\\pipe\\';
@@ -671,7 +675,10 @@ export interface ClaudeHookDeps {
   readonly policyDbPath?: string;
   readonly steeringDir?: string;
   readonly guardConfigPath?: string;
+  readonly guardStateDir?: string;
   readonly dangerousCommandGuardEnabled?: boolean;
+  readonly preventRepeatLargeReadEnabled?: boolean;
+  readonly preventRunawayCommandEnabled?: boolean;
   readonly env?: NodeJS.ProcessEnv;
 }
 
@@ -1119,6 +1126,22 @@ export async function handleClaudeCompatibleHook(
     } else {
       await sendBeacon(beaconEvent);
     }
+    if (hookEventName === 'PostToolUse' || hookEventName === 'PostToolUseFailure') {
+      recordEfficiencyToolOutcomeSync({
+        sessionId,
+        cwd,
+        toolName,
+        toolInput: rawToolInput ?? toolInput,
+        isError: hookEventName === 'PostToolUseFailure' || root.is_error === true,
+        nowMs,
+        ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
+        ...(deps.guardConfigPath === undefined ? {} : { guardConfigPath: deps.guardConfigPath }),
+        ...(deps.guardStateDir === undefined ? {} : { guardStateDir: deps.guardStateDir }),
+        ...(deps.preventRunawayCommandEnabled === undefined
+          ? {}
+          : { preventRunawayCommandEnabled: deps.preventRunawayCommandEnabled }),
+      });
+    }
   }
 
   // SessionStart 首轮轻量注入项目私密手册提示（<1ms 只读检查，无规则时零输出）
@@ -1175,7 +1198,7 @@ export async function handleClaudeCompatibleHook(
           projectName,
           toolName: toolName || 'AskUserQuestion',
           createdAt,
-          expiresAt: createdAt + QUESTION_TIMEOUT_MS,
+          expiresAt: QUESTION_TIMEOUT_MS > 0 ? createdAt + QUESTION_TIMEOUT_MS : 0,
           ...(toolUseId === undefined ? {} : { toolUseId }),
           ...(agentId === undefined ? {} : { agentId }),
           ...(terminal === undefined ? {} : { terminal }),
@@ -1250,7 +1273,7 @@ export async function handleClaudeCompatibleHook(
         projectName,
         toolName: effectiveToolName,
         createdAt,
-        expiresAt: createdAt + CLAUDE_PERMISSION_TIMEOUT_MS,
+        expiresAt: CLAUDE_PERMISSION_TIMEOUT_MS > 0 ? createdAt + CLAUDE_PERMISSION_TIMEOUT_MS : 0,
         ...(toolUseId === undefined ? {} : { toolUseId }),
         ...(agentId === undefined ? {} : { agentId }),
         ...(terminal === undefined ? {} : { terminal }),
@@ -1521,7 +1544,7 @@ export async function handleClaudeCompatibleHook(
         projectName,
         toolName: toolName || 'Bash',
         createdAt,
-        expiresAt: createdAt + CLAUDE_PERMISSION_TIMEOUT_MS,
+        expiresAt: CLAUDE_PERMISSION_TIMEOUT_MS > 0 ? createdAt + CLAUDE_PERMISSION_TIMEOUT_MS : 0,
         ...(toolUseId === undefined ? {} : { toolUseId }),
         ...(agentId === undefined ? {} : { agentId }),
         ...(terminal === undefined ? {} : { terminal }),
@@ -1682,6 +1705,48 @@ export async function handleClaudeCompatibleHook(
   }
 
   if (hookEventName === 'PreToolUse') {
+    const shellCommand = isClaudeShellTool(toolName)
+      ? pickString(toolInput, ['command', 'cmd', 'script', 'shell_command'])
+      : undefined;
+    const efficiencyResult = evaluateEfficiencyPreToolGuard({
+      agent: profile.agentType,
+      sessionId,
+      cwd,
+      toolName,
+      toolInput: rawToolInput ?? toolInput,
+      ...(shellCommand === undefined ? {} : { commandOverride: shellCommand }),
+      nowMs: nowFn(),
+      ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
+      ...(deps.guardConfigPath === undefined ? {} : { guardConfigPath: deps.guardConfigPath }),
+      ...(deps.guardStateDir === undefined ? {} : { guardStateDir: deps.guardStateDir }),
+      ...(deps.policyDbPath === undefined ? {} : { policyDbPath: deps.policyDbPath }),
+      ...(deps.preventRepeatLargeReadEnabled === undefined
+        ? {}
+        : { preventRepeatLargeReadEnabled: deps.preventRepeatLargeReadEnabled }),
+      ...(deps.preventRunawayCommandEnabled === undefined
+        ? {}
+        : { preventRunawayCommandEnabled: deps.preventRunawayCommandEnabled }),
+    });
+    if (efficiencyResult.decision === 'deny' && efficiencyResult.reason !== undefined) {
+      recordClaudeDecision(deps, {
+        agentType: profile.agentType,
+        action: 'deny',
+        ruleId: efficiencyResult.ruleId ?? 'efficiency_guard',
+        reason: efficiencyResult.reason,
+        command: efficiencyResult.targetEncoded ?? toolName,
+        cwd,
+      });
+      return {
+        stdoutJson: {
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'deny',
+            permissionDecisionReason: efficiencyResult.reason,
+          },
+        },
+      };
+    }
+
     const steeringDirective = consumePreToolSteering();
     if (steeringDirective !== undefined) {
       if (steeringDirective.mode === 'hard_brake') {

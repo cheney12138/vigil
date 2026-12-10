@@ -39,7 +39,7 @@ export const CODEX_DESKTOP_TERMINAL_HINT: TerminalRoutingHint = {
 };
 
 const DEFAULT_POLL_INTERVAL_MS = 5_000;
-const DEFAULT_REQUEST_TIMEOUT_MS = 600_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 0;
 const DEFAULT_RECONNECT_BASE_DELAY_MS = 500;
 const DEFAULT_RECONNECT_MAX_DELAY_MS = 10_000;
 const PROCESS_PROBE_TIMEOUT_MS = 1_500;
@@ -1117,7 +1117,7 @@ export class CodexAppServerBridge {
         projectName,
         toolName: 'request_user_input',
         createdAt,
-        expiresAt: createdAt + this.requestTimeoutMs,
+        expiresAt: this.requestTimeoutMs > 0 ? createdAt + this.requestTimeoutMs : 0,
         ...(toolUseId !== undefined ? { toolUseId } : {}),
         terminal: CODEX_DESKTOP_TERMINAL_HINT,
         questions: parsed.questions,
@@ -1160,7 +1160,7 @@ export class CodexAppServerBridge {
         projectName,
         toolName: isCommand ? 'exec_command' : 'apply_patch',
         createdAt,
-        expiresAt: createdAt + this.requestTimeoutMs,
+        expiresAt: this.requestTimeoutMs > 0 ? createdAt + this.requestTimeoutMs : 0,
         ...(toolUseId !== undefined ? { toolUseId } : {}),
         terminal: CODEX_DESKTOP_TERMINAL_HINT,
         command,

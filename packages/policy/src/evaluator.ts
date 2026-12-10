@@ -62,6 +62,31 @@ const ASSIGNMENT_PREFIX_KEYWORDS: ReadonlySet<string> = new Set([
   'typeset',
 ]);
 
+const ALWAYS_EXEC_HEREDOC_BINS: ReadonlySet<string> = new Set([
+  'eval',
+  'source',
+  '.',
+  'ssh',
+  'osascript',
+]);
+
+const SHELL_HEREDOC_INTERPRETERS: ReadonlySet<string> = new Set([
+  'sh',
+  'bash',
+  'zsh',
+  'dash',
+  'ksh',
+  'fish',
+]);
+
+const SCRIPT_HEREDOC_INTERPRETERS: ReadonlySet<string> = new Set([
+  'python',
+  'python3',
+  'node',
+  'ruby',
+  'perl',
+]);
+
 const DYNAMIC_EXEC_BINS: ReadonlySet<string> = new Set([
   'eval',
   'sh',
@@ -220,6 +245,391 @@ function isVariableDynamicallyExecuted(
   return false;
 }
 
+function unquoteShellWord(raw: string): string {
+  if (raw.length >= 2) {
+    const first = raw[0];
+    const last = raw[raw.length - 1];
+    if ((first === "'" && last === "'") || (first === '"' && last === '"')) {
+      return raw.slice(1, -1);
+    }
+  }
+  return raw;
+}
+
+function extractLastShellSegment(command: string): string {
+  let segStart = 0;
+  let inSingle = false;
+  let inDouble = false;
+
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]!;
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === '\\') {
+      i += 1;
+      continue;
+    }
+    if (ch === '$' && command[i + 1] === '(') {
+      const end = scanBalancedSubstitutionEnd(command, i + 2);
+      if (end < command.length) {
+        i = end;
+      } else {
+        segStart = i + 2;
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '`') {
+      let end = i + 1;
+      while (end < command.length) {
+        if (command[end] === '\\') {
+          end += 2;
+          continue;
+        }
+        if (command[end] === '`') break;
+        end += 1;
+      }
+      if (end < command.length) {
+        i = end;
+      } else {
+        segStart = i + 1;
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    const next = command[i + 1];
+    if (ch === '\n' || ch === ';') {
+      segStart = i + 1;
+    } else if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
+      i += 1;
+      segStart = i + 1;
+    } else if (ch === '|') {
+      segStart = i + 1;
+    }
+  }
+
+  return command.slice(segStart).trim();
+}
+
+function unwrapHeredocCommand(tokens: readonly string[]): {
+  readonly bin: string;
+  readonly args: readonly string[];
+} {
+  let idx = 0;
+  while (idx < tokens.length) {
+    while (idx < tokens.length && ENV_ASSIGNMENT_NAME_RE.test(tokens[idx]!)) {
+      idx += 1;
+    }
+    if (idx >= tokens.length) {
+      return { bin: '', args: [] };
+    }
+    const bin = normalizeBinName(tokens[idx]!);
+    if (bin === 'nohup' || bin === 'time') {
+      idx += 1;
+      continue;
+    }
+    if (bin === 'command') {
+      idx += 1;
+      while (idx < tokens.length && /^-[pvV]+$/u.test(unquoteShellWord(tokens[idx]!))) {
+        idx += 1;
+      }
+      continue;
+    }
+    if (bin === 'exec') {
+      idx += 1;
+      while (idx < tokens.length) {
+        const tok = unquoteShellWord(tokens[idx]!);
+        if (tok === '--') {
+          idx += 1;
+          break;
+        }
+        if (tok === '-a' && idx + 1 < tokens.length) {
+          idx += 2;
+          continue;
+        }
+        if (/^-[cl]+$/u.test(tok)) {
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (bin === 'env') {
+      idx += 1;
+      while (idx < tokens.length) {
+        const raw = tokens[idx]!;
+        const tok = unquoteShellWord(raw);
+        if (ENV_ASSIGNMENT_NAME_RE.test(raw)) {
+          idx += 1;
+          continue;
+        }
+        if (tok === '--') {
+          idx += 1;
+          break;
+        }
+        if (
+          (tok === '-u' ||
+            tok === '--unset' ||
+            tok === '-C' ||
+            tok === '--chdir' ||
+            tok === '-S' ||
+            tok === '--split-string') &&
+          idx + 1 < tokens.length
+        ) {
+          idx += 2;
+          continue;
+        }
+        if (tok.startsWith('-') && tok.length > 1) {
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (bin === 'sudo') {
+      idx += 1;
+      while (idx < tokens.length) {
+        const tok = unquoteShellWord(tokens[idx]!);
+        if (tok === '--') {
+          idx += 1;
+          break;
+        }
+        if (
+          (tok === '-u' ||
+            tok === '-g' ||
+            tok === '-h' ||
+            tok === '-p' ||
+            tok === '-C' ||
+            tok === '-D' ||
+            tok === '-U' ||
+            tok === '-r' ||
+            tok === '-t') &&
+          idx + 1 < tokens.length
+        ) {
+          idx += 2;
+          continue;
+        }
+        if (tok.startsWith('-') && tok.length > 1) {
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (bin === 'timeout') {
+      idx += 1;
+      while (idx < tokens.length) {
+        const tok = unquoteShellWord(tokens[idx]!);
+        if (tok === '--') {
+          idx += 1;
+          break;
+        }
+        if (
+          (tok === '-s' || tok === '--signal' || tok === '-k' || tok === '--kill-after') &&
+          idx + 1 < tokens.length
+        ) {
+          idx += 2;
+          continue;
+        }
+        if (tok.startsWith('-') && tok.length > 1) {
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      if (idx < tokens.length && /^\d+(?:\.\d+)?[smhd]?$/iu.test(unquoteShellWord(tokens[idx]!))) {
+        idx += 1;
+      }
+      continue;
+    }
+    return { bin, args: tokens.slice(idx + 1) };
+  }
+  return { bin: '', args: [] };
+}
+
+function isHeredocExecutedAsCode(headerBeforeHeredoc: string): boolean {
+  const lastSeg = extractLastShellSegment(headerBeforeHeredoc);
+  if (lastSeg.length === 0) return false;
+  const cleaned = lastSeg.replace(/^[(!\s]+/u, '');
+  const tokens = tokenizeShellWords(cleaned, 64);
+  const { bin, args } = unwrapHeredocCommand(tokens);
+  if (bin.length === 0) return false;
+
+  if (ALWAYS_EXEC_HEREDOC_BINS.has(bin)) {
+    return true;
+  }
+
+  const isShell = SHELL_HEREDOC_INTERPRETERS.has(bin);
+  const isScriptInterp = SCRIPT_HEREDOC_INTERPRETERS.has(bin);
+  if (!isShell && !isScriptInterp) {
+    return false;
+  }
+
+  let endOfOptions = false;
+  let forcedStdin = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const raw = args[i]!;
+    if (/^(?:\d*(?:>>?|<<?|<>)|&>>?)$/u.test(raw)) {
+      i += 1;
+      continue;
+    }
+    if (/^(?:\d*(?:>>?|<<?|<>)|&>>?).+$/u.test(raw)) {
+      continue;
+    }
+
+    const tok = unquoteShellWord(raw);
+    if (!endOfOptions && tok === '--') {
+      endOfOptions = true;
+      continue;
+    }
+
+    if (!endOfOptions && isShell && (tok.startsWith('-') || tok.startsWith('+')) && tok !== '-') {
+      if (tok === '-c' || tok === '--command' || tok.startsWith('--command=')) {
+        return false;
+      }
+      if (
+        (tok.startsWith('-o') || tok.startsWith('+o') || tok.startsWith('-O') || tok.startsWith('+O')) &&
+        tok.length > 2
+      ) {
+        continue;
+      }
+      if (tok === '-o' || tok === '+o' || tok === '-O' || tok === '+O') {
+        i += 1;
+        continue;
+      }
+      if (bin === 'fish' && (tok === '-C' || tok === '--init-command')) {
+        i += 1;
+        continue;
+      }
+      if (/^-[A-Za-z]+$/u.test(tok)) {
+        if (tok.includes('c')) return false;
+        if (tok.includes('s')) forcedStdin = true;
+      }
+      continue;
+    }
+
+    if (!endOfOptions && isScriptInterp && tok.startsWith('-') && tok !== '-') {
+      if (bin === 'python' || bin === 'python3') {
+        if (tok === '-c' || tok === '-m' || tok === '--module') {
+          return false;
+        }
+        if (tok === '-W' || tok === '-X' || tok === '-Q' || tok === '--check-hash-based-pycs') {
+          i += 1;
+          continue;
+        }
+        if (tok.startsWith('-W') || tok.startsWith('-X') || tok.startsWith('-Q')) {
+          continue;
+        }
+        if (/^-[A-Za-z]*[cm]/u.test(tok)) {
+          return false;
+        }
+        continue;
+      }
+
+      if (bin === 'node') {
+        if (
+          tok === '-e' ||
+          tok === '--eval' ||
+          tok.startsWith('--eval=') ||
+          tok === '-p' ||
+          tok === '--print' ||
+          tok.startsWith('--print=')
+        ) {
+          return false;
+        }
+        if (
+          tok === '-r' ||
+          tok === '--require' ||
+          tok === '--import' ||
+          tok === '--loader' ||
+          tok === '--conditions' ||
+          tok === '-C' ||
+          tok === '--env-file' ||
+          tok === '--input-type' ||
+          tok === '--title' ||
+          tok === '--max-old-space-size'
+        ) {
+          i += 1;
+          continue;
+        }
+        if (/^-[A-Za-z]*[ep]/u.test(tok)) {
+          return false;
+        }
+        continue;
+      }
+
+      // ruby / perl
+      if (
+        tok === '-e' ||
+        tok === '-E' ||
+        tok === '--eval' ||
+        tok.startsWith('--eval=') ||
+        tok === '-p' ||
+        tok === '-n' ||
+        tok === '-m'
+      ) {
+        return false;
+      }
+      if (
+        tok === '-I' ||
+        tok === '-r' ||
+        tok === '-C' ||
+        tok === '-F' ||
+        tok === '-K' ||
+        tok === '-T' ||
+        tok === '-W' ||
+        tok === '-M' ||
+        tok === '-i' ||
+        tok === '-x'
+      ) {
+        i += 1;
+        continue;
+      }
+      if (
+        (tok.startsWith('-I') ||
+          tok.startsWith('-r') ||
+          tok.startsWith('-C') ||
+          tok.startsWith('-F') ||
+          tok.startsWith('-K') ||
+          tok.startsWith('-T') ||
+          tok.startsWith('-W') ||
+          tok.startsWith('-M') ||
+          tok.startsWith('-i') ||
+          tok.startsWith('-x')) &&
+        tok.length > 2
+      ) {
+        continue;
+      }
+      if (/^-[A-Za-z]*[eEpnm]/u.test(tok)) {
+        return false;
+      }
+      continue;
+    }
+
+    // 第一个位置参数
+    if (forcedStdin) return true;
+    return tok === '-';
+  }
+
+  return true;
+}
+
 function stripNonExecutableHeredocBodies(
   command: string,
 ): { readonly stripped: string; readonly extractedSubs: readonly string[] } {
@@ -233,7 +643,7 @@ function stripNonExecutableHeredocBodies(
 
   while (i < lines.length) {
     const line = lines[i]!;
-    const heredocMatch = /<<(-?)\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2/u.exec(line);
+    const heredocMatch = /<<(-?)\s*(['"]?)([A-Za-z_][A-Za-z0-9_-]*)\2/u.exec(line);
     if (heredocMatch === null) {
       outLines.push(line);
       i += 1;
@@ -244,8 +654,7 @@ function stripNonExecutableHeredocBodies(
     const quoteChar = heredocMatch[2] ?? '';
     const delimiter = heredocMatch[3]!;
     const headerBeforeHeredoc = line.slice(0, heredocMatch.index);
-    const bin = extractLeadingExecutable(headerBeforeHeredoc);
-    const isDynamicExec = DYNAMIC_EXEC_BINS.has(bin);
+    const executesAsCode = isHeredocExecutedAsCode(headerBeforeHeredoc);
 
     // 找到结束分隔行；找不到完整结束符时保守保留原文
     let endIdx = -1;
@@ -257,7 +666,7 @@ function stripNonExecutableHeredocBodies(
       }
     }
 
-    if (endIdx < 0 || isDynamicExec) {
+    if (endIdx < 0 || executesAsCode) {
       outLines.push(line);
       i += 1;
       continue;

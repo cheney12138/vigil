@@ -1153,7 +1153,7 @@ final class Phase4RulesAndAuditTests: XCTestCase {
 
         nav.goBack()
         XCTAssertTrue(nav.canGoForward)
-        XCTAssertEqual(nav.nextRouteLabel, "用量与费用")
+        XCTAssertEqual(nav.nextRouteLabel, "省时防浪费")
 
         nav.navigate(to: .automation)
         XCTAssertFalse(nav.canGoForward)

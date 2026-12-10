@@ -2,6 +2,12 @@ import AppKit
 import Foundation
 import Observation
 
+extension VigilPreferenceKeys {
+    public static let preventRepeatLargeReadEnabled = "vigil.guard.preventRepeatLargeRead"
+    public static let preventRunawayCommandEnabled = "vigil.guard.preventRunawayCommand"
+    public static let coldCacheAlertEnabled = "vigil.guard.coldCacheAlert"
+}
+
 // ============================================================================
 // PulseStore — single source of truth for the notch UI.
 // ----------------------------------------------------------------------------
@@ -190,12 +196,14 @@ public final class PulseStore {
     public var dangerousCommandGuardEnabled: Bool
     /// Phase 5 (P7): 无窗托管会话专属 Git commit/push 防乱推门禁开关（默认开启）。
     public var headlessGitGuardEnabled: Bool
+    /// 省时防浪费护栏：拦截重复通读大文件（默认开启）。
+    public var preventRepeatLargeReadEnabled: Bool
+    /// 省时防浪费护栏：拦截慢搜索与重复报错空转（默认开启）。
+    public var preventRunawayCommandEnabled: Bool
+    /// 省时防浪费护栏：长对话变冷前灵动岛提前提醒（默认开启）。
+    public var coldCacheAlertEnabled: Bool
     /// 任务卡片状态栏是否显示会话累计 Token 与估算费用（默认关闭）。
     public var showSessionTokenUsage: Bool
-    /// 「只看我的」聚焦开关：仅展示本机项目、归属自己的 Multica 任务及已认领任务。
-    public var focusMineOnly: Bool
-    /// 用户手动认领的工作区 / Issue 标识集合（在「只看我的」下持续保留可见）。
-    public var claimedWorkspaceKeys: Set<String>
     @ObservationIgnored public var onScreenPlacementChanged: (() -> Void)?
     @ObservationIgnored public var onWindowPreferencesChanged: (() -> Void)?
     /// 展开态内容自适应高度：由 `ExpandedDrawerView` 实测内容自然高度后回调，
@@ -459,6 +467,8 @@ public final class PulseStore {
     @ObservationIgnored private var axApprovalBridge: AntigravityAXApprovalBridge?
     @ObservationIgnored private var rawSessions: [LiveSessionSnapshot] = []
     @ObservationIgnored private var rawWorkspaces: [WorkspaceSummary] = []
+    /// 顶部项目 Tab 稳定槽位表：按首次出现顺序锁定 key，避免后台心跳/启停重排导致 Tab 跳位。
+    @ObservationIgnored private var stableWorkspaceOrderKeys: [String] = []
     @ObservationIgnored private(set) var mountedCleanAntigravitySessionIds: Set<String> = []
     @ObservationIgnored private(set) var allMountedAntigravitySessionIds: Set<String> = []
     @ObservationIgnored private var mountedApprovalAntigravitySessionIds: Set<String> = []
@@ -469,9 +479,6 @@ public final class PulseStore {
     @ObservationIgnored private var lastSentRuntimeGuardrailConfigSignature: String?
     @ObservationIgnored private var lastSentFocusFilterSignature: String?
     @ObservationIgnored private var hasSyncedFocusFilterOnSnapshot = false
-
-    private static let focusMineOnlyDefaultsKey = "vigil.focusMineOnly"
-    private static let claimedWorkspaceKeysDefaultsKey = "vigil.claimedWorkspaceKeys"
 
     var rawSessionsForAxBridge: [LiveSessionSnapshot] { rawSessions }
 
@@ -640,21 +647,25 @@ public final class PulseStore {
             forKey: VigilPreferenceKeys.headlessGitGuardEnabled,
             defaultValue: true
         )
+        self.preventRepeatLargeReadEnabled = Self.readBool(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.preventRepeatLargeReadEnabled,
+            defaultValue: true
+        )
+        self.preventRunawayCommandEnabled = Self.readBool(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.preventRunawayCommandEnabled,
+            defaultValue: true
+        )
+        self.coldCacheAlertEnabled = Self.readBool(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.coldCacheAlertEnabled,
+            defaultValue: true
+        )
         self.showSessionTokenUsage = Self.readBool(
             from: userDefaults,
             forKey: VigilPreferenceKeys.showSessionTokenUsage,
             defaultValue: false
-        )
-        self.focusMineOnly = Self.readBool(
-            from: userDefaults,
-            forKey: Self.focusMineOnlyDefaultsKey,
-            defaultValue: true
-        )
-        let savedClaimed = userDefaults.stringArray(forKey: Self.claimedWorkspaceKeysDefaultsKey) ?? []
-        self.claimedWorkspaceKeys = Set(
-            savedClaimed
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
         )
         self.axApprovalBridge = AntigravityAXApprovalBridge(store: self)
         if localNotificationManager != nil {
@@ -915,7 +926,7 @@ public final class PulseStore {
     /// 收起态 → 展开态瞬间：若当前停留工作区处于闲置无事态，
     /// 按「待确认 > 红色异常 > 正在运行」优先级自动切焦到第一个需要关注的工作区。
     private func autoFocusActiveWorkspaceOnExpandIfNeeded() {
-        let visibleWorkspaces = focusMineOnly ? displayWorkspaces : workspaces
+        let visibleWorkspaces = displayWorkspaces
         guard !visibleWorkspaces.isEmpty else { return }
         if let current = selectedWorkspace {
             let currentRunning = current.isBusy && current.waves.contains(where: \.isRunning)
@@ -1343,6 +1354,7 @@ public final class PulseStore {
         )
         runtimeGuardrailHintsEnabled = enabled
         userDefaults.set(enabled, forKey: VigilPreferenceKeys.runtimeGuardrailHintsEnabled)
+        writeGuardConfigFile()
         pushRuntimeGuardrailConfig(force: true)
     }
 
@@ -1354,7 +1366,7 @@ public final class PulseStore {
         )
         dangerousCommandGuardEnabled = enabled
         userDefaults.set(enabled, forKey: VigilPreferenceKeys.dangerousCommandGuardEnabled)
-        writeGuardConfigFile(dangerousCommandGuardEnabled: enabled)
+        writeGuardConfigFile()
         pushRuntimeGuardrailConfig(force: true)
     }
 
@@ -1366,6 +1378,43 @@ public final class PulseStore {
         )
         headlessGitGuardEnabled = enabled
         userDefaults.set(enabled, forKey: VigilPreferenceKeys.headlessGitGuardEnabled)
+        writeGuardConfigFile()
+        pushRuntimeGuardrailConfig(force: true)
+    }
+
+    public func setPreventRepeatLargeReadEnabled(_ enabled: Bool) {
+        guard preventRepeatLargeReadEnabled != enabled else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "toggle_prevent_repeat_large_read", "enabled": enabled ? "true" : "false"]
+        )
+        preventRepeatLargeReadEnabled = enabled
+        userDefaults.set(enabled, forKey: VigilPreferenceKeys.preventRepeatLargeReadEnabled)
+        writeGuardConfigFile()
+        pushRuntimeGuardrailConfig(force: true)
+    }
+
+    public func setPreventRunawayCommandEnabled(_ enabled: Bool) {
+        guard preventRunawayCommandEnabled != enabled else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "toggle_prevent_runaway_command", "enabled": enabled ? "true" : "false"]
+        )
+        preventRunawayCommandEnabled = enabled
+        userDefaults.set(enabled, forKey: VigilPreferenceKeys.preventRunawayCommandEnabled)
+        writeGuardConfigFile()
+        pushRuntimeGuardrailConfig(force: true)
+    }
+
+    public func setColdCacheAlertEnabled(_ enabled: Bool) {
+        guard coldCacheAlertEnabled != enabled else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "toggle_cold_cache_alert", "enabled": enabled ? "true" : "false"]
+        )
+        coldCacheAlertEnabled = enabled
+        userDefaults.set(enabled, forKey: VigilPreferenceKeys.coldCacheAlertEnabled)
+        writeGuardConfigFile()
         pushRuntimeGuardrailConfig(force: true)
     }
 
@@ -1396,6 +1445,8 @@ public final class PulseStore {
         )
         rawWorkspaces = rawWorkspaces.filter(\.isBusy)
         workspaces = workspaces.filter(\.isBusy)
+        let remainingStabilityKeys = Set(workspaces.map(Self.workspaceStabilityKey(for:)))
+        stableWorkspaceOrderKeys.removeAll { !remainingStabilityKeys.contains($0) }
 
         if let savedWorkspaceId = workspaceIdBeforeInteractionAutoFocus,
            !workspaces.contains(where: { $0.id == savedWorkspaceId }) {
@@ -1440,6 +1491,9 @@ public final class PulseStore {
         runtimeGuardrailHintsEnabled = false
         dangerousCommandGuardEnabled = false
         headlessGitGuardEnabled = true
+        preventRepeatLargeReadEnabled = true
+        preventRunawayCommandEnabled = true
+        coldCacheAlertEnabled = true
         showSessionTokenUsage = false
 
         userDefaults.set(ScreenPlacementMode.followMouse.rawValue, forKey: VigilPreferenceKeys.screenPlacement)
@@ -1467,8 +1521,11 @@ public final class PulseStore {
         userDefaults.set(false, forKey: VigilPreferenceKeys.runtimeGuardrailHintsEnabled)
         userDefaults.set(false, forKey: VigilPreferenceKeys.dangerousCommandGuardEnabled)
         userDefaults.set(true, forKey: VigilPreferenceKeys.headlessGitGuardEnabled)
+        userDefaults.set(true, forKey: VigilPreferenceKeys.preventRepeatLargeReadEnabled)
+        userDefaults.set(true, forKey: VigilPreferenceKeys.preventRunawayCommandEnabled)
+        userDefaults.set(true, forKey: VigilPreferenceKeys.coldCacheAlertEnabled)
         userDefaults.set(false, forKey: VigilPreferenceKeys.showSessionTokenUsage)
-        writeGuardConfigFile(dangerousCommandGuardEnabled: false)
+        writeGuardConfigFile()
 
         pushClientFocusState()
         pushWorkspaceDisplayConfig(force: true)
@@ -1482,131 +1539,53 @@ public final class PulseStore {
         selectedSessionId = sessionId
         // 点击会话时让工作区 Tab 跟着走，避免「Tab 指着 A、内容却是 B」。
         if let owner = workspaces.first(where: { workspaceContains($0, sessionId: sessionId) }),
-           (!focusMineOnly || isWorkspaceFocused(owner)) {
+           isWorkspaceFocused(owner) {
             selectedWorkspaceId = owner.id
         }
     }
 
-    // MARK: - 「只看我的」聚焦过滤与手动认领
+    // MARK: - 严格 Multica 可见性过滤（非 owner 或无本机执行记录均不展示）
 
-    /// 提取某个工作区可用于持久化认领匹配的唯一标识列表（去重、去空白、保持顺序）。
-    public static func claimKeys(for workspace: WorkspaceSummary) -> [String] {
-        let candidates: [String?] = [
-            workspace.id,
-            workspace.multicaRequirement?.rootIssueId,
-            workspace.multicaRequirement?.issueId,
-            workspace.multicaRequirement?.rootIdentifier,
-            workspace.multicaRequirement?.identifier,
-        ]
-        var seen = Set<String>()
-        var result: [String] = []
-        for raw in candidates {
-            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !trimmed.isEmpty else {
-                continue
-            }
-            if seen.insert(trimmed).inserted {
-                result.append(trimmed)
-            }
-        }
-        return result
-    }
-
-    /// 该工作区是否已被用户手动认领。
-    public func isWorkspaceClaimed(_ workspace: WorkspaceSummary) -> Bool {
-        Self.claimKeys(for: workspace).contains { claimedWorkspaceKeys.contains($0) }
-    }
-
-    /// 提取某个 Multica 子单节点可用于持久化认领匹配的唯一标识列表（去重、去空白、保持顺序）。
-    public static func claimKeys(for node: MulticaIssueNode) -> [String] {
-        let candidates: [String] = [node.id, node.identifier]
-        var seen = Set<String>()
-        var result: [String] = []
-        for raw in candidates {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            if seen.insert(trimmed).inserted {
-                result.append(trimmed)
-            }
-        }
-        return result
-    }
-
-    /// 该 Multica 子单节点是否已被用户手动认领。
-    public func isIssueNodeClaimed(_ node: MulticaIssueNode) -> Bool {
-        Self.claimKeys(for: node).contains { claimedWorkspaceKeys.contains($0) }
-    }
-
-    /// 在「只看我的」模式下，判断单个执行波次是否应当展示。
-    public func isWaveFocused(_ wave: WorkWave) -> Bool {
+    /// 判断单个执行波次是否应当展示：本机交互波次始终可见；Multica 无头托管波次仅在归属自己时展示。
+    public func isWaveFocused(_ wave: WorkWave, in workspace: WorkspaceSummary? = nil) -> Bool {
         guard wave.isHeadlessOrchestrated, let issue = wave.multicaIssue else {
             return true
         }
-        if issue.ownership == .mine {
-            return true
-        }
-        let candidateKeys = [
-            issue.issueId,
-            issue.identifier ?? "",
-            issue.rootIssueId ?? "",
-            issue.rootIdentifier ?? "",
-        ]
-        for raw in candidateKeys {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty, claimedWorkspaceKeys.contains(trimmed) {
-                return true
-            }
-        }
-        return false
+        let owner = issue.ownership ?? workspace?.ownership ?? workspace?.multicaRequirement?.ownership
+        return owner == .mine
     }
 
-    /// 在「只看我的」模式下，判断某个 Multica 子单节点是否应当展示。
-    public func isIssueNodeFocused(_ node: MulticaIssueNode, in waves: [WorkWave]) -> Bool {
-        if node.ownership == .mine {
-            return true
+    /// 判断某个 Multica 子单节点是否应当展示：必须存在匹配的本机本人波次，且节点自身归属不为他人/未知。
+    public func isIssueNodeFocused(
+        _ node: MulticaIssueNode,
+        in waves: [WorkWave],
+        workspace: WorkspaceSummary? = nil
+    ) -> Bool {
+        let hasMatchingMineWave = waves.contains { wave in
+            MulticaIssueWaveMatcher.wave(wave, matches: node) && isWaveFocused(wave, in: workspace)
         }
-        if isIssueNodeClaimed(node) {
-            return true
+        guard hasMatchingMineWave else {
+            return false
         }
-        if node.ownership == nil {
-            let nodeId = node.id.trimmingCharacters(in: .whitespacesAndNewlines)
-            let nodeIdentifier = node.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
-            let hasMineWave = waves.contains { wave in
-                guard let issue = wave.multicaIssue, issue.ownership == .mine else {
-                    return false
-                }
-                let ctxId = issue.issueId.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !nodeId.isEmpty, !ctxId.isEmpty, ctxId == nodeId {
-                    return true
-                }
-                let ctxIdentifier = (issue.identifier ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                if !nodeIdentifier.isEmpty,
-                   !ctxIdentifier.isEmpty,
-                   ctxIdentifier.caseInsensitiveCompare(nodeIdentifier) == .orderedSame {
-                    return true
-                }
-                return false
-            }
-            if hasMineWave {
-                return true
-            }
+        if node.ownership == .others || node.ownership == .unknown {
+            return false
         }
-        return false
+        return true
     }
 
-    /// 在「只看我的」模式下，判断该工作区是否应当展示。
+    /// 判断工作区是否应当展示：非 Multica 本地工作区始终可见；Multica 工作区必须至少有一条本人本机运行波次。
     public func isWorkspaceFocused(_ workspace: WorkspaceSummary) -> Bool {
         if !workspace.isMulticaWorkspace {
             return true
         }
-        let ownership = workspace.ownership ?? workspace.multicaRequirement?.ownership
-        if ownership == .mine {
-            return true
+        return workspace.waves.contains { isWaveFocused($0, in: workspace) }
+    }
+
+    private static func workspaceStabilityKey(for workspace: WorkspaceSummary) -> String {
+        if workspace.isMulticaWorkspace {
+            return workspace.id
         }
-        if isWorkspaceClaimed(workspace) {
-            return true
-        }
-        return false
+        return workspace.projectName.isEmpty ? workspace.cwd : workspace.projectName
     }
 
     /// 全量去重后的项目工作区列表（与 DrawerHeaderView 同源去重：同名项目只留一个 Tab，Multica 需求按 id 独立保留）。
@@ -1614,11 +1593,7 @@ public final class PulseStore {
         var seen = Set<String>()
         var unique: [WorkspaceSummary] = []
         for workspace in workspaces {
-            let key: String = if workspace.isMulticaWorkspace {
-                workspace.id
-            } else {
-                workspace.projectName.isEmpty ? workspace.cwd : workspace.projectName
-            }
+            let key = Self.workspaceStabilityKey(for: workspace)
             if seen.insert(key).inserted {
                 unique.append(workspace)
             }
@@ -1626,118 +1601,28 @@ public final class PulseStore {
         return unique
     }
 
-    /// 顶栏实际展示的项目工作区列表（开启「只看我的」后仅保留归属自己或已认领的工作区）。
+    /// 顶栏实际展示的项目工作区列表（无条件过滤掉非本人或无本机记录的 Multica 工作区）。
     public var displayWorkspaces: [WorkspaceSummary] {
-        let all = allDeduplicatedWorkspaces
-        guard focusMineOnly else { return all }
-        return all.filter { isWorkspaceFocused($0) }
+        allDeduplicatedWorkspaces.filter { isWorkspaceFocused($0) }
     }
 
     public var hasAnyMulticaWorkspace: Bool {
         allDeduplicatedWorkspaces.contains(where: \.isMulticaWorkspace)
     }
 
-    public var hiddenUnfocusedWorkspaceCount: Int {
-        guard focusMineOnly else { return 0 }
-        return max(0, allDeduplicatedWorkspaces.count - displayWorkspaces.count)
-    }
-
-    /// 切换「只看我的」聚焦开关并同步至 UserDefaults 与 Daemon。
-    public func toggleFocusMineOnly() {
-        focusMineOnly.toggle()
-        userDefaults.set(focusMineOnly, forKey: Self.focusMineOnlyDefaultsKey)
-
-        if focusMineOnly {
-            if let current = selectedWorkspace {
-                if !isWorkspaceFocused(current) {
-                    if let firstVisible = displayWorkspaces.first {
-                        applyWorkspaceSelection(firstVisible)
-                    } else {
-                        selectedWorkspaceId = nil
-                    }
-                }
-            } else if let firstVisible = displayWorkspaces.first {
-                applyWorkspaceSelection(firstVisible)
-            } else {
-                selectedWorkspaceId = nil
-            }
-        } else {
-            reconcileWorkspaceSelection()
-        }
-
-        syncFocusFilterToDaemon()
-        showToast(focusMineOnly ? "已只看我的任务" : "已显示全部任务")
-    }
-
-    /// 手动认领或取消认领一个 Multica 工作区。
-    public func toggleClaimWorkspace(_ workspace: WorkspaceSummary) {
-        if isWorkspaceClaimed(workspace) {
-            let keysToRemove = Set(Self.claimKeys(for: workspace))
-            claimedWorkspaceKeys.subtract(keysToRemove)
-            persistClaimedWorkspaceKeys()
-            if focusMineOnly {
-                reconcileWorkspaceSelection()
-            }
-            syncFocusFilterToDaemon()
-            showToast("已取消认领")
-        } else {
-            let trimmedId = workspace.id.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedId.isEmpty {
-                claimedWorkspaceKeys.insert(trimmedId)
-            }
-            if let issueKey = [workspace.multicaRequirement?.rootIssueId, workspace.multicaRequirement?.issueId]
-                .compactMap({ $0?.trimmingCharacters(in: .whitespacesAndNewlines) })
-                .first(where: { !$0.isEmpty }) {
-                claimedWorkspaceKeys.insert(issueKey)
-            }
-            persistClaimedWorkspaceKeys()
-            syncFocusFilterToDaemon()
-            showToast("已认领，在「只看我的」中会持续显示")
-        }
-    }
-
-    /// 手动认领或取消认领一个 Multica 子单节点。
-    public func toggleClaimIssueNode(_ node: MulticaIssueNode) {
-        let keys = Self.claimKeys(for: node)
-        guard !keys.isEmpty else { return }
-        if isIssueNodeClaimed(node) {
-            claimedWorkspaceKeys.subtract(keys)
-            persistClaimedWorkspaceKeys()
-            syncFocusFilterToDaemon()
-            showToast("已取消认领")
-        } else {
-            claimedWorkspaceKeys.formUnion(keys)
-            persistClaimedWorkspaceKeys()
-            syncFocusFilterToDaemon()
-            showToast("已认领，在「只看我的」中会持续显示")
-        }
-    }
-
-    /// 向 Daemon 同步当前「只看我的」开关与已认领工作区标识列表。
+    /// 向 Daemon 同步锁定「仅看本人」聚焦模式，保持协议兼容。
     public func syncFocusFilterToDaemon() {
         syncFocusFilterToDaemon(force: true)
     }
 
     private func syncFocusFilterToDaemon(force: Bool) {
-        let sortedKeys = claimedWorkspaceKeys
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .sorted()
-        let signature = "\(focusMineOnly)|\(sortedKeys.joined(separator: ","))"
+        let signature = "true|"
         if !force, lastSentFocusFilterSignature == signature {
             return
         }
         lastSentFocusFilterSignature = signature
         hasSyncedFocusFilterOnSnapshot = true
-        client.send(.focusFilterUpdate(focusMineOnly: focusMineOnly, claimedKeys: sortedKeys))
-    }
-
-    private func persistClaimedWorkspaceKeys() {
-        let sortedKeys = claimedWorkspaceKeys
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .sorted()
-        userDefaults.set(sortedKeys, forKey: Self.claimedWorkspaceKeysDefaultsKey)
+        client.send(.focusFilterUpdate(focusMineOnly: true, claimedKeys: []))
     }
 
     /// 顶栏当前可循环切换的 Tab 总数（优先工作区 Tab，无工作区时回落最近 6 个顶层会话）。
@@ -1774,7 +1659,7 @@ public final class PulseStore {
     public func selectWorkspace(_ workspaceId: String) {
         workspaceIdBeforeInteractionAutoFocus = nil
         guard let workspace = workspaces.first(where: { $0.id == workspaceId }) else { return }
-        if focusMineOnly && !isWorkspaceFocused(workspace) {
+        guard isWorkspaceFocused(workspace) else {
             return
         }
         applyWorkspaceSelection(workspace)
@@ -1782,7 +1667,7 @@ public final class PulseStore {
 
     private func focusWorkspaceForInteraction(_ workspaceId: String) {
         guard let workspace = workspaces.first(where: { $0.id == workspaceId }) else { return }
-        if focusMineOnly && !isWorkspaceFocused(workspace) {
+        guard isWorkspaceFocused(workspace) else {
             return
         }
         if let current = selectedWorkspaceId,
@@ -2818,7 +2703,9 @@ public final class PulseStore {
                     byAgent: current.byAgent,
                     behaviorInsights: current.behaviorInsights,
                     topTasks: current.topTasks,
-                    errorMessage: nil
+                    errorMessage: nil,
+                    guardrailScorecard: current.guardrailScorecard,
+                    guardrailOpportunities: current.guardrailOpportunities
                 )
             } else {
                 costAudit = CostAuditSnapshot(status: .analyzing, days: days)
@@ -3285,7 +3172,10 @@ public final class PulseStore {
         let hintsEnabled = runtimeGuardrailHintsEnabled
         let dangerousGuardEnabled = dangerousCommandGuardEnabled
         let headlessGuardEnabled = headlessGitGuardEnabled
-        let signature = "\(hintsEnabled)|\(dangerousGuardEnabled)|\(headlessGuardEnabled)"
+        let repeatReadEnabled = preventRepeatLargeReadEnabled
+        let runawayCommandEnabled = preventRunawayCommandEnabled
+        let coldCacheEnabled = coldCacheAlertEnabled
+        let signature = "\(hintsEnabled)|\(dangerousGuardEnabled)|\(headlessGuardEnabled)|\(repeatReadEnabled)|\(runawayCommandEnabled)|\(coldCacheEnabled)"
         if !force, lastSentRuntimeGuardrailConfigSignature == signature {
             return
         }
@@ -3294,14 +3184,12 @@ public final class PulseStore {
             .runtimeGuardrailConfig(
                 enabled: hintsEnabled,
                 dangerousCommandGuardEnabled: dangerousGuardEnabled,
-                headlessGitGuardEnabled: headlessGuardEnabled
+                headlessGitGuardEnabled: headlessGuardEnabled,
+                preventRepeatLargeReadEnabled: repeatReadEnabled,
+                preventRunawayCommandEnabled: runawayCommandEnabled,
+                coldCacheAlertEnabled: coldCacheEnabled
             )
         )
-    }
-
-    private struct GuardConfigFilePayload: Encodable {
-        let dangerousCommandGuardEnabled: Bool
-        let updatedAt: Double
     }
 
     private func resolvedGuardConfigURL() -> URL? {
@@ -3315,13 +3203,21 @@ public final class PulseStore {
             .appendingPathComponent(".agentpulse/guard-config.json", isDirectory: false)
     }
 
-    private func writeGuardConfigFile(dangerousCommandGuardEnabled enabled: Bool) {
+    private func writeGuardConfigFile() {
         guard let fileURL = resolvedGuardConfigURL() else { return }
-        let payload = GuardConfigFilePayload(
-            dangerousCommandGuardEnabled: enabled,
-            updatedAt: Date().timeIntervalSince1970 * 1000
-        )
-        guard let data = try? JSONEncoder().encode(payload) else { return }
+        var dict: [String: Any] = [:]
+        if let existingData = try? Data(contentsOf: fileURL),
+           let existingObj = try? JSONSerialization.jsonObject(with: existingData) as? [String: Any] {
+            dict = existingObj
+        }
+        dict["dangerousCommandGuardEnabled"] = dangerousCommandGuardEnabled
+        dict["headlessGitGuardEnabled"] = headlessGitGuardEnabled
+        dict["runtimeGuardrailHintsEnabled"] = runtimeGuardrailHintsEnabled
+        dict["preventRepeatLargeReadEnabled"] = preventRepeatLargeReadEnabled
+        dict["preventRunawayCommandEnabled"] = preventRunawayCommandEnabled
+        dict["coldCacheAlertEnabled"] = coldCacheAlertEnabled
+        dict["updatedAt"] = Date().timeIntervalSince1970 * 1000
+        guard let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]) else { return }
         let fm = FileManager.default
         let dirURL = fileURL.deletingLastPathComponent()
         try? fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
@@ -3450,6 +3346,32 @@ public final class PulseStore {
             ]
         )
         client.send(.policyRuleDelete(filePath: filePath, ruleId: ruleId))
+    }
+
+    public func recordColdCacheHandoff(wave: WorkWave, hygiene: SessionHygieneReport) {
+        let owner = workspaces.first(where: { $0.waves.contains(where: { $0.id == wave.id }) })
+            ?? selectedWorkspace
+        let agent = wave.orchestratorAgentType
+            ?? wave.agentTypes.first
+            ?? wave.workers.first?.agentType
+            ?? "unknown"
+        let trimmedSessionId = hygiene.sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sessionId = trimmedSessionId.isEmpty ? wave.primarySessionId : trimmedSessionId
+        let contextTokens = hygiene.latestContextTokens ?? 180_000
+        let idleMinutes = hygiene.idleMinutes ?? 10
+        let headline = hygiene.headline.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        recordLiveCorrection(
+            kind: "cold_cache_handoff",
+            agent: agent,
+            cwd: owner?.cwd,
+            projectName: owner?.projectName,
+            title: "冷对话一键开新窗",
+            detail: "\(contextTokens)|\(idleMinutes)",
+            command: nil,
+            reason: headline.isEmpty ? "闲置长对话续聊前一键切换新窗" : headline,
+            sessionId: sessionId.isEmpty ? nil : sessionId
+        )
     }
 
     public func recordLiveCorrection(
@@ -4427,7 +4349,8 @@ public final class PulseStore {
 
         let lead = fresh[0]
         focusedInteractionRequestId = lead.requestId
-        if let workspace = workspaces.first(where: { Self.interaction(lead, belongsTo: $0) }) {
+        if let workspace = owningWorkspace(for: lead),
+           displayWorkspaces.contains(where: { $0.id == workspace.id }) {
             focusWorkspaceForInteraction(workspace.id)
         }
         playSoundIfAllowed(.approval)
@@ -4528,18 +4451,156 @@ public final class PulseStore {
         transientAlertBanner = banner
     }
 
-    /// 请求归属的项目：按 cwd / 项目名对齐，对不上就留空（只说事，不乱跳项目）。
-    private func workspaceId(for request: InteractionRequest) -> String {
-        if let matched = workspaces.first(where: { Self.interaction(request, belongsTo: $0) }) {
-            return matched.id
+    /// 请求归属的项目：按 sessionId / cwd（含 Multica 工作目录）/ 项目名与 Issue 树对齐。
+    public func owningWorkspace(for request: InteractionRequest) -> WorkspaceSummary? {
+        if let visible = displayWorkspaces.first(where: { Self.interaction(request, belongsTo: $0) }) {
+            return visible
         }
-        return ""
+        return allDeduplicatedWorkspaces.first(where: { Self.interaction(request, belongsTo: $0) })
+            ?? workspaces.first(where: { Self.interaction(request, belongsTo: $0) })
+    }
+
+    private func workspaceId(for request: InteractionRequest) -> String {
+        owningWorkspace(for: request)?.id ?? ""
     }
 
     static func interaction(_ request: InteractionRequest, belongsTo workspace: WorkspaceSummary) -> Bool {
-        if !request.cwd.isEmpty, request.cwd == workspace.cwd { return true }
-        let project = request.displayProjectName
-        return !project.isEmpty && project == workspace.projectName
+        // 1. 按 sessionId 精准匹配（解决 Multica 多子任务如 TRA-1851 挂在 TRA-1847 下的归属）
+        let sid = request.sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !sid.isEmpty, sid.lowercased() != "unknown" {
+            if workspace.primarySessionId == sid {
+                return true
+            }
+            if workspace.waves.contains(where: { wave in
+                wave.primarySessionId == sid || wave.workers.contains(where: { $0.sessionId == sid })
+            }) {
+                return true
+            }
+        }
+
+        // 2. 按 cwd 匹配（含 multica_workspaces/<ws>/<task> 路径映射）
+        let reqCwd = request.cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        let wsCwd = workspace.cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !reqCwd.isEmpty {
+            if !wsCwd.isEmpty, reqCwd == wsCwd {
+                return true
+            }
+            if let multicaPath = parseMulticaWorkdirPath(reqCwd) {
+                if let reqCtx = workspace.multicaRequirement,
+                   multicaContext(
+                    reqCtx,
+                    matchesPathWorkspaceId: multicaPath.workspaceId,
+                    taskShortId: multicaPath.taskShortId
+                   ) {
+                    return true
+                }
+                if workspace.waves.contains(where: { wave in
+                    guard let waveIssue = wave.multicaIssue else { return false }
+                    return multicaContext(
+                        waveIssue,
+                        matchesPathWorkspaceId: multicaPath.workspaceId,
+                        taskShortId: multicaPath.taskShortId,
+                        fallbackWorkspaceId: workspace.multicaRequirement?.workspaceId
+                    )
+                }) {
+                    return true
+                }
+            }
+        }
+
+        // 3. 按项目名 / Issue 编号匹配（过滤 workdir 噪声）
+        let project = request.displayProjectName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !project.isEmpty, project.lowercased() != "workdir" {
+            if project == workspace.projectName {
+                return true
+            }
+            var identifiers: [String] = []
+            if let rootId = workspace.multicaRequirement?.rootIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rootId.isEmpty {
+                identifiers.append(rootId)
+            }
+            if let id = workspace.multicaRequirement?.identifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !id.isEmpty {
+                identifiers.append(id)
+            }
+            if let tree = workspace.multicaRequirement?.issueTree {
+                for node in tree {
+                    let nodeId = node.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !nodeId.isEmpty {
+                        identifiers.append(nodeId)
+                    }
+                }
+            }
+            for wave in workspace.waves {
+                if let id = wave.multicaIssue?.identifier?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
+                    identifiers.append(id)
+                }
+                if let rootId = wave.multicaIssue?.rootIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines), !rootId.isEmpty {
+                    identifiers.append(rootId)
+                }
+            }
+            if identifiers.contains(where: { project.localizedCaseInsensitiveContains($0) }) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    private static func parseMulticaWorkdirPath(_ cwd: String) -> (workspaceId: String, taskShortId: String)? {
+        let components = cwd.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        guard let markerIdx = components.firstIndex(where: { $0.lowercased() == "multica_workspaces" }),
+              markerIdx + 2 < components.count else {
+            return nil
+        }
+        let wsId = components[markerIdx + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+        let task = components[markerIdx + 2].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !wsId.isEmpty, !task.isEmpty else {
+            return nil
+        }
+        return (wsId, task)
+    }
+
+    private static func multicaContext(
+        _ ctx: MulticaIssueContext,
+        matchesPathWorkspaceId pathWsId: String,
+        taskShortId pathTask: String,
+        fallbackWorkspaceId: String? = nil
+    ) -> Bool {
+        let ctxWsId = (ctx.workspaceId ?? fallbackWorkspaceId)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let ctxWsId, !ctxWsId.isEmpty,
+              ctxWsId.caseInsensitiveCompare(pathWsId) == .orderedSame else {
+            return false
+        }
+        if let shortId = ctx.taskShortId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !shortId.isEmpty,
+           shortId.caseInsensitiveCompare(pathTask) == .orderedSame {
+            return true
+        }
+        if matchesTaskToken(pathTask, againstIssueId: ctx.issueId) {
+            return true
+        }
+        if let rootIssueId = ctx.rootIssueId,
+           matchesTaskToken(pathTask, againstIssueId: rootIssueId) {
+            return true
+        }
+        if let tree = ctx.issueTree,
+           tree.contains(where: { matchesTaskToken(pathTask, againstIssueId: $0.id) }) {
+            return true
+        }
+        return false
+    }
+
+    private static func matchesTaskToken(_ token: String, againstIssueId rawIssueId: String) -> Bool {
+        let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedIssueId = rawIssueId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedToken.isEmpty, !trimmedIssueId.isEmpty else { return false }
+        if trimmedIssueId.caseInsensitiveCompare(trimmedToken) == .orderedSame {
+            return true
+        }
+        return trimmedToken.count >= 6
+            && trimmedIssueId.lowercased().hasPrefix(trimmedToken.lowercased())
     }
 
     /// 每 5 秒扫一次过期请求（只在真有请求时跑，处理完自动停）。
@@ -4577,10 +4638,7 @@ public final class PulseStore {
 
     public var selectedWorkspace: WorkspaceSummary? {
         guard let selectedWorkspaceId else { return nil }
-        if focusMineOnly {
-            return workspaces.first { $0.id == selectedWorkspaceId && isWorkspaceFocused($0) }
-        }
-        return workspaces.first { $0.id == selectedWorkspaceId }
+        return workspaces.first { $0.id == selectedWorkspaceId && isWorkspaceFocused($0) }
     }
 
     /// 全局面板里真正在跑的 worker 总数：优先使用 daemon 下发的 SSOT `notchState.activeTaskCount`，
@@ -4591,7 +4649,7 @@ public final class PulseStore {
             return notch.activeTaskCount
         }
         if !workspaces.isEmpty {
-            let pool = focusMineOnly ? displayWorkspaces : workspaces
+            let pool = displayWorkspaces
             return pool.reduce(0) { $0 + ($1.isBusy ? max(1, $1.activeWorkerCount) : 0) }
         }
         return sessions.reduce(into: 0) { count, session in
@@ -5206,9 +5264,35 @@ public final class PulseStore {
                 ownerName: workspace.ownerName
             )
         }
-        if workspaces != projectedWorkspaces {
-            workspaces = projectedWorkspaces
+        let stabilizedWorkspaces = stabilizeWorkspaceOrder(projectedWorkspaces)
+        if workspaces != stabilizedWorkspaces {
+            workspaces = stabilizedWorkspaces
         }
+    }
+
+    /// 锁定顶部项目 Tab 槽位顺序：
+    /// 1) 按 `workspaceStabilityKey` 去重，保留 Daemon 传入的第一条代表项；
+    /// 2) 仅移除本轮已消失的 key，其余既有 Tab 相对顺序纹丝不动；
+    /// 3) 新出现的 key 按 Daemon 传入顺序追加到槽位表末尾。
+    private func stabilizeWorkspaceOrder(_ projectedWorkspaces: [WorkspaceSummary]) -> [WorkspaceSummary] {
+        var deduplicatedByKey: [String: WorkspaceSummary] = [:]
+        var incomingKeysInOrder: [String] = []
+        for workspace in projectedWorkspaces {
+            let key = Self.workspaceStabilityKey(for: workspace)
+            if deduplicatedByKey[key] == nil {
+                deduplicatedByKey[key] = workspace
+                incomingKeysInOrder.append(key)
+            }
+        }
+
+        stableWorkspaceOrderKeys.removeAll { deduplicatedByKey[$0] == nil }
+
+        let existingKeys = Set(stableWorkspaceOrderKeys)
+        for key in incomingKeysInOrder where !existingKeys.contains(key) {
+            stableWorkspaceOrderKeys.append(key)
+        }
+
+        return stableWorkspaceOrderKeys.compactMap { deduplicatedByKey[$0] }
     }
 
     // MARK: - 主动告警冒泡横幅
@@ -5223,7 +5307,7 @@ public final class PulseStore {
         // 1) 收集当前所有活跃告警（带指纹）。
         var active: [(wave: WorkWave, fingerprint: String, signal: AlertSignal, workspaceId: String, projectName: String)] = []
         for workspace in workspaces {
-            if focusMineOnly && !isWorkspaceFocused(workspace) { continue }
+            guard isWorkspaceFocused(workspace) else { continue }
             for wave in workspace.waves {
                 guard let signal = alertBannerSignal(for: wave, in: workspace) else { continue }
                 active.append(
@@ -5354,7 +5438,7 @@ public final class PulseStore {
     }
 
     private func evaluateRedAlertSoundTransitions(presentedCriticalBanner: Bool) {
-        let visibleWorkspaces = focusMineOnly ? workspaces.filter { isWorkspaceFocused($0) } : workspaces
+        let visibleWorkspaces = workspaces.filter { isWorkspaceFocused($0) }
         let currentRedIds = Set(visibleWorkspaces.filter(\.hasVisibleRedAlert).map(\.id))
         guard hasSeededRedAlertWorkspaces else {
             previousRedAlertWorkspaceIds = currentRedIds
@@ -5609,7 +5693,7 @@ public final class PulseStore {
     /// 工作区选择的合法性维护：用户显式选过就保留（除非该工作区消失），
     /// 否则自动落到「最忙 / 最新」的项目上，并把会话选择同步到该项目主会话。
     private func reconcileWorkspaceSelection() {
-        let candidates = focusMineOnly ? displayWorkspaces : workspaces
+        let candidates = displayWorkspaces
         guard !candidates.isEmpty else {
             selectedWorkspaceId = nil
             return
@@ -5813,7 +5897,7 @@ public final class PulseStore {
 
         for (unitKey, prevUnit) in previousUnits where currentUnits[unitKey] == nil {
             guard let workspace = workspaceById[prevUnit.workspaceId] else { continue }
-            if focusMineOnly && !isWorkspaceFocused(workspace) { continue }
+            guard isWorkspaceFocused(workspace) else { continue }
             let finishedWave: WorkWave?
             if let issueKey = prevUnit.multicaIssueKey {
                 finishedWave = workspace.waves.first(where: { !$0.isRunning && waveIssueKey($0) == issueKey })

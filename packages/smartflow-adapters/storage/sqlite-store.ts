@@ -1864,4 +1864,54 @@ export class SqliteTraceStore implements TraceStore {
       throw err;
     }
   }
+
+  listRecentPolicyHits(
+    options: { sinceMs?: number; ruleKind?: string; limit?: number } = {},
+  ): PolicyHitRecord[] {
+    const conditions: string[] = [];
+    const params: Array<number | string> = [];
+    if (options.sinceMs != null) {
+      conditions.push("timestamp >= ?");
+      params.push(options.sinceMs);
+    }
+    if (options.ruleKind != null && options.ruleKind.length > 0) {
+      conditions.push("rule_kind = ?");
+      params.push(options.ruleKind);
+    }
+    const rawLimit = options.limit ?? 200;
+    const limit = Math.max(
+      1,
+      Math.min(500, Number.isFinite(rawLimit) ? Math.floor(rawLimit) : 200),
+    );
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT hit_id, timestamp, agent, project_key, rule_id, rule_kind,
+                  decision, tool_name, target, asset_id
+           FROM policy_hits
+           ${where}
+           ORDER BY timestamp DESC, hit_id ASC
+           LIMIT ?`,
+        )
+        .all(...params, limit) as Record<string, unknown>[];
+      return rows.map((r) => ({
+        hitId: String(r.hit_id),
+        timestamp: Number(r.timestamp),
+        agent: String(r.agent),
+        ...(r.project_key != null ? { projectKey: String(r.project_key) } : {}),
+        ruleId: String(r.rule_id),
+        ruleKind: String(r.rule_kind) as PolicyHitRecord["ruleKind"],
+        decision: String(r.decision) as PolicyHitRecord["decision"],
+        ...(r.tool_name != null ? { toolName: String(r.tool_name) } : {}),
+        ...(r.target != null ? { target: String(r.target) } : {}),
+        ...(r.asset_id != null ? { assetId: String(r.asset_id) } : {}),
+      }));
+    } catch (err) {
+      if (err instanceof Error && /no such table/i.test(err.message)) {
+        return [];
+      }
+      throw err;
+    }
+  }
 }

@@ -20,11 +20,9 @@ import type {
 import type { ForegroundDeferralDecision } from './foreground-deferral.js';
 import { collapse, nonEmpty, type SessionRecord } from './session-helpers.js';
 
-/** 交互请求默认存活时长（hook 没给 expiresAt 时）。 */
-const DEFAULT_INTERACTION_TTL_MS = 600_000;
-/** 超时定时器上下限：太短会在 UI 连上之前就回退，太长会把 hook 挂死。 */
+/** 显式超时定时器上下限：太短会在 UI 连上之前就回退，太长不超过 Node 32-bit setTimeout 上限。 */
 const MIN_INTERACTION_TTL_MS = 1_000;
-const MAX_INTERACTION_TTL_MS = 900_000;
+const MAX_SAFE_TIMEOUT_MS = 2_147_483_647;
 
 const ORPHAN_DRAIN_EVENT_KINDS: ReadonlySet<BeaconEventKind> = new Set([
   'tool_end',
@@ -425,7 +423,7 @@ export class InteractionBroker {
     );
   }
 
-  /** 入队挂起请求，设置超时定时器，同步会话 `waiting_user` 并广播 `interaction_prompt`。 */
+  /** 入队挂起请求，按需设置超时定时器（expiresAt <= 0 时无限等待），同步会话 `waiting_user` 并广播 `interaction_prompt`。 */
   enqueue(
     request: InteractionRequest,
     options?: { readonly isRequesterAlive?: () => boolean },
@@ -477,20 +475,23 @@ export class InteractionBroker {
 
     return new Promise<InteractionResponse>((resolve) => {
       const now = this.options.now();
-      const rawTtl =
-        Number.isFinite(enriched.expiresAt) && enriched.expiresAt > 0
-          ? enriched.expiresAt - now
-          : DEFAULT_INTERACTION_TTL_MS;
-      const ttl = Math.max(
-        MIN_INTERACTION_TTL_MS,
-        Math.min(MAX_INTERACTION_TTL_MS, rawTtl > 0 ? rawTtl : DEFAULT_INTERACTION_TTL_MS),
-      );
+      const hasExplicitDeadline = Number.isFinite(enriched.expiresAt) && enriched.expiresAt > 0;
+      const ttl = hasExplicitDeadline
+        ? Math.max(
+            MIN_INTERACTION_TTL_MS,
+            Math.min(
+              MAX_SAFE_TIMEOUT_MS,
+              enriched.expiresAt - now > 0 ? enriched.expiresAt - now : MIN_INTERACTION_TTL_MS,
+            ),
+          )
+        : undefined;
+      const deadlineAt = ttl !== undefined ? now + ttl : Number.POSITIVE_INFINITY;
 
       const record = this.options.findSession(enriched);
       const entry: PendingInteractionEntry = {
         request: enriched,
         resolve,
-        deadlineAt: now + ttl,
+        deadlineAt,
         ...(record === undefined
           ? {}
           : {
@@ -503,12 +504,14 @@ export class InteractionBroker {
       // 先入队再广播：UI 的回执必须先能找到挂起项。
       this.pendingInteractions.set(enriched.requestId, entry);
 
-      const timer = setTimeout(() => {
-        this.options.log(`交互请求超时回退（${enriched.requestId}）：${enriched.toolName}`);
-        this.settle(enriched.requestId, fallback('timeout'));
-      }, ttl);
-      if (typeof timer.unref === 'function') timer.unref();
-      entry.timer = timer;
+      if (ttl !== undefined) {
+        const timer = setTimeout(() => {
+          this.options.log(`交互请求超时回退（${enriched.requestId}）：${enriched.toolName}`);
+          this.settle(enriched.requestId, fallback('timeout'));
+        }, ttl);
+        if (typeof timer.unref === 'function') timer.unref();
+        entry.timer = timer;
+      }
 
       this.applyWaitingUserState(record, enriched);
       this.options.broadcast({

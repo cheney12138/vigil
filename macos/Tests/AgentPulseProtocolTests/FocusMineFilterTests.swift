@@ -65,6 +65,7 @@ final class FocusMineFilterTests: XCTestCase {
         ownership: MulticaOwnership?,
         ownerName: String? = nil,
         isBusy: Bool = true,
+        includeWave: Bool = true,
         lastActivityAt: Double = 1_759_260_000_000
     ) -> WorkspaceSummary {
         let issue = MulticaIssueContext(
@@ -138,7 +139,7 @@ final class FocusMineFilterTests: XCTestCase {
             health: .healthy,
             lastActivityAt: lastActivityAt,
             headline: "\(projectName) 进度",
-            waves: [wave],
+            waves: includeWave ? [wave] : [],
             multicaRequirement: issue,
             ownership: ownership,
             ownerName: ownerName
@@ -321,10 +322,10 @@ final class FocusMineFilterTests: XCTestCase {
         XCTAssertNil(nodes[3].ownerName)
     }
 
-    // MARK: - 2. Focus Filter Behavior & Tab Cycling
+    // MARK: - 2. Strict Multica Visibility & Tab Cycling
 
     @MainActor
-    func testFocusMineOnlyFiltersDisplayWorkspacesCountsHiddenAndCyclesVisibleTabs() {
+    func testStrictMulticaVisibilityRequiresMineOwnershipAndLocalWavesAndCyclesVisibleTabs() {
         let defaults = makeIsolatedDefaults()
         let store = PulseStore(userDefaults: defaults)
 
@@ -336,6 +337,15 @@ final class FocusMineFilterTests: XCTestCase {
             ownership: .mine,
             ownerName: "我",
             lastActivityAt: 3000
+        )
+        let mineEmptyWavesWs = makeMulticaWorkspace(
+            id: "multica:mine-empty-1",
+            projectName: "MineRemoteOnly",
+            issueId: "mine-empty-1",
+            ownership: .mine,
+            ownerName: "我",
+            includeWave: false,
+            lastActivityAt: 3500
         )
         let othersWs = makeMulticaWorkspace(
             id: "multica:others-1",
@@ -362,40 +372,26 @@ final class FocusMineFilterTests: XCTestCase {
 
         store.applySnapshot(
             sessions: [],
-            workspaces: [localWs, mineWs, othersWs, unknownWs, nilOwnershipMulticaWs]
+            workspaces: [localWs, mineWs, mineEmptyWavesWs, othersWs, unknownWs, nilOwnershipMulticaWs]
         )
 
-        // 默认开启「只看我的」
-        XCTAssertTrue(store.focusMineOnly)
         XCTAssertTrue(store.hasAnyMulticaWorkspace)
-        XCTAssertEqual(store.allDeduplicatedWorkspaces.count, 5)
+        XCTAssertEqual(store.allDeduplicatedWorkspaces.count, 6)
+        XCTAssertTrue(store.isWorkspaceFocused(localWs))
+        XCTAssertTrue(store.isWorkspaceFocused(mineWs))
+        XCTAssertFalse(store.isWorkspaceFocused(mineEmptyWavesWs))
+        XCTAssertFalse(store.isWorkspaceFocused(othersWs))
+        XCTAssertFalse(store.isWorkspaceFocused(unknownWs))
+        XCTAssertFalse(store.isWorkspaceFocused(nilOwnershipMulticaWs))
         XCTAssertEqual(store.displayWorkspaces.map(\.id), [localWs.id, mineWs.id])
-        XCTAssertEqual(store.hiddenUnfocusedWorkspaceCount, 3)
 
-        // 关闭筛选后全量可见，并选中 others 工作区
-        store.toggleFocusMineOnly()
-        XCTAssertFalse(store.focusMineOnly)
-        XCTAssertEqual(store.toastMessage, "已显示全部任务")
-        XCTAssertEqual(store.displayWorkspaces.count, 5)
-        XCTAssertEqual(store.hiddenUnfocusedWorkspaceCount, 0)
-
-        store.selectWorkspace(othersWs.id)
-        XCTAssertEqual(store.selectedWorkspaceId, othersWs.id)
-
-        // 再次开启「只看我的」，自动切离被隐藏的 othersWs
-        store.toggleFocusMineOnly()
-        XCTAssertTrue(store.focusMineOnly)
-        XCTAssertEqual(store.toastMessage, "已只看我的任务")
-        XCTAssertEqual(store.displayWorkspaces.map(\.id), [localWs.id, mineWs.id])
-        XCTAssertEqual(store.hiddenUnfocusedWorkspaceCount, 3)
-
-        // Selection automatically moved away from hidden othersWs to first visible workspace
+        // Attempting to select any hidden workspace (others / unknown / mine with zero local waves) is ignored
         XCTAssertEqual(store.selectedWorkspaceId, localWs.id)
-
-        // Attempting to select a hidden workspace while focusMineOnly == true is ignored
         store.selectWorkspace(othersWs.id)
         XCTAssertEqual(store.selectedWorkspaceId, localWs.id)
         store.selectWorkspace(unknownWs.id)
+        XCTAssertEqual(store.selectedWorkspaceId, localWs.id)
+        store.selectWorkspace(mineEmptyWavesWs.id)
         XCTAssertEqual(store.selectedWorkspaceId, localWs.id)
 
         // Tab cycling only visits visible workspaces: localWs -> mineWs -> localWs
@@ -407,15 +403,15 @@ final class FocusMineFilterTests: XCTestCase {
         // Re-applying snapshot keeps selection inside visible workspaces even if othersWs has newer activity
         store.applySnapshot(
             sessions: [],
-            workspaces: [othersWs, unknownWs, nilOwnershipMulticaWs, localWs, mineWs]
+            workspaces: [othersWs, unknownWs, nilOwnershipMulticaWs, mineEmptyWavesWs, localWs, mineWs]
         )
         XCTAssertTrue([localWs.id, mineWs.id].contains(store.selectedWorkspaceId))
     }
 
-    // MARK: - 3. Manual Claim / Unclaim & IPC Sync
+    // MARK: - 3. IPC Focus Filter Sync
 
     @MainActor
-    func testToggleClaimWorkspaceUpdatesVisibilityPersistenceAndSendsIpcMessage() throws {
+    func testSyncFocusFilterToDaemonSendsStrictMineOnlyWithEmptyClaimedKeys() throws {
         let defaults = makeIsolatedDefaults()
         let client = PulseSocketClient(socketPath: "/tmp/agent-pulse-focus-mine-\(UUID().uuidString).sock")
         let recorder = SentRawJsonRecorder()
@@ -445,7 +441,7 @@ final class FocusMineFilterTests: XCTestCase {
             ownership: .unknown
         )
 
-        // First .snapshot message auto-syncs focus filter once
+        // First .snapshot message auto-syncs focus filter once with strict mine-only & empty claimedKeys
         store.handle(
             .snapshot(
                 sessions: [],
@@ -464,197 +460,169 @@ final class FocusMineFilterTests: XCTestCase {
         XCTAssertEqual(initialSync["type"] as? String, "focus_filter_update")
         XCTAssertEqual(initialSync["focusMineOnly"] as? Bool, true)
         XCTAssertEqual(initialSync["claimedKeys"] as? [String], [])
-
-        // 默认即开启 focusMineOnly -> 两个非本人工作区均隐藏
-        XCTAssertTrue(store.focusMineOnly)
         XCTAssertTrue(store.displayWorkspaces.isEmpty)
-        XCTAssertEqual(store.hiddenUnfocusedWorkspaceCount, 2)
         XCTAssertNil(store.selectedWorkspace)
 
-        // 关闭筛选 -> 全量可见，再重新开启
-        store.toggleFocusMineOnly()
-        let filterOffMsg = try decodeJsonObject(try XCTUnwrap(recorder.last()))
-        XCTAssertEqual(filterOffMsg["focusMineOnly"] as? Bool, false)
-        XCTAssertEqual(store.displayWorkspaces.count, 2)
-
-        store.toggleFocusMineOnly()
-        XCTAssertTrue(store.displayWorkspaces.isEmpty)
-        XCTAssertEqual(store.hiddenUnfocusedWorkspaceCount, 2)
-        XCTAssertNil(store.selectedWorkspace)
-
-        let filterOnMsg = try decodeJsonObject(try XCTUnwrap(recorder.last()))
-        XCTAssertEqual(filterOnMsg["type"] as? String, "focus_filter_update")
-        XCTAssertEqual(filterOnMsg["focusMineOnly"] as? Bool, true)
-        XCTAssertEqual(filterOnMsg["claimedKeys"] as? [String], [])
-
-        // Claim othersWs -> immediately visible
-        store.toggleClaimWorkspace(othersWs)
-        XCTAssertTrue(store.isWorkspaceClaimed(othersWs))
-        XCTAssertEqual(store.toastMessage, "已认领，在「只看我的」中会持续显示")
-        XCTAssertEqual(store.displayWorkspaces.map(\.id), [othersWs.id])
-        XCTAssertEqual(store.hiddenUnfocusedWorkspaceCount, 1)
-
-        let claimMsg = try decodeJsonObject(try XCTUnwrap(recorder.last()))
-        XCTAssertEqual(claimMsg["type"] as? String, "focus_filter_update")
-        XCTAssertEqual(claimMsg["focusMineOnly"] as? Bool, true)
-        let claimedKeys = Set(claimMsg["claimedKeys"] as? [String] ?? [])
-        XCTAssertTrue(claimedKeys.contains("multica:others-2"))
-        XCTAssertTrue(claimedKeys.contains("root-others-2"))
-
-        // Reload from same UserDefaults verifies persistence of both flags & claimed keys
-        let reloaded = PulseStore(userDefaults: defaults)
-        XCTAssertTrue(reloaded.focusMineOnly)
-        XCTAssertTrue(reloaded.isWorkspaceClaimed(othersWs))
-        XCTAssertFalse(reloaded.isWorkspaceClaimed(unknownWs))
-
-        // Claim unknownWs -> visible, then unclaim -> hidden again
-        store.toggleClaimWorkspace(unknownWs)
-        XCTAssertTrue(store.isWorkspaceClaimed(unknownWs))
-        XCTAssertEqual(store.displayWorkspaces.map(\.id), [othersWs.id, unknownWs.id])
-        XCTAssertEqual(store.hiddenUnfocusedWorkspaceCount, 0)
-
-        store.toggleClaimWorkspace(unknownWs)
-        XCTAssertFalse(store.isWorkspaceClaimed(unknownWs))
-        XCTAssertEqual(store.toastMessage, "已取消认领")
-        XCTAssertEqual(store.displayWorkspaces.map(\.id), [othersWs.id])
-        XCTAssertEqual(store.hiddenUnfocusedWorkspaceCount, 1)
-
-        let unclaimMsg = try decodeJsonObject(try XCTUnwrap(recorder.last()))
-        XCTAssertEqual(unclaimMsg["type"] as? String, "focus_filter_update")
-        let remainingKeys = Set(unclaimMsg["claimedKeys"] as? [String] ?? [])
-        XCTAssertFalse(remainingKeys.contains("multica:unknown-2"))
-        XCTAssertFalse(remainingKeys.contains("issue-unknown-2"))
-        XCTAssertTrue(remainingKeys.contains("multica:others-2"))
+        // Explicit syncFocusFilterToDaemon keeps sending focusMineOnly: true, claimedKeys: []
+        store.syncFocusFilterToDaemon()
+        let explicitSync = try decodeJsonObject(try XCTUnwrap(recorder.last()))
+        XCTAssertEqual(explicitSync["type"] as? String, "focus_filter_update")
+        XCTAssertEqual(explicitSync["focusMineOnly"] as? Bool, true)
+        XCTAssertEqual(explicitSync["claimedKeys"] as? [String], [])
     }
 
-    // MARK: - 4. Shared Parent Sub-Issue & Wave Filtering (TRA-1847)
+    // MARK: - 4. Shared Parent Sub-Issue & Wave Filtering (TRA-1847 -> TRA-1850 / TRA-1851)
 
     @MainActor
-    func testSharedParentRequirementFiltersSubIssuesAndWavesAndSupportsSubIssueClaim() {
+    func testSharedParentOthersRequirementWithLocalMineSubIssueWavesIsVisibleAndFiltersStrictly() {
         let defaults = makeIsolatedDefaults()
         let store = PulseStore(userDefaults: defaults)
-        XCTAssertTrue(store.focusMineOnly)
 
-        var tree: [MulticaIssueNode] = []
-        var waves: [WorkWave] = []
-
-        for idx in 1...8 {
-            let isMine = idx <= 2
-            let nodeId = "sub-\(idx)"
-            let ident = "TRA-\(1847 + idx)"
-            let ownership: MulticaOwnership = isMine ? .mine : .others
-            let ownerName = isMine ? "我" : "同事\(idx)"
-            tree.append(
-                MulticaIssueNode(
-                    id: nodeId,
-                    identifier: ident,
-                    title: "子单 \(idx)",
-                    status: isMine ? "in_progress" : "todo",
-                    statusCategory: isMine ? "started" : "unstarted",
-                    parentIssueId: "root-1847",
-                    assignee: ownerName,
-                    depth: 1,
-                    ownership: ownership,
-                    ownerUserId: isMine ? "u-me" : "u-other-\(idx)",
-                    ownerName: ownerName
-                )
-            )
+        func makeSubWave(
+            id: String,
+            issueId: String,
+            identifier: String,
+            ownership: MulticaOwnership?,
+            ownerName: String?,
+            isRunning: Bool,
+            startedAt: Double
+        ) -> WorkWave {
             let issue = MulticaIssueContext(
-                issueId: nodeId,
-                identifier: ident,
-                title: "子单 \(idx)",
+                issueId: issueId,
+                identifier: identifier,
+                title: "子单 \(identifier)",
                 rootIssueId: "root-1847",
                 rootIdentifier: "TRA-1847",
                 rootTitle: "共享父需求",
                 ownership: ownership,
-                ownerUserId: isMine ? "u-me" : "u-other-\(idx)",
+                ownerUserId: ownership == .mine ? "u-me" : "u-other",
                 ownerName: ownerName
             )
-            waves.append(
-                WorkWave(
-                    id: "wave-\(idx)",
-                    mode: .singleTurn,
-                    title: "子单波次 \(idx)",
-                    summary: "处理中",
-                    decisionNote: nil,
-                    userPrompt: "执行子单 \(idx)",
-                    agentTypes: ["codex"],
-                    orchestratorAgentType: nil,
-                    startedAt: 1_759_260_000_000 + Double(idx * 1000),
-                    endedAt: nil,
-                    isRunning: isMine,
-                    runningWorkerCount: isMine ? 1 : 0,
-                    totalWorkerCount: 1,
-                    health: .healthy,
-                    evidenceLevel: .runtimeProbed,
-                    actionCount: 1,
-                    mutationCount: 0,
-                    verifyPassCount: 0,
-                    verifyFailCount: 0,
-                    touchedFiles: [],
-                    inspectedFiles: [],
-                    primarySessionId: "sess-\(idx)",
-                    primaryTurnId: nil,
-                    turnNumber: 1,
-                    dominantPhase: .mutating,
-                    microSteps: [],
-                    cacheHit: nil,
-                    workers: [],
-                    steeringGuidance: nil,
-                    timeline: nil,
-                    codeChanges: nil,
-                    subagents: nil,
-                    currentStepStartedAt: nil,
-                    currentStepLabel: nil,
-                    activeAlertBanner: nil,
-                    liveProgressNote: nil,
-                    planSteps: nil,
-                    deliveryReceipt: nil,
-                    activeGuardrail: nil,
-                    fileConflicts: nil,
-                    handoffSummary: nil,
-                    policyViolations: nil,
-                    historicalTrap: nil,
-                    stopAttribution: nil,
-                    multicaIssue: issue,
-                    hasAiNarrative: nil,
-                    executionSurface: .headlessOrchestrated
-                )
+            return WorkWave(
+                id: id,
+                mode: .singleTurn,
+                title: "子单波次 \(identifier)",
+                summary: "处理中",
+                decisionNote: nil,
+                userPrompt: "执行子单 \(identifier)",
+                agentTypes: ["codex"],
+                orchestratorAgentType: nil,
+                startedAt: startedAt,
+                endedAt: isRunning ? nil : startedAt + 1000,
+                isRunning: isRunning,
+                runningWorkerCount: isRunning ? 1 : 0,
+                totalWorkerCount: 1,
+                health: .healthy,
+                evidenceLevel: .runtimeProbed,
+                actionCount: 1,
+                mutationCount: 0,
+                verifyPassCount: 0,
+                verifyFailCount: 0,
+                touchedFiles: [],
+                inspectedFiles: [],
+                primarySessionId: "sess-\(id)",
+                primaryTurnId: nil,
+                turnNumber: 1,
+                dominantPhase: .mutating,
+                microSteps: [],
+                cacheHit: nil,
+                workers: [],
+                steeringGuidance: nil,
+                timeline: nil,
+                codeChanges: nil,
+                subagents: nil,
+                currentStepStartedAt: nil,
+                currentStepLabel: nil,
+                activeAlertBanner: nil,
+                liveProgressNote: nil,
+                planSteps: nil,
+                deliveryReceipt: nil,
+                activeGuardrail: nil,
+                fileConflicts: nil,
+                handoffSummary: nil,
+                policyViolations: nil,
+                historicalTrap: nil,
+                stopAttribution: nil,
+                multicaIssue: issue,
+                hasAiNarrative: nil,
+                executionSurface: .headlessOrchestrated
             )
         }
 
-        // 默认 focusMineOnly == true：只保留 2 个 mine 子单与对应波次
-        let visibleDefault = tree.filter { store.isIssueNodeFocused($0, in: waves) }
-        XCTAssertEqual(visibleDefault.map(\.id), ["sub-1", "sub-2"])
-        let focusedWavesDefault = waves.filter { store.isWaveFocused($0) }
-        XCTAssertEqual(focusedWavesDefault.map(\.id), ["wave-1", "wave-2"])
+        let tree: [MulticaIssueNode] = [
+            MulticaIssueNode(id: "sub-1850", identifier: "TRA-1850", title: "我的子单 A", status: "in_progress", statusCategory: "started", parentIssueId: "root-1847", assignee: "我", depth: 1, ownership: .mine, ownerUserId: "u-me", ownerName: "我"),
+            MulticaIssueNode(id: "sub-1851", identifier: "TRA-1851", title: "我的子单 B", status: "in_progress", statusCategory: "started", parentIssueId: "root-1847", assignee: "我", depth: 1, ownership: .mine, ownerUserId: "u-me", ownerName: "我"),
+            MulticaIssueNode(id: "sub-1852", identifier: "TRA-1852", title: "我的远端未运行子单", status: "todo", statusCategory: "unstarted", parentIssueId: "root-1847", assignee: "我", depth: 1, ownership: .mine, ownerUserId: "u-me", ownerName: "我"),
+            MulticaIssueNode(id: "sub-1853", identifier: "TRA-1853", title: "同事子单", status: "in_progress", statusCategory: "started", parentIssueId: "root-1847", assignee: "Alice", depth: 1, ownership: .others, ownerUserId: "u-alice", ownerName: "Alice"),
+            MulticaIssueNode(id: "sub-1854", identifier: "TRA-1854", title: "未知归属子单", status: "in_progress", statusCategory: "started", parentIssueId: "root-1847", depth: 1, ownership: .unknown)
+        ]
 
-        // 认领第 3 个同事子单后变成 3 个可见，且其对应波次也进入 focusedWaves
-        let claimedNode = tree[2]
-        store.toggleClaimIssueNode(claimedNode)
-        XCTAssertTrue(store.isIssueNodeClaimed(claimedNode))
-        let visibleAfterClaim = tree.filter { store.isIssueNodeFocused($0, in: waves) }
-        XCTAssertEqual(visibleAfterClaim.map(\.id), ["sub-1", "sub-2", "sub-3"])
-        let focusedWavesAfterClaim = waves.filter { store.isWaveFocused($0) }
-        XCTAssertEqual(focusedWavesAfterClaim.map(\.id), ["wave-1", "wave-2", "wave-3"])
+        let waves: [WorkWave] = [
+            makeSubWave(id: "wave-1850", issueId: "sub-1850", identifier: "TRA-1850", ownership: .mine, ownerName: "我", isRunning: true, startedAt: 1_759_260_001_000),
+            makeSubWave(id: "wave-1851", issueId: "sub-1851", identifier: "TRA-1851", ownership: .mine, ownerName: "我", isRunning: false, startedAt: 1_759_260_002_000),
+            makeSubWave(id: "wave-1853", issueId: "sub-1853", identifier: "TRA-1853", ownership: .others, ownerName: "Alice", isRunning: true, startedAt: 1_759_260_003_000),
+            makeSubWave(id: "wave-1854", issueId: "sub-1854", identifier: "TRA-1854", ownership: .unknown, ownerName: nil, isRunning: false, startedAt: 1_759_260_004_000)
+        ]
 
-        // 兼容旧版未带节点 ownership 的情况：有 mine 波次兜底可见，无 mine 波次隐藏
-        let legacyMineNode = MulticaIssueNode(id: "sub-1", identifier: "TRA-1848", title: "旧版本人子单", ownership: nil)
-        let legacyOthersNode = MulticaIssueNode(id: "sub-4", identifier: "TRA-1851", title: "旧版他人子单", ownership: nil)
-        XCTAssertTrue(store.isIssueNodeFocused(legacyMineNode, in: waves))
-        XCTAssertFalse(store.isIssueNodeFocused(legacyOthersNode, in: waves))
+        let rootReq = MulticaIssueContext(
+            issueId: "root-1847",
+            identifier: "TRA-1847",
+            title: "同事主导的父需求",
+            rootIssueId: "root-1847",
+            rootIdentifier: "TRA-1847",
+            rootTitle: "同事主导的父需求",
+            rootIssueUrl: "https://multica.example.com/issues/TRA-1847",
+            issueTree: tree,
+            ownership: .others,
+            ownerUserId: "u-alice",
+            ownerName: "Alice"
+        )
+        let sharedWs = WorkspaceSummary(
+            id: "multica:root-1847",
+            projectName: "SharedParent",
+            cwd: "/Users/dev/SharedParent",
+            agentTypes: ["codex"],
+            primarySessionId: "sess-wave-1850",
+            isBusy: true,
+            activeWorkerCount: 1,
+            totalSessionCount: 1,
+            health: .healthy,
+            lastActivityAt: 1_759_260_004_000,
+            headline: "共享父需求推进中",
+            waves: waves,
+            multicaRequirement: rootReq,
+            ownership: .others,
+            ownerName: "Alice"
+        )
 
-        // 关闭筛选后全部 8 个子单可见
-        store.toggleFocusMineOnly()
-        XCTAssertFalse(store.focusMineOnly)
-        let visibleAll = store.focusMineOnly ? tree.filter { store.isIssueNodeFocused($0, in: waves) } : tree
-        XCTAssertEqual(visibleAll.count, 8)
+        // Root requirement is .others, but local sub-issue waves (TRA-1850, TRA-1851) are .mine -> workspace IS visible!
+        XCTAssertTrue(store.isWorkspaceFocused(sharedWs))
+
+        let focusedWaves = waves.filter { store.isWaveFocused($0, in: sharedWs) }
+        XCTAssertEqual(focusedWaves.map(\.id), ["wave-1850", "wave-1851"])
+
+        let visibleNodes = tree.filter { store.isIssueNodeFocused($0, in: waves, workspace: sharedWs) }
+        XCTAssertEqual(visibleNodes.map(\.identifier), ["TRA-1850", "TRA-1851"])
+
+        // Remote-only .mine node (TRA-1852 with zero local waves) is hidden!
+        XCTAssertFalse(store.isIssueNodeFocused(tree[2], in: waves, workspace: sharedWs))
+        // .others and .unknown nodes are hidden even though waves exist!
+        XCTAssertFalse(store.isIssueNodeFocused(tree[3], in: waves, workspace: sharedWs))
+        XCTAssertFalse(store.isIssueNodeFocused(tree[4], in: waves, workspace: sharedWs))
+
+        // Legacy node with ownership == nil: visible only if matching local mine wave exists
+        let legacyMineNode = MulticaIssueNode(id: "sub-1850", identifier: "TRA-1850", title: "旧版本人子单", ownership: nil)
+        let legacyOthersNode = MulticaIssueNode(id: "sub-1853", identifier: "TRA-1853", title: "旧版他人子单", ownership: nil)
+        let legacyRemoteNode = MulticaIssueNode(id: "sub-1852", identifier: "TRA-1852", title: "旧版远端无波次子单", ownership: nil)
+        XCTAssertTrue(store.isIssueNodeFocused(legacyMineNode, in: waves, workspace: sharedWs))
+        XCTAssertFalse(store.isIssueNodeFocused(legacyOthersNode, in: waves, workspace: sharedWs))
+        XCTAssertFalse(store.isIssueNodeFocused(legacyRemoteNode, in: waves, workspace: sharedWs))
     }
 
-    // MARK: - 5. Offscreen SwiftUI Rendering (Header, Filtered & Empty-Filter Views)
+    // MARK: - 5. Offscreen SwiftUI Rendering & Source Guardrail Verification
 
     @MainActor
-    func testDrawerHeaderAndExpandedDrawerRenderOffscreenInFilteredAndEmptyFilterStates() {
+    func testDrawerHeaderAndExpandedDrawerRenderOffscreenAndSourceHasNoLegacyFilterOrEmptyCard() throws {
         let defaults = makeIsolatedDefaults()
         let store = PulseStore(userDefaults: defaults)
         store.isExpanded = true
@@ -668,74 +636,72 @@ final class FocusMineFilterTests: XCTestCase {
             ownership: .others,
             ownerName: "David"
         )
-        let unknownWs = makeMulticaWorkspace(
-            id: "multica:unknown-ui",
-            projectName: "UnknownFeature",
+        let mineEmptyWs = makeMulticaWorkspace(
+            id: "multica:mine-empty-ui",
+            projectName: "MineEmptyFeature",
             issueId: "issue-ui-2",
             identifier: "UI-13",
-            ownership: .unknown
+            ownership: .mine,
+            ownerName: "我",
+            includeWave: false
         )
 
-        // 先切到全部态，渲染常规视图（顶栏已不再包含 FocusMineToggleButton）
-        store.toggleFocusMineOnly()
-        XCTAssertFalse(store.focusMineOnly)
-        store.applySnapshot(sessions: [], workspaces: [othersWs, unknownWs])
-        store.selectWorkspace(othersWs.id)
+        // 1) All workspaces hidden (others + mine-without-local-waves) -> falls through to standard empty state cleanly
+        store.applySnapshot(sessions: [], workspaces: [othersWs, mineEmptyWs])
+        XCTAssertTrue(store.displayWorkspaces.isEmpty)
 
-        // 1) All-tasks state with MulticaRequirementStrip + pure DrawerHeaderView
-        let headerNormal = DrawerHeaderView(store: store, onCollapse: {})
+        let headerEmpty = DrawerHeaderView(store: store, onCollapse: {})
             .frame(width: 610)
             .environment(\.colorScheme, .dark)
-        let headerHost1 = NSHostingView(rootView: headerNormal)
+        let headerHost1 = NSHostingView(rootView: headerEmpty)
         headerHost1.frame = NSRect(x: 0, y: 0, width: 610, height: 42)
         headerHost1.layoutSubtreeIfNeeded()
         XCTAssertGreaterThan(headerHost1.fittingSize.height, 0)
 
-        let drawerNormal = ExpandedDrawerView(store: store, metrics: defaultNotchMetrics, onCollapse: {})
-            .frame(width: 610, height: 420)
+        let drawerEmpty = ExpandedDrawerView(store: store, metrics: defaultNotchMetrics, onCollapse: {})
+            .frame(width: 610, height: 320)
             .environment(\.colorScheme, .dark)
-        let drawerHost1 = NSHostingView(rootView: drawerNormal)
-        drawerHost1.frame = NSRect(x: 0, y: 0, width: 610, height: 420)
+        let drawerHost1 = NSHostingView(rootView: drawerEmpty)
+        drawerHost1.frame = NSRect(x: 0, y: 0, width: 610, height: 320)
         drawerHost1.layoutSubtreeIfNeeded()
         XCTAssertEqual(drawerHost1.frame.width, 610)
 
-        // 2) focusMineOnly == true with 0 visible workspaces -> empty-filter fallback card
-        store.toggleFocusMineOnly()
-        XCTAssertTrue(store.focusMineOnly)
-        XCTAssertTrue(store.displayWorkspaces.isEmpty)
-        XCTAssertEqual(store.hiddenUnfocusedWorkspaceCount, 2)
-
-        let headerFilteredEmpty = DrawerHeaderView(store: store, onCollapse: {})
-            .frame(width: 610)
-            .environment(\.colorScheme, .dark)
-        let headerHost2 = NSHostingView(rootView: headerFilteredEmpty)
-        headerHost2.frame = NSRect(x: 0, y: 0, width: 610, height: 42)
-        headerHost2.layoutSubtreeIfNeeded()
-        XCTAssertGreaterThan(headerHost2.fittingSize.height, 0)
-
-        let drawerEmptyFilter = ExpandedDrawerView(store: store, metrics: defaultNotchMetrics, onCollapse: {})
-            .frame(width: 610, height: 320)
-            .environment(\.colorScheme, .dark)
-        let drawerHost2 = NSHostingView(rootView: drawerEmptyFilter)
-        drawerHost2.frame = NSRect(x: 0, y: 0, width: 610, height: 320)
-        drawerHost2.layoutSubtreeIfNeeded()
-        XCTAssertEqual(drawerHost2.frame.width, 610)
-
-        // 3) Claim one workspace while focusMineOnly == true + shared parent issueTree with mine & others nodes
+        // 2) Shared parent requirement with 2 local mine sub-issues renders cleanly offscreen
         let sharedTree: [MulticaIssueNode] = [
-            MulticaIssueNode(id: "s1", identifier: "TRA-1848", title: "本人子单 A", status: "in_progress", statusCategory: "started", depth: 1, ownership: .mine, ownerName: "我"),
-            MulticaIssueNode(id: "s2", identifier: "TRA-1849", title: "本人子单 B", status: "todo", statusCategory: "unstarted", depth: 1, ownership: .mine, ownerName: "我"),
-            MulticaIssueNode(id: "s3", identifier: "TRA-1850", title: "同事子单 C", status: "in_progress", statusCategory: "started", depth: 1, ownership: .others, ownerName: "Alice"),
+            MulticaIssueNode(id: "s1", identifier: "TRA-1850", title: "本人子单 A", status: "in_progress", statusCategory: "started", depth: 1, ownership: .mine, ownerName: "我"),
+            MulticaIssueNode(id: "s2", identifier: "TRA-1851", title: "本人子单 B", status: "in_progress", statusCategory: "started", depth: 1, ownership: .mine, ownerName: "我"),
+            MulticaIssueNode(id: "s3", identifier: "TRA-1852", title: "远端未执行子单", status: "todo", statusCategory: "unstarted", depth: 1, ownership: .mine, ownerName: "我"),
+            MulticaIssueNode(id: "s4", identifier: "TRA-1853", title: "同事子单 C", status: "in_progress", statusCategory: "started", depth: 1, ownership: .others, ownerName: "Alice"),
         ]
         let sharedReq = MulticaIssueContext(
             issueId: "s1",
-            identifier: "TRA-1848",
+            identifier: "TRA-1850",
             title: "本人子单 A",
             rootIssueId: "root-1847",
             rootIdentifier: "TRA-1847",
             rootTitle: "共享父需求",
             rootIssueUrl: "https://multica.example.com/issues/TRA-1847",
             issueTree: sharedTree,
+            ownership: .others,
+            ownerName: "Alice"
+        )
+        let mineWs1 = makeMulticaWorkspace(
+            id: "multica:s1",
+            projectName: "SharedParent",
+            issueId: "s1",
+            rootIssueId: "root-1847",
+            identifier: "TRA-1850",
+            rootIdentifier: "TRA-1847",
+            ownership: .mine,
+            ownerName: "我"
+        )
+        let mineWs2 = makeMulticaWorkspace(
+            id: "multica:s2",
+            projectName: "SharedParent",
+            issueId: "s2",
+            rootIssueId: "root-1847",
+            identifier: "TRA-1851",
+            rootIdentifier: "TRA-1847",
             ownership: .mine,
             ownerName: "我"
         )
@@ -744,27 +710,39 @@ final class FocusMineFilterTests: XCTestCase {
             projectName: "SharedParent",
             cwd: "/Users/dev/SharedParent",
             agentTypes: ["codex"],
-            primarySessionId: "sess-shared",
+            primarySessionId: "sess-multica:s1",
             isBusy: true,
-            activeWorkerCount: 1,
-            totalSessionCount: 1,
+            activeWorkerCount: 2,
+            totalSessionCount: 2,
             health: .healthy,
             lastActivityAt: 1_759_260_200_000,
             headline: "共享父需求推进中",
-            waves: othersWs.waves,
+            waves: mineWs1.waves + mineWs2.waves,
             multicaRequirement: sharedReq,
-            ownership: .mine,
-            ownerName: "我"
+            ownership: .others,
+            ownerName: "Alice"
         )
-        store.toggleClaimWorkspace(othersWs)
-        store.applySnapshot(sessions: [], workspaces: [sharedWs, othersWs, unknownWs])
-        store.selectWorkspace(sharedWs.id)
-        let drawerSharedFiltered = ExpandedDrawerView(store: store, metrics: defaultNotchMetrics, onCollapse: {})
+        store.applySnapshot(sessions: [], workspaces: [sharedWs, othersWs, mineEmptyWs])
+        XCTAssertEqual(store.displayWorkspaces.map(\.id), [sharedWs.id])
+        XCTAssertEqual(store.selectedWorkspaceId, sharedWs.id)
+
+        let drawerShared = ExpandedDrawerView(store: store, metrics: defaultNotchMetrics, onCollapse: {})
             .frame(width: 610, height: 420)
             .environment(\.colorScheme, .dark)
-        let drawerHost3 = NSHostingView(rootView: drawerSharedFiltered)
-        drawerHost3.frame = NSRect(x: 0, y: 0, width: 610, height: 420)
-        drawerHost3.layoutSubtreeIfNeeded()
-        XCTAssertEqual(drawerHost3.frame.width, 610)
+        let drawerHost2 = NSHostingView(rootView: drawerShared)
+        drawerHost2.frame = NSRect(x: 0, y: 0, width: 610, height: 420)
+        drawerHost2.layoutSubtreeIfNeeded()
+        XCTAssertEqual(drawerHost2.frame.width, 610)
+
+        // 3) Source check: ExpandedDrawerView.swift contains no legacy filter/claim/empty-placeholder copy
+        let testsDir = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let drawerSourceURL = testsDir.appendingPathComponent("Sources/AgentPulseNotch/Views/ExpandedDrawerView.swift")
+        let drawerSource = try String(contentsOf: drawerSourceURL, encoding: .utf8)
+        XCTAssertFalse(drawerSource.contains("看全队"))
+        XCTAssertFalse(drawerSource.contains("只看我的"))
+        XCTAssertFalse(drawerSource.contains("该 Issue 暂无本机执行记录"))
     }
 }

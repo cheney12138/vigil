@@ -360,7 +360,8 @@ public enum FileDiffReader {
     public static func loadDiff(
         cwd: String,
         filePath: String,
-        maxLines: Int = 80
+        maxLines: Int = 80,
+        committedAfterEpochMs: Double? = nil
     ) async -> FileDiffPreview {
         await Task.detached(priority: .userInitiated) {
             let fallbackPath = filePath.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -484,6 +485,63 @@ public enum FileDiffReader {
                         maxLines: maxLines,
                         treatAsUntracked: false
                     )
+                }
+            }
+
+            // 工作区干净且文件属于已追踪文件时，若提供了波次开始时间，尝试回退读取本波次期间已提交的最近一次改动。
+            if !isUntracked,
+               statusResult.exitCode == 0,
+               let thresholdMs = committedAfterEpochMs,
+               thresholdMs > 0 {
+                let logResult = await runGit(
+                    cwd: gitRoot,
+                    arguments: ["log", "-n", "1", "--format=%H%x09%h%x09%ct%x09%s", "--", gitRelativePath]
+                )
+                let logLine = logResult.stdout
+                    .split(separator: "\n", omittingEmptySubsequences: true)
+                    .first
+                    .map(String.init) ?? ""
+                let parts = logLine.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+                if logResult.exitCode == 0,
+                   parts.count >= 3,
+                   !parts[0].isEmpty,
+                   let commitSec = Double(parts[2].trimmingCharacters(in: .whitespacesAndNewlines)),
+                   commitSec * 1000.0 >= thresholdMs - 60_000.0 {
+                    let fullHash = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
+                    let shortHash = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+                    let subject = parts.count > 3
+                        ? parts[3...].joined(separator: "\t").trimmingCharacters(in: .whitespacesAndNewlines)
+                        : ""
+                    let showResult = await runGit(
+                        cwd: gitRoot,
+                        arguments: ["show", "--no-color", "--format=", "-U3", fullHash, "--", gitRelativePath]
+                    )
+                    if showResult.exitCode == 0,
+                       !showResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        let parsed = GitDiffParser.parse(
+                            showResult.stdout,
+                            relativePath: labelPath,
+                            maxLines: maxLines
+                        )
+                        if !parsed.lines.isEmpty {
+                            let metaLine = GitDiffLine(
+                                id: -1,
+                                kind: .meta,
+                                text: "已提交改动 · \(shortHash)\(subject.isEmpty ? "" : " \(subject)")",
+                                oldLineNumber: nil,
+                                newLineNumber: nil
+                            )
+                            return FileDiffPreview(
+                                relativePath: parsed.relativePath,
+                                lines: [metaLine] + parsed.lines,
+                                addedCount: parsed.addedCount,
+                                removedCount: parsed.removedCount,
+                                isTruncated: parsed.isTruncated,
+                                isUntracked: false,
+                                emptyReason: nil
+                            )
+                        }
+                    }
                 }
             }
 
@@ -618,7 +676,7 @@ public enum FileDiffReader {
         return rel
     }
 
-    private static func buildUntrackedPreview(
+    fileprivate static func buildUntrackedPreview(
         fileURL: URL,
         relativePath: String,
         maxLines: Int,
@@ -757,7 +815,7 @@ public enum FileDiffReader {
         )
     }
 
-    private struct GitCommandResult: Sendable {
+    fileprivate struct GitCommandResult: Sendable {
         let exitCode: Int32
         let stdout: String
         let timedOut: Bool
@@ -819,7 +877,7 @@ public enum FileDiffReader {
         }
     }
 
-    private static func runGit(
+    fileprivate static func runGit(
         cwd: String,
         arguments: [String]
     ) async -> GitCommandResult {
@@ -884,6 +942,681 @@ public enum FileDiffReader {
                 gate.finishFromGroup()
             }
         }
+    }
+}
+
+// MARK: - ApprovalGitDiffInspector
+
+public enum ApprovalGitActionKind: String, Equatable, Sendable {
+    case commit
+    case push
+    case stageOrWrite
+}
+
+public struct ApprovalGitDiffTarget: Equatable, Sendable {
+    public let repoPath: String
+    public let repoDisplayName: String
+    public let actionKind: ApprovalGitActionKind
+
+    public init(
+        repoPath: String,
+        repoDisplayName: String,
+        actionKind: ApprovalGitActionKind
+    ) {
+        self.repoPath = repoPath
+        self.repoDisplayName = repoDisplayName
+        self.actionKind = actionKind
+    }
+}
+
+public struct ApprovalChangedFileItem: Identifiable, Equatable, Sendable {
+    public var id: String { relativePath }
+    public let relativePath: String
+    public let statusCode: String
+    public let addedCount: Int
+    public let removedCount: Int
+    public let preview: FileDiffPreview
+
+    public init(
+        relativePath: String,
+        statusCode: String,
+        addedCount: Int,
+        removedCount: Int,
+        preview: FileDiffPreview
+    ) {
+        self.relativePath = relativePath
+        self.statusCode = statusCode
+        self.addedCount = addedCount
+        self.removedCount = removedCount
+        self.preview = preview
+    }
+}
+
+public struct ApprovalRepoDiffSnapshot: Equatable, Sendable {
+    public let repoPath: String
+    public let repoDisplayName: String
+    public let scopeLabel: String
+    public let commitSummary: String?
+    public let files: [ApprovalChangedFileItem]
+    public let emptyReason: String?
+    public let totalFileCount: Int
+    public let maxLinesPerFileLimit: Int
+
+    public var hasTruncatedFiles: Bool {
+        totalFileCount > files.count
+    }
+
+    public init(
+        repoPath: String,
+        repoDisplayName: String,
+        scopeLabel: String,
+        commitSummary: String?,
+        files: [ApprovalChangedFileItem],
+        emptyReason: String?,
+        totalFileCount: Int? = nil,
+        maxLinesPerFileLimit: Int = 80
+    ) {
+        self.repoPath = repoPath
+        self.repoDisplayName = repoDisplayName
+        self.scopeLabel = scopeLabel
+        self.commitSummary = commitSummary
+        self.files = files
+        self.emptyReason = emptyReason
+        self.totalFileCount = max(files.count, totalFileCount ?? files.count)
+        self.maxLinesPerFileLimit = max(1, maxLinesPerFileLimit)
+    }
+}
+
+public enum ApprovalGitDiffInspector {
+    private static let writeSubcommands: Set<String> = [
+        "add",
+        "commit",
+        "push",
+        "merge",
+        "rebase",
+        "cherry-pick",
+        "reset",
+    ]
+
+    public static func extractInspectableGitRepo(
+        command: String?,
+        fallbackCwd: String
+    ) -> ApprovalGitDiffTarget? {
+        guard let rawCommand = command?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawCommand.isEmpty else {
+            return nil
+        }
+
+        let trimmedFallback = normalizePath(fallbackCwd)
+        let segments = splitShellSegments(rawCommand)
+        var lastCdPath: String? = nil
+        var matchedActionKind: ApprovalGitActionKind? = nil
+        var matchedRepoPath: String? = nil
+
+        for segment in segments {
+            let tokens = tokenizeShellWords(segment)
+            guard !tokens.isEmpty else { continue }
+
+            if tokens[0] == "cd", tokens.count >= 2, tokens[1] != "-" {
+                let resolvedCd = resolvePath(tokens[1], base: lastCdPath ?? trimmedFallback)
+                if !resolvedCd.isEmpty {
+                    lastCdPath = resolvedCd
+                }
+                continue
+            }
+
+            if let gitCommand = parseGitCommand(tokens: tokens, baseDir: lastCdPath ?? trimmedFallback),
+               writeSubcommands.contains(gitCommand.subcommand) {
+                let kind: ApprovalGitActionKind
+                switch gitCommand.subcommand {
+                case "push":
+                    kind = .push
+                case "commit":
+                    kind = .commit
+                default:
+                    kind = .stageOrWrite
+                }
+                if let current = matchedActionKind {
+                    if actionPriority(kind) > actionPriority(current) {
+                        matchedActionKind = kind
+                    }
+                } else {
+                    matchedActionKind = kind
+                }
+                if let explicitC = gitCommand.explicitDirectory, !explicitC.isEmpty {
+                    matchedRepoPath = explicitC
+                } else if matchedRepoPath == nil {
+                    matchedRepoPath = lastCdPath ?? trimmedFallback
+                }
+            }
+        }
+
+        guard let actionKind = matchedActionKind else {
+            return nil
+        }
+
+        let resolvedRepo = normalizePath(matchedRepoPath ?? lastCdPath ?? trimmedFallback)
+        guard !resolvedRepo.isEmpty else {
+            return nil
+        }
+
+        return ApprovalGitDiffTarget(
+            repoPath: resolvedRepo,
+            repoDisplayName: meaningfulRepoDisplayName(from: resolvedRepo),
+            actionKind: actionKind
+        )
+    }
+
+    public static func loadRepoChanges(
+        target: ApprovalGitDiffTarget,
+        maxFiles: Int = 12,
+        maxLinesPerFile: Int = 80
+    ) async -> ApprovalRepoDiffSnapshot {
+        await Task.detached(priority: .userInitiated) {
+            let fileLimit = max(1, maxFiles)
+            let lineLimit = max(1, maxLinesPerFile)
+
+            let topLevelResult = await FileDiffReader.runGit(
+                cwd: target.repoPath,
+                arguments: ["rev-parse", "--show-toplevel"]
+            )
+            guard topLevelResult.exitCode == 0 else {
+                let reason = topLevelResult.timedOut
+                    ? "读取仓库改动超时，请稍后重试"
+                    : "当前目录不是有效的 Git 仓库"
+                return ApprovalRepoDiffSnapshot(
+                    repoPath: target.repoPath,
+                    repoDisplayName: target.repoDisplayName,
+                    scopeLabel: target.actionKind == .push ? "即将推送的提交改动" : "本次待提交改动",
+                    commitSummary: nil,
+                    files: [],
+                    emptyReason: reason,
+                    totalFileCount: 0,
+                    maxLinesPerFileLimit: lineLimit
+                )
+            }
+
+            let rawTopLevel = topLevelResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            let repoRoot = rawTopLevel.isEmpty ? target.repoPath : rawTopLevel
+
+            let statusResult = await FileDiffReader.runGit(
+                cwd: repoRoot,
+                arguments: ["-c", "core.quotePath=false", "status", "--porcelain", "-uall"]
+            )
+
+            if statusResult.exitCode == 0 {
+                let entries = parsePorcelainEntries(statusResult.stdout)
+                if !entries.isEmpty {
+                    var items: [ApprovalChangedFileItem] = []
+                    items.reserveCapacity(min(entries.count, fileLimit))
+
+                    for entry in entries.prefix(fileLimit) {
+                        let preview: FileDiffPreview
+                        if entry.statusCode == "??" {
+                            let fileURL = URL(fileURLWithPath: repoRoot).appendingPathComponent(entry.relativePath)
+                            preview = FileDiffReader.buildUntrackedPreview(
+                                fileURL: fileURL,
+                                relativePath: entry.relativePath,
+                                maxLines: lineLimit,
+                                treatAsUntracked: true
+                            )
+                        } else {
+                            let diffOutput = await loadTrackedFileDiff(
+                                repoRoot: repoRoot,
+                                relativePath: entry.relativePath
+                            )
+                            preview = GitDiffParser.parse(
+                                diffOutput,
+                                relativePath: entry.relativePath,
+                                maxLines: lineLimit
+                            )
+                        }
+                        items.append(
+                            ApprovalChangedFileItem(
+                                relativePath: entry.relativePath,
+                                statusCode: entry.statusCode,
+                                addedCount: preview.addedCount,
+                                removedCount: preview.removedCount,
+                                preview: preview
+                            )
+                        )
+                    }
+
+                    return ApprovalRepoDiffSnapshot(
+                        repoPath: repoRoot,
+                        repoDisplayName: target.repoDisplayName,
+                        scopeLabel: "本次待提交改动",
+                        commitSummary: nil,
+                        files: items,
+                        emptyReason: items.isEmpty ? "工作区暂无可预览的文本改动" : nil,
+                        totalFileCount: entries.count,
+                        maxLinesPerFileLimit: lineLimit
+                    )
+                }
+            }
+
+            if target.actionKind == .push {
+                let upstreamLog = await FileDiffReader.runGit(
+                    cwd: repoRoot,
+                    arguments: ["log", "--oneline", "-n", "5", "@{u}..HEAD"]
+                )
+                let hasUpstream = upstreamLog.exitCode == 0
+
+                let commitSummary: String?
+                let rawMultiDiff: String
+                if hasUpstream {
+                    commitSummary = nonEmptyTrimmed(upstreamLog.stdout)
+                    let diffRes = await FileDiffReader.runGit(
+                        cwd: repoRoot,
+                        arguments: ["-c", "core.quotePath=false", "diff", "--no-color", "-U3", "@{u}..HEAD"]
+                    )
+                    rawMultiDiff = diffRes.exitCode == 0 ? diffRes.stdout : ""
+                } else {
+                    let headLog = await FileDiffReader.runGit(
+                        cwd: repoRoot,
+                        arguments: ["log", "--oneline", "-n", "3", "HEAD"]
+                    )
+                    commitSummary = headLog.exitCode == 0 ? nonEmptyTrimmed(headLog.stdout) : nil
+                    let showRes = await FileDiffReader.runGit(
+                        cwd: repoRoot,
+                        arguments: ["-c", "core.quotePath=false", "show", "--no-color", "-U3", "--format=", "HEAD"]
+                    )
+                    rawMultiDiff = showRes.exitCode == 0 ? showRes.stdout : ""
+                }
+
+                let sections = splitMultiFileUnifiedDiff(rawMultiDiff)
+                let items: [ApprovalChangedFileItem] = sections.prefix(fileLimit).map { section in
+                    let preview = GitDiffParser.parse(
+                        section.rawSection,
+                        relativePath: section.relativePath,
+                        maxLines: lineLimit
+                    )
+                    return ApprovalChangedFileItem(
+                        relativePath: section.relativePath,
+                        statusCode: section.statusCode,
+                        addedCount: preview.addedCount,
+                        removedCount: preview.removedCount,
+                        preview: preview
+                    )
+                }
+
+                return ApprovalRepoDiffSnapshot(
+                    repoPath: repoRoot,
+                    repoDisplayName: target.repoDisplayName,
+                    scopeLabel: "即将推送的提交改动",
+                    commitSummary: commitSummary,
+                    files: items,
+                    emptyReason: items.isEmpty ? "当前分支暂无待推送的文件改动" : nil,
+                    totalFileCount: sections.count,
+                    maxLinesPerFileLimit: lineLimit
+                )
+            }
+
+            return ApprovalRepoDiffSnapshot(
+                repoPath: repoRoot,
+                repoDisplayName: target.repoDisplayName,
+                scopeLabel: "本次待提交改动",
+                commitSummary: nil,
+                files: [],
+                emptyReason: "工作区干净，暂无未提交的代码改动",
+                totalFileCount: 0,
+                maxLinesPerFileLimit: lineLimit
+            )
+        }.value
+    }
+
+    // MARK: - Private Helpers
+
+    private static func actionPriority(_ kind: ApprovalGitActionKind) -> Int {
+        switch kind {
+        case .stageOrWrite: return 1
+        case .commit: return 2
+        case .push: return 3
+        }
+    }
+
+    private static func meaningfulRepoDisplayName(from repoPath: String) -> String {
+        let components = URL(fileURLWithPath: repoPath)
+            .standardizedFileURL
+            .pathComponents
+            .filter { $0 != "/" && !$0.isEmpty }
+        return components.last(where: { $0.lowercased() != "workdir" })
+            ?? "仓库"
+    }
+
+    private static func normalizePath(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let expanded: String
+        if trimmed == "~" {
+            expanded = FileManager.default.homeDirectoryForCurrentUser.path
+        } else if trimmed.hasPrefix("~/") {
+            let home = FileManager.default.homeDirectoryForCurrentUser.path
+            let cleanHome = home.count > 1 && home.hasSuffix("/") ? String(home.dropLast()) : home
+            expanded = cleanHome + String(trimmed.dropFirst())
+        } else {
+            expanded = trimmed
+        }
+        if expanded.count > 1 && expanded.hasSuffix("/") {
+            return String(expanded.dropLast())
+        }
+        return expanded
+    }
+
+    private static func resolvePath(_ raw: String, base: String) -> String {
+        let expanded = normalizePath(raw)
+        guard !expanded.isEmpty else { return "" }
+        if expanded.hasPrefix("/") {
+            return URL(fileURLWithPath: expanded).standardizedFileURL.path
+        }
+        let cleanBase = normalizePath(base)
+        guard !cleanBase.isEmpty else { return expanded }
+        return URL(fileURLWithPath: cleanBase, isDirectory: true)
+            .appendingPathComponent(expanded)
+            .standardizedFileURL
+            .path
+    }
+
+    private static func splitShellSegments(_ command: String) -> [String] {
+        var segments: [String] = []
+        var current = ""
+        var quote: Character? = nil
+        var escaped = false
+        let chars = Array(command)
+        var i = 0
+
+        while i < chars.count {
+            let ch = chars[i]
+            if escaped {
+                current.append(ch)
+                escaped = false
+                i += 1
+                continue
+            }
+            if ch == "\\", quote != "'" {
+                current.append(ch)
+                escaped = true
+                i += 1
+                continue
+            }
+            if let q = quote {
+                if ch == q {
+                    quote = nil
+                }
+                current.append(ch)
+                i += 1
+                continue
+            }
+            if ch == "'" || ch == "\"" {
+                quote = ch
+                current.append(ch)
+                i += 1
+                continue
+            }
+            if ch == ";" || ch == "\n" {
+                segments.append(current)
+                current = ""
+                i += 1
+                continue
+            }
+            if ch == "&" || ch == "|" {
+                if i + 1 < chars.count && chars[i + 1] == ch {
+                    segments.append(current)
+                    current = ""
+                    i += 2
+                    continue
+                }
+                if ch == "|" {
+                    segments.append(current)
+                    current = ""
+                    i += 1
+                    continue
+                }
+            }
+            current.append(ch)
+            i += 1
+        }
+        if !current.isEmpty {
+            segments.append(current)
+        }
+        return segments
+    }
+
+    private static func tokenizeShellWords(_ segment: String) -> [String] {
+        var tokens: [String] = []
+        var current = ""
+        var hasToken = false
+        var quote: Character? = nil
+        var escaped = false
+
+        for ch in segment {
+            if escaped {
+                current.append(ch)
+                hasToken = true
+                escaped = false
+                continue
+            }
+            if ch == "\\", quote != "'" {
+                escaped = true
+                hasToken = true
+                continue
+            }
+            if let q = quote {
+                if ch == q {
+                    quote = nil
+                } else {
+                    current.append(ch)
+                }
+                hasToken = true
+                continue
+            }
+            if ch == "'" || ch == "\"" {
+                quote = ch
+                hasToken = true
+                continue
+            }
+            if ch.isWhitespace {
+                if hasToken {
+                    tokens.append(current)
+                    current = ""
+                    hasToken = false
+                }
+                continue
+            }
+            current.append(ch)
+            hasToken = true
+        }
+        if hasToken {
+            tokens.append(current)
+        }
+        return tokens
+    }
+
+    private static func parseGitCommand(
+        tokens: [String],
+        baseDir: String
+    ) -> (subcommand: String, explicitDirectory: String?)? {
+        var idx = 0
+        while idx < tokens.count {
+            let tok = tokens[idx]
+            if tok == "env" || tok == "rtk" {
+                idx += 1
+                continue
+            }
+            if tok.contains("="), !tok.hasPrefix("-"), !tok.hasPrefix("/") {
+                idx += 1
+                continue
+            }
+            break
+        }
+        guard idx < tokens.count else { return nil }
+        let cmd = tokens[idx]
+        guard cmd == "git" || cmd.hasSuffix("/git") else { return nil }
+        idx += 1
+
+        var explicitDirectory: String? = nil
+        let optionsWithValue: Set<String> = [
+            "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix",
+        ]
+
+        while idx < tokens.count {
+            let tok = tokens[idx]
+            if tok == "-C" {
+                if idx + 1 < tokens.count {
+                    explicitDirectory = resolvePath(tokens[idx + 1], base: baseDir)
+                    idx += 2
+                    continue
+                }
+                break
+            }
+            if tok.hasPrefix("-C"), tok.count > 2 {
+                explicitDirectory = resolvePath(String(tok.dropFirst(2)), base: baseDir)
+                idx += 1
+                continue
+            }
+            if optionsWithValue.contains(tok) {
+                idx += 2
+                continue
+            }
+            if tok.hasPrefix("-") {
+                idx += 1
+                continue
+            }
+            return (tok.lowercased(), explicitDirectory)
+        }
+        return nil
+    }
+
+    private static func parsePorcelainEntries(
+        _ stdout: String
+    ) -> [(statusCode: String, relativePath: String)] {
+        let lines = stdout.split(separator: "\n", omittingEmptySubsequences: true)
+        var result: [(statusCode: String, relativePath: String)] = []
+
+        for rawLine in lines {
+            let cleanLine = rawLine.hasSuffix("\r") ? String(rawLine.dropLast()) : String(rawLine)
+            guard cleanLine.count >= 4 else { continue }
+            let xIdx = cleanLine.startIndex
+            let yIdx = cleanLine.index(after: xIdx)
+            let sepIdx = cleanLine.index(after: yIdx)
+            guard cleanLine[sepIdx] == " " || cleanLine[sepIdx] == "\t" else { continue }
+            let x = cleanLine[xIdx]
+            let y = cleanLine[yIdx]
+            let pathStart = cleanLine.index(after: sepIdx)
+            var rawPath = String(cleanLine[pathStart...]).trimmingCharacters(in: .whitespaces)
+            if let arrowRange = rawPath.range(of: " -> ", options: .backwards) {
+                rawPath = String(rawPath[arrowRange.upperBound...])
+            }
+            guard !rawPath.isEmpty, !rawPath.hasSuffix("/") else { continue }
+
+            let statusCode: String
+            if x == "?" && y == "?" {
+                statusCode = "??"
+            } else if x == "A" || y == "A" {
+                statusCode = "A"
+            } else if x == "D" || y == "D" {
+                statusCode = "D"
+            } else {
+                statusCode = "M"
+            }
+            result.append((statusCode, rawPath))
+        }
+        return result
+    }
+
+    private static func loadTrackedFileDiff(
+        repoRoot: String,
+        relativePath: String
+    ) async -> String {
+        let headDiff = await FileDiffReader.runGit(
+            cwd: repoRoot,
+            arguments: ["diff", "--no-color", "-U3", "HEAD", "--", relativePath]
+        )
+        if headDiff.exitCode == 0 {
+            return headDiff.stdout
+        }
+        let cachedDiff = await FileDiffReader.runGit(
+            cwd: repoRoot,
+            arguments: ["diff", "--no-color", "-U3", "--cached", "--", relativePath]
+        )
+        if cachedDiff.exitCode == 0,
+           !cachedDiff.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return cachedDiff.stdout
+        }
+        let workingDiff = await FileDiffReader.runGit(
+            cwd: repoRoot,
+            arguments: ["diff", "--no-color", "-U3", "--", relativePath]
+        )
+        return workingDiff.exitCode == 0 ? workingDiff.stdout : ""
+    }
+
+    private static func splitMultiFileUnifiedDiff(
+        _ rawDiff: String
+    ) -> [(relativePath: String, statusCode: String, rawSection: String)] {
+        let normalized = rawDiff.replacingOccurrences(of: "\r\n", with: "\n")
+        let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var sections: [[String]] = []
+        var current: [String] = []
+
+        for line in lines {
+            if line.hasPrefix("diff --git ") {
+                if !current.isEmpty {
+                    sections.append(current)
+                }
+                current = [line]
+            } else if !current.isEmpty {
+                current.append(line)
+            }
+        }
+        if !current.isEmpty {
+            sections.append(current)
+        }
+
+        return sections.compactMap { sectionLines in
+            guard let header = sectionLines.first else { return nil }
+            var statusCode = "M"
+            var plusPath: String? = nil
+            var minusPath: String? = nil
+            var renameToPath: String? = nil
+
+            for line in sectionLines {
+                if line.hasPrefix("@@") { break }
+                if line.hasPrefix("new file mode ") {
+                    statusCode = "A"
+                } else if line.hasPrefix("deleted file mode ") {
+                    statusCode = "D"
+                } else if line.hasPrefix("+++ b/") {
+                    plusPath = String(line.dropFirst(6))
+                } else if line.hasPrefix("--- a/") {
+                    minusPath = String(line.dropFirst(6))
+                } else if line.hasPrefix("rename to ") {
+                    renameToPath = String(line.dropFirst(10))
+                }
+            }
+
+            let resolvedPath: String?
+            if statusCode == "D" {
+                resolvedPath = minusPath ?? plusPath
+            } else {
+                resolvedPath = plusPath ?? renameToPath ?? minusPath ?? fallbackPathFromDiffHeader(header)
+            }
+            guard let relativePath = resolvedPath, !relativePath.isEmpty else {
+                return nil
+            }
+            return (relativePath, statusCode, sectionLines.joined(separator: "\n"))
+        }
+    }
+
+    private static func fallbackPathFromDiffHeader(_ header: String) -> String? {
+        guard let bRange = header.range(of: " b/", options: .backwards) else { return nil }
+        let path = String(header[bRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return path.isEmpty ? nil : path
+    }
+
+    private static func nonEmptyTrimmed(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 }
 

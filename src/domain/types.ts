@@ -437,7 +437,8 @@ export type SessionHygieneReasonCode =
   | 'multimodal_bloat'
   | 'disk_footprint_bloat'
   | 'latency_degraded'
-  | 'memory_drift_compounded';
+  | 'memory_drift_compounded'
+  | 'idle_cache_cold';
 
 export interface SessionHygieneReason {
   readonly code: SessionHygieneReasonCode;
@@ -490,6 +491,7 @@ export interface SessionHygieneTelemetry {
   readonly latencySampleCount: number;
   readonly hasMemoryDriftAlert: boolean;
   readonly model?: string;
+  readonly lastCacheActivityTs?: number;
 }
 
 /** Deterministic 0-token Session Longevity & Bloat Hygiene report attached to WorkWave. */
@@ -517,6 +519,7 @@ export interface SessionHygieneReport {
   readonly tempFileBytes?: number;
   readonly inspectPath?: string;
   readonly trashablePaths?: readonly string[];
+  readonly idleMinutes?: number;
 }
 
 export type SilentRiskCode =

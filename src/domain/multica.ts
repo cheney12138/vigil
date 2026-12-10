@@ -43,6 +43,11 @@ export interface MulticaWorkdirInfo {
   readonly subRepo?: string;
 }
 
+export interface MulticaWorkspacePathRef {
+  readonly workspaceId: string;
+  readonly taskShortId: string;
+}
+
 export interface MulticaPromptMeta {
   readonly issueId?: string;
   readonly triggerKind: MulticaTriggerKind;
@@ -55,6 +60,8 @@ const RUN_DEFAULT_SUMMARY = '执行 Multica 任务';
 
 const MULTICA_WORKDIR_RE =
   /(?:^|\/)multica_workspaces\/([0-9a-fA-F-]{8,})\/([0-9a-fA-F-]{6,})\/workdir(?:\/([^/]+))?(?:\/|$)/i;
+const MULTICA_WORKSPACE_REF_RE =
+  /(?:^|[\s'"`(,:]|file:\/\/)(?:\/[^\s'"`()]*?)?multica_workspaces\/([0-9a-fA-F-]{8,})\/([0-9a-fA-F-]{6,})(?:\/|[\s'"`),.;:]|$)/giu;
 const MULTICA_HEADER_RE =
   /You are running as a local coding agent for a Multica workspace\./iu;
 const ASSIGNED_ISSUE_ID_RE =
@@ -260,6 +267,34 @@ export function parseMulticaWorkdirPath(cwd: string): MulticaWorkdirInfo | undef
     taskShortId,
     ...(subRepo === undefined ? {} : { subRepo }),
   };
+}
+
+/**
+ * 从任意文本（prompt、路径或工具详情）中提取首次出现的
+ * `multica_workspaces/<workspaceId>/<taskShortId>` 引用（支持有无 `/workdir`）。
+ */
+export function extractMulticaWorkspaceRefFromText(
+  text: string | undefined,
+): MulticaWorkspacePathRef | undefined {
+  if (typeof text !== 'string' || text.length === 0) {
+    return undefined;
+  }
+  const normalized = text.replace(/\\/gu, '/');
+  MULTICA_WORKSPACE_REF_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = MULTICA_WORKSPACE_REF_RE.exec(normalized)) !== null) {
+    const workspaceId = match[1];
+    const taskShortId = match[2];
+    if (
+      workspaceId !== undefined &&
+      taskShortId !== undefined &&
+      /[0-9a-fA-F]/u.test(workspaceId) &&
+      /[0-9a-fA-F]/u.test(taskShortId)
+    ) {
+      return { workspaceId, taskShortId };
+    }
+  }
+  return undefined;
 }
 
 function extractWakeupSummary(text: string): string | undefined {

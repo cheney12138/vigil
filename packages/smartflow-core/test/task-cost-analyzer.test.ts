@@ -3,7 +3,10 @@ import { test } from "node:test";
 import {
   analyzeTaskCosts,
   auditTaskCost,
+  buildGuardrailOpportunities,
+  buildGuardrailScorecard,
   emptyTokenAmount,
+  type PolicyHitRecord,
   type SubagentRun,
   type ToolInvocation,
   type TraceSession,
@@ -434,9 +437,9 @@ test("4. rework_trap_tax attributes trial-and-error trap loops above 15k gate an
   const task = report.topTasks.find((t) => t.sessionId === s.sessionId)!;
   const finding = task.findings.find((f) => f.kind === "rework_trap_tax");
   assert.ok(finding);
-  assert.equal(finding.title, "试错返工与重复纠偏消耗");
+  assert.equal(finding.title, "同一报错反复重试空转");
   assert.equal(finding.actionKind, "distill_asset");
-  assert.ok(finding.habitTip?.includes("经验沉淀"));
+  assert.ok(finding.habitTip?.includes("拦截慢搜索与重复报错空转"));
   assert.equal(finding.wastedBurnTokens, 21_600);
   assert.equal(finding.amplifiedCacheTokens, 0);
   assert.equal(/\bburn\b/i.test(finding.summary), false);
@@ -550,7 +553,7 @@ test("5. subagent_redundancy detects duplicate file reads (<=30% non-failed burn
 
   const finding = task.findings.find((f) => f.kind === "subagent_redundancy");
   assert.ok(finding);
-  assert.equal(finding.title, "子代理失败空转或重复探索");
+  assert.equal(finding.title, "多任务重复读取同一批文件");
   assert.equal(finding.actionKind, "enable_playbook");
   assert.equal(finding.recommendedPlaybookId, "disjoint-parallel-subagents");
   assert.equal(/\bburn\b/i.test(finding.summary), false);
@@ -616,7 +619,7 @@ test("6. small_task_overkill triggers only with subagents (>=5k) and stays silen
   assert.equal(task.scale, "S");
   const finding = task.findings.find((f) => f.kind === "small_task_overkill");
   assert.ok(finding);
-  assert.equal(finding.title, "小任务派发子代理冷启动");
+  assert.equal(finding.title, "简单小改动开了多余的子任务");
   assert.equal(finding.actionKind, "enable_playbook");
   assert.equal(finding.recommendedPlaybookId, "small-task-fast-path");
   assert.equal(finding.wastedBurnTokens, 7_000);
@@ -721,7 +724,7 @@ test("7. cache_cliff catches 350K TTL-expired recomputation across episodes, tra
   assert.ok(ttlEp2);
   const ttlCliff = ttlEp2.findings.find((f) => f.kind === "cache_cliff");
   assert.ok(ttlCliff);
-  assert.equal(ttlCliff.title, "长会话缓存失效全量重算");
+  assert.equal(ttlCliff.title, "长对话停顿后续聊变慢");
   assert.equal(ttlCliff.actionKind, "habit_tip");
   assert.equal(ttlCliff.wastedBurnTokens, 363_000);
   assert.equal(ttlCliff.amplifiedCacheTokens, 0);
@@ -844,4 +847,500 @@ test("8. Anti-Anxiety Gate keeps clean tasks silent, compacts >40-turn timelines
   assert.equal(/\bburn\b/i.test(report.behaviorInsights[0]!.suggestion), false);
   assert.ok(report.behaviorInsights[0]!.evidence.includes("未缓存消耗"));
   assert.ok(report.byAgent.length === 2);
+});
+
+test("9. small_task_overkill stays silent for broad read-only code audit while still catching tiny read-only Q&A with subagents", () => {
+  // Case A: 5 parallel read-only subagents auditing 6+ files -> must NOT trigger small_task_overkill
+  const auditParent = makeSession("claude:broad_audit", { agent: "claude" });
+  const au1 = makeTurn(auditParent.sessionId, 1, "user", { textContent: "全 App 代码安全审计" });
+  const aa1 = makeTurn(auditParent.sessionId, 2, "assistant", {
+    tsOffsetMs: 2_000,
+    burnInput: 4_000,
+    burnOutput: 600,
+  });
+  const auditSessions = [{ session: auditParent, turns: [au1, aa1], invocations: [] as ToolInvocation[] }];
+  for (let i = 1; i <= 5; i++) {
+    const sub = makeSession(`claude:audit_w${i}`, {
+      agent: "claude",
+      parentSessionId: auditParent.sessionId,
+      subagentType: `auditor-${i}`,
+      startedAt: T0 + i * 1_000,
+      lastActiveAt: T0 + i * 1_000 + 8_000,
+    });
+    const sa = makeTurn(sub.sessionId, 1, "assistant", {
+      tsOffsetMs: i * 1_000 + 2_000,
+      burnInput: 100_000,
+      burnOutput: 3_000,
+    });
+    const invs = [
+      makeInv(sub.sessionId, 1, sa.turnId, {
+        actionKind: "file_read",
+        primaryTarget: `/repo/src/mod_${i}_a.ts`,
+      }),
+      makeInv(sub.sessionId, 2, sa.turnId, {
+        actionKind: "file_read",
+        primaryTarget: `/repo/src/mod_${i}_b.ts`,
+      }),
+    ];
+    auditSessions.push({ session: sub, turns: [sa], invocations: invs });
+  }
+
+  // Case B: 3+ subagents with >= 4 unique files -> also silent
+  const midAuditParent = makeSession("claude:mid_audit", { agent: "claude" });
+  const mu1 = makeTurn(midAuditParent.sessionId, 1, "user", { textContent: "跨模块只读排查" });
+  const ma1 = makeTurn(midAuditParent.sessionId, 2, "assistant", {
+    tsOffsetMs: 2_000,
+    burnInput: 3_000,
+    burnOutput: 500,
+  });
+  const midSessions = [{ session: midAuditParent, turns: [mu1, ma1], invocations: [] as ToolInvocation[] }];
+  for (let i = 1; i <= 3; i++) {
+    const sub = makeSession(`claude:mid_w${i}`, {
+      agent: "claude",
+      parentSessionId: midAuditParent.sessionId,
+      subagentType: `scout-${i}`,
+      startedAt: T0 + i * 1_000,
+      lastActiveAt: T0 + i * 1_000 + 5_000,
+    });
+    const sa = makeTurn(sub.sessionId, 1, "assistant", {
+      tsOffsetMs: i * 1_000 + 2_000,
+      burnInput: 10_000,
+      burnOutput: 500,
+    });
+    const invs = [
+      makeInv(sub.sessionId, 1, sa.turnId, {
+        actionKind: "file_read",
+        primaryTarget: `/repo/src/shared_${i}.ts`,
+      }),
+      ...(i === 1
+        ? [
+            makeInv(sub.sessionId, 2, sa.turnId, {
+              actionKind: "file_read",
+              primaryTarget: "/repo/src/shared_4.ts",
+            }),
+          ]
+        : []),
+    ];
+    midSessions.push({ session: sub, turns: [sa], invocations: invs });
+  }
+
+  // Case C: 1 subagent with >= 15 tool calls (via meta_run turns) -> also silent
+  const toolHeavyParent = makeSession("pi:tool_heavy_ro", { agent: "pi" });
+  const thu1 = makeTurn(toolHeavyParent.sessionId, 1, "user", { textContent: "全面梳理构建流程" });
+  const tha1 = makeTurn(toolHeavyParent.sessionId, 2, "assistant", {
+    tsOffsetMs: 2_000,
+    burnInput: 3_000,
+    burnOutput: 400,
+  });
+  const heavyRun: SubagentRun = {
+    runId: "r_heavy_ro",
+    parentSessionId: toolHeavyParent.sessionId,
+    agent: "researcher",
+    model: "claude-sonnet-4",
+    tokens: { burn: { input: 20_000, output: 2_000 }, cache: { read: 0, write: 0 } },
+    turns: 16,
+    exitCode: 0,
+    timestamp: T0 + 3_000,
+  };
+
+  // Case D: Small read-only Q&A reading <= 3 files with subagent -> MUST still trigger small_task_overkill
+  const tinyRoParent = makeSession("pi:tiny_ro_qa", { agent: "pi" });
+  const tru1 = makeTurn(tinyRoParent.sessionId, 1, "user", { textContent: "看下 Button.tsx 接收什么 props" });
+  const tra1 = makeTurn(tinyRoParent.sessionId, 2, "assistant", {
+    tsOffsetMs: 2_000,
+    burnInput: 2_000,
+    burnOutput: 300,
+  });
+  const tinySub = makeSession("pi:tiny_sub", {
+    agent: "pi",
+    parentSessionId: tinyRoParent.sessionId,
+    subagentType: "scout",
+    startedAt: T0 + 3_000,
+    lastActiveAt: T0 + 8_000,
+  });
+  const tsa = makeTurn(tinySub.sessionId, 1, "assistant", {
+    tsOffsetMs: 4_000,
+    burnInput: 7_000,
+    burnOutput: 800,
+  });
+  const tsInv = makeInv(tinySub.sessionId, 1, tsa.turnId, {
+    actionKind: "file_read",
+    primaryTarget: "/repo/src/Button.tsx",
+  });
+
+  const report = analyzeTaskCosts({
+    sessions: [
+      ...auditSessions,
+      ...midSessions,
+      { session: toolHeavyParent, turns: [thu1, tha1], invocations: [] },
+      { session: tinyRoParent, turns: [tru1, tra1], invocations: [] },
+      { session: tinySub, turns: [tsa], invocations: [tsInv] },
+    ],
+    subagentRuns: [heavyRun],
+    days: 7,
+    sinceMs: T0 - 1_000,
+    nowMs: T0 + 100_000,
+  });
+
+  const auditTask = report.topTasks.find((t) => t.sessionId === auditParent.sessionId)!;
+  assert.equal(auditTask.scale, "read_only");
+  assert.equal(auditTask.findings.some((f) => f.kind === "small_task_overkill"), false);
+
+  const midTask = report.topTasks.find((t) => t.sessionId === midAuditParent.sessionId)!;
+  assert.equal(midTask.findings.some((f) => f.kind === "small_task_overkill"), false);
+
+  const heavyTask = report.topTasks.find((t) => t.sessionId === toolHeavyParent.sessionId)!;
+  assert.equal(heavyTask.findings.some((f) => f.kind === "small_task_overkill"), false);
+
+  const tinyTask = report.topTasks.find((t) => t.sessionId === tinyRoParent.sessionId)!;
+  assert.equal(tinyTask.scale, "read_only");
+  assert.equal(tinyTask.findings.some((f) => f.kind === "small_task_overkill"), true);
+});
+
+test("10. buildGuardrailScorecard aggregates all 4 efficiency_guard rules, filters decisions, and caps recentHits at 8", () => {
+  const hits: PolicyHitRecord[] = [
+    {
+      hitId: "h_read_bytes",
+      timestamp: T0 + 10_000,
+      agent: "claude",
+      projectKey: "vigil",
+      ruleId: "efficiency_repeat_large_read",
+      ruleKind: "efficiency_guard",
+      decision: "deny",
+      target: "PulseStore.swift|186368",
+    },
+    {
+      hitId: "h_read_plain",
+      timestamp: T0 + 20_000,
+      agent: "pi",
+      ruleId: "efficiency_repeat_large_read",
+      ruleKind: "efficiency_guard",
+      decision: "deny",
+      target: "AppView.swift",
+    },
+    {
+      hitId: "h_runaway_cat",
+      timestamp: T0 + 30_000,
+      agent: "claude",
+      ruleId: "efficiency_runaway_search",
+      ruleKind: "efficiency_guard",
+      decision: "deny",
+      target: "cat|huge.log|70000",
+    },
+    {
+      hitId: "h_runaway_grep",
+      timestamp: T0 + 40_000,
+      agent: "codex",
+      ruleId: "efficiency_runaway_search",
+      ruleKind: "efficiency_guard",
+      decision: "deny",
+      target: "grep|grep -rn foo .",
+    },
+    {
+      hitId: "h_brake",
+      timestamp: T0 + 50_000,
+      agent: "claude",
+      ruleId: "efficiency_error_loop_brake",
+      ruleKind: "efficiency_guard",
+      decision: "deny",
+      target: "npm test",
+    },
+    {
+      hitId: "h_handoff_allow",
+      timestamp: T0 + 60_000,
+      agent: "claude",
+      ruleId: "efficiency_cold_cache_handoff",
+      ruleKind: "efficiency_guard",
+      decision: "allow",
+      target: "240000|15",
+    },
+    // Ignored: non-efficiency_guard
+    {
+      hitId: "h_ignored_kind",
+      timestamp: T0 + 70_000,
+      agent: "claude",
+      ruleId: "efficiency_repeat_large_read",
+      ruleKind: "code_rule",
+      decision: "deny",
+      target: "foo.ts|50000",
+    },
+    // Ignored: allow on non-handoff rule
+    {
+      hitId: "h_ignored_allow",
+      timestamp: T0 + 80_000,
+      agent: "claude",
+      ruleId: "efficiency_repeat_large_read",
+      ruleKind: "efficiency_guard",
+      decision: "allow",
+      target: "bar.ts|50000",
+    },
+  ];
+
+  // Add 4 more brake hits so total > 8 to verify recentHits cap
+  for (let i = 1; i <= 4; i++) {
+    hits.push({
+      hitId: `h_extra_${i}`,
+      timestamp: T0 + 80_000 + i * 1_000,
+      agent: "pi",
+      ruleId: "efficiency_error_loop_brake",
+      ruleKind: "efficiency_guard",
+      decision: "deny",
+      target: `cargo test #${i}`,
+    });
+  }
+
+  const scorecard = buildGuardrailScorecard(hits);
+  assert.equal(scorecard.repeatLargeReadIntercepts, 2);
+  assert.equal(scorecard.runawayCommandIntercepts, 2);
+  assert.equal(scorecard.errorLoopBrakeIntercepts, 5);
+  assert.equal(scorecard.coldCacheHandoffCount, 1);
+  assert.equal(scorecard.totalIntercepts, 10);
+  assert.equal(scorecard.savedReadBytes, 186_368 + 24_000 + 70_000);
+
+  const expectedTokens =
+    Math.round(186_368 / 3.5) +
+    Math.round(24_000 / 3.5) +
+    Math.round(70_000 / 3.5) +
+    4_000 +
+    5 * 12_000 +
+    Math.round(240_000 * 0.85);
+  assert.equal(scorecard.estimatedSavedTokens, expectedTokens);
+
+  const expectedMinutes = Number((0.25 * 2 + 0.4 + 2.5 + 0.8 * 5 + 0.7).toFixed(1));
+  assert.equal(scorecard.estimatedSavedMinutes, expectedMinutes);
+  assert.equal(scorecard.recentHits.length, 8);
+  assert.equal(scorecard.recentHits[0]!.hitId, "h_extra_4");
+
+  const pulseHit = scorecard.recentHits.find((h) => h.hitId === "h_read_bytes");
+  // h_read_bytes is oldest so outside top 8; verify with 6-item slice
+  assert.equal(pulseHit, undefined);
+  const smallCard = buildGuardrailScorecard(hits.slice(0, 6));
+  const foundPulse = smallCard.recentHits.find((h) => h.hitId === "h_read_bytes")!;
+  assert.equal(foundPulse.targetLabel, "PulseStore.swift (182 KB)");
+  assert.equal(foundPulse.actionLabel, "拦停重复通读大文件");
+  assert.equal(foundPulse.savedBytes, 186_368);
+
+  const foundPlain = smallCard.recentHits.find((h) => h.hitId === "h_read_plain")!;
+  assert.equal(foundPlain.targetLabel, "AppView.swift");
+
+  const foundCat = smallCard.recentHits.find((h) => h.hitId === "h_runaway_cat")!;
+  assert.equal(foundCat.actionLabel, "拦停整份打印大文件");
+
+  const foundGrep = smallCard.recentHits.find((h) => h.hitId === "h_runaway_grep")!;
+  assert.equal(foundGrep.actionLabel, "拦停易卡死的慢搜索");
+  assert.equal(foundGrep.targetLabel, "grep -rn foo .");
+
+  const foundHandoff = smallCard.recentHits.find((h) => h.hitId === "h_handoff_allow")!;
+  assert.equal(foundHandoff.actionLabel, "冷对话一键开新窗");
+  assert.equal(foundHandoff.targetLabel, "约 240K 对话 · 闲置 15 分钟");
+});
+
+test("11. buildGuardrailOpportunities mines repeat_large_read, runaway_command, and cold_cache_alert in fixed 3-item order", () => {
+  // Empty input still returns fixed 3-item array
+  const emptyOpps = buildGuardrailOpportunities([], []);
+  assert.deepEqual(
+    emptyOpps.map((o) => o.guardId),
+    ["repeat_large_read", "runaway_command", "cold_cache_alert"],
+  );
+  assert.equal(emptyOpps[0]!.historicalCount, 0);
+
+  // Session 1: repeat reads on PulseStore.swift (3 consecutive reads, then edit resets, then 2 reads -> 2+1 = 3 repeats; streak max 3)
+  // plus small read (<8000 bytes) ignored, plus runaway grep & find & consecutive failed npm test
+  const s1 = makeSession("claude:opp_1", { agent: "claude" });
+  const u1 = makeTurn(s1.sessionId, 1, "user", { textContent: "排查状态同步与缓存问题" });
+  const a1 = makeTurn(s1.sessionId, 2, "assistant", {
+    model: "claude-sonnet-4",
+    tsOffsetMs: 5_000,
+    burnInput: 4_000,
+    burnOutput: 600,
+    cacheRead: 310_000,
+  });
+  const a2 = makeTurn(s1.sessionId, 3, "assistant", {
+    model: "claude-sonnet-4",
+    tsOffsetMs: 25 * 60_000,
+    burnInput: 320_000,
+    burnOutput: 200,
+    cacheRead: 0,
+  });
+
+  const invs: ToolInvocation[] = [
+    makeInv(s1.sessionId, 1, a1.turnId, {
+      actionKind: "file_read",
+      primaryTarget: "/repo/macos/PulseStore.swift",
+      resultBytes: 35_000,
+    }),
+    makeInv(s1.sessionId, 2, a1.turnId, {
+      actionKind: "file_read",
+      primaryTarget: "/repo/macos/PulseStore.swift",
+      resultBytes: 35_000,
+    }),
+    makeInv(s1.sessionId, 3, a1.turnId, {
+      actionKind: "file_read",
+      primaryTarget: "/repo/macos/PulseStore.swift",
+      resultBytes: 35_000,
+    }),
+    // Write resets streak
+    makeInv(s1.sessionId, 4, a1.turnId, {
+      actionKind: "file_mutate",
+      toolName: "edit",
+      rawToolName: "edit",
+      primaryTarget: "/repo/macos/PulseStore.swift",
+    }),
+    // Read after write (not counted as repeat), followed by another read (counted)
+    makeInv(s1.sessionId, 5, a1.turnId, {
+      actionKind: "file_read",
+      primaryTarget: "/repo/macos/PulseStore.swift",
+      resultBytes: undefined,
+    }),
+    makeInv(s1.sessionId, 6, a1.turnId, {
+      actionKind: "file_read",
+      primaryTarget: "/repo/macos/PulseStore.swift",
+      resultBytes: undefined,
+    }),
+    // Sliced read (with StartLine/EndLine) must NOT be counted as repeat full read
+    makeInv(s1.sessionId, 7, a1.turnId, {
+      actionKind: "file_read",
+      primaryTarget: "/repo/macos/PulseStore.swift",
+      argsJson: '{"path":"/repo/macos/PulseStore.swift","StartLine":1,"EndLine":200}',
+      resultBytes: 15_000,
+    }),
+    // Small snippet reads (<12KB) must be ignored
+    makeInv(s1.sessionId, 8, a1.turnId, {
+      actionKind: "file_read",
+      primaryTarget: "/repo/README.md",
+      resultBytes: 1_200,
+    }),
+    makeInv(s1.sessionId, 9, a1.turnId, {
+      actionKind: "file_read",
+      primaryTarget: "/repo/README.md",
+      resultBytes: 1_200,
+    }),
+    // Runaway grep -rn without excludes (counted), grep on scoped src subdir (ignored), grep with --exclude-dir (ignored), find . without maxdepth (counted)
+    makeInv(s1.sessionId, 10, a1.turnId, {
+      actionKind: "exec",
+      toolName: "bash",
+      rawToolName: "bash",
+      rawCommand: "grep -rn 'foo' .",
+      isError: 0,
+    }),
+    makeInv(s1.sessionId, 11, a1.turnId, {
+      actionKind: "exec",
+      toolName: "bash",
+      rawToolName: "bash",
+      rawCommand: "grep -rn 'interface Foo' src/main/java --include='*.java'",
+      isError: 0,
+    }),
+    makeInv(s1.sessionId, 12, a1.turnId, {
+      actionKind: "exec",
+      toolName: "bash",
+      rawToolName: "bash",
+      rawCommand: "grep -rn --exclude-dir=.git --exclude-dir=node_modules 'foo' .",
+      isError: 0,
+    }),
+    makeInv(s1.sessionId, 13, a1.turnId, {
+      actionKind: "exec",
+      toolName: "bash",
+      rawToolName: "bash",
+      rawCommand: "find . -name '*.swift'",
+      isError: 0,
+    }),
+    // 3rd consecutive identical shell command after 2 failures (counted once)
+    makeInv(s1.sessionId, 14, a1.turnId, {
+      actionKind: "exec",
+      toolName: "bash",
+      rawToolName: "bash",
+      rawCommand: "npm test",
+      cmdSkeleton: "npm test",
+      isError: 1,
+      exitCode: 1,
+    }),
+    makeInv(s1.sessionId, 15, a1.turnId, {
+      actionKind: "exec",
+      toolName: "bash",
+      rawToolName: "bash",
+      rawCommand: "npm test",
+      cmdSkeleton: "npm test",
+      isError: 1,
+      exitCode: 1,
+    }),
+    makeInv(s1.sessionId, 16, a1.turnId, {
+      actionKind: "exec",
+      toolName: "bash",
+      rawToolName: "bash",
+      rawCommand: "npm test",
+      cmdSkeleton: "npm test",
+      isError: 1,
+      exitCode: 1,
+    }),
+  ];
+
+  const report = analyzeTaskCosts({
+    sessions: [{ session: s1, turns: [u1, a1, a2], invocations: invs }],
+    days: 7,
+    sinceMs: T0 - 1_000,
+    nowMs: T0 + 2_000_000,
+  });
+
+  const opps = report.guardrailOpportunities!;
+  assert.equal(opps.length, 3);
+  assert.equal(opps[0]!.guardId, "repeat_large_read");
+  assert.equal(opps[0]!.historicalCount, 3);
+  assert.equal(opps[0]!.affectedTaskCount, 1);
+  assert.equal(opps[0]!.estimatedSaveableTokens, 10_000 + 10_000 + 3_000);
+  assert.ok(opps[0]!.sampleDetail?.includes("PulseStore.swift"));
+  assert.ok(opps[0]!.sampleDetail?.includes("3 次"));
+
+  assert.equal(opps[1]!.guardId, "runaway_command");
+  assert.equal(opps[1]!.historicalCount, 3);
+  assert.equal(opps[1]!.affectedTaskCount, 1);
+  assert.equal(opps[1]!.estimatedSaveableTokens, 4_000 * 2 + 12_000);
+  assert.ok(opps[1]!.sampleDetail?.includes("2 次未排除大目录的递归搜索"));
+  assert.ok(opps[1]!.sampleDetail?.includes("1 次同命令连错后盲目重试"));
+
+  assert.equal(opps[2]!.guardId, "cold_cache_alert");
+  assert.equal(opps[2]!.historicalCount, 1);
+  assert.equal(opps[2]!.affectedTaskCount, 1);
+  assert.equal(opps[2]!.estimatedSaveableTokens, 315_000);
+  assert.ok(opps[2]!.sampleDetail?.includes("320K"));
+});
+
+test("12. auditTaskCost loads efficiency_guard policy_hits via listRecentPolicyHits into guardrailScorecard", () => {
+  let queriedRuleKind: string | undefined;
+  let queriedLimit: number | undefined;
+  const mockStore = {
+    listSessionsWithData() {
+      return [];
+    },
+    listSubagentRuns() {
+      return [];
+    },
+    upsertSubagentRuns() {},
+    recordPolicyHit() {},
+    listPolicyHitStats() {
+      return [];
+    },
+    listRecentPolicyHits(opts?: { sinceMs?: number; ruleKind?: string; limit?: number }) {
+      queriedRuleKind = opts?.ruleKind;
+      queriedLimit = opts?.limit;
+      return [
+        {
+          hitId: "hit_audit_1",
+          timestamp: T0 + 1_000,
+          agent: "claude",
+          ruleId: "efficiency_error_loop_brake",
+          ruleKind: "efficiency_guard" as const,
+          decision: "deny" as const,
+          target: "vitest run",
+        },
+      ];
+    },
+  } as unknown as TraceStore;
+
+  const report = auditTaskCost(mockStore, { days: 7, nowMs: T0 + 10_000 });
+  assert.equal(queriedRuleKind, "efficiency_guard");
+  assert.equal(queriedLimit, 200);
+  assert.equal(report.guardrailScorecard?.totalIntercepts, 1);
+  assert.equal(report.guardrailScorecard?.errorLoopBrakeIntercepts, 1);
+  assert.equal(report.guardrailScorecard?.estimatedSavedTokens, 12_000);
+  assert.equal(report.guardrailOpportunities?.length, 3);
 });

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { AntigravityLiveTailer } from '../src/adapters/antigravity/live-tailer.js';
 import { UnixSocketClient } from '../src/adapters/ipc/unix-socket-client.js';
@@ -399,6 +399,98 @@ describe('交互总线 · 超时', () => {
       'fallback_native',
     );
     expect(bus.daemon.getPendingInteractions()).toHaveLength(0);
+  });
+
+  it('expiresAt 为 0 或缺省时不超时、始终留在 getPendingInteractions() 中，并可通过响应或断连正常收口', async () => {
+    const bus = await startBus();
+    const ui = await connectUi(bus.socketPath);
+    const hookZero = await RawHook.connect(bus.socketPath);
+    const hookOmitted = await RawHook.connect(bus.socketPath);
+
+    // 1) 显式传 expiresAt: 0：留在挂起队列中，直到 UI 主动响应
+    hookZero.send({
+      type: 'interaction_request',
+      request: permissionRequest({ requestId: 'req-no-timeout-zero', expiresAt: 0 }),
+    });
+
+    // 2) 缺省 expiresAt（未传字段）：UnixSocketServer 归一化为 0，同样留在挂起队列中（使用独立 sessionId 避免触发重放去重）
+    const omittedRaw = {
+      ...permissionRequest({ requestId: 'req-no-timeout-omitted', sessionId: 'sess-2' }),
+    } as Record<string, unknown>;
+    delete omittedRaw.expiresAt;
+    hookOmitted.send({ type: 'interaction_request', request: omittedRaw });
+
+    const promptZero = await waitFor(
+      () =>
+        ui.messages.find(
+          (m): m is Extract<IpcServerMessage, { type: 'interaction_prompt' }> =>
+            m.type === 'interaction_prompt' && m.request.requestId === 'req-no-timeout-zero',
+        ),
+      'UI 收到 req-no-timeout-zero',
+    );
+    const promptOmitted = await waitFor(
+      () =>
+        ui.messages.find(
+          (m): m is Extract<IpcServerMessage, { type: 'interaction_prompt' }> =>
+            m.type === 'interaction_prompt' && m.request.requestId === 'req-no-timeout-omitted',
+        ),
+      'UI 收到 req-no-timeout-omitted',
+    );
+    expect(promptZero.request.expiresAt).toBe(0);
+    expect(promptOmitted.request.expiresAt).toBe(0);
+
+    // 即使时间推进很久也不应从挂起队列过期（验证 InteractionBroker 内部 deadlineAt = Infinity）
+    let clockMs = TS;
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+    const brokerCallsBefore = setTimeoutSpy.mock.calls.length;
+    const broker = new InteractionBroker({
+      now: () => clockMs,
+      findSession: () => undefined,
+      getSessionByKey: () => undefined,
+      onSessionUpdated: () => undefined,
+      broadcast: () => undefined,
+      log: () => undefined,
+    });
+    const pendingPromise = broker.enqueue(
+      permissionRequest({ requestId: 'req-broker-forever', expiresAt: 0 }),
+    );
+    expect(setTimeoutSpy.mock.calls.length).toBe(brokerCallsBefore);
+    setTimeoutSpy.mockRestore();
+
+    clockMs += 7 * 24 * 60 * 60 * 1000;
+    expect(broker.getPendingInteractions().map((r) => r.requestId)).toEqual(['req-broker-forever']);
+    broker.handleResponse({ requestId: 'req-broker-forever', action: 'allow' });
+    await expect(pendingPromise).resolves.toMatchObject({
+      requestId: 'req-broker-forever',
+      action: 'allow',
+    });
+    expect(broker.getPendingInteractions()).toHaveLength(0);
+
+    // 3) 真实总线上的两条无超时请求仍在等待中，分别通过 UI 响应与断连收口
+    expect(bus.daemon.getPendingInteractions().map((r) => r.requestId).sort()).toEqual([
+      'req-no-timeout-omitted',
+      'req-no-timeout-zero',
+    ]);
+
+    ui.send({
+      type: 'interaction_response',
+      response: { requestId: 'req-no-timeout-zero', action: 'allow' },
+    });
+    const zeroResult = await waitFor(() => hookZero.results()[0], 'hookZero 收到 allow');
+    expect(zeroResult.response.action).toBe('allow');
+
+    hookOmitted.close();
+    const omittedResolved = await waitFor(
+      () =>
+        ui.messages.find(
+          (m) => m.type === 'interaction_resolved' && m.requestId === 'req-no-timeout-omitted',
+        ),
+      'UI 收到 req-no-timeout-omitted 的 interaction_resolved',
+    );
+    expect(
+      omittedResolved.type === 'interaction_resolved' ? omittedResolved.action : '',
+    ).toBe('fallback_native');
+    await waitFor(() => bus.daemon.getPendingInteractions().length === 0, '无超时挂起队列清空');
   });
 });
 
@@ -981,5 +1073,82 @@ describe('交互总线与 Daemon 稳定性加固', () => {
     expect(stalledRetired?.liveState).toBe('aborted');
     expect(stalledRetired?.isActive).toBe(false);
     expect(stalledRetired?.activeTool).toBeUndefined();
+  });
+
+  it('handleInteractionRequest 消除 workdir 占位名（Multica 拼接 Issue + 仓库名），且 deny 理由注入续改不中止指令', async () => {
+    const bus = await startBus();
+    const ui = await connectUi(bus.socketPath);
+
+    const wsUuid = '019d57d5-a8b9-7e10-810e-a76f9eb2953c';
+    const workdirCwd = `/Users/dev/multica_workspaces/${wsUuid}/a1b2c3d4/workdir`;
+    bus.daemon.handleBatch({
+      sessionId: 'sess-multica-1851',
+      agentType: 'pi',
+      cwd: workdirCwd,
+      events: [
+        {
+          kind: 'session_meta',
+          id: 'm1',
+          parentId: null,
+          ts: TS,
+          sessionId: 'sess-multica-1851',
+          cwd: workdirCwd,
+          agentType: 'pi',
+        },
+        {
+          kind: 'user_prompt',
+          id: 'u1',
+          parentId: 'm1',
+          ts: TS + 10,
+          text: 'You are running as a local coding agent for a Multica workspace.\nYour assigned issue ID is: 11111111-2222-3333-4444-555555551851',
+        },
+        {
+          kind: 'action_started',
+          id: 'a1',
+          parentId: 'u1',
+          ts: TS + 20,
+          callId: 'c1',
+          tool: 'bash',
+          category: 'inspect',
+          command: 'multica issue get 11111111-2222-3333-4444-555555551851 --issue TRA-1851',
+        },
+      ],
+    });
+
+    const reqPromise = bus.daemon.handleInteractionRequest(
+      permissionRequest({
+        requestId: 'req-workdir-clean-1',
+        sessionId: 'sess-multica-1851',
+        cwd: workdirCwd,
+        projectName: 'workdir',
+        command: 'cd /work/project/web_app_checkout && git commit -m "feat: fix"',
+      }),
+      { hasSubscribers: true },
+    );
+
+    const promptMsg = await waitFor(
+      () =>
+        ui.messages.find(
+          (m): m is Extract<IpcServerMessage, { type: 'interaction_prompt' }> =>
+            m.type === 'interaction_prompt' && m.request.requestId === 'req-workdir-clean-1',
+        ),
+      'UI 收到清洗后的 interaction_prompt',
+    );
+    expect(promptMsg.request.projectName).toBe('TRA-1851 · web_app_checkout');
+    expect(promptMsg.request.projectName).not.toBe('workdir');
+
+    ui.send({
+      type: 'interaction_response',
+      response: {
+        requestId: 'req-workdir-clean-1',
+        action: 'deny',
+        reason: '请先补充边界单测',
+      },
+    });
+    const res = await reqPromise;
+    expect(res.action).toBe('deny');
+    expect(res.reason).toContain('请先补充边界单测');
+    expect(res.reason).toContain('请不要中止当前任务');
+    expect(res.reason).toContain('重新验证后再继续');
   });
 });

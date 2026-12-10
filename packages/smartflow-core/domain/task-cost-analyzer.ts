@@ -20,7 +20,7 @@ import { sha1Hex } from "./hash.js";
 import { mineSessionTraps, type SessionFullInput } from "./miner.js";
 import { isTransientAgentSlip } from "./normalizer.js";
 import type { SubagentRun } from "./subagent.js";
-import type { AgentKind, ToolInvocation, TraceSession, TraceTurn } from "./trace.js";
+import type { AgentKind, PolicyHitRecord, ToolInvocation, TraceSession, TraceTurn } from "./trace.js";
 import { totalTokens } from "./usage.js";
 
 export type CostWasteKind =
@@ -127,6 +127,38 @@ export interface BehaviorInsightCard {
   sampleTaskIds: string[];
 }
 
+export interface EfficiencyGuardHitItem {
+  hitId: string;
+  timestamp: number;
+  agent: string;
+  projectKey?: string;
+  ruleId: string;
+  targetLabel: string;
+  actionLabel: string;
+  savedBytes?: number;
+  estimatedSavedTokens: number;
+}
+
+export interface EfficiencyGuardScorecard {
+  totalIntercepts: number;
+  repeatLargeReadIntercepts: number;
+  runawayCommandIntercepts: number;
+  errorLoopBrakeIntercepts: number;
+  coldCacheHandoffCount: number;
+  savedReadBytes: number;
+  estimatedSavedTokens: number;
+  estimatedSavedMinutes: number;
+  recentHits: EfficiencyGuardHitItem[];
+}
+
+export interface EfficiencyGuardOpportunity {
+  guardId: "repeat_large_read" | "runaway_command" | "cold_cache_alert";
+  historicalCount: number;
+  affectedTaskCount: number;
+  estimatedSaveableTokens: number;
+  sampleDetail?: string;
+}
+
 export interface TaskCostAuditReport {
   generatedAt: number;
   days: number;
@@ -156,11 +188,14 @@ export interface TaskCostAuditReport {
   }>;
   behaviorInsights: BehaviorInsightCard[];
   topTasks: TaskCostUnit[];
+  guardrailScorecard?: EfficiencyGuardScorecard;
+  guardrailOpportunities?: EfficiencyGuardOpportunity[];
 }
 
 export interface AnalyzeTaskCostsInput {
   sessions: readonly SessionFullInput[];
   subagentRuns?: readonly SubagentRun[];
+  efficiencyGuardHits?: readonly PolicyHitRecord[];
   days: number;
   sinceMs: number;
   nowMs?: number;
@@ -753,7 +788,7 @@ function diagnoseReworkTrapTax(
   return {
     kind: "rework_trap_tax",
     severity: wastedBurnTokens >= 30_000 || ratio >= 0.3 ? "high" : "medium",
-    title: "试错返工与重复纠偏消耗",
+    title: "同一报错反复重试空转",
     summary: `任务中出现${parts.join("、")}${targetLabel}，返工轮次产生 ${fmtTokens(wastedBurnTokens)} 未缓存消耗（占总消耗 ${(ratio * 100).toFixed(0)}%）。`,
     wastedBurnTokens,
     amplifiedCacheTokens: 0,
@@ -762,7 +797,7 @@ function diagnoseReworkTrapTax(
     ...(highlightTarget ? { highlightTarget } : {}),
     actionKind: "distill_asset",
     habitTip:
-      "把反复踩坑的命令或规范沉淀到「经验沉淀」的脚本/拦截规则中，下次直接 0 Token 命中跳过试错。",
+      "开启「拦截慢搜索与重复报错空转」护栏自动刹车，并把常见踩坑命令沉淀到规则里，避免每次重复试错。",
   };
 }
 
@@ -880,7 +915,7 @@ function diagnoseSubagentRedundancy(
       finalWasted >= 15_000 || failedCount >= 2 || duplicateFiles.length >= 5
         ? "high"
         : "medium",
-    title: "子代理失败空转或重复探索",
+    title: "多任务重复读取同一批文件",
     summary: `共派发 ${attachedSubagents.length} 个子代理，${reasons.join("；")}。`,
     wastedBurnTokens: finalWasted,
     amplifiedCacheTokens: 0,
@@ -889,6 +924,8 @@ function diagnoseSubagentRedundancy(
     ...(duplicateFiles[0] ? { highlightTarget: shortTargetName(duplicateFiles[0]) } : {}),
     actionKind: "enable_playbook",
     recommendedPlaybookId: "disjoint-parallel-subagents",
+    habitTip:
+      "开启「拦截重复通读大文件」护栏，或在并行拆分任务时为每个子任务指定独立文件，避免反复重读同一份代码。",
   };
 }
 
@@ -897,9 +934,20 @@ function diagnoseSmallTaskOverkill(
   attachedSubagents: readonly AttachedSubagent[],
   mutatedFiles: number,
   subagentBurnTokens: number,
+  unionReadFileCount: number,
+  subagentToolCallCount: number,
 ): CostWasteFinding | null {
   if (scale !== "S" && scale !== "read_only") return null;
   if (attachedSubagents.length === 0 || subagentBurnTokens < 5_000) return null;
+
+  if (
+    scale === "read_only" &&
+    (unionReadFileCount >= 6 ||
+      subagentToolCallCount >= 15 ||
+      (attachedSubagents.length >= 3 && unionReadFileCount >= 4))
+  ) {
+    return null;
+  }
 
   const scaleDesc =
     scale === "read_only" ? "该任务属于只读查询" : `该任务仅涉及 ${mutatedFiles} 个文件修改`;
@@ -908,14 +956,16 @@ function diagnoseSmallTaskOverkill(
     kind: "small_task_overkill",
     severity:
       subagentBurnTokens >= 20_000 || attachedSubagents.length >= 2 ? "high" : "medium",
-    title: "小任务派发子代理冷启动",
-    summary: `${scaleDesc}，仍派发了 ${attachedSubagents.length} 个子代理，额外产生 ${fmtTokens(subagentBurnTokens)} 子代理未缓存消耗。`,
+    title: "简单小改动开了多余的子任务",
+    summary: `${scaleDesc}，仍派发了 ${attachedSubagents.length} 个子任务，额外产生 ${fmtTokens(subagentBurnTokens)} 未缓存消耗。`,
     wastedBurnTokens: subagentBurnTokens,
     amplifiedCacheTokens: 0,
     evidenceTurnSeqs: [],
     highlightTool: "subagent",
     actionKind: "enable_playbook",
     recommendedPlaybookId: "small-task-fast-path",
+    habitTip:
+      "只改 1-2 个文件的小活或简单提问直接一轮完成，不必拆分多个子任务反复加载上下文。",
   };
 }
 
@@ -1008,14 +1058,14 @@ function diagnoseCacheCliff(
   return {
     kind: "cache_cliff",
     severity: wastedBurn >= 100_000 || hitCount >= 2 ? "high" : "medium",
-    title: "长会话缓存失效全量重算",
+    title: "长对话停顿后续聊变慢",
     summary: `共触发 ${hitCount} 次缓存失效重算（单轮最高 ${fmtTokens(maxSingleInput)} 未缓存输入${gapPart}），合计多付 ${fmtTokens(wastedBurn)} 未缓存消耗。`,
     wastedBurnTokens: wastedBurn,
     amplifiedCacheTokens: 0,
     evidenceTurnSeqs: seqs,
     actionKind: "habit_tip",
     habitTip:
-      "阶段任务完成后及时执行 /compact 或开启新会话，避免在 100K+ 长会话里隔段时间续聊触发 0% 缓存全量重算。",
+      "对话变长且停顿超过 10 分钟后，继续追问会从头重算整段历史，耗时和消耗都会大涨；开启上方提醒后，灵动岛会提示一键复制摘要开新对话。",
   };
 }
 
@@ -1155,6 +1205,10 @@ function buildTaskCostUnit(item: EpisodeWorkItem): TaskCostUnit {
   let subCostSum: number | undefined;
   let maxSubEnd = endedAt;
 
+  const mainReadFiles = collectReadAndMutateSets(invocations).readFiles;
+  const unionReadFiles = new Set<string>(mainReadFiles);
+  let subagentToolCallCount = 0;
+
   const unionMutatedFiles = new Set<string>(mainMutatedFiles);
   for (const sub of subagents) {
     subBurnInput += sub.node.burnInput;
@@ -1166,6 +1220,8 @@ function buildTaskCostUnit(item: EpisodeWorkItem): TaskCostUnit {
       subCostSum = (subCostSum ?? 0) + sub.node.costUsd;
     }
     for (const f of sub.mutatedFiles) unionMutatedFiles.add(f);
+    for (const f of sub.readFiles) unionReadFiles.add(f);
+    subagentToolCallCount += sub.invocations.length > 0 ? sub.invocations.length : sub.node.turns;
     if (sub.node.durationMs > 0) {
       maxSubEnd = Math.max(maxSubEnd, sub.node.startedAt + sub.node.durationMs);
     }
@@ -1216,6 +1272,8 @@ function buildTaskCostUnit(item: EpisodeWorkItem): TaskCostUnit {
     subagents,
     mutatedFiles,
     subagentBurnTokens,
+    unionReadFiles.size,
+    subagentToolCallCount,
   );
   if (fSmall) findings.push(fSmall);
 
@@ -1325,10 +1383,10 @@ function buildBehaviorInsights(tasks: readonly TaskCostUnit[]): BehaviorInsightC
     const suggestion =
       rep.habitTip ??
       (rep.recommendedPlaybookId === "disjoint-parallel-subagents"
-        ? "为并发子代理分配互不重叠的文件清单，并在派发前先由主控给出关键上下文摘要，减少重复读取与失败重跑。"
+        ? "开启「拦截重复通读大文件」护栏，或在并行拆分任务时为每个子任务指定独立文件，避免反复重读同一份代码。"
         : rep.recommendedPlaybookId === "small-task-fast-path"
-          ? "1-2 个文件的小改或纯只读查询直接单轮完成，避免启动子代理或冗余计划步骤。"
-          : "将高频报错试错流程沉淀为项目规则或校验脚本，避免每次重复踩坑。");
+          ? "只改 1-2 个文件的小活或简单提问直接一轮完成，不必拆分多个子任务反复加载上下文。"
+          : "开启「拦截慢搜索与重复报错空转」护栏自动刹车，并把常见踩坑命令沉淀到规则里，避免每次重复试错。");
 
     cards.push({
       id: `insight:${kind}`,
@@ -1352,6 +1410,594 @@ function buildBehaviorInsights(tasks: readonly TaskCostUnit[]): BehaviorInsightC
         b.affectedTaskCount - a.affectedTaskCount,
     )
     .slice(0, 4);
+}
+
+function basenameOfPath(filePath: string): string {
+  const norm = filePath.replace(/\\/g, "/").trim();
+  const idx = norm.lastIndexOf("/");
+  return idx >= 0 ? norm.slice(idx + 1) || norm : norm;
+}
+
+function isShellInvocation(inv: ToolInvocation): boolean {
+  return (
+    inv.actionKind === "exec" ||
+    (inv.actionKind as string) === "shell" ||
+    /bash|command|shell/i.test(inv.toolName) ||
+    /bash|command|shell/i.test(inv.rawToolName)
+  );
+}
+
+const SLICED_READ_ARGS_PATTERN =
+  /"(?:StartLine|EndLine|start_line|end_line|startLine|endLine|offset|limit|ByteOffset|byte_offset|lines|line_range|view_range)"\s*:/i;
+const MEDIA_FILE_EXT_PATTERN = /\.(?:png|jpe?g|webp|gif|pdf|svg|mp4|mp3)$/i;
+const REPEAT_READ_WINDOW_MS = 15 * 60_000;
+const REPEAT_READ_MIN_BYTES = 12_288;
+const RETRY_LOOP_WINDOW_MS = 5 * 60_000;
+const SCOPED_SOURCE_DIR_PATTERN =
+  /^(?:\.\/)?(?:(?:src|tests?|lib|docs|scripts|Sources|Tests|app|cmd|internal)\/[^\s;|&]*|(?:macos|ios|android|packages\/[^/\s;|&]+|apps\/[^/\s;|&]+)\/(?:src|Sources|tests?|Tests)\/[^\s;|&]*|[^\s;|&]+\.[a-zA-Z0-9]{1,8})$/;
+
+function isSlicedReadInvocation(inv: ToolInvocation): boolean {
+  return typeof inv.argsJson === "string" && SLICED_READ_ARGS_PATTERN.test(inv.argsJson);
+}
+
+function normalizeRawShellForOpportunity(rawCmd: string): string {
+  return rawCmd
+    .replace(/^\s*cd\s+(?:"[^"]+"|'[^']+'|\S+)\s*&&\s*/i, "")
+    .trim()
+    .replace(/\s+/g, " ");
+}
+
+function tokenizeShellArgsQuoteAware(cmd: string): string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+  for (let i = 0; i < cmd.length; i += 1) {
+    const ch = cmd[i]!;
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && quote !== "'") {
+      escaped = true;
+      current += ch;
+      continue;
+    }
+    if (quote !== null) {
+      current += ch;
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (current.length > 0) {
+        tokens.push(current);
+        current = "";
+      }
+      continue;
+    }
+    current += ch;
+  }
+  if (current.length > 0) {
+    tokens.push(current);
+  }
+  return tokens;
+}
+
+const GREP_VALUE_FLAGS = new Set([
+  "-e",
+  "--regexp",
+  "-f",
+  "--file",
+  "--include",
+  "--exclude",
+  "--exclude-dir",
+  "--exclude-from",
+  "-m",
+  "--max-count",
+  "-A",
+  "--after-context",
+  "-B",
+  "--before-context",
+  "-C",
+  "--context",
+  "-d",
+  "--directories",
+  "-D",
+  "--devices",
+  "--binary-files",
+  "--color",
+  "--colour",
+  "--label",
+]);
+const GREP_PATTERN_FLAGS = new Set(["-e", "--regexp", "-f", "--file"]);
+
+function isRunawayShellSearch(rawCmd: string): boolean {
+  const cmd = rawCmd.trim();
+  if (!cmd) return false;
+  if (/\bgit\s+grep\b/i.test(cmd)) return false;
+
+  const tokens = tokenizeShellArgsQuoteAware(cmd);
+  for (let idx = 0; idx < tokens.length; idx += 1) {
+    const head = tokens[idx]!;
+    if (!/(?:^|\/)(?:e|f)?grep$/i.test(head)) continue;
+    if (idx > 0 && tokens[idx - 1] === "git") continue;
+
+    const positional: string[] = [];
+    let isRecursive = false;
+    let hasExcludeLargeDir = false;
+    let hasExplicitPattern = false;
+    let skipNext = false;
+    let nextIsExcludeDir = false;
+    let afterDoubleDash = false;
+
+    for (let j = idx + 1; j < tokens.length; j += 1) {
+      const token = tokens[j]!;
+      if (skipNext) {
+        if (nextIsExcludeDir && /(?:\.git|node_modules)/i.test(token)) {
+          hasExcludeLargeDir = true;
+        }
+        skipNext = false;
+        nextIsExcludeDir = false;
+        continue;
+      }
+      if (
+        token === "|" ||
+        token === "||" ||
+        token === "&&" ||
+        token === ";" ||
+        token.startsWith(">")
+      ) {
+        break;
+      }
+      if (!afterDoubleDash && token === "--") {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (!afterDoubleDash && token.startsWith("-")) {
+        if (token === "--recursive" || /^-[a-zA-Z]*[rR][a-zA-Z]*$/.test(token)) {
+          isRecursive = true;
+        }
+        if (/^--exclude-dir=.*(?:\.git|node_modules)/i.test(token)) {
+          hasExcludeLargeDir = true;
+        }
+        if (
+          GREP_PATTERN_FLAGS.has(token) ||
+          /^-(?:[a-zA-Z]*[ef].*|--(?:regexp|file)=.*)$/.test(token)
+        ) {
+          hasExplicitPattern = true;
+        }
+        if (GREP_VALUE_FLAGS.has(token)) {
+          skipNext = true;
+          nextIsExcludeDir = token === "--exclude-dir";
+        }
+        continue;
+      }
+      positional.push(token);
+    }
+
+    if (isRecursive && !hasExcludeLargeDir) {
+      const targets = (hasExplicitPattern ? positional : positional.slice(1)).filter(
+        (t) => !/^[;|&]/.test(t),
+      );
+      if (
+        targets.length === 0 ||
+        !targets.every((t) => SCOPED_SOURCE_DIR_PATTERN.test(t.replace(/^["']|["']$/g, "")))
+      ) {
+        return true;
+      }
+    }
+  }
+
+  return (
+    /\bfind\s+["']?\.["']?(?:\s|$)/.test(cmd) &&
+    !/-maxdepth\b/i.test(cmd) &&
+    !/-prune\b/i.test(cmd) &&
+    !/node_modules|\.git/i.test(cmd)
+  );
+}
+
+/**
+ * 基于 policy_hits 中的 efficiency_guard 真实记录生成防浪费护栏实效成绩单（纯函数）。
+ */
+export function buildGuardrailScorecard(
+  hits: readonly PolicyHitRecord[],
+): EfficiencyGuardScorecard {
+  let repeatLargeReadIntercepts = 0;
+  let runawayCommandIntercepts = 0;
+  let errorLoopBrakeIntercepts = 0;
+  let coldCacheHandoffCount = 0;
+  let savedReadBytes = 0;
+  let estimatedSavedTokens = 0;
+  let savedMinutes = 0;
+  const items: EfficiencyGuardHitItem[] = [];
+
+  for (const hit of hits) {
+    if (hit.ruleKind !== "efficiency_guard") continue;
+    const isColdHandoff = hit.ruleId === "efficiency_cold_cache_handoff";
+    if (isColdHandoff) {
+      if (hit.decision !== "allow" && hit.decision !== "deny") continue;
+    } else if (hit.decision !== "deny") {
+      continue;
+    }
+
+    const rawTarget = (hit.target ?? "").trim();
+    let targetLabel = "";
+    let actionLabel = "";
+    let itemSavedBytes: number | undefined;
+    let itemSavedTokens = 0;
+
+    if (hit.ruleId === "efficiency_repeat_large_read") {
+      const pipeIdx = rawTarget.lastIndexOf("|");
+      let fileName = rawTarget;
+      let parsedBytes: number | undefined;
+      if (pipeIdx >= 0) {
+        fileName = rawTarget.slice(0, pipeIdx).trim() || "未知文件";
+        const parsed = Number(rawTarget.slice(pipeIdx + 1).trim());
+        if (Number.isFinite(parsed) && parsed > 0) {
+          parsedBytes = Math.round(parsed);
+        }
+      }
+      const displayName = fileName || "未知文件";
+      const bytes = parsedBytes ?? 24_000;
+      itemSavedBytes = bytes;
+      itemSavedTokens = Math.max(2_000, Math.round(bytes / 3.5));
+      actionLabel = "拦停重复通读大文件";
+      targetLabel =
+        parsedBytes !== undefined
+          ? `${displayName} (${Math.max(1, Math.round(parsedBytes / 1024))} KB)`
+          : displayName;
+
+      repeatLargeReadIntercepts += 1;
+      savedReadBytes += bytes;
+      estimatedSavedTokens += itemSavedTokens;
+      savedMinutes += 0.25;
+    } else if (hit.ruleId === "efficiency_runaway_search") {
+      const firstPipe = rawTarget.indexOf("|");
+      const kind = firstPipe >= 0 ? rawTarget.slice(0, firstPipe).trim().toLowerCase() : "";
+      if (kind === "cat") {
+        const rest = rawTarget.slice(firstPipe + 1);
+        const lastPipe = rest.lastIndexOf("|");
+        let fileName = rest.trim() || "大文件";
+        let parsedBytes: number | undefined;
+        if (lastPipe >= 0) {
+          fileName = rest.slice(0, lastPipe).trim() || "大文件";
+          const parsed = Number(rest.slice(lastPipe + 1).trim());
+          if (Number.isFinite(parsed) && parsed > 0) {
+            parsedBytes = Math.round(parsed);
+          }
+        }
+        if (parsedBytes !== undefined) {
+          itemSavedBytes = parsedBytes;
+          savedReadBytes += parsedBytes;
+          itemSavedTokens = Math.max(4_000, Math.round(parsedBytes / 3.5));
+          targetLabel = `${fileName} (${Math.max(1, Math.round(parsedBytes / 1024))} KB)`;
+        } else {
+          itemSavedTokens = 4_000;
+          targetLabel = fileName;
+        }
+        actionLabel = "拦停整份打印大文件";
+        savedMinutes += 0.4;
+      } else {
+        const snippet = firstPipe >= 0 ? rawTarget.slice(firstPipe + 1).trim() : rawTarget;
+        targetLabel = snippet || kind || "慢搜索命令";
+        itemSavedTokens = 4_000;
+        actionLabel = "拦停易卡死的慢搜索";
+        savedMinutes += 2.5;
+      }
+      runawayCommandIntercepts += 1;
+      estimatedSavedTokens += itemSavedTokens;
+    } else if (hit.ruleId === "efficiency_error_loop_brake") {
+      itemSavedTokens = 12_000;
+      actionLabel = "刹车重复报错空转";
+      targetLabel = rawTarget || "重复失败命令";
+      errorLoopBrakeIntercepts += 1;
+      estimatedSavedTokens += itemSavedTokens;
+      savedMinutes += 0.8;
+    } else if (isColdHandoff) {
+      const parts = rawTarget.split("|");
+      const rawCtx = Number((parts[0] ?? "").trim());
+      const rawIdle = parts.length > 1 ? Number((parts[1] ?? "").trim()) : NaN;
+      const parsedCtx = Number.isFinite(rawCtx) && rawCtx > 0 ? rawCtx : 0;
+      const effectiveCtx = parsedCtx || 180_000;
+      itemSavedTokens = Math.max(80_000, Math.round(effectiveCtx * 0.85));
+      const ctxLabel =
+        effectiveCtx >= 1_000
+          ? `${Math.round(effectiveCtx / 1_000)}K`
+          : String(Math.round(effectiveCtx));
+      targetLabel =
+        Number.isFinite(rawIdle) && rawIdle >= 0
+          ? `约 ${ctxLabel} 对话 · 闲置 ${Math.round(rawIdle)} 分钟`
+          : `约 ${ctxLabel} 对话`;
+      actionLabel = "冷对话一键开新窗";
+      coldCacheHandoffCount += 1;
+      estimatedSavedTokens += itemSavedTokens;
+      savedMinutes += 0.7;
+    } else {
+      continue;
+    }
+
+    items.push({
+      hitId: hit.hitId,
+      timestamp: hit.timestamp,
+      agent: hit.agent,
+      ...(hit.projectKey ? { projectKey: hit.projectKey } : {}),
+      ruleId: hit.ruleId,
+      targetLabel,
+      actionLabel,
+      ...(itemSavedBytes !== undefined ? { savedBytes: itemSavedBytes } : {}),
+      estimatedSavedTokens: itemSavedTokens,
+    });
+  }
+
+  items.sort((a, b) => b.timestamp - a.timestamp || a.hitId.localeCompare(b.hitId));
+
+  return {
+    totalIntercepts:
+      repeatLargeReadIntercepts +
+      runawayCommandIntercepts +
+      errorLoopBrakeIntercepts +
+      coldCacheHandoffCount,
+    repeatLargeReadIntercepts,
+    runawayCommandIntercepts,
+    errorLoopBrakeIntercepts,
+    coldCacheHandoffCount,
+    savedReadBytes,
+    estimatedSavedTokens,
+    estimatedSavedMinutes: Number(savedMinutes.toFixed(1)),
+    recentHits: items.slice(0, 8),
+  };
+}
+
+/**
+ * 挖掘本机历史轨迹中可通过效率护栏省下的潜在机会（固定返回 3 项，纯函数）。
+ */
+export function buildGuardrailOpportunities(
+  sessions: readonly SessionFullInput[],
+  allTasks: readonly TaskCostUnit[],
+): EfficiencyGuardOpportunity[] {
+  // 1. repeat_large_read
+  let repeatReadCount = 0;
+  let repeatReadSaveable = 0;
+  const repeatReadSessions = new Set<string>();
+  const fileStreakStats = new Map<string, { maxStreak: number; repeatCount: number }>();
+
+  // 2. runaway_command
+  let runawaySearchCount = 0;
+  let retryLoopCount = 0;
+  const runawayAffectedIds = new Set<string>();
+  const sessionRetryCountBySid = new Map<string, number>();
+
+  for (const entry of sessions) {
+    const sid = entry.session.sessionId;
+    const sortedInvs = [...entry.invocations].sort(
+      (a, b) => a.seq - b.seq || a.timestamp - b.timestamp,
+    );
+
+    const readStateByFile = new Map<
+      string,
+      { streak: number; lastTs: number; lastBytes?: number }
+    >();
+    let failedCmdKey: string | null = null;
+    let consecutiveFailures = 0;
+    let lastFailureTs = 0;
+    let sessionRetries = 0;
+
+    for (const inv of sortedInvs) {
+      // Repeat large read tracking (strictly full-file reads within 15m, excluding sliced reads & media)
+      if (
+        inv.actionKind === "file_mutate" ||
+        inv.toolName === "write" ||
+        inv.toolName === "edit"
+      ) {
+        const { writePaths } = extractInvocationPaths(inv);
+        if (inv.primaryTarget) {
+          const norm = normalizeDagPath(inv.primaryTarget);
+          if (norm) writePaths.add(norm);
+        }
+        for (const p of writePaths) {
+          readStateByFile.delete(p);
+        }
+        // Any code edit breaks consecutive identical shell failure loops
+        failedCmdKey = null;
+        consecutiveFailures = 0;
+      } else if (
+        inv.actionKind === "file_read" &&
+        !isSlicedReadInvocation(inv) &&
+        (inv.resultBytes == null || inv.resultBytes >= REPEAT_READ_MIN_BYTES)
+      ) {
+        const { readPaths } = extractInvocationPaths(inv);
+        if (inv.primaryTarget) {
+          const norm = normalizeDagPath(inv.primaryTarget);
+          if (norm) readPaths.add(norm);
+        }
+        for (const p of readPaths) {
+          if (MEDIA_FILE_EXT_PATTERN.test(p)) continue;
+          const prev = readStateByFile.get(p);
+          const withinWindow =
+            prev !== undefined &&
+            inv.timestamp >= prev.lastTs &&
+            inv.timestamp - prev.lastTs <= REPEAT_READ_WINDOW_MS;
+          const sizeConsistent =
+            prev === undefined ||
+            inv.resultBytes == null ||
+            prev.lastBytes == null ||
+            Math.abs(inv.resultBytes - prev.lastBytes) <= Math.max(1024, prev.lastBytes * 0.15);
+
+          if (withinWindow && sizeConsistent) {
+            const nextStreak = prev.streak + 1;
+            readStateByFile.set(p, {
+              streak: nextStreak,
+              lastTs: inv.timestamp,
+              ...(inv.resultBytes != null ? { lastBytes: inv.resultBytes } : prev.lastBytes != null ? { lastBytes: prev.lastBytes } : {}),
+            });
+            repeatReadCount += 1;
+            repeatReadSessions.add(sid);
+            repeatReadSaveable += Math.max(3_000, Math.round((inv.resultBytes ?? 0) / 3.5));
+            const curStat = fileStreakStats.get(p) ?? { maxStreak: 0, repeatCount: 0 };
+            if (nextStreak > curStat.maxStreak) curStat.maxStreak = nextStreak;
+            curStat.repeatCount += 1;
+            fileStreakStats.set(p, curStat);
+          } else {
+            readStateByFile.set(p, {
+              streak: 1,
+              lastTs: inv.timestamp,
+              ...(inv.resultBytes != null ? { lastBytes: inv.resultBytes } : {}),
+            });
+          }
+        }
+      }
+
+      // Runaway shell search & >=2 consecutive identical failure retry loop tracking (exact rawCommand only)
+      if (isShellInvocation(inv)) {
+        const rawCmd = (inv.rawCommand ?? "").trim();
+        if (rawCmd && isRunawayShellSearch(rawCmd)) {
+          runawaySearchCount += 1;
+          runawayAffectedIds.add(sid);
+        }
+        const cmdKey = rawCmd ? normalizeRawShellForOpportunity(rawCmd) : "";
+        const isFailed = inv.isError === 1 || (inv.exitCode != null && inv.exitCode !== 0);
+        if (cmdKey) {
+          const withinRetryWindow =
+            failedCmdKey === cmdKey &&
+            inv.timestamp >= lastFailureTs &&
+            inv.timestamp - lastFailureTs <= RETRY_LOOP_WINDOW_MS;
+          if (withinRetryWindow && consecutiveFailures >= 2) {
+            // 3rd+ blind retry of identical failing command without intervening edit
+            retryLoopCount += 1;
+            sessionRetries += 1;
+            runawayAffectedIds.add(sid);
+            // Match runtime escape-hatch: reset after counting a loop break
+            failedCmdKey = isFailed ? cmdKey : null;
+            consecutiveFailures = isFailed ? 1 : 0;
+            lastFailureTs = isFailed ? inv.timestamp : 0;
+          } else if (isFailed) {
+            if (withinRetryWindow) {
+              consecutiveFailures += 1;
+            } else {
+              failedCmdKey = cmdKey;
+              consecutiveFailures = 1;
+            }
+            lastFailureTs = inv.timestamp;
+          } else {
+            failedCmdKey = null;
+            consecutiveFailures = 0;
+            lastFailureTs = 0;
+          }
+        }
+      }
+    }
+
+    if (sessionRetries > 0) {
+      sessionRetryCountBySid.set(sid, sessionRetries);
+    }
+  }
+
+  let topRepeatFile: string | undefined;
+  let topRepeatStreak = 0;
+  let topRepeatCount = 0;
+  for (const [filePath, stat] of fileStreakStats.entries()) {
+    if (
+      stat.maxStreak > topRepeatStreak ||
+      (stat.maxStreak === topRepeatStreak && stat.repeatCount > topRepeatCount)
+    ) {
+      topRepeatFile = filePath;
+      topRepeatStreak = stat.maxStreak;
+      topRepeatCount = stat.repeatCount;
+    }
+  }
+
+  const repeatLargeReadOpp: EfficiencyGuardOpportunity = {
+    guardId: "repeat_large_read",
+    historicalCount: repeatReadCount,
+    affectedTaskCount: repeatReadSessions.size,
+    estimatedSaveableTokens: repeatReadSaveable,
+    ...(repeatReadCount > 0 && topRepeatFile
+      ? {
+          sampleDetail: `${basenameOfPath(topRepeatFile)} 曾在单次对话中被连续读取 ${topRepeatStreak} 次`,
+        }
+      : {}),
+  };
+
+  const runawayTotalCount = runawaySearchCount + retryLoopCount;
+  let retrySaveable = 0;
+  for (const retries of sessionRetryCountBySid.values()) {
+    retrySaveable += retries * 12_000;
+  }
+  const runawaySaveableTokens = runawaySearchCount * 4_000 + retrySaveable;
+
+  const runawaySampleParts: string[] = [];
+  if (runawaySearchCount > 0) {
+    runawaySampleParts.push(`${runawaySearchCount} 次未排除大目录的递归搜索`);
+  }
+  if (retryLoopCount > 0) {
+    runawaySampleParts.push(`${retryLoopCount} 次同命令连错后盲目重试`);
+  }
+
+  const runawayCommandOpp: EfficiencyGuardOpportunity = {
+    guardId: "runaway_command",
+    historicalCount: runawayTotalCount,
+    affectedTaskCount: runawayAffectedIds.size,
+    estimatedSaveableTokens: runawaySaveableTokens,
+    ...(runawayTotalCount > 0
+      ? {
+          sampleDetail: `发现 ${runawaySampleParts.join("、")}`,
+        }
+      : {}),
+  };
+
+  // 3. cold_cache_alert
+  let coldCacheHits = 0;
+  let coldCacheTaskCount = 0;
+  let coldCacheSaveable = 0;
+  let maxSingleRecompute = 0;
+
+  for (const task of allTasks) {
+    const cliff = task.findings.find((f) => f.kind === "cache_cliff");
+    if (!cliff) continue;
+    coldCacheTaskCount += 1;
+    coldCacheHits += Math.max(1, cliff.evidenceTurnSeqs.length);
+    coldCacheSaveable += cliff.wastedBurnTokens;
+
+    let taskMax = 0;
+    for (const pt of task.turnTimeline) {
+      if (pt.flags.includes("cache_cliff") && pt.burnInput > taskMax) {
+        taskMax = pt.burnInput;
+      }
+    }
+    if (taskMax === 0) {
+      taskMax = cliff.wastedBurnTokens;
+    }
+    if (taskMax > maxSingleRecompute) {
+      maxSingleRecompute = taskMax;
+    }
+  }
+
+  const maxRecomputeLabel =
+    maxSingleRecompute >= 1_000
+      ? `${Math.round(maxSingleRecompute / 1_000)}K`
+      : String(Math.round(maxSingleRecompute));
+
+  const coldCacheAlertOpp: EfficiencyGuardOpportunity = {
+    guardId: "cold_cache_alert",
+    historicalCount: coldCacheHits,
+    affectedTaskCount: coldCacheTaskCount,
+    estimatedSaveableTokens: coldCacheSaveable,
+    ...(coldCacheHits > 0
+      ? {
+          sampleDetail: `共发生 ${coldCacheHits} 次长对话停顿后续聊从头重算，单轮最高重算 ${maxRecomputeLabel}`,
+        }
+      : {}),
+  };
+
+  return [repeatLargeReadOpp, runawayCommandOpp, coldCacheAlertOpp];
 }
 
 /**
@@ -1583,6 +2229,9 @@ export function analyzeTaskCosts(input: AnalyzeTaskCostsInput): TaskCostAuditRep
     })
     .slice(0, maxTopTasks);
 
+  const guardrailScorecard = buildGuardrailScorecard(input.efficiencyGuardHits ?? []);
+  const guardrailOpportunities = buildGuardrailOpportunities(input.sessions, allTasks);
+
   return {
     generatedAt,
     days: input.days,
@@ -1603,5 +2252,7 @@ export function analyzeTaskCosts(input: AnalyzeTaskCostsInput): TaskCostAuditRep
     byAgent,
     behaviorInsights,
     topTasks,
+    guardrailScorecard,
+    guardrailOpportunities,
   };
 }

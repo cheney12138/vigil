@@ -39,8 +39,7 @@ struct InteractionPromptCard: View {
     }
 
     private static func belongs(_ request: InteractionRequest, to workspace: WorkspaceSummary) -> Bool {
-        if !request.cwd.isEmpty, request.cwd == workspace.cwd { return true }
-        return request.displayProjectName == workspace.projectName
+        PulseStore.interaction(request, belongsTo: workspace)
     }
 
     private func resolvedIndex(in list: [InteractionRequest]) -> Int? {
@@ -153,13 +152,6 @@ private struct InteractionOptionsHeightKey: PreferenceKey {
     }
 }
 
-private struct InteractionCommandHeightKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = max(value, nextValue())
-    }
-}
-
 // ============================================================================
 // InteractionCardBody — 单条请求的实体卡
 // ============================================================================
@@ -182,21 +174,20 @@ private struct InteractionCardBody: View {
     @State private var customTexts: [Int: String] = [:]
     /// 被用户显式「跳过」的题号。
     @State private var skippedQuestions: Set<Int> = []
-    /// 实测选项区与命令区自然内容高度。
+    /// 实测选项区自然内容高度。
     @State private var optionsContentHeight: CGFloat = 0
-    @State private var commandContentHeight: CGFloat = 0
-    /// 折叠式拒绝理由输入（默认折叠，零平时占地）。
+    /// 折叠式退回修改输入（默认折叠，零平时占地）。
     @State private var showDenyReasonField = false
     @State private var denyReasonText = ""
     @State private var isCommandExpanded = false
     @State private var persistDenyRuleChecked = false
+    @State private var isLoadingGitDiff = false
+    @State private var gitDiffSnapshot: ApprovalRepoDiffSnapshot? = nil
     @FocusState private var isDenyReasonFocused: Bool
     @AppStorage(VigilHotKeyPreferenceKeys.enabled) private var hotKeysEnabled = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let optionsMaxHeight: CGFloat = 300
-    private static let commandMaxHeight: CGFloat = 130
-    private static let planPreviewMaxHeight: CGFloat = 180
 
     private var pipeline: InteractionRequest.ResolvedApprovalPipeline { request.resolvedPipeline }
     private var questions: [InteractionQuestionItem] { request.questions ?? [] }
@@ -224,6 +215,23 @@ private struct InteractionCardBody: View {
     }
     private var supportsAlwaysAllowHook: Bool {
         InteractionPromptCard.supportsSessionAlwaysAllow(agentType: request.agentType)
+    }
+    private var inspectableGitTarget: ApprovalGitDiffTarget? {
+        guard !isQuestionMode, !isPlanReviewMode else { return nil }
+        return ApprovalGitDiffInspector.extractInspectableGitRepo(
+            command: request.command,
+            fallbackCwd: request.cwd
+        )
+    }
+    private var hasDenyReasonText: Bool {
+        cleanText(denyReasonText) != nil
+    }
+    private var resolvedProjectDisplayName: String {
+        ApprovalProjectNameSanitizer.resolve(
+            request: request,
+            store: store,
+            repoDisplayName: inspectableGitTarget?.repoDisplayName
+        )
     }
 
     private var effectiveBrief: ApprovalDecisionBrief? {
@@ -276,6 +284,8 @@ private struct InteractionCardBody: View {
             showDenyReasonField = false
             denyReasonText = ""
             isDenyReasonFocused = false
+            isLoadingGitDiff = false
+            gitDiffSnapshot = nil
         }
     }
 
@@ -375,7 +385,7 @@ private struct InteractionCardBody: View {
             HStack(alignment: .center, spacing: 5) {
                 StatusDot(color: PulsePalette.amber, size: 6, glowing: true)
 
-                Text(request.displayProjectName)
+                Text(resolvedProjectDisplayName)
                     .font(NotchTypography.rowPrimaryStrong)
                     .foregroundStyle(PulsePalette.primaryText)
                     .lineLimit(1)
@@ -404,13 +414,6 @@ private struct InteractionCardBody: View {
 
             if total > 1 {
                 requestPager
-            }
-
-            if !isQuestionMode, request.expiresTimestampMs > 0 {
-                InteractionCountdownText(
-                    expiresAtMs: request.expiresTimestampMs,
-                    isPaused: !store.visualExpanded
-                )
             }
 
             if InteractionPromptCard.shouldShowRulesButton(origin: pipeline.origin) {
@@ -478,17 +481,26 @@ private struct InteractionCardBody: View {
 
     // MARK: - ② 权限确认形态
 
+    private func permissionHeadlinePresentation(for excerpt: ApprovalCommandExcerpt) -> ApprovalHeadlinePresentation {
+        ApprovalHeadlinePresentation.resolve(
+            request: request,
+            persistedRules: store.approvalAudit.persistedRules,
+            brief: effectiveBrief,
+            excerpt: excerpt,
+            isPlanReviewMode: isPlanReviewMode,
+            isAxDrivenTransport: isAxDrivenTransport
+        )
+    }
+
     private var permissionHeadlineText: String {
-        if let briefHeadline = cleanText(effectiveBrief?.headline) {
-            return briefHeadline
-        }
-        if isPlanReviewMode {
-            return "Agent 已完成规划，请确认是否执行"
-        }
-        if isAxDrivenTransport {
-            return "请求授权执行操作"
-        }
-        return request.permissionHeadline
+        let command = cleanText(request.command) ?? ""
+        let excerpt = ApprovalCommandExcerptBuilder.build(
+            command: command,
+            request: request,
+            persistedRules: store.approvalAudit.persistedRules,
+            brief: effectiveBrief
+        )
+        return permissionHeadlinePresentation(for: excerpt).headline
     }
 
     private func riskColor(for level: ApprovalRiskLevel) -> Color {
@@ -550,18 +562,36 @@ private struct InteractionCardBody: View {
     }
 
     private var permissionSection: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        let commandForBlock = cleanText(request.command) ?? "（这条请求没有附带命令文本）"
+        let excerpt = ApprovalCommandExcerptBuilder.build(
+            command: commandForBlock,
+            request: request,
+            persistedRules: store.approvalAudit.persistedRules,
+            brief: effectiveBrief
+        )
+        let headlinePresentation = permissionHeadlinePresentation(for: excerpt)
+
+        return VStack(alignment: .leading, spacing: 9) {
             HStack(alignment: .center, spacing: 6) {
                 if let brief = effectiveBrief {
+                    let dotColor = (headlinePresentation.isExplicitPolicyRule
+                        && headlinePresentation.incidentalHighRiskHeadline != nil)
+                        ? PulsePalette.amber
+                        : riskColor(for: brief.riskLevel)
                     Circle()
-                        .fill(riskColor(for: brief.riskLevel))
+                        .fill(dotColor)
                         .frame(width: 6, height: 6)
                 }
 
-                headlineTextView
+                headlineTextView(presentation: headlinePresentation)
                     .lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            if headlinePresentation.isExplicitPolicyRule,
+               let incidental = headlinePresentation.incidentalHighRiskHeadline {
+                incidentalHighRiskStrip(incidental)
             }
 
             if let conflicts = effectiveBrief?.activeConflicts, !conflicts.isEmpty {
@@ -573,21 +603,25 @@ private struct InteractionCardBody: View {
                 if let plan = content.plan {
                     planPreviewBlock(plan)
                 } else if !isAxDrivenTransport {
-                    commandBlock
+                    commandBlock(command: commandForBlock, excerpt: excerpt)
                 }
 
                 if let extraReason = content.supplementaryReason,
-                   shouldDisplaySupplementaryReason(extraReason) {
+                   shouldDisplaySupplementaryReason(extraReason, headline: headlinePresentation.headline) {
                     reasonRow(extraReason)
                 }
             } else {
                 if !isAxDrivenTransport || cleanText(request.command) != nil {
-                    commandBlock
+                    commandBlock(command: commandForBlock, excerpt: excerpt)
                 }
 
                 if let reason = cleanText(request.reason),
-                   shouldDisplaySupplementaryReason(reason) {
+                   shouldDisplaySupplementaryReason(reason, headline: headlinePresentation.headline) {
                     reasonRow(reason)
+                }
+
+                if let target = inspectableGitTarget {
+                    gitChangesSummaryStrip(target: target)
                 }
             }
 
@@ -773,9 +807,10 @@ private struct InteractionCardBody: View {
         )
     }
 
-    private func shouldDisplaySupplementaryReason(_ reason: String) -> Bool {
+    private func shouldDisplaySupplementaryReason(_ reason: String, headline: String? = nil) -> Bool {
         let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed != permissionHeadlineText else { return false }
+        let activeHeadline = headline ?? permissionHeadlineText
+        guard !trimmed.isEmpty, trimmed != activeHeadline else { return false }
         let redundantSnippets = [
             "Vigil 高危拦截",
             "非宿主原生弹窗",
@@ -790,14 +825,26 @@ private struct InteractionCardBody: View {
         return true
     }
 
-    private var headlineTextView: Text {
-        let headline = permissionHeadlineText
+    private func headlineTextView(presentation: ApprovalHeadlinePresentation) -> Text {
+        let headline = presentation.headline
         var base = Text(headline)
             .font(NotchTypography.cardTitle)
             .foregroundStyle(PulsePalette.primaryText)
 
         let isHigh = effectiveBrief?.riskLevel == .high
         let rev = effectiveBrief?.reversibility
+        let isExplicitRuleWithIncidental = presentation.isExplicitPolicyRule
+            && presentation.incidentalHighRiskHeadline != nil
+
+        if isExplicitRuleWithIncidental {
+            if rev == .irreversibleExternal && !headline.contains("不可撤回") {
+                let badge = Text("  不可撤回")
+                    .font(NotchTypography.rowSecondaryStrong)
+                    .foregroundStyle(PulsePalette.amber)
+                base = base + badge
+            }
+            return base
+        }
 
         if rev == .irreversibleExternal && !headline.contains("不可撤回") {
             let label = isHigh ? "  高危 · 不可撤回" : "  不可撤回"
@@ -817,6 +864,32 @@ private struct InteractionCardBody: View {
             base = base + badge
         }
         return base
+    }
+
+    private func incidentalHighRiskStrip(_ headline: String) -> some View {
+        HStack(alignment: .center, spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(PulsePalette.coral)
+
+            Text("同命令还包含高危动作：\(headline)（非本次拦截规则）")
+                .font(NotchTypography.rowSecondaryStrong)
+                .foregroundStyle(PulsePalette.coral)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(PulsePalette.coral.opacity(0.10))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .stroke(PulsePalette.coral.opacity(0.28), lineWidth: 0.75)
+        )
     }
 
     private func conflictWarningStrip(_ conflicts: [ApprovalFileConflictHint]) -> some View {
@@ -895,7 +968,7 @@ private struct InteractionCardBody: View {
         }
     }
 
-    /// `ExitPlanMode` 专属计划预览框：正文舒适排版 + 最高 180pt 内部滚动，避免长计划被压扁。
+    /// `ExitPlanMode` 专属计划预览框：随外层抽屉统一滚动，不内嵌垂直 ScrollView。
     private func planPreviewBlock(_ planText: String) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 5) {
@@ -908,27 +981,15 @@ private struct InteractionCardBody: View {
                 Spacer(minLength: 0)
             }
 
-            ScrollView(.vertical, showsIndicators: true) {
-                Text(planText)
-                    .font(NotchTypography.rowPrimaryRegular)
-                    .lineSpacing(3.5)
-                    .foregroundStyle(PulsePalette.primaryText)
-                    .textSelection(.enabled)
-                    .lineLimit(nil)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .background(
-                        GeometryReader { proxy in
-                            Color.clear.preference(key: InteractionCommandHeightKey.self, value: proxy.size.height)
-                        }
-                    )
-            }
-            .frame(height: commandContentHeight > 0 ? min(commandContentHeight, Self.planPreviewMaxHeight) : nil)
-            .frame(maxHeight: Self.planPreviewMaxHeight)
-            .onPreferenceChange(InteractionCommandHeightKey.self) { height in
-                guard height > 0, abs(height - commandContentHeight) >= 0.5 else { return }
-                commandContentHeight = height
-            }
+            Text(planText)
+                .font(NotchTypography.rowPrimaryRegular)
+                .lineSpacing(3.5)
+                .foregroundStyle(PulsePalette.primaryText)
+                .textSelection(.enabled)
+                .lineLimit(40)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
@@ -945,14 +1006,29 @@ private struct InteractionCardBody: View {
 
     private var denyReasonInputRow: some View {
         VStack(alignment: .leading, spacing: 6) {
+            Text("告诉 AI 哪里不对或怎么改，发送后会继续按你的意见修改，不会中断任务")
+                .font(NotchTypography.rowSecondary)
+                .foregroundStyle(PulsePalette.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if inspectableGitTarget != nil {
+                HStack(spacing: 6) {
+                    quickFeedbackChip("暂不提交，先调整改动")
+                    quickFeedbackChip("只保留本次需求相关改动")
+                    Spacer(minLength: 0)
+                }
+            }
+
             HStack(spacing: 6) {
-                TextField("可选：告诉 Agent 为什么拒绝或如何修改…", text: $denyReasonText)
+                TextField("例如：先别改 X 文件，把 Y 逻辑补齐后再提交…（回车直接发给 AI）", text: $denyReasonText)
                     .textFieldStyle(.plain)
                     .font(NotchTypography.rowSecondaryRegular)
                     .foregroundStyle(PulsePalette.primaryText)
                     .focused($isDenyReasonFocused)
                     .onSubmit {
-                        submitDeny()
+                        if hasDenyReasonText {
+                            submitDeny(withReason: true)
+                        }
                     }
                     .padding(.horizontal, 9)
                     .padding(.vertical, 5.5)
@@ -984,7 +1060,9 @@ private struct InteractionCardBody: View {
                         .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
                 .buttonStyle(.plain)
-                .help("收起理由输入")
+                .focusable(false)
+                .focusEffectDisabled()
+                .help("收起修改意见输入")
             }
 
             if effectiveBrief?.riskLevel != .high,
@@ -995,8 +1073,134 @@ private struct InteractionCardBody: View {
         .transition(.opacity)
     }
 
-    private func persistDenyRuleRow(_ suggestion: ApprovalDenyRuleSuggestion) -> some View {
+    private func quickFeedbackChip(_ text: String) -> some View {
         Button {
+            denyReasonText = text
+            isDenyReasonFocused = true
+        } label: {
+            Text(text)
+                .font(NotchTypography.microBadgeMedium)
+                .foregroundStyle(PulsePalette.coral.opacity(0.92))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(PulsePalette.coral.opacity(0.11))
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .stroke(PulsePalette.coral.opacity(0.28), lineWidth: 0.75)
+                )
+                .lineLimit(1)
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
+    }
+
+    private func gitChangesSummaryStrip(target: ApprovalGitDiffTarget) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.triangle.branch")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(PulsePalette.sky)
+
+            if let snapshot = gitDiffSnapshot {
+                if snapshot.files.isEmpty {
+                    Text("工作区暂无文本改动")
+                        .font(NotchTypography.rowSecondaryRegular)
+                        .foregroundStyle(PulsePalette.secondaryText)
+                        .lineLimit(1)
+                } else {
+                    let prefix = target.actionKind == .push ? "即将推送" : "待提交"
+                    let fileCount = snapshot.hasTruncatedFiles ? snapshot.totalFileCount : snapshot.files.count
+                    let added = snapshot.files.reduce(0) { $0 + $1.addedCount }
+                    let removed = snapshot.files.reduce(0) { $0 + $1.removedCount }
+
+                    HStack(spacing: 5) {
+                        Text("\(prefix) \(fileCount) 个文件")
+                            .font(NotchTypography.rowSecondaryStrong)
+                            .foregroundStyle(PulsePalette.primaryText)
+                            .lineLimit(1)
+
+                        Text("·")
+                            .font(NotchTypography.rowSecondary)
+                            .foregroundStyle(PulsePalette.tertiaryText)
+
+                        Text("+\(added)")
+                            .font(NotchTypography.rowSecondaryMonoStrong)
+                            .monospacedDigit()
+                            .foregroundStyle(PulsePalette.emerald)
+
+                        Text("-\(removed)")
+                            .font(NotchTypography.rowSecondaryMonoStrong)
+                            .monospacedDigit()
+                            .foregroundStyle(PulsePalette.coral)
+                    }
+                    .lineLimit(1)
+                }
+            } else {
+                HStack(spacing: 5) {
+                    if isLoadingGitDiff {
+                        ProgressView()
+                            .controlSize(.mini)
+                    }
+                    Text("正在读取待提交改动…")
+                        .font(NotchTypography.rowSecondary)
+                        .foregroundStyle(PulsePalette.secondaryText)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 6)
+
+            InteractionSecondaryChromeButton(
+                title: "审阅改动 ↗",
+                font: NotchTypography.rowSecondaryStrong,
+                horizontalPadding: 8,
+                verticalPadding: 3.5
+            ) {
+                ApprovalDiffReviewWindowController.shared.show(
+                    request: request,
+                    target: target,
+                    store: store,
+                    initialSnapshot: gitDiffSnapshot
+                )
+            }
+            .help("打开独立只读 Diff 审阅浮窗，逐文件查看改动并可直接退回修改或放行")
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(Color.black.opacity(0.36))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .stroke(Color.white.opacity(0.10), lineWidth: 0.5)
+        )
+        .task(id: "\(request.requestId)|\(target.repoPath)|\(target.actionKind.rawValue)") {
+            await loadGitDiffSummary(target: target)
+        }
+    }
+
+    private func loadGitDiffSummary(target: ApprovalGitDiffTarget) async {
+        if gitDiffSnapshot != nil || isLoadingGitDiff { return }
+        let capturedRequestId = request.requestId
+        isLoadingGitDiff = true
+        let snapshot = await ApprovalGitDiffInspector.loadRepoChanges(target: target)
+        guard !Task.isCancelled, request.requestId == capturedRequestId else { return }
+        gitDiffSnapshot = snapshot
+        isLoadingGitDiff = false
+    }
+
+    private func persistDenyRuleRow(_ suggestion: ApprovalDenyRuleSuggestion) -> some View {
+        let displayLabel = suggestion.displayLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let checkboxText = displayLabel.isEmpty
+            ? "以后自动拦截此类命令（可在设置「安全拦截」取消）"
+            : "以后自动拦截「\(displayLabel)」（可在设置「安全拦截」取消）"
+
+        return Button {
             persistDenyRuleChecked.toggle()
         } label: {
             HStack(alignment: .center, spacing: 6) {
@@ -1017,7 +1221,7 @@ private struct InteractionCardBody: View {
                             .opacity(persistDenyRuleChecked ? 1 : 0)
                     )
 
-                Text("以后自动拦截此类命令（可在设置「安全拦截」取消）")
+                Text(checkboxText)
                     .font(NotchTypography.rowSecondaryRegular)
                     .foregroundStyle(persistDenyRuleChecked ? PulsePalette.primaryText : PulsePalette.secondaryText)
                     .lineLimit(1)
@@ -1031,20 +1235,19 @@ private struct InteractionCardBody: View {
     }
 
     /// 深色等宽命令块：长命令默认仅展示命中拦截片段及前后少量上下文并高亮，支持一键展开完整命令审计。
-    private var commandBlock: some View {
-        let command = cleanText(request.command) ?? "（这条请求没有附带命令文本）"
-        let excerpt = ApprovalCommandExcerptBuilder.build(
-            command: command,
-            request: request,
-            persistedRules: store.approvalAudit.persistedRules,
-            brief: effectiveBrief
-        )
+    private func commandBlock(command: String, excerpt: ApprovalCommandExcerpt) -> some View {
         let isHighRisk = effectiveBrief?.riskLevel == .high
+        let hasMixedKinds = excerpt.ruleMatchCount > 0 && excerpt.incidentalHighRiskCount > 0
         let showFocusedExcerpt = excerpt.isExcerpted && !isCommandExpanded
         let isLowRiskFoldable = !excerpt.isExcerpted
             && effectiveBrief?.riskLevel == .low
             && (excerpt.totalLineCount > 3 || command.count > 220)
         let showToggleFooter = excerpt.isExcerpted || isLowRiskFoldable
+        let footerMetaText = ApprovalCommandExcerptBuilder.footerSummary(
+            for: excerpt,
+            isExpanded: isCommandExpanded
+        )
+        let showFooter = showToggleFooter || (hasMixedKinds && footerMetaText != nil)
 
         return VStack(alignment: .leading, spacing: 6) {
             if showFocusedExcerpt {
@@ -1055,19 +1258,32 @@ private struct InteractionCardBody: View {
                                 .fill(Color.white.opacity(0.07))
                                 .frame(height: 1)
                         }
-                        Text(Self.attributedExcerptSegment(segment, isHighRisk: isHighRisk))
+                        HStack(alignment: .top, spacing: 6) {
+                            if hasMixedKinds {
+                                excerptKindPill(for: segment.kind)
+                                    .padding(.top, 1)
+                            }
+                            Text(
+                                Self.attributedExcerptSegment(
+                                    segment,
+                                    isHighRisk: isHighRisk,
+                                    hasMixedKinds: hasMixedKinds
+                                )
+                            )
                             .lineSpacing(2)
                             .textSelection(.enabled)
                             .lineLimit(3)
                             .truncationMode(.tail)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                     }
                 }
             } else if isLowRiskFoldable && !isCommandExpanded {
                 let highlighted = Self.attributedCommand(
                     command,
-                    highlightRanges: excerpt.fullHighlightRanges,
-                    isHighRisk: isHighRisk
+                    highlightSpans: excerpt.fullHighlightSpans,
+                    isHighRisk: isHighRisk,
+                    hasMixedKinds: hasMixedKinds
                 )
                 Text(highlighted)
                     .lineSpacing(2)
@@ -1078,36 +1294,22 @@ private struct InteractionCardBody: View {
             } else {
                 let highlighted = Self.attributedCommand(
                     command,
-                    highlightRanges: excerpt.fullHighlightRanges,
-                    isHighRisk: isHighRisk
+                    highlightSpans: excerpt.fullHighlightSpans,
+                    isHighRisk: isHighRisk,
+                    hasMixedKinds: hasMixedKinds
                 )
-                ScrollView(.vertical, showsIndicators: true) {
-                    Text(highlighted)
-                        .lineSpacing(2)
-                        .textSelection(.enabled)
-                        .lineLimit(nil)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .background(
-                            GeometryReader { proxy in
-                                Color.clear.preference(key: InteractionCommandHeightKey.self, value: proxy.size.height)
-                            }
-                        )
-                }
-                .frame(height: commandContentHeight > 0 ? min(commandContentHeight, Self.commandMaxHeight) : nil)
-                .frame(maxHeight: Self.commandMaxHeight)
-                .onPreferenceChange(InteractionCommandHeightKey.self) { height in
-                    guard height > 0, abs(height - commandContentHeight) >= 0.5 else { return }
-                    commandContentHeight = height
-                }
+                Text(highlighted)
+                    .lineSpacing(2)
+                    .textSelection(.enabled)
+                    .lineLimit(28)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
-            if showToggleFooter {
+            if showFooter {
                 HStack(spacing: 8) {
-                    if let metaText = ApprovalCommandExcerptBuilder.footerSummary(
-                        for: excerpt,
-                        isExpanded: isCommandExpanded
-                    ) {
+                    if let metaText = footerMetaText {
                         Text(metaText)
                             .font(NotchTypography.rowSecondary)
                             .monospacedDigit()
@@ -1118,25 +1320,27 @@ private struct InteractionCardBody: View {
 
                     Spacer(minLength: 0)
 
-                    Button {
-                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
-                            isCommandExpanded.toggle()
+                    if showToggleFooter {
+                        Button {
+                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                                isCommandExpanded.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text(
+                                    isCommandExpanded
+                                        ? (excerpt.isExcerpted ? "收起为命中片段" : "收起")
+                                        : "展开完整命令"
+                                )
+                                Image(systemName: isCommandExpanded ? "chevron.up" : "chevron.down")
+                                    .font(.system(size: 9, weight: .semibold))
+                            }
+                            .font(NotchTypography.rowSecondary)
+                            .foregroundStyle(excerpt.isExcerpted ? PulsePalette.sky.opacity(0.88) : PulsePalette.secondaryText)
+                            .contentShape(Rectangle())
                         }
-                    } label: {
-                        HStack(spacing: 3) {
-                            Text(
-                                isCommandExpanded
-                                    ? (excerpt.isExcerpted ? "收起为命中片段" : "收起")
-                                    : "展开完整命令"
-                            )
-                            Image(systemName: isCommandExpanded ? "chevron.up" : "chevron.down")
-                                .font(.system(size: 9, weight: .semibold))
-                        }
-                        .font(NotchTypography.rowSecondary)
-                        .foregroundStyle(excerpt.isExcerpted ? PulsePalette.sky.opacity(0.88) : PulsePalette.secondaryText)
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
             }
         }
@@ -1153,24 +1357,61 @@ private struct InteractionCardBody: View {
         )
     }
 
+    private func excerptKindPill(for kind: ApprovalCommandHighlightKind) -> some View {
+        let title = kind == .ruleTrigger ? "规则命中" : "附带高危"
+        let tint = kind == .ruleTrigger ? PulsePalette.amber : PulsePalette.coral
+        return Text(title)
+            .font(NotchTypography.microBadge)
+            .foregroundStyle(tint)
+            .padding(.horizontal, 5.5)
+            .padding(.vertical, 1.5)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(tint.opacity(0.14))
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .stroke(tint.opacity(0.32), lineWidth: 0.75)
+            )
+            .fixedSize()
+    }
+
     private static func attributedCommand(
         _ command: String,
-        highlightRanges: [NSRange],
-        isHighRisk: Bool
+        highlightSpans: [ApprovalCommandHighlightSpan],
+        isHighRisk: Bool,
+        hasMixedKinds: Bool? = nil
     ) -> AttributedString {
         var attributed = AttributedString(command)
         attributed.font = .system(size: 11, weight: .regular, design: .monospaced)
         attributed.foregroundColor = PulsePalette.primaryText
 
-        let highlightForeground = isHighRisk ? PulsePalette.coral : PulsePalette.amber
-        let highlightBackground = isHighRisk
-            ? PulsePalette.coral.opacity(0.20)
-            : PulsePalette.amber.opacity(0.18)
+        let resolvedMixed = hasMixedKinds ?? (
+            highlightSpans.contains { $0.kind == .ruleTrigger }
+            && highlightSpans.contains { $0.kind == .incidentalHighRisk }
+        )
 
-        for nsRange in highlightRanges {
-            guard let stringRange = Range(nsRange, in: command),
+        for span in highlightSpans {
+            guard let stringRange = Range(span.range, in: command),
                   let attrRange = Range(stringRange, in: attributed) else {
                 continue
+            }
+            let highlightForeground: Color
+            let highlightBackground: Color
+            if resolvedMixed {
+                switch span.kind {
+                case .ruleTrigger:
+                    highlightForeground = PulsePalette.amber
+                    highlightBackground = PulsePalette.amber.opacity(0.18)
+                case .incidentalHighRisk:
+                    highlightForeground = PulsePalette.coral
+                    highlightBackground = PulsePalette.coral.opacity(0.20)
+                }
+            } else {
+                highlightForeground = isHighRisk ? PulsePalette.coral : PulsePalette.amber
+                highlightBackground = isHighRisk
+                    ? PulsePalette.coral.opacity(0.20)
+                    : PulsePalette.amber.opacity(0.18)
             }
             attributed[attrRange].font = .system(size: 11, weight: .semibold, design: .monospaced)
             attributed[attrRange].foregroundColor = highlightForeground
@@ -1181,7 +1422,8 @@ private struct InteractionCardBody: View {
 
     private static func attributedExcerptSegment(
         _ segment: ApprovalCommandExcerptSegment,
-        isHighRisk: Bool
+        isHighRisk: Bool,
+        hasMixedKinds: Bool = false
     ) -> AttributedString {
         var result = AttributedString()
         if segment.hasLeadingEllipsis {
@@ -1193,8 +1435,9 @@ private struct InteractionCardBody: View {
         result.append(
             attributedCommand(
                 segment.text,
-                highlightRanges: segment.highlightRanges,
-                isHighRisk: isHighRisk
+                highlightSpans: segment.highlightSpans,
+                isHighRisk: isHighRisk,
+                hasMixedKinds: hasMixedKinds
             )
         )
         if segment.hasTrailingEllipsis {
@@ -1210,14 +1453,15 @@ private struct InteractionCardBody: View {
         _ command: String,
         brief: ApprovalDecisionBrief?
     ) -> AttributedString {
-        let ranges = ApprovalCommandExcerptBuilder.literalSnippetRanges(
+        let spans = ApprovalCommandExcerptBuilder.literalSnippetRanges(
             in: command,
             snippets: brief?.riskHighlights ?? []
-        )
+        ).map { ApprovalCommandHighlightSpan(range: $0, kind: .ruleTrigger) }
         return attributedCommand(
             command,
-            highlightRanges: ranges,
-            isHighRisk: brief?.riskLevel == .high
+            highlightSpans: spans,
+            isHighRisk: brief?.riskLevel == .high,
+            hasMixedKinds: false
         )
     }
 
@@ -1225,12 +1469,19 @@ private struct InteractionCardBody: View {
         nil
     }
 
-    private func submitDeny() {
+    private func submitDeny(withReason: Bool) {
+        let trimmed = withReason ? cleanText(denyReasonText) : nil
+        if withReason && trimmed == nil {
+            return
+        }
+        let formattedReason = trimmed.map {
+            "用户在灵动岛退回了本次操作并给出修改意见：「\($0)」。请不要中止任务，直接按此意见修改并重新验证后再继续。"
+        }
         let suggestion = effectiveBrief?.denyRuleSuggestion
         let shouldPersist = !isAxDrivenTransport && persistDenyRuleChecked && suggestion != nil
         respond(
             action: .deny,
-            reason: cleanText(denyReasonText),
+            reason: formattedReason,
             persistDenyRule: shouldPersist ? true : nil,
             denyRulePattern: shouldPersist ? suggestion?.regexPattern : nil
         )
@@ -1238,14 +1489,13 @@ private struct InteractionCardBody: View {
 
     private var permissionButtons: some View {
         HStack(spacing: 8) {
-            Spacer(minLength: 0)
-
             if isOpenHostOnlyMode {
+                Spacer(minLength: 12)
+
                 if !AXIsProcessTrusted() {
                     InteractionActionButton(
                         title: "去系统设置授权",
-                        tint: PulsePalette.amber,
-                        style: .outline
+                        style: .neutral
                     ) {
                         PermissionDragOverlay.shared.openAccessibilitySettingsAndShow()
                     }
@@ -1265,7 +1515,7 @@ private struct InteractionCardBody: View {
                 InteractionActionButton(
                     title: "拒绝",
                     tint: PulsePalette.coral,
-                    style: .outline,
+                    style: .ghostDestructive,
                     shortcutBadge: shortcutBadge(for: .deny)
                 ) {
                     store.respondToNativeAxInteraction(
@@ -1274,100 +1524,111 @@ private struct InteractionCardBody: View {
                     )
                 }
 
-                if effectiveBrief?.riskLevel != .high,
-                   radioOptions.contains(where: { $0.localizedCaseInsensitiveContains("always allow") }) {
+                Spacer(minLength: 12)
+
+                HStack(spacing: 8) {
+                    if effectiveBrief?.riskLevel != .high,
+                       radioOptions.contains(where: { $0.localizedCaseInsensitiveContains("always allow") }) {
+                        InteractionActionButton(
+                            title: "原窗口永久允许",
+                            style: .neutral
+                        ) {
+                            store.respondToNativeAxInteraction(
+                                requestId: request.requestId,
+                                choice: .allowAlways
+                            )
+                        }
+                        .help("代点击原窗口的 Always Allow，以后同类操作不再询问")
+                    }
+
                     InteractionActionButton(
-                        title: "原窗口永久允许",
-                        tint: PulsePalette.sky,
-                        style: .outline
+                        title: "允许本次",
+                        tint: PulsePalette.emerald,
+                        style: .filled,
+                        shortcutBadge: shortcutBadge(for: .approve)
                     ) {
                         store.respondToNativeAxInteraction(
                             requestId: request.requestId,
-                            choice: .allowAlways
+                            choice: .allowOnce
                         )
                     }
-                    .help("代点击原窗口的 Always Allow，以后同类操作不再询问")
-                }
-
-                InteractionActionButton(
-                    title: "允许本次",
-                    tint: PulsePalette.emerald,
-                    style: .filled,
-                    shortcutBadge: shortcutBadge(for: .approve)
-                ) {
-                    store.respondToNativeAxInteraction(
-                        requestId: request.requestId,
-                        choice: .allowOnce
-                    )
                 }
             } else {
-                Button {
-                    withAnimation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.9)) {
-                        showDenyReasonField.toggle()
-                    }
-                    if showDenyReasonField {
-                        isDenyReasonFocused = true
-                    }
-                } label: {
-                    HStack(spacing: 3.5) {
-                        Image(systemName: showDenyReasonField ? "text.bubble.fill" : "text.bubble")
-                            .font(.system(size: 10, weight: .medium))
-                        Text("附理由")
-                            .font(NotchTypography.rowSecondary)
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(showDenyReasonField ? PulsePalette.coral : PulsePalette.secondaryText)
-                    .padding(.horizontal, 7)
-                    .frame(height: 24)
-                    .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(showDenyReasonField ? PulsePalette.coral.opacity(0.14) : Color.white.opacity(0.05))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .stroke(showDenyReasonField ? PulsePalette.coral.opacity(0.45) : Color.white.opacity(0.10), lineWidth: 1)
-                    )
-                    .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    .fixedSize()
-                }
-                .buttonStyle(.plain)
-                .help("附理由拒绝")
-                .accessibilityLabel("附理由拒绝")
+                HStack(spacing: 7) {
+                    if !showDenyReasonField {
+                        InteractionSecondaryChromeButton(
+                            title: "退回修改",
+                            systemImage: "arrow.uturn.backward.circle",
+                            font: NotchTypography.rowSecondaryStrong,
+                            horizontalPadding: 9.5,
+                            verticalPadding: 5.5,
+                            warmHoverAccent: true
+                        ) {
+                            withAnimation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.9)) {
+                                showDenyReasonField = true
+                            }
+                            isDenyReasonFocused = true
+                        }
+                        .help("退回本次操作并写下修改意见，AI 会直接按意见接着改，不用去原窗口")
+                        .accessibilityLabel("退回修改")
 
-                InteractionActionButton(
-                    title: "拒绝",
-                    tint: PulsePalette.coral,
-                    style: .outline,
-                    shortcutBadge: shortcutBadge(for: .deny)
-                ) {
-                    submitDeny()
+                        InteractionActionButton(
+                            title: "拒绝",
+                            tint: PulsePalette.coral,
+                            style: .ghostDestructive,
+                            shortcutBadge: shortcutBadge(for: .deny)
+                        ) {
+                            submitDeny(withReason: false)
+                        }
+                    } else {
+                        InteractionActionButton(
+                            title: "发送意见并退回",
+                            tint: hasDenyReasonText ? PulsePalette.coral : PulsePalette.bodyText,
+                            style: hasDenyReasonText ? .filled : .neutral,
+                            shortcutBadge: shortcutBadge(for: .deny),
+                            isDisabled: !hasDenyReasonText
+                        ) {
+                            submitDeny(withReason: true)
+                        }
+
+                        InteractionActionButton(
+                            title: "直接拒绝",
+                            tint: PulsePalette.coral,
+                            style: .ghostDestructive
+                        ) {
+                            submitDeny(withReason: false)
+                        }
+                    }
                 }
 
-                if InteractionPromptCard.showsSessionAlwaysAllowButton(
-                    agentType: request.agentType,
-                    riskLevel: effectiveBrief?.riskLevel
-                ) {
-                    let allowRawLabel = cleanText(effectiveBrief?.allowPattern?.displayLabel)
-                    InteractionActionButton(
-                        title: "本会话同类免审",
-                        tint: PulsePalette.sky,
-                        style: .outline
+                Spacer(minLength: 12)
+
+                HStack(spacing: 8) {
+                    if InteractionPromptCard.showsSessionAlwaysAllowButton(
+                        agentType: request.agentType,
+                        riskLevel: effectiveBrief?.riskLevel
                     ) {
-                        respond(action: .alwaysAllow)
+                        let allowRawLabel = cleanText(effectiveBrief?.allowPattern?.displayLabel)
+                        InteractionActionButton(
+                            title: "本会话同类免审",
+                            style: .neutral
+                        ) {
+                            respond(action: .alwaysAllow)
+                        }
+                        .help(
+                            allowRawLabel.map { "本次会话内自动放行匹配该规则的同类命令（\($0)）" }
+                                ?? "本次会话内自动放行匹配该规则的同类命令"
+                        )
                     }
-                    .help(
-                        allowRawLabel.map { "本次会话内自动放行匹配该规则的同类命令（\($0)）" }
-                            ?? "本次会话内自动放行匹配该规则的同类命令"
-                    )
-                }
 
-                InteractionActionButton(
-                    title: supportsAlwaysAllowHook ? "允许本次" : "允许执行",
-                    tint: PulsePalette.emerald,
-                    style: .filled,
-                    shortcutBadge: shortcutBadge(for: .approve)
-                ) {
-                    respond(action: .allow)
+                    InteractionActionButton(
+                        title: supportsAlwaysAllowHook ? "允许本次" : "允许执行",
+                        tint: PulsePalette.emerald,
+                        style: (showDenyReasonField && hasDenyReasonText) ? .neutral : .filled,
+                        shortcutBadge: shortcutBadge(for: .approve)
+                    ) {
+                        respond(action: .allow)
+                    }
                 }
             }
         }
@@ -1637,57 +1898,31 @@ private struct InteractionCardBody: View {
     }
 
     private func openRulesButton() -> some View {
-        Button {
+        InteractionSecondaryChromeButton(
+            title: "规则",
+            systemImage: "slider.horizontal.3",
+            iconSize: 9,
+            iconWeight: .medium,
+            iconSpacing: 3,
+            font: NotchTypography.rowSecondary,
+            horizontalPadding: 6.5,
+            verticalPadding: 3
+        ) {
             SettingsWindowController.open(tab: .rulesAndAudit, store: store)
-        } label: {
-            HStack(spacing: 3) {
-                Image(systemName: "slider.horizontal.3")
-                    .font(.system(size: 9, weight: .medium))
-                Text("规则")
-                    .font(NotchTypography.rowSecondary)
-                    .lineLimit(1)
-            }
-            .foregroundStyle(PulsePalette.secondaryText.opacity(0.86))
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color.white.opacity(0.045))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .stroke(Color.white.opacity(0.10), lineWidth: 1)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .fixedSize()
         }
-        .buttonStyle(.plain)
         .help("打开 Vigil「审批与门禁」")
     }
 
     /// 一键退让：把这条请求交回原窗口处理，并立即直达对应终端或宿主应用窗口。
     private func fallbackNativeButton() -> some View {
-        Button {
+        InteractionSecondaryChromeButton(
+            title: "交回原窗口处理",
+            font: NotchTypography.rowSecondary,
+            horizontalPadding: 7,
+            verticalPadding: 3
+        ) {
             openHostPanel()
-        } label: {
-            Text("交回原窗口处理")
-                .font(NotchTypography.rowSecondary)
-                .lineLimit(1)
-                .foregroundStyle(PulsePalette.secondaryText)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Color.white.opacity(0.06))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .stroke(Color.white.opacity(0.12), lineWidth: 1)
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .fixedSize()
         }
-        .buttonStyle(.plain)
         .help("关闭此提醒卡片，并切回原终端或 IDE 窗口操作")
     }
 
@@ -1852,18 +2087,117 @@ private struct InteractionCardBody: View {
 // 小原语：原生风格操作按钮 / 倒计时
 // ============================================================================
 
+struct InteractionZeroShiftButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.80 : 1.0)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.09), value: configuration.isPressed)
+    }
+}
+
+struct InteractionSecondaryChromeButton: View {
+    let title: String
+    var systemImage: String? = nil
+    var iconSize: CGFloat = 10.5
+    var iconWeight: Font.Weight = .semibold
+    var iconSpacing: CGFloat = 4
+    var font: Font = NotchTypography.rowSecondaryStrong
+    var horizontalPadding: CGFloat = 10
+    var verticalPadding: CGFloat = 5.5
+    var warmHoverAccent: Bool = false
+    var isLoading: Bool = false
+    var isDisabled: Bool = false
+    let action: () -> Void
+
+    @State private var isHovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var activeHover: Bool { isHovered && !isDisabled }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: iconSpacing) {
+                if isLoading {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else if let systemImage {
+                    Image(systemName: systemImage)
+                        .font(.system(size: iconSize, weight: iconWeight))
+                }
+                Text(title)
+                    .font(font)
+                    .lineLimit(1)
+            }
+            .foregroundStyle(foreground)
+            .padding(.horizontal, horizontalPadding)
+            .padding(.vertical, verticalPadding)
+            .background(
+                RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                    .fill(background)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                    .stroke(stroke, lineWidth: 0.5)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+            .fixedSize()
+        }
+        .buttonStyle(InteractionZeroShiftButtonStyle())
+        .focusable(false)
+        .focusEffectDisabled()
+        .disabled(isDisabled)
+        .opacity(isDisabled ? 0.42 : 1.0)
+        .onHover { hovering in
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
+                isHovered = hovering
+            }
+        }
+    }
+
+    private var foreground: Color {
+        if warmHoverAccent && activeHover {
+            return PulsePalette.coral.opacity(0.92)
+        }
+        return activeHover ? PulsePalette.primaryText : PulsePalette.bodyText
+    }
+
+    private var background: Color {
+        if warmHoverAccent && activeHover {
+            return PulsePalette.coral.opacity(0.09)
+        }
+        return Color.white.opacity(activeHover ? 0.13 : 0.065)
+    }
+
+    private var stroke: Color {
+        if warmHoverAccent && activeHover {
+            return PulsePalette.coral.opacity(0.24)
+        }
+        return Color.white.opacity(activeHover ? 0.20 : 0.11)
+    }
+}
+
 struct InteractionActionButton: View {
     enum Style {
         case filled
         case outline
         case subtle
+        case neutral
+        case ghostDestructive
     }
 
     let title: String
-    let tint: Color
+    var tint: Color = PulsePalette.bodyText
     let style: Style
     var shortcutBadge: String? = nil
+    var isDisabled: Bool = false
     let action: () -> Void
+
+    @State private var isHovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var activeHover: Bool { isHovered && !isDisabled }
 
     var body: some View {
         Button(action: action) {
@@ -1886,109 +2220,256 @@ struct InteractionActionButton: View {
                 }
             }
             .foregroundStyle(foreground)
-            .padding(.horizontal, 11)
+            .padding(.horizontal, 10.5)
             .padding(.vertical, 5.5)
             .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                RoundedRectangle(cornerRadius: 6.5, style: .continuous)
                     .fill(background)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .stroke(stroke, lineWidth: 1)
+                RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                    .stroke(stroke, lineWidth: 0.5)
             )
-            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
             .fixedSize()
         }
-        .buttonStyle(.plain)
+        .buttonStyle(InteractionZeroShiftButtonStyle())
+        .focusable(false)
+        .focusEffectDisabled()
+        .disabled(isDisabled)
+        .opacity(isDisabled ? 0.42 : 1.0)
+        .onHover { hovering in
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
+                isHovered = hovering
+            }
+        }
     }
 
     private var badgeForeground: Color {
         switch style {
-        case .filled: return Color.black.opacity(0.62)
-        case .outline, .subtle: return PulsePalette.secondaryText.opacity(0.85)
+        case .filled:
+            return Color.black.opacity(0.62)
+        case .ghostDestructive:
+            return activeHover ? PulsePalette.coral.opacity(0.85) : PulsePalette.secondaryText.opacity(0.80)
+        case .outline, .subtle, .neutral:
+            return PulsePalette.secondaryText.opacity(0.85)
         }
     }
 
     private var badgeBackground: Color {
         switch style {
-        case .filled: return Color.black.opacity(0.12)
-        case .outline, .subtle: return Color.white.opacity(0.08)
+        case .filled:
+            return Color.black.opacity(0.12)
+        case .ghostDestructive:
+            return activeHover ? PulsePalette.coral.opacity(0.14) : Color.white.opacity(0.06)
+        case .outline, .subtle, .neutral:
+            return Color.white.opacity(0.08)
         }
     }
 
     private var foreground: Color {
         switch style {
-        case .filled: return Color.black.opacity(0.88)
-        case .outline: return tint
-        case .subtle: return tint.opacity(0.75)
+        case .filled:
+            return Color.black.opacity(0.90)
+        case .outline:
+            return tint.opacity(activeHover ? 1.0 : 0.92)
+        case .subtle:
+            return tint.opacity(activeHover ? 0.88 : 0.75)
+        case .neutral:
+            return activeHover ? PulsePalette.primaryText : PulsePalette.bodyText
+        case .ghostDestructive:
+            return activeHover ? PulsePalette.coral : PulsePalette.secondaryText
         }
     }
 
     private var background: Color {
         switch style {
-        case .filled: return tint.opacity(0.92)
-        case .outline: return tint.opacity(0.10)
-        case .subtle: return tint.opacity(0.12)
+        case .filled:
+            return tint.opacity(activeHover ? 0.96 : 0.86)
+        case .outline:
+            return tint.opacity(activeHover ? 0.14 : 0.08)
+        case .subtle:
+            return tint.opacity(activeHover ? 0.16 : 0.10)
+        case .neutral:
+            return Color.white.opacity(activeHover ? 0.13 : 0.065)
+        case .ghostDestructive:
+            return activeHover ? PulsePalette.coral.opacity(0.10) : Color.white.opacity(0.0)
         }
     }
 
     private var stroke: Color {
         switch style {
-        case .filled: return tint.opacity(0.95)
-        case .outline: return tint.opacity(0.45)
-        case .subtle: return tint.opacity(0.32)
+        case .filled:
+            return Color.white.opacity(activeHover ? 0.22 : 0.12)
+        case .outline:
+            return tint.opacity(activeHover ? 0.36 : 0.24)
+        case .subtle:
+            return tint.opacity(activeHover ? 0.28 : 0.18)
+        case .neutral:
+            return Color.white.opacity(activeHover ? 0.20 : 0.11)
+        case .ghostDestructive:
+            return activeHover ? PulsePalette.coral.opacity(0.22) : Color.clear
         }
     }
 }
 
-/// 每秒刷新一次的实时倒计时（只重绘这一小段，不牵动整张卡；收起不可见时自动休眠）。
-private struct InteractionCountdownText: View {
-    let expiresAtMs: Double
-    var isPaused: Bool = false
+// MARK: - Focused Command Excerpt Builder & Headline Resolution
 
-    @Environment(PulseStore.self) private var store: PulseStore?
-
-    var body: some View {
-        let effectivelyPaused = isPaused || !(store?.visualExpanded ?? true)
-        TimelineView(.animation(minimumInterval: 1.0, paused: effectivelyPaused)) { context in
-            let remaining = Self.remainingSeconds(expiresAtMs: expiresAtMs, now: context.date)
-            Text(remaining > 0 ? "剩余 \(remaining)s" : "已超时（交回原窗口）")
-                .font(NotchTypography.rowSecondaryMono)
-                .monospacedDigit()
-                .foregroundStyle(remaining <= 10 ? PulsePalette.coral : PulsePalette.secondaryText)
-                .lineLimit(1)
-                .fixedSize()
-        }
-    }
-
-    private static func remainingSeconds(expiresAtMs: Double, now: Date) -> Int {
-        let remainingMs = expiresAtMs - now.timeIntervalSince1970 * 1000
-        return max(0, Int((remainingMs / 1000).rounded(.up)))
-    }
+enum ApprovalCommandHighlightKind: Equatable, Sendable {
+    case ruleTrigger
+    case incidentalHighRisk
 }
 
-// MARK: - Focused Command Excerpt Builder
+struct ApprovalCommandHighlightSpan: Equatable, Sendable {
+    let range: NSRange
+    let kind: ApprovalCommandHighlightKind
+}
 
 struct ApprovalCommandExcerptSegment: Equatable, Sendable {
     let text: String
     let hasLeadingEllipsis: Bool
     let hasTrailingEllipsis: Bool
     let startLine: Int
+    let kind: ApprovalCommandHighlightKind
+    /// 相对 `text` 的 UTF-16 高亮分段。
+    let highlightSpans: [ApprovalCommandHighlightSpan]
+
     /// 相对 `text` 的 UTF-16 高亮范围。
-    let highlightRanges: [NSRange]
+    var highlightRanges: [NSRange] {
+        highlightSpans.map(\.range)
+    }
 }
 
 struct ApprovalCommandExcerpt: Equatable, Sendable {
     let segments: [ApprovalCommandExcerptSegment]
+    /// 展开查看完整命令时使用的 UTF-16 高亮分段。
+    let fullHighlightSpans: [ApprovalCommandHighlightSpan]
     /// 展开查看完整命令时使用的 UTF-16 高亮范围。
-    let fullHighlightRanges: [NSRange]
+    var fullHighlightRanges: [NSRange] {
+        fullHighlightSpans.map(\.range)
+    }
     let isExcerpted: Bool
     let totalLineCount: Int
     let totalMatchCount: Int
+    let ruleMatchCount: Int
+    let incidentalHighRiskCount: Int
     let hasHiddenMatches: Bool
 }
 
+struct ApprovalHeadlinePresentation: Equatable, Sendable {
+    let headline: String
+    let isExplicitPolicyRule: Bool
+    let matchedRuleId: String?
+    let incidentalHighRiskHeadline: String?
+
+    private static let reasonRuleSuffixRegex = try? NSRegularExpression(
+        pattern: #"【(?:仓库|全局|项目)(?:门禁|红线拦截)\s*·\s*[^】]+】(.+)"#,
+        options: [.dotMatchesLineSeparators]
+    )
+
+    static func resolve(
+        request: InteractionRequest,
+        persistedRules: [PersistedCommandGuardSummary],
+        brief: ApprovalDecisionBrief?,
+        excerpt: ApprovalCommandExcerpt,
+        isPlanReviewMode: Bool = false,
+        isAxDrivenTransport: Bool = false
+    ) -> ApprovalHeadlinePresentation {
+        let candidateIds = ApprovalCommandExcerptBuilder.extractRuleIds(from: request)
+            .filter { $0 != "内置高危命令门禁" }
+
+        for ruleId in candidateIds {
+            if let ruleTitle = resolveExplicitRuleTitle(
+                ruleId: ruleId,
+                request: request,
+                persistedRules: persistedRules
+            ) {
+                let incidental: String?
+                if brief?.riskLevel == .high,
+                   excerpt.incidentalHighRiskCount > 0,
+                   let briefHeadline = brief?.headline.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !briefHeadline.isEmpty,
+                   briefHeadline != ruleTitle {
+                    incidental = briefHeadline
+                } else {
+                    incidental = nil
+                }
+
+                return ApprovalHeadlinePresentation(
+                    headline: ruleTitle,
+                    isExplicitPolicyRule: true,
+                    matchedRuleId: ruleId,
+                    incidentalHighRiskHeadline: incidental
+                )
+            }
+        }
+
+        let fallbackHeadline: String
+        if let briefHeadline = brief?.headline.trimmingCharacters(in: .whitespacesAndNewlines),
+           !briefHeadline.isEmpty {
+            fallbackHeadline = briefHeadline
+        } else if isPlanReviewMode {
+            fallbackHeadline = "Agent 已完成规划，请确认是否执行"
+        } else if isAxDrivenTransport {
+            fallbackHeadline = "请求授权执行操作"
+        } else {
+            fallbackHeadline = request.permissionHeadline
+        }
+
+        return ApprovalHeadlinePresentation(
+            headline: fallbackHeadline,
+            isExplicitPolicyRule: false,
+            matchedRuleId: nil,
+            incidentalHighRiskHeadline: nil
+        )
+    }
+
+    private static func resolveExplicitRuleTitle(
+        ruleId: String,
+        request: InteractionRequest,
+        persistedRules: [PersistedCommandGuardSummary]
+    ) -> String? {
+        if let presetTitle = BalancedGuardrailPack.rules
+            .first(where: { $0.id == ruleId })?
+            .shortTitle
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !presetTitle.isEmpty {
+            return presetTitle
+        }
+
+        if let ruleReason = persistedRules
+            .first(where: { $0.id == ruleId })?
+            .reason
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !ruleReason.isEmpty {
+            return ruleReason
+        }
+
+        if let reason = request.reason, let regex = reasonRuleSuffixRegex {
+            let nsReason = reason as NSString
+            let full = NSRange(location: 0, length: nsReason.length)
+            if let match = regex.firstMatch(in: reason, options: [], range: full),
+               match.numberOfRanges > 1 {
+                let suffix = nsReason.substring(with: match.range(at: 1))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !suffix.isEmpty {
+                    return suffix
+                }
+            }
+        }
+
+        return nil
+    }
+}
+
 enum ApprovalCommandExcerptBuilder {
+    private struct ExcerptCluster {
+        var start: Int
+        var end: Int
+        let kind: ApprovalCommandHighlightKind
+        var hits: [NSRange]
+    }
+
     private static let reasonRuleIdRegex = try? NSRegularExpression(
         pattern: #"【(?:仓库|全局|项目)(?:门禁|红线拦截)\s*·\s*([^】]+)】"#,
         options: []
@@ -2024,45 +2505,84 @@ enum ApprovalCommandExcerptBuilder {
             1,
             command.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count
         )
-        let matches = resolveTriggerRanges(
+        let matches = resolveTriggerSpans(
             in: command,
             request: request,
             persistedRules: persistedRules,
             brief: brief
         )
+        let ruleMatchCount = matches.filter { $0.kind == .ruleTrigger }.count
+        let incidentalHighRiskCount = matches.filter { $0.kind == .incidentalHighRisk }.count
+        let fullSegmentKind: ApprovalCommandHighlightKind =
+            ruleMatchCount > 0 ? .ruleTrigger : (matches.first?.kind ?? .ruleTrigger)
         let fullSegment = ApprovalCommandExcerptSegment(
             text: command,
             hasLeadingEllipsis: false,
             hasTrailingEllipsis: false,
             startLine: 1,
-            highlightRanges: matches
+            kind: fullSegmentKind,
+            highlightSpans: matches
         )
 
         guard !matches.isEmpty, ns.length > 100 || totalLineCount > 2 else {
             return ApprovalCommandExcerpt(
                 segments: [fullSegment],
-                fullHighlightRanges: matches,
+                fullHighlightSpans: matches,
                 isExcerpted: false,
                 totalLineCount: totalLineCount,
                 totalMatchCount: matches.count,
+                ruleMatchCount: ruleMatchCount,
+                incidentalHighRiskCount: incidentalHighRiskCount,
                 hasHiddenMatches: false
             )
         }
 
-        // 将距离较近的命中点归并为同一连续上下文窗口，避免重复片段。
+        // 将距离较近且同类型的命中点归并为同一连续上下文窗口，严禁混合规则命中与附带高危。
         let mergeGap = beforeContext + afterContext + 16
-        var clusters: [(start: Int, end: Int, hits: [NSRange])] = []
+        var clusters: [ExcerptCluster] = []
         for hit in matches {
-            let hitEnd = hit.location + hit.length
-            if let last = clusters.last, hit.location <= last.end + mergeGap {
+            let hitEnd = hit.range.location + hit.range.length
+            if let last = clusters.last,
+               last.kind == hit.kind,
+               hit.range.location <= last.end + mergeGap {
                 clusters[clusters.count - 1].end = max(last.end, hitEnd)
-                clusters[clusters.count - 1].hits.append(hit)
+                clusters[clusters.count - 1].hits.append(hit.range)
             } else {
-                clusters.append((start: hit.location, end: hitEnd, hits: [hit]))
+                clusters.append(
+                    ExcerptCluster(
+                        start: hit.range.location,
+                        end: hitEnd,
+                        kind: hit.kind,
+                        hits: [hit.range]
+                    )
+                )
             }
         }
 
-        let visibleClusters = Array(clusters.prefix(max(1, maxSegments)))
+        let limit = max(1, maxSegments)
+        let visibleClusters: [ExcerptCluster]
+        if clusters.count <= limit {
+            visibleClusters = clusters
+        } else {
+            let hasRule = clusters.contains { $0.kind == .ruleTrigger }
+            let hasIncidental = clusters.contains { $0.kind == .incidentalHighRisk }
+            if limit >= 2 && hasRule && hasIncidental {
+                var selectedIndices = Set<Int>()
+                if let firstRuleIdx = clusters.firstIndex(where: { $0.kind == .ruleTrigger }) {
+                    selectedIndices.insert(firstRuleIdx)
+                }
+                if let firstIncidentalIdx = clusters.firstIndex(where: { $0.kind == .incidentalHighRisk }) {
+                    selectedIndices.insert(firstIncidentalIdx)
+                }
+                for idx in clusters.indices where selectedIndices.count < limit {
+                    selectedIndices.insert(idx)
+                }
+                visibleClusters = selectedIndices.sorted().map { clusters[$0] }
+            } else {
+                visibleClusters = Array(clusters.prefix(limit))
+            }
+        }
+
         var builtSegments: [ApprovalCommandExcerptSegment] = []
         var totalExcerptLength = 0
 
@@ -2082,13 +2602,17 @@ enum ApprovalCommandExcerptBuilder {
             guard !trimmed.text.isEmpty else { continue }
 
             totalExcerptLength += (trimmed.text as NSString).length
+            let segmentSpans = trimmed.highlights.map {
+                ApprovalCommandHighlightSpan(range: $0, kind: cluster.kind)
+            }
             builtSegments.append(
                 ApprovalCommandExcerptSegment(
                     text: trimmed.text,
                     hasLeadingEllipsis: snappedStart > 0,
                     hasTrailingEllipsis: snappedEnd < ns.length,
                     startLine: lineNumber(atUTF16Offset: cluster.start, in: ns),
-                    highlightRanges: trimmed.highlights
+                    kind: cluster.kind,
+                    highlightSpans: segmentSpans
                 )
             )
         }
@@ -2102,29 +2626,44 @@ enum ApprovalCommandExcerptBuilder {
         guard actuallySavesContent else {
             return ApprovalCommandExcerpt(
                 segments: [fullSegment],
-                fullHighlightRanges: matches,
+                fullHighlightSpans: matches,
                 isExcerpted: false,
                 totalLineCount: totalLineCount,
                 totalMatchCount: matches.count,
+                ruleMatchCount: ruleMatchCount,
+                incidentalHighRiskCount: incidentalHighRiskCount,
                 hasHiddenMatches: false
             )
         }
 
         return ApprovalCommandExcerpt(
             segments: builtSegments,
-            fullHighlightRanges: matches,
+            fullHighlightSpans: matches,
             isExcerpted: true,
             totalLineCount: totalLineCount,
             totalMatchCount: matches.count,
+            ruleMatchCount: ruleMatchCount,
+            incidentalHighRiskCount: incidentalHighRiskCount,
             hasHiddenMatches: clusters.count > visibleClusters.count
         )
     }
 
     static func footerSummary(for excerpt: ApprovalCommandExcerpt, isExpanded: Bool) -> String? {
+        let lineSuffix = excerpt.totalLineCount > 1 ? " · 共 \(excerpt.totalLineCount) 行" : ""
+
+        if excerpt.ruleMatchCount > 0 && excerpt.incidentalHighRiskCount > 0 {
+            if excerpt.isExcerpted && isExpanded {
+                return "已展开全部（规则命中 \(excerpt.ruleMatchCount) 处 · 附带高危 \(excerpt.incidentalHighRiskCount) 处）\(lineSuffix)"
+            }
+            if excerpt.isExcerpted && excerpt.hasHiddenMatches {
+                return "命中规则 \(excerpt.ruleMatchCount) 处 · 附带高危 \(excerpt.incidentalHighRiskCount) 处（仅显示前 \(excerpt.segments.count) 处）\(lineSuffix)"
+            }
+            return "命中规则 \(excerpt.ruleMatchCount) 处 · 附带高危 \(excerpt.incidentalHighRiskCount) 处\(lineSuffix)"
+        }
+
         guard excerpt.isExcerpted else {
             return excerpt.totalLineCount > 3 ? "共 \(excerpt.totalLineCount) 行" : nil
         }
-        let lineSuffix = excerpt.totalLineCount > 1 ? " · 共 \(excerpt.totalLineCount) 行" : ""
         if isExpanded {
             return excerpt.totalMatchCount > 1
                 ? "已展开全部（高亮 \(excerpt.totalMatchCount) 处命中）\(lineSuffix)"
@@ -2151,76 +2690,134 @@ enum ApprovalCommandExcerptBuilder {
         guard ns.length > 0, !snippets.isEmpty else { return [] }
         var found: [NSRange] = []
         for raw in snippets {
-            let snippet = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !snippet.isEmpty else { continue }
-            var location = 0
-            while location < ns.length {
-                let searchRange = NSRange(location: location, length: ns.length - location)
-                let match = ns.range(of: snippet, options: [], range: searchRange)
-                if match.location == NSNotFound || match.length == 0 {
-                    break
-                }
-                found.append(match)
-                location = match.location + match.length
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let exactMatches = literalOccurrences(of: trimmed, in: ns)
+            if !exactMatches.isEmpty {
+                found.append(contentsOf: exactMatches)
+                continue
+            }
+            let unclipped: String?
+            if trimmed.hasSuffix("...") {
+                unclipped = String(trimmed.dropLast(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else if trimmed.hasSuffix("…") {
+                unclipped = String(trimmed.dropLast(1)).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                unclipped = nil
+            }
+            if let needle = unclipped, !needle.isEmpty {
+                found.append(contentsOf: literalOccurrences(of: needle, in: ns))
             }
         }
         return mergeSortedRanges(found)
     }
 
-    private static func resolveTriggerRanges(
+    private static func literalOccurrences(of snippet: String, in ns: NSString) -> [NSRange] {
+        guard !snippet.isEmpty else { return [] }
+        var found: [NSRange] = []
+        var location = 0
+        while location < ns.length {
+            let searchRange = NSRange(location: location, length: ns.length - location)
+            let match = ns.range(of: snippet, options: [], range: searchRange)
+            if match.location == NSNotFound || match.length == 0 {
+                break
+            }
+            found.append(match)
+            location = match.location + match.length
+        }
+        return found
+    }
+
+    private static func resolveTriggerSpans(
         in command: String,
         request: InteractionRequest,
         persistedRules: [PersistedCommandGuardSummary],
         brief: ApprovalDecisionBrief?
-    ) -> [NSRange] {
+    ) -> [ApprovalCommandHighlightSpan] {
         let ns = command as NSString
         guard ns.length > 0 else { return [] }
 
-        // 1) 优先按命中的显式策略规则正则精准定位
+        var primaryRanges: [NSRange] = []
+
+        // 1) 优先按命中的显式策略规则正则精准定位（冷启动未同步 persistedRules 时兜底查内置预设正则）
         let candidateIds = extractRuleIds(from: request)
         for ruleId in candidateIds {
-            if let rule = persistedRules.first(where: { $0.id == ruleId }),
-               let regex = try? NSRegularExpression(pattern: rule.pattern, options: []) {
+            let resolvedPattern = persistedRules.first(where: { $0.id == ruleId })?.pattern
+                ?? BalancedGuardrailPack.rules.first(where: { $0.id == ruleId })?.pattern
+            if let pattern = resolvedPattern,
+               let regex = try? NSRegularExpression(pattern: pattern, options: []) {
                 let ranges = regexMatchRanges(regex, in: ns)
                 if !ranges.isEmpty {
-                    return ranges
+                    primaryRanges = ranges
+                    break
                 }
             }
         }
 
         // 2) 内置高危门禁 / 无窗防乱推护栏（含旧版 Pi 扩展文案「高危终端命令确认」）
-        let label = request.policyRuleLabel ?? ""
-        let reason = request.reason ?? ""
-        let isHeadlessGit = label.contains("无窗")
-            || reason.contains("无窗")
-            || reason.contains("防乱推")
-            || reason.contains("防乱提交")
-        if isHeadlessGit {
-            let ranges = headlessGitPatterns.flatMap { regexMatchRanges($0, in: ns, trimTrailingWhitespace: true) }
-            if !ranges.isEmpty {
-                return mergeSortedRanges(ranges)
+        if primaryRanges.isEmpty {
+            let label = request.policyRuleLabel ?? ""
+            let reason = request.reason ?? ""
+            let isHeadlessGit = label.contains("无窗")
+                || reason.contains("无窗")
+                || reason.contains("防乱推")
+                || reason.contains("防乱提交")
+            if isHeadlessGit {
+                let ranges = headlessGitPatterns.flatMap { regexMatchRanges($0, in: ns, trimTrailingWhitespace: true) }
+                if !ranges.isEmpty {
+                    primaryRanges = mergeSortedRanges(ranges)
+                }
+            }
+
+            if primaryRanges.isEmpty {
+                let isBuiltInDangerous = label == "内置高危命令门禁"
+                    || reason.contains("高危拦截")
+                    || reason.contains("高危终端")
+                    || request.origin == .vigilPolicyHook
+                    || request.presentationMode == .policyGate
+                if isBuiltInDangerous {
+                    let ranges = builtInDangerousPatterns.flatMap {
+                        regexMatchRanges($0, in: ns, trimTrailingWhitespace: true)
+                    }
+                    if !ranges.isEmpty {
+                        primaryRanges = mergeSortedRanges(ranges)
+                    }
+                }
             }
         }
 
-        let isBuiltInDangerous = label == "内置高危命令门禁"
-            || reason.contains("高危拦截")
-            || reason.contains("高危终端")
-            || request.origin == .vigilPolicyHook
-            || request.presentationMode == .policyGate
-        if isBuiltInDangerous {
-            let ranges = builtInDangerousPatterns.flatMap {
-                regexMatchRanges($0, in: ns, trimTrailingWhitespace: true)
+        let briefRanges = literalSnippetRanges(in: command, snippets: brief?.riskHighlights ?? [])
+        if !primaryRanges.isEmpty {
+            var spans = primaryRanges.map {
+                ApprovalCommandHighlightSpan(range: $0, kind: .ruleTrigger)
             }
-            if !ranges.isEmpty {
-                return mergeSortedRanges(ranges)
+            if brief?.riskLevel == .high && !briefRanges.isEmpty {
+                let nonOverlappingBriefRanges = briefRanges.filter { candidate in
+                    !primaryRanges.contains { primary in
+                        NSIntersectionRange(candidate, primary).length > 0
+                    }
+                }
+                spans.append(
+                    contentsOf: nonOverlappingBriefRanges.map {
+                        ApprovalCommandHighlightSpan(range: $0, kind: .incidentalHighRisk)
+                    }
+                )
+            }
+            return spans.sorted {
+                if $0.range.location != $1.range.location {
+                    return $0.range.location < $1.range.location
+                }
+                return $0.range.length > $1.range.length
             }
         }
 
         // 3) 兜底复用 LocalApprovalBriefAnalyzer / 服务端 brief 的风险高亮片段
-        return literalSnippetRanges(in: command, snippets: brief?.riskHighlights ?? [])
+        return briefRanges.map {
+            ApprovalCommandHighlightSpan(range: $0, kind: .ruleTrigger)
+        }
     }
 
-    private static func extractRuleIds(from request: InteractionRequest) -> [String] {
+    static func extractRuleIds(from request: InteractionRequest) -> [String] {
         var ids: [String] = []
         if let label = request.policyRuleLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
            !label.isEmpty {

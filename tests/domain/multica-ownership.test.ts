@@ -19,6 +19,7 @@ import type {
   MulticaIssueContext,
   SessionProjection,
   TurnProjection,
+  WorkspaceSummary,
 } from '../../src/domain/types.js';
 import type {
   IpcServerHandlers,
@@ -850,6 +851,50 @@ describe('LiveDaemon · 只看我的聚焦过滤、持久化、折叠态与远�
 
     // 验证 findMostRecentActiveSession 跳过同事任务，仅命中自己的活跃会话
     expect(internals.findMostRecentActiveSession()?.sessionId).toBe('sess-mine-idle');
+
+    // 验证零本机运行波次的 Multica 工作区无论 ownership 如何都会被 isWorkspaceFocused 过滤掉，非 Multica 工作区不受影响
+    const focusChecker = daemon as unknown as {
+      isWorkspaceFocused: (ws: WorkspaceSummary) => boolean;
+    };
+    const emptyMineMulticaWs: WorkspaceSummary = {
+      id: `multica:${mineIssueId}`,
+      projectName: 'EmptyMineMultica',
+      cwd: mineCwd,
+      agentTypes: ['pi'],
+      primarySessionId: '',
+      isBusy: false,
+      activeWorkerCount: 0,
+      totalSessionCount: 0,
+      health: 'healthy',
+      lastActivityAt: nowMs,
+      headline: '空波次 Multica',
+      waves: [],
+      multicaRequirement: {
+        issueId: mineIssueId,
+        identifier: 'TRA-302',
+        ownership: 'mine',
+        ownerName: 'Alice',
+      },
+      ownership: 'mine',
+      ownerName: 'Alice',
+    };
+    const emptyLocalWs: WorkspaceSummary = {
+      id: '/Users/dev/local-empty',
+      projectName: 'LocalEmpty',
+      cwd: '/Users/dev/local-empty',
+      agentTypes: ['claude-code'],
+      primarySessionId: 'sess-local',
+      isBusy: false,
+      activeWorkerCount: 0,
+      totalSessionCount: 1,
+      health: 'healthy',
+      lastActivityAt: nowMs,
+      headline: '本地项目',
+      waves: [],
+      ownership: 'mine',
+    };
+    expect(focusChecker.isWorkspaceFocused(emptyMineMulticaWs)).toBe(false);
+    expect(focusChecker.isWorkspaceFocused(emptyLocalWs)).toBe(true);
 
     // 验证认领 claimedKeys 后同事任务恢复到折叠态红绿灯
     client.write(

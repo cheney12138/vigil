@@ -194,6 +194,71 @@ export function isRuntimeGuardrailHintsEnabledSync(
   return false;
 }
 
+function readGuardConfigBoolFieldSync(
+  fieldName:
+    | 'preventRepeatLargeReadEnabled'
+    | 'preventRunawayCommandEnabled'
+    | 'coldCacheAlertEnabled',
+  defaultValue: boolean,
+  homeDir?: string,
+  configPath?: string,
+): boolean {
+  if (
+    homeDir === undefined &&
+    configPath === undefined &&
+    (process.env['VITEST'] === 'true' || process.env['NODE_ENV'] === 'test')
+  ) {
+    return false;
+  }
+  const resolvedPath = configPath ?? defaultGuardConfigPath(homeDir);
+  try {
+    const raw = readFileSync(resolvedPath, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+      const value = (parsed as Record<string, unknown>)[fieldName];
+      if (typeof value === 'boolean') {
+        return value;
+      }
+    }
+  } catch {
+    /* 文件不存在或解析失败：按默认配置兜底 */
+  }
+  return defaultValue;
+}
+
+/**
+ * 读取 `~/.agentpulse/guard-config.json` 的 `preventRepeatLargeReadEnabled` 开关。
+ * 生产环境缺失/未配置时默认开启（`true`）；Vitest 未指定隔离路径时返回 `false`。
+ */
+export function isPreventRepeatLargeReadEnabledSync(
+  homeDir?: string,
+  configPath?: string,
+): boolean {
+  return readGuardConfigBoolFieldSync('preventRepeatLargeReadEnabled', true, homeDir, configPath);
+}
+
+/**
+ * 读取 `~/.agentpulse/guard-config.json` 的 `preventRunawayCommandEnabled` 开关。
+ * 生产环境缺失/未配置时默认开启（`true`）；Vitest 未指定隔离路径时返回 `false`。
+ */
+export function isPreventRunawayCommandEnabledSync(
+  homeDir?: string,
+  configPath?: string,
+): boolean {
+  return readGuardConfigBoolFieldSync('preventRunawayCommandEnabled', true, homeDir, configPath);
+}
+
+/**
+ * 读取 `~/.agentpulse/guard-config.json` 的 `coldCacheAlertEnabled` 开关。
+ * 生产环境缺失/未配置时默认开启（`true`）；Vitest 未指定隔离路径时返回 `false`。
+ */
+export function isColdCacheAlertEnabledSync(
+  homeDir?: string,
+  configPath?: string,
+): boolean {
+  return readGuardConfigBoolFieldSync('coldCacheAlertEnabled', true, homeDir, configPath);
+}
+
 /**
  * 安全合并写入 `~/.agentpulse/guard-config.json`（保留已有字段，原子 tmp + rename）。
  */
@@ -202,6 +267,9 @@ export function persistGuardConfigFieldsSync(
     readonly dangerousCommandGuardEnabled?: boolean;
     readonly headlessGitGuardEnabled?: boolean;
     readonly runtimeGuardrailHintsEnabled?: boolean;
+    readonly preventRepeatLargeReadEnabled?: boolean;
+    readonly preventRunawayCommandEnabled?: boolean;
+    readonly coldCacheAlertEnabled?: boolean;
   },
   homeDir?: string,
   configPath?: string,
@@ -232,6 +300,15 @@ export function persistGuardConfigFieldsSync(
     ...(patch.runtimeGuardrailHintsEnabled === undefined
       ? {}
       : { runtimeGuardrailHintsEnabled: Boolean(patch.runtimeGuardrailHintsEnabled) }),
+    ...(patch.preventRepeatLargeReadEnabled === undefined
+      ? {}
+      : { preventRepeatLargeReadEnabled: Boolean(patch.preventRepeatLargeReadEnabled) }),
+    ...(patch.preventRunawayCommandEnabled === undefined
+      ? {}
+      : { preventRunawayCommandEnabled: Boolean(patch.preventRunawayCommandEnabled) }),
+    ...(patch.coldCacheAlertEnabled === undefined
+      ? {}
+      : { coldCacheAlertEnabled: Boolean(patch.coldCacheAlertEnabled) }),
     updatedAt: Date.now(),
   };
 

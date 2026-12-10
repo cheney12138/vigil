@@ -83,13 +83,17 @@ import {
   evaluateFileMutationPreToolGuard,
   isFileMutationToolName,
 } from './policy-pretool-guard.js';
+import {
+  evaluateEfficiencyPreToolGuard,
+  recordEfficiencyToolOutcomeSync,
+} from './efficiency-pretool-guard.js';
 
 export const CODEX_AGENT_TYPE = 'codex';
-/** 9 分钟交互等待上限，较宿主 600s 硬杀留出 60s 安全余量以便优雅收口并补发 ui_prompt_end。 */
-export const CODEX_PERMISSION_TIMEOUT_MS = 540_000;
+/** 交互等待客户端超时（0 表示无超时，直到用户操作、宿主中止或连接断开）。 */
+export const CODEX_PERMISSION_TIMEOUT_MS = 0;
 
 const HOOK_MARKER_SUBSTRINGS: readonly string[] = ['hook codex', 'vigil-codex-hook'];
-const BLOCKING_HOOK_TIMEOUT_SECONDS = 600;
+const BLOCKING_HOOK_TIMEOUT_SECONDS = 86400;
 const BEACON_HOOK_TIMEOUT_SECONDS = 5;
 
 const CODEX_HOOK_EVENTS: readonly { readonly name: string; readonly timeoutSeconds: number }[] = [
@@ -230,7 +234,10 @@ export interface CodexHookDeps {
   readonly policyDbPath?: string;
   readonly steeringDir?: string;
   readonly guardConfigPath?: string;
+  readonly guardStateDir?: string;
   readonly dangerousCommandGuardEnabled?: boolean;
+  readonly preventRepeatLargeReadEnabled?: boolean;
+  readonly preventRunawayCommandEnabled?: boolean;
   readonly env?: NodeJS.ProcessEnv;
 }
 
@@ -1459,12 +1466,31 @@ export async function handleCodexHook(
   const mappedKind = CODEX_BEACON_EVENT_MAP[hookEventName];
   let runtimeHint: RuntimeGuardrailHint | undefined;
   if (mappedKind !== undefined && hookEventName !== 'PreToolUse') {
-    const beaconEvent = buildCodexBeaconEvent(mappedKind, root, toolInput, nowFn(), terminal);
+    const nowMs = nowFn();
+    const beaconEvent = buildCodexBeaconEvent(mappedKind, root, toolInput, nowMs, terminal);
     const isFailedPostToolGate = hookEventName === 'PostToolUse' && beaconEvent.isError === true;
     if (isFailedPostToolGate) {
       runtimeHint = await sendHintedBeacon(beaconEvent);
     } else {
       await sendBeacon(beaconEvent);
+    }
+    if (hookEventName === 'PostToolUse') {
+      const outcomeCommand = unwrapCodexShellCommand(toolInput);
+      recordEfficiencyToolOutcomeSync({
+        sessionId,
+        cwd,
+        toolName,
+        toolInput: fileGuardToolInput,
+        ...(outcomeCommand === undefined ? {} : { commandOverride: outcomeCommand }),
+        isError: root.is_error === true || root.isError === true || root.success === false,
+        nowMs,
+        ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
+        ...(deps.guardConfigPath === undefined ? {} : { guardConfigPath: deps.guardConfigPath }),
+        ...(deps.guardStateDir === undefined ? {} : { guardStateDir: deps.guardStateDir }),
+        ...(deps.preventRunawayCommandEnabled === undefined
+          ? {}
+          : { preventRunawayCommandEnabled: deps.preventRunawayCommandEnabled }),
+      });
     }
   }
 
@@ -1626,7 +1652,7 @@ export async function handleCodexHook(
         projectName,
         toolName: toolName || 'request_user_input',
         createdAt,
-        expiresAt: createdAt + QUESTION_TIMEOUT_MS,
+        expiresAt: QUESTION_TIMEOUT_MS > 0 ? createdAt + QUESTION_TIMEOUT_MS : 0,
         ...(toolUseId === undefined ? {} : { toolUseId }),
         ...(agentId === undefined ? {} : { agentId }),
         ...(terminal === undefined ? {} : { terminal }),
@@ -1691,6 +1717,37 @@ export async function handleCodexHook(
   const unwrappedShell = isCodexShellTool(toolName) ? unwrapCodexShellCommand(toolInput) : undefined;
   const shellCommandForRules = unwrappedShell ?? unwrapCodexShellCommand(toolInput);
   if (isPreToolUse && unwrappedShell === undefined) {
+    const efficiencyResult = evaluateEfficiencyPreToolGuard({
+      agent: CODEX_AGENT_TYPE,
+      sessionId,
+      cwd,
+      toolName,
+      toolInput: fileGuardToolInput,
+      nowMs: nowFn(),
+      ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
+      ...(deps.guardConfigPath === undefined ? {} : { guardConfigPath: deps.guardConfigPath }),
+      ...(deps.guardStateDir === undefined ? {} : { guardStateDir: deps.guardStateDir }),
+      ...(deps.policyDbPath === undefined ? {} : { policyDbPath: deps.policyDbPath }),
+      ...(deps.preventRepeatLargeReadEnabled === undefined
+        ? {}
+        : { preventRepeatLargeReadEnabled: deps.preventRepeatLargeReadEnabled }),
+      ...(deps.preventRunawayCommandEnabled === undefined
+        ? {}
+        : { preventRunawayCommandEnabled: deps.preventRunawayCommandEnabled }),
+    });
+    if (efficiencyResult.decision === 'deny' && efficiencyResult.reason !== undefined) {
+      recordCodexDecision(deps, {
+        action: 'deny',
+        ruleId: efficiencyResult.ruleId ?? 'efficiency_guard',
+        reason: efficiencyResult.reason,
+        command: efficiencyResult.targetEncoded ?? toolName,
+        cwd,
+      });
+      return {
+        stdoutJson: buildCodexDecisionStdout('PreToolUse', 'deny', efficiencyResult.reason),
+      };
+    }
+
     const steeringDirective = consumePreToolSteering();
     if (steeringDirective !== undefined) {
       if (steeringDirective.mode === 'hard_brake') {
@@ -1776,6 +1833,38 @@ export async function handleCodexHook(
           guardRuleId = DANGEROUS_COMMAND_RULE_LABEL;
           permissionReason = DANGEROUS_COMMAND_REASON;
         } else if (isPreToolUse) {
+          const efficiencyResult = evaluateEfficiencyPreToolGuard({
+            agent: CODEX_AGENT_TYPE,
+            sessionId,
+            cwd,
+            toolName,
+            toolInput: fileGuardToolInput,
+            commandOverride: unwrappedShell,
+            nowMs: nowFn(),
+            ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
+            ...(deps.guardConfigPath === undefined ? {} : { guardConfigPath: deps.guardConfigPath }),
+            ...(deps.guardStateDir === undefined ? {} : { guardStateDir: deps.guardStateDir }),
+            ...(deps.policyDbPath === undefined ? {} : { policyDbPath: deps.policyDbPath }),
+            ...(deps.preventRepeatLargeReadEnabled === undefined
+              ? {}
+              : { preventRepeatLargeReadEnabled: deps.preventRepeatLargeReadEnabled }),
+            ...(deps.preventRunawayCommandEnabled === undefined
+              ? {}
+              : { preventRunawayCommandEnabled: deps.preventRunawayCommandEnabled }),
+          });
+          if (efficiencyResult.decision === 'deny' && efficiencyResult.reason !== undefined) {
+            recordCodexDecision(deps, {
+              action: 'deny',
+              ruleId: efficiencyResult.ruleId ?? 'efficiency_guard',
+              reason: efficiencyResult.reason,
+              command: unwrappedShell,
+              cwd,
+            });
+            return {
+              stdoutJson: buildCodexDecisionStdout('PreToolUse', 'deny', efficiencyResult.reason),
+            };
+          }
+
           const steeringDirective = consumePreToolSteering();
           if (steeringDirective !== undefined) {
             if (steeringDirective.mode === 'hard_brake') {
@@ -1820,7 +1909,7 @@ export async function handleCodexHook(
       projectName,
       toolName: toolName || 'shell',
       createdAt,
-      expiresAt: createdAt + CODEX_PERMISSION_TIMEOUT_MS,
+      expiresAt: CODEX_PERMISSION_TIMEOUT_MS > 0 ? createdAt + CODEX_PERMISSION_TIMEOUT_MS : 0,
       ...(toolUseId === undefined ? {} : { toolUseId }),
       ...(agentId === undefined ? {} : { agentId }),
       ...(terminal === undefined ? {} : { terminal }),

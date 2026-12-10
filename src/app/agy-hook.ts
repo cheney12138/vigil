@@ -52,6 +52,7 @@ import {
   isDangerousCommandGuardEnabledSync,
   shouldPromptDangerousCommand,
 } from './guard-config.js';
+import { evaluateEfficiencyPreToolGuard } from './efficiency-pretool-guard.js';
 export { isDangerousCommand } from './guard-config.js';
 
 // ============================================================================
@@ -59,16 +60,16 @@ export { isDangerousCommand } from './guard-config.js';
 // ============================================================================
 
 export const AGY_AGENT_TYPE = 'antigravity';
-/** ask_question 阻塞等待用户在灵动岛作答的上限。 */
-export const QUESTION_TIMEOUT_MS = 120_000;
-/** 高危命令确认的阻塞上限（略短：权限确认应该更快）。 */
-export const PERMISSION_TIMEOUT_MS = 90_000;
+/** ask_question 阻塞等待用户在灵动岛作答的客户端超时（0 表示无超时，直到用户操作或连接断开）。 */
+export const QUESTION_TIMEOUT_MS = 0;
+/** 高危命令确认的客户端超时（0 表示无超时，直到用户操作或连接断开）。 */
+export const PERMISSION_TIMEOUT_MS = 0;
 
 const ASK_QUESTION_TOOL = 'ask_question';
 const RUN_COMMAND_TOOL = 'run_command';
 const HOOK_JSON_KEY = 'agent-pulse';
-/** hook 自身超时（秒），略大于最长交互超时，留出进程启动余量。 */
-const HOOK_TIMEOUT_SECONDS = 130;
+/** hook 自身超时（秒）：设为 24h，避免 AGY 宿主在用户查看 Diff 期间过早强杀 Hook 进程。 */
+const HOOK_TIMEOUT_SECONDS = 86400;
 const WINDOWS_PIPE_PREFIX = '\\\\.\\pipe\\';
 
 /** 走「问答通道」的工具名（兼容不同大小写/风格）。 */
@@ -205,13 +206,18 @@ export function sendInteractionRequest(
 
     let settled = false;
     let buffer = '';
-    const timer = setTimeout(() => finish(fallback), Math.max(1, timeoutMs));
-    if (typeof timer.unref === 'function') timer.unref();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      timer = setTimeout(() => finish(fallback), Math.max(1, timeoutMs));
+      if (typeof timer.unref === 'function') timer.unref();
+    }
 
     function finish(response: InteractionResponse): void {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
       socket.removeAllListeners();
       try {
         socket.destroy();
@@ -288,8 +294,11 @@ export interface AgyHookDeps {
   readonly policyDbPath?: string;
   /** 可选：显式覆盖内置高危命令拦截开关（默认读取 guard-config.json / 环境变量，默认关闭）。 */
   readonly dangerousCommandGuardEnabled?: boolean;
+  /** 可选：显式覆盖防浪费慢命令/大 cat 拦截开关（测试隔离用）。 */
+  readonly preventRunawayCommandEnabled?: boolean;
   /** 可选：覆盖 guard-config.json 路径（测试隔离用）。 */
   readonly guardConfigPath?: string;
+  readonly guardStateDir?: string;
   readonly homeDir?: string;
   readonly steeringDir?: string;
 }
@@ -571,7 +580,7 @@ function buildRequest(
     projectName,
     toolName: parsed.name,
     createdAt: now,
-    expiresAt: now + timeoutMs,
+    expiresAt: Number.isFinite(timeoutMs) && timeoutMs > 0 ? now + timeoutMs : 0,
     ...(extra.command === undefined ? {} : { command: extra.command }),
     ...(extra.reason === undefined ? {} : { reason: extra.reason }),
     ...(extra.questions === undefined ? {} : { questions: extra.questions }),
@@ -796,6 +805,36 @@ export async function handleAgyPreToolUse(
       } catch {
         return { decision: 'ask' };
       }
+    }
+    const efficiencyResult = evaluateEfficiencyPreToolGuard({
+      agent: AGY_AGENT_TYPE,
+      ...(callerSessionId === undefined ? {} : { sessionId: callerSessionId }),
+      cwd: commandCwd,
+      toolName: name,
+      toolInput: parsed.args,
+      commandOverride: command,
+      ...(deps.now === undefined ? {} : { nowMs: deps.now() }),
+      ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
+      ...(deps.guardConfigPath === undefined ? {} : { guardConfigPath: deps.guardConfigPath }),
+      ...(deps.guardStateDir === undefined ? {} : { guardStateDir: deps.guardStateDir }),
+      ...(deps.policyDbPath === undefined ? {} : { policyDbPath: deps.policyDbPath }),
+      preventRepeatLargeReadEnabled: false,
+      ...(deps.preventRunawayCommandEnabled === undefined
+        ? {}
+        : { preventRunawayCommandEnabled: deps.preventRunawayCommandEnabled }),
+    });
+    if (efficiencyResult.decision === 'deny' && efficiencyResult.reason !== undefined) {
+      recordHookDecision(deps, {
+        action: 'deny',
+        ruleId: efficiencyResult.ruleId ?? 'efficiency_guard',
+        reason: efficiencyResult.reason,
+        command,
+        cwd: commandCwd,
+      });
+      return {
+        decision: 'deny',
+        reason: efficiencyResult.reason,
+      };
     }
     // 未命中显式仓库红线且未开启内置高危拦截：返回 ask 交回 AGY 原生权限模式，绝不静默绕过宿主确认。
     return { decision: 'ask' };

@@ -51,8 +51,6 @@ import type {
 } from '../../ports/index.js';
 
 const DEFAULT_MAX_LINE_BYTES = 1024 * 1024;
-/** 交互请求默认存活时长（hook 未提供 expiresAt 时的兜底）。 */
-const DEFAULT_INTERACTION_TTL_MS = 600_000;
 const INTERACTION_KINDS: ReadonlySet<string> = new Set(['permission', 'question']);
 const INTERACTION_ACTIONS: ReadonlySet<string> = new Set([
   'allow',
@@ -74,6 +72,7 @@ const LIVE_CORRECTION_KINDS: ReadonlySet<string> = new Set<LiveCorrectionKind>([
   'wave_rollback',
   'manual_interrupt',
   'copy_steering',
+  'cold_cache_handoff',
 ]);
 const ASSET_DISMISS_REASONS: ReadonlySet<string> = new Set([
   'one_off',
@@ -184,7 +183,13 @@ export interface UnixSocketServerOptions {
   readonly onClearCompletedWorkspaces?: () => void;
   readonly onRuntimeGuardrailConfig?: (
     enabled: boolean,
-    extra?: { readonly headlessGitGuardEnabled?: boolean; readonly skipRuntimeHintsUpdate?: boolean },
+    extra?: {
+      readonly headlessGitGuardEnabled?: boolean;
+      readonly skipRuntimeHintsUpdate?: boolean;
+      readonly preventRepeatLargeReadEnabled?: boolean;
+      readonly preventRunawayCommandEnabled?: boolean;
+      readonly coldCacheAlertEnabled?: boolean;
+    },
   ) => void;
   readonly onDangerousCommandGuardConfig?: (enabled: boolean) => void;
 }
@@ -378,7 +383,8 @@ function normalizeInteractionRequest(raw: unknown): InteractionRequest | null {
 
   const cwd = nonEmptyString(candidate.cwd) ?? '';
   const createdAt = finiteNumber(candidate.createdAt) ?? Date.now();
-  const expiresAt = finiteNumber(candidate.expiresAt) ?? createdAt + DEFAULT_INTERACTION_TTL_MS;
+  const rawExpiresAt = finiteNumber(candidate.expiresAt);
+  const expiresAt = rawExpiresAt !== undefined && rawExpiresAt > 0 ? rawExpiresAt : 0;
   const toolUseId = nonEmptyString(candidate.toolUseId);
   const agentId = nonEmptyString(candidate.agentId);
   const terminal = normalizeTerminalHint(candidate.terminal);
@@ -629,7 +635,13 @@ export class UnixSocketServer implements IpcServerPort {
   private readonly onRuntimeGuardrailConfigOption:
     | ((
         enabled: boolean,
-        extra?: { readonly headlessGitGuardEnabled?: boolean; readonly skipRuntimeHintsUpdate?: boolean },
+        extra?: {
+          readonly headlessGitGuardEnabled?: boolean;
+          readonly skipRuntimeHintsUpdate?: boolean;
+          readonly preventRepeatLargeReadEnabled?: boolean;
+          readonly preventRunawayCommandEnabled?: boolean;
+          readonly coldCacheAlertEnabled?: boolean;
+        },
       ) => void)
     | undefined;
   private readonly onDangerousCommandGuardConfigOption: ((enabled: boolean) => void) | undefined;
@@ -1880,6 +1892,12 @@ export class UnixSocketServer implements IpcServerPort {
       .dangerousCommandGuardEnabled;
     const rawHeadlessGitGuard = (message as { headlessGitGuardEnabled?: unknown })
       .headlessGitGuardEnabled;
+    const rawPreventRepeatLargeRead = (message as { preventRepeatLargeReadEnabled?: unknown })
+      .preventRepeatLargeReadEnabled;
+    const rawPreventRunawayCommand = (message as { preventRunawayCommandEnabled?: unknown })
+      .preventRunawayCommandEnabled;
+    const rawColdCacheAlert = (message as { coldCacheAlertEnabled?: unknown })
+      .coldCacheAlertEnabled;
 
     if (rawEnabled !== undefined && typeof rawEnabled !== 'boolean') {
       this.write(state, {
@@ -1905,10 +1923,39 @@ export class UnixSocketServer implements IpcServerPort {
       });
       return;
     }
+    if (rawPreventRepeatLargeRead !== undefined && typeof rawPreventRepeatLargeRead !== 'boolean') {
+      this.write(state, {
+        type: 'error',
+        message: 'runtime_guardrail_config 的 preventRepeatLargeReadEnabled 必须为布尔值',
+        ts: Date.now(),
+      });
+      return;
+    }
+    if (rawPreventRunawayCommand !== undefined && typeof rawPreventRunawayCommand !== 'boolean') {
+      this.write(state, {
+        type: 'error',
+        message: 'runtime_guardrail_config 的 preventRunawayCommandEnabled 必须为布尔值',
+        ts: Date.now(),
+      });
+      return;
+    }
+    if (rawColdCacheAlert !== undefined && typeof rawColdCacheAlert !== 'boolean') {
+      this.write(state, {
+        type: 'error',
+        message: 'runtime_guardrail_config 的 coldCacheAlertEnabled 必须为布尔值',
+        ts: Date.now(),
+      });
+      return;
+    }
+    const hasEfficiencyConfig =
+      rawPreventRepeatLargeRead !== undefined ||
+      rawPreventRunawayCommand !== undefined ||
+      rawColdCacheAlert !== undefined;
     if (
       rawEnabled === undefined &&
       rawDangerous === undefined &&
-      rawHeadlessGitGuard === undefined
+      rawHeadlessGitGuard === undefined &&
+      !hasEfficiencyConfig
     ) {
       this.write(state, {
         type: 'error',
@@ -1923,7 +1970,10 @@ export class UnixSocketServer implements IpcServerPort {
     const dangerousHandler =
       this.handlers?.onDangerousCommandGuardConfig ?? this.onDangerousCommandGuardConfigOption;
 
-    if ((rawEnabled !== undefined || rawHeadlessGitGuard !== undefined) && runtimeHandler === undefined) {
+    if (
+      (rawEnabled !== undefined || rawHeadlessGitGuard !== undefined || hasEfficiencyConfig) &&
+      runtimeHandler === undefined
+    ) {
       this.write(state, {
         type: 'ack',
         requestType: 'runtime_guardrail_config',
@@ -1945,16 +1995,28 @@ export class UnixSocketServer implements IpcServerPort {
     }
 
     try {
+      const extraPayload = {
+        ...(rawHeadlessGitGuard === undefined
+          ? {}
+          : { headlessGitGuardEnabled: rawHeadlessGitGuard }),
+        ...(rawPreventRepeatLargeRead === undefined
+          ? {}
+          : { preventRepeatLargeReadEnabled: rawPreventRepeatLargeRead }),
+        ...(rawPreventRunawayCommand === undefined
+          ? {}
+          : { preventRunawayCommandEnabled: rawPreventRunawayCommand }),
+        ...(rawColdCacheAlert === undefined
+          ? {}
+          : { coldCacheAlertEnabled: rawColdCacheAlert }),
+      };
       if (rawEnabled !== undefined) {
         runtimeHandler?.(
           rawEnabled,
-          rawHeadlessGitGuard === undefined
-            ? undefined
-            : { headlessGitGuardEnabled: rawHeadlessGitGuard },
+          Object.keys(extraPayload).length === 0 ? undefined : extraPayload,
         );
-      } else if (rawHeadlessGitGuard !== undefined) {
+      } else if (rawHeadlessGitGuard !== undefined || hasEfficiencyConfig) {
         runtimeHandler?.(false, {
-          headlessGitGuardEnabled: rawHeadlessGitGuard,
+          ...extraPayload,
           skipRuntimeHintsUpdate: true,
         });
       }

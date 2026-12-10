@@ -160,7 +160,7 @@ enum SettingsTourStep: Int, CaseIterable, Identifiable, Equatable, Sendable {
         case .nativeForwardAndHealth: return "stethoscope"
         case .islandPlacement: return "macwindow.on.rectangle"
         case .experienceWorkshop: return "sparkles.rectangle.stack"
-        case .costAudit: return "flame"
+        case .costAudit: return "shield.checkered"
         case .automationDaemon: return "bolt.shield"
         case .permissionsAndReplay: return "lock.shield"
         }
@@ -175,7 +175,7 @@ enum SettingsTourStep: Int, CaseIterable, Identifiable, Equatable, Sendable {
         case .nativeForwardAndHealth: return "前台自动退让与配置体检"
         case .islandPlacement: return "决定灵动岛停在哪块屏幕"
         case .experienceWorkshop: return "把踩过的坑沉淀成规范"
-        case .costAudit: return "看清真实用量与花销"
+        case .costAudit: return "省时防浪费护栏"
         case .automationDaemon: return "防撞车、断网重试与离桌通知"
         case .permissionsAndReplay: return "检查辅助功能，随时可回看"
         }
@@ -184,7 +184,7 @@ enum SettingsTourStep: Int, CaseIterable, Identifiable, Equatable, Sendable {
     var body: String {
         switch self {
         case .welcomeMap:
-            return "左侧按日常使用频率排好了全部设置：上面管灵动岛露面和安全拦截，中间看规范沉淀与运行守护，下面接 AI 工具、配模型和查费用。"
+            return "左侧按日常使用频率排好了全部设置：上面管灵动岛露面和安全拦截，中间看规范沉淀与运行守护，下面接 AI 工具、配模型和开省时护栏。"
         case .agentSources:
             return "每张卡片对应一个 AI 编程工具。打开右上角「监听」就能在灵动岛看进度；挂载 Hook 后，确认弹窗也能转到灵动岛处理。"
         case .modelSetup:
@@ -198,7 +198,7 @@ enum SettingsTourStep: Int, CaseIterable, Identifiable, Equatable, Sendable {
         case .experienceWorkshop:
             return "「效率策略」会结合历史记录推荐少返工的规则；「经验沉淀」能把平时纠正 AI 的话转成可复用的规范或拦截规则。"
         case .costAudit:
-            return "这里按项目和工具汇总近期 Token 消耗、缓存命中率和空转浪费，帮你快速找出最烧额度的环节。"
+            return "遇到 AI 反复通读大文件、跑易卡死搜索或续聊闲置长对话时，直接自动拦停并展示真实省下的次数与时间。"
         case .automationDaemon:
             return "同时开多个 AI 改同一项目时可开启「文件撞车提醒」；下方还能配断网自动重试、开机自启与离桌远程通知。"
         case .permissionsAndReplay:

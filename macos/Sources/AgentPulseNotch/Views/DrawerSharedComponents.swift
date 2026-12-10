@@ -562,6 +562,7 @@ struct DeliveryReceiptStrip: View {
     var onUndoRollback: (() -> Void)? = nil
 
     @State private var isConfirmingRollback = false
+    @State private var isDiffButtonHovered = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(
@@ -1148,26 +1149,45 @@ struct DeliveryReceiptStrip: View {
     }
 
     private func diffToggleButton(action: @escaping () -> Void) -> some View {
-        let closedLabel = changedFileCount > 1 ? "看关键 Diff" : "看 Diff"
+        let title = isDiffActive ? "收起 Diff" : "看 Diff"
         return Button(action: action) {
-            Text(isDiffActive ? "收起 Diff" : closedLabel)
+            Text(title)
                 .font(NotchTypography.rowSecondaryStrong)
                 .lineLimit(1)
-                .foregroundStyle(isDiffActive ? PulsePalette.sky : PulsePalette.primaryText.opacity(0.86))
+                .foregroundStyle(
+                    isDiffActive
+                        ? PulsePalette.sky
+                        : (isDiffButtonHovered ? PulsePalette.primaryText : PulsePalette.primaryText.opacity(0.86))
+                )
                 .padding(.horizontal, 7.5)
                 .padding(.vertical, 3.5)
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(isDiffActive ? PulsePalette.sky.opacity(0.14) : Color.white.opacity(0.055))
+                        .fill(
+                            isDiffActive
+                                ? PulsePalette.sky.opacity(0.14)
+                                : Color.white.opacity(isDiffButtonHovered ? 0.12 : 0.055)
+                        )
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .stroke(isDiffActive ? PulsePalette.sky.opacity(0.35) : PulsePalette.hairline, lineWidth: 1)
+                        .stroke(
+                            isDiffActive
+                                ? PulsePalette.sky.opacity(0.35)
+                                : Color.white.opacity(isDiffButtonHovered ? 0.22 : 0.11),
+                            lineWidth: 0.5
+                        )
                 )
                 .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 .fixedSize()
         }
         .buttonStyle(.plain)
+        .onHover { hovering in
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
+                isDiffButtonHovered = hovering
+            }
+        }
+        .help(isDiffActive ? "收起代码改动差异" : "在独立只读窗口查看本轮完整代码改动")
     }
 
     private func handoffCopyButton(_ handoff: String, action: @escaping (String) -> Void) -> some View {

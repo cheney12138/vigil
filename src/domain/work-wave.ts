@@ -45,6 +45,7 @@ import type {
 import { cleanPromptText, extractWorkerRoleTitle } from './prompt-cleaner.js';
 import {
   deriveMulticaContextFromFacts,
+  extractMulticaWorkspaceRefFromText,
   isNoiseProjectSegment,
   parseMulticaWorkdirPath,
   resolveProjectNameFromCwd,
@@ -153,6 +154,8 @@ export interface WorkWaveOptions {
   readonly pendingSteeringByCwd?: ReadonlyMap<string, PendingHeadlessSteeringSummary>;
   /** 可选：按 sessionId 归类的实时纠偏指令（优先于按 cwd 归类的通配槽，纯数据，无 I/O）。 */
   readonly pendingSteeringBySessionId?: ReadonlyMap<string, PendingHeadlessSteeringSummary>;
+  /** 可选：是否启用闲置冷对话变慢前的主动提醒（默认 false，保持纯函数向后兼容）。 */
+  readonly coldCacheAlertEnabled?: boolean;
 }
 
 const DEFAULT_WAVE_GAP_MS = 5 * 60 * 1000;
@@ -423,11 +426,15 @@ function pickBestMulticaContext(
   const ownership = ownerCandidate?.ownership ?? best.ownership;
   const ownerUserId = nonEmpty(best.ownerUserId) ?? nonEmpty(ownerCandidate?.ownerUserId);
   const ownerName = nonEmpty(best.ownerName) ?? nonEmpty(ownerCandidate?.ownerName);
+  const targetRepo =
+    nonEmpty(best.targetRepo) ??
+    contexts.map((ctx) => nonEmpty(ctx?.targetRepo)).find((repo) => repo !== undefined);
   const mergedTree = mergeIssueTreeNodes(best.issueTree, contexts);
   if (
     ownership === best.ownership &&
     ownerUserId === best.ownerUserId &&
     ownerName === best.ownerName &&
+    targetRepo === best.targetRepo &&
     mergedTree === best.issueTree
   ) {
     return best;
@@ -437,6 +444,7 @@ function pickBestMulticaContext(
     ...(ownership === undefined ? {} : { ownership }),
     ...(ownerUserId === undefined ? {} : { ownerUserId }),
     ...(ownerName === undefined ? {} : { ownerName }),
+    ...(targetRepo === undefined ? {} : { targetRepo }),
     ...(mergedTree === undefined ? {} : { issueTree: mergedTree }),
   };
 }
@@ -4303,6 +4311,7 @@ function buildWorkspaceSummary(
   allSessions: readonly WorkWaveSessionInput[] = sessions,
   checkpointInputByWaveId?: ReadonlyMap<string, WorkspaceCheckpointInput>,
   pendingSteeringBySessionId?: ReadonlyMap<string, PendingHeadlessSteeringSummary>,
+  coldCacheAlertEnabled?: boolean,
 ): WorkspaceSummary {
   const isMulticaGroup =
     workspaceId.startsWith('multica:') ||
@@ -4640,6 +4649,9 @@ function buildWorkspaceSummary(
         telemetry: hygieneTelemetry,
         footprint,
         globalNetworkCongestionDetected,
+        ...(nowMs === undefined ? {} : { nowMs }),
+        isRunning: headWave.isRunning,
+        coldCacheAlertEnabled: coldCacheAlertEnabled === true,
       });
       if (
         sessionHygiene.level !== 'healthy' ||
@@ -5105,6 +5117,269 @@ function attachWorktreeRelations(
   });
 }
 
+const SUBAGENT_DELEGATION_SIGNAL_RE =
+  /你是子代理|不碰\s*Multica|\bsubagent\b|子代理任务/iu;
+const MULTICA_REF_ADOPT_WINDOW_MS = 2 * 60 * 60 * 1000;
+const MULTICA_REF_START_TOLERANCE_MS = 60_000;
+const SYSTEM_REPO_DIR_EXCLUSIONS: ReadonlySet<string> = new Set([
+  'users',
+  'home',
+  'tmp',
+  'var',
+  'private',
+  'volumes',
+  'opt',
+  'etc',
+  'usr',
+  'system',
+  'library',
+  'applications',
+  'workspace',
+  'unknown',
+]);
+
+interface MulticaParentIndexEntry {
+  readonly sessionId: string;
+  readonly multicaIssue: MulticaIssueContext;
+  readonly workspaceId?: string;
+  readonly taskShortId?: string;
+  readonly startedAt: number;
+  readonly lastActivityAt: number;
+  readonly isBusy: boolean;
+  readonly isRoot: boolean;
+}
+
+function isPreferredMulticaParent(
+  candidate: MulticaParentIndexEntry,
+  existing: MulticaParentIndexEntry,
+): boolean {
+  if (candidate.isRoot !== existing.isRoot) {
+    return candidate.isRoot;
+  }
+  if (candidate.isBusy !== existing.isBusy) {
+    return candidate.isBusy;
+  }
+  return candidate.lastActivityAt > existing.lastActivityAt;
+}
+
+function extractRepoDirNameFromCwd(cwd: string): string | undefined {
+  const normalized = cwd.replace(/\\/gu, '/').replace(/\/+$/u, '').trim();
+  if (normalized.length === 0 || /^\/(?:Users|home)\/[^/]+$/u.test(normalized)) {
+    return undefined;
+  }
+  const segments = normalized.split('/').filter((segment) => segment.length > 0);
+  const tail = segments[segments.length - 1];
+  if (
+    tail === undefined ||
+    isNoiseProjectSegment(tail) ||
+    SYSTEM_REPO_DIR_EXCLUSIONS.has(tail.toLowerCase())
+  ) {
+    return undefined;
+  }
+  return tail;
+}
+
+function findUniquePrefixMatch(
+  entries: readonly MulticaParentIndexEntry[],
+  refTaskShortId: string,
+): MulticaParentIndexEntry | undefined {
+  if (refTaskShortId.length < 6) {
+    return undefined;
+  }
+  const matchedTaskIds = new Set<string>();
+  let winner: MulticaParentIndexEntry | undefined;
+  for (const entry of entries) {
+    const entryTaskId = entry.taskShortId;
+    if (entryTaskId === undefined) {
+      continue;
+    }
+    if (entryTaskId.startsWith(refTaskShortId) || refTaskShortId.startsWith(entryTaskId)) {
+      matchedTaskIds.add(entryTaskId);
+      if (winner === undefined || isPreferredMulticaParent(entry, winner)) {
+        winner = entry;
+      }
+    }
+  }
+  return matchedTaskIds.size === 1 ? winner : undefined;
+}
+
+function adoptMulticaWorkspaceRefSubagents(
+  sessions: readonly WorkWaveSessionInput[],
+): WorkWaveSessionInput[] {
+  const parentEntries: MulticaParentIndexEntry[] = [];
+  const byPairKey = new Map<string, MulticaParentIndexEntry>();
+  const byTaskShortId = new Map<string, MulticaParentIndexEntry>();
+  const entriesByWorkspaceId = new Map<string, MulticaParentIndexEntry[]>();
+
+  for (const session of sessions) {
+    const pathInfo = parseMulticaWorkdirPath(session.cwd);
+    if (session.multicaIssue === undefined && pathInfo === undefined) {
+      continue;
+    }
+    const multicaIssue: MulticaIssueContext | undefined =
+      session.multicaIssue ??
+      (pathInfo === undefined
+        ? undefined
+        : {
+            workspaceId: pathInfo.workspaceId,
+            taskShortId: pathInfo.taskShortId,
+            issueId: '',
+            ...(pathInfo.subRepo === undefined ? {} : { targetRepo: pathInfo.subRepo }),
+          });
+    if (multicaIssue === undefined) {
+      continue;
+    }
+    const workspaceId = (nonEmpty(multicaIssue.workspaceId) ?? pathInfo?.workspaceId)?.toLowerCase();
+    const taskShortId = (nonEmpty(multicaIssue.taskShortId) ?? pathInfo?.taskShortId)?.toLowerCase();
+    const entry: MulticaParentIndexEntry = {
+      sessionId: session.sessionId,
+      multicaIssue,
+      ...(workspaceId === undefined ? {} : { workspaceId }),
+      ...(taskShortId === undefined ? {} : { taskShortId }),
+      startedAt: session.projection.turns[0]?.startedAt ?? session.lastActivityAt,
+      lastActivityAt: session.lastActivityAt,
+      isBusy: BUSY_STATES.includes(session.liveState) || session.isActive === true,
+      isRoot: nonEmpty(session.parentSessionId) === undefined,
+    };
+    parentEntries.push(entry);
+
+    if (workspaceId !== undefined && taskShortId !== undefined) {
+      const pairKey = `${workspaceId}/${taskShortId}`;
+      const prev = byPairKey.get(pairKey);
+      if (prev === undefined || isPreferredMulticaParent(entry, prev)) {
+        byPairKey.set(pairKey, entry);
+      }
+    }
+    if (taskShortId !== undefined) {
+      const prev = byTaskShortId.get(taskShortId);
+      if (prev === undefined || isPreferredMulticaParent(entry, prev)) {
+        byTaskShortId.set(taskShortId, entry);
+      }
+    }
+    if (workspaceId !== undefined) {
+      const bucket = entriesByWorkspaceId.get(workspaceId);
+      if (bucket === undefined) {
+        entriesByWorkspaceId.set(workspaceId, [entry]);
+      } else {
+        bucket.push(entry);
+      }
+    }
+  }
+
+  if (parentEntries.length === 0) {
+    return [...sessions];
+  }
+
+  const byWorkspaceId = new Map<string, MulticaParentIndexEntry>();
+  for (const [wsId, entries] of entriesByWorkspaceId) {
+    const busyEntries = entries.filter((entry) => entry.isBusy);
+    const pool = busyEntries.length > 0 ? busyEntries : entries;
+    const distinctTasks = new Set(pool.map((entry) => entry.taskShortId ?? entry.sessionId));
+    if (distinctTasks.size !== 1) {
+      continue;
+    }
+    let winner = pool[0]!;
+    for (let i = 1; i < pool.length; i += 1) {
+      if (isPreferredMulticaParent(pool[i]!, winner)) {
+        winner = pool[i]!;
+      }
+    }
+    byWorkspaceId.set(wsId, winner);
+  }
+
+  return sessions.map((session) => {
+    if (session.multicaIssue !== undefined || parseMulticaWorkdirPath(session.cwd) !== undefined) {
+      return session;
+    }
+
+    const turns = session.projection.turns ?? [];
+    const candidateTexts: string[] = [];
+    for (const turn of turns) {
+      if (nonEmpty(turn.userPrompt) !== undefined) {
+        candidateTexts.push(turn.userPrompt);
+      }
+    }
+    if (nonEmpty(session.projection.currentTurnPrompt) !== undefined) {
+      candidateTexts.push(session.projection.currentTurnPrompt!);
+    }
+    const recentTurns = turns.slice(-6);
+    for (const turn of recentTurns) {
+      for (const filePath of turn.inspectedFiles) {
+        candidateTexts.push(filePath);
+      }
+      for (const filePath of turn.touchedFiles) {
+        candidateTexts.push(filePath);
+      }
+    }
+    for (const filePath of session.projection.summary.uniqueTouchedFiles) {
+      candidateTexts.push(filePath);
+    }
+
+    let matchedParent: MulticaParentIndexEntry | undefined;
+    for (const text of candidateTexts) {
+      const ref = extractMulticaWorkspaceRefFromText(text);
+      if (ref === undefined) {
+        continue;
+      }
+      const wsLower = ref.workspaceId.toLowerCase();
+      const taskLower = ref.taskShortId.toLowerCase();
+      const wsEntries = entriesByWorkspaceId.get(wsLower) ?? [];
+      matchedParent =
+        byPairKey.get(`${wsLower}/${taskLower}`) ??
+        findUniquePrefixMatch(wsEntries, taskLower) ??
+        byTaskShortId.get(taskLower) ??
+        findUniquePrefixMatch(parentEntries, taskLower) ??
+        byWorkspaceId.get(wsLower);
+      if (matchedParent !== undefined) {
+        break;
+      }
+    }
+
+    if (matchedParent === undefined) {
+      return session;
+    }
+
+    const promptSegments = turns.map((turn) => turn.userPrompt);
+    if (nonEmpty(session.projection.currentTurnPrompt) !== undefined) {
+      promptSegments.push(session.projection.currentTurnPrompt!);
+    }
+    const allPromptText = promptSegments.join('\n');
+    const hasSubagentSignal =
+      SUBAGENT_DELEGATION_SIGNAL_RE.test(allPromptText) ||
+      nonEmpty(session.subagentType) !== undefined;
+
+    const sessionStartedAt = turns[0]?.startedAt ?? session.lastActivityAt;
+    const isTimeAligned =
+      sessionStartedAt >= matchedParent.startedAt - MULTICA_REF_START_TOLERANCE_MS &&
+      Math.abs(session.lastActivityAt - matchedParent.lastActivityAt) <= MULTICA_REF_ADOPT_WINDOW_MS;
+    const hasCompactCommand = /(?:^|\s)\/compact(?:\s|$)/iu.test(allPromptText);
+    const hasMultiTurnUnrelated =
+      turns.length >= 3 &&
+      !turns.every((turn) => /multica_workspaces|子代理|subagent/iu.test(turn.userPrompt));
+    const isFreshDelegatedSession = isTimeAligned && !hasCompactCommand && !hasMultiTurnUnrelated;
+
+    if (!hasSubagentSignal && !isFreshDelegatedSession) {
+      return session;
+    }
+
+    const parentTargetRepo = nonEmpty(matchedParent.multicaIssue.targetRepo);
+    const validParentTargetRepo =
+      parentTargetRepo !== undefined && !isNoiseProjectSegment(parentTargetRepo)
+        ? parentTargetRepo
+        : undefined;
+    const inheritedTargetRepo = validParentTargetRepo ?? extractRepoDirNameFromCwd(session.cwd);
+    const inheritedIssue: MulticaIssueContext = {
+      ...matchedParent.multicaIssue,
+      ...(inheritedTargetRepo === undefined ? {} : { targetRepo: inheritedTargetRepo }),
+    };
+    return {
+      ...session,
+      multicaIssue: inheritedIssue,
+      parentSessionId: nonEmpty(session.parentSessionId) ?? matchedParent.sessionId,
+    };
+  });
+}
+
 /**
  * 把一堆会话折叠成「项目工作区 → 任务波次 → 子任务」三层人类视图。
  *
@@ -5156,10 +5431,11 @@ export function buildWorkspaceSummaries(
   } else {
     filteredSessions = sessions;
   }
-  const enrichedSessions = filteredSessions.map((session) => {
+  const rawEnrichedSessions = filteredSessions.map((session) => {
     const multicaCtx = resolveSessionMulticaContext(session);
     return multicaCtx === undefined ? session : { ...session, multicaIssue: multicaCtx };
   });
+  const enrichedSessions = adoptMulticaWorkspaceRefSubagents(rawEnrichedSessions);
   const sessionById = new Map<string, WorkWaveSessionInput>(
     enrichedSessions.map((session) => [session.sessionId, session]),
   );
@@ -5231,6 +5507,7 @@ export function buildWorkspaceSummaries(
         enrichedSessions,
         options?.checkpointInputByWaveId,
         options?.pendingSteeringBySessionId,
+        options?.coldCacheAlertEnabled,
       ),
     );
   }

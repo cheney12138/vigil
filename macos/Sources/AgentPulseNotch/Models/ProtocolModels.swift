@@ -726,6 +726,7 @@ public struct SessionHygieneReport: Codable, Equatable, Sendable {
     public let recentCacheHitRatio: Double?
     public let recentUncachedTokens: Int?
     public let activeWindowImageCount: Int?
+    public let idleMinutes: Int?
 
     public var isRolloverRecommended: Bool { level == "rollover_recommended" }
     public var isWatch: Bool { level == "watch" }
@@ -753,7 +754,8 @@ public struct SessionHygieneReport: Codable, Equatable, Sendable {
         contextWindowTokens: Int? = nil,
         recentCacheHitRatio: Double? = nil,
         recentUncachedTokens: Int? = nil,
-        activeWindowImageCount: Int? = nil
+        activeWindowImageCount: Int? = nil,
+        idleMinutes: Int? = nil
     ) {
         self.sessionId = sessionId
         self.level = level
@@ -778,6 +780,7 @@ public struct SessionHygieneReport: Codable, Equatable, Sendable {
         self.recentCacheHitRatio = recentCacheHitRatio
         self.recentUncachedTokens = recentUncachedTokens
         self.activeWindowImageCount = activeWindowImageCount
+        self.idleMinutes = idleMinutes
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -786,6 +789,7 @@ public struct SessionHygieneReport: Codable, Equatable, Sendable {
         case sessionAgeHours, turnCount, latencyDegradationRatio, recentMedianLatencyMs
         case totalFootprintBytes, tempFileCount, tempFileBytes, inspectPath, trashablePaths
         case latestContextTokens, contextWindowTokens, recentCacheHitRatio, recentUncachedTokens, activeWindowImageCount
+        case idleMinutes
     }
 
     public init(from decoder: Decoder) throws {
@@ -813,6 +817,7 @@ public struct SessionHygieneReport: Codable, Equatable, Sendable {
         recentCacheHitRatio = container.tolerant(Double.self, forKey: .recentCacheHitRatio)
         recentUncachedTokens = container.tolerant(Int.self, forKey: .recentUncachedTokens)
         activeWindowImageCount = container.tolerant(Int.self, forKey: .activeWindowImageCount)
+        idleMinutes = container.tolerant(Int.self, forKey: .idleMinutes)
     }
 }
 
@@ -7441,6 +7446,147 @@ public struct BehaviorInsightCard: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
+public struct EfficiencyGuardHitItem: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { hitId }
+    public let hitId: String
+    public let timestamp: Double
+    public let agent: String
+    public let projectKey: String?
+    public let ruleId: String
+    public let targetLabel: String
+    public let actionLabel: String
+    public let savedBytes: Int?
+    public let estimatedSavedTokens: Int
+
+    public init(
+        hitId: String,
+        timestamp: Double = 0,
+        agent: String = "",
+        projectKey: String? = nil,
+        ruleId: String = "",
+        targetLabel: String = "",
+        actionLabel: String = "",
+        savedBytes: Int? = nil,
+        estimatedSavedTokens: Int = 0
+    ) {
+        self.hitId = hitId
+        self.timestamp = timestamp
+        self.agent = agent
+        self.projectKey = projectKey
+        self.ruleId = ruleId
+        self.targetLabel = targetLabel
+        self.actionLabel = actionLabel
+        self.savedBytes = savedBytes
+        self.estimatedSavedTokens = estimatedSavedTokens
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case hitId, timestamp, agent, projectKey, ruleId, targetLabel, actionLabel, savedBytes, estimatedSavedTokens
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        hitId = container.tolerant(String.self, forKey: .hitId) ?? UUID().uuidString
+        timestamp = container.tolerant(Double.self, forKey: .timestamp) ?? 0
+        agent = container.tolerant(String.self, forKey: .agent) ?? ""
+        projectKey = container.tolerant(String.self, forKey: .projectKey)
+        ruleId = container.tolerant(String.self, forKey: .ruleId) ?? ""
+        targetLabel = container.tolerant(String.self, forKey: .targetLabel) ?? ""
+        actionLabel = container.tolerant(String.self, forKey: .actionLabel) ?? ""
+        savedBytes = container.tolerant(Int.self, forKey: .savedBytes)
+        estimatedSavedTokens = container.tolerant(Int.self, forKey: .estimatedSavedTokens) ?? 0
+    }
+}
+
+public struct EfficiencyGuardScorecard: Codable, Sendable, Equatable {
+    public let totalIntercepts: Int
+    public let repeatLargeReadIntercepts: Int
+    public let runawayCommandIntercepts: Int
+    public let errorLoopBrakeIntercepts: Int
+    public let coldCacheHandoffCount: Int
+    public let savedReadBytes: Int
+    public let estimatedSavedTokens: Int
+    public let estimatedSavedMinutes: Double
+    public let recentHits: [EfficiencyGuardHitItem]
+
+    public init(
+        totalIntercepts: Int = 0,
+        repeatLargeReadIntercepts: Int = 0,
+        runawayCommandIntercepts: Int = 0,
+        errorLoopBrakeIntercepts: Int = 0,
+        coldCacheHandoffCount: Int = 0,
+        savedReadBytes: Int = 0,
+        estimatedSavedTokens: Int = 0,
+        estimatedSavedMinutes: Double = 0,
+        recentHits: [EfficiencyGuardHitItem] = []
+    ) {
+        self.totalIntercepts = totalIntercepts
+        self.repeatLargeReadIntercepts = repeatLargeReadIntercepts
+        self.runawayCommandIntercepts = runawayCommandIntercepts
+        self.errorLoopBrakeIntercepts = errorLoopBrakeIntercepts
+        self.coldCacheHandoffCount = coldCacheHandoffCount
+        self.savedReadBytes = savedReadBytes
+        self.estimatedSavedTokens = estimatedSavedTokens
+        self.estimatedSavedMinutes = estimatedSavedMinutes
+        self.recentHits = recentHits
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case totalIntercepts, repeatLargeReadIntercepts, runawayCommandIntercepts
+        case errorLoopBrakeIntercepts, coldCacheHandoffCount
+        case savedReadBytes, estimatedSavedTokens, estimatedSavedMinutes, recentHits
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        totalIntercepts = container.tolerant(Int.self, forKey: .totalIntercepts) ?? 0
+        repeatLargeReadIntercepts = container.tolerant(Int.self, forKey: .repeatLargeReadIntercepts) ?? 0
+        runawayCommandIntercepts = container.tolerant(Int.self, forKey: .runawayCommandIntercepts) ?? 0
+        errorLoopBrakeIntercepts = container.tolerant(Int.self, forKey: .errorLoopBrakeIntercepts) ?? 0
+        coldCacheHandoffCount = container.tolerant(Int.self, forKey: .coldCacheHandoffCount) ?? 0
+        savedReadBytes = container.tolerant(Int.self, forKey: .savedReadBytes) ?? 0
+        estimatedSavedTokens = container.tolerant(Int.self, forKey: .estimatedSavedTokens) ?? 0
+        estimatedSavedMinutes = container.tolerant(Double.self, forKey: .estimatedSavedMinutes) ?? 0
+        recentHits = container.tolerant([EfficiencyGuardHitItem].self, forKey: .recentHits) ?? []
+    }
+}
+
+public struct EfficiencyGuardOpportunity: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { guardId }
+    public let guardId: String // "repeat_large_read" | "runaway_command" | "cold_cache_alert"
+    public let historicalCount: Int
+    public let affectedTaskCount: Int
+    public let estimatedSaveableTokens: Int
+    public let sampleDetail: String?
+
+    public init(
+        guardId: String,
+        historicalCount: Int = 0,
+        affectedTaskCount: Int = 0,
+        estimatedSaveableTokens: Int = 0,
+        sampleDetail: String? = nil
+    ) {
+        self.guardId = guardId
+        self.historicalCount = historicalCount
+        self.affectedTaskCount = affectedTaskCount
+        self.estimatedSaveableTokens = estimatedSaveableTokens
+        self.sampleDetail = sampleDetail
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case guardId, historicalCount, affectedTaskCount, estimatedSaveableTokens, sampleDetail
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        guardId = container.tolerant(String.self, forKey: .guardId) ?? ""
+        historicalCount = container.tolerant(Int.self, forKey: .historicalCount) ?? 0
+        affectedTaskCount = container.tolerant(Int.self, forKey: .affectedTaskCount) ?? 0
+        estimatedSaveableTokens = container.tolerant(Int.self, forKey: .estimatedSaveableTokens) ?? 0
+        sampleDetail = container.tolerant(String.self, forKey: .sampleDetail)
+    }
+}
+
 public struct CostAuditSnapshot: Codable, Sendable, Equatable {
     public let status: CostAuditStatus
     public let days: Int
@@ -7450,6 +7596,8 @@ public struct CostAuditSnapshot: Codable, Sendable, Equatable {
     public let behaviorInsights: [BehaviorInsightCard]
     public let topTasks: [TaskCostUnit]
     public let errorMessage: String?
+    public let guardrailScorecard: EfficiencyGuardScorecard?
+    public let guardrailOpportunities: [EfficiencyGuardOpportunity]?
 
     public init(
         status: CostAuditStatus = .idle,
@@ -7459,7 +7607,9 @@ public struct CostAuditSnapshot: Codable, Sendable, Equatable {
         byAgent: [CostAuditAgentRow] = [],
         behaviorInsights: [BehaviorInsightCard] = [],
         topTasks: [TaskCostUnit] = [],
-        errorMessage: String? = nil
+        errorMessage: String? = nil,
+        guardrailScorecard: EfficiencyGuardScorecard? = nil,
+        guardrailOpportunities: [EfficiencyGuardOpportunity]? = nil
     ) {
         self.status = status
         self.days = days
@@ -7469,10 +7619,13 @@ public struct CostAuditSnapshot: Codable, Sendable, Equatable {
         self.behaviorInsights = behaviorInsights
         self.topTasks = topTasks
         self.errorMessage = errorMessage
+        self.guardrailScorecard = guardrailScorecard
+        self.guardrailOpportunities = guardrailOpportunities
     }
 
     private enum CodingKeys: String, CodingKey {
         case status, days, updatedAt, totals, byAgent, behaviorInsights, topTasks, errorMessage
+        case guardrailScorecard, guardrailOpportunities
     }
 
     public init(from decoder: Decoder) throws {
@@ -7485,6 +7638,8 @@ public struct CostAuditSnapshot: Codable, Sendable, Equatable {
         behaviorInsights = container.tolerant([BehaviorInsightCard].self, forKey: .behaviorInsights) ?? []
         topTasks = container.tolerant([TaskCostUnit].self, forKey: .topTasks) ?? []
         errorMessage = container.tolerant(String.self, forKey: .errorMessage)
+        guardrailScorecard = container.tolerant(EfficiencyGuardScorecard.self, forKey: .guardrailScorecard)
+        guardrailOpportunities = container.tolerant([EfficiencyGuardOpportunity].self, forKey: .guardrailOpportunities)
     }
 }
 
@@ -8366,9 +8521,12 @@ public enum IpcClientMessage: Sendable, Encodable {
     case llmConfigTest(requestId: String, target: [String: IpcJsonValue])
     /// 运行时护栏提醒与高危终端命令二次确认开关配置。
     case runtimeGuardrailConfig(
-        enabled: Bool,
+        enabled: Bool? = nil,
         dangerousCommandGuardEnabled: Bool? = nil,
-        headlessGitGuardEnabled: Bool? = nil
+        headlessGitGuardEnabled: Bool? = nil,
+        preventRepeatLargeReadEnabled: Bool? = nil,
+        preventRunawayCommandEnabled: Bool? = nil,
+        coldCacheAlertEnabled: Bool? = nil
     )
     /// Phase 5 (S4): 向无窗托管会话排队一条实时纠偏或急停指令。
     case headlessSteerEnqueue(
@@ -8476,6 +8634,7 @@ public enum IpcClientMessage: Sendable, Encodable {
         case candidateId, force, instruction, currentTitle, currentDraft, currentExportKind
         case requestId, config, target
         case enabled, dangerousCommandGuardEnabled, headlessGitGuardEnabled
+        case preventRepeatLargeReadEnabled, preventRunawayCommandEnabled, coldCacheAlertEnabled
         case ruleKey, clearAll
         case cwd, waveId, checkpointId, filePaths
         case scope, ruleId, pattern, action, reason, filePath
@@ -8551,11 +8710,21 @@ public enum IpcClientMessage: Sendable, Encodable {
             try container.encode("llm_config_test", forKey: .type)
             try container.encode(requestId, forKey: .requestId)
             try container.encode(target, forKey: .target)
-        case let .runtimeGuardrailConfig(enabled, dangerousCommandGuardEnabled, headlessGitGuardEnabled):
+        case let .runtimeGuardrailConfig(
+            enabled,
+            dangerousCommandGuardEnabled,
+            headlessGitGuardEnabled,
+            preventRepeatLargeReadEnabled,
+            preventRunawayCommandEnabled,
+            coldCacheAlertEnabled
+        ):
             try container.encode("runtime_guardrail_config", forKey: .type)
-            try container.encode(enabled, forKey: .enabled)
+            try container.encodeIfPresent(enabled, forKey: .enabled)
             try container.encodeIfPresent(dangerousCommandGuardEnabled, forKey: .dangerousCommandGuardEnabled)
             try container.encodeIfPresent(headlessGitGuardEnabled, forKey: .headlessGitGuardEnabled)
+            try container.encodeIfPresent(preventRepeatLargeReadEnabled, forKey: .preventRepeatLargeReadEnabled)
+            try container.encodeIfPresent(preventRunawayCommandEnabled, forKey: .preventRunawayCommandEnabled)
+            try container.encodeIfPresent(coldCacheAlertEnabled, forKey: .coldCacheAlertEnabled)
         case let .headlessSteerEnqueue(requestId, cwd, sessionId, mode, message):
             try container.encode("headless_steer_enqueue", forKey: .type)
             try container.encode(requestId, forKey: .requestId)

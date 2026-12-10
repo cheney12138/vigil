@@ -142,12 +142,13 @@ struct WaveTimelineSection: View {
     private var visibleSteps: [TurnTimelineStep] {
         guard !allSteps.isEmpty else { return [] }
         if isWaveRunning { return Array(allSteps.suffix(Self.runningTimelineLimit)) }
-        if isExpanded { return allSteps }
+        if isExpanded || !canExpand { return allSteps }
         return Array(allSteps.suffix(Self.finishedTimelineLimit))
     }
 
+    /// 至少能真正折叠掉 2 个节点时才出现折叠按钮（只藏 1 个节点却多占 1 行按钮得不偿失）。
     private var canExpand: Bool {
-        !isWaveRunning && allSteps.count > Self.finishedTimelineLimit
+        !isWaveRunning && allSteps.count > Self.finishedTimelineLimit + 1
     }
 
     var body: some View {
@@ -236,7 +237,8 @@ struct WaveTimelineSection: View {
     }
 
     private var timelineToggle: some View {
-        Button {
+        let hiddenCount = max(0, allSteps.count - Self.finishedTimelineLimit)
+        return Button {
             withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
                 isExpanded.toggle()
             }
@@ -244,7 +246,7 @@ struct WaveTimelineSection: View {
             HStack(spacing: 4) {
                 Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
                     .font(.system(size: 8, weight: .bold))
-                Text(isExpanded ? "收起节点" : "展开全部 \(allSteps.count) 个节点")
+                Text(isExpanded ? "收起更早节点" : "展开更早的 \(hiddenCount) 个节点")
                     .font(NotchTypography.rowSecondary)
                 Spacer(minLength: 0)
             }
@@ -465,6 +467,7 @@ struct WaveCodeChangesSection: View {
     var onFileOpened: ((String, String) -> Void)? = nil
     var onRequestRiskFix: (([SilentRiskFinding]) -> Void)? = nil
     var riskFixButtonLabel: String = "复制修复指令"
+    var onOpenFileDiff: ((String) -> Void)? = nil
 
     @State private var internalSelectedDiffPath: String? = nil
     @State private var diffCache: [String: FileDiffPreview] = [:]
@@ -653,7 +656,8 @@ struct WaveCodeChangesSection: View {
                 }
             }
             .task(id: activeDiffPath) {
-                guard let targetPath = activeDiffPath,
+                guard onOpenFileDiff == nil,
+                      let targetPath = activeDiffPath,
                       canInspectDiff,
                       diffCache[targetPath] == nil else {
                     return
@@ -954,7 +958,7 @@ struct WaveCodeChangesSection: View {
             if canConfirmRollback && confirmingRollbackPath == change.path {
                 inlineRollbackConfirmStrip(for: change)
             }
-            if canInspectDiff && activeDiffPath == change.path {
+            if onOpenFileDiff == nil && canInspectDiff && activeDiffPath == change.path {
                 inlineDiffPanel(for: change, findings: findings)
             }
         }
@@ -966,7 +970,8 @@ struct WaveCodeChangesSection: View {
         showRiskTags: Bool = true,
         alwaysShowRowActions: Bool = false
     ) -> some View {
-        let isRowExpanded = canInspectDiff && activeDiffPath == change.path
+        let usesExternalDiffWindow = onOpenFileDiff != nil
+        let isRowExpanded = !usesExternalDiffWindow && canInspectDiff && activeDiffPath == change.path
         let safeURL = existingFileURL(for: change.path)
         let isHovered = hoveredPath == change.path
         let showOpenButton = safeURL != nil && (isHovered || isRowExpanded)
@@ -984,10 +989,22 @@ struct WaveCodeChangesSection: View {
             ? ((isHovered || isRowExpanded) ? 1.0 : 0.45)
             : (showOpenButton ? 0.92 : 0.0)
         let riskTags = showRiskTags ? compactRiskTags(for: findings) : []
+        let rowHelpText: String = {
+            if usesExternalDiffWindow {
+                return findings.isEmpty
+                    ? "点击在独立窗口查看完整 Diff"
+                    : "\(riskHelpText(for: findings))\n点击在独立窗口查看完整 Diff"
+            }
+            return findings.isEmpty ? change.path : riskHelpText(for: findings)
+        }()
 
         return HStack(alignment: .center, spacing: 5) {
             Button {
                 guard canInspectDiff else { return }
+                if let onOpenFileDiff {
+                    onOpenFileDiff(change.path)
+                    return
+                }
                 let nextPath = isRowExpanded ? nil : change.path
                 runAnimatedChange {
                     setActiveDiffPath(nextPath)
@@ -995,10 +1012,17 @@ struct WaveCodeChangesSection: View {
             } label: {
                 HStack(alignment: .center, spacing: 6) {
                     if canInspectDiff {
-                        Image(systemName: isRowExpanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 8, weight: .bold))
-                            .foregroundStyle(isRowExpanded ? PulsePalette.sky : PulsePalette.tertiaryText)
-                            .frame(width: 10, alignment: .center)
+                        if usesExternalDiffWindow {
+                            Image(systemName: "doc.text")
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundStyle(isHovered ? PulsePalette.primaryText.opacity(0.9) : PulsePalette.tertiaryText)
+                                .frame(width: 10, alignment: .center)
+                        } else {
+                            Image(systemName: isRowExpanded ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 8, weight: .bold))
+                                .foregroundStyle(isRowExpanded ? PulsePalette.sky : PulsePalette.tertiaryText)
+                                .frame(width: 10, alignment: .center)
+                        }
                     }
 
                     Text(fileName(change.path))
@@ -1045,7 +1069,7 @@ struct WaveCodeChangesSection: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(findings.isEmpty ? change.path : riskHelpText(for: findings))
+            .help(rowHelpText)
 
             if isRollbackEligible {
                 Button {
@@ -1083,7 +1107,7 @@ struct WaveCodeChangesSection: View {
                 .help("仅撤销此文件本轮改动")
             }
 
-            if let url = safeURL {
+            if !usesExternalDiffWindow, let url = safeURL {
                 Button {
                     openFile(url)
                 } label: {

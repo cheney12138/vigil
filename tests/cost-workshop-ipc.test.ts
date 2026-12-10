@@ -2,13 +2,17 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
+import { SqliteTraceStore } from '@smartflow/adapters';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { UnixSocketClient, UnixSocketServer } from '../src/adapters/ipc/index.js';
 import {
   CostWorkshopService,
   type CostAuditReportPayload,
+  type EfficiencyGuardOpportunityDto,
+  type EfficiencyGuardScorecardDto,
 } from '../src/adapters/smartflow/cost-workshop.js';
+import { recordPolicyHitBestEffort } from '../src/adapters/smartflow/policy-hit-recorder.js';
 import { LiveDaemon } from '../src/app/live-daemon.js';
 import { SessionEngine } from '../src/domain/index.js';
 import type {
@@ -474,5 +478,131 @@ console.log(JSON.stringify(${JSON.stringify(report)}));
     );
     expect(ready30.snapshot.totals.taskCount).toBe(60);
     expect(runSpy).toHaveBeenLastCalledWith(30, true);
+  });
+
+  it('CostWorkshopService 透传 guardrailScorecard 与 guardrailOpportunities 字段', async () => {
+    const scorecard: EfficiencyGuardScorecardDto = {
+      totalIntercepts: 3,
+      repeatLargeReadIntercepts: 1,
+      runawayCommandIntercepts: 1,
+      errorLoopBrakeIntercepts: 0,
+      coldCacheHandoffCount: 1,
+      savedReadBytes: 128_000,
+      estimatedSavedTokens: 193_571,
+      estimatedSavedMinutes: 3.5,
+      recentHits: [
+        {
+          hitId: 'h1',
+          timestamp: 1_736_000_100_000,
+          agent: 'claude',
+          ruleId: 'efficiency_repeat_large_read',
+          targetLabel: 'PulseStore.swift (125 KB)',
+          actionLabel: '拦停重复通读大文件',
+          savedBytes: 128_000,
+          estimatedSavedTokens: 36_571,
+        },
+      ],
+    };
+    const opportunities: EfficiencyGuardOpportunityDto[] = [
+      {
+        guardId: 'repeat_large_read',
+        historicalCount: 4,
+        affectedTaskCount: 2,
+        estimatedSaveableTokens: 28_000,
+        sampleDetail: 'PulseStore.swift 曾在单次对话中被连续读取 5 次',
+      },
+      {
+        guardId: 'runaway_command',
+        historicalCount: 0,
+        affectedTaskCount: 0,
+        estimatedSaveableTokens: 0,
+      },
+      {
+        guardId: 'cold_cache_alert',
+        historicalCount: 2,
+        affectedTaskCount: 1,
+        estimatedSaveableTokens: 180_000,
+        sampleDetail: '共发生 2 次长对话停顿后续聊从头重算，单轮最高重算 190K',
+      },
+    ];
+
+    const service = new CostWorkshopService({
+      runAuditOverride: async () =>
+        makeReport({
+          guardrailScorecard: scorecard,
+          guardrailOpportunities: opportunities,
+        }),
+    });
+
+    const snap = await service.refresh({ days: 7, sync: false });
+    const extended = snap as CostAuditSnapshot & {
+      guardrailScorecard?: EfficiencyGuardScorecardDto;
+      guardrailOpportunities?: readonly EfficiencyGuardOpportunityDto[];
+    };
+    expect(extended.guardrailScorecard).toEqual(scorecard);
+    expect(extended.guardrailOpportunities).toEqual(opportunities);
+  });
+
+  it('SqliteTraceStore.listRecentPolicyHits 与 PolicyHitRecorder 支持 efficiency_guard 写入与按时间/类型/上限过滤', async () => {
+    const tmp = await makeTempDir('vigil-policy-hits-');
+    const dbPath = path.join(tmp, 'trace.db');
+
+    // recordPolicyHitBestEffort writes efficiency_guard into trace.db
+    recordPolicyHitBestEffort(
+      {
+        hitId: 'eff_1',
+        timestamp: 1_700_000_010_000,
+        agent: 'claude',
+        projectKey: 'vigil',
+        ruleId: 'efficiency_repeat_large_read',
+        ruleKind: 'efficiency_guard',
+        decision: 'deny',
+        toolName: 'read',
+        target: 'PulseStore.swift|128000',
+      },
+      dbPath,
+    );
+    recordPolicyHitBestEffort(
+      {
+        hitId: 'eff_2',
+        timestamp: 1_700_000_020_000,
+        agent: 'pi',
+        ruleId: 'efficiency_cold_cache_handoff',
+        ruleKind: 'efficiency_guard',
+        decision: 'allow',
+        target: '240000|15',
+      },
+      dbPath,
+    );
+    recordPolicyHitBestEffort(
+      {
+        hitId: 'code_1',
+        timestamp: 1_700_000_030_000,
+        agent: 'claude',
+        ruleId: 'no_any',
+        ruleKind: 'code_rule',
+        decision: 'deny',
+        target: 'index.ts',
+      },
+      dbPath,
+    );
+
+    const store = new SqliteTraceStore(dbPath);
+    CLEANUPS.push(() => store.close());
+
+    const onlyEfficiency = store.listRecentPolicyHits({
+      ruleKind: 'efficiency_guard',
+    });
+    expect(onlyEfficiency.map((h) => h.hitId)).toEqual(['eff_2', 'eff_1']);
+    expect(onlyEfficiency[0]?.ruleKind).toBe('efficiency_guard');
+
+    const sinceFiltered = store.listRecentPolicyHits({
+      sinceMs: 1_700_000_015_000,
+      ruleKind: 'efficiency_guard',
+    });
+    expect(sinceFiltered.map((h) => h.hitId)).toEqual(['eff_2']);
+
+    const limited = store.listRecentPolicyHits({ limit: 1 });
+    expect(limited.map((h) => h.hitId)).toEqual(['code_1']);
   });
 });

@@ -754,6 +754,349 @@ final class ApprovalDecisionBriefTests: XCTestCase {
         XCTAssertTrue(excerpt.segments[0].text.contains("git reset --hard HEAD~1"))
         XCTAssertTrue(excerpt.segments[1].text.contains("rm -rf ./dist"))
     }
+
+    func testLocalAnalyzerOutboundCurlNamesTargetHostAndFallsBackForVariableUrl() {
+        let compoundBrief = LocalApprovalBriefAnalyzer.analyze(
+            command: #"cd /tmp/demo-repo && git push origin HEAD 2>&1 | grep -iE "error|fatal|rejected|denied" | head -3; curl -s -m 150 -X POST "https://api.example.com/sync?id=1" -H "Content-Type: application/json" -d '{"ok":true}'"#,
+            toolName: "bash",
+            reason: nil,
+            cwd: "/Users/dev/proj"
+        )
+        XCTAssertEqual(compoundBrief.riskLevel, .high)
+        XCTAssertEqual(compoundBrief.headline, "向 api.example.com 发送数据")
+        XCTAssertTrue(compoundBrief.factors.contains("外发数据"))
+        XCTAssertTrue(compoundBrief.riskHighlights.contains { $0.contains("curl -s -m 150 -X POST") })
+
+        let fallbackBrief = LocalApprovalBriefAnalyzer.analyze(
+            command: #"curl -X POST "$TARGET_URL" -d '{"ok":true}'"#,
+            toolName: "bash",
+            reason: nil,
+            cwd: "/Users/dev/proj"
+        )
+        XCTAssertEqual(fallbackBrief.riskLevel, .high)
+        XCTAssertEqual(fallbackBrief.headline, "向外部网络发送数据")
+    }
+
+    func testApprovalCommandExcerptMergesPolicyGateAndTruncatedHighRiskBriefHighlights() throws {
+        let rule = PersistedCommandGuardSummary(
+            id: "vigil-preset-confirm-git-push",
+            scope: .global,
+            filePath: "/Users/dev/.agentpulse/rules.json",
+            pattern: #"\bgit\s+push\b"#,
+            action: "confirm",
+            reason: "推送代码到远程仓库前需人工确认",
+            enabled: true,
+            hitCount: 0
+        )
+        let curlSegment = #"curl -s -m 150 -X POST "https://api.example.com/sync" -H "Authorization: Bearer example-placeholder-token-0123456789" -d '{"ok":true}'"#
+        XCTAssertGreaterThan(curlSegment.count, 120)
+        let truncatedHighlight = String(curlSegment.prefix(117)) + "..."
+        let compoundCmd = #"cd /Users/dev/work/demo-workspace && git push origin HEAD 2>&1 | grep -iE "error|fatal|rejected|denied" | head -3; echo "=== sync ==="; "# + curlSegment + "; echo done"
+
+        let req = InteractionRequest(
+            requestId: "req-excerpt-compound-1",
+            kind: .permission,
+            agentType: "antigravity",
+            sessionId: "sess-1",
+            cwd: "/Users/dev/work/demo-workspace",
+            projectName: "demo-workspace",
+            toolName: "run_command",
+            createdAt: 1000,
+            expiresAt: 61000,
+            command: compoundCmd,
+            reason: "【全局门禁 · vigil-preset-confirm-git-push】推送代码到远程仓库前需人工确认",
+            origin: .vigilPolicyHook,
+            presentationMode: .policyGate,
+            policyRuleLabel: "vigil-preset-confirm-git-push"
+        )
+        let brief = ApprovalDecisionBrief(
+            riskLevel: .high,
+            headline: "向 api.example.com 发送数据",
+            factors: ["外发数据", "Git 推送"],
+            targets: ["api.example.com"],
+            riskHighlights: [truncatedHighlight]
+        )
+
+        let excerpt = ApprovalCommandExcerptBuilder.build(
+            command: compoundCmd,
+            request: req,
+            persistedRules: [rule],
+            brief: brief
+        )
+        XCTAssertTrue(excerpt.isExcerpted)
+        XCTAssertEqual(excerpt.ruleMatchCount, 1)
+        XCTAssertEqual(excerpt.incidentalHighRiskCount, 1)
+        XCTAssertEqual(excerpt.totalMatchCount, 2)
+        XCTAssertGreaterThanOrEqual(excerpt.segments.count, 2)
+        XCTAssertEqual(excerpt.segments[0].kind, .ruleTrigger)
+        XCTAssertTrue(excerpt.segments[0].text.contains("git push"))
+        let firstSegNS = excerpt.segments[0].text as NSString
+        XCTAssertEqual(excerpt.segments[0].highlightRanges.map { firstSegNS.substring(with: $0) }, ["git push"])
+
+        let incidentalSeg = try XCTUnwrap(excerpt.segments.first { $0.kind == .incidentalHighRisk })
+        XCTAssertTrue(incidentalSeg.text.contains("curl") && incidentalSeg.text.contains("api.example.com"))
+        let incidentalSegNS = incidentalSeg.text as NSString
+        XCTAssertTrue(incidentalSeg.highlightRanges.allSatisfy { incidentalSegNS.substring(with: $0).contains("curl") })
+
+        let collapsedFooter = try XCTUnwrap(
+            ApprovalCommandExcerptBuilder.footerSummary(for: excerpt, isExpanded: false)
+        )
+        XCTAssertTrue(collapsedFooter.contains("命中规则 1 处 · 附带高危 1 处"))
+
+        let presentation = ApprovalHeadlinePresentation.resolve(
+            request: req,
+            persistedRules: [rule],
+            brief: brief,
+            excerpt: excerpt
+        )
+        XCTAssertEqual(presentation.headline, "远端推送确认")
+        XCTAssertTrue(presentation.isExplicitPolicyRule)
+        XCTAssertEqual(presentation.matchedRuleId, "vigil-preset-confirm-git-push")
+        XCTAssertEqual(presentation.incidentalHighRiskHeadline, "向 api.example.com 发送数据")
+
+        // 冷启动尚未同步 persistedRules 时，预设规则正则仍应精准定位 `git push` 并拆分附带高危
+        let coldStartExcerpt = ApprovalCommandExcerptBuilder.build(
+            command: compoundCmd,
+            request: req,
+            persistedRules: [],
+            brief: brief
+        )
+        XCTAssertEqual(coldStartExcerpt.ruleMatchCount, 1)
+        XCTAssertEqual(coldStartExcerpt.incidentalHighRiskCount, 1)
+        XCTAssertEqual(coldStartExcerpt.segments[0].kind, .ruleTrigger)
+        XCTAssertTrue(coldStartExcerpt.segments[0].text.contains("git push"))
+    }
+
+    func testShortCompoundCommandFooterReportsMixedRuleAndIncidentalCounts() throws {
+        let rule = PersistedCommandGuardSummary(
+            id: "vigil-preset-confirm-git-push",
+            scope: .global,
+            filePath: "/Users/dev/.agentpulse/rules.json",
+            pattern: #"\bgit\s+push\b"#,
+            action: "confirm",
+            reason: "推送代码到远程仓库前需人工确认",
+            enabled: true,
+            hitCount: 0
+        )
+        let shortCompound = "git push && curl -X POST https://api.example.com/hook"
+        let req = InteractionRequest(
+            requestId: "req-short-compound",
+            kind: .permission,
+            agentType: "pi",
+            sessionId: "sess-1",
+            cwd: "/Users/dev/work/demo-workspace",
+            projectName: "demo-workspace",
+            toolName: "bash",
+            createdAt: 1000,
+            expiresAt: 61000,
+            command: shortCompound,
+            reason: "【全局门禁 · vigil-preset-confirm-git-push】推送代码到远程仓库前需人工确认",
+            origin: .vigilPolicyHook,
+            presentationMode: .policyGate,
+            policyRuleLabel: "vigil-preset-confirm-git-push"
+        )
+        let brief = ApprovalDecisionBrief(
+            riskLevel: .high,
+            headline: "向 api.example.com 发送数据",
+            factors: ["外发数据", "Git 推送"],
+            targets: ["api.example.com"],
+            riskHighlights: ["curl -X POST https://api.example.com/hook"]
+        )
+        let excerpt = ApprovalCommandExcerptBuilder.build(
+            command: shortCompound,
+            request: req,
+            persistedRules: [rule],
+            brief: brief
+        )
+        XCTAssertFalse(excerpt.isExcerpted)
+        XCTAssertEqual(excerpt.ruleMatchCount, 1)
+        XCTAssertEqual(excerpt.incidentalHighRiskCount, 1)
+        let footer = try XCTUnwrap(
+            ApprovalCommandExcerptBuilder.footerSummary(for: excerpt, isExpanded: false)
+        )
+        XCTAssertEqual(footer, "命中规则 1 处 · 附带高危 1 处")
+    }
+
+    func testOverlappingPolicyRuleAndHighRiskBriefDeduplicatesIncidentalWarning() {
+        let forcePushRule = PersistedCommandGuardSummary(
+            id: "vigil-preset-deny-force-push",
+            scope: .global,
+            filePath: "/Users/dev/.agentpulse/rules.json",
+            pattern: #"\bgit\s+push\b[^\n]*(?:--force\b|--force-with-lease\b|-f\b)"#,
+            action: "confirm",
+            reason: "禁止 git push -f / --force 覆盖远端历史",
+            enabled: true,
+            hitCount: 0
+        )
+        let command = "git push --force origin main"
+        let req = InteractionRequest(
+            requestId: "req-overlap-force-push",
+            kind: .permission,
+            agentType: "antigravity",
+            sessionId: "sess-1",
+            cwd: "/Users/dev/work/repo",
+            projectName: "repo",
+            toolName: "run_command",
+            createdAt: 1000,
+            expiresAt: 61000,
+            command: command,
+            reason: "【全局门禁 · vigil-preset-deny-force-push】禁止 git push -f / --force 覆盖远端历史",
+            origin: .vigilPolicyHook,
+            presentationMode: .policyGate,
+            policyRuleLabel: "vigil-preset-deny-force-push"
+        )
+        let brief = ApprovalDecisionBrief(
+            riskLevel: .high,
+            headline: "强制推送代码到远程仓库",
+            factors: ["强制推送"],
+            targets: ["origin", "main"],
+            riskHighlights: ["git push --force origin main"]
+        )
+        let excerpt = ApprovalCommandExcerptBuilder.build(
+            command: command,
+            request: req,
+            persistedRules: [forcePushRule],
+            brief: brief
+        )
+        XCTAssertEqual(excerpt.ruleMatchCount, 1)
+        XCTAssertEqual(excerpt.incidentalHighRiskCount, 0)
+        XCTAssertEqual(excerpt.totalMatchCount, 1)
+
+        let presentation = ApprovalHeadlinePresentation.resolve(
+            request: req,
+            persistedRules: [forcePushRule],
+            brief: brief,
+            excerpt: excerpt
+        )
+        XCTAssertEqual(presentation.headline, "禁止强制推送")
+        XCTAssertTrue(presentation.isExplicitPolicyRule)
+        XCTAssertEqual(presentation.matchedRuleId, "vigil-preset-deny-force-push")
+        XCTAssertNil(presentation.incidentalHighRiskHeadline)
+    }
+
+    func testApprovalHeadlinePresentationFallsBackToBriefWhenNoExplicitRule() {
+        let builtInReq = InteractionRequest(
+            requestId: "req-builtin-high",
+            kind: .permission,
+            agentType: "pi",
+            sessionId: "sess-1",
+            cwd: "/Users/dev/work/repo",
+            projectName: "repo",
+            toolName: "bash",
+            createdAt: 1000,
+            expiresAt: 61000,
+            command: "rm -rf /tmp/build-cache",
+            reason: "Vigil 高危拦截（非 Pi 原生弹窗）",
+            origin: .vigilPolicyHook,
+            presentationMode: .policyGate,
+            policyRuleLabel: "内置高危命令门禁"
+        )
+        let brief = ApprovalDecisionBrief(
+            riskLevel: .high,
+            headline: "递归删除目录 build-cache",
+            factors: ["不可逆删除"],
+            targets: ["/tmp/build-cache"],
+            riskHighlights: ["rm -rf /tmp/build-cache"]
+        )
+        let builtInExcerpt = ApprovalCommandExcerptBuilder.build(
+            command: "rm -rf /tmp/build-cache",
+            request: builtInReq,
+            persistedRules: [],
+            brief: brief
+        )
+        let builtInPresentation = ApprovalHeadlinePresentation.resolve(
+            request: builtInReq,
+            persistedRules: [],
+            brief: brief,
+            excerpt: builtInExcerpt
+        )
+        XCTAssertEqual(builtInPresentation.headline, "递归删除目录 build-cache")
+        XCTAssertFalse(builtInPresentation.isExplicitPolicyRule)
+        XCTAssertNil(builtInPresentation.matchedRuleId)
+        XCTAssertNil(builtInPresentation.incidentalHighRiskHeadline)
+
+        let hostReq = InteractionRequest(
+            requestId: "req-host-native",
+            kind: .permission,
+            agentType: "claude-code",
+            sessionId: "sess-1",
+            cwd: "/Users/dev/work/repo",
+            projectName: "repo",
+            toolName: "Bash",
+            createdAt: 1000,
+            expiresAt: 61000,
+            command: "curl -X POST https://api.example.com/sync",
+            reason: nil
+        )
+        let hostBrief = ApprovalDecisionBrief(
+            riskLevel: .high,
+            headline: "向 api.example.com 发送数据",
+            factors: ["外发数据"],
+            targets: ["api.example.com"],
+            riskHighlights: ["curl -X POST https://api.example.com/sync"]
+        )
+        let hostExcerpt = ApprovalCommandExcerptBuilder.build(
+            command: "curl -X POST https://api.example.com/sync",
+            request: hostReq,
+            persistedRules: [],
+            brief: hostBrief
+        )
+        let hostPresentation = ApprovalHeadlinePresentation.resolve(
+            request: hostReq,
+            persistedRules: [],
+            brief: hostBrief,
+            excerpt: hostExcerpt
+        )
+        XCTAssertEqual(hostPresentation.headline, "向 api.example.com 发送数据")
+        XCTAssertFalse(hostPresentation.isExplicitPolicyRule)
+        XCTAssertNil(hostPresentation.matchedRuleId)
+        XCTAssertNil(hostPresentation.incidentalHighRiskHeadline)
+    }
+
+    @MainActor
+    func testExplicitRuleWithIncidentalHighRiskCardRendersOffscreen() {
+        let store = PulseStore(
+            socketPath: "/tmp/agent-pulse-test-\(UUID().uuidString).sock",
+            userDefaults: makeIsolatedDefaults()
+        )
+        let compoundCmd = #"cd /Users/dev/work/demo-workspace && git push origin HEAD 2>&1 | head -3; curl -s -X POST "https://api.example.com/sync" -d '{"ok":true}'"#
+        let req = InteractionRequest(
+            requestId: "req-ui-mixed-rule",
+            kind: .permission,
+            agentType: "antigravity",
+            sessionId: "sess-ui",
+            cwd: "/Users/dev/work/demo-workspace",
+            projectName: "demo-workspace",
+            toolName: "run_command",
+            createdAt: 1_759_260_000_000,
+            expiresAt: 0,
+            command: compoundCmd,
+            reason: "【全局门禁 · vigil-preset-confirm-git-push】推送代码到远程仓库前需人工确认",
+            brief: ApprovalDecisionBrief(
+                riskLevel: .high,
+                headline: "向 api.example.com 发送数据",
+                factors: ["外发数据", "Git 推送"],
+                targets: ["api.example.com"],
+                riskHighlights: [#"curl -s -X POST "https://api.example.com/sync" -d '{"ok":true}'"#],
+                denyRuleSuggestion: ApprovalDenyRuleSuggestion(
+                    regexPattern: #"\bcurl\b"#,
+                    displayLabel: "curl/wget 外发数据",
+                    reason: "禁止外发数据"
+                ),
+                reversibility: .irreversibleExternal
+            ),
+            origin: .vigilPolicyHook,
+            presentationMode: .policyGate,
+            policyRuleLabel: "vigil-preset-confirm-git-push"
+        )
+        let cardView = InteractionPromptCard(store: store, requests: [req])
+            .frame(width: 440)
+            .environment(store)
+            .environment(\.colorScheme, .dark)
+        let renderer = ImageRenderer(content: cardView)
+        renderer.scale = 2.0
+        XCTAssertNotNil(renderer.cgImage)
+    }
 }
 
 private final class SentJsonRecorder: @unchecked Sendable {

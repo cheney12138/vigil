@@ -50,10 +50,6 @@ const CONNECT_TIMEOUT_MS = 500;
 /** 运行时并发/避坑软提醒 ACK 的最大等待上限（严格 <= 120ms，超时 fail-open）。 */
 export const HINT_BEACON_TIMEOUT_MS = 120;
 const WINDOWS_PIPE_PREFIX = '\\\\.\\pipe\\';
-/** 高危 bash 命令确认的阻塞上限：用户在灵动岛里不表态就静默退回 Pi 原生流程。 */
-const PERMISSION_TIMEOUT_MS = 60_000;
-/** ask 问答阻塞等待上限（10 分钟，与 Daemon DEFAULT_INTERACTION_TTL_MS 对齐）。 */
-const QUESTION_TIMEOUT_MS = 600_000;
 /** .agentpulse/rules.json 最大读取体积上限（防止畸形大文件阻塞）。 */
 const MAX_POLICY_FILE_BYTES = 256 * 1024;
 /** 会话级内存状态容量上限。 */
@@ -107,6 +103,68 @@ export function isDangerousCommandGuardEnabledSync(options = {}) {
     /* 文件不存在或解析异常：默认关闭 */
   }
   return false;
+}
+
+function readPiGuardConfigBoolFieldSync(fieldName, envKey, defaultValue, options = {}) {
+  const env = options?.env ?? process.env;
+  const fromEnv = parseGuardEnvToggle(env?.[envKey]);
+  if (fromEnv !== undefined) {
+    return fromEnv;
+  }
+  const explicitConfigPath =
+    typeof options?.configPath === 'string' && options.configPath.trim().length > 0
+      ? options.configPath.trim()
+      : typeof env?.VIGIL_GUARD_CONFIG_PATH === 'string' && env.VIGIL_GUARD_CONFIG_PATH.trim().length > 0
+        ? env.VIGIL_GUARD_CONFIG_PATH.trim()
+        : typeof env?.AGENT_PULSE_GUARD_CONFIG_PATH === 'string' &&
+            env.AGENT_PULSE_GUARD_CONFIG_PATH.trim().length > 0
+          ? env.AGENT_PULSE_GUARD_CONFIG_PATH.trim()
+          : undefined;
+  const explicitHomeDir =
+    typeof options?.homeDir === 'string' && options.homeDir.trim().length > 0
+      ? options.homeDir.trim()
+      : undefined;
+  if (
+    explicitHomeDir === undefined &&
+    explicitConfigPath === undefined &&
+    (env?.VITEST === 'true' || env?.NODE_ENV === 'test')
+  ) {
+    return false;
+  }
+  const configPath = explicitConfigPath ?? defaultGuardConfigPath(explicitHomeDir);
+  try {
+    const raw = readFileSync(configPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      typeof parsed[fieldName] === 'boolean'
+    ) {
+      return parsed[fieldName];
+    }
+  } catch {
+    /* 文件不存在或解析异常：按默认配置兜底 */
+  }
+  return defaultValue;
+}
+
+export function isPreventRepeatLargeReadEnabledSync(options = {}) {
+  return readPiGuardConfigBoolFieldSync(
+    'preventRepeatLargeReadEnabled',
+    'VIGIL_PREVENT_REPEAT_LARGE_READ',
+    true,
+    options,
+  );
+}
+
+export function isPreventRunawayCommandEnabledSync(options = {}) {
+  return readPiGuardConfigBoolFieldSync(
+    'preventRunawayCommandEnabled',
+    'VIGIL_PREVENT_RUNAWAY_COMMAND',
+    true,
+    options,
+  );
 }
 
 const HEADLESS_MULTICA_WORKDIR_RE =
@@ -390,7 +448,7 @@ export function matchHeadlessGitWriteGuard(command) {
       return {
         kind: 'git_push',
         label: '无窗运行时推送远端',
-        reason: '无窗托管会话触发 git push，已转灵动岛人工确认（拒绝理由将直接回注模型纠偏）',
+        reason: '后台任务准备推送代码到远程，可先点「查看改动」确认；如有问题点「退回修改」，AI 会按意见继续改',
       };
     }
     if (hit === 'git_commit') {
@@ -401,7 +459,7 @@ export function matchHeadlessGitWriteGuard(command) {
     ? {
         kind: 'git_commit',
         label: '无窗运行时本地提交',
-        reason: '无窗托管会话触发 git commit，已转灵动岛人工确认（拒绝理由将直接回注模型纠偏）',
+        reason: '后台任务准备提交代码，可先点「查看改动」确认；如有问题点「退回修改」，AI 会按意见继续改',
       }
     : undefined;
 }
@@ -1074,7 +1132,9 @@ export function isDangerousBashCommand(command) {
   if (typeof command !== 'string') return false;
   const trimmed = command.trim();
   if (trimmed.length === 0) return false;
-  if (!DANGEROUS_PATTERNS.some((pattern) => pattern.test(trimmed))) {
+  const scanSurface = buildPiCommandGuardScanSurface(trimmed);
+  if (scanSurface.length === 0) return false;
+  if (!DANGEROUS_PATTERNS.some((pattern) => pattern.test(scanSurface))) {
     return false;
   }
   if (isSafeTempCleanupCommand(trimmed)) {
@@ -1505,6 +1565,31 @@ const PI_ASSIGNMENT_PREFIX_KEYWORDS = new Set([
   'typeset',
 ]);
 
+const PI_ALWAYS_EXEC_HEREDOC_BINS = new Set([
+  'eval',
+  'source',
+  '.',
+  'ssh',
+  'osascript',
+]);
+
+const PI_SHELL_HEREDOC_INTERPRETERS = new Set([
+  'sh',
+  'bash',
+  'zsh',
+  'dash',
+  'ksh',
+  'fish',
+]);
+
+const PI_SCRIPT_HEREDOC_INTERPRETERS = new Set([
+  'python',
+  'python3',
+  'node',
+  'ruby',
+  'perl',
+]);
+
 const PI_DYNAMIC_EXEC_BINS = new Set([
   'eval',
   'sh',
@@ -1784,6 +1869,386 @@ function maskPiQuotedLiterals(segment) {
   return out;
 }
 
+function unquotePiShellWord(raw) {
+  if (raw.length >= 2) {
+    const first = raw[0];
+    const last = raw[raw.length - 1];
+    if ((first === "'" && last === "'") || (first === '"' && last === '"')) {
+      return raw.slice(1, -1);
+    }
+  }
+  return raw;
+}
+
+function extractPiLastShellSegment(command) {
+  let segStart = 0;
+  let inSingle = false;
+  let inDouble = false;
+
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === '\\') {
+      i += 1;
+      continue;
+    }
+    if (ch === '$' && command[i + 1] === '(') {
+      const end = scanPiBalancedSubstitutionEnd(command, i + 2);
+      if (end < command.length) {
+        i = end;
+      } else {
+        segStart = i + 2;
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '`') {
+      let end = i + 1;
+      while (end < command.length) {
+        if (command[end] === '\\') {
+          end += 2;
+          continue;
+        }
+        if (command[end] === '`') break;
+        end += 1;
+      }
+      if (end < command.length) {
+        i = end;
+      } else {
+        segStart = i + 1;
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    const next = command[i + 1];
+    if (ch === '\n' || ch === ';') {
+      segStart = i + 1;
+    } else if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
+      i += 1;
+      segStart = i + 1;
+    } else if (ch === '|') {
+      segStart = i + 1;
+    }
+  }
+
+  return command.slice(segStart).trim();
+}
+
+function unwrapPiHeredocCommand(tokens) {
+  let idx = 0;
+  while (idx < tokens.length) {
+    while (idx < tokens.length && PI_ENV_ASSIGNMENT_NAME_RE.test(tokens[idx])) {
+      idx += 1;
+    }
+    if (idx >= tokens.length) {
+      return { bin: '', args: [] };
+    }
+    const bin = normalizePiBinName(tokens[idx]);
+    if (bin === 'nohup' || bin === 'time') {
+      idx += 1;
+      continue;
+    }
+    if (bin === 'command') {
+      idx += 1;
+      while (idx < tokens.length && /^-[pvV]+$/u.test(unquotePiShellWord(tokens[idx]))) {
+        idx += 1;
+      }
+      continue;
+    }
+    if (bin === 'exec') {
+      idx += 1;
+      while (idx < tokens.length) {
+        const tok = unquotePiShellWord(tokens[idx]);
+        if (tok === '--') {
+          idx += 1;
+          break;
+        }
+        if (tok === '-a' && idx + 1 < tokens.length) {
+          idx += 2;
+          continue;
+        }
+        if (/^-[cl]+$/u.test(tok)) {
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (bin === 'env') {
+      idx += 1;
+      while (idx < tokens.length) {
+        const raw = tokens[idx];
+        const tok = unquotePiShellWord(raw);
+        if (PI_ENV_ASSIGNMENT_NAME_RE.test(raw)) {
+          idx += 1;
+          continue;
+        }
+        if (tok === '--') {
+          idx += 1;
+          break;
+        }
+        if (
+          (tok === '-u' ||
+            tok === '--unset' ||
+            tok === '-C' ||
+            tok === '--chdir' ||
+            tok === '-S' ||
+            tok === '--split-string') &&
+          idx + 1 < tokens.length
+        ) {
+          idx += 2;
+          continue;
+        }
+        if (tok.startsWith('-') && tok.length > 1) {
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (bin === 'sudo') {
+      idx += 1;
+      while (idx < tokens.length) {
+        const tok = unquotePiShellWord(tokens[idx]);
+        if (tok === '--') {
+          idx += 1;
+          break;
+        }
+        if (
+          (tok === '-u' ||
+            tok === '-g' ||
+            tok === '-h' ||
+            tok === '-p' ||
+            tok === '-C' ||
+            tok === '-D' ||
+            tok === '-U' ||
+            tok === '-r' ||
+            tok === '-t') &&
+          idx + 1 < tokens.length
+        ) {
+          idx += 2;
+          continue;
+        }
+        if (tok.startsWith('-') && tok.length > 1) {
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (bin === 'timeout') {
+      idx += 1;
+      while (idx < tokens.length) {
+        const tok = unquotePiShellWord(tokens[idx]);
+        if (tok === '--') {
+          idx += 1;
+          break;
+        }
+        if (
+          (tok === '-s' || tok === '--signal' || tok === '-k' || tok === '--kill-after') &&
+          idx + 1 < tokens.length
+        ) {
+          idx += 2;
+          continue;
+        }
+        if (tok.startsWith('-') && tok.length > 1) {
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      if (idx < tokens.length && /^\d+(?:\.\d+)?[smhd]?$/iu.test(unquotePiShellWord(tokens[idx]))) {
+        idx += 1;
+      }
+      continue;
+    }
+    return { bin, args: tokens.slice(idx + 1) };
+  }
+  return { bin: '', args: [] };
+}
+
+function isPiHeredocExecutedAsCode(headerBeforeHeredoc) {
+  const lastSeg = extractPiLastShellSegment(headerBeforeHeredoc);
+  if (lastSeg.length === 0) return false;
+  const cleaned = lastSeg.replace(/^[(!\s]+/u, '');
+  const tokens = tokenizePiShellWords(cleaned, 64);
+  const { bin, args } = unwrapPiHeredocCommand(tokens);
+  if (bin.length === 0) return false;
+
+  if (PI_ALWAYS_EXEC_HEREDOC_BINS.has(bin)) {
+    return true;
+  }
+
+  const isShell = PI_SHELL_HEREDOC_INTERPRETERS.has(bin);
+  const isScriptInterp = PI_SCRIPT_HEREDOC_INTERPRETERS.has(bin);
+  if (!isShell && !isScriptInterp) {
+    return false;
+  }
+
+  let endOfOptions = false;
+  let forcedStdin = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const raw = args[i];
+    if (/^(?:\d*(?:>>?|<<?|<>)|&>>?)$/u.test(raw)) {
+      i += 1;
+      continue;
+    }
+    if (/^(?:\d*(?:>>?|<<?|<>)|&>>?).+$/u.test(raw)) {
+      continue;
+    }
+
+    const tok = unquotePiShellWord(raw);
+    if (!endOfOptions && tok === '--') {
+      endOfOptions = true;
+      continue;
+    }
+
+    if (!endOfOptions && isShell && (tok.startsWith('-') || tok.startsWith('+')) && tok !== '-') {
+      if (tok === '-c' || tok === '--command' || tok.startsWith('--command=')) {
+        return false;
+      }
+      if (
+        (tok.startsWith('-o') || tok.startsWith('+o') || tok.startsWith('-O') || tok.startsWith('+O')) &&
+        tok.length > 2
+      ) {
+        continue;
+      }
+      if (tok === '-o' || tok === '+o' || tok === '-O' || tok === '+O') {
+        i += 1;
+        continue;
+      }
+      if (bin === 'fish' && (tok === '-C' || tok === '--init-command')) {
+        i += 1;
+        continue;
+      }
+      if (/^-[A-Za-z]+$/u.test(tok)) {
+        if (tok.includes('c')) return false;
+        if (tok.includes('s')) forcedStdin = true;
+      }
+      continue;
+    }
+
+    if (!endOfOptions && isScriptInterp && tok.startsWith('-') && tok !== '-') {
+      if (bin === 'python' || bin === 'python3') {
+        if (tok === '-c' || tok === '-m' || tok === '--module') {
+          return false;
+        }
+        if (tok === '-W' || tok === '-X' || tok === '-Q' || tok === '--check-hash-based-pycs') {
+          i += 1;
+          continue;
+        }
+        if (tok.startsWith('-W') || tok.startsWith('-X') || tok.startsWith('-Q')) {
+          continue;
+        }
+        if (/^-[A-Za-z]*[cm]/u.test(tok)) {
+          return false;
+        }
+        continue;
+      }
+
+      if (bin === 'node') {
+        if (
+          tok === '-e' ||
+          tok === '--eval' ||
+          tok.startsWith('--eval=') ||
+          tok === '-p' ||
+          tok === '--print' ||
+          tok.startsWith('--print=')
+        ) {
+          return false;
+        }
+        if (
+          tok === '-r' ||
+          tok === '--require' ||
+          tok === '--import' ||
+          tok === '--loader' ||
+          tok === '--conditions' ||
+          tok === '-C' ||
+          tok === '--env-file' ||
+          tok === '--input-type' ||
+          tok === '--title' ||
+          tok === '--max-old-space-size'
+        ) {
+          i += 1;
+          continue;
+        }
+        if (/^-[A-Za-z]*[ep]/u.test(tok)) {
+          return false;
+        }
+        continue;
+      }
+
+      if (
+        tok === '-e' ||
+        tok === '-E' ||
+        tok === '--eval' ||
+        tok.startsWith('--eval=') ||
+        tok === '-p' ||
+        tok === '-n' ||
+        tok === '-m'
+      ) {
+        return false;
+      }
+      if (
+        tok === '-I' ||
+        tok === '-r' ||
+        tok === '-C' ||
+        tok === '-F' ||
+        tok === '-K' ||
+        tok === '-T' ||
+        tok === '-W' ||
+        tok === '-M' ||
+        tok === '-i' ||
+        tok === '-x'
+      ) {
+        i += 1;
+        continue;
+      }
+      if (
+        (tok.startsWith('-I') ||
+          tok.startsWith('-r') ||
+          tok.startsWith('-C') ||
+          tok.startsWith('-F') ||
+          tok.startsWith('-K') ||
+          tok.startsWith('-T') ||
+          tok.startsWith('-W') ||
+          tok.startsWith('-M') ||
+          tok.startsWith('-i') ||
+          tok.startsWith('-x')) &&
+        tok.length > 2
+      ) {
+        continue;
+      }
+      if (/^-[A-Za-z]*[eEpnm]/u.test(tok)) {
+        return false;
+      }
+      continue;
+    }
+
+    if (forcedStdin) return true;
+    return tok === '-';
+  }
+
+  return true;
+}
+
 function stripPiNonExecutableHeredocBodies(command) {
   if (!command.includes('<<')) {
     return { stripped: command, extractedSubs: [] };
@@ -1794,7 +2259,7 @@ function stripPiNonExecutableHeredocBodies(command) {
   let i = 0;
   while (i < lines.length) {
     const line = lines[i];
-    const heredocMatch = /<<(-?)\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2/u.exec(line);
+    const heredocMatch = /<<(-?)\s*(['"]?)([A-Za-z_][A-Za-z0-9_-]*)\2/u.exec(line);
     if (heredocMatch === null) {
       outLines.push(line);
       i += 1;
@@ -1803,8 +2268,7 @@ function stripPiNonExecutableHeredocBodies(command) {
     const allowTabIndent = heredocMatch[1] === '-';
     const quoteChar = heredocMatch[2] ?? '';
     const delimiter = heredocMatch[3];
-    const bin = extractPiLeadingExecutable(line.slice(0, heredocMatch.index));
-    const isDynamicExec = PI_DYNAMIC_EXEC_BINS.has(bin);
+    const executesAsCode = isPiHeredocExecutedAsCode(line.slice(0, heredocMatch.index));
     let endIdx = -1;
     for (let j = i + 1; j < lines.length; j += 1) {
       const candidate = allowTabIndent ? lines[j].replace(/^\t+/u, '') : lines[j];
@@ -1813,7 +2277,7 @@ function stripPiNonExecutableHeredocBodies(command) {
         break;
       }
     }
-    if (endIdx < 0 || isDynamicExec) {
+    if (endIdx < 0 || executesAsCode) {
       outLines.push(line);
       i += 1;
       continue;
@@ -2283,6 +2747,7 @@ export async function recordPiPolicyHitBestEffort(hit, dbPath) {
       hit?.ruleKind === 'code_rule' ||
       hit?.ruleKind === 'command_guard' ||
       hit?.ruleKind === 'delivery_contract' ||
+      hit?.ruleKind === 'efficiency_guard' ||
       hit?.ruleKind === 'other'
         ? hit.ruleKind
         : 'other';
@@ -2593,6 +3058,745 @@ function captureTerminalHint() {
 const sessionSubagentTypes = new Map();
 const sessionAlwaysAllowMap = new Map();
 const sessionHandbookHinted = new Set();
+const piLargeReadLedger = new Map();
+const piErrorLoopState = new Map();
+const piToolCallCommands = new Map();
+
+const PI_LARGE_READ_MIN_BYTES = 12_288;
+const PI_LARGE_READ_WINDOW_MS = 15 * 60_000;
+const PI_LARGE_READ_ESCAPE_MS = 60_000;
+const PI_MAX_LARGE_READ_ENTRIES = 40;
+const PI_ERROR_LOOP_WINDOW_MS = 5 * 60_000;
+const PI_ERROR_LOOP_MIN_FAILURES = 2;
+const PI_GIANT_CAT_MIN_BYTES = 65_536;
+const PI_MAX_TOOL_CALL_COMMANDS = 100;
+const PI_LARGE_DIR_NAMES = ['.git', 'node_modules', '.build', 'dist'];
+const PI_NARROWING_PIPE_COMMANDS = new Set([
+  'head',
+  'tail',
+  'sed',
+  'awk',
+  'grep',
+  'rg',
+  'wc',
+  'jq',
+  'cut',
+  'less',
+  'more',
+]);
+const PI_WRAPPER_COMMANDS = new Set(['env', 'command', 'time', 'nohup', 'nice']);
+const PI_GREP_VALUE_FLAGS = new Set([
+  '-e',
+  '--regexp',
+  '-f',
+  '--file',
+  '-m',
+  '--max-count',
+  '-A',
+  '--after-context',
+  '-B',
+  '--before-context',
+  '-C',
+  '--context',
+  '-d',
+  '--directories',
+  '-D',
+  '--devices',
+  '--include',
+  '--exclude',
+  '--exclude-from',
+  '--exclude-dir',
+  '--label',
+  '--binary-files',
+  '--color',
+  '--colour',
+]);
+const PI_KNOWN_EXTENSIONLESS_FILES = new Set([
+  'Makefile',
+  'makefile',
+  'GNUmakefile',
+  'Dockerfile',
+  'Containerfile',
+  'Jenkinsfile',
+  'Procfile',
+  'Vagrantfile',
+  'Rakefile',
+  'Gemfile',
+  'Podfile',
+  'Cartfile',
+  'Brewfile',
+  'README',
+  'LICENSE',
+  'CHANGELOG',
+  'NOTICE',
+  'AUTHORS',
+]);
+const PI_SLICE_READ_KEYS = [
+  'offset',
+  'limit',
+  'StartLine',
+  'EndLine',
+  'start_line',
+  'end_line',
+  'startLine',
+  'endLine',
+  'ByteOffset',
+  'byte_offset',
+  'lines',
+  'line_range',
+  'view_range',
+];
+const PI_READ_PATH_KEYS = [
+  'path',
+  'file_path',
+  'Path',
+  'AbsolutePath',
+  'target_file',
+  'TargetFile',
+  'filePath',
+  'file',
+];
+const PI_LEADING_CD_PREFIX_RE =
+  /^\s*cd(?:\s+(?:-[PL]|--))?\s+(?:"[^"]*"|'[^']*'|(?:\\.|[^\s;&|\\])+)\s*(?:&&|;)\s*/u;
+
+function hasPiSliceValue(value) {
+  if (value === undefined || value === null) return false;
+  if (typeof value === 'number') return Number.isFinite(value);
+  if (typeof value === 'string') return value.trim().length > 0;
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'object') return Object.keys(value).length > 0;
+  return false;
+}
+
+function isPiSlicedRead(input) {
+  const obj = asPlainObject(input);
+  if (!obj) return false;
+  return PI_SLICE_READ_KEYS.some((key) => hasPiSliceValue(obj[key]));
+}
+
+function clipPiTarget(text, max = 160) {
+  const collapsed = String(text ?? '').replace(/\s+/gu, ' ').trim();
+  return collapsed.length <= max ? collapsed : collapsed.slice(0, max);
+}
+
+function splitPiShellSegments(command) {
+  const segments = [];
+  let current = '';
+  let quote = null;
+  let escaped = false;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      current += ch;
+      escaped = true;
+      continue;
+    }
+    if (quote !== null) {
+      current += ch;
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    const next = command[i + 1];
+    if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
+      if (current.trim().length > 0) segments.push(current.trim());
+      current = '';
+      i += 1;
+      continue;
+    }
+    if (ch === ';' || ch === '\n') {
+      if (current.trim().length > 0) segments.push(current.trim());
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  if (current.trim().length > 0) segments.push(current.trim());
+  return segments;
+}
+
+function splitPiPipelineStages(segment) {
+  const stages = [];
+  let current = '';
+  let quote = null;
+  let escaped = false;
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i];
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      current += ch;
+      escaped = true;
+      continue;
+    }
+    if (quote !== null) {
+      current += ch;
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === '|' && segment[i + 1] !== '|') {
+      if (current.trim().length > 0) stages.push(current.trim());
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  if (current.trim().length > 0) stages.push(current.trim());
+  return stages;
+}
+
+function tokenizePiStage(stage) {
+  const tokens = [];
+  let current = '';
+  let hasToken = false;
+  let wasQuoted = false;
+  let quote = null;
+  let escaped = false;
+  for (let i = 0; i < stage.length; i += 1) {
+    const ch = stage[i];
+    if (escaped) {
+      current += ch;
+      hasToken = true;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      escaped = true;
+      hasToken = true;
+      continue;
+    }
+    if (quote !== null) {
+      if (ch === quote) quote = null;
+      else current += ch;
+      hasToken = true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      wasQuoted = true;
+      hasToken = true;
+      continue;
+    }
+    if (/\s/u.test(ch)) {
+      if (hasToken) {
+        tokens.push({ value: current, quoted: wasQuoted });
+        current = '';
+        hasToken = false;
+        wasQuoted = false;
+      }
+      continue;
+    }
+    current += ch;
+    hasToken = true;
+  }
+  if (hasToken) tokens.push({ value: current, quoted: wasQuoted });
+  return tokens;
+}
+
+function unwrapPiCommandIndex(tokens) {
+  let idx = 0;
+  while (idx < tokens.length) {
+    const token = tokens[idx];
+    if (!token.quoted && /^[A-Za-z_][A-Za-z0-9_]*=.*$/u.test(token.value)) {
+      idx += 1;
+      continue;
+    }
+    const base = headlessCommandBasename(token.value);
+    if (PI_WRAPPER_COMMANDS.has(base)) {
+      idx += 1;
+      while (idx < tokens.length && tokens[idx].value.startsWith('-')) {
+        idx += 1;
+      }
+      continue;
+    }
+    break;
+  }
+  return idx;
+}
+
+function hasPiUnquotedRedirectOrHeredoc(segment) {
+  let quote = null;
+  let escaped = false;
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      escaped = true;
+      continue;
+    }
+    if (quote !== null) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '>' || (ch === '<' && segment[i + 1] === '<')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isPiExplicitSingleFilePath(target) {
+  const trimmed = target.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed === '.' ||
+    trimmed === '..' ||
+    trimmed.endsWith('/') ||
+    trimmed.endsWith('\\') ||
+    trimmed.includes('*') ||
+    trimmed.includes('?')
+  ) {
+    return false;
+  }
+  const base = headlessCommandBasename(trimmed);
+  if (PI_KNOWN_EXTENSIONLESS_FILES.has(base)) return true;
+  return /^.+?\.[A-Za-z0-9_-]{1,12}$/u.test(base);
+}
+
+function isPiRunawayGrepStage(tokens, cmdIdx) {
+  if (cmdIdx >= tokens.length) return false;
+  const cmdName = headlessCommandBasename(tokens[cmdIdx].value);
+  if (cmdName !== 'grep' && cmdName !== 'egrep' && cmdName !== 'fgrep') return false;
+
+  let isRecursive = false;
+  let hasExcludeLargeDir = false;
+  let hasExplicitPatternFlag = false;
+  let afterDoubleDash = false;
+  const positionalArgs = [];
+
+  for (let i = cmdIdx + 1; i < tokens.length; i += 1) {
+    const tok = tokens[i].value;
+    if (!afterDoubleDash && tok === '--') {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && tok.startsWith('-') && tok.length > 1) {
+      if (tok === '--recursive' || tok === '-d=recurse' || tok === '--directories=recurse') {
+        isRecursive = true;
+        continue;
+      }
+      if ((tok === '-d' || tok === '--directories') && tokens[i + 1]?.value === 'recurse') {
+        isRecursive = true;
+        i += 1;
+        continue;
+      }
+      if (tok.startsWith('--exclude-dir=')) {
+        const val = tok.slice('--exclude-dir='.length);
+        if (val.includes('.git') || val.includes('node_modules')) hasExcludeLargeDir = true;
+        continue;
+      }
+      if (tok === '--exclude-dir') {
+        const val = tokens[i + 1]?.value ?? '';
+        if (val.includes('.git') || val.includes('node_modules')) hasExcludeLargeDir = true;
+        i += 1;
+        continue;
+      }
+      if (tok === '-e' || tok === '--regexp' || tok === '-f' || tok === '--file') {
+        hasExplicitPatternFlag = true;
+        i += 1;
+        continue;
+      }
+      if (
+        tok.startsWith('--regexp=') ||
+        tok.startsWith('--file=') ||
+        tok.startsWith('-e') ||
+        tok.startsWith('-f')
+      ) {
+        hasExplicitPatternFlag = true;
+        continue;
+      }
+      if (!tok.startsWith('--') && /^-[A-Za-z0-9]*[rR][A-Za-z0-9]*$/u.test(tok)) {
+        isRecursive = true;
+        if (tok.includes('e') || tok.includes('f')) hasExplicitPatternFlag = true;
+        continue;
+      }
+      if (PI_GREP_VALUE_FLAGS.has(tok)) {
+        i += 1;
+      }
+      continue;
+    }
+    positionalArgs.push(tok);
+  }
+
+  if (!isRecursive || hasExcludeLargeDir) return false;
+  const targetArgs = hasExplicitPatternFlag ? positionalArgs : positionalArgs.slice(1);
+  if (targetArgs.length === 0) return true;
+  return !targetArgs.every((arg) => isPiExplicitSingleFilePath(arg));
+}
+
+function isPiRunawayFindStage(tokens, cmdIdx) {
+  if (cmdIdx >= tokens.length) return false;
+  const cmdName = headlessCommandBasename(tokens[cmdIdx].value);
+  if (cmdName !== 'find') return false;
+
+  let hasMaxDepth = false;
+  let hasPrune = false;
+  let hasExplicitLargeDirExclusion = false;
+
+  for (let i = cmdIdx + 1; i < tokens.length; i += 1) {
+    const tok = tokens[i].value;
+    if (tok === '-maxdepth' || tok.startsWith('-maxdepth=')) {
+      hasMaxDepth = true;
+      break;
+    }
+    if (tok === '-prune') {
+      hasPrune = true;
+      break;
+    }
+    if (tok === '-not' || tok === '!') {
+      const next = tokens[i + 1]?.value;
+      const pattern = tokens[i + 2]?.value ?? '';
+      if (
+        (next === '-path' || next === '-wholename' || next === '-ipath') &&
+        (pattern.includes('.git') || pattern.includes('node_modules'))
+      ) {
+        hasExplicitLargeDirExclusion = true;
+        break;
+      }
+    }
+  }
+  return !hasMaxDepth && !hasPrune && !hasExplicitLargeDirExclusion;
+}
+
+function extractPiUnboundedCatTarget(command) {
+  if (typeof command !== 'string' || command.trim().length === 0) return undefined;
+  const segments = splitPiShellSegments(command);
+  let idx = 0;
+  while (idx < segments.length) {
+    const tokens = tokenizePiStage(segments[idx]);
+    const cmdIdx = unwrapPiCommandIndex(tokens);
+    if (cmdIdx < tokens.length && headlessCommandBasename(tokens[cmdIdx].value) === 'cd') {
+      idx += 1;
+      continue;
+    }
+    break;
+  }
+  for (let i = idx; i < segments.length; i += 1) {
+    const segment = segments[i];
+    if (hasPiUnquotedRedirectOrHeredoc(segment)) continue;
+    const stages = splitPiPipelineStages(segment);
+    if (stages.length === 0) continue;
+    const firstTokens = tokenizePiStage(stages[0]);
+    const cmdIdx = unwrapPiCommandIndex(firstTokens);
+    if (cmdIdx >= firstTokens.length || headlessCommandBasename(firstTokens[cmdIdx].value) !== 'cat') {
+      continue;
+    }
+    let narrowed = false;
+    for (let s = 1; s < stages.length; s += 1) {
+      const stageTokens = tokenizePiStage(stages[s]);
+      const stageCmdIdx = unwrapPiCommandIndex(stageTokens);
+      const stageCmd =
+        stageCmdIdx < stageTokens.length ? headlessCommandBasename(stageTokens[stageCmdIdx].value) : '';
+      if (PI_NARROWING_PIPE_COMMANDS.has(stageCmd)) {
+        narrowed = true;
+        break;
+      }
+    }
+    if (narrowed) continue;
+
+    const fileArgs = [];
+    let afterDoubleDash = false;
+    let stdinDash = false;
+    for (let k = cmdIdx + 1; k < firstTokens.length; k += 1) {
+      const tok = firstTokens[k].value;
+      if (!afterDoubleDash && tok === '--') {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (!afterDoubleDash && tok.startsWith('-') && tok.length > 1) continue;
+      if (tok === '-') {
+        stdinDash = true;
+        break;
+      }
+      if (tok.trim().length > 0) fileArgs.push(tok.trim());
+    }
+    if (!stdinDash && fileArgs.length === 1) return fileArgs[0];
+  }
+  return undefined;
+}
+
+export function analyzePiRunawayBashCommand(command, cwd) {
+  if (typeof command !== 'string' || command.trim().length === 0) return undefined;
+  const cleanCwd = nonEmptyTrimmed(cwd);
+  let hasLargeDirs = true;
+  if (cleanCwd !== undefined) {
+    try {
+      hasLargeDirs = PI_LARGE_DIR_NAMES.some((dir) => existsSync(join(cleanCwd, dir)));
+    } catch {
+      hasLargeDirs = true;
+    }
+  }
+
+  const segments = splitPiShellSegments(command);
+  for (const segment of segments) {
+    const stages = splitPiPipelineStages(segment);
+    for (const stage of stages) {
+      const tokens = tokenizePiStage(stage);
+      const cmdIdx = unwrapPiCommandIndex(tokens);
+      if (isPiRunawayGrepStage(tokens, cmdIdx)) {
+        return {
+          ruleId: 'efficiency_runaway_search',
+          reason:
+            '【防浪费护栏】检测到未排除大目录的递归 grep（容易扫描 .git / node_modules 卡住数分钟）。请改用 rg（自动跳过忽略目录），或补充 --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=.build --exclude-dir=dist 后再执行。',
+          targetEncoded: `grep|${clipPiTarget(stage)}`,
+        };
+      }
+      if (hasLargeDirs && isPiRunawayFindStage(tokens, cmdIdx)) {
+        return {
+          ruleId: 'efficiency_runaway_search',
+          reason:
+            "【防浪费护栏】检测到未限制深度的全目录 find（容易扫进 .git / node_modules 导致卡顿）。请改用 rg --files，或加上 -maxdepth 3 及 -not -path '*/.git/*' -not -path '*/node_modules/*' 后再执行。",
+          targetEncoded: `find|${clipPiTarget(stage)}`,
+        };
+      }
+    }
+  }
+
+  const catTarget = extractPiUnboundedCatTarget(command);
+  if (catTarget !== undefined) {
+    try {
+      const absCat = isAbsolute(catTarget)
+        ? resolve(catTarget)
+        : cleanCwd !== undefined
+          ? resolve(cleanCwd, catTarget)
+          : resolve(catTarget);
+      const stat = statSync(absCat);
+      if (stat.isFile() && stat.size >= PI_GIANT_CAT_MIN_BYTES) {
+        const roundedBytes = Math.round(stat.size);
+        const kb = Math.max(64, Math.round(roundedBytes / 1024));
+        return {
+          ruleId: 'efficiency_runaway_search',
+          reason: `【防浪费护栏】该文件体积较大（约 ${kb} KB），直接整份 cat 会占满上下文并拖慢后续思考。请改用 head -n 120、sed -n '1,120p' 或 rg -n 按关键词查看。`,
+          targetEncoded: `cat|${catTarget}|${roundedBytes}`,
+        };
+      }
+    } catch {
+      /* ignore missing/unreadable cat target */
+    }
+  }
+  return undefined;
+}
+
+function evaluatePiRepeatLargeRead(sessionId, input, cwd, nowMs) {
+  const sid = nonEmptyTrimmed(sessionId);
+  if (sid === undefined || sid === 'unknown') return undefined;
+  if (isPiSlicedRead(input)) return undefined;
+  const rawPath = pickFirstString(asPlainObject(input), PI_READ_PATH_KEYS);
+  if (rawPath === undefined) return undefined;
+
+  const cleanCwd = nonEmptyTrimmed(cwd);
+  const absPath = isAbsolute(rawPath)
+    ? resolve(rawPath)
+    : cleanCwd !== undefined
+      ? resolve(cleanCwd, rawPath)
+      : resolve(rawPath);
+  let stat;
+  try {
+    stat = statSync(absPath);
+  } catch {
+    return undefined;
+  }
+  if (!stat.isFile() || stat.size < PI_LARGE_READ_MIN_BYTES) return undefined;
+
+  let realPath = absPath;
+  try {
+    realPath = realpathSync(absPath);
+  } catch {
+    realPath = absPath;
+  }
+
+  let sessionMap = piLargeReadLedger.get(sid);
+  if (!sessionMap) {
+    sessionMap = new Map();
+    rememberBounded(piLargeReadLedger, sid, sessionMap);
+  }
+
+  for (const [key, entry] of sessionMap.entries()) {
+    if (nowMs < entry.readAt || nowMs - entry.readAt > PI_LARGE_READ_WINDOW_MS) {
+      sessionMap.delete(key);
+    }
+  }
+
+  const existing = sessionMap.get(realPath);
+  if (
+    existing === undefined ||
+    existing.mtimeMs !== stat.mtimeMs ||
+    existing.sizeBytes !== stat.size
+  ) {
+    if (!sessionMap.has(realPath) && sessionMap.size >= PI_MAX_LARGE_READ_ENTRIES) {
+      const oldest = sessionMap.keys().next().value;
+      if (oldest !== undefined) sessionMap.delete(oldest);
+    }
+    sessionMap.set(realPath, {
+      mtimeMs: stat.mtimeMs,
+      sizeBytes: stat.size,
+      readAt: nowMs,
+    });
+    return undefined;
+  }
+
+  if (
+    existing.blockedOnceAt !== undefined &&
+    nowMs >= existing.blockedOnceAt &&
+    nowMs - existing.blockedOnceAt <= PI_LARGE_READ_ESCAPE_MS
+  ) {
+    sessionMap.set(realPath, {
+      mtimeMs: stat.mtimeMs,
+      sizeBytes: stat.size,
+      readAt: nowMs,
+    });
+    return undefined;
+  }
+
+  sessionMap.set(realPath, {
+    ...existing,
+    blockedOnceAt: nowMs,
+  });
+  const roundedBytes = Math.round(stat.size);
+  const kb = Math.max(1, Math.round(roundedBytes / 1024));
+  const mins = Math.max(1, Math.round((nowMs - existing.readAt) / 60_000));
+  const baseName = basename(absPath);
+
+  return {
+    ruleId: 'efficiency_repeat_large_read',
+    reason: `【防浪费护栏】${rawPath}（约 ${kb} KB）在本次对话 ${mins} 分钟前已完整读过且此后未修改，已拦停重复通读。请直接复用已有记忆，或传入行号范围（StartLine/EndLine 或 offset/limit）只读需要修改的片段；如因压缩遗忘确需重读全文，再次调用即可放行。`,
+    targetEncoded: `${baseName}|${roundedBytes}`,
+  };
+}
+
+function normalizePiShellCommandForLoop(command) {
+  if (typeof command !== 'string') return '';
+  let current = command.replace(/\s+/gu, ' ').trim();
+  while (PI_LEADING_CD_PREFIX_RE.test(current)) {
+    const next = current.replace(PI_LEADING_CD_PREFIX_RE, '').trim();
+    if (next.length === 0) break;
+    current = next;
+  }
+  return current.length <= 240 ? current : current.slice(0, 240);
+}
+
+function evaluatePiErrorLoopBeforeRun(sessionId, command, nowMs) {
+  const sid = nonEmptyTrimmed(sessionId);
+  if (sid === undefined || sid === 'unknown') return undefined;
+  const state = piErrorLoopState.get(sid);
+  if (!state) return undefined;
+  const normCommand = normalizePiShellCommandForLoop(command);
+  if (normCommand.length === 0) return undefined;
+
+  const withinWindow =
+    state.lastFailureAt !== undefined &&
+    nowMs >= state.lastFailureAt &&
+    nowMs - state.lastFailureAt <= PI_ERROR_LOOP_WINDOW_MS;
+  const mutatedSinceLastFailure =
+    state.lastMutationAt !== undefined &&
+    state.lastFailureAt !== undefined &&
+    state.lastMutationAt >= state.lastFailureAt;
+
+  if (
+    state.lastFailedCommand === normCommand &&
+    state.consecutiveFailures >= PI_ERROR_LOOP_MIN_FAILURES &&
+    withinWindow &&
+    !mutatedSinceLastFailure
+  ) {
+    const failures = state.consecutiveFailures;
+    rememberBounded(piErrorLoopState, sid, {
+      ...state,
+      consecutiveFailures: 0,
+    });
+    return {
+      ruleId: 'efficiency_error_loop_brake',
+      reason: `【防浪费护栏】相同命令在最近 5 分钟内已连续失败 ${failures} 次且期间未修改代码，已拦停重复空转。请先查看报错原因或修改对应文件后再重试；若已确认外部环境恢复，再次执行将放行。`,
+      targetEncoded: `error_loop|${clipPiTarget(normCommand, 180)}|${failures}`,
+    };
+  }
+  return undefined;
+}
+
+function recordPiErrorLoopOutcome(sessionId, kind, command, nowMs) {
+  const sid = nonEmptyTrimmed(sessionId);
+  if (sid === undefined || sid === 'unknown') return;
+  const prev = piErrorLoopState.get(sid) ?? { consecutiveFailures: 0 };
+
+  if (kind === 'file_mutation') {
+    rememberBounded(piErrorLoopState, sid, {
+      ...(prev.lastFailedCommand === undefined ? {} : { lastFailedCommand: prev.lastFailedCommand }),
+      consecutiveFailures: 0,
+      ...(prev.lastFailureAt === undefined ? {} : { lastFailureAt: prev.lastFailureAt }),
+      lastMutationAt: nowMs,
+    });
+    return;
+  }
+
+  if (kind === 'shell_success') {
+    rememberBounded(piErrorLoopState, sid, {
+      consecutiveFailures: 0,
+      ...(prev.lastMutationAt === undefined ? {} : { lastMutationAt: prev.lastMutationAt }),
+    });
+    return;
+  }
+
+  const normCommand = normalizePiShellCommandForLoop(command ?? '');
+  if (normCommand.length === 0) {
+    rememberBounded(piErrorLoopState, sid, { ...prev, consecutiveFailures: 0 });
+    return;
+  }
+  const withinWindow =
+    prev.lastFailureAt !== undefined &&
+    nowMs >= prev.lastFailureAt &&
+    nowMs - prev.lastFailureAt <= PI_ERROR_LOOP_WINDOW_MS;
+  const mutatedSinceLastFailure =
+    prev.lastMutationAt !== undefined &&
+    prev.lastFailureAt !== undefined &&
+    prev.lastMutationAt >= prev.lastFailureAt;
+  const continuesStreak =
+    prev.lastFailedCommand === normCommand &&
+    prev.consecutiveFailures > 0 &&
+    withinWindow &&
+    !mutatedSinceLastFailure;
+
+  rememberBounded(piErrorLoopState, sid, {
+    lastFailedCommand: normCommand,
+    consecutiveFailures: continuesStreak ? prev.consecutiveFailures + 1 : 1,
+    lastFailureAt: nowMs,
+    ...(prev.lastMutationAt === undefined ? {} : { lastMutationAt: prev.lastMutationAt }),
+  });
+}
+
+function rememberPiToolCallCommand(toolCallId, command) {
+  const cleanId = nonEmptyTrimmed(toolCallId);
+  const cleanCmd = nonEmptyTrimmed(command);
+  if (cleanId === undefined || cleanCmd === undefined) return;
+  if (!piToolCallCommands.has(cleanId) && piToolCallCommands.size >= PI_MAX_TOOL_CALL_COMMANDS) {
+    const oldest = piToolCallCommands.keys().next().value;
+    if (oldest !== undefined) piToolCallCommands.delete(oldest);
+  }
+  piToolCallCommands.set(cleanId, cleanCmd);
+}
 
 function rememberBounded(map, sessionId, setValue) {
   if (!sessionId || sessionId === 'unknown') return;
@@ -2837,10 +4041,80 @@ export function sendBeaconWithHint(event, timeoutMs = HINT_BEACON_TIMEOUT_MS) {
 // 阻塞式交互：高危 bash 命令 → 灵动岛确认（v0.9）
 // ============================================================================
 
+const BEACON_UUID_SEGMENT_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const BEACON_LONG_HEX_SEGMENT_RE = /^[0-9a-f]{16,}$/i;
+const BEACON_SYSTEM_ROOT_SEGMENTS = new Set([
+  'users',
+  'home',
+  'tmp',
+  'var',
+  'private',
+  'volumes',
+  'opt',
+  'etc',
+  'usr',
+  'system',
+  'library',
+  'applications',
+]);
+
+function isNoiseBeaconProjectSegment(segment) {
+  if (typeof segment !== 'string') return true;
+  const trimmed = segment.trim();
+  if (trimmed.length === 0 || trimmed === '.' || trimmed === '..' || trimmed.startsWith('.')) {
+    return true;
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower === 'workdir' || lower === 'multica_workspaces' || lower === 'workspace') {
+    return true;
+  }
+  return BEACON_UUID_SEGMENT_RE.test(trimmed) || BEACON_LONG_HEX_SEGMENT_RE.test(trimmed);
+}
+
 function projectNameOf(cwd) {
   if (typeof cwd !== 'string') return 'unknown';
-  const segments = cwd.split(/[\\/]+/).filter((segment) => segment.length > 0);
-  return segments.length === 0 ? 'unknown' : segments[segments.length - 1];
+  const normalized = cwd.replace(/\\/g, '/').replace(/\/+$/g, '').trim();
+  if (normalized.length === 0) return 'unknown';
+  const segments = normalized.split('/').filter((segment) => segment.length > 0);
+  if (segments.length === 0) return 'unknown';
+  const tail = segments[segments.length - 1];
+  if (!isNoiseBeaconProjectSegment(tail)) {
+    return tail;
+  }
+  const multicaIndex = segments.findIndex(
+    (segment) => segment.toLowerCase() === 'multica_workspaces',
+  );
+  if (multicaIndex >= 0) {
+    const workdirIndex = segments.findIndex(
+      (segment, index) => index > multicaIndex && segment.toLowerCase() === 'workdir',
+    );
+    if (workdirIndex >= 0) {
+      for (let index = segments.length - 1; index > workdirIndex; index -= 1) {
+        const candidate = segments[index];
+        if (!isNoiseBeaconProjectSegment(candidate)) {
+          return candidate;
+        }
+      }
+    }
+    return 'Multica 任务';
+  }
+  const isPosixHomeRoot =
+    normalized.startsWith('/') &&
+    segments.length >= 2 &&
+    (segments[0] === 'Users' || segments[0] === 'home');
+  for (let index = segments.length - 2; index >= 0; index -= 1) {
+    if (isPosixHomeRoot && index <= 1) continue;
+    const candidate = segments[index];
+    if (
+      isNoiseBeaconProjectSegment(candidate) ||
+      BEACON_SYSTEM_ROOT_SEGMENTS.has(candidate.toLowerCase())
+    ) {
+      continue;
+    }
+    return candidate;
+  }
+  return 'Multica 任务';
 }
 
 /**
@@ -2848,7 +4122,7 @@ function projectNameOf(cwd) {
  * 任何异常路径（socket 不存在 / 非本人 socket / 连接失败 / 超时 / 中止 / EOF）
  * 一律 resolve 成 fallback_native —— 调用方据此静默退回 Pi 原生流程。
  */
-export function requestInteraction(request, timeoutMs, signal) {
+export function requestInteraction(request, timeoutMs = 0, signal) {
   const fallback = { requestId: request.requestId, action: 'fallback_native' };
   return new Promise((resolve) => {
     const socketPath = resolveSocketPath();
@@ -2867,9 +4141,13 @@ export function requestInteraction(request, timeoutMs, signal) {
 
     let settled = false;
     let buffer = '';
-    // 保持超时定时器 ref，避免无 TTY 进程在等待审批响应期间因句柄归零提前退出；
-    // finish() / onAbort() 都会 clearTimeout(timer)，最长不超过 timeoutMs。
-    const timer = setTimeout(() => finish(fallback), Math.max(1, timeoutMs));
+    const hasTimeout =
+      typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0;
+    // 保持超时定时器 ref（仅在显式正数 timeoutMs 时挂起），避免无 TTY 进程在等待审批响应期间因句柄归零提前退出；
+    // finish() / onAbort() 都会按需 clearTimeout(timer)。无超时时依靠保持连接的 ref Unix socket 等待收口。
+    const timer = hasTimeout
+      ? setTimeout(() => finish(fallback), Math.max(1, timeoutMs))
+      : undefined;
 
     function onAbort() {
       finish(fallback);
@@ -2878,7 +4156,9 @@ export function requestInteraction(request, timeoutMs, signal) {
     function finish(response) {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
       if (signal && typeof signal.removeEventListener === 'function') {
         try {
           signal.removeEventListener('abort', onAbort);
@@ -2990,7 +4270,7 @@ async function requestBashPermission(
     projectName: projectNameOf(cwd),
     toolName,
     createdAt: now,
-    expiresAt: now + PERMISSION_TIMEOUT_MS,
+    expiresAt: 0,
     ...(toolCallId !== undefined ? { toolUseId: toolCallId } : {}),
     ...(terminal !== undefined ? { terminal } : {}),
     ...extraRequestFields,
@@ -3010,7 +4290,7 @@ async function requestBashPermission(
   try {
     response = await requestInteraction(
       request,
-      PERMISSION_TIMEOUT_MS,
+      0,
       ctx?.signal,
     );
   } finally {
@@ -3062,7 +4342,7 @@ async function requestAskAnswer(event, ctx, questions) {
     projectName: projectNameOf(cwd),
     toolName,
     createdAt: now,
-    expiresAt: now + QUESTION_TIMEOUT_MS,
+    expiresAt: 0,
     ...(toolCallId !== undefined ? { toolUseId: toolCallId } : {}),
     ...(terminal !== undefined ? { terminal } : {}),
     questions,
@@ -3078,7 +4358,7 @@ async function requestAskAnswer(event, ctx, questions) {
   try {
     response = await requestInteraction(
       request,
-      QUESTION_TIMEOUT_MS,
+      0,
       ctx?.signal,
     );
   } finally {
@@ -3114,8 +4394,15 @@ function safeOn(pi, eventName, handler) {
 // Pi 扩展入口：只注册监听，不注册工具、不改任何 Pi 行为
 // ============================================================================
 
-export default function agentPulseBeacon(pi) {
+export default function agentPulseBeacon(pi, pluginOptions = {}) {
   if (!pi || typeof pi.on !== 'function') return;
+  const guardOptions = {
+    ...(nonEmptyTrimmed(pluginOptions?.homeDir) ? { homeDir: pluginOptions.homeDir.trim() } : {}),
+    ...(nonEmptyTrimmed(pluginOptions?.guardConfigPath)
+      ? { configPath: pluginOptions.guardConfigPath.trim() }
+      : {}),
+  };
+  const nowMsFn = typeof pluginOptions?.now === 'function' ? pluginOptions.now : () => Date.now();
 
   if (typeof pi.registerTool === 'function') {
     try {
@@ -3222,6 +4509,10 @@ export default function agentPulseBeacon(pi) {
     const lowerTool = toolName?.toLowerCase();
     if (lowerTool === UPDATE_STEPS_TOOL_NAME) return;
     const toolCallId = clip(event?.toolCallId);
+    if (lowerTool === 'bash') {
+      const cmd = messageText(event?.args?.command ?? event?.input?.command ?? event?.command);
+      rememberPiToolCallCommand(toolCallId, cmd);
+    }
     const argsExtra = describeToolArgs(event?.args);
     const shouldCheckHint =
       typeof pi.sendMessage === 'function' &&
@@ -3256,9 +4547,31 @@ export default function agentPulseBeacon(pi) {
 
   safeOn(pi, 'tool_execution_end', async (event, ctx) => {
     const toolName = clip(event?.toolName);
-    if (toolName?.toLowerCase() === UPDATE_STEPS_TOOL_NAME) return;
+    const lowerTool = toolName?.toLowerCase();
+    if (lowerTool === UPDATE_STEPS_TOOL_NAME) return;
     const toolCallId = clip(event?.toolCallId);
     const isError = event?.isError === true;
+    const sid = sessionIdOf(ctx);
+    const bashCommand =
+      lowerTool === 'bash'
+        ? (messageText(event?.args?.command ?? event?.input?.command ?? event?.command) ??
+          (toolCallId ? piToolCallCommands.get(toolCallId) : undefined))
+        : undefined;
+    if (toolCallId) {
+      piToolCallCommands.delete(toolCallId);
+    }
+    if (isPreventRunawayCommandEnabledSync(guardOptions)) {
+      if (lowerTool === 'bash' && typeof bashCommand === 'string' && bashCommand.trim().length > 0) {
+        recordPiErrorLoopOutcome(
+          sid,
+          isError ? 'shell_error' : 'shell_success',
+          bashCommand,
+          nowMsFn(),
+        );
+      } else if (lowerTool && PI_MUTATING_FILE_TOOLS.has(lowerTool) && !isError) {
+        recordPiErrorLoopOutcome(sid, 'file_mutation', undefined, nowMsFn());
+      }
+    }
     const argsExtra = describeToolArgs(event?.args);
     if (typeof pi.sendMessage === 'function' && isError) {
       try {
@@ -3383,6 +4696,30 @@ export default function agentPulseBeacon(pi) {
             }
           }
         }
+        if (isPreventRunawayCommandEnabledSync(guardOptions)) {
+          recordPiErrorLoopOutcome(sessionId, 'file_mutation', undefined, nowMsFn());
+        }
+        flushSoftSteeringIfReady();
+        return undefined;
+      }
+
+      if (lowerTool === 'read') {
+        if (isPreventRepeatLargeReadEnabledSync(guardOptions)) {
+          const input = event?.input ?? event?.args ?? event?.arguments;
+          const repeatDecision = evaluatePiRepeatLargeRead(sessionId, input, cwd, nowMsFn());
+          if (repeatDecision !== undefined) {
+            await recordPiPolicyHitBestEffort({
+              agent: AGENT_TYPE,
+              ...(projectKey !== undefined ? { projectKey } : {}),
+              ruleId: repeatDecision.ruleId,
+              ruleKind: 'efficiency_guard',
+              decision: 'deny',
+              toolName: lowerTool,
+              target: repeatDecision.targetEncoded,
+            });
+            return { block: true, reason: repeatDecision.reason };
+          }
+        }
         flushSoftSteeringIfReady();
         return undefined;
       }
@@ -3403,6 +4740,7 @@ export default function agentPulseBeacon(pi) {
         flushSoftSteeringIfReady();
         return undefined;
       }
+      rememberPiToolCallCommand(clip(event?.toolCallId), normalized);
 
       const rules = loadRepoCommandGuardsSync(cwd);
       const guardHit = evaluatePiCommandGuards(normalized, rules);
@@ -3431,6 +4769,34 @@ export default function agentPulseBeacon(pi) {
           ? matchHeadlessGitWriteGuard(normalized)
           : undefined;
       if (!guardHit && !dangerous && !headlessGitMatch) {
+        if (isPreventRunawayCommandEnabledSync(guardOptions)) {
+          const runaway = analyzePiRunawayBashCommand(normalized, cwd);
+          if (runaway !== undefined) {
+            await recordPiPolicyHitBestEffort({
+              agent: AGENT_TYPE,
+              ...(projectKey !== undefined ? { projectKey } : {}),
+              ruleId: runaway.ruleId,
+              ruleKind: 'efficiency_guard',
+              decision: 'deny',
+              toolName: toolName ?? 'bash',
+              target: runaway.targetEncoded,
+            });
+            return { block: true, reason: runaway.reason };
+          }
+          const loopBrake = evaluatePiErrorLoopBeforeRun(sessionId, normalized, nowMsFn());
+          if (loopBrake !== undefined) {
+            await recordPiPolicyHitBestEffort({
+              agent: AGENT_TYPE,
+              ...(projectKey !== undefined ? { projectKey } : {}),
+              ruleId: loopBrake.ruleId,
+              ruleKind: 'efficiency_guard',
+              decision: 'deny',
+              toolName: toolName ?? 'bash',
+              target: loopBrake.targetEncoded,
+            });
+            return { block: true, reason: loopBrake.reason };
+          }
+        }
         // 非高危且未命中门禁时完全同步返回：零延迟、零网络。
         flushSoftSteeringIfReady();
         return undefined;
@@ -3549,5 +4915,7 @@ export default function agentPulseBeacon(pi) {
     clearSessionAlwaysAllow(sid);
     sessionSubagentTypes.delete(sid);
     sessionHandbookHinted.delete(sid);
+    piLargeReadLedger.delete(sid);
+    piErrorLoopState.delete(sid);
   });
 }

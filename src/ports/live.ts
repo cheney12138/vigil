@@ -677,6 +677,38 @@ export interface CostAuditTotalsDto {
   readonly costUsd?: number;
 }
 
+export interface EfficiencyGuardHitItemDto {
+  readonly hitId: string;
+  readonly timestamp: number;
+  readonly agent: string;
+  readonly projectKey?: string;
+  readonly ruleId: string;
+  readonly targetLabel: string;
+  readonly actionLabel: string;
+  readonly savedBytes?: number;
+  readonly estimatedSavedTokens: number;
+}
+
+export interface EfficiencyGuardScorecardDto {
+  readonly totalIntercepts: number;
+  readonly repeatLargeReadIntercepts: number;
+  readonly runawayCommandIntercepts: number;
+  readonly errorLoopBrakeIntercepts: number;
+  readonly coldCacheHandoffCount: number;
+  readonly savedReadBytes: number;
+  readonly estimatedSavedTokens: number;
+  readonly estimatedSavedMinutes: number;
+  readonly recentHits: readonly EfficiencyGuardHitItemDto[];
+}
+
+export interface EfficiencyGuardOpportunityDto {
+  readonly guardId: 'repeat_large_read' | 'runaway_command' | 'cold_cache_alert';
+  readonly historicalCount: number;
+  readonly affectedTaskCount: number;
+  readonly estimatedSaveableTokens: number;
+  readonly sampleDetail?: string;
+}
+
 export interface CostAuditSnapshot {
   readonly status: CostAuditStatus;
   readonly days: number;
@@ -685,6 +717,8 @@ export interface CostAuditSnapshot {
   readonly byAgent: readonly CostAuditAgentRowDto[];
   readonly behaviorInsights: readonly BehaviorInsightCardDto[];
   readonly topTasks: readonly TaskCostUnitDto[];
+  readonly guardrailScorecard?: EfficiencyGuardScorecardDto;
+  readonly guardrailOpportunities?: readonly EfficiencyGuardOpportunityDto[];
   readonly errorMessage?: string;
 }
 
@@ -697,7 +731,8 @@ export type LiveCorrectionKind =
   | 'approval_deny_rule'
   | 'wave_rollback'
   | 'manual_interrupt'
-  | 'copy_steering';
+  | 'copy_steering'
+  | 'cold_cache_handoff';
 
 export interface LiveCorrectionEventInput {
   readonly kind: LiveCorrectionKind;
@@ -792,6 +827,9 @@ export type IpcClientMessage =
       readonly enabled?: boolean;
       readonly dangerousCommandGuardEnabled?: boolean;
       readonly headlessGitGuardEnabled?: boolean;
+      readonly preventRepeatLargeReadEnabled?: boolean;
+      readonly preventRunawayCommandEnabled?: boolean;
+      readonly coldCacheAlertEnabled?: boolean;
     }
   | { readonly type: 'managed_artifacts_refresh' }
   | {
@@ -1295,7 +1333,13 @@ export interface IpcServerHandlers {
   readonly onClearCompletedWorkspaces?: () => void;
   readonly onRuntimeGuardrailConfig?: (
     enabled: boolean,
-    extra?: { readonly headlessGitGuardEnabled?: boolean; readonly skipRuntimeHintsUpdate?: boolean },
+    extra?: {
+      readonly headlessGitGuardEnabled?: boolean;
+      readonly skipRuntimeHintsUpdate?: boolean;
+      readonly preventRepeatLargeReadEnabled?: boolean;
+      readonly preventRunawayCommandEnabled?: boolean;
+      readonly coldCacheAlertEnabled?: boolean;
+    },
   ) => void;
   readonly onDangerousCommandGuardConfig?: (enabled: boolean) => void;
   readonly onManagedArtifactsRefresh?: () => Promise<void> | void;

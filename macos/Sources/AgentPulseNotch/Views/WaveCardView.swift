@@ -101,6 +101,7 @@ struct WaveCard: View {
     }
 
     /// Phase 5 (S4): 无窗托管运行中实时纠偏 / 急停确认 / 结束态评论重跑内联状态。
+    @State private var isSteeringMenuExpanded = false
     @State private var isEditingSoftSteering = false
     @State private var softSteeringText = ""
     @State private var isConfirmingHardBrake = false
@@ -752,7 +753,14 @@ struct WaveCard: View {
                                 store.copyToClipboard(prompt, toast: "代码隐患修复指令已复制 ✓")
                             }
                         },
-                        riskFixButtonLabel: useMulticaRework ? "发评论修隐患" : "复制修复指令"
+                        riskFixButtonLabel: useMulticaRework ? "发评论修隐患" : "复制修复指令",
+                        onOpenFileDiff: { path in
+                            openWaveDiffWindow(
+                                initialSelectedPath: path,
+                                changes: changes,
+                                workspaceCwd: sectionWorkspaceCwd
+                            )
+                        }
                     )
                     WaveSubtasksSection(
                         wave: wave,
@@ -797,21 +805,27 @@ struct WaveCard: View {
                 isEditingFollowUpComment = false
                 worktreeConfirmMode = nil
             } else {
+                isSteeringMenuExpanded = false
                 isEditingSoftSteering = false
                 isConfirmingHardBrake = false
             }
         }
         .onChange(of: wave.id) { _, _ in
             worktreeConfirmMode = nil
+            isSteeringMenuExpanded = false
+            isEditingSoftSteering = false
+            isConfirmingHardBrake = false
         }
         .onChange(of: wave.pendingHeadlessSteering?.id) { _, pendingId in
             if pendingId != nil {
+                isSteeringMenuExpanded = false
                 isEditingSoftSteering = false
                 isConfirmingHardBrake = false
             }
         }
         .onChange(of: wave.supportsLiveSteering) { _, supported in
             if !supported {
+                isSteeringMenuExpanded = false
                 isEditingSoftSteering = false
                 isConfirmingHardBrake = false
             }
@@ -839,6 +853,7 @@ struct WaveCard: View {
         }
         .onChange(of: store.isExpanded) { _, expanded in
             if !expanded {
+                isSteeringMenuExpanded = false
                 isEditingSoftSteering = false
                 isConfirmingHardBrake = false
                 isEditingFollowUpComment = false
@@ -974,22 +989,16 @@ struct WaveCard: View {
                 silentRisk: wave.silentRisk
             )
             let canToggleDiff = !workspaceCwd.isEmpty && diffTargetPath != nil
-            let isDiffActive = canToggleDiff && Self.isInlineDiffActive(
-                selectedDiffPath: selectedDiffPath,
-                sourceChanges: changes,
-                isCodeChangesExpanded: isCodeChangesExpanded,
-                workspaceCwd: workspaceCwd
-            )
 
             DeliveryReceiptStrip(
                 receipt: activeDeliveryReceipt,
                 handoffSummary: handoffMarker,
                 lineDelta: lineDelta,
                 changedFileCount: changes.count,
-                isDiffActive: isDiffActive,
+                isDiffActive: false,
                 onToggleDiff: canToggleDiff ? {
-                    togglePreferredDiff(
-                        targetPath: diffTargetPath,
+                    openWaveDiffWindow(
+                        initialSelectedPath: diffTargetPath,
                         changes: changes,
                         workspaceCwd: workspaceCwd
                     )
@@ -1040,32 +1049,48 @@ struct WaveCard: View {
         }
     }
 
-    private func togglePreferredDiff(
-        targetPath: String?,
+    private func openWaveDiffWindow(
+        initialSelectedPath: String?,
         changes: [FileChangeSummary],
         workspaceCwd: String
     ) {
-        let currentlyActive = Self.isInlineDiffActive(
-            selectedDiffPath: selectedDiffPath,
-            sourceChanges: changes,
-            isCodeChangesExpanded: isCodeChangesExpanded,
-            workspaceCwd: workspaceCwd
+        let trimmedCwd = workspaceCwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedCwd.isEmpty else { return }
+
+        let project = (owningWorkspace?.projectName ?? store.selectedWorkspace?.projectName ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let headline = (primaryHeadlineText ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTitle: String = {
+            let validProject = !project.isEmpty && project.lowercased() != "workdir" ? project : ""
+            if !validProject.isEmpty && !headline.isEmpty {
+                return headline.localizedCaseInsensitiveContains(validProject)
+                    ? headline
+                    : "\(validProject) · \(headline)"
+            }
+            if !headline.isEmpty { return headline }
+            if !validProject.isEmpty { return validProject }
+            return "本轮代码改动"
+        }()
+
+        ApprovalDiffReviewWindowController.shared.showWaveDiff(
+            title: resolvedTitle,
+            agentType: headerAgentType,
+            workspaceCwd: trimmedCwd,
+            changes: changes,
+            silentRisk: wave.silentRisk,
+            initialSelectedPath: initialSelectedPath,
+            waveStartedAt: wave.startedAt,
+            store: store,
+            onCopyHandoff: {
+                let handoff = CrossAgentHandoffBuilder.build(
+                    wave: wave,
+                    workspace: owningWorkspace,
+                    sessions: store.sessions
+                )
+                store.copyToClipboard(handoff, toast: "接力摘要已复制 ✓")
+            }
         )
-        let updates = {
-            if currentlyActive {
-                selectedDiffPath = nil
-            } else if let targetPath {
-                codeChangesOverride = true
-                selectedDiffPath = targetPath
-            }
-        }
-        if reduceMotion {
-            updates()
-        } else {
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                updates()
-            }
-        }
     }
 
     static func shouldShowStopAttributionRetryAction(
@@ -1275,139 +1300,164 @@ struct WaveCard: View {
         if !wave.isRunning,
            isFocusCard,
            let hygiene = wave.sessionHygiene,
-           hygiene.isRolloverRecommended,
            !store.isSessionHygieneSnoozed(sessionId: hygiene.sessionId, currentTurnCount: hygiene.turnCount) {
-            let hasAlertReason = hygiene.reasons.contains(where: { $0.severity == "alert" })
-            let tint = hasAlertReason ? PulsePalette.coral : PulsePalette.warn
-            let headlineText = hygiene.headline.trimmingCharacters(in: .whitespacesAndNewlines)
-            let resolvedHeadline = headlineText.isEmpty ? "建议切换新会话" : headlineText
-            let summaryText = hygiene.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-            let inspectPath = hygiene.inspectPath?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let trashablePaths = trashableTempPaths(for: hygiene)
+            let hasColdCacheReason = hygiene.reasons.contains(where: { $0.code == "idle_cache_cold" })
+            let shouldShowRolloverStrip = hygiene.isRolloverRecommended || (store.coldCacheAlertEnabled && hasColdCacheReason)
+            if shouldShowRolloverStrip {
+                let isProactiveIdleHint = hasColdCacheReason && !hygiene.isRolloverRecommended
+                let indicatorTint: Color = isProactiveIdleHint ? PulsePalette.sky.opacity(0.85) : PulsePalette.warn
+                let containerFill: Color = isProactiveIdleHint ? Color.white.opacity(0.038) : PulsePalette.warn.opacity(0.06)
+                let containerStroke: Color = isProactiveIdleHint ? PulsePalette.hairline : PulsePalette.warn.opacity(0.18)
+                let primaryButtonForeground: Color = isProactiveIdleHint ? PulsePalette.primaryText : PulsePalette.warn
+                let primaryButtonFill: Color = isProactiveIdleHint ? Color.white.opacity(0.09) : PulsePalette.warn.opacity(0.13)
+                let primaryButtonStroke: Color = isProactiveIdleHint ? Color.white.opacity(0.14) : PulsePalette.warn.opacity(0.24)
+                let headlineText = hygiene.headline.trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolvedHeadline = headlineText.isEmpty
+                    ? (hasColdCacheReason ? "对话已闲置，开新窗更快" : "建议切换新会话")
+                    : headlineText
+                let summaryText = hygiene.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+                let inspectPath = hygiene.inspectPath?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trashablePaths = trashableTempPaths(for: hygiene)
+                let copyButtonTitle = hasColdCacheReason ? "复制摘要开新窗" : "复制接力摘要"
+                let copyToast = hasColdCacheReason
+                    ? "摘要已复制，可直接开新对话粘贴 ✓"
+                    : "接力摘要已复制（可直接贴入新会话）"
 
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(alignment: .center, spacing: 6) {
-                    Circle()
-                        .fill(tint)
-                        .frame(width: 6, height: 6)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .center, spacing: 6) {
+                        Circle()
+                            .fill(indicatorTint)
+                            .frame(width: 5.5, height: 5.5)
 
-                    Text(resolvedHeadline)
-                        .font(NotchTypography.sectionHeader)
-                        .foregroundStyle(PulsePalette.primaryText)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .layoutPriority(1)
-
-                    if !summaryText.isEmpty {
-                        Text(summaryText)
-                            .font(NotchTypography.rowSecondary)
-                            .foregroundStyle(PulsePalette.secondaryText)
+                        Text(resolvedHeadline)
+                            .font(NotchTypography.sectionHeader)
+                            .foregroundStyle(PulsePalette.primaryText)
                             .lineLimit(1)
                             .truncationMode(.tail)
-                    }
+                            .layoutPriority(1)
 
-                    Spacer(minLength: 0)
-                }
-                .help(sessionHygieneTooltip(hygiene))
-
-                HStack(alignment: .center, spacing: 6) {
-                    Button {
-                        let handoff = CrossAgentHandoffBuilder.buildCleanRolloverHandoff(
-                            wave: wave,
-                            workspace: owningWorkspace,
-                            hygiene: hygiene,
-                            sessions: store.sessions
-                        )
-                        store.copyToClipboard(handoff, toast: "接力摘要已复制（可直接贴入新会话）")
-                    } label: {
-                        HStack(alignment: .center, spacing: 3.5) {
-                            Image(systemName: "doc.on.doc")
-                                .font(.system(size: 8, weight: .bold))
-                            Text("复制接力摘要")
-                                .font(NotchTypography.microBadge)
+                        if !summaryText.isEmpty && summaryText != resolvedHeadline {
+                            Text(summaryText)
+                                .font(NotchTypography.rowSecondary)
+                                .foregroundStyle(PulsePalette.secondaryText)
                                 .lineLimit(1)
+                                .truncationMode(.tail)
                         }
-                        .foregroundStyle(tint)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(tint.opacity(hasAlertReason ? 0.16 : 0.13))
-                        )
-                        .contentShape(Capsule(style: .continuous))
-                        .fixedSize()
-                    }
-                    .buttonStyle(TactileActionButtonStyle())
-                    .focusable(false)
-                    .focusEffectDisabled()
-                    .help("仅复制接力摘要到剪贴板供新会话粘贴，不会关闭当前窗口")
 
-                    if let inspectPath, !inspectPath.isEmpty {
+                        Spacer(minLength: 0)
+                    }
+                    .help(sessionHygieneTooltip(hygiene))
+
+                    HStack(alignment: .center, spacing: 6) {
                         Button {
-                            store.revealSessionFootprintInFinder(path: inspectPath)
+                            let handoff = CrossAgentHandoffBuilder.buildCleanRolloverHandoff(
+                                wave: wave,
+                                workspace: owningWorkspace,
+                                hygiene: hygiene,
+                                sessions: store.sessions
+                            )
+                            store.copyToClipboard(handoff, toast: copyToast)
+                            if hasColdCacheReason {
+                                store.recordColdCacheHandoff(wave: wave, hygiene: hygiene)
+                            }
                         } label: {
-                            HStack(alignment: .center, spacing: 3) {
-                                Image(systemName: "folder")
-                                    .font(.system(size: 8, weight: .semibold))
-                                Text("打开目录")
-                                    .font(NotchTypography.microBadge)
+                            HStack(alignment: .center, spacing: 3.5) {
+                                Image(systemName: "doc.on.doc")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                Text(copyButtonTitle)
+                                    .font(NotchTypography.microBadgeMedium)
                                     .lineLimit(1)
                             }
-                            .foregroundStyle(PulsePalette.bodyText)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 3)
+                            .foregroundStyle(primaryButtonForeground)
+                            .padding(.horizontal, 7.5)
+                            .padding(.vertical, 3.5)
                             .background(
-                                Capsule(style: .continuous)
-                                    .fill(Color.white.opacity(0.07))
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(primaryButtonFill)
                             )
-                            .contentShape(Capsule(style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .stroke(primaryButtonStroke, lineWidth: 0.5)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                             .fixedSize()
                         }
                         .buttonStyle(TactileActionButtonStyle())
                         .focusable(false)
                         .focusEffectDisabled()
-                        .help("在 Finder 中查看当前会话磁盘占用目录")
-                    }
+                        .help("仅复制摘要到剪贴板供新会话粘贴，不会关闭当前窗口")
 
-                    if !trashablePaths.isEmpty {
-                        sessionTempTrashButton(for: hygiene, paths: trashablePaths, compact: false)
-                    }
-
-                    Spacer(minLength: 4)
-
-                    Button {
-                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
-                            store.snoozeSessionHygiene(
-                                sessionId: hygiene.sessionId,
-                                currentTurnCount: hygiene.turnCount
-                            )
+                        if let inspectPath, !inspectPath.isEmpty {
+                            Button {
+                                store.revealSessionFootprintInFinder(path: inspectPath)
+                            } label: {
+                                HStack(alignment: .center, spacing: 3) {
+                                    Image(systemName: "folder")
+                                        .font(.system(size: 8.5, weight: .semibold))
+                                    Text("打开目录")
+                                        .font(NotchTypography.microBadgeMedium)
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(PulsePalette.secondaryText)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3.5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(Color.white.opacity(0.055))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .stroke(Color.white.opacity(0.10), lineWidth: 0.5)
+                                )
+                                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .fixedSize()
+                            }
+                            .buttonStyle(TactileActionButtonStyle())
+                            .focusable(false)
+                            .focusEffectDisabled()
+                            .help("在 Finder 中查看当前会话磁盘占用目录")
                         }
-                    } label: {
-                        Text("稍后")
-                            .font(NotchTypography.microBadgeMedium)
-                            .foregroundStyle(PulsePalette.metaText)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 3)
-                            .contentShape(Capsule(style: .continuous))
-                            .fixedSize()
+
+                        if !trashablePaths.isEmpty {
+                            sessionTempTrashButton(for: hygiene, paths: trashablePaths, compact: false)
+                        }
+
+                        Spacer(minLength: 4)
+
+                        Button {
+                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                                store.snoozeSessionHygiene(
+                                    sessionId: hygiene.sessionId,
+                                    currentTurnCount: hygiene.turnCount
+                                )
+                            }
+                        } label: {
+                            Text("稍后")
+                                .font(NotchTypography.microBadgeMedium)
+                                .foregroundStyle(PulsePalette.metaText)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .fixedSize()
+                        }
+                        .buttonStyle(TactileActionButtonStyle())
+                        .focusable(false)
+                        .focusEffectDisabled()
+                        .help("延后 3 轮再提醒换窗")
                     }
-                    .buttonStyle(TactileActionButtonStyle())
-                    .focusable(false)
-                    .focusEffectDisabled()
-                    .help("延后 3 轮再提醒换窗")
                 }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(containerFill)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(containerStroke, lineWidth: 0.5)
+                )
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(tint.opacity(hasAlertReason ? 0.09 : 0.08))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(tint.opacity(hasAlertReason ? 0.20 : 0.17), lineWidth: 1)
-            )
         }
     }
 
@@ -1590,7 +1640,7 @@ struct WaveCard: View {
                         guard isCommandStall else { return nil }
                         if wave.isHeadlessOrchestrated {
                             return Self.shouldShowUnifiedLiveSteeringTriggers(for: wave)
-                                ? "可点上方「暂停下一步」拦停，或结束后发评论返工"
+                                ? "可点右上角「···」暂停下一步，或结束后发评论返工"
                                 : "命令疑似挂起，可点右侧「发评论返工」唤醒重跑"
                         }
                         return "先在终端按 Esc 中断，再粘纠偏"
@@ -1723,15 +1773,15 @@ struct WaveCard: View {
                 jumpToHostInlineButton
             }
 
+            sessionHygieneWatchInlineLabel
+
+            Spacer(minLength: 8)
+
             interactiveSteeringInlineTriggers
 
             settledMulticaReworkInlineTrigger
 
-            sessionHygieneWatchInlineLabel
-
             sessionHygieneInlineTrashButton
-
-            Spacer(minLength: 6)
 
             if shouldShowInlinePulseMonitor {
                 WaveInlinePulseMonitorView(
@@ -2076,7 +2126,10 @@ struct WaveCard: View {
     }
 
     static func sessionHygieneWatchInlineText(for hygiene: SessionHygieneReport) -> String? {
-        guard hygiene.isWatch else { return nil }
+        guard hygiene.isWatch,
+              !hygiene.reasons.contains(where: { $0.code == "idle_cache_cold" }) else {
+            return nil
+        }
         let summaryText = hygiene.summary.trimmingCharacters(in: .whitespacesAndNewlines)
         let headlineText = hygiene.headline.trimmingCharacters(in: .whitespacesAndNewlines)
         let displayText = !summaryText.isEmpty ? summaryText : headlineText
@@ -2159,30 +2212,13 @@ struct WaveCard: View {
         paths: [String],
         compact: Bool
     ) -> some View {
-        Button {
+        SessionTempTrashButton(
+            count: paths.count,
+            compact: compact,
+            helpText: sessionTempTrashTooltip(for: hygiene, count: paths.count)
+        ) {
             cleanTempFiles(for: hygiene, paths: paths)
-        } label: {
-            HStack(alignment: .center, spacing: compact ? 2.5 : 3) {
-                Image(systemName: "trash")
-                    .font(.system(size: compact ? 8 : 9, weight: .semibold))
-                Text("删临时文件(\(paths.count))")
-                    .font(NotchTypography.microBadgeMedium)
-                    .lineLimit(1)
-            }
-            .foregroundStyle(compact ? PulsePalette.secondaryText : PulsePalette.bodyText)
-            .padding(.horizontal, compact ? 5.5 : 6)
-            .padding(.vertical, compact ? 2 : 3)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(Color.white.opacity(compact ? 0.06 : 0.07))
-            )
-            .contentShape(Capsule(style: .continuous))
-            .fixedSize()
         }
-        .buttonStyle(TactileActionButtonStyle())
-        .focusable(false)
-        .focusEffectDisabled()
-        .help(sessionTempTrashTooltip(for: hygiene, count: paths.count))
     }
 
     private func triggerWaveDiagnosis() {
@@ -2892,100 +2928,33 @@ struct WaveCard: View {
         return conflicts
     }
 
-    /// 统一有头/无头运行中波次默认折叠态的极轻微胶囊触发器（嵌在状态行内，不额外增加默认卡片高度）。
+    /// 统一有头/无头运行中波次默认折叠态的右置极轻中性三点触发器（零彩色描边，展开后选择插话纠偏或暂停下一步）。
     @ViewBuilder
     private var interactiveSteeringInlineTriggers: some View {
         if Self.shouldShowUnifiedLiveSteeringTriggers(for: wave) {
             let workspaceCwd = steeringWorkspaceCwd
             let isBusy = !workspaceCwd.isEmpty && store.isSteeringBusy(cwd: workspaceCwd, sessionId: steeringSessionId)
+            let isActive = isSteeringMenuExpanded || isEditingSoftSteering || isConfirmingHardBrake
 
-            HStack(spacing: 4) {
-                if wave.canSoftInjectSteering {
-                    Button {
-                        withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.9)) {
-                            isEditingSoftSteering.toggle()
-                            if isEditingSoftSteering {
-                                isConfirmingHardBrake = false
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "arrow.turn.down.right")
-                                .font(.system(size: 8, weight: .semibold))
-                            Text("插话纠偏")
-                                .font(NotchTypography.microBadge)
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(isEditingSoftSteering ? PulsePalette.amber : PulsePalette.sky)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill((isEditingSoftSteering ? PulsePalette.amber : PulsePalette.sky).opacity(0.12))
-                        )
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .stroke((isEditingSoftSteering ? PulsePalette.amber : PulsePalette.sky).opacity(0.26), lineWidth: 1)
-                        )
-                        .contentShape(Capsule(style: .continuous))
-                        .fixedSize()
+            SubtleHeaderIconButton(
+                systemName: "ellipsis",
+                isActive: isActive,
+                isBusy: isBusy,
+                helpText: "干预运行中的任务（插话纠偏或暂停下一步）",
+                accessibilityLabel: "任务干预操作"
+            ) {
+                withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.9)) {
+                    if isActive {
+                        isSteeringMenuExpanded = false
+                        isEditingSoftSteering = false
+                        isConfirmingHardBrake = false
+                    } else {
+                        isSteeringMenuExpanded = true
                     }
-                    .buttonStyle(TactileActionButtonStyle())
-                    .focusable(false)
-                    .focusEffectDisabled()
-                    .disabled(workspaceCwd.isEmpty || isBusy)
-                    .opacity((workspaceCwd.isEmpty || isBusy) ? 0.5 : 1.0)
-                    .help(steeringCapabilityNote ?? "输入新要求并排队，AI 下一次调用工具时自动插入（不打断当前步骤）")
-                }
-
-                if wave.canHardBrakeSteering {
-                    let hardBrakeHelp = (!wave.canSoftInjectSteering ? steeringCapabilityNote : nil)
-                        ?? "不强杀进程；AI 下一次调用工具时立即拦停并要求汇报现状"
-
-                    Button {
-                        withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.9)) {
-                            isConfirmingHardBrake.toggle()
-                            if isConfirmingHardBrake {
-                                isEditingSoftSteering = false
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 3) {
-                            if isBusy && !isEditingSoftSteering {
-                                ProgressView()
-                                    .controlSize(.mini)
-                                    .scaleEffect(0.6)
-                                    .frame(width: 8, height: 8)
-                            } else {
-                                Image(systemName: "hand.raised.fill")
-                                    .font(.system(size: 8, weight: .semibold))
-                            }
-                            Text("暂停下一步")
-                                .font(NotchTypography.microBadge)
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(PulsePalette.coral)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(PulsePalette.coral.opacity(isConfirmingHardBrake ? 0.16 : 0.08))
-                        )
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .stroke(PulsePalette.coral.opacity(0.32), lineWidth: 1)
-                        )
-                        .contentShape(Capsule(style: .continuous))
-                        .fixedSize()
-                    }
-                    .buttonStyle(TactileActionButtonStyle())
-                    .focusable(false)
-                    .focusEffectDisabled()
-                    .disabled(workspaceCwd.isEmpty || isBusy)
-                    .opacity((workspaceCwd.isEmpty || isBusy) ? 0.5 : 1.0)
-                    .help(hardBrakeHelp)
                 }
             }
+            .disabled(workspaceCwd.isEmpty || isBusy)
+            .opacity((workspaceCwd.isEmpty || isBusy) ? 0.5 : 1.0)
         }
     }
 
@@ -3086,10 +3055,12 @@ struct WaveCard: View {
                         )
                         softSteeringText = ""
                         isEditingSoftSteering = false
+                        isSteeringMenuExpanded = false
                     }
                     .onExitCommand {
                         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
                             isEditingSoftSteering = false
+                            isSteeringMenuExpanded = false
                             softSteeringText = ""
                         }
                     }
@@ -3115,6 +3086,7 @@ struct WaveCard: View {
                     )
                     softSteeringText = ""
                     isEditingSoftSteering = false
+                    isSteeringMenuExpanded = false
                 } label: {
                     Text("排队发送")
                         .font(.system(size: 9, weight: .semibold))
@@ -3136,6 +3108,7 @@ struct WaveCard: View {
                 Button {
                     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
                         isEditingSoftSteering = false
+                        isSteeringMenuExpanded = false
                         softSteeringText = ""
                     }
                 } label: {
@@ -3188,6 +3161,7 @@ struct WaveCard: View {
                 Button {
                     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
                         isConfirmingHardBrake = false
+                        isSteeringMenuExpanded = false
                     }
                 } label: {
                     Text("取消")
@@ -3210,6 +3184,7 @@ struct WaveCard: View {
                         message: "请立即停止当前方向的改动，切勿提交或推送，先汇报现状"
                     )
                     isConfirmingHardBrake = false
+                    isSteeringMenuExpanded = false
                 } label: {
                     Text("确认拦停下一步")
                         .font(NotchTypography.microBadge)
@@ -3255,50 +3230,20 @@ struct WaveCard: View {
             let resolvedCwd = workspaceCwd.isEmpty ? nil : workspaceCwd
             let busyKey = resolvedCwd ?? trimmedIssueId
             let isBusy = store.headlessControlBusyCwds.contains(busyKey)
-            let tint = isEditingFollowUpComment ? PulsePalette.amber : PulsePalette.sky
 
-            Button {
+            SettledMulticaReworkInlineButton(
+                isActive: isEditingFollowUpComment,
+                isBusy: isBusy
+            ) {
                 withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.9)) {
                     isEditingFollowUpComment.toggle()
                 }
                 if isEditingFollowUpComment {
                     focusedInlineField = .followUpComment
                 }
-            } label: {
-                HStack(spacing: 3) {
-                    if isBusy {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .scaleEffect(0.6)
-                            .frame(width: 8, height: 8)
-                    } else {
-                        Image(systemName: "arrow.uturn.forward")
-                            .font(.system(size: 8, weight: .semibold))
-                    }
-                    Text("发评论返工")
-                        .font(NotchTypography.microBadge)
-                        .lineLimit(1)
-                }
-                .foregroundStyle(tint)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(tint.opacity(0.12))
-                )
-                .overlay(
-                    Capsule(style: .continuous)
-                        .stroke(tint.opacity(0.26), lineWidth: 1)
-                )
-                .contentShape(Capsule(style: .continuous))
-                .fixedSize()
             }
-            .buttonStyle(TactileActionButtonStyle())
-            .focusable(false)
-            .focusEffectDisabled()
             .disabled(isBusy)
             .opacity(isBusy ? 0.5 : 1.0)
-            .help("展开评论框，发送后将公开发表到 Multica Issue 并唤醒 AI 重跑")
         }
     }
 
@@ -3360,6 +3305,71 @@ struct WaveCard: View {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .stroke((isConfirmingHardBrake ? PulsePalette.coral : PulsePalette.sky).opacity(0.22), lineWidth: 1)
                 )
+            } else if isSteeringMenuExpanded && Self.shouldShowUnifiedLiveSteeringTriggers(for: wave) {
+                HStack(spacing: 6) {
+                    Text("任务干预")
+                        .font(NotchTypography.rowSecondary)
+                        .foregroundStyle(PulsePalette.tertiaryText)
+                        .fixedSize()
+
+                    if wave.canSoftInjectSteering {
+                        SteeringMenuActionButton(
+                            systemName: "arrow.turn.down.right",
+                            title: "插话纠偏",
+                            hoverForeground: PulsePalette.primaryText,
+                            hoverFill: Color.white.opacity(0.11),
+                            hoverBorder: Color.white.opacity(0.16),
+                            helpText: steeringCapabilityNote ?? "输入新要求并排队，AI 下一次调用工具时自动插入（不打断当前步骤）"
+                        ) {
+                            withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.9)) {
+                                isEditingSoftSteering = true
+                                isConfirmingHardBrake = false
+                            }
+                        }
+                        .disabled(workspaceCwd.isEmpty || isBusy)
+                        .opacity((workspaceCwd.isEmpty || isBusy) ? 0.5 : 1.0)
+                    }
+
+                    if wave.canHardBrakeSteering {
+                        let hardBrakeHelp = (!wave.canSoftInjectSteering ? steeringCapabilityNote : nil)
+                            ?? "不强杀进程；AI 下一次调用工具时立即拦停并要求汇报现状"
+                        SteeringMenuActionButton(
+                            systemName: "hand.raised",
+                            title: "暂停下一步",
+                            hoverForeground: PulsePalette.coral,
+                            hoverFill: PulsePalette.coral.opacity(0.12),
+                            hoverBorder: PulsePalette.coral.opacity(0.24),
+                            helpText: hardBrakeHelp
+                        ) {
+                            withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.9)) {
+                                isConfirmingHardBrake = true
+                                isEditingSoftSteering = false
+                            }
+                        }
+                        .disabled(workspaceCwd.isEmpty || isBusy)
+                        .opacity((workspaceCwd.isEmpty || isBusy) ? 0.5 : 1.0)
+                    }
+
+                    Spacer(minLength: 0)
+
+                    SteeringMenuDismissButton {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
+                            isSteeringMenuExpanded = false
+                        }
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.white.opacity(0.035))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(PulsePalette.hairline, lineWidth: 0.5)
+                )
+                .transition(.opacity)
             }
         }
     }
@@ -3585,7 +3595,7 @@ private struct TactileActionButtonStyle: ButtonStyle {
     }
 }
 
-/// 状态行末尾无边框极轻 `↗` 按钮：平时仅显 `· ↗`，悬停平滑亮白显 `回窗口 ↗`。
+/// 状态行固定尺寸无位移 `↗` 跳转按钮：平时透明无框，悬停平滑显出柔和圆角底纹（零宽度跳动）。
 private struct JumpToHostInlineButton: View {
     var helpText: String = "点击切换到对应的 Agent 宿主窗口面板"
     let action: () -> Void
@@ -3595,38 +3605,28 @@ private struct JumpToHostInlineButton: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 3) {
-                Text("·")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(
-                        isHovered ? Color.white.opacity(0.65) : Color.white.opacity(0.42)
-                    )
-
-                if isHovered {
-                    Text("回窗口")
-                        .font(NotchTypography.rowSecondaryStrong)
-                        .foregroundStyle(Color.white.opacity(0.86))
-                        .lineLimit(1)
-                        .fixedSize()
-                        .transition(.opacity)
-                }
-
-                Image(systemName: "arrow.up.right")
-                    .font(.system(size: 10, weight: isHovered ? .semibold : .medium))
-                    .foregroundStyle(
-                        isHovered ? Color.white.opacity(0.86) : Color.white.opacity(0.42)
-                    )
-            }
-            .padding(.vertical, 2)
-            .padding(.horizontal, 2)
-            .contentShape(Rectangle())
+            Image(systemName: "arrow.up.right")
+                .font(.system(size: 10, weight: isHovered ? .semibold : .medium))
+                .foregroundStyle(
+                    isHovered ? Color.white.opacity(0.90) : Color.white.opacity(0.46)
+                )
+                .frame(width: 22, height: 20)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.white.opacity(isHovered ? 0.10 : 0.0))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(Color.white.opacity(isHovered ? 0.14 : 0.0), lineWidth: 0.5)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
         .buttonStyle(TactileActionButtonStyle())
         .focusable(false)
         .focusEffectDisabled()
         .fixedSize()
         .onHover { hovering in
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
                 isHovered = hovering
             }
             if hovering {
@@ -3639,6 +3639,246 @@ private struct JumpToHostInlineButton: View {
             if isHovered {
                 isHovered = false
                 NSCursor.arrow.set()
+            }
+        }
+        .help(helpText)
+        .accessibilityLabel(helpText)
+    }
+}
+
+/// 状态行右侧克制中性图标按钮（与顶栏 `HeaderCollapseIconButton` 质感对齐，固定 `22 × 20pt`）。
+private struct SubtleHeaderIconButton: View {
+    let systemName: String
+    var isActive: Bool = false
+    var isBusy: Bool = false
+    let helpText: String
+    let accessibilityLabel: String
+    let action: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+
+    var body: some View {
+        let highlighted = isActive || isHovered
+        Button(action: action) {
+            Group {
+                if isBusy {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.6)
+                } else {
+                    Image(systemName: systemName)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(highlighted ? PulsePalette.primaryText : PulsePalette.secondaryText)
+                }
+            }
+            .frame(width: 22, height: 20)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.white.opacity(highlighted ? 0.11 : 0.05))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(Color.white.opacity(highlighted ? 0.16 : 0.10), lineWidth: 0.5)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(TactileActionButtonStyle())
+        .focusable(false)
+        .focusEffectDisabled()
+        .fixedSize()
+        .onHover { hovering in
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
+                isHovered = hovering
+            }
+        }
+        .help(helpText)
+        .accessibilityLabel(accessibilityLabel)
+    }
+}
+
+/// 展开后的横向任务干预条内操作按钮：默认中性灰阶，悬停显露目标强调色。
+private struct SteeringMenuActionButton: View {
+    let systemName: String
+    let title: String
+    let hoverForeground: Color
+    let hoverFill: Color
+    let hoverBorder: Color
+    let helpText: String
+    let action: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 3.5) {
+                Image(systemName: systemName)
+                    .font(.system(size: 8.5, weight: .semibold))
+                Text(title)
+                    .font(NotchTypography.microBadgeMedium)
+                    .lineLimit(1)
+            }
+            .foregroundStyle(isHovered ? hoverForeground : PulsePalette.secondaryText)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isHovered ? hoverFill : Color.white.opacity(0.055))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(isHovered ? hoverBorder : Color.white.opacity(0.10), lineWidth: 0.5)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .fixedSize()
+        }
+        .buttonStyle(TactileActionButtonStyle())
+        .focusable(false)
+        .focusEffectDisabled()
+        .onHover { hovering in
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
+                isHovered = hovering
+            }
+        }
+        .help(helpText)
+    }
+}
+
+private struct SteeringMenuDismissButton: View {
+    let action: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "xmark")
+                .font(.system(size: 8.5, weight: .semibold))
+                .foregroundStyle(isHovered ? PulsePalette.secondaryText : PulsePalette.tertiaryText)
+                .frame(width: 20, height: 20)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(Color.white.opacity(isHovered ? 0.08 : 0.0))
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+        }
+        .buttonStyle(TactileActionButtonStyle())
+        .focusable(false)
+        .focusEffectDisabled()
+        .onHover { hovering in
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
+                isHovered = hovering
+            }
+        }
+        .help("收起")
+        .accessibilityLabel("收起任务干预")
+    }
+}
+
+/// 已结束无头 Multica 波次的中性圆角幽灵按钮：仅评论框展开时微带柔和琥珀激活态。
+private struct SettledMulticaReworkInlineButton: View {
+    let isActive: Bool
+    let isBusy: Bool
+    let action: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 3) {
+                if isBusy {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.6)
+                        .frame(width: 8, height: 8)
+                } else {
+                    Image(systemName: "arrow.uturn.forward")
+                        .font(.system(size: 8, weight: .semibold))
+                }
+                Text("发评论返工")
+                    .font(NotchTypography.microBadge)
+                    .lineLimit(1)
+            }
+            .foregroundStyle(
+                isActive
+                    ? PulsePalette.amber.opacity(0.92)
+                    : (isHovered ? PulsePalette.primaryText : PulsePalette.secondaryText)
+            )
+            .padding(.horizontal, 6)
+            .frame(height: 20)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.white.opacity(isActive ? 0.11 : (isHovered ? 0.095 : 0.055)))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(
+                        isActive
+                            ? PulsePalette.amber.opacity(0.24)
+                            : Color.white.opacity(isHovered ? 0.16 : 0.11),
+                        lineWidth: 0.5
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .fixedSize()
+        }
+        .buttonStyle(TactileActionButtonStyle())
+        .focusable(false)
+        .focusEffectDisabled()
+        .onHover { hovering in
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
+                isHovered = hovering
+            }
+        }
+        .help("展开评论框，发送后将公开发表到 Multica Issue 并唤醒 AI 重跑")
+    }
+}
+
+/// 会话临时文件清理按钮：统一中性圆角幽灵样式与柔和悬停态。
+private struct SessionTempTrashButton: View {
+    let count: Int
+    let compact: Bool
+    let helpText: String
+    let action: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(alignment: .center, spacing: compact ? 2.5 : 3) {
+                Image(systemName: "trash")
+                    .font(.system(size: compact ? 8 : 9, weight: .semibold))
+                Text("删临时文件(\(count))")
+                    .font(NotchTypography.microBadgeMedium)
+                    .lineLimit(1)
+            }
+            .foregroundStyle(
+                isHovered
+                    ? PulsePalette.primaryText
+                    : (compact ? PulsePalette.secondaryText : PulsePalette.bodyText)
+            )
+            .padding(.horizontal, compact ? 5.5 : 6)
+            .padding(.vertical, compact ? 2.5 : 3)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.white.opacity(isHovered ? (compact ? 0.10 : 0.11) : (compact ? 0.055 : 0.07)))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(Color.white.opacity(isHovered ? 0.16 : 0.10), lineWidth: 0.5)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .fixedSize()
+        }
+        .buttonStyle(TactileActionButtonStyle())
+        .focusable(false)
+        .focusEffectDisabled()
+        .onHover { hovering in
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
+                isHovered = hovering
             }
         }
         .help(helpText)

@@ -5780,6 +5780,10 @@ export class SqliteAssetWorkbenchAdapter implements AssetWorkbenchPort {
     handledFingerprints: ReadonlySet<string>,
     handledAssetIds: ReadonlySet<string>,
   ): AssetCandidate | undefined {
+    if (cluster.kind === 'cold_cache_handoff') {
+      return undefined;
+    }
+
     const shortHash = createHash('sha256')
       .update(`${cluster.fingerprint}\0${cluster.projectKey ?? ''}`)
       .digest('hex')
@@ -5806,6 +5810,7 @@ export class SqliteAssetWorkbenchAdapter implements AssetWorkbenchPort {
       wave_rollback: '波次回退',
       manual_interrupt: '人工打断',
       copy_steering: '纠偏指令',
+      cold_cache_handoff: '冷对话开新窗',
     };
     const titlePrefixMap: Readonly<Record<LiveCorrectionCluster['kind'], string>> = {
       approval_deny: '高频人工拦截',
@@ -5813,6 +5818,7 @@ export class SqliteAssetWorkbenchAdapter implements AssetWorkbenchPort {
       wave_rollback: '高频波次纠偏',
       manual_interrupt: '高频人工打断',
       copy_steering: '高频纠偏指令',
+      cold_cache_handoff: '高频冷对话切新窗',
     };
     const kindLabel = kindLabelMap[cluster.kind];
     const cleanBaseTitle = clipText(cleanRuleTitle(cluster.title), 48) || kindLabel;

@@ -48,7 +48,13 @@ final class PulseStoreInteractionTests: XCTestCase {
         )
     }
 
-    private func makeWorkspace(id: String, name: String, cwd: String, isBusy: Bool = true) throws -> WorkspaceSummary {
+    private func makeWorkspace(
+        id: String,
+        name: String,
+        cwd: String,
+        isBusy: Bool = true,
+        lastActivityAt: Double = 1_759_260_120_000
+    ) throws -> WorkspaceSummary {
         let json = """
         {
           "id": "\(id)",
@@ -60,7 +66,7 @@ final class PulseStoreInteractionTests: XCTestCase {
           "activeWorkerCount": \(isBusy ? 1 : 0),
           "totalSessionCount": 1,
           "health": "healthy",
-          "lastActivityAt": 1759260120000,
+          "lastActivityAt": \(String(format: "%.0f", lastActivityAt)),
           "headline": "\(isBusy ? "running" : "done")"
         }
         """
@@ -4492,5 +4498,536 @@ final class PulseStoreInteractionTests: XCTestCase {
                 "\(agent) 对高危命令绝不可展示「始终允许/放行前缀」按钮"
             )
         }
+    }
+
+    @MainActor
+    func testEfficiencyGuardrailsDefaultsMergeWriteConfigIncrementalIpcAndColdCacheHandoff() throws {
+        // 1. 验证 runtimeGuardrailConfig 增量编码：仅传入非 nil 参数才序列化
+        let partialData = try JSONEncoder().encode(
+            IpcClientMessage.runtimeGuardrailConfig(
+                preventRepeatLargeReadEnabled: false,
+                coldCacheAlertEnabled: true
+            )
+        )
+        let partialJson = try decodeJsonObject(try XCTUnwrap(String(data: partialData, encoding: .utf8)))
+        XCTAssertEqual(partialJson["type"] as? String, "runtime_guardrail_config")
+        XCTAssertNil(partialJson["enabled"])
+        XCTAssertNil(partialJson["dangerousCommandGuardEnabled"])
+        XCTAssertNil(partialJson["headlessGitGuardEnabled"])
+        XCTAssertEqual(partialJson["preventRepeatLargeReadEnabled"] as? Bool, false)
+        XCTAssertNil(partialJson["preventRunawayCommandEnabled"])
+        XCTAssertEqual(partialJson["coldCacheAlertEnabled"] as? Bool, true)
+
+        // 2. 验证 3 个新护栏开关默认开启、UserDefaults 持久化、guard-config.json 安全合并写盘与重置
+        let defaults = makeIsolatedDefaults()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vigil-efficiency-guard-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let guardConfigURL = tempDir.appendingPathComponent(".agentpulse/guard-config.json", isDirectory: false)
+        try FileManager.default.createDirectory(
+            at: guardConfigURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        // 预先写入已有字段与自定义键，确保后续任意单个开关写盘不会覆盖掉其他键
+        let seedDict: [String: Any] = [
+            "dangerousCommandGuardEnabled": true,
+            "customExternalFlag": "keep-me",
+        ]
+        let seedData = try JSONSerialization.data(withJSONObject: seedDict)
+        try seedData.write(to: guardConfigURL, options: .atomic)
+
+        let client = PulseSocketClient(socketPath: "/tmp/agent-pulse-eff-guard-\(UUID().uuidString).sock")
+        let recorder = SentRawJsonRecorder()
+        client.onSendRawJsonForTesting = { line in
+            recorder.append(line)
+        }
+        let store = PulseStore(
+            socketPath: client.socketPath,
+            client: client,
+            userDefaults: defaults,
+            guardConfigURL: guardConfigURL
+        )
+        defer { store.setConnectedRunningForTesting(false) }
+
+        XCTAssertTrue(store.preventRepeatLargeReadEnabled)
+        XCTAssertTrue(store.preventRunawayCommandEnabled)
+        XCTAssertTrue(store.coldCacheAlertEnabled)
+
+        store.setDangerousCommandGuardEnabled(true)
+        store.setPreventRepeatLargeReadEnabled(false)
+        store.setPreventRunawayCommandEnabled(false)
+        store.setColdCacheAlertEnabled(false)
+
+        XCTAssertFalse(store.preventRepeatLargeReadEnabled)
+        XCTAssertFalse(store.preventRunawayCommandEnabled)
+        XCTAssertFalse(store.coldCacheAlertEnabled)
+        XCTAssertEqual(defaults.object(forKey: VigilPreferenceKeys.preventRepeatLargeReadEnabled) as? Bool, false)
+        XCTAssertEqual(defaults.object(forKey: VigilPreferenceKeys.preventRunawayCommandEnabled) as? Bool, false)
+        XCTAssertEqual(defaults.object(forKey: VigilPreferenceKeys.coldCacheAlertEnabled) as? Bool, false)
+
+        let mergedData = try Data(contentsOf: guardConfigURL)
+        let mergedJson = try decodeJsonObject(try XCTUnwrap(String(data: mergedData, encoding: .utf8)))
+        XCTAssertEqual(mergedJson["customExternalFlag"] as? String, "keep-me")
+        XCTAssertEqual(mergedJson["dangerousCommandGuardEnabled"] as? Bool, true)
+        XCTAssertEqual(mergedJson["preventRepeatLargeReadEnabled"] as? Bool, false)
+        XCTAssertEqual(mergedJson["preventRunawayCommandEnabled"] as? Bool, false)
+        XCTAssertEqual(mergedJson["coldCacheAlertEnabled"] as? Bool, false)
+
+        // 重载 Store 应恢复关闭状态
+        let reloaded = PulseStore(
+            socketPath: client.socketPath,
+            client: PulseSocketClient(socketPath: client.socketPath),
+            userDefaults: defaults,
+            guardConfigURL: guardConfigURL
+        )
+        XCTAssertFalse(reloaded.preventRepeatLargeReadEnabled)
+        XCTAssertFalse(reloaded.preventRunawayCommandEnabled)
+        XCTAssertFalse(reloaded.coldCacheAlertEnabled)
+
+        // 建连后同步全部护栏开关至 daemon
+        store.setConnectedRunningForTesting(true)
+        store.handleConnectionStatusChanged(true)
+        let connectLine = try XCTUnwrap(
+            recorder.snapshot().last { line in
+                (try? decodeJsonObject(line)["type"] as? String) == "runtime_guardrail_config"
+            }
+        )
+        let connectPayload = try decodeJsonObject(connectLine)
+        XCTAssertEqual(connectPayload["preventRepeatLargeReadEnabled"] as? Bool, false)
+        XCTAssertEqual(connectPayload["preventRunawayCommandEnabled"] as? Bool, false)
+        XCTAssertEqual(connectPayload["coldCacheAlertEnabled"] as? Bool, false)
+
+        // 3. 验证冷对话一键开新窗打点上报 record_live_correction
+        let coldHygiene = SessionHygieneReport(
+            sessionId: "sess-cold-handoff",
+            level: "watch",
+            headline: "长对话闲置变冷",
+            summary: "已闲置 16 分钟",
+            reasons: [
+                SessionHygieneReason(
+                    code: "idle_cache_cold",
+                    severity: "warn",
+                    label: "长对话变冷",
+                    detail: "185K 上下文闲置 16 分钟"
+                ),
+            ],
+            turnCount: 8,
+            latestContextTokens: 185_000,
+            idleMinutes: 16
+        )
+        let coldWave = WorkWave(
+            id: "wave-cold-1",
+            mode: .singleTurn,
+            title: "梳理设置页状态流",
+            summary: "已完成",
+            decisionNote: nil,
+            userPrompt: "梳理设置页",
+            agentTypes: ["pi"],
+            orchestratorAgentType: nil,
+            startedAt: 1_759_260_000_000,
+            endedAt: 1_759_260_100_000,
+            isRunning: false,
+            runningWorkerCount: 0,
+            totalWorkerCount: 1,
+            health: .healthy,
+            evidenceLevel: .verifiedPass,
+            actionCount: 4,
+            mutationCount: 1,
+            verifyPassCount: 1,
+            verifyFailCount: 0,
+            touchedFiles: [],
+            inspectedFiles: [],
+            primarySessionId: "sess-cold-handoff",
+            primaryTurnId: nil,
+            turnNumber: 8,
+            dominantPhase: .verifying,
+            microSteps: [],
+            cacheHit: nil,
+            workers: [],
+            steeringGuidance: nil,
+            timeline: nil,
+            codeChanges: nil,
+            subagents: nil,
+            currentStepStartedAt: nil,
+            currentStepLabel: nil,
+            activeAlertBanner: nil,
+            liveProgressNote: nil,
+            planSteps: nil,
+            deliveryReceipt: nil,
+            activeGuardrail: nil,
+            fileConflicts: nil,
+            handoffSummary: nil,
+            policyViolations: nil,
+            historicalTrap: nil,
+            stopAttribution: nil,
+            multicaIssue: nil,
+            hasAiNarrative: false,
+            liveTelemetry: nil,
+            sessionHygiene: coldHygiene
+        )
+
+        // 含 idle_cache_cold 的 watch 态不会在标题栏重复展示内联文案
+        XCTAssertNil(WaveCard.sessionHygieneWatchInlineText(for: coldHygiene))
+
+        // 离屏渲染含 idle_cache_cold 的 WaveCard
+        let cardView = WaveCard(store: store, wave: coldWave, isFocusCard: true)
+            .frame(width: 460)
+            .background(Color.black)
+            .environment(\.colorScheme, .dark)
+        let renderer = ImageRenderer(content: cardView)
+        renderer.scale = 2.0
+        XCTAssertNotNil(renderer.cgImage)
+
+        store.recordColdCacheHandoff(wave: coldWave, hygiene: coldHygiene)
+        let correctionLine = try XCTUnwrap(
+            recorder.snapshot().last { line in
+                (try? decodeJsonObject(line)["type"] as? String) == "record_live_correction"
+            }
+        )
+        let correctionObj = try decodeJsonObject(correctionLine)
+        XCTAssertEqual(correctionObj["kind"] as? String, "cold_cache_handoff")
+        XCTAssertEqual(correctionObj["title"] as? String, "冷对话一键开新窗")
+        XCTAssertEqual(correctionObj["detail"] as? String, "185000|16")
+        XCTAssertEqual(correctionObj["agent"] as? String, "pi")
+        XCTAssertEqual(correctionObj["sessionId"] as? String, "sess-cold-handoff")
+
+        // 4. resetPreferencesToDefaults 恢复 3 个新护栏开关为 true
+        store.resetPreferencesToDefaults()
+        XCTAssertTrue(store.preventRepeatLargeReadEnabled)
+        XCTAssertTrue(store.preventRunawayCommandEnabled)
+        XCTAssertTrue(store.coldCacheAlertEnabled)
+        XCTAssertEqual(defaults.object(forKey: VigilPreferenceKeys.preventRepeatLargeReadEnabled) as? Bool, true)
+        XCTAssertEqual(defaults.object(forKey: VigilPreferenceKeys.preventRunawayCommandEnabled) as? Bool, true)
+        XCTAssertEqual(defaults.object(forKey: VigilPreferenceKeys.coldCacheAlertEnabled) as? Bool, true)
+    }
+
+    func testMulticaChildTaskWorkdirApprovalMatchesRootWorkspaceAndAutoFocusesOnExpand() throws {
+        let store = makeStore()
+
+        let agentBuildWs = try makeWorkspace(
+            id: "ws-agentbuild",
+            name: "agentBuild",
+            cwd: "/Users/dev/work/agentBuild"
+        )
+
+        let multicaRootJson = """
+        {
+          "id": "multica:issue-1847",
+          "projectName": "TRA-1847",
+          "cwd": "/Users/dev/multica_workspaces/ws-uuid-1/1847aaaa/workdir",
+          "agentTypes": ["antigravity"],
+          "primarySessionId": "sess-1847-root",
+          "isBusy": true,
+          "activeWorkerCount": 1,
+          "totalSessionCount": 2,
+          "health": "healthy",
+          "lastActivityAt": 1759260200000,
+          "headline": "running",
+          "ownership": "mine",
+          "multicaRequirement": {
+            "workspaceId": "ws-uuid-1",
+            "taskShortId": "1847aaaa",
+            "issueId": "1847aaaa-0000-0000-0000-000000000001",
+            "identifier": "TRA-1847",
+            "rootIssueId": "1847aaaa-0000-0000-0000-000000000001",
+            "rootIdentifier": "TRA-1847",
+            "title": "主需求",
+            "issueTree": [
+              { "id": "1847aaaa-0000-0000-0000-000000000001", "identifier": "TRA-1847", "title": "主需求", "depth": 0 },
+              { "id": "1851bbbb-0000-0000-0000-000000000002", "identifier": "TRA-1851", "title": "子任务", "depth": 1 }
+            ]
+          },
+          "waves": [
+            {
+              "id": "wave-1851",
+              "primarySessionId": "sess-wave-1851",
+              "agentTypes": ["antigravity"],
+              "isRunning": true,
+              "startedAt": 1759260150000,
+              "actionCount": 3,
+              "touchedFiles": [],
+              "workers": [
+                { "sessionId": "sess-worker-1851", "agentType": "pi", "role": "worker", "roleTitle": "子任务执行" }
+              ],
+              "multicaIssue": {
+                "workspaceId": "ws-uuid-1",
+                "taskShortId": "1851bbbb",
+                "issueId": "1851bbbb-0000-0000-0000-000000000002",
+                "identifier": "TRA-1851",
+                "title": "子任务"
+              }
+            }
+          ]
+        }
+        """
+        let tra1847Ws = try JSONDecoder().decode(WorkspaceSummary.self, from: Data(multicaRootJson.utf8))
+
+        store.applySnapshot(sessions: [], workspaces: [agentBuildWs, tra1847Ws])
+        store.selectWorkspace("ws-agentbuild")
+        XCTAssertEqual(store.selectedWorkspaceId, "ws-agentbuild")
+        XCTAssertFalse(store.isExpanded)
+
+        // 1. 通过 worker sessionId 把子任务 TRA-1851 的 workdir 审批精准归属到 TRA-1847
+        let childWorkerApproval = InteractionRequest(
+            requestId: "req-1851-worker",
+            kind: .permission,
+            agentType: "pi",
+            sessionId: "sess-worker-1851",
+            cwd: "/Users/dev/multica_workspaces/ws-uuid-1/1851bbbb/workdir",
+            projectName: "workdir",
+            toolName: "bash",
+            command: "git commit -m 'subtask fix'"
+        )
+        XCTAssertTrue(PulseStore.interaction(childWorkerApproval, belongsTo: tra1847Ws))
+        XCTAssertFalse(PulseStore.interaction(childWorkerApproval, belongsTo: agentBuildWs))
+        XCTAssertEqual(store.owningWorkspace(for: childWorkerApproval)?.id, tra1847Ws.id)
+
+        // 2. 即使 sessionId 不在 wave 中，按 multica_workspaces/<ws>/<task> 路径也能归属到 TRA-1847
+        let cwdMatchedApproval = InteractionRequest(
+            requestId: "req-1851-cwd",
+            kind: .permission,
+            agentType: "pi",
+            sessionId: "unknown",
+            cwd: "/Users/dev/multica_workspaces/ws-uuid-1/1851bbbb/workdir",
+            projectName: "workdir",
+            toolName: "bash",
+            command: "git push"
+        )
+        XCTAssertTrue(PulseStore.interaction(cwdMatchedApproval, belongsTo: tra1847Ws))
+        XCTAssertFalse(PulseStore.interaction(cwdMatchedApproval, belongsTo: agentBuildWs))
+
+        // 3. 过滤 workdir 裸名噪声，不误匹配同名工作区；但 issueTree 中的 TRA-1851 编号可命中 TRA-1847
+        let identifierApproval = InteractionRequest(
+            requestId: "req-1851-id",
+            kind: .permission,
+            agentType: "pi",
+            sessionId: "",
+            cwd: "/tmp/other",
+            projectName: "TRA-1851",
+            toolName: "bash",
+            command: "npm test"
+        )
+        XCTAssertTrue(PulseStore.interaction(identifierApproval, belongsTo: tra1847Ws))
+
+        // 4. 新审批到达并自动展开灵动岛时，自动将 selectedWorkspaceId 切到所属工作区 TRA-1847
+        store.enqueueInteraction(childWorkerApproval)
+        XCTAssertTrue(store.isExpanded)
+        XCTAssertEqual(store.selectedWorkspaceId, tra1847Ws.id, "灵动岛自动展开时应自动切到审批所属的 TRA-1847 工作区")
+    }
+
+    func testStableWorkspaceOrderLocksTabsAcrossReorderAppendRemovalAndTabCycle() throws {
+        let store = makeStore()
+
+        // 1. 初始快照 [A(busy), B(busy), C(idle)] 锁定初序 [A, B, C]
+        let wsA1 = try makeWorkspace(id: "ws-a", name: "projectA", cwd: "/Users/dev/projectA", isBusy: true, lastActivityAt: 3000)
+        let wsB1 = try makeWorkspace(id: "ws-b", name: "projectB", cwd: "/Users/dev/projectB", isBusy: true, lastActivityAt: 2000)
+        let wsC1 = try makeWorkspace(id: "ws-c", name: "projectC", cwd: "/Users/dev/projectC", isBusy: false, lastActivityAt: 1000)
+        store.applySnapshot(sessions: [], workspaces: [wsA1, wsB1, wsC1])
+
+        XCTAssertEqual(store.displayWorkspaces.map(\.id), ["ws-a", "ws-b", "ws-c"])
+        XCTAssertEqual(store.workspaces.map(\.id), ["ws-a", "ws-b", "ws-c"])
+
+        // 2. 后续更新中 C 变 busy 且 lastActivityAt 最新（Daemon 传来 [C, B, A]），Tab 顺序仍锁在 [A, B, C]
+        let wsC2 = try makeWorkspace(id: "ws-c", name: "projectC", cwd: "/Users/dev/projectC", isBusy: true, lastActivityAt: 9000)
+        let wsB2 = try makeWorkspace(id: "ws-b", name: "projectB", cwd: "/Users/dev/projectB", isBusy: true, lastActivityAt: 5000)
+        let wsA2 = try makeWorkspace(id: "ws-a", name: "projectA", cwd: "/Users/dev/projectA", isBusy: true, lastActivityAt: 4000)
+        store.applySnapshot(sessions: [], workspaces: [wsC2, wsB2, wsA2])
+
+        XCTAssertEqual(store.displayWorkspaces.map(\.id), ["ws-a", "ws-b", "ws-c"])
+        XCTAssertEqual(store.displayWorkspaces.last?.isBusy, true)
+        XCTAssertEqual(store.displayWorkspaces.last?.lastActivityAt, 9000)
+
+        // 3. 新工作区 D(busy) 到达（Daemon 传来 [D, C, B, A]），D 追加到末尾 [A, B, C, D]
+        let wsD1 = try makeWorkspace(id: "ws-d", name: "projectD", cwd: "/Users/dev/projectD", isBusy: true, lastActivityAt: 12000)
+        store.applySnapshot(sessions: [], workspaces: [wsD1, wsC2, wsB2, wsA2])
+
+        XCTAssertEqual(store.displayWorkspaces.map(\.id), ["ws-a", "ws-b", "ws-c", "ws-d"])
+
+        // 4. Tab 键切换与锁定后的视觉顺序完全一致：A -> B -> C -> D -> A
+        store.selectWorkspace("ws-a")
+        XCTAssertEqual(store.selectedWorkspaceId, "ws-a")
+        XCTAssertTrue(store.cycleWorkspaceTab())
+        XCTAssertEqual(store.selectedWorkspaceId, "ws-b")
+        XCTAssertTrue(store.cycleWorkspaceTab())
+        XCTAssertEqual(store.selectedWorkspaceId, "ws-c")
+        XCTAssertTrue(store.cycleWorkspaceTab())
+        XCTAssertEqual(store.selectedWorkspaceId, "ws-d")
+        XCTAssertTrue(store.cycleWorkspaceTab())
+        XCTAssertEqual(store.selectedWorkspaceId, "ws-a")
+
+        // 5. B 消失后变为 [A, C, D]，其余相对顺序不变，Tab 键切换随之对齐
+        store.applySnapshot(sessions: [], workspaces: [wsD1, wsC2, wsA2])
+
+        XCTAssertEqual(store.displayWorkspaces.map(\.id), ["ws-a", "ws-c", "ws-d"])
+        XCTAssertTrue(store.cycleWorkspaceTab())
+        XCTAssertEqual(store.selectedWorkspaceId, "ws-c")
+        XCTAssertTrue(store.cycleWorkspaceTab())
+        XCTAssertEqual(store.selectedWorkspaceId, "ws-d")
+        XCTAssertTrue(store.cycleWorkspaceTab())
+        XCTAssertEqual(store.selectedWorkspaceId, "ws-a")
+    }
+
+    func testClearCompletedWorkspacesTrimsStabilityKeysAndEmptyResetClearsOrder() throws {
+        let store = makeStore()
+        let wsA = try makeWorkspace(id: "ws-a", name: "projectA", cwd: "/Users/dev/projectA", isBusy: true, lastActivityAt: 3000)
+        let wsBIdle = try makeWorkspace(id: "ws-b", name: "projectB", cwd: "/Users/dev/projectB", isBusy: false, lastActivityAt: 2000)
+        let wsC = try makeWorkspace(id: "ws-c", name: "projectC", cwd: "/Users/dev/projectC", isBusy: true, lastActivityAt: 1000)
+
+        store.applySnapshot(sessions: [], workspaces: [wsA, wsBIdle, wsC])
+        XCTAssertEqual(store.displayWorkspaces.map(\.id), ["ws-a", "ws-b", "ws-c"])
+
+        // 清理已完成工作区后只剩 [A, C]，且后续 Daemon 重排 [C, A] 仍锁在 [A, C]
+        store.clearCompletedWorkspaces()
+        XCTAssertEqual(store.displayWorkspaces.map(\.id), ["ws-a", "ws-c"])
+
+        let wsCNewer = try makeWorkspace(id: "ws-c", name: "projectC", cwd: "/Users/dev/projectC", isBusy: true, lastActivityAt: 9000)
+        store.applySnapshot(sessions: [], workspaces: [wsCNewer, wsA])
+        XCTAssertEqual(store.displayWorkspaces.map(\.id), ["ws-a", "ws-c"])
+
+        // 之前被清理的 B 再次出现时，应视为新成员追加到末尾，不得保留旧槽位
+        let wsBBusy = try makeWorkspace(id: "ws-b", name: "projectB", cwd: "/Users/dev/projectB", isBusy: true, lastActivityAt: 10000)
+        store.applySnapshot(sessions: [], workspaces: [wsBBusy, wsCNewer, wsA])
+        XCTAssertEqual(store.displayWorkspaces.map(\.id), ["ws-a", "ws-c", "ws-b"])
+
+        // 工作区全部清空后，槽位表也同步清空，下一次按新快照初序重新锁定
+        store.applySnapshot(sessions: [], workspaces: [])
+        XCTAssertTrue(store.displayWorkspaces.isEmpty)
+
+        store.applySnapshot(sessions: [], workspaces: [wsCNewer, wsA])
+        XCTAssertEqual(store.displayWorkspaces.map(\.id), ["ws-c", "ws-a"])
+    }
+
+    func testStableWorkspaceOrderDeduplicatesLocalProjectsAndKeepsMulticaById() throws {
+        let store = makeStore()
+        let json = """
+        [
+          {
+            "id": "ws-a",
+            "projectName": "agentBuild",
+            "cwd": "/Users/dev/agentBuild",
+            "agentTypes": ["pi"],
+            "primarySessionId": "s-a1",
+            "isBusy": true,
+            "activeWorkerCount": 1,
+            "totalSessionCount": 1,
+            "health": "healthy",
+            "lastActivityAt": 5000,
+            "headline": "a1",
+            "waves": []
+          },
+          {
+            "id": "ws-a-dup",
+            "projectName": "agentBuild",
+            "cwd": "/Users/dev/agentBuild",
+            "agentTypes": ["codex"],
+            "primarySessionId": "s-a2",
+            "isBusy": false,
+            "activeWorkerCount": 0,
+            "totalSessionCount": 1,
+            "health": "healthy",
+            "lastActivityAt": 4000,
+            "headline": "a2",
+            "waves": []
+          },
+          {
+            "id": "multica:issue-1",
+            "projectName": "agentBuild",
+            "cwd": "/Users/dev/multica/1",
+            "agentTypes": ["pi"],
+            "primarySessionId": "s-m1",
+            "isBusy": true,
+            "activeWorkerCount": 1,
+            "totalSessionCount": 1,
+            "health": "healthy",
+            "lastActivityAt": 3000,
+            "headline": "m1",
+            "ownership": "mine",
+            "waves": [
+              {
+                "id": "w-m1",
+                "mode": "single_turn",
+                "title": "m1",
+                "summary": "running",
+                "agentTypes": ["pi"],
+                "startedAt": 2900,
+                "isRunning": true,
+                "runningWorkerCount": 1,
+                "totalWorkerCount": 1,
+                "health": "healthy",
+                "evidenceLevel": "runtime_probed",
+                "actionCount": 1,
+                "mutationCount": 0,
+                "verifyPassCount": 0,
+                "verifyFailCount": 0,
+                "touchedFiles": [],
+                "inspectedFiles": [],
+                "primarySessionId": "s-m1",
+                "dominantPhase": "exploring",
+                "microSteps": [],
+                "workers": [],
+                "executionSurface": "headless_orchestrated",
+                "multicaIssue": {
+                  "issueId": "issue-1",
+                  "ownership": "mine"
+                }
+              }
+            ]
+          },
+          {
+            "id": "multica:issue-2",
+            "projectName": "agentBuild",
+            "cwd": "/Users/dev/multica/2",
+            "agentTypes": ["pi"],
+            "primarySessionId": "s-m2",
+            "isBusy": false,
+            "activeWorkerCount": 0,
+            "totalSessionCount": 1,
+            "health": "healthy",
+            "lastActivityAt": 2000,
+            "headline": "m2",
+            "ownership": "mine",
+            "waves": [
+              {
+                "id": "w-m2",
+                "mode": "single_turn",
+                "title": "m2",
+                "summary": "done",
+                "agentTypes": ["pi"],
+                "startedAt": 1900,
+                "endedAt": 2000,
+                "isRunning": false,
+                "runningWorkerCount": 0,
+                "totalWorkerCount": 1,
+                "health": "healthy",
+                "evidenceLevel": "runtime_probed",
+                "actionCount": 1,
+                "mutationCount": 0,
+                "verifyPassCount": 0,
+                "verifyFailCount": 0,
+                "touchedFiles": [],
+                "inspectedFiles": [],
+                "primarySessionId": "s-m2",
+                "dominantPhase": "exploring",
+                "microSteps": [],
+                "workers": [],
+                "executionSurface": "headless_orchestrated",
+                "multicaIssue": {
+                  "issueId": "issue-2",
+                  "ownership": "mine"
+                }
+              }
+            ]
+          }
+        ]
+        """
+        let initial = try JSONDecoder().decode([WorkspaceSummary].self, from: Data(json.utf8))
+        store.applySnapshot(sessions: [], workspaces: initial)
+
+        XCTAssertEqual(store.displayWorkspaces.map(\.id), ["ws-a", "multica:issue-1", "multica:issue-2"])
+
+        // 后续 Daemon 把 multica:issue-2 排到首位，且同名本地项目只保留最新代表项，但三者槽位仍锁定不变
+        let reordered = [initial[3], initial[0], initial[2]]
+        store.applySnapshot(sessions: [], workspaces: reordered)
+        XCTAssertEqual(store.displayWorkspaces.map(\.id), ["ws-a", "multica:issue-1", "multica:issue-2"])
     }
 }

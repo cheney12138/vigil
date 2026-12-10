@@ -25,7 +25,6 @@ import { lookupModelSpec } from './wave-telemetry.js';
 export interface SessionHygieneThresholds {
   readonly watchCompactionCount: number;
   readonly rolloverCompactionCountWithFloor: number;
-  readonly rolloverCompactionCountHard: number;
   readonly watchPostCompactionFloorRatio: number;
   readonly rolloverPostCompactionFloorRatio: number;
   readonly watchContextFillRatio: number;
@@ -44,7 +43,6 @@ export interface SessionHygieneThresholds {
 export const DEFAULT_SESSION_HYGIENE_THRESHOLDS: SessionHygieneThresholds = {
   watchCompactionCount: 4,
   rolloverCompactionCountWithFloor: 3,
-  rolloverCompactionCountHard: 6,
   watchPostCompactionFloorRatio: 0.35,
   rolloverPostCompactionFloorRatio: 0.45,
   watchContextFillRatio: 0.80,
@@ -525,6 +523,7 @@ export function extractSessionHygieneTelemetry(input: {
     latencySampleCount,
     hasMemoryDriftAlert,
     ...(latestModel === undefined ? {} : { model: latestModel }),
+    ...(lastCacheActivityTs === undefined ? {} : { lastCacheActivityTs }),
   };
 }
 
@@ -540,9 +539,6 @@ function mergeThresholds(
     rolloverCompactionCountWithFloor:
       overrides.rolloverCompactionCountWithFloor ??
       DEFAULT_SESSION_HYGIENE_THRESHOLDS.rolloverCompactionCountWithFloor,
-    rolloverCompactionCountHard:
-      overrides.rolloverCompactionCountHard ??
-      DEFAULT_SESSION_HYGIENE_THRESHOLDS.rolloverCompactionCountHard,
     watchPostCompactionFloorRatio:
       overrides.watchPostCompactionFloorRatio ??
       DEFAULT_SESSION_HYGIENE_THRESHOLDS.watchPostCompactionFloorRatio,
@@ -606,9 +602,12 @@ function buildHygieneSummary(params: {
   readonly recentMedianLatencyMs?: number;
   readonly irreversibleBytes?: number;
   readonly turnCount: number;
+  readonly idleMinutes?: number;
 }): string {
   const parts: string[] = [];
   let addedCompaction = false;
+  let addedContextSize = false;
+  const hasIdleColdReason = params.reasons.some((reason) => reason.code === 'idle_cache_cold');
 
   for (const reason of params.reasons) {
     if (parts.length >= 3) {
@@ -644,7 +643,7 @@ function buildHygieneSummary(params: {
         break;
       }
       case 'compaction_count_high': {
-        if (addedCompaction) {
+        if (addedCompaction || hasIdleColdReason) {
           break;
         }
         addedCompaction = true;
@@ -652,6 +651,9 @@ function buildHygieneSummary(params: {
         break;
       }
       case 'context_fill_high': {
+        if (addedContextSize) {
+          break;
+        }
         const isLargeWindowCap =
           params.latestContextTokens !== undefined &&
           params.contextWindowTokens !== undefined &&
@@ -660,8 +662,10 @@ function buildHygieneSummary(params: {
           (params.contextFillRatio ?? 0) < DEFAULT_SESSION_HYGIENE_THRESHOLDS.watchContextFillRatio;
         if (isLargeWindowCap && params.latestContextTokens !== undefined) {
           parts.push(`上下文 ${formatCompactTokens(params.latestContextTokens)}`);
+          addedContextSize = true;
         } else if (params.contextFillRatio !== undefined) {
           parts.push(`上下文 ${Math.round(params.contextFillRatio * 100)}%`);
+          addedContextSize = true;
         }
         break;
       }
@@ -691,6 +695,21 @@ function buildHygieneSummary(params: {
       }
       case 'memory_drift_compounded': {
         parts.push('高水位叠加报错循环');
+        break;
+      }
+      case 'idle_cache_cold': {
+        if (params.idleMinutes !== undefined && params.latestContextTokens !== undefined) {
+          if (addedContextSize) {
+            parts.push(`已闲置 ${params.idleMinutes} 分钟`);
+          } else {
+            parts.push(
+              `已闲置 ${params.idleMinutes} 分钟 · 上下文 ${formatCompactTokens(params.latestContextTokens)}`,
+            );
+            addedContextSize = true;
+          }
+        } else {
+          parts.push('对话闲置变重');
+        }
         break;
       }
     }
@@ -723,6 +742,9 @@ export function evaluateSessionHygiene(input: {
   readonly footprint?: SessionDiskFootprint;
   readonly thresholds?: Partial<SessionHygieneThresholds>;
   readonly globalNetworkCongestionDetected?: boolean;
+  readonly nowMs?: number;
+  readonly isRunning?: boolean;
+  readonly coldCacheAlertEnabled?: boolean;
 }): SessionHygieneReport {
   const t = mergeThresholds(input.thresholds);
   const telemetry = input.telemetry;
@@ -977,6 +999,32 @@ export function evaluateSessionHygiene(input: {
   }
 
   // --------------------------------------------------------------------------
+  // Tier B.0: idle_cache_cold (Opt-in proactive efficiency hint; strictly `watch`
+  // so an idle completed conversation never flashes a red error box)
+  // --------------------------------------------------------------------------
+  let idleMinutes: number | undefined;
+  if (
+    input.coldCacheAlertEnabled === true &&
+    input.isRunning !== true &&
+    latestContextTokens !== undefined &&
+    latestContextTokens >= 120_000 &&
+    telemetry?.lastCacheActivityTs !== undefined &&
+    input.nowMs !== undefined &&
+    Number.isFinite(input.nowMs)
+  ) {
+    const idleMs = input.nowMs - telemetry.lastCacheActivityTs;
+    if (idleMs >= 10 * 60_000 && idleMs <= 8 * 3_600_000) {
+      idleMinutes = Math.max(10, Math.round(idleMs / 60_000));
+      reasons.push({
+        code: 'idle_cache_cold',
+        severity: 'watch',
+        label: '对话已闲置，开新窗更快',
+        detail: `当前对话约 ${formatCompactTokens(latestContextTokens)}，已闲置 ${idleMinutes} 分钟。继续追问会从头重算整段历史导致明显变慢，建议复制摘要开新对话。`,
+      });
+    }
+  }
+
+  // --------------------------------------------------------------------------
   // Tier B — Soft Diagnostic Indicators (STRICTLY `severity: 'watch'` MAX!)
   // --------------------------------------------------------------------------
   if (compactionCount >= t.watchCompactionCount && !hasCompactionFloorReason) {
@@ -1025,12 +1073,15 @@ export function evaluateSessionHygiene(input: {
     level = 'watch';
   }
 
-  const headline =
+  let headline =
     level === 'rollover_recommended'
       ? '建议切换新会话'
       : level === 'watch'
         ? '长会话留意收口'
         : '会话状态轻快';
+  if (orderedReasons.some((reason) => reason.code === 'idle_cache_cold') && level === 'watch') {
+    headline = '对话已闲置，开新窗更快';
+  }
 
   const summary = buildHygieneSummary({
     reasons: orderedReasons,
@@ -1045,6 +1096,7 @@ export function evaluateSessionHygiene(input: {
     recentMedianLatencyMs,
     irreversibleBytes,
     turnCount,
+    ...(idleMinutes === undefined ? {} : { idleMinutes }),
   });
 
   const inspectPath = nonEmptyText(footprint?.inspectPath);
@@ -1081,5 +1133,6 @@ export function evaluateSessionHygiene(input: {
         }),
     ...(inspectPath === undefined ? {} : { inspectPath }),
     ...(trashablePaths === undefined ? {} : { trashablePaths }),
+    ...(idleMinutes === undefined ? {} : { idleMinutes }),
   };
 }

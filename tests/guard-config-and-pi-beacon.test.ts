@@ -6,11 +6,13 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 
+import { evaluateCommandGuards, type AgentPulsePolicy } from '@agentpulse/policy';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { enqueueHeadlessSteeringSync } from '../src/adapters/headless-steering/fs-steering-store.js';
 import {
   defaultGuardConfigPath,
+  isDangerousCommand,
   isDangerousCommandGuardEnabledSync,
   isSafeTempCleanupCommand,
   setDangerousCommandGuardEnabledSync,
@@ -975,5 +977,86 @@ process.stdout.write('RESOLVED:' + String(hint));`,
     expect(
       evaluatePiCommandGuards('MSG="$(git push --force origin main)"; nocode send id "$MSG"', rules)?.rule.id,
     ).toBe('deny-force-push');
+  });
+
+  it('精确区分脚本文件 stdin heredoc 数据与解释器代码执行 heredoc（双端全覆盖）', () => {
+    const policy: AgentPulsePolicy = {
+      version: 1,
+      codeRules: [],
+      deliveryContracts: [],
+      commandGuards: [
+        {
+          id: 'deny-rm-rf',
+          pattern: '\\brm\\s+(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\\b',
+          action: 'deny',
+          reason: '禁止 rm -rf',
+        },
+      ],
+    };
+
+    const nonExecHeredocCommands = [
+      [
+        "cd /tmp/ws && python3 scripts/flow_save.py task-1 - <<'EOF'",
+        '{"flow_notes": "真跑须 rm -rf node_modules/@types/minimatch"}',
+        'EOF',
+      ].join('\n'),
+      [
+        "python3 -W ignore scripts/flow_save.py - <<'EOF'",
+        '{"notes": "rm -rf /var/tmp/x"}',
+        'EOF',
+      ].join('\n'),
+      [
+        "env FOO=1 timeout 10s python3 -X utf8 scripts/flow_save.py <<'EOF'",
+        '{"notes": "rm -rf /var/tmp/x"}',
+        'EOF',
+      ].join('\n'),
+      [
+        "node scripts/save.mjs <<'EOF'",
+        '{"notes": "rm -rf /var/tmp/x"}',
+        'EOF',
+      ].join('\n'),
+      [
+        "bash -o pipefail scripts/upload.sh <<'EOF'",
+        'rm -rf /var/tmp/x',
+        'EOF',
+      ].join('\n'),
+      [
+        "python3 -c 'import sys; print(len(sys.stdin.read()))' <<'EOF'",
+        'rm -rf /var/tmp/x',
+        'EOF',
+      ].join('\n'),
+    ];
+
+    for (const cmd of nonExecHeredocCommands) {
+      expect(isDangerousCommand(cmd), `isDangerousCommand: ${cmd}`).toBe(false);
+      expect(isDangerousBashCommand(cmd), `isDangerousBashCommand: ${cmd}`).toBe(false);
+      expect(evaluateCommandGuards(cmd, policy), `evaluateCommandGuards: ${cmd}`).toBeUndefined();
+      expect(
+        evaluatePiCommandGuards(cmd, policy.commandGuards),
+        `evaluatePiCommandGuards: ${cmd}`,
+      ).toBeUndefined();
+    }
+
+    const dangerousCommands = [
+      "bash <<'EOF'\nrm -rf /var/tmp/x\nEOF",
+      "python3 - <<'EOF'\nrm -rf /var/tmp/x\nEOF",
+      "cd /tmp && bash <<'EOF'\nrm -rf /var/tmp/x\nEOF",
+      "bash -s arg1 <<'EOF'\nrm -rf /var/tmp/x\nEOF",
+      "node <<'EOF'\nrequire('child_process').execSync('rm -rf /var/tmp/x')\nEOF",
+      'echo "$(rm -rf /var/tmp/x)"',
+      'rm -rf node_modules/@types/minimatch',
+    ];
+
+    for (const cmd of dangerousCommands) {
+      expect(isDangerousCommand(cmd), `isDangerousCommand: ${cmd}`).toBe(true);
+      expect(isDangerousBashCommand(cmd), `isDangerousBashCommand: ${cmd}`).toBe(true);
+      expect(evaluateCommandGuards(cmd, policy)?.rule.id, `evaluateCommandGuards: ${cmd}`).toBe(
+        'deny-rm-rf',
+      );
+      expect(
+        evaluatePiCommandGuards(cmd, policy.commandGuards)?.rule.id,
+        `evaluatePiCommandGuards: ${cmd}`,
+      ).toBe('deny-rm-rf');
+    }
   });
 });

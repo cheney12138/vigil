@@ -27,10 +27,17 @@ export function auditTaskCost(
     sinceMs,
   });
   const subagentRuns = store.listSubagentRuns({ sinceMs });
+  const efficiencyGuardHits =
+    store.listRecentPolicyHits?.({
+      sinceMs,
+      ruleKind: "efficiency_guard",
+      limit: 200,
+    }) ?? [];
 
   return analyzeTaskCosts({
     sessions,
     subagentRuns,
+    efficiencyGuardHits,
     days,
     sinceMs,
     nowMs,

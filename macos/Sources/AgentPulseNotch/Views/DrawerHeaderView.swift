@@ -35,10 +35,10 @@ struct DrawerHeaderView: View {
         HStack(spacing: 0) {
             // 左中区（项目 / 作用域上下文导航）：无框空气感排布，选中光带贴底呼应 Hairline
             topSwitcher
-                .padding(.trailing, 8)
+                .padding(.trailing, 10)
 
             zoneDivider
-                .padding(.trailing, 8)
+                .padding(.trailing, 10)
                 .padding(.bottom, 5)
 
             // 右区（收起控制）
@@ -65,7 +65,7 @@ struct DrawerHeaderView: View {
     // MARK: - 项目工作区 Tab（同名项目永不重复）
 
     private var workspaceSwitcher: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 8) {
             HeaderTabScrollContainer(selectedScrollId: store.selectedWorkspaceId) {
                 HStack(spacing: 12) {
                     ForEach(uniqueWorkspaces) { workspace in
@@ -544,18 +544,18 @@ private struct ClearCompletedWorkspacesButton: View {
                     .font(NotchTypography.microBadgeMedium)
                     .lineLimit(1)
             }
-            .foregroundStyle(isHovered ? PulsePalette.primaryText : PulsePalette.tertiaryText)
-            .padding(.horizontal, 6.5)
-            .frame(height: 20)
+            .foregroundStyle(isHovered ? PulsePalette.primaryText : PulsePalette.secondaryText)
+            .padding(.horizontal, 7)
+            .frame(height: 22)
             .background(
-                Capsule(style: .continuous)
-                    .fill(Color.white.opacity(isHovered ? 0.12 : 0.04))
+                RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                    .fill(Color.white.opacity(isHovered ? 0.11 : 0.05))
             )
             .overlay(
-                Capsule(style: .continuous)
-                    .stroke(Color.white.opacity(isHovered ? 0.16 : 0.06), lineWidth: 0.75)
+                RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                    .strokeBorder(Color.white.opacity(isHovered ? 0.16 : 0.10), lineWidth: 0.5)
             )
-            .contentShape(Capsule(style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
         }
         .buttonStyle(.plain)
         .focusable(false)

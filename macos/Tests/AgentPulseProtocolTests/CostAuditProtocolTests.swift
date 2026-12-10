@@ -1,3 +1,5 @@
+import AppKit
+import SwiftUI
 import XCTest
 
 @testable import AgentPulseNotch
@@ -178,6 +180,8 @@ final class CostAuditProtocolTests: XCTestCase {
         XCTAssertEqual(snapshot.totals.estimatedWastedBurnTokens, 38_500)
         XCTAssertEqual(snapshot.totals.wasteRatio, 0.188, accuracy: 0.0001)
         XCTAssertEqual(try XCTUnwrap(snapshot.totals.costUsd), 1.42, accuracy: 0.0001)
+        XCTAssertNil(snapshot.guardrailScorecard)
+        XCTAssertNil(snapshot.guardrailOpportunities)
 
         XCTAssertEqual(snapshot.byAgent.count, 2)
         XCTAssertEqual(snapshot.byAgent[0].id, "claude-code")
@@ -352,5 +356,212 @@ final class CostAuditProtocolTests: XCTestCase {
         XCTAssertEqual(ManagedArtifactsView.handbookSkillTagMeta(for: scriptItemById)?.title, "脚本工具流")
         XCTAssertTrue(ManagedArtifactsView.isExecutableScriptArtifact(scriptItemByPath))
         XCTAssertEqual(ManagedArtifactsView.handbookSkillTagMeta(for: scriptItemByPath)?.title, "脚本工具流")
+    }
+
+    func testDecodesGuardrailScorecardOpportunitiesAndSessionHygieneIdleMinutes() throws {
+        let json = """
+        {
+          "type": "cost_audit_snapshot",
+          "snapshot": {
+            "status": "ready",
+            "days": 7,
+            "updatedAt": 1759260900000,
+            "totals": {
+              "taskCount": 5,
+              "sessionCount": 2,
+              "subagentCallCount": 1,
+              "burnInput": 50000,
+              "burnOutput": 8000,
+              "cacheRead": 210000,
+              "cacheWrite": 12000,
+              "subagentBurnTokens": 9000,
+              "estimatedWastedBurnTokens": 11000,
+              "wasteRatio": 0.19
+            },
+            "byAgent": [],
+            "behaviorInsights": [],
+            "topTasks": [],
+            "guardrailScorecard": {
+              "totalIntercepts": 6,
+              "repeatLargeReadIntercepts": 3,
+              "runawayCommandIntercepts": 2,
+              "errorLoopBrakeIntercepts": 1,
+              "coldCacheHandoffCount": 2,
+              "savedReadBytes": 491520,
+              "estimatedSavedTokens": 128000,
+              "estimatedSavedMinutes": 4.5,
+              "recentHits": [
+                {
+                  "hitId": "hit-1",
+                  "timestamp": 1759260850000,
+                  "agent": "pi",
+                  "projectKey": "/Users/dev/agentBuild",
+                  "ruleId": "repeat_large_read",
+                  "targetLabel": "PulseStore.swift (182 KB)",
+                  "actionLabel": "拦停重复通读大文件",
+                  "savedBytes": 186368,
+                  "estimatedSavedTokens": 46592
+                }
+              ]
+            },
+            "guardrailOpportunities": [
+              {
+                "guardId": "repeat_large_read",
+                "historicalCount": 7,
+                "affectedTaskCount": 3,
+                "estimatedSaveableTokens": 92000,
+                "sampleDetail": "CostAuditView.swift"
+              },
+              {
+                "guardId": "runaway_command",
+                "historicalCount": 4,
+                "affectedTaskCount": 2,
+                "estimatedSaveableTokens": 31000
+              },
+              {
+                "guardId": "cold_cache_alert",
+                "historicalCount": 2,
+                "affectedTaskCount": 2,
+                "estimatedSaveableTokens": 140000,
+                "sampleDetail": "闲置 14 分钟后继续追问"
+              }
+            ]
+          }
+        }
+        """
+
+        let message = try JSONDecoder().decode(IpcServerMessage.self, from: Data(json.utf8))
+        guard case let .costAuditSnapshot(snapshot) = message else {
+            return XCTFail("expected .costAuditSnapshot, got \(message)")
+        }
+
+        let scorecard = try XCTUnwrap(snapshot.guardrailScorecard)
+        XCTAssertEqual(scorecard.totalIntercepts, 6)
+        XCTAssertEqual(scorecard.repeatLargeReadIntercepts, 3)
+        XCTAssertEqual(scorecard.runawayCommandIntercepts, 2)
+        XCTAssertEqual(scorecard.errorLoopBrakeIntercepts, 1)
+        XCTAssertEqual(scorecard.coldCacheHandoffCount, 2)
+        XCTAssertEqual(scorecard.savedReadBytes, 491_520)
+        XCTAssertEqual(scorecard.estimatedSavedTokens, 128_000)
+        XCTAssertEqual(scorecard.estimatedSavedMinutes, 4.5, accuracy: 0.001)
+        XCTAssertEqual(scorecard.recentHits.count, 1)
+        XCTAssertEqual(scorecard.recentHits[0].id, "hit-1")
+        XCTAssertEqual(scorecard.recentHits[0].savedBytes, 186_368)
+
+        let opps = try XCTUnwrap(snapshot.guardrailOpportunities)
+        XCTAssertEqual(opps.count, 3)
+        XCTAssertEqual(opps[0].id, "repeat_large_read")
+        XCTAssertEqual(opps[0].historicalCount, 7)
+        XCTAssertEqual(opps[0].sampleDetail, "CostAuditView.swift")
+        XCTAssertNil(opps[1].sampleDetail)
+
+        let hygieneJson = """
+        {
+          "sessionId": "sess-cold-1",
+          "level": "watch",
+          "headline": "长对话已变冷",
+          "summary": "闲置 18 分钟，续聊将从头重算",
+          "reasons": [
+            {
+              "code": "idle_cache_cold",
+              "severity": "warn",
+              "label": "长对话闲置变冷",
+              "detail": "约 165K 上下文已闲置 18 分钟"
+            }
+          ],
+          "idleMinutes": 18
+        }
+        """
+        let hygiene = try JSONDecoder().decode(SessionHygieneReport.self, from: Data(hygieneJson.utf8))
+        XCTAssertEqual(hygiene.idleMinutes, 18)
+
+        let legacyHygieneJson = """
+        {
+          "sessionId": "sess-legacy",
+          "level": "healthy",
+          "headline": "正常",
+          "summary": "健康"
+        }
+        """
+        let legacyHygiene = try JSONDecoder().decode(SessionHygieneReport.self, from: Data(legacyHygieneJson.utf8))
+        XCTAssertNil(legacyHygiene.idleMinutes)
+    }
+
+    @MainActor
+    func testCostAuditViewOffscreenRenderingWithGuardrailScorecardAndOpportunities() {
+        let suiteName = "CostAuditProtocolTests.Render.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = PulseStore(
+            socketPath: "/tmp/cost-audit-render-\(UUID().uuidString).sock",
+            userDefaults: defaults
+        )
+        let nav = SettingsNavigationModel(initialTab: .costAudit)
+
+        let snapshot = CostAuditSnapshot(
+            status: .ready,
+            days: 7,
+            updatedAt: 1_759_260_900_000,
+            totals: CostAuditTotals(
+                taskCount: 8,
+                sessionCount: 3,
+                subagentCallCount: 2,
+                burnInput: 120_000,
+                burnOutput: 18_000,
+                cacheRead: 640_000,
+                cacheWrite: 32_000,
+                subagentBurnTokens: 21_000,
+                estimatedWastedBurnTokens: 26_000,
+                wasteRatio: 0.188,
+                costUsd: 1.05
+            ),
+            byAgent: [
+                CostAuditAgentRow(agent: "pi", taskCount: 5, burnInput: 80_000, burnOutput: 12_000, cacheRead: 420_000),
+                CostAuditAgentRow(agent: "claude-code", taskCount: 3, burnInput: 40_000, burnOutput: 6_000, cacheRead: 220_000),
+            ],
+            guardrailScorecard: EfficiencyGuardScorecard(
+                totalIntercepts: 4,
+                repeatLargeReadIntercepts: 2,
+                runawayCommandIntercepts: 1,
+                errorLoopBrakeIntercepts: 1,
+                coldCacheHandoffCount: 1,
+                savedReadBytes: 312_000,
+                estimatedSavedTokens: 78_000,
+                estimatedSavedMinutes: 3.2,
+                recentHits: [
+                    EfficiencyGuardHitItem(
+                        hitId: "hit-render-1",
+                        timestamp: 1_759_260_850_000,
+                        agent: "pi",
+                        ruleId: "repeat_large_read",
+                        targetLabel: "PulseStore.swift",
+                        actionLabel: "拦停重复通读大文件",
+                        savedBytes: 184_000,
+                        estimatedSavedTokens: 46_000
+                    ),
+                ]
+            ),
+            guardrailOpportunities: [
+                EfficiencyGuardOpportunity(
+                    guardId: "repeat_large_read",
+                    historicalCount: 5,
+                    affectedTaskCount: 2,
+                    estimatedSaveableTokens: 60_000,
+                    sampleDetail: "PulseStore.swift"
+                ),
+            ]
+        )
+        store.handle(.costAuditSnapshot(snapshot))
+
+        let view = CostAuditView(store: store, navigation: nav, showPageHeader: true)
+            .frame(width: 780)
+            .background(Color.black)
+            .environment(\.colorScheme, .dark)
+
+        let host = NSHostingView(rootView: view)
+        host.frame = NSRect(x: 0, y: 0, width: 780, height: 960)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(host.fittingSize.height, 200)
     }
 }

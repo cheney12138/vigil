@@ -146,5 +146,10 @@ export interface TraceStore {
   listHarnessAdoptions(options?: { agent?: string }): HarnessAdoptionEvent[];
   recordPolicyHit(hit: PolicyHitRecord): void;
   listPolicyHitStats(options?: { sinceMs?: number }): PolicyHitStatRow[];
+  listRecentPolicyHits?(options?: {
+    sinceMs?: number;
+    ruleKind?: string;
+    limit?: number;
+  }): PolicyHitRecord[];
   close(): void;
 }

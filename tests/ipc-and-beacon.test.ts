@@ -1156,7 +1156,7 @@ describe('agent-pulse-beacon 高危 bash 拦截', () => {
     expect(request.toolName).toBe('bash');
     expect(request.command).toBe('rm -rf ./dist');
     expect(request.sessionId).toBe('sess-danger');
-    expect(request.expiresAt).toBeGreaterThan(request.createdAt);
+    expect(request.expiresAt).toBe(0);
     expect(typeof request.requestId).toBe('string');
 
     const allowed = (globalThis as { __agentPulseAllowedToolCalls?: Set<string> })

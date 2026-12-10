@@ -12,6 +12,7 @@
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { buildCommandGuardScanSurface } from '@agentpulse/policy';
 
 export interface GuardConfig {
   readonly dangerousCommandGuardEnabled: boolean;
@@ -80,7 +81,9 @@ export function isDangerousCommand(command: string): boolean {
   if (typeof command !== 'string') return false;
   const trimmed = command.trim();
   if (trimmed.length === 0) return false;
-  return DANGEROUS_COMMAND_PATTERNS.some((pattern) => pattern.test(trimmed));
+  const scanSurface = buildCommandGuardScanSurface(trimmed);
+  if (scanSurface.length === 0) return false;
+  return DANGEROUS_COMMAND_PATTERNS.some((pattern) => pattern.test(scanSurface));
 }
 
 /**

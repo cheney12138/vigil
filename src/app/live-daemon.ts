@@ -52,7 +52,12 @@ import type {
 } from '../domain/types.js';
 import { buildStalledCommandDiagnosis, evaluateCommandSlo } from '../domain/command-slo.js';
 import { isNoiseFilePath } from '../domain/code-change-analyzer.js';
-import { deriveMulticaContextFromFacts, parseMulticaWorkdirPath } from '../domain/multica.js';
+import {
+  deriveMulticaContextFromFacts,
+  isNoiseProjectSegment,
+  parseMulticaWorkdirPath,
+  resolveProjectNameFromCwd,
+} from '../domain/multica.js';
 import { isHeadlessOrchestratedWorkdir } from '../domain/headless-control.js';
 import {
   buildNotchPillState,
@@ -92,6 +97,7 @@ import {
   readPolicyHitCountsBestEffort,
   recordLiveCorrectionBestEffort,
 } from '../adapters/smartflow/correction-recorder.js';
+import { recordPolicyHitBestEffort } from '../adapters/smartflow/policy-hit-recorder.js';
 import { FsArtifactRegistry } from '../adapters/managed-artifacts/fs-artifact-registry.js';
 import { FsHandbookStore } from '../adapters/managed-artifacts/fs-handbook-store.js';
 import { ensurePrivateVigilDir, resolveVigilRoot } from '../adapters/managed-artifacts/paths.js';
@@ -102,6 +108,7 @@ import {
   clearHeadlessSteeringSync,
   defaultSteeringDir,
   enqueueHeadlessSteeringSync,
+  isColdCacheAlertEnabledSync,
   isRuntimeGuardrailHintsEnabledSync,
   normalizeSessionId,
   peekHeadlessSteeringSync,
@@ -243,6 +250,100 @@ const MULTICA_REFRESH_TTL_MS = 90_000;
 const MULTICA_RETRY_COOLDOWN_MS = 30_000;
 /** 无挂起交互请求且确定性投影非等待态时，waiting_user 超过 3 分钟即视作僵尸态并自动恢复/收口。 */
 const WAITING_USER_ZOMBIE_TIMEOUT_MS = 3 * 60 * 1000;
+
+const INTERACTION_SYSTEM_ROOT_SEGMENTS: ReadonlySet<string> = new Set([
+  'users',
+  'home',
+  'tmp',
+  'var',
+  'private',
+  'volumes',
+  'opt',
+  'etc',
+  'usr',
+  'system',
+  'library',
+  'applications',
+]);
+
+function extractRepoNameFromCdCommand(command: string | undefined): string | undefined {
+  if (typeof command !== 'string' || command.trim().length === 0) {
+    return undefined;
+  }
+  const match = /^\s*cd\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))\s*(?:&&|;)/u.exec(command);
+  const rawPath = match?.[1] ?? match?.[2] ?? match?.[3];
+  if (rawPath === undefined) {
+    return undefined;
+  }
+  const normalized = rawPath.replace(/\\/gu, '/').replace(/\/+$/u, '').trim();
+  if (normalized.length === 0 || normalized === '~' || /^\/(?:Users|home)\/[^/]+$/u.test(normalized)) {
+    return undefined;
+  }
+  const segments = normalized.split('/').filter((segment) => segment.length > 0);
+  const tail = segments[segments.length - 1];
+  if (
+    tail === undefined ||
+    isNoiseProjectSegment(tail) ||
+    INTERACTION_SYSTEM_ROOT_SEGMENTS.has(tail.toLowerCase()) ||
+    tail.toLowerCase() === 'workspace'
+  ) {
+    return undefined;
+  }
+  return tail;
+}
+
+function enrichInteractionRequest(
+  request: InteractionRequest,
+  record: SessionRecord | undefined,
+): InteractionRequest {
+  const repoFromCommand = extractRepoNameFromCdCommand(request.command);
+  const issue = record?.multicaIssue;
+  let nextProjectName = request.projectName;
+
+  if (issue !== undefined) {
+    const issueIdLabel =
+      nonEmpty(issue.identifier) ??
+      nonEmpty(issue.rootIdentifier) ??
+      (nonEmpty(issue.issueId) !== undefined ? `Issue-${issue.issueId.slice(0, 6)}` : undefined);
+    const issueTargetRepo =
+      issue.targetRepo !== undefined && !isNoiseProjectSegment(issue.targetRepo)
+        ? nonEmpty(issue.targetRepo)
+        : undefined;
+    const reqProjectName = !isNoiseProjectSegment(request.projectName)
+      ? nonEmpty(request.projectName)
+      : undefined;
+    const repoName = repoFromCommand ?? issueTargetRepo ?? reqProjectName;
+
+    if (issueIdLabel !== undefined) {
+      nextProjectName =
+        repoName !== undefined && repoName !== issueIdLabel
+          ? `${issueIdLabel} · ${repoName}`
+          : issueIdLabel;
+    } else if (isNoiseProjectSegment(request.projectName)) {
+      nextProjectName = repoFromCommand ?? resolveProjectNameFromCwd(request.cwd);
+    }
+  } else if (isNoiseProjectSegment(request.projectName)) {
+    nextProjectName = repoFromCommand ?? resolveProjectNameFromCwd(request.cwd);
+  }
+
+  return nextProjectName === request.projectName
+    ? request
+    : { ...request, projectName: nextProjectName };
+}
+
+function formatInteractionDenyResponse(response: InteractionResponse): InteractionResponse {
+  if (response.action !== 'deny') {
+    return response;
+  }
+  const trimmed = nonEmpty(response.reason);
+  if (trimmed === undefined || /请不要中止|不要中断/u.test(trimmed)) {
+    return response;
+  }
+  return {
+    ...response,
+    reason: `用户在灵动岛退回了本次操作并给出修改意见：「${trimmed}」。请不要中止当前任务，直接按用户意见修改并重新验证后再继续。`,
+  };
+}
 
 const SYNC_FILE_READ_TOOLS: ReadonlySet<string> = new Set([
   'read_file',
@@ -620,6 +721,7 @@ export interface LiveDaemonOptions {
   readonly costWorkshop?: CostWorkshopService;
   readonly onSessionSettled?: (sessionKey: string) => void;
   readonly runtimeGuardrailHintsEnabled?: boolean;
+  readonly coldCacheAlertEnabled?: boolean;
   readonly paneFocusProber?: PaneFocusProber;
   readonly isSourceMonitoringEnabled?: (sourceId: ManagedAgentSourceId) => boolean;
   /** Optional Codex Desktop app-server bridge (`null` disables; factory receives wired daemon callbacks). */
@@ -1041,6 +1143,7 @@ export class LiveDaemon {
   private maxWorkspaces = 4;
   private readonly dismissedCompletedWorkspaces = new Map<string, number>();
   private runtimeGuardrailHintsEnabled: boolean;
+  private coldCacheAlertEnabled: boolean;
   private readonly recentFileTouches = new Map<
     string,
     { sessionId: string; agentType: string; ts: number }[]
@@ -1066,6 +1169,9 @@ export class LiveDaemon {
     this.runtimeGuardrailHintsEnabled =
       options.runtimeGuardrailHintsEnabled ??
       isRuntimeGuardrailHintsEnabledSync(options.homeDir, options.guardConfigPath);
+    this.coldCacheAlertEnabled =
+      options.coldCacheAlertEnabled ??
+      isColdCacheAlertEnabledSync(options.homeDir, options.guardConfigPath);
     this.orchestratorBridges = options.orchestratorBridges ?? [new MulticaOrchestratorBridge()];
     this.commandBaselines = options.commandBaselines;
     const stall = options.stallTimeoutMs;
@@ -1492,6 +1598,23 @@ export class LiveDaemon {
         if (extra?.headlessGitGuardEnabled !== undefined) {
           this.setHeadlessGitGuardEnabled(extra.headlessGitGuardEnabled);
         }
+        if (
+          extra?.preventRepeatLargeReadEnabled !== undefined ||
+          extra?.preventRunawayCommandEnabled !== undefined ||
+          extra?.coldCacheAlertEnabled !== undefined
+        ) {
+          this.setEfficiencyGuardConfig({
+            ...(extra.preventRepeatLargeReadEnabled === undefined
+              ? {}
+              : { preventRepeatLargeReadEnabled: extra.preventRepeatLargeReadEnabled }),
+            ...(extra.preventRunawayCommandEnabled === undefined
+              ? {}
+              : { preventRunawayCommandEnabled: extra.preventRunawayCommandEnabled }),
+            ...(extra.coldCacheAlertEnabled === undefined
+              ? {}
+              : { coldCacheAlertEnabled: extra.coldCacheAlertEnabled }),
+          });
+        }
       },
       onDangerousCommandGuardConfig: (enabled) => {
         this.setDangerousCommandGuardEnabled(enabled);
@@ -1604,7 +1727,29 @@ export class LiveDaemon {
         };
       },
       onRecordLiveCorrection: (payload) => {
-        recordLiveCorrectionBestEffort(payload, this.resolveSmartFlowTraceDbPath());
+        const traceDbPath = this.resolveSmartFlowTraceDbPath();
+        recordLiveCorrectionBestEffort(payload, traceDbPath);
+        if (payload.kind === 'cold_cache_handoff') {
+          const projectKey =
+            nonEmpty(payload.projectName) ??
+            (nonEmpty(payload.cwd) !== undefined ? projectNameOf(payload.cwd!) : undefined);
+          recordPolicyHitBestEffort(
+            {
+              agent: payload.agent,
+              ...(projectKey === undefined ? {} : { projectKey }),
+              ruleId: 'efficiency_cold_cache_handoff',
+              ruleKind: 'efficiency_guard',
+              decision: 'allow',
+              toolName: 'notch_handoff',
+              ...(nonEmpty(payload.detail) === undefined ? {} : { target: nonEmpty(payload.detail)! }),
+            },
+            traceDbPath,
+          );
+          const currentAudit = this.options.costWorkshop?.getSnapshot();
+          if (currentAudit?.status === 'ready') {
+            void this.options.costWorkshop?.refresh({ days: currentAudit.days, sync: false });
+          }
+        }
         this.scheduleAsyncAssetCandidatesRefresh();
       },
       onHeadlessSteerEnqueue: (req) => {
@@ -2292,6 +2437,7 @@ export class LiveDaemon {
         : { historicalTrapByCwd: this.trapTracker.getHistoricalTrapMap() }),
       sessionFootprintBySessionId: this.footprintTracker.getFootprintMap(),
       ...this.getEffectivePendingSteeringMaps(),
+      coldCacheAlertEnabled: this.coldCacheAlertEnabled,
     });
 
     if (this.dismissedCompletedWorkspaces.size === 0) {
@@ -2337,9 +2483,7 @@ export class LiveDaemon {
   }
 
   private computeNotchPillState(workspaces: readonly WorkspaceSummary[]): NotchPillState {
-    const scoped = this.focusFilter.focusMineOnly
-      ? workspaces.filter((ws) => this.isWorkspaceFocused(ws))
-      : workspaces;
+    const scoped = workspaces.filter((ws) => this.isWorkspaceFocused(ws));
     return buildNotchPillState(scoped);
   }
 
@@ -2449,10 +2593,25 @@ export class LiveDaemon {
   }
 
   private isWorkspaceFocused(workspace: WorkspaceSummary): boolean {
+    const isMultica =
+      workspace.multicaRequirement !== undefined || workspace.id.startsWith('multica:');
+    if (!isMultica) {
+      return true;
+    }
+    if (workspace.waves.length === 0) {
+      return false;
+    }
     if (!this.focusFilter.focusMineOnly) {
       return true;
     }
-    if (workspace.ownership === 'mine') {
+    const hasLocalMineWave =
+      workspace.waves.some(
+        (w) =>
+          w.executionSurface !== 'headless_orchestrated' || w.multicaIssue?.ownership === 'mine',
+      ) ||
+      (workspace.ownership === 'mine' &&
+        workspace.waves.some((w) => w.multicaIssue?.ownership === undefined));
+    if (hasLocalMineWave) {
       return true;
     }
     if (this.focusFilter.claimedKeys.length > 0) {
@@ -2641,17 +2800,18 @@ export class LiveDaemon {
     },
   ): Promise<InteractionResponse> {
     const record = this.findSessionForInteraction(request);
+    const enrichedRequest = enrichInteractionRequest(request, record);
     if (record !== undefined) {
       record.hasSeenRealActivity = true;
-      if (request.terminal !== undefined) {
-        const changed = !terminalHintsEqual(record.terminal, request.terminal);
-        record.terminal = request.terminal;
+      if (enrichedRequest.terminal !== undefined) {
+        const changed = !terminalHintsEqual(record.terminal, enrichedRequest.terminal);
+        record.terminal = enrichedRequest.terminal;
         if (changed) {
           this.scheduleRuntimeStateSave();
         }
       }
     }
-    const requestCwd = nonEmpty(request.cwd);
+    const requestCwd = nonEmpty(enrichedRequest.cwd);
     if (
       this.checkpointTracker !== undefined &&
       requestCwd !== undefined &&
@@ -2659,7 +2819,8 @@ export class LiveDaemon {
     ) {
       await this.checkpointTracker.waitForActiveCheckpoint(requestCwd, 1500);
     }
-    return this.interactions.handleRequest(request, context);
+    const response = await this.interactions.handleRequest(enrichedRequest, context);
+    return formatInteractionDenyResponse(response);
   }
 
   handleInteractionResponse(response: InteractionResponse): void {
@@ -3159,6 +3320,64 @@ export class LiveDaemon {
       this.options.guardConfigPath,
     );
     this.log(`Vigil 无窗防乱推护栏已${enabled ? '开启' : '关闭'}（已落盘 guard-config.json）`);
+  }
+
+  setEfficiencyGuardConfig(patch: {
+    readonly preventRepeatLargeReadEnabled?: boolean;
+    readonly preventRunawayCommandEnabled?: boolean;
+    readonly coldCacheAlertEnabled?: boolean;
+  }): void {
+    const persistPatch = {
+      ...(patch.preventRepeatLargeReadEnabled === undefined
+        ? {}
+        : { preventRepeatLargeReadEnabled: patch.preventRepeatLargeReadEnabled }),
+      ...(patch.preventRunawayCommandEnabled === undefined
+        ? {}
+        : { preventRunawayCommandEnabled: patch.preventRunawayCommandEnabled }),
+      ...(patch.coldCacheAlertEnabled === undefined
+        ? {}
+        : { coldCacheAlertEnabled: patch.coldCacheAlertEnabled }),
+    };
+
+    const hasIsolatedGuardTarget =
+      nonEmpty(this.options.homeDir) !== undefined ||
+      nonEmpty(this.options.guardConfigPath) !== undefined;
+    const shouldPersist =
+      hasIsolatedGuardTarget ||
+      (process.env['VITEST'] !== 'true' && process.env['NODE_ENV'] !== 'test');
+
+    if (shouldPersist && Object.keys(persistPatch).length > 0) {
+      persistGuardConfigFieldsSync(
+        persistPatch,
+        this.options.homeDir,
+        this.options.guardConfigPath,
+      );
+    }
+
+    const prevColdCache = this.coldCacheAlertEnabled;
+    if (patch.coldCacheAlertEnabled !== undefined) {
+      this.coldCacheAlertEnabled = patch.coldCacheAlertEnabled;
+    }
+
+    const parts: string[] = [];
+    if (patch.preventRepeatLargeReadEnabled !== undefined) {
+      parts.push(`防重复读大文件=${patch.preventRepeatLargeReadEnabled ? '开' : '关'}`);
+    }
+    if (patch.preventRunawayCommandEnabled !== undefined) {
+      parts.push(`防失控命令=${patch.preventRunawayCommandEnabled ? '开' : '关'}`);
+    }
+    if (patch.coldCacheAlertEnabled !== undefined) {
+      parts.push(`冷对话提醒=${patch.coldCacheAlertEnabled ? '开' : '关'}`);
+    }
+    if (parts.length > 0) {
+      this.log(
+        `Vigil 防浪费护栏配置已更新：${parts.join('，')}${shouldPersist ? '（已落盘 guard-config.json）' : ''}`,
+      );
+    }
+
+    if (patch.coldCacheAlertEnabled !== undefined && patch.coldCacheAlertEnabled !== prevColdCache) {
+      this.broadcastSnapshot();
+    }
   }
 
   private applyHeadlessSteeringDirective(req: {

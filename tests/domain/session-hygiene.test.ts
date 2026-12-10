@@ -2329,4 +2329,132 @@ describe('SessionEngine & WorkWave integration', () => {
     const projectASummary = summaries.find((s) => s.projectName === 'project-a')!;
     expect(projectASummary.waves[0]!.sessionHygiene).toBeUndefined();
   });
+
+  it('tracks lastCacheActivityTs in extractSessionHygieneTelemetry and emits idle_cache_cold only when coldCacheAlertEnabled is true', () => {
+    const facts: FactEvent[] = [
+      {
+        id: 'f-1',
+        sessionId: 'sess-cold',
+        agentType: 'claude-code',
+        cwd: CWD,
+        ts: TS,
+        kind: 'user_prompt',
+        text: 'analyze codebase',
+      },
+      {
+        id: 'f-2',
+        sessionId: 'sess-cold',
+        agentType: 'claude-code',
+        cwd: CWD,
+        ts: TS + 30_000,
+        kind: 'assistant_note',
+        model: 'claude-sonnet-4-5',
+        totalTokens: 160_000,
+        outputTokens: 1_000,
+        uncachedInputTokens: 5_000,
+        cacheReadTokens: 154_000,
+      },
+    ];
+    const telemetry = extractSessionHygieneTelemetry({
+      facts,
+      turns: [makeTurn(0, { startedAt: TS, endedAt: TS + 30_000 })],
+      alerts: [],
+      nowMs: TS + 15 * 60_000,
+    });
+    expect(telemetry.lastCacheActivityTs).toBe(TS + 30_000);
+    expect(telemetry.latestContextTokens).toBe(159_000);
+
+    // Disabled by default -> backward compatible healthy
+    const disabledReport = evaluateSessionHygiene({
+      sessionId: 'sess-cold',
+      telemetry,
+      nowMs: TS + 15 * 60_000 + 30_000,
+      isRunning: false,
+    });
+    expect(disabledReport.level).toBe('healthy');
+    expect(disabledReport.reasons).toEqual([]);
+    expect(disabledReport.idleMinutes).toBeUndefined();
+
+    // Enabled + 150k+ tokens + idle 15 min + not running -> watch + plain Chinese copy
+    const watchReport = evaluateSessionHygiene({
+      sessionId: 'sess-cold',
+      telemetry,
+      nowMs: TS + 15 * 60_000 + 30_000,
+      isRunning: false,
+      coldCacheAlertEnabled: true,
+    });
+    expect(watchReport.level).toBe('watch');
+    expect(watchReport.idleMinutes).toBe(15);
+    expect(watchReport.headline).toBe('对话已闲置，开新窗更快');
+    expect(watchReport.summary).toContain('已闲置 15 分钟');
+    expect(watchReport.reasons[0]?.code).toBe('idle_cache_cold');
+    expect(watchReport.reasons[0]?.severity).toBe('watch');
+
+    // Enabled + >= 250k tokens + idle 25 min -> stays calm watch (never flashes red alert box)
+    // and deduplicates context token size in summary even when context_fill_high also triggers.
+    const heavyIdleReport = evaluateSessionHygiene({
+      sessionId: 'sess-cold',
+      telemetry: {
+        ...telemetry,
+        latestContextTokens: 320_000,
+        contextWindowTokens: 1_000_000,
+        contextFillRatio: 0.32,
+        compactionCount: 6,
+      },
+      nowMs: TS + 25 * 60_000 + 30_000,
+      isRunning: false,
+      coldCacheAlertEnabled: true,
+    });
+    expect(heavyIdleReport.level).toBe('watch');
+    expect(heavyIdleReport.idleMinutes).toBe(25);
+    expect(heavyIdleReport.headline).toBe('对话已闲置，开新窗更快');
+    const coldReason = heavyIdleReport.reasons.find((r) => r.code === 'idle_cache_cold');
+    expect(coldReason?.severity).toBe('watch');
+    expect(heavyIdleReport.summary.match(/上下文 320K/gu)).toHaveLength(1);
+    expect(heavyIdleReport.summary).not.toContain('已压缩 6 次');
+
+    // Running session or >8h idle does not trigger
+    const runningReport = evaluateSessionHygiene({
+      sessionId: 'sess-cold',
+      telemetry,
+      nowMs: TS + 20 * 60_000,
+      isRunning: true,
+      coldCacheAlertEnabled: true,
+    });
+    expect(runningReport.reasons).toEqual([]);
+
+    const staleOver8h = evaluateSessionHygiene({
+      sessionId: 'sess-cold',
+      telemetry,
+      nowMs: TS + 9 * 3_600_000,
+      isRunning: false,
+      coldCacheAlertEnabled: true,
+    });
+    expect(staleOver8h.reasons).toEqual([]);
+
+    // WorkWave integration forwards coldCacheAlertEnabled + nowMs
+    const coldWaveSession = makeWaveSession({
+      sessionId: 'sess-cold-wave',
+      liveState: 'idle',
+      lastActivityAt: TS + 30_000,
+      projection: makeProjection({
+        sessionId: 'sess-cold-wave',
+        turns: [makeTurn(0, { startedAt: TS, endedAt: TS + 30_000 })],
+        hygieneTelemetry: {
+          ...telemetry,
+          latestContextTokens: 260_000,
+          contextWindowTokens: 1_000_000,
+          contextFillRatio: 0.26,
+        },
+      }),
+    });
+    const waveSummaries = buildWorkspaceSummaries([coldWaveSession], {
+      nowMs: TS + 25 * 60_000 + 30_000,
+      coldCacheAlertEnabled: true,
+    });
+    expect(
+      waveSummaries[0]?.waves[0]?.sessionHygiene?.reasons.some((r) => r.code === 'idle_cache_cold'),
+    ).toBe(true);
+    expect(waveSummaries[0]?.waves[0]?.sessionHygiene?.idleMinutes).toBe(25);
+  });
 });

@@ -219,6 +219,25 @@ describe('isDangerousCommand', () => {
       expect(isDangerousCommand(command), command).toBe(false);
     }
   });
+
+  it('不误拦本地脚本 heredoc JSON 负载，同时严格拦截代码执行型 heredoc 与命令替换', () => {
+    const safeScriptData = [
+      "cd /tmp/ws && python3 scripts/flow_save.py task-1 - <<'EOF'",
+      '{"flow_notes": "真跑须 rm -rf node_modules/@types/minimatch"}',
+      'EOF',
+    ].join('\n');
+    expect(isDangerousCommand(safeScriptData)).toBe(false);
+
+    const execPayloads = [
+      "bash <<'EOF'\nrm -rf /var/tmp/x\nEOF",
+      "python3 - <<'EOF'\nrm -rf /var/tmp/x\nEOF",
+      "cd /tmp && bash <<'EOF'\nrm -rf /var/tmp/x\nEOF",
+      'echo "$(rm -rf /var/tmp/x)"',
+    ];
+    for (const cmd of execPayloads) {
+      expect(isDangerousCommand(cmd), cmd).toBe(true);
+    }
+  });
 });
 
 // ============================================================================
@@ -409,7 +428,7 @@ describe('handleAgyPreToolUse 显式 commandGuards 门禁确认', () => {
     expect(request.cwd).toBe('/work/demo');
     expect(request.projectName).toBe('demo');
     expect(request.createdAt).toBe(1_700_000_000_000);
-    expect(request.expiresAt).toBe(1_700_000_090_000);
+    expect(request.expiresAt).toBe(0);
   });
 
   it('deny → 拒绝并透传用户理由；缺理由时用默认中文文案', async () => {
@@ -630,7 +649,7 @@ describe('handleAgyPreToolUse ask_question', () => {
           expect(request.kind).toBe('question');
           expect(request.toolName).toBe('ask_question');
           expect(request.agentType).toBe('antigravity');
-          expect(request.expiresAt - request.createdAt).toBe(120_000);
+          expect(request.expiresAt).toBe(0);
           expect(request.questions).toHaveLength(1);
           return {
             requestId: request.requestId,
@@ -859,6 +878,22 @@ describe('sendInteractionRequest', () => {
       'fallback_native',
     );
   });
+
+  it('timeoutMs <= 0 时不挂客户端超时定时器，等待服务端响应正常返回', async () => {
+    const socketPath = await tempSocketPath();
+    await startRawInteractionServer(socketPath, (request) => ({
+      requestId: request.requestId,
+      action: 'allow',
+    }));
+
+    const response = await sendInteractionRequest(
+      socketPath,
+      makeRequest({ expiresAt: 0 }),
+      0,
+    );
+    expect(response.action).toBe('allow');
+    expect(response.requestId).toBe('req-fixed-1');
+  });
 });
 
 // ============================================================================
@@ -949,7 +984,7 @@ describe('installAgyHook', () => {
           hooks: [
             {
               type: 'command',
-              timeout: 130,
+              timeout: 86400,
               command: '/opt/homebrew/bin/node /opt/agent-pulse/dist/app/cli.js hook pre-tool',
             },
           ],

@@ -19,8 +19,17 @@ import type {
   CostAuditAgentRowDto,
   CostAuditSnapshot,
   CostAuditTotalsDto,
+  EfficiencyGuardHitItemDto,
+  EfficiencyGuardOpportunityDto,
+  EfficiencyGuardScorecardDto,
   TaskCostUnitDto,
 } from '../../ports/index.js';
+
+export type {
+  EfficiencyGuardHitItemDto,
+  EfficiencyGuardOpportunityDto,
+  EfficiencyGuardScorecardDto,
+};
 
 export interface CostAuditReportPayload {
   readonly generatedAt: number;
@@ -30,6 +39,8 @@ export interface CostAuditReportPayload {
   readonly byAgent: readonly CostAuditAgentRowDto[];
   readonly behaviorInsights: readonly BehaviorInsightCardDto[];
   readonly topTasks: readonly TaskCostUnitDto[];
+  readonly guardrailScorecard?: EfficiencyGuardScorecardDto;
+  readonly guardrailOpportunities?: readonly EfficiencyGuardOpportunityDto[];
 }
 
 export interface CostWorkshopServiceOptions {
@@ -202,15 +213,22 @@ export class CostWorkshopService {
         return this.snapshot;
       }
 
-      this.snapshot = {
-        status: 'ready',
+      const nextSnapshot = {
+        status: 'ready' as const,
         days,
         updatedAt: Number.isFinite(report.generatedAt) ? report.generatedAt : this.now(),
         totals: report.totals ?? createEmptyTotals(),
         byAgent: Array.isArray(report.byAgent) ? report.byAgent : [],
         behaviorInsights: Array.isArray(report.behaviorInsights) ? report.behaviorInsights : [],
         topTasks: Array.isArray(report.topTasks) ? report.topTasks : [],
+        ...(report.guardrailScorecard !== undefined
+          ? { guardrailScorecard: report.guardrailScorecard }
+          : {}),
+        ...(Array.isArray(report.guardrailOpportunities)
+          ? { guardrailOpportunities: report.guardrailOpportunities }
+          : {}),
       };
+      this.snapshot = nextSnapshot;
       this.emitSnapshot(this.snapshot);
       return this.snapshot;
     } catch (error: unknown) {

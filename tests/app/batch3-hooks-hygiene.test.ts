@@ -507,9 +507,9 @@ describe('P1-16: PreToolUse 本地/交互拦截不产生幽灵 executing_tool，
 });
 
 describe('P2-6: Hook 超时安全余量、LaunchAgent PATH 与 Pi Beacon 定时器 unref', () => {
-  it('Claude & Codex Hook 交互超时上限降至 540_000ms（较宿主 600s 硬杀留出 60s 安全余量）', async () => {
-    expect(CLAUDE_PERMISSION_TIMEOUT_MS).toBe(540_000);
-    expect(CODEX_PERMISSION_TIMEOUT_MS).toBe(540_000);
+  it('Claude & Codex Hook 交互取消人为短超时（默认 expiresAt = 0，由用户操作或断连收口）', async () => {
+    expect(CLAUDE_PERMISSION_TIMEOUT_MS).toBe(0);
+    expect(CODEX_PERMISSION_TIMEOUT_MS).toBe(0);
 
     const captured: InteractionRequest[] = [];
     await handleClaudeHook(
@@ -549,8 +549,8 @@ describe('P2-6: Hook 超时安全余量、LaunchAgent PATH 与 Pi Beacon 定时�
     );
 
     expect(captured).toHaveLength(2);
-    expect(captured[0]!.expiresAt - captured[0]!.createdAt).toBe(540_000);
-    expect(captured[1]!.expiresAt - captured[1]!.createdAt).toBe(540_000);
+    expect(captured[0]!.expiresAt).toBe(0);
+    expect(captured[1]!.expiresAt).toBe(0);
   });
 
   it('LaunchAgent plist 默认 PATH 包含 /usr/sbin 与 /sbin 以便调用 lsof/sysctl', () => {
@@ -563,7 +563,7 @@ describe('P2-6: Hook 超时安全余量、LaunchAgent PATH 与 Pi Beacon 定时�
     expect(xml).toContain('/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin');
   });
 
-  it('Pi beacon requestInteraction 创建的定时器会调用 unref() 避免拖住进程退出', async () => {
+  it('Pi beacon requestInteraction 保持有界超时定时器 ref 并在响应后立即 clearTimeout（防无窗 Pi 1.9.0 静默早退）', async () => {
     const dir = await makeTempDir();
     const socketPath = path.join(dir, 'pi-unref.sock');
     process.env.AGENT_PULSE_SOCKET_PATH = socketPath;
@@ -592,6 +592,7 @@ describe('P2-6: Hook 超时安全余量、LaunchAgent PATH 与 Pi Beacon 定时�
     );
 
     const realSetTimeout = globalThis.setTimeout;
+    const clearSpy = vi.spyOn(globalThis, 'clearTimeout');
     const unrefSpies: Array<ReturnType<typeof vi.fn>> = [];
     vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
       handler: Parameters<typeof setTimeout>[0],
@@ -612,6 +613,45 @@ describe('P2-6: Hook 超时安全余量、LaunchAgent PATH 与 Pi Beacon 定时�
     );
     expect(res).toEqual({ requestId: 'pi-unref-1', action: 'allow' });
     expect(unrefSpies.length).toBeGreaterThanOrEqual(1);
-    expect(unrefSpies.every((spy) => spy.mock.calls.length >= 1)).toBe(true);
+    expect(unrefSpies.every((spy) => spy.mock.calls.length === 0)).toBe(true);
+    expect(clearSpy).toHaveBeenCalled();
+  });
+
+  it('Pi beacon requestInteraction 在 timeoutMs = 0 时不挂超时定时器，仍可通过 socket 响应正常收口', async () => {
+    const dir = await makeTempDir();
+    const socketPath = path.join(dir, 'pi-no-timeout.sock');
+    process.env.AGENT_PULSE_SOCKET_PATH = socketPath;
+
+    const server = createServer((socket) => {
+      socket.on('data', (chunk) => {
+        const line = chunk.toString('utf8').trim();
+        if (!line) return;
+        const parsed = JSON.parse(line) as { request?: { requestId?: string } };
+        if (parsed.request?.requestId) {
+          socket.write(
+            `${JSON.stringify({
+              type: 'interaction_result',
+              response: { requestId: parsed.request.requestId, action: 'allow' },
+            })}\n`,
+          );
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          server.close(() => resolve());
+        }),
+    );
+
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+    const callsBefore = setTimeoutSpy.mock.calls.length;
+    const res = await piRequestInteraction(
+      { requestId: 'pi-no-timeout-1', kind: 'permission', agentType: 'pi', sessionId: 's1' },
+      0,
+    );
+    expect(res).toEqual({ requestId: 'pi-no-timeout-1', action: 'allow' });
+    expect(setTimeoutSpy.mock.calls.length).toBe(callsBefore);
   });
 });

@@ -52,6 +52,10 @@ import {
   writeTextFilePreservingSymlink,
 } from './config-file-editor.js';
 import { evaluateFileMutationPreToolGuard } from './policy-pretool-guard.js';
+import {
+  evaluateEfficiencyPreToolGuard,
+  recordEfficiencyToolOutcomeSync,
+} from './efficiency-pretool-guard.js';
 import { captureTerminalRoutingHint } from './terminal-env.js';
 
 export const COPILOT_HOOK_AGENT_TYPE = 'copilot';
@@ -274,6 +278,10 @@ export interface CopilotHookDeps {
   readonly homeDir?: string;
   readonly vigilRoot?: string;
   readonly steeringDir?: string;
+  readonly guardConfigPath?: string;
+  readonly guardStateDir?: string;
+  readonly preventRepeatLargeReadEnabled?: boolean;
+  readonly preventRunawayCommandEnabled?: boolean;
   readonly env?: NodeJS.ProcessEnv;
   readonly policyDbPath?: string;
 }
@@ -501,6 +509,22 @@ export async function handleCopilotHook(
         ...(terminal === undefined ? {} : { terminal }),
       };
       await sendBeacon(beaconEvent);
+      if (eventNorm === 'posttooluse') {
+        recordEfficiencyToolOutcomeSync({
+          sessionId,
+          cwd,
+          toolName,
+          toolInput: rawToolArgs ?? toolArgs,
+          isError: detectToolResultError(root),
+          nowMs: ts,
+          ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
+          ...(deps.guardConfigPath === undefined ? {} : { guardConfigPath: deps.guardConfigPath }),
+          ...(deps.guardStateDir === undefined ? {} : { guardStateDir: deps.guardStateDir }),
+          ...(deps.preventRunawayCommandEnabled === undefined
+            ? {}
+            : { preventRunawayCommandEnabled: deps.preventRunawayCommandEnabled }),
+        });
+      }
     }
 
     if (isPreToolUse) {
@@ -564,6 +588,8 @@ export async function handleCopilotHook(
       }
 
       // 2) Command guard (bash / shell / powershell / run_command)
+      let explicitCommandGuardMatched = false;
+      let shellCommand: string | undefined;
       if (COPILOT_SHELL_TOOLS.has(toolName.trim().toLowerCase())) {
         const command = pickString(toolArgs, [
           'command',
@@ -573,6 +599,7 @@ export async function handleCopilotHook(
           'commandLine',
           'command_line',
         ]);
+        shellCommand = command;
         if (command !== undefined) {
           const policy =
             deps.policy ??
@@ -582,6 +609,7 @@ export async function handleCopilotHook(
             });
           const guardHit = evaluateCommandGuards(command, policy);
           if (guardHit !== undefined) {
+            explicitCommandGuardMatched = true;
             if (guardHit.rule.action === 'deny') {
               const denyReason = formatCommandGuardReason(guardHit.rule, 'deny');
               recordCopilotDecision(deps, {
@@ -627,6 +655,43 @@ export async function handleCopilotHook(
               deps.policyDbPath,
             );
           }
+        }
+      }
+
+      if (!explicitCommandGuardMatched) {
+        const efficiencyResult = evaluateEfficiencyPreToolGuard({
+          agent: COPILOT_HOOK_AGENT_TYPE,
+          sessionId,
+          cwd,
+          toolName,
+          toolInput: rawToolArgs ?? toolArgs,
+          ...(shellCommand === undefined ? {} : { commandOverride: shellCommand }),
+          nowMs: nowFn(),
+          ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
+          ...(deps.guardConfigPath === undefined ? {} : { guardConfigPath: deps.guardConfigPath }),
+          ...(deps.guardStateDir === undefined ? {} : { guardStateDir: deps.guardStateDir }),
+          ...(deps.policyDbPath === undefined ? {} : { policyDbPath: deps.policyDbPath }),
+          ...(deps.preventRepeatLargeReadEnabled === undefined
+            ? {}
+            : { preventRepeatLargeReadEnabled: deps.preventRepeatLargeReadEnabled }),
+          ...(deps.preventRunawayCommandEnabled === undefined
+            ? {}
+            : { preventRunawayCommandEnabled: deps.preventRunawayCommandEnabled }),
+        });
+        if (efficiencyResult.decision === 'deny' && efficiencyResult.reason !== undefined) {
+          recordCopilotDecision(deps, {
+            action: 'deny',
+            ruleId: efficiencyResult.ruleId ?? 'efficiency_guard',
+            reason: efficiencyResult.reason,
+            command: efficiencyResult.targetEncoded ?? toolName,
+            cwd,
+          });
+          return {
+            stdoutJson: {
+              permissionDecision: 'deny',
+              permissionDecisionReason: efficiencyResult.reason,
+            },
+          };
         }
       }
 
