@@ -24,7 +24,7 @@
 | **Antigravity** | `antigravity` | 四色琉璃「拱形 A」斗篷帽 × 冰透白玻璃小灵 | 紧凑无波浪官方「拱形 A」雾面光学琉璃帽（Google 四色 `#FBBC05`/`#EA4335`/`#34A853`/`#4285F4` 丝滑弥散）+ 冰透月光白光学玻璃圆球（额头承接彩虹折射光）+ 极简深曜石双眸 | `agent_mascot_antigravity.png` | `mascot_antigravity.png` |
 | **Claude Code（常态）** | `claude-code` | 呆萌暖陶土小方怪（Clawd 原版） | 哑光暖陶土 `#D97757` + 暖米白 `#F4ECE2` 倒角边 + 温和发光双眸 | `agent_mascot_claude-code.png` | `mascot_claude-code.png` |
 | **Claude Code（星芒台灯）** | `claude-code` | 书房星芒小台灯 Clawd（C3 双形态） | 暖陶土四脚小方怪 + 暖米白骨瓷面框 + 顶部内嵌暖琥珀立体星芒灯芯（默认运行态自动点亮，支持设置页手动切换） | `agent_mascot_claude-code_lamp.png` | `mascot_claude-code_lamp.png` |
-| **Codex** | `codex` | 六重编织万花筒陀螺核（X1） | 彻底告别方盒子：抛光纯白陶瓷 `#F2F4F7` × 拉丝钛银立体编织六角花结本体 + 中心正六边形深黑核冰白双眼 | `agent_mascot_codex.png` | `mascot_codex.png` |
+| **Codex** | `codex` | 单层白瓷钛银六重编织核（X2 旗舰版） | 彻底切除冗余第二层夹层：加厚一体单层立体起伏编织（~80% 厚釉浅白陶瓷 `#F6F8FB` 主导 × ~20% 拉丝五级 CNC 钛银嵌边与厚侧壁 + 亮银钻石切边）+ 编织内隙深嵌哑光深枪灰同心微纹 CNC 机芯底盘 + 框高于屏的平切钛银六角框与深内凹纯平黑屏 + 清透冰蓝双眼 `#8BE4FF` | `agent_mascot_codex.png` | `mascot_codex.png` |
 | **Pi（三色默认）** | `pi` | 包豪斯三色积木小怪（P1 V2） | 严格还原 `pi.dev` 官方三色（珊瑚红 `#F09082` 平顶倒 L × 湖海蓝 `#4D9ABF` 阶梯基座 × 暖金黄 `#F1BE58` 竖块）+ 暗钛框亮屏双眼，平底干净落地 | `agent_mascot_pi.png` | `mascot_pi.png` |
 | **Pi（黑白变体）** | `pi` | 包豪斯黑白积木小怪（双配色） | 与三色版 100% 同模，纯白陶瓷 `#F4F6F9` × 冷珠灰 `#D9DFE8` 拼块（致敬 `pi.dev` 官方黑白标，支持设置页一键切换） | `agent_mascot_pi_mono.png` | `mascot_pi_mono.png` |
 | **WorkBuddy** | `workbuddy` | 薄荷青白圆润搭子机器人 | 保留原版无手臂圆润萌态（无痕抹除肚子正面竖线）：纯白无缝胶囊 `#F0FAF8` + 清透薄荷翡翠 `#00C896` 耳罩/双天线/微笑 `^ ^` 双眸 | `agent_mascot_workbuddy.png` | `mascot_workbuddy.png` |
