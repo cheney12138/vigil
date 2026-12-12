@@ -39,12 +39,17 @@ final class AccessibilityTrustMonitor {
         refresh()
     }
 
-    func startPolling() {
-        refresh()
+    func startPolling(deferInitialRefresh: Bool = false) {
+        if !deferInitialRefresh {
+            refresh()
+        }
         if let pollTask, !pollTask.isCancelled {
             return
         }
         pollTask = Task { @MainActor [weak self] in
+            if deferInitialRefresh {
+                self?.refresh()
+            }
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
                 guard !Task.isCancelled, let self else { break }
@@ -53,8 +58,8 @@ final class AccessibilityTrustMonitor {
         }
     }
 
-    func resumePolling() {
-        startPolling()
+    func resumePolling(deferInitialRefresh: Bool = false) {
+        startPolling(deferInitialRefresh: deferInitialRefresh)
     }
 
     func restartPolling() {
@@ -222,6 +227,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     private var window: SettingsPanelWindow?
     private var appBecomeActiveObserver: NSObjectProtocol?
+    private var pendingSystemRefreshTask: Task<Void, Never>?
 
     static func shouldPollAccessibility(for tab: SettingsTab) -> Bool {
         tab == .about || tab == .rulesAndAudit
@@ -274,8 +280,26 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     deinit {
+        pendingSystemRefreshTask?.cancel()
         if let appBecomeActiveObserver {
             NotificationCenter.default.removeObserver(appBecomeActiveObserver)
+        }
+    }
+
+    /// 在菜单栏面板打开后异步预热设置窗口与 SwiftUI 宿主，避免首次点击瓷砖时冷启动停顿。
+    func preloadWindowIfNeeded() {
+        guard !Self.isRunningTests, window == nil else { return }
+        _ = ensureWindow()
+    }
+
+    private func scheduleDeferredSystemStatusRefresh() {
+        guard !Self.isRunningTests else { return }
+        pendingSystemRefreshTask?.cancel()
+        pendingSystemRefreshTask = Task { @MainActor [weak self] in
+            await Task.yield()
+            guard !Task.isCancelled, let self else { return }
+            self.accessibilityMonitor.refresh()
+            self.loginItemModel.refresh()
         }
     }
 
@@ -313,18 +337,22 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         suppressAutoTour: Bool = false
     ) {
         Self.activeController = self
-        if visibilityModel.isVisible {
-            if let tab {
-                navigation.navigate(to: tab, workshopSubtab: workshopSubtab)
-            } else if let workshopSubtab {
-                navigation.selectWorkshopSubtab(workshopSubtab)
-            }
-        } else {
-            if let tab {
-                navigation.selectedTab = tab
-            }
-            if let workshopSubtab {
-                navigation.workshopSubtab = workshopSubtab
+        var instantTx = Transaction()
+        instantTx.disablesAnimations = true
+        withTransaction(instantTx) {
+            if visibilityModel.isVisible {
+                if let tab {
+                    navigation.navigate(to: tab, workshopSubtab: workshopSubtab)
+                } else if let workshopSubtab {
+                    navigation.selectWorkshopSubtab(workshopSubtab)
+                }
+            } else {
+                if let tab {
+                    navigation.selectedTab = tab
+                }
+                if let workshopSubtab {
+                    navigation.workshopSubtab = workshopSubtab
+                }
             }
         }
         if !Self.isRunningTests,
@@ -337,19 +365,31 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let targetWindow = ensureWindow()
         visibilityModel.isVisible = true
         if Self.shouldPollAccessibility(for: navigation.selectedTab) {
-            accessibilityMonitor.resumePolling()
+            accessibilityMonitor.resumePolling(deferInitialRefresh: !Self.isRunningTests)
         } else {
             accessibilityMonitor.stopPolling()
-            accessibilityMonitor.refresh()
+            if Self.isRunningTests {
+                accessibilityMonitor.refresh()
+            }
         }
-        loginItemModel.refresh()
 
         // 单元测试环境下不抢占前台焦点、不上屏真实设置窗口，避免每次跑 swift test 弹出设置面板。
         if !Self.isRunningTests {
+            // 上屏前同步刷新 SwiftUI 宿主视图与窗口后备缓冲，彻底消除打开瞬间闪现旧 Tab 再切页的残影。
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            targetWindow.contentView?.needsLayout = true
+            targetWindow.contentView?.layoutSubtreeIfNeeded()
+            targetWindow.displayIfNeeded()
+            CATransaction.commit()
+
             NSApp?.activate(ignoringOtherApps: true)
             targetWindow.makeKeyAndOrderFront(nil)
             targetWindow.orderFrontRegardless()
             _ = targetWindow.makeFirstResponder(nil)
+            scheduleDeferredSystemStatusRefresh()
+        } else {
+            loginItemModel.refresh()
         }
     }
 
@@ -365,11 +405,14 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     func windowDidBecomeKey(_ notification: Notification) {
         _ = window?.makeFirstResponder(nil)
         if visibilityModel.isVisible && Self.shouldPollAccessibility(for: navigation.selectedTab) {
-            accessibilityMonitor.resumePolling()
-        } else {
-            accessibilityMonitor.refresh()
+            accessibilityMonitor.resumePolling(deferInitialRefresh: !Self.isRunningTests)
         }
-        loginItemModel.refresh()
+        if Self.isRunningTests {
+            accessibilityMonitor.refresh()
+            loginItemModel.refresh()
+        } else {
+            scheduleDeferredSystemStatusRefresh()
+        }
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -460,8 +503,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.accessibilityMonitor.refresh()
-                    self?.loginItemModel.refresh()
+                    self?.scheduleDeferredSystemStatusRefresh()
                 }
             }
         }

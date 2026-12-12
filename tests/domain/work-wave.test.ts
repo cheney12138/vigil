@@ -5089,6 +5089,7 @@ describe('buildWorkspaceSummaries · Steering 插入新 Turn 与 kill 子任务�
             endedAt: undefined,
             startedAt: TS + 5_000,
             currentStepLabel: '正在执行 npm test',
+            lastErrorMessage: 'Request timed out after 60s',
             touchedFiles: [],
           }),
         ],

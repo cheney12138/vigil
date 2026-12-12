@@ -17,8 +17,15 @@ export interface PolicyHitRecordInput {
   readonly agent: string;
   readonly projectKey?: string;
   readonly ruleId: string;
-  readonly ruleKind: 'code_rule' | 'command_guard' | 'delivery_contract' | 'efficiency_guard' | 'other';
-  readonly decision: 'deny' | 'confirm' | 'allow';
+  readonly ruleKind:
+    | 'code_rule'
+    | 'command_guard'
+    | 'delivery_contract'
+    | 'efficiency_guard'
+    | 'skill_runtime'
+    | 'file_hint'
+    | 'other';
+  readonly decision: 'deny' | 'confirm' | 'allow' | 'warn';
   readonly toolName?: string;
   readonly target?: string;
   readonly assetId?: string;

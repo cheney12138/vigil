@@ -1055,23 +1055,26 @@ public struct GuardrailAlert: Codable, Equatable, Sendable {
     public let proactiveBanner: Bool
     public let reason: String
     public let steeringPrompt: String
+    public let actionHint: String?
 
     public init(
         code: String,
         severity: String,
         proactiveBanner: Bool,
         reason: String,
-        steeringPrompt: String
+        steeringPrompt: String,
+        actionHint: String? = nil
     ) {
         self.code = code
         self.severity = severity
         self.proactiveBanner = proactiveBanner
         self.reason = reason
         self.steeringPrompt = steeringPrompt
+        self.actionHint = actionHint
     }
 
     private enum CodingKeys: String, CodingKey {
-        case code, severity, proactiveBanner, reason, steeringPrompt
+        case code, severity, proactiveBanner, reason, steeringPrompt, actionHint
     }
 
     public init(from decoder: Decoder) throws {
@@ -1081,6 +1084,7 @@ public struct GuardrailAlert: Codable, Equatable, Sendable {
         proactiveBanner = container.tolerant(Bool.self, forKey: .proactiveBanner) ?? false
         reason = container.tolerant(String.self, forKey: .reason) ?? ""
         steeringPrompt = container.tolerant(String.self, forKey: .steeringPrompt) ?? ""
+        actionHint = container.tolerant(String.self, forKey: .actionHint)
     }
 
     public var isRed: Bool { severity == "red" }
@@ -1482,6 +1486,253 @@ public struct LlmUsageSummary: Codable, Sendable, Equatable {
         avgLatencyMs = try container.decodeIfPresent(Double.self, forKey: .avgLatencyMs) ?? 0
         lastCallAt = try container.decodeIfPresent(Double.self, forKey: .lastCallAt)
         ledgerPath = try container.decodeIfPresent(String.self, forKey: .ledgerPath)
+    }
+}
+
+public struct LlmUsageCategoryBreakdown: Codable, Equatable, Sendable, Identifiable {
+    public var id: String { reason }
+
+    public let reason: String
+    public let label: String
+    public let triggerNote: String
+    public let remoteCalls: Int
+    public let localCacheHits: Int
+    public let degradedCalls: Int
+    public let promptTokens: Int
+    public let completionTokens: Int
+    public let totalTokens: Int
+    public let promptCacheHitTokens: Int
+    public let avgLatencyMs: Int
+    public let lastCallAt: Double?
+
+    public init(
+        reason: String = "other",
+        label: String = "",
+        triggerNote: String = "",
+        remoteCalls: Int = 0,
+        localCacheHits: Int = 0,
+        degradedCalls: Int = 0,
+        promptTokens: Int = 0,
+        completionTokens: Int = 0,
+        totalTokens: Int = 0,
+        promptCacheHitTokens: Int = 0,
+        avgLatencyMs: Int = 0,
+        lastCallAt: Double? = nil
+    ) {
+        self.reason = reason
+        self.label = label
+        self.triggerNote = triggerNote
+        self.remoteCalls = remoteCalls
+        self.localCacheHits = localCacheHits
+        self.degradedCalls = degradedCalls
+        self.promptTokens = promptTokens
+        self.completionTokens = completionTokens
+        self.totalTokens = totalTokens
+        self.promptCacheHitTokens = promptCacheHitTokens
+        self.avgLatencyMs = avgLatencyMs
+        self.lastCallAt = lastCallAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case reason, label, triggerNote
+        case remoteCalls, localCacheHits, degradedCalls
+        case promptTokens, completionTokens, totalTokens, promptCacheHitTokens
+        case avgLatencyMs, lastCallAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        reason = container.tolerant(String.self, forKey: .reason) ?? "other"
+        label = container.tolerant(String.self, forKey: .label) ?? ""
+        triggerNote = container.tolerant(String.self, forKey: .triggerNote) ?? ""
+        remoteCalls = container.tolerant(Int.self, forKey: .remoteCalls) ?? 0
+        localCacheHits = container.tolerant(Int.self, forKey: .localCacheHits) ?? 0
+        degradedCalls = container.tolerant(Int.self, forKey: .degradedCalls) ?? 0
+        promptTokens = container.tolerant(Int.self, forKey: .promptTokens) ?? 0
+        completionTokens = container.tolerant(Int.self, forKey: .completionTokens) ?? 0
+        totalTokens = container.tolerant(Int.self, forKey: .totalTokens) ?? 0
+        promptCacheHitTokens = container.tolerant(Int.self, forKey: .promptCacheHitTokens) ?? 0
+        avgLatencyMs = container.tolerant(Int.self, forKey: .avgLatencyMs) ?? 0
+        lastCallAt = container.tolerant(Double.self, forKey: .lastCallAt)
+    }
+}
+
+public struct LlmUsageWindowStats: Codable, Equatable, Sendable {
+    public static let empty = LlmUsageWindowStats()
+
+    public let remoteCalls: Int
+    public let localCacheHits: Int
+    public let degradedCalls: Int
+    public let promptTokens: Int
+    public let completionTokens: Int
+    public let totalTokens: Int
+    public let promptCacheHitTokens: Int
+    public let avgLatencyMs: Int
+    public let lastCallAt: Double?
+    public let byCategory: [LlmUsageCategoryBreakdown]
+
+    /// 输入前缀缓存命中率（0…100 的百分比整数；没有输入 Token 时为 nil）。
+    public var promptCacheHitRate: Int? {
+        guard promptTokens > 0 else { return nil }
+        let rate = (Double(promptCacheHitTokens) / Double(promptTokens)) * 100.0
+        return min(100, max(0, Int(rate.rounded())))
+    }
+
+    public var totalEvents: Int {
+        remoteCalls + localCacheHits + degradedCalls
+    }
+
+    public init(
+        remoteCalls: Int = 0,
+        localCacheHits: Int = 0,
+        degradedCalls: Int = 0,
+        promptTokens: Int = 0,
+        completionTokens: Int = 0,
+        totalTokens: Int = 0,
+        promptCacheHitTokens: Int = 0,
+        avgLatencyMs: Int = 0,
+        lastCallAt: Double? = nil,
+        byCategory: [LlmUsageCategoryBreakdown] = []
+    ) {
+        self.remoteCalls = remoteCalls
+        self.localCacheHits = localCacheHits
+        self.degradedCalls = degradedCalls
+        self.promptTokens = promptTokens
+        self.completionTokens = completionTokens
+        self.totalTokens = totalTokens
+        self.promptCacheHitTokens = promptCacheHitTokens
+        self.avgLatencyMs = avgLatencyMs
+        self.lastCallAt = lastCallAt
+        self.byCategory = byCategory
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case remoteCalls, localCacheHits, degradedCalls
+        case promptTokens, completionTokens, totalTokens, promptCacheHitTokens
+        case avgLatencyMs, lastCallAt, byCategory
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        remoteCalls = container.tolerant(Int.self, forKey: .remoteCalls) ?? 0
+        localCacheHits = container.tolerant(Int.self, forKey: .localCacheHits) ?? 0
+        degradedCalls = container.tolerant(Int.self, forKey: .degradedCalls) ?? 0
+        promptTokens = container.tolerant(Int.self, forKey: .promptTokens) ?? 0
+        completionTokens = container.tolerant(Int.self, forKey: .completionTokens) ?? 0
+        totalTokens = container.tolerant(Int.self, forKey: .totalTokens) ?? 0
+        promptCacheHitTokens = container.tolerant(Int.self, forKey: .promptCacheHitTokens) ?? 0
+        avgLatencyMs = container.tolerant(Int.self, forKey: .avgLatencyMs) ?? 0
+        lastCallAt = container.tolerant(Double.self, forKey: .lastCallAt)
+        byCategory = container.lossyArray(LlmUsageCategoryBreakdown.self, forKey: .byCategory)
+    }
+}
+
+public struct LlmUsageAuditRecord: Codable, Equatable, Sendable, Identifiable {
+    public var id: String {
+        "\(ts)|\(provider)|\(model)|\(reason)|\(targetId)|\(sessionId)|\(outcome)|\(totalTokens)|\(latencyMs)"
+    }
+
+    public let ts: Double
+    public let provider: String
+    public let model: String
+    public let sessionId: String
+    public let targetId: String
+    public let reason: String
+    public let outcome: String
+    public let promptTokens: Int
+    public let completionTokens: Int
+    public let totalTokens: Int
+    public let promptCacheHitTokens: Int
+    public let latencyMs: Int
+
+    public init(
+        ts: Double = 0,
+        provider: String = "unknown",
+        model: String = "unknown",
+        sessionId: String = "",
+        targetId: String = "",
+        reason: String = "other",
+        outcome: String = "remote_call",
+        promptTokens: Int = 0,
+        completionTokens: Int = 0,
+        totalTokens: Int = 0,
+        promptCacheHitTokens: Int = 0,
+        latencyMs: Int = 0
+    ) {
+        self.ts = ts
+        self.provider = provider
+        self.model = model
+        self.sessionId = sessionId
+        self.targetId = targetId
+        self.reason = reason
+        self.outcome = outcome
+        self.promptTokens = promptTokens
+        self.completionTokens = completionTokens
+        self.totalTokens = totalTokens
+        self.promptCacheHitTokens = promptCacheHitTokens
+        self.latencyMs = latencyMs
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ts, provider, model, sessionId, targetId, reason, outcome
+        case promptTokens, completionTokens, totalTokens, promptCacheHitTokens, latencyMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        ts = container.tolerant(Double.self, forKey: .ts) ?? 0
+        provider = container.tolerant(String.self, forKey: .provider) ?? "unknown"
+        model = container.tolerant(String.self, forKey: .model) ?? "unknown"
+        sessionId = container.tolerant(String.self, forKey: .sessionId) ?? ""
+        targetId = container.tolerant(String.self, forKey: .targetId) ?? ""
+        reason = container.tolerant(String.self, forKey: .reason) ?? "other"
+        outcome = container.tolerant(String.self, forKey: .outcome) ?? "remote_call"
+        promptTokens = container.tolerant(Int.self, forKey: .promptTokens) ?? 0
+        completionTokens = container.tolerant(Int.self, forKey: .completionTokens) ?? 0
+        totalTokens = container.tolerant(Int.self, forKey: .totalTokens) ?? 0
+        promptCacheHitTokens = container.tolerant(Int.self, forKey: .promptCacheHitTokens) ?? 0
+        latencyMs = container.tolerant(Int.self, forKey: .latencyMs) ?? 0
+    }
+}
+
+public struct LlmUsageAuditSnapshot: Codable, Equatable, Sendable {
+    public static let empty = LlmUsageAuditSnapshot()
+
+    public let generatedAt: Double
+    public let ledgerPath: String?
+    public let today: LlmUsageWindowStats
+    public let last7Days: LlmUsageWindowStats
+    public let allTime: LlmUsageWindowStats
+    public let recentRecords: [LlmUsageAuditRecord]
+
+    public init(
+        generatedAt: Double = 0,
+        ledgerPath: String? = nil,
+        today: LlmUsageWindowStats = .empty,
+        last7Days: LlmUsageWindowStats = .empty,
+        allTime: LlmUsageWindowStats = .empty,
+        recentRecords: [LlmUsageAuditRecord] = []
+    ) {
+        self.generatedAt = generatedAt
+        self.ledgerPath = ledgerPath
+        self.today = today
+        self.last7Days = last7Days
+        self.allTime = allTime
+        self.recentRecords = recentRecords
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case generatedAt, ledgerPath, today, last7Days, allTime, recentRecords
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        generatedAt = container.tolerant(Double.self, forKey: .generatedAt) ?? 0
+        ledgerPath = container.tolerant(String.self, forKey: .ledgerPath)
+        today = container.tolerant(LlmUsageWindowStats.self, forKey: .today) ?? .empty
+        last7Days = container.tolerant(LlmUsageWindowStats.self, forKey: .last7Days) ?? .empty
+        allTime = container.tolerant(LlmUsageWindowStats.self, forKey: .allTime) ?? .empty
+        recentRecords = container.lossyArray(LlmUsageAuditRecord.self, forKey: .recentRecords)
     }
 }
 
@@ -2388,6 +2639,7 @@ public struct WaveWorkerSummary: Codable, Sendable, Identifiable, Equatable {
     public let steeringGuidance: SteeringGuidance?
     public let multicaIssue: MulticaIssueContext?
     public let stalledDetail: String?
+    public let stalledActionability: String?
     public let sourcePath: String?
 
     private enum CodingKeys: String, CodingKey {
@@ -2395,7 +2647,7 @@ public struct WaveWorkerSummary: Codable, Sendable, Identifiable, Equatable {
         case evidenceLevel, turnId, representativeEpisodeId, stageTitle, whatChanged
         case decisionNote, cacheHit, startedAt, endedAt, actionCount, mutationCount
         case verifyPassCount, verifyFailCount, microSteps, touchedFiles, inspectedFiles
-        case steeringGuidance, multicaIssue, stalledDetail, sourcePath
+        case steeringGuidance, multicaIssue, stalledDetail, stalledActionability, sourcePath
     }
 
     public init(from decoder: Decoder) throws {
@@ -2427,8 +2679,12 @@ public struct WaveWorkerSummary: Codable, Sendable, Identifiable, Equatable {
         steeringGuidance = container.tolerant(SteeringGuidance.self, forKey: .steeringGuidance)
         multicaIssue = container.tolerant(MulticaIssueContext.self, forKey: .multicaIssue)
         stalledDetail = container.tolerant(String.self, forKey: .stalledDetail)
+        stalledActionability = container.tolerant(String.self, forKey: .stalledActionability)
         sourcePath = container.tolerant(String.self, forKey: .sourcePath)
     }
+
+    public var isSoftSlow: Bool { liveState == .stalled && stalledActionability == "wait_for_timeout" }
+    public var isHardStalled: Bool { liveState == .stalled && !isSoftSlow }
 
     public var durationSeconds: Double? {
         guard let endedAt else { return nil }
@@ -2473,6 +2729,7 @@ public struct WaveWorkerSummary: Codable, Sendable, Identifiable, Equatable {
             steeringGuidance: steeringGuidance,
             multicaIssue: multicaIssue,
             stalledDetail: liveState == .stalled ? stalledDetail : nil,
+            stalledActionability: liveState == .stalled ? stalledActionability : nil,
             sourcePath: sourcePath
         )
     }
@@ -2505,6 +2762,7 @@ public struct WaveWorkerSummary: Codable, Sendable, Identifiable, Equatable {
         steeringGuidance: SteeringGuidance?,
         multicaIssue: MulticaIssueContext?,
         stalledDetail: String? = nil,
+        stalledActionability: String? = nil,
         sourcePath: String? = nil
     ) {
         self.sessionId = sessionId
@@ -2534,6 +2792,7 @@ public struct WaveWorkerSummary: Codable, Sendable, Identifiable, Equatable {
         self.steeringGuidance = steeringGuidance
         self.multicaIssue = multicaIssue
         self.stalledDetail = stalledDetail
+        self.stalledActionability = stalledActionability
         self.sourcePath = sourcePath
     }
 }
@@ -4766,13 +5025,18 @@ public struct AssetAiReview: Codable, Sendable, Equatable {
     public let modelId: String
     public let verdict: AssetReviewVerdict
     public let summary: String
+    public let whyDistilled: String?
+    public let applicability: String?
+    public let adoptionAdvice: String?
     public let risks: [String]
     public let coveredBy: AssetReviewCoveredBy?
     public let proposals: [AssetReviewProposal]
     public let reviewedAt: Double
 
     private enum CodingKeys: String, CodingKey {
-        case candidateId, sourceDigest, modelId, verdict, summary, risks, coveredBy, proposals, reviewedAt
+        case candidateId, sourceDigest, modelId, verdict, summary
+        case whyDistilled, applicability, adoptionAdvice
+        case risks, coveredBy, proposals, reviewedAt
     }
 
     public init(
@@ -4781,6 +5045,9 @@ public struct AssetAiReview: Codable, Sendable, Equatable {
         modelId: String,
         verdict: AssetReviewVerdict,
         summary: String,
+        whyDistilled: String? = nil,
+        applicability: String? = nil,
+        adoptionAdvice: String? = nil,
         risks: [String] = [],
         coveredBy: AssetReviewCoveredBy? = nil,
         proposals: [AssetReviewProposal] = [],
@@ -4791,6 +5058,9 @@ public struct AssetAiReview: Codable, Sendable, Equatable {
         self.modelId = modelId
         self.verdict = verdict
         self.summary = summary
+        self.whyDistilled = whyDistilled
+        self.applicability = applicability
+        self.adoptionAdvice = adoptionAdvice
         self.risks = risks
         self.coveredBy = coveredBy
         self.proposals = proposals
@@ -4804,6 +5074,9 @@ public struct AssetAiReview: Codable, Sendable, Equatable {
         modelId = container.tolerant(String.self, forKey: .modelId) ?? ""
         verdict = container.tolerant(AssetReviewVerdict.self, forKey: .verdict) ?? .narrowScope
         summary = container.tolerant(String.self, forKey: .summary) ?? ""
+        whyDistilled = container.tolerant(String.self, forKey: .whyDistilled)
+        applicability = container.tolerant(String.self, forKey: .applicability)
+        adoptionAdvice = container.tolerant(String.self, forKey: .adoptionAdvice)
         risks = container.tolerant([String].self, forKey: .risks) ?? []
         coveredBy = container.tolerant(AssetReviewCoveredBy.self, forKey: .coveredBy)
         proposals = container.tolerant([AssetReviewProposal].self, forKey: .proposals) ?? []
@@ -4855,6 +5128,37 @@ public struct AssetOverrideDraft: Codable, Sendable, Equatable {
     }
 }
 
+public struct GateDecisionStep: Codable, Sendable, Equatable {
+    public let gateId: String
+    public let gateLabel: String
+    public let outcome: String
+    public let reason: String
+
+    private enum CodingKeys: String, CodingKey {
+        case gateId, gateLabel, outcome, reason
+    }
+
+    public init(
+        gateId: String = "",
+        gateLabel: String = "",
+        outcome: String = "pass",
+        reason: String = ""
+    ) {
+        self.gateId = gateId
+        self.gateLabel = gateLabel
+        self.outcome = outcome
+        self.reason = reason
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        gateId = container.tolerant(String.self, forKey: .gateId) ?? ""
+        gateLabel = container.tolerant(String.self, forKey: .gateLabel) ?? ""
+        outcome = container.tolerant(String.self, forKey: .outcome) ?? "skipped"
+        reason = container.tolerant(String.self, forKey: .reason) ?? ""
+    }
+}
+
 public struct AssetShadowReplaySummary: Codable, Sendable, Equatable {
     public let windowDays: Int
     public let scannedInvocations: Int
@@ -4865,11 +5169,15 @@ public struct AssetShadowReplaySummary: Codable, Sendable, Equatable {
     public let confidenceLevel: String
     public let headline: String
     public let sampleMatches: [String]
+    public let verified: Bool?
+    public let sampleFalsePositives: [String]
+    public let overBroadWarning: String?
 
     private enum CodingKeys: String, CodingKey {
         case windowDays, scannedInvocations, matchedFailureCount
         case potentialFalsePositiveCount, falsePositiveRate, estimatedAvoidedTokens
         case confidenceLevel, headline, sampleMatches
+        case verified, sampleFalsePositives, overBroadWarning
     }
 
     public init(
@@ -4881,7 +5189,10 @@ public struct AssetShadowReplaySummary: Codable, Sendable, Equatable {
         estimatedAvoidedTokens: Int = 0,
         confidenceLevel: String = "insufficient",
         headline: String = "",
-        sampleMatches: [String] = []
+        sampleMatches: [String] = [],
+        verified: Bool? = nil,
+        sampleFalsePositives: [String] = [],
+        overBroadWarning: String? = nil
     ) {
         self.windowDays = windowDays
         self.scannedInvocations = scannedInvocations
@@ -4892,6 +5203,9 @@ public struct AssetShadowReplaySummary: Codable, Sendable, Equatable {
         self.confidenceLevel = confidenceLevel
         self.headline = headline
         self.sampleMatches = sampleMatches
+        self.verified = verified
+        self.sampleFalsePositives = sampleFalsePositives
+        self.overBroadWarning = overBroadWarning
     }
 
     public init(from decoder: Decoder) throws {
@@ -4905,6 +5219,9 @@ public struct AssetShadowReplaySummary: Codable, Sendable, Equatable {
         confidenceLevel = container.tolerant(String.self, forKey: .confidenceLevel) ?? "insufficient"
         headline = container.tolerant(String.self, forKey: .headline) ?? ""
         sampleMatches = container.tolerant([String].self, forKey: .sampleMatches) ?? []
+        verified = container.tolerant(Bool.self, forKey: .verified)
+        sampleFalsePositives = container.tolerant([String].self, forKey: .sampleFalsePositives) ?? []
+        overBroadWarning = container.tolerant(String.self, forKey: .overBroadWarning)
     }
 }
 
@@ -4936,6 +5253,13 @@ public struct AssetCandidate: Codable, Sendable, Identifiable, Equatable {
     public let sourceDigest: String?
     public let aiReview: AssetAiReview?
     public let shadowReplay: AssetShadowReplaySummary?
+    public let detectorId: String?
+    public let detectorLabel: String?
+    public let decisionTrace: [GateDecisionStep]
+    public let overBroadWarning: String?
+    public let downgradedFromL3Reason: String?
+    public let triggeredInLiveFlow: Bool
+    public let originModel: String?
     public let precomputedCleanedDiffLines: [String]
     public let precomputedL3HookLines: [String]
 
@@ -4952,6 +5276,8 @@ public struct AssetCandidate: Codable, Sendable, Identifiable, Equatable {
         case featureKey, categoryLabel, title, draftContent, targetPath, displayTargetPath
         case writeMode, previewDiff, canWrite, targetOptions, hitCount, distinctSessionCount
         case totalFollowupTokens, confidence, latestAt, evidences, sourceDigest, aiReview, shadowReplay
+        case detectorId, detectorLabel, decisionTrace, overBroadWarning
+        case downgradedFromL3Reason, triggeredInLiveFlow, originModel
     }
 
     public init(
@@ -4981,7 +5307,14 @@ public struct AssetCandidate: Codable, Sendable, Identifiable, Equatable {
         evidences: [AssetEvidenceSnippet] = [],
         sourceDigest: String? = nil,
         aiReview: AssetAiReview? = nil,
-        shadowReplay: AssetShadowReplaySummary? = nil
+        shadowReplay: AssetShadowReplaySummary? = nil,
+        detectorId: String? = nil,
+        detectorLabel: String? = nil,
+        decisionTrace: [GateDecisionStep] = [],
+        overBroadWarning: String? = nil,
+        downgradedFromL3Reason: String? = nil,
+        triggeredInLiveFlow: Bool = false,
+        originModel: String? = nil
     ) {
         self.id = id
         self.fingerprint = fingerprint
@@ -5010,6 +5343,13 @@ public struct AssetCandidate: Codable, Sendable, Identifiable, Equatable {
         self.sourceDigest = sourceDigest
         self.aiReview = aiReview
         self.shadowReplay = shadowReplay
+        self.detectorId = detectorId
+        self.detectorLabel = detectorLabel
+        self.decisionTrace = decisionTrace
+        self.overBroadWarning = overBroadWarning
+        self.downgradedFromL3Reason = downgradedFromL3Reason
+        self.triggeredInLiveFlow = triggeredInLiveFlow
+        self.originModel = originModel
         let rawDiff = previewDiff.isEmpty ? draftContent : previewDiff
         self.precomputedCleanedDiffLines = Self.computeCleanedDiffLines(from: rawDiff)
         self.precomputedL3HookLines = exportKind == .l3Hook
@@ -5046,6 +5386,13 @@ public struct AssetCandidate: Codable, Sendable, Identifiable, Equatable {
         sourceDigest = container.tolerant(String.self, forKey: .sourceDigest)
         aiReview = container.tolerant(AssetAiReview.self, forKey: .aiReview)
         shadowReplay = container.tolerant(AssetShadowReplaySummary.self, forKey: .shadowReplay)
+        detectorId = container.tolerant(String.self, forKey: .detectorId)
+        detectorLabel = container.tolerant(String.self, forKey: .detectorLabel)
+        decisionTrace = container.lossyArray(GateDecisionStep.self, forKey: .decisionTrace)
+        overBroadWarning = container.tolerant(String.self, forKey: .overBroadWarning)
+        downgradedFromL3Reason = container.tolerant(String.self, forKey: .downgradedFromL3Reason)
+        triggeredInLiveFlow = container.tolerant(Bool.self, forKey: .triggeredInLiveFlow) ?? false
+        originModel = container.tolerant(String.self, forKey: .originModel)
         let rawDiff = previewDiff.isEmpty ? draftContent : previewDiff
         precomputedCleanedDiffLines = Self.computeCleanedDiffLines(from: rawDiff)
         precomputedL3HookLines = exportKind == .l3Hook
@@ -5375,6 +5722,831 @@ public struct AssetDecisionResult: Codable, Sendable, Equatable {
 }
 
 // ============================================================================
+// Distillation v2 Models (5-Atom Kernel Policy, Trace, Migration & Live Prompts)
+// ============================================================================
+
+public struct DistillPolicyPatch: Codable, Sendable, Equatable {
+    public let engineVersion: Int?
+    public let strictness: String?
+    public let enabledDetectors: [String: Bool]?
+    public let liveStripEnabled: Bool?
+    public let idleSemanticBudgetPerDay: Int?
+    public let autoDeliveryContractsEnabled: Bool?
+    public let autoL2ScriptsEnabled: Bool?
+
+    public init(
+        engineVersion: Int? = nil,
+        strictness: String? = nil,
+        enabledDetectors: [String: Bool]? = nil,
+        liveStripEnabled: Bool? = nil,
+        idleSemanticBudgetPerDay: Int? = nil,
+        autoDeliveryContractsEnabled: Bool? = nil,
+        autoL2ScriptsEnabled: Bool? = nil
+    ) {
+        self.engineVersion = engineVersion
+        self.strictness = strictness
+        self.enabledDetectors = enabledDetectors
+        self.liveStripEnabled = liveStripEnabled
+        self.idleSemanticBudgetPerDay = idleSemanticBudgetPerDay
+        self.autoDeliveryContractsEnabled = autoDeliveryContractsEnabled
+        self.autoL2ScriptsEnabled = autoL2ScriptsEnabled
+    }
+}
+
+public struct DistillPolicyConfig: Codable, Sendable, Equatable {
+    public static let allDetectorIds: [String] = [
+        "approval_reject_exact",
+        "wave_rollback_context",
+        "real_env_trap",
+        "l1_violation_upgrade",
+        "semantic_correction",
+        "workflow_skill",
+    ]
+
+    public static let defaultEnabledDetectors: [String: Bool] = [
+        "approval_reject_exact": true,
+        "wave_rollback_context": true,
+        "real_env_trap": true,
+        "l1_violation_upgrade": true,
+        "semantic_correction": true,
+        "workflow_skill": true,
+    ]
+
+    public static let `default` = DistillPolicyConfig()
+
+    public let engineVersion: Int
+    public let strictness: String
+    public let enabledDetectors: [String: Bool]
+    public let liveStripEnabled: Bool
+    public let idleSemanticBudgetPerDay: Int
+    public let autoDeliveryContractsEnabled: Bool
+    public let autoL2ScriptsEnabled: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case engineVersion, strictness, enabledDetectors
+        case liveStripEnabled, idleSemanticBudgetPerDay
+        case autoDeliveryContractsEnabled, autoL2ScriptsEnabled
+    }
+
+    public init(
+        engineVersion: Int = 2,
+        strictness: String = "strict",
+        enabledDetectors: [String: Bool] = DistillPolicyConfig.defaultEnabledDetectors,
+        liveStripEnabled: Bool = true,
+        idleSemanticBudgetPerDay: Int = 15,
+        autoDeliveryContractsEnabled: Bool = false,
+        autoL2ScriptsEnabled: Bool = true
+    ) {
+        self.engineVersion = engineVersion
+        self.strictness = strictness
+        self.enabledDetectors = Self.defaultEnabledDetectors.merging(enabledDetectors) { _, new in new }
+        self.liveStripEnabled = liveStripEnabled
+        self.idleSemanticBudgetPerDay = max(0, idleSemanticBudgetPerDay)
+        self.autoDeliveryContractsEnabled = autoDeliveryContractsEnabled
+        self.autoL2ScriptsEnabled = autoL2ScriptsEnabled
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        engineVersion = container.tolerant(Int.self, forKey: .engineVersion) ?? 2
+        strictness = container.tolerant(String.self, forKey: .strictness) ?? "strict"
+        let decodedDetectors = container.tolerant([String: Bool].self, forKey: .enabledDetectors) ?? [:]
+        let decodedAutoL2Scripts = container.tolerant(Bool.self, forKey: .autoL2ScriptsEnabled) ?? true
+        var merged = Self.defaultEnabledDetectors.merging(decodedDetectors) { _, new in new }
+        if decodedDetectors["workflow_skill"] == nil {
+            merged["workflow_skill"] = decodedAutoL2Scripts
+        }
+        enabledDetectors = merged
+        liveStripEnabled = container.tolerant(Bool.self, forKey: .liveStripEnabled) ?? true
+        idleSemanticBudgetPerDay = max(0, container.tolerant(Int.self, forKey: .idleSemanticBudgetPerDay) ?? 15)
+        autoDeliveryContractsEnabled = container.tolerant(Bool.self, forKey: .autoDeliveryContractsEnabled) ?? false
+        autoL2ScriptsEnabled = decodedAutoL2Scripts
+    }
+
+    public func isDetectorEnabled(_ id: String) -> Bool {
+        if id == "workflow_skill" {
+            return enabledDetectors[id] ?? autoL2ScriptsEnabled
+        }
+        return enabledDetectors[id] ?? true
+    }
+
+    public func applying(_ patch: DistillPolicyPatch) -> DistillPolicyConfig {
+        let mergedDetectors: [String: Bool]
+        if let patchDetectors = patch.enabledDetectors {
+            mergedDetectors = enabledDetectors.merging(patchDetectors) { _, new in new }
+        } else {
+            mergedDetectors = enabledDetectors
+        }
+        return DistillPolicyConfig(
+            engineVersion: patch.engineVersion ?? engineVersion,
+            strictness: patch.strictness ?? strictness,
+            enabledDetectors: mergedDetectors,
+            liveStripEnabled: patch.liveStripEnabled ?? liveStripEnabled,
+            idleSemanticBudgetPerDay: patch.idleSemanticBudgetPerDay ?? idleSemanticBudgetPerDay,
+            autoDeliveryContractsEnabled: patch.autoDeliveryContractsEnabled ?? autoDeliveryContractsEnabled,
+            autoL2ScriptsEnabled: patch.autoL2ScriptsEnabled ?? autoL2ScriptsEnabled
+        )
+    }
+}
+
+public struct RejectedAtomRecord: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { atomId }
+
+    public let atomId: String
+    public let detectorId: String
+    public let fingerprint: String
+    public let projectName: String
+    public let title: String
+    public let summary: String
+    public let filteredReasonCode: String
+    public let filteredReason: String
+    public let trace: [GateDecisionStep]
+    public let migratedFromLegacy: Bool
+    public let latestAt: Double
+
+    private enum CodingKeys: String, CodingKey {
+        case atomId, detectorId, fingerprint, projectName, title, summary
+        case filteredReasonCode, filteredReason, trace, migratedFromLegacy, latestAt
+    }
+
+    public init(
+        atomId: String,
+        detectorId: String = "",
+        fingerprint: String,
+        projectName: String = "",
+        title: String,
+        summary: String = "",
+        filteredReasonCode: String = "",
+        filteredReason: String = "",
+        trace: [GateDecisionStep] = [],
+        migratedFromLegacy: Bool = false,
+        latestAt: Double = 0
+    ) {
+        self.atomId = atomId
+        self.detectorId = detectorId
+        self.fingerprint = fingerprint
+        self.projectName = projectName
+        self.title = title
+        self.summary = summary
+        self.filteredReasonCode = filteredReasonCode
+        self.filteredReason = filteredReason
+        self.trace = trace
+        self.migratedFromLegacy = migratedFromLegacy
+        self.latestAt = latestAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        atomId = container.tolerant(String.self, forKey: .atomId) ?? UUID().uuidString
+        detectorId = container.tolerant(String.self, forKey: .detectorId) ?? ""
+        fingerprint = container.tolerant(String.self, forKey: .fingerprint) ?? atomId
+        projectName = container.tolerant(String.self, forKey: .projectName) ?? ""
+        title = container.tolerant(String.self, forKey: .title) ?? ""
+        summary = container.tolerant(String.self, forKey: .summary) ?? ""
+        filteredReasonCode = container.tolerant(String.self, forKey: .filteredReasonCode) ?? ""
+        filteredReason = container.tolerant(String.self, forKey: .filteredReason) ?? ""
+        trace = container.lossyArray(GateDecisionStep.self, forKey: .trace)
+        migratedFromLegacy = container.tolerant(Bool.self, forKey: .migratedFromLegacy) ?? false
+        latestAt = container.tolerant(Double.self, forKey: .latestAt) ?? 0
+    }
+}
+
+public struct UpgradeMigrationNotice: Codable, Sendable, Equatable {
+    public let fromEngineVersion: Int
+    public let toEngineVersion: Int
+    public let preservedActiveAssetCount: Int
+    public let filteredLegacyCandidateCount: Int
+    public let message: String
+
+    private enum CodingKeys: String, CodingKey {
+        case fromEngineVersion, toEngineVersion
+        case preservedActiveAssetCount, filteredLegacyCandidateCount, message
+    }
+
+    public init(
+        fromEngineVersion: Int = 1,
+        toEngineVersion: Int = 2,
+        preservedActiveAssetCount: Int = 0,
+        filteredLegacyCandidateCount: Int = 0,
+        message: String = ""
+    ) {
+        self.fromEngineVersion = fromEngineVersion
+        self.toEngineVersion = toEngineVersion
+        self.preservedActiveAssetCount = preservedActiveAssetCount
+        self.filteredLegacyCandidateCount = filteredLegacyCandidateCount
+        self.message = message
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        fromEngineVersion = container.tolerant(Int.self, forKey: .fromEngineVersion) ?? 1
+        toEngineVersion = container.tolerant(Int.self, forKey: .toEngineVersion) ?? 2
+        preservedActiveAssetCount = container.tolerant(Int.self, forKey: .preservedActiveAssetCount) ?? 0
+        filteredLegacyCandidateCount = container.tolerant(Int.self, forKey: .filteredLegacyCandidateCount) ?? 0
+        message = container.tolerant(String.self, forKey: .message) ?? ""
+    }
+}
+
+public struct LegacyAssetAuditFinding: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { "\(assetId)::\(code)" }
+
+    public let assetId: String
+    public let title: String
+    public let targetLayer: String
+    public let severity: String
+    public let code: String
+    public let reason: String
+    public let suggestedAction: String
+    public let suggestedNarrowPattern: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case assetId, title, targetLayer, severity, code
+        case reason, suggestedAction, suggestedNarrowPattern
+    }
+
+    public init(
+        assetId: String,
+        title: String = "",
+        targetLayer: String = "L1",
+        severity: String = "info",
+        code: String,
+        reason: String = "",
+        suggestedAction: String = "keep",
+        suggestedNarrowPattern: String? = nil
+    ) {
+        self.assetId = assetId
+        self.title = title
+        self.targetLayer = targetLayer
+        self.severity = severity
+        self.code = code
+        self.reason = reason
+        self.suggestedAction = suggestedAction
+        self.suggestedNarrowPattern = suggestedNarrowPattern
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        assetId = container.tolerant(String.self, forKey: .assetId) ?? ""
+        title = container.tolerant(String.self, forKey: .title) ?? ""
+        targetLayer = container.tolerant(String.self, forKey: .targetLayer) ?? "L1"
+        severity = container.tolerant(String.self, forKey: .severity) ?? "info"
+        code = container.tolerant(String.self, forKey: .code) ?? ""
+        reason = container.tolerant(String.self, forKey: .reason) ?? ""
+        suggestedAction = container.tolerant(String.self, forKey: .suggestedAction) ?? "keep"
+        suggestedNarrowPattern = container.tolerant(String.self, forKey: .suggestedNarrowPattern)
+    }
+}
+
+public struct DistillIdleBudgetStatus: Codable, Sendable, Equatable {
+    public let usedToday: Int
+    public let dailyLimit: Int
+    public let dateKey: String
+    public let hasLlmConfigured: Bool
+    public let pendingSemanticCount: Int?
+    public let lastRunModel: String?
+    public let manualDefaultMigratedNotice: Bool?
+
+    private enum CodingKeys: String, CodingKey {
+        case usedToday, dailyLimit, dateKey, hasLlmConfigured
+        case pendingSemanticCount, lastRunModel, manualDefaultMigratedNotice
+    }
+
+    public init(
+        usedToday: Int = 0,
+        dailyLimit: Int = 0,
+        dateKey: String = "",
+        hasLlmConfigured: Bool = false,
+        pendingSemanticCount: Int? = nil,
+        lastRunModel: String? = nil,
+        manualDefaultMigratedNotice: Bool? = nil
+    ) {
+        self.usedToday = usedToday
+        self.dailyLimit = dailyLimit
+        self.dateKey = dateKey
+        self.hasLlmConfigured = hasLlmConfigured
+        self.pendingSemanticCount = pendingSemanticCount
+        self.lastRunModel = lastRunModel
+        self.manualDefaultMigratedNotice = manualDefaultMigratedNotice
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        usedToday = container.tolerant(Int.self, forKey: .usedToday) ?? 0
+        dailyLimit = container.tolerant(Int.self, forKey: .dailyLimit) ?? 0
+        dateKey = container.tolerant(String.self, forKey: .dateKey) ?? ""
+        hasLlmConfigured = container.tolerant(Bool.self, forKey: .hasLlmConfigured) ?? false
+        pendingSemanticCount = container.tolerant(Int.self, forKey: .pendingSemanticCount)
+        lastRunModel = container.tolerant(String.self, forKey: .lastRunModel)
+        manualDefaultMigratedNotice = container.tolerant(Bool.self, forKey: .manualDefaultMigratedNotice)
+    }
+}
+
+public struct LiveDistillPromptDraft: Codable, Sendable, Equatable {
+    public let title: String
+    public let fingerprint: String
+    public let targetLayer: String
+    public let scope: String
+    public let projectKey: String?
+    public let projectName: String
+    public let draftContent: String
+
+    private enum CodingKeys: String, CodingKey {
+        case title, fingerprint, targetLayer, scope, projectKey, projectName, draftContent
+    }
+
+    public init(
+        title: String = "",
+        fingerprint: String = "",
+        targetLayer: String = "L1",
+        scope: String = "project",
+        projectKey: String? = nil,
+        projectName: String = "",
+        draftContent: String = ""
+    ) {
+        self.title = title
+        self.fingerprint = fingerprint
+        self.targetLayer = targetLayer
+        self.scope = scope
+        self.projectKey = projectKey
+        self.projectName = projectName
+        self.draftContent = draftContent
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        title = container.tolerant(String.self, forKey: .title) ?? ""
+        fingerprint = container.tolerant(String.self, forKey: .fingerprint) ?? ""
+        targetLayer = container.tolerant(String.self, forKey: .targetLayer) ?? "L1"
+        scope = container.tolerant(String.self, forKey: .scope) ?? "project"
+        projectKey = container.tolerant(String.self, forKey: .projectKey)
+        projectName = container.tolerant(String.self, forKey: .projectName) ?? ""
+        draftContent = container.tolerant(String.self, forKey: .draftContent) ?? ""
+    }
+}
+
+public struct LiveDistillPrompt: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { promptId }
+
+    public let promptId: String
+    public let atomId: String
+    public let detectorId: String
+    public let projectName: String
+    public let targetLayer: String
+    public let headline: String
+    public let actionLabel: String
+    public let createdAt: Double
+    public let draftTitle: String?
+    public let draftFingerprint: String?
+    public let draftScope: String?
+    public let draftProjectKey: String?
+    public let draft: LiveDistillPromptDraft?
+
+    private enum CodingKeys: String, CodingKey {
+        case promptId, atomId, detectorId, projectName, targetLayer
+        case headline, actionLabel, createdAt
+        case draftTitle, draftFingerprint, draftScope, draftProjectKey, draft
+    }
+
+    public init(
+        promptId: String,
+        atomId: String = "",
+        detectorId: String = "",
+        projectName: String = "",
+        targetLayer: String = "L1",
+        headline: String = "",
+        actionLabel: String = "",
+        createdAt: Double = 0,
+        draftTitle: String? = nil,
+        draftFingerprint: String? = nil,
+        draftScope: String? = nil,
+        draftProjectKey: String? = nil,
+        draft: LiveDistillPromptDraft? = nil
+    ) {
+        self.promptId = promptId
+        self.atomId = atomId
+        self.detectorId = detectorId
+        self.projectName = projectName.isEmpty ? (draft?.projectName ?? "") : projectName
+        self.targetLayer = targetLayer
+        self.headline = headline
+        self.actionLabel = actionLabel
+        self.createdAt = createdAt
+        self.draftTitle = draftTitle ?? draft?.title
+        self.draftFingerprint = draftFingerprint ?? draft?.fingerprint
+        self.draftScope = draftScope ?? draft?.scope
+        self.draftProjectKey = draftProjectKey ?? draft?.projectKey
+        self.draft = draft
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedDraft = container.tolerant(LiveDistillPromptDraft.self, forKey: .draft)
+        promptId = container.tolerant(String.self, forKey: .promptId) ?? UUID().uuidString
+        atomId = container.tolerant(String.self, forKey: .atomId) ?? ""
+        detectorId = container.tolerant(String.self, forKey: .detectorId) ?? ""
+        let rawProjectName = container.tolerant(String.self, forKey: .projectName) ?? ""
+        projectName = rawProjectName.isEmpty ? (decodedDraft?.projectName ?? "") : rawProjectName
+        targetLayer = container.tolerant(String.self, forKey: .targetLayer) ?? (decodedDraft?.targetLayer ?? "L1")
+        headline = container.tolerant(String.self, forKey: .headline) ?? ""
+        actionLabel = container.tolerant(String.self, forKey: .actionLabel) ?? ""
+        createdAt = container.tolerant(Double.self, forKey: .createdAt) ?? 0
+        draftTitle = container.tolerant(String.self, forKey: .draftTitle) ?? decodedDraft?.title
+        draftFingerprint = container.tolerant(String.self, forKey: .draftFingerprint) ?? decodedDraft?.fingerprint
+        draftScope = container.tolerant(String.self, forKey: .draftScope) ?? decodedDraft?.scope
+        draftProjectKey = container.tolerant(String.self, forKey: .draftProjectKey) ?? decodedDraft?.projectKey
+        draft = decodedDraft
+    }
+}
+
+// ============================================================================
+// Distillation v2 Observability & Audit Models
+// ============================================================================
+
+public enum DistilledRuleObservabilityStatus: String, Codable, Equatable, Sendable, CaseIterable {
+    case effective
+    case observing
+    case noisy
+    case violated
+    case unnecessary
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = DistilledRuleObservabilityStatus(rawValue: raw) ?? .observing
+    }
+}
+
+public enum DistilledRuleKind: String, Codable, Equatable, Sendable {
+    case hardGuard = "hard_guard"
+    case softRule = "soft_rule"
+    case script = "script"
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = DistilledRuleKind(rawValue: raw) ?? .softRule
+    }
+}
+
+public enum DistilledRuleRecommendation: String, Codable, Equatable, Sendable {
+    case keep
+    case narrow
+    case upgradeToL3 = "upgrade_to_l3"
+    case downgradeToL1 = "downgrade_to_l1"
+    case disable
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = DistilledRuleRecommendation(rawValue: raw) ?? .keep
+    }
+}
+
+public enum DistilledAuditOutcome: String, Codable, Equatable, Sendable {
+    case blocked
+    case confirmed
+    case overrideAllow = "override_allow"
+    case warned
+    case ruleRead = "rule_read"
+    case ruleViolated = "rule_violated"
+    case skillBypass = "skill_bypass"
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = DistilledAuditOutcome(rawValue: raw) ?? .warned
+    }
+}
+
+public enum DistillSkillEvolutionAction: String, Codable, Sendable, Equatable {
+    case escalateL3Gate = "escalate_l3_gate"
+    case revokeL3Gate = "revoke_l3_gate"
+    /// Deprecated in Phase 2 UI: retained for IPC protocol backward-compatibility.
+    case downgradeL1Rule = "downgrade_l1_rule"
+}
+
+public struct DistilledActiveRuleItem: Codable, Equatable, Identifiable, Sendable {
+    public var id: String { assetId }
+
+    /// 是否属于支持项目/全局作用域迁移的硬拦截或规矩类型（排除技能脚本）。
+    public var supportsScopeMigration: Bool {
+        let normalizedLevel = level.trimmingCharacters(in: .whitespacesAndNewlines)
+        if normalizedLevel == "L2_SKILL" || normalizedLevel == "L2" || ruleKind == .script {
+            return false
+        }
+        return normalizedLevel == "L3_HOOK"
+            || normalizedLevel == "L1_RULE"
+            || ruleKind == .hardGuard
+            || ruleKind == .softRule
+    }
+
+    public let assetId: String
+    public let title: String
+    public let ruleKind: DistilledRuleKind
+    public let level: String
+    public let scope: String
+    public let projectName: String
+    public let projectKey: String?
+    public let originProjectKey: String?
+    public let adoptedAt: Double
+    public let activeDays: Int
+    public let targetPaths: [String]
+    public let ruleIds: [String]
+    public let contentPreview: String
+    public let pattern: String?
+    public let guardAction: String?
+    public let status: DistilledRuleObservabilityStatus
+    public let statusLabel: String
+    public let verdictReason: String
+    public let recommendation: DistilledRuleRecommendation
+    public let recommendationLabel: String
+    public let totalHits: Int
+    public let denyCount: Int
+    public let confirmCount: Int
+    public let overrideAllowCount: Int
+    public let warnCount: Int
+    public let precisionRate: Double?
+    public let beforeRecurrenceCount: Int?
+    public let afterRecurrenceCount: Int?
+    public let violationCount: Int
+    public let handbookReadCount: Int
+    public let fileHintCount: Int
+    public let observedSessions: Int
+    public let lastHitAt: Double?
+    public let skillSlug: String?
+    public let fileScopes: [String]
+    public let deliveryGateEnabled: Bool
+    public let deliveryGateEligible: Bool
+    public let bypassCount: Int
+    public let gateBlockCount: Int
+
+    private enum CodingKeys: String, CodingKey {
+        case assetId, title, ruleKind, level, scope, projectName, projectKey, originProjectKey
+        case adoptedAt, activeDays, targetPaths, ruleIds, contentPreview, pattern, guardAction
+        case status, statusLabel, verdictReason, recommendation, recommendationLabel
+        case totalHits, denyCount, confirmCount, overrideAllowCount, warnCount
+        case precisionRate, beforeRecurrenceCount, afterRecurrenceCount
+        case violationCount, handbookReadCount, fileHintCount, observedSessions, lastHitAt
+        case skillSlug, fileScopes, deliveryGateEnabled, deliveryGateEligible, bypassCount, gateBlockCount
+    }
+
+    public init(
+        assetId: String,
+        title: String = "",
+        ruleKind: DistilledRuleKind = .softRule,
+        level: String = "L1",
+        scope: String = "project",
+        projectName: String = "",
+        projectKey: String? = nil,
+        adoptedAt: Double = 0,
+        activeDays: Int = 0,
+        targetPaths: [String] = [],
+        ruleIds: [String] = [],
+        contentPreview: String = "",
+        pattern: String? = nil,
+        guardAction: String? = nil,
+        status: DistilledRuleObservabilityStatus = .observing,
+        statusLabel: String = "",
+        verdictReason: String = "",
+        recommendation: DistilledRuleRecommendation = .keep,
+        recommendationLabel: String = "",
+        totalHits: Int = 0,
+        denyCount: Int = 0,
+        confirmCount: Int = 0,
+        overrideAllowCount: Int = 0,
+        warnCount: Int = 0,
+        precisionRate: Double? = nil,
+        beforeRecurrenceCount: Int? = nil,
+        afterRecurrenceCount: Int? = nil,
+        violationCount: Int = 0,
+        handbookReadCount: Int = 0,
+        observedSessions: Int = 0,
+        lastHitAt: Double? = nil,
+        skillSlug: String? = nil,
+        fileScopes: [String] = [],
+        deliveryGateEnabled: Bool = false,
+        deliveryGateEligible: Bool = true,
+        bypassCount: Int = 0,
+        gateBlockCount: Int = 0,
+        fileHintCount: Int = 0,
+        originProjectKey: String? = nil
+    ) {
+        self.assetId = assetId
+        self.title = title
+        self.ruleKind = ruleKind
+        self.level = level
+        self.scope = scope
+        self.projectName = projectName
+        self.projectKey = projectKey
+        self.adoptedAt = adoptedAt
+        self.activeDays = activeDays
+        self.targetPaths = targetPaths
+        self.ruleIds = ruleIds
+        self.contentPreview = contentPreview
+        self.pattern = pattern
+        self.guardAction = guardAction
+        self.status = status
+        self.statusLabel = statusLabel
+        self.verdictReason = verdictReason
+        self.recommendation = recommendation
+        self.recommendationLabel = recommendationLabel
+        self.totalHits = totalHits
+        self.denyCount = denyCount
+        self.confirmCount = confirmCount
+        self.overrideAllowCount = overrideAllowCount
+        self.warnCount = warnCount
+        self.precisionRate = precisionRate
+        self.beforeRecurrenceCount = beforeRecurrenceCount
+        self.afterRecurrenceCount = afterRecurrenceCount
+        self.violationCount = violationCount
+        self.handbookReadCount = handbookReadCount
+        self.observedSessions = observedSessions
+        self.lastHitAt = lastHitAt
+        self.skillSlug = skillSlug
+        self.fileScopes = fileScopes
+        self.deliveryGateEnabled = deliveryGateEnabled
+        self.deliveryGateEligible = deliveryGateEligible
+        self.bypassCount = bypassCount
+        self.gateBlockCount = gateBlockCount
+        self.fileHintCount = fileHintCount
+        self.originProjectKey = originProjectKey
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        assetId = container.tolerant(String.self, forKey: .assetId) ?? UUID().uuidString
+        title = container.tolerant(String.self, forKey: .title) ?? ""
+        ruleKind = container.tolerant(DistilledRuleKind.self, forKey: .ruleKind) ?? .softRule
+        level = container.tolerant(String.self, forKey: .level) ?? "L1"
+        scope = container.tolerant(String.self, forKey: .scope) ?? "project"
+        projectName = container.tolerant(String.self, forKey: .projectName) ?? ""
+        projectKey = container.tolerant(String.self, forKey: .projectKey)
+        originProjectKey = container.tolerant(String.self, forKey: .originProjectKey)
+        adoptedAt = container.tolerant(Double.self, forKey: .adoptedAt) ?? 0
+        activeDays = container.tolerant(Int.self, forKey: .activeDays) ?? 0
+        targetPaths = container.tolerant([String].self, forKey: .targetPaths) ?? []
+        ruleIds = container.tolerant([String].self, forKey: .ruleIds) ?? []
+        contentPreview = container.tolerant(String.self, forKey: .contentPreview) ?? ""
+        pattern = container.tolerant(String.self, forKey: .pattern)
+        guardAction = container.tolerant(String.self, forKey: .guardAction)
+        status = container.tolerant(DistilledRuleObservabilityStatus.self, forKey: .status) ?? .observing
+        statusLabel = container.tolerant(String.self, forKey: .statusLabel) ?? ""
+        verdictReason = container.tolerant(String.self, forKey: .verdictReason) ?? ""
+        recommendation = container.tolerant(DistilledRuleRecommendation.self, forKey: .recommendation) ?? .keep
+        recommendationLabel = container.tolerant(String.self, forKey: .recommendationLabel) ?? ""
+        totalHits = container.tolerant(Int.self, forKey: .totalHits) ?? 0
+        denyCount = container.tolerant(Int.self, forKey: .denyCount) ?? 0
+        confirmCount = container.tolerant(Int.self, forKey: .confirmCount) ?? 0
+        overrideAllowCount = container.tolerant(Int.self, forKey: .overrideAllowCount) ?? 0
+        warnCount = container.tolerant(Int.self, forKey: .warnCount) ?? 0
+        precisionRate = container.tolerant(Double.self, forKey: .precisionRate)
+        beforeRecurrenceCount = container.tolerant(Int.self, forKey: .beforeRecurrenceCount)
+        afterRecurrenceCount = container.tolerant(Int.self, forKey: .afterRecurrenceCount)
+        violationCount = container.tolerant(Int.self, forKey: .violationCount) ?? 0
+        handbookReadCount = container.tolerant(Int.self, forKey: .handbookReadCount) ?? 0
+        fileHintCount = container.tolerant(Int.self, forKey: .fileHintCount) ?? 0
+        observedSessions = container.tolerant(Int.self, forKey: .observedSessions) ?? 0
+        lastHitAt = container.tolerant(Double.self, forKey: .lastHitAt)
+        skillSlug = container.tolerant(String.self, forKey: .skillSlug)
+        fileScopes = container.tolerant([String].self, forKey: .fileScopes) ?? []
+        deliveryGateEnabled = container.tolerant(Bool.self, forKey: .deliveryGateEnabled) ?? false
+        deliveryGateEligible = container.tolerant(Bool.self, forKey: .deliveryGateEligible) ?? true
+        bypassCount = container.tolerant(Int.self, forKey: .bypassCount) ?? 0
+        gateBlockCount = container.tolerant(Int.self, forKey: .gateBlockCount) ?? 0
+    }
+}
+
+public struct DistilledRuleAuditRecord: Codable, Equatable, Identifiable, Sendable {
+    public let id: String
+    public let ts: Double
+    public let assetId: String?
+    public let ruleId: String?
+    public let ruleTitle: String
+    public let ruleKind: DistilledRuleKind
+    public let outcome: DistilledAuditOutcome
+    public let agentType: String
+    public let projectName: String
+    public let toolName: String?
+    public let target: String?
+    public let detail: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, ts, assetId, ruleId, ruleTitle, ruleKind
+        case outcome, agentType, projectName, toolName, target, detail
+    }
+
+    public init(
+        id: String = UUID().uuidString,
+        ts: Double = 0,
+        assetId: String? = nil,
+        ruleId: String? = nil,
+        ruleTitle: String = "",
+        ruleKind: DistilledRuleKind = .softRule,
+        outcome: DistilledAuditOutcome = .warned,
+        agentType: String = "",
+        projectName: String = "",
+        toolName: String? = nil,
+        target: String? = nil,
+        detail: String? = nil
+    ) {
+        self.id = id
+        self.ts = ts
+        self.assetId = assetId
+        self.ruleId = ruleId
+        self.ruleTitle = ruleTitle
+        self.ruleKind = ruleKind
+        self.outcome = outcome
+        self.agentType = agentType
+        self.projectName = projectName
+        self.toolName = toolName
+        self.target = target
+        self.detail = detail
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = container.tolerant(String.self, forKey: .id) ?? UUID().uuidString
+        ts = container.tolerant(Double.self, forKey: .ts) ?? 0
+        assetId = container.tolerant(String.self, forKey: .assetId)
+        ruleId = container.tolerant(String.self, forKey: .ruleId)
+        ruleTitle = container.tolerant(String.self, forKey: .ruleTitle) ?? ""
+        ruleKind = container.tolerant(DistilledRuleKind.self, forKey: .ruleKind) ?? .softRule
+        outcome = container.tolerant(DistilledAuditOutcome.self, forKey: .outcome) ?? .warned
+        agentType = container.tolerant(String.self, forKey: .agentType) ?? ""
+        projectName = container.tolerant(String.self, forKey: .projectName) ?? ""
+        toolName = container.tolerant(String.self, forKey: .toolName)
+        target = container.tolerant(String.self, forKey: .target)
+        detail = container.tolerant(String.self, forKey: .detail)
+    }
+}
+
+public struct DistilledObservabilitySummary: Codable, Equatable, Sendable {
+    public let totalActive: Int
+    public let hitRuleCount: Int
+    public let effectiveCount: Int
+    public let attentionCount: Int
+    public let unnecessaryCount: Int
+    public let totalAuditEvents30d: Int
+
+    private enum CodingKeys: String, CodingKey {
+        case totalActive, hitRuleCount, effectiveCount
+        case attentionCount, unnecessaryCount, totalAuditEvents30d
+    }
+
+    public init(
+        totalActive: Int = 0,
+        hitRuleCount: Int = 0,
+        effectiveCount: Int = 0,
+        attentionCount: Int = 0,
+        unnecessaryCount: Int = 0,
+        totalAuditEvents30d: Int = 0
+    ) {
+        self.totalActive = totalActive
+        self.hitRuleCount = hitRuleCount
+        self.effectiveCount = effectiveCount
+        self.attentionCount = attentionCount
+        self.unnecessaryCount = unnecessaryCount
+        self.totalAuditEvents30d = totalAuditEvents30d
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        totalActive = container.tolerant(Int.self, forKey: .totalActive) ?? 0
+        hitRuleCount = container.tolerant(Int.self, forKey: .hitRuleCount) ?? 0
+        effectiveCount = container.tolerant(Int.self, forKey: .effectiveCount) ?? 0
+        attentionCount = container.tolerant(Int.self, forKey: .attentionCount) ?? 0
+        unnecessaryCount = container.tolerant(Int.self, forKey: .unnecessaryCount) ?? 0
+        totalAuditEvents30d = container.tolerant(Int.self, forKey: .totalAuditEvents30d) ?? 0
+    }
+}
+
+public struct DistilledObservabilitySnapshot: Codable, Equatable, Sendable {
+    public let generatedAt: Double
+    public let summary: DistilledObservabilitySummary
+    public let activeRules: [DistilledActiveRuleItem]
+    public let auditRecords: [DistilledRuleAuditRecord]
+
+    private enum CodingKeys: String, CodingKey {
+        case generatedAt, summary, activeRules, auditRecords
+    }
+
+    public init(
+        generatedAt: Double = 0,
+        summary: DistilledObservabilitySummary = DistilledObservabilitySummary(),
+        activeRules: [DistilledActiveRuleItem] = [],
+        auditRecords: [DistilledRuleAuditRecord] = []
+    ) {
+        self.generatedAt = generatedAt
+        self.summary = summary
+        self.activeRules = activeRules
+        self.auditRecords = auditRecords
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        generatedAt = container.tolerant(Double.self, forKey: .generatedAt) ?? 0
+        summary = container.tolerant(DistilledObservabilitySummary.self, forKey: .summary) ?? DistilledObservabilitySummary()
+        activeRules = container.lossyArray(DistilledActiveRuleItem.self, forKey: .activeRules)
+        auditRecords = container.lossyArray(DistilledRuleAuditRecord.self, forKey: .auditRecords)
+    }
+}
+
+// ============================================================================
 // Managed Agent Sources & Runtime Controls (v1.0: Pi / AGY / Claude / Codex)
 // ============================================================================
 
@@ -5612,6 +6784,7 @@ public enum SourceControlOp: String, Codable, Sendable, Equatable {
     case installHarnessPack = "install_harness_pack"
     case uninstallHarnessPack = "uninstall_harness_pack"
     case setHarnessPlaybook = "set_harness_playbook"
+    case promoteHarnessPackTop = "promote_harness_pack_top"
     case removeThirdPartyHook = "remove_third_party_hook"
     case dismissHookDrift = "dismiss_hook_drift"
 
@@ -6226,6 +7399,7 @@ public struct HarnessPlaybookAgentState: Codable, Sendable, Equatable, Identifia
     public let abNetBenefitScore: Double?
     public let abEvidenceSummary: String?
     public let abRecommendation: String?
+    public let rulePinnedToTop: Bool?
 
     public init(
         sourceId: String,
@@ -6241,7 +7415,8 @@ public struct HarnessPlaybookAgentState: Codable, Sendable, Equatable, Identifia
         abEvidenceSummary: String? = nil,
         abRecommendation: String? = nil,
         recommended: Bool? = nil,
-        recommendReason: String? = nil
+        recommendReason: String? = nil,
+        rulePinnedToTop: Bool? = nil
     ) {
         self.sourceId = sourceId
         self.enabled = enabled
@@ -6257,12 +7432,13 @@ public struct HarnessPlaybookAgentState: Codable, Sendable, Equatable, Identifia
         self.abNetBenefitScore = abNetBenefitScore
         self.abEvidenceSummary = abEvidenceSummary
         self.abRecommendation = abRecommendation
+        self.rulePinnedToTop = rulePinnedToTop
     }
 
     private enum CodingKeys: String, CodingKey {
         case sourceId, enabled, targetPath, rulePreview
         case recommended, recommendReason
-        case abStatus, abVerdict, abSampleProgress, abBeforeComplianceRate, abComplianceRate, abNetBenefitScore, abEvidenceSummary, abRecommendation
+        case abStatus, abVerdict, abSampleProgress, abBeforeComplianceRate, abComplianceRate, abNetBenefitScore, abEvidenceSummary, abRecommendation, rulePinnedToTop
     }
 
     public init(from decoder: Decoder) throws {
@@ -6281,6 +7457,7 @@ public struct HarnessPlaybookAgentState: Codable, Sendable, Equatable, Identifia
         abNetBenefitScore = container.tolerant(Double.self, forKey: .abNetBenefitScore)
         abEvidenceSummary = container.tolerant(String.self, forKey: .abEvidenceSummary)
         abRecommendation = container.tolerant(String.self, forKey: .abRecommendation)
+        rulePinnedToTop = container.tolerant(Bool.self, forKey: .rulePinnedToTop)
     }
 }
 
@@ -7952,6 +9129,7 @@ public struct LlmActiveRoleView: Codable, Sendable, Equatable {
 
 public struct LlmConfigSnapshot: Codable, Sendable, Equatable {
     public let enabled: Bool
+    public let dailyAutoDiagnoseLimit: Int?
     public let diagnosis: LlmRoleBinding?
     public let assetReview: LlmRoleBinding?
     public let activeDiagnosis: LlmActiveRoleView?
@@ -7961,8 +9139,13 @@ public struct LlmConfigSnapshot: Codable, Sendable, Equatable {
     public let configPath: String
     public let updatedAt: Double
 
+    public var resolvedDailyAutoDiagnoseLimit: Int {
+        min(500, max(0, dailyAutoDiagnoseLimit ?? 40))
+    }
+
     public init(
         enabled: Bool = false,
+        dailyAutoDiagnoseLimit: Int? = 40,
         diagnosis: LlmRoleBinding? = nil,
         assetReview: LlmRoleBinding? = nil,
         activeDiagnosis: LlmActiveRoleView? = nil,
@@ -7973,6 +9156,7 @@ public struct LlmConfigSnapshot: Codable, Sendable, Equatable {
         updatedAt: Double = 0
     ) {
         self.enabled = enabled
+        self.dailyAutoDiagnoseLimit = dailyAutoDiagnoseLimit
         self.diagnosis = diagnosis
         self.assetReview = assetReview
         self.activeDiagnosis = activeDiagnosis
@@ -7984,13 +9168,14 @@ public struct LlmConfigSnapshot: Codable, Sendable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case enabled, diagnosis, assetReview, activeDiagnosis, activeAssetReview
+        case enabled, dailyAutoDiagnoseLimit, diagnosis, assetReview, activeDiagnosis, activeAssetReview
         case profiles, presets, configPath, updatedAt
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         enabled = container.tolerant(Bool.self, forKey: .enabled) ?? false
+        dailyAutoDiagnoseLimit = container.tolerant(Int.self, forKey: .dailyAutoDiagnoseLimit) ?? 40
         diagnosis = container.tolerant(LlmRoleBinding.self, forKey: .diagnosis)
         assetReview = container.tolerant(LlmRoleBinding.self, forKey: .assetReview)
         activeDiagnosis = container.tolerant(LlmActiveRoleView.self, forKey: .activeDiagnosis)
@@ -7999,6 +9184,41 @@ public struct LlmConfigSnapshot: Codable, Sendable, Equatable {
         presets = container.tolerant([LlmProviderPresetSpec].self, forKey: .presets) ?? []
         configPath = container.tolerant(String.self, forKey: .configPath) ?? "~/.vigil/models.json"
         updatedAt = container.tolerant(Double.self, forKey: .updatedAt) ?? 0
+    }
+}
+
+public struct LlmConfigSaveRequest: Codable, Sendable, Equatable {
+    public let enabled: Bool?
+    public let dailyAutoDiagnoseLimit: Int?
+    public let diagnosis: LlmRoleBinding?
+    public let assetReview: LlmRoleBinding?
+    public let deleteProfileId: String?
+
+    public init(
+        enabled: Bool? = nil,
+        dailyAutoDiagnoseLimit: Int? = nil,
+        diagnosis: LlmRoleBinding? = nil,
+        assetReview: LlmRoleBinding? = nil,
+        deleteProfileId: String? = nil
+    ) {
+        self.enabled = enabled
+        self.dailyAutoDiagnoseLimit = dailyAutoDiagnoseLimit
+        self.diagnosis = diagnosis
+        self.assetReview = assetReview
+        self.deleteProfileId = deleteProfileId
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled, dailyAutoDiagnoseLimit, diagnosis, assetReview, deleteProfileId
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = container.tolerant(Bool.self, forKey: .enabled)
+        dailyAutoDiagnoseLimit = container.tolerant(Int.self, forKey: .dailyAutoDiagnoseLimit)
+        diagnosis = container.tolerant(LlmRoleBinding.self, forKey: .diagnosis)
+        assetReview = container.tolerant(LlmRoleBinding.self, forKey: .assetReview)
+        deleteProfileId = container.tolerant(String.self, forKey: .deleteProfileId)
     }
 }
 
@@ -8146,6 +9366,631 @@ public enum IpcJsonValue: Sendable, Equatable, Encodable {
 }
 
 // ============================================================================
+// Project Deep Retrospective (单项目深度复盘)
+// ============================================================================
+
+public enum RetrospectiveItemCategory: String, Codable, Sendable, Equatable, CaseIterable {
+    case troubleshootingPlaybook = "troubleshooting_playbook"
+    case engineeringRedline = "engineering_redline"
+    case executableSkill = "executable_skill"
+    case hardGuard = "hard_guard"
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = RetrospectiveItemCategory(rawValue: raw) ?? .engineeringRedline
+    }
+
+    public var label: String {
+        switch self {
+        case .troubleshootingPlaybook: return "排障手册"
+        case .engineeringRedline: return "工程红线"
+        case .executableSkill: return "可执行技能"
+        case .hardGuard: return "硬门禁"
+        }
+    }
+}
+
+public enum RetrospectiveItemStatus: String, Codable, Sendable, Equatable {
+    case pending
+    case adopted
+    case dismissed
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = RetrospectiveItemStatus(rawValue: raw) ?? .pending
+    }
+
+    public var label: String {
+        switch self {
+        case .pending: return "待处理"
+        case .adopted: return "已采纳"
+        case .dismissed: return "已忽略"
+        }
+    }
+}
+
+public enum RetrospectiveDecisionAction: String, Codable, Sendable, Equatable {
+    case adopt
+    case dismiss
+}
+
+public struct RetrospectiveProjectSummary: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { projectKey }
+
+    public let projectKey: String
+    public let projectName: String
+    public let projectCwd: String?
+    public let sessionCount: Int
+    public let turnCount: Int
+    public let debugEpisodeCount: Int
+    public let correctionCount: Int
+    public let hotspotFiles: [String]
+    public let lastActiveAt: Double
+    public let lastRetrospectiveAt: Double?
+    public let pendingItemCount: Int
+    public let adoptedItemCount: Int
+    public let hasNewActivitySinceLastRun: Bool
+    public let isGitRepo: Bool
+
+    public init(
+        projectKey: String = "",
+        projectName: String = "",
+        projectCwd: String? = nil,
+        sessionCount: Int = 0,
+        turnCount: Int = 0,
+        debugEpisodeCount: Int = 0,
+        correctionCount: Int = 0,
+        hotspotFiles: [String] = [],
+        lastActiveAt: Double = 0,
+        lastRetrospectiveAt: Double? = nil,
+        pendingItemCount: Int = 0,
+        adoptedItemCount: Int = 0,
+        hasNewActivitySinceLastRun: Bool = false,
+        isGitRepo: Bool = false
+    ) {
+        self.projectKey = projectKey
+        self.projectName = projectName
+        self.projectCwd = projectCwd
+        self.sessionCount = sessionCount
+        self.turnCount = turnCount
+        self.debugEpisodeCount = debugEpisodeCount
+        self.correctionCount = correctionCount
+        self.hotspotFiles = hotspotFiles
+        self.lastActiveAt = lastActiveAt
+        self.lastRetrospectiveAt = lastRetrospectiveAt
+        self.pendingItemCount = pendingItemCount
+        self.adoptedItemCount = adoptedItemCount
+        self.hasNewActivitySinceLastRun = hasNewActivitySinceLastRun
+        self.isGitRepo = isGitRepo
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case projectKey, projectName, projectCwd, sessionCount, turnCount
+        case debugEpisodeCount, correctionCount, hotspotFiles, lastActiveAt
+        case lastRetrospectiveAt, pendingItemCount, adoptedItemCount
+        case hasNewActivitySinceLastRun, isGitRepo
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        projectKey = container.tolerant(String.self, forKey: .projectKey) ?? ""
+        projectName = container.tolerant(String.self, forKey: .projectName) ?? ""
+        projectCwd = container.tolerant(String.self, forKey: .projectCwd)
+        sessionCount = container.tolerant(Int.self, forKey: .sessionCount) ?? 0
+        turnCount = container.tolerant(Int.self, forKey: .turnCount) ?? 0
+        debugEpisodeCount = container.tolerant(Int.self, forKey: .debugEpisodeCount) ?? 0
+        correctionCount = container.tolerant(Int.self, forKey: .correctionCount) ?? 0
+        hotspotFiles = container.lossyArray(String.self, forKey: .hotspotFiles)
+        lastActiveAt = container.tolerant(Double.self, forKey: .lastActiveAt) ?? 0
+        lastRetrospectiveAt = container.tolerant(Double.self, forKey: .lastRetrospectiveAt)
+        pendingItemCount = container.tolerant(Int.self, forKey: .pendingItemCount) ?? 0
+        adoptedItemCount = container.tolerant(Int.self, forKey: .adoptedItemCount) ?? 0
+        hasNewActivitySinceLastRun = container.tolerant(Bool.self, forKey: .hasNewActivitySinceLastRun) ?? false
+        isGitRepo = container.tolerant(Bool.self, forKey: .isGitRepo) ?? false
+    }
+}
+
+public struct RetrospectiveEvidenceRef: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { "\(episodeId)-\(date)" }
+
+    public let episodeId: String
+    public let date: String
+    public let summary: String
+
+    public init(
+        episodeId: String = "",
+        date: String = "",
+        summary: String = ""
+    ) {
+        self.episodeId = episodeId
+        self.date = date
+        self.summary = summary
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case episodeId, date, summary
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        episodeId = container.tolerant(String.self, forKey: .episodeId) ?? ""
+        date = container.tolerant(String.self, forKey: .date) ?? ""
+        summary = container.tolerant(String.self, forKey: .summary) ?? ""
+    }
+}
+
+public struct RetrospectiveDeliverableItem: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { itemId }
+
+    public let itemId: String
+    public let category: RetrospectiveItemCategory
+    public let exportKind: String
+    public let title: String
+    public let problemStatement: String
+    public let rootCause: String
+    public let solutionBody: String
+    public let antiPattern: String?
+    public let affectedFiles: [String]
+    public let impactSummary: String
+    public let confidence: Double
+    public let evidenceRefs: [RetrospectiveEvidenceRef]
+    public let skillSteps: [String]?
+    public let skillTriggerHint: String?
+    public let guardKind: String?
+    public let guardAction: String?
+    public let guardPattern: String?
+    public let guardFiles: [String]?
+    public let blockedExample: String?
+    public let allowedExample: String?
+    public let status: RetrospectiveItemStatus
+    public let adoptedAssetId: String?
+    public let adoptedTargetPath: String?
+    public let decidedAt: Double?
+
+    public init(
+        itemId: String = "",
+        category: RetrospectiveItemCategory = .engineeringRedline,
+        exportKind: String = "l1_rule",
+        title: String = "",
+        problemStatement: String = "",
+        rootCause: String = "",
+        solutionBody: String = "",
+        antiPattern: String? = nil,
+        affectedFiles: [String] = [],
+        impactSummary: String = "",
+        confidence: Double = 0,
+        evidenceRefs: [RetrospectiveEvidenceRef] = [],
+        skillSteps: [String]? = nil,
+        skillTriggerHint: String? = nil,
+        guardKind: String? = nil,
+        guardAction: String? = nil,
+        guardPattern: String? = nil,
+        guardFiles: [String]? = nil,
+        blockedExample: String? = nil,
+        allowedExample: String? = nil,
+        status: RetrospectiveItemStatus = .pending,
+        adoptedAssetId: String? = nil,
+        adoptedTargetPath: String? = nil,
+        decidedAt: Double? = nil
+    ) {
+        self.itemId = itemId
+        self.category = category
+        self.exportKind = exportKind
+        self.title = title
+        self.problemStatement = problemStatement
+        self.rootCause = rootCause
+        self.solutionBody = solutionBody
+        self.antiPattern = antiPattern
+        self.affectedFiles = affectedFiles
+        self.impactSummary = impactSummary
+        self.confidence = confidence
+        self.evidenceRefs = evidenceRefs
+        self.skillSteps = skillSteps
+        self.skillTriggerHint = skillTriggerHint
+        self.guardKind = guardKind
+        self.guardAction = guardAction
+        self.guardPattern = guardPattern
+        self.guardFiles = guardFiles
+        self.blockedExample = blockedExample
+        self.allowedExample = allowedExample
+        self.status = status
+        self.adoptedAssetId = adoptedAssetId
+        self.adoptedTargetPath = adoptedTargetPath
+        self.decidedAt = decidedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case itemId, category, exportKind, title, problemStatement, rootCause
+        case solutionBody, antiPattern, affectedFiles, impactSummary, confidence
+        case evidenceRefs, skillSteps, skillTriggerHint
+        case guardKind, guardAction, guardPattern, guardFiles
+        case blockedExample, allowedExample
+        case status, adoptedAssetId, adoptedTargetPath, decidedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        itemId = container.tolerant(String.self, forKey: .itemId) ?? ""
+        category = container.tolerant(RetrospectiveItemCategory.self, forKey: .category) ?? .engineeringRedline
+        exportKind = container.tolerant(String.self, forKey: .exportKind) ?? "l1_rule"
+        title = container.tolerant(String.self, forKey: .title) ?? ""
+        problemStatement = container.tolerant(String.self, forKey: .problemStatement) ?? ""
+        rootCause = container.tolerant(String.self, forKey: .rootCause) ?? ""
+        solutionBody = container.tolerant(String.self, forKey: .solutionBody) ?? ""
+        antiPattern = container.tolerant(String.self, forKey: .antiPattern)
+        affectedFiles = container.lossyArray(String.self, forKey: .affectedFiles)
+        impactSummary = container.tolerant(String.self, forKey: .impactSummary) ?? ""
+        confidence = container.tolerant(Double.self, forKey: .confidence) ?? 0
+        evidenceRefs = container.lossyArray(RetrospectiveEvidenceRef.self, forKey: .evidenceRefs)
+        skillSteps = container.lossyOptionalArray(String.self, forKey: .skillSteps)
+        skillTriggerHint = container.tolerant(String.self, forKey: .skillTriggerHint)
+        guardKind = container.tolerant(String.self, forKey: .guardKind)
+        guardAction = container.tolerant(String.self, forKey: .guardAction)
+        guardPattern = container.tolerant(String.self, forKey: .guardPattern)
+        guardFiles = container.lossyOptionalArray(String.self, forKey: .guardFiles)
+        blockedExample = container.tolerant(String.self, forKey: .blockedExample)
+        allowedExample = container.tolerant(String.self, forKey: .allowedExample)
+        status = container.tolerant(RetrospectiveItemStatus.self, forKey: .status) ?? .pending
+        adoptedAssetId = container.tolerant(String.self, forKey: .adoptedAssetId)
+        adoptedTargetPath = container.tolerant(String.self, forKey: .adoptedTargetPath)
+        decidedAt = container.tolerant(Double.self, forKey: .decidedAt)
+    }
+}
+
+public struct ViolatedExistingRuleNote: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { "\(sourceFile)|\(ruleExcerpt.prefix(32))" }
+
+    public let ruleExcerpt: String
+    public let sourceFile: String
+    public let violationSummary: String
+    public let suggestion: String
+
+    public init(
+        ruleExcerpt: String = "",
+        sourceFile: String = "",
+        violationSummary: String = "",
+        suggestion: String = ""
+    ) {
+        self.ruleExcerpt = ruleExcerpt
+        self.sourceFile = sourceFile
+        self.violationSummary = violationSummary
+        self.suggestion = suggestion
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ruleExcerpt, sourceFile, violationSummary, suggestion
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        ruleExcerpt = container.tolerant(String.self, forKey: .ruleExcerpt) ?? ""
+        sourceFile = container.tolerant(String.self, forKey: .sourceFile) ?? ""
+        violationSummary = container.tolerant(String.self, forKey: .violationSummary) ?? ""
+        suggestion = container.tolerant(String.self, forKey: .suggestion) ?? ""
+    }
+}
+
+public struct RetrospectiveDossierStats: Codable, Sendable, Equatable {
+    public let sessionCount: Int
+    public let turnCount: Int
+    public let debugEpisodeCount: Int
+    public let correctionEpisodeCount: Int
+    public let hotspotFileCount: Int
+
+    public init(
+        sessionCount: Int = 0,
+        turnCount: Int = 0,
+        debugEpisodeCount: Int = 0,
+        correctionEpisodeCount: Int = 0,
+        hotspotFileCount: Int = 0
+    ) {
+        self.sessionCount = sessionCount
+        self.turnCount = turnCount
+        self.debugEpisodeCount = debugEpisodeCount
+        self.correctionEpisodeCount = correctionEpisodeCount
+        self.hotspotFileCount = hotspotFileCount
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sessionCount, turnCount, debugEpisodeCount, correctionEpisodeCount, hotspotFileCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        sessionCount = container.tolerant(Int.self, forKey: .sessionCount) ?? 0
+        turnCount = container.tolerant(Int.self, forKey: .turnCount) ?? 0
+        debugEpisodeCount = container.tolerant(Int.self, forKey: .debugEpisodeCount) ?? 0
+        correctionEpisodeCount = container.tolerant(Int.self, forKey: .correctionEpisodeCount) ?? 0
+        hotspotFileCount = container.tolerant(Int.self, forKey: .hotspotFileCount) ?? 0
+    }
+}
+
+public struct RetrospectiveUsageSummary: Codable, Sendable, Equatable {
+    public let promptTokens: Int
+    public let completionTokens: Int
+    public let totalTokens: Int
+
+    public init(
+        promptTokens: Int = 0,
+        completionTokens: Int = 0,
+        totalTokens: Int = 0
+    ) {
+        self.promptTokens = promptTokens
+        self.completionTokens = completionTokens
+        self.totalTokens = totalTokens
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case promptTokens, completionTokens, totalTokens
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        promptTokens = container.tolerant(Int.self, forKey: .promptTokens) ?? 0
+        completionTokens = container.tolerant(Int.self, forKey: .completionTokens) ?? 0
+        totalTokens = container.tolerant(Int.self, forKey: .totalTokens) ?? 0
+    }
+}
+
+public struct ProjectRetrospectiveReport: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { reportId }
+
+    public let reportId: String
+    public let projectKey: String
+    public let projectName: String
+    public let projectCwd: String?
+    public let generatedAt: Double
+    public let modelId: String
+    public let dossierStats: RetrospectiveDossierStats
+    public let executiveSummary: String
+    public let recurringThemes: [String]
+    public let items: [RetrospectiveDeliverableItem]
+    public let violatedExistingRules: [ViolatedExistingRuleNote]
+    public let filteredHallucinationCount: Int
+    public let usage: RetrospectiveUsageSummary?
+
+    public init(
+        reportId: String = "",
+        projectKey: String = "",
+        projectName: String = "",
+        projectCwd: String? = nil,
+        generatedAt: Double = 0,
+        modelId: String = "",
+        dossierStats: RetrospectiveDossierStats = RetrospectiveDossierStats(),
+        executiveSummary: String = "",
+        recurringThemes: [String] = [],
+        items: [RetrospectiveDeliverableItem] = [],
+        violatedExistingRules: [ViolatedExistingRuleNote] = [],
+        filteredHallucinationCount: Int = 0,
+        usage: RetrospectiveUsageSummary? = nil
+    ) {
+        self.reportId = reportId
+        self.projectKey = projectKey
+        self.projectName = projectName
+        self.projectCwd = projectCwd
+        self.generatedAt = generatedAt
+        self.modelId = modelId
+        self.dossierStats = dossierStats
+        self.executiveSummary = executiveSummary
+        self.recurringThemes = recurringThemes
+        self.items = items
+        self.violatedExistingRules = violatedExistingRules
+        self.filteredHallucinationCount = filteredHallucinationCount
+        self.usage = usage
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case reportId, projectKey, projectName, projectCwd, generatedAt, modelId
+        case dossierStats, executiveSummary, recurringThemes, items
+        case violatedExistingRules, filteredHallucinationCount, usage
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        reportId = container.tolerant(String.self, forKey: .reportId) ?? ""
+        projectKey = container.tolerant(String.self, forKey: .projectKey) ?? ""
+        projectName = container.tolerant(String.self, forKey: .projectName) ?? ""
+        projectCwd = container.tolerant(String.self, forKey: .projectCwd)
+        generatedAt = container.tolerant(Double.self, forKey: .generatedAt) ?? 0
+        modelId = container.tolerant(String.self, forKey: .modelId) ?? ""
+        dossierStats = container.tolerant(RetrospectiveDossierStats.self, forKey: .dossierStats) ?? RetrospectiveDossierStats()
+        executiveSummary = container.tolerant(String.self, forKey: .executiveSummary) ?? ""
+        recurringThemes = container.lossyArray(String.self, forKey: .recurringThemes)
+        items = container.lossyArray(RetrospectiveDeliverableItem.self, forKey: .items)
+        violatedExistingRules = container.lossyArray(ViolatedExistingRuleNote.self, forKey: .violatedExistingRules)
+        filteredHallucinationCount = container.tolerant(Int.self, forKey: .filteredHallucinationCount) ?? 0
+        usage = container.tolerant(RetrospectiveUsageSummary.self, forKey: .usage)
+    }
+
+    /// 供 UI 一键「复制复盘报告」使用（纯中文排版，不含内部层级缩写）。
+    public var markdownReport: String {
+        var lines: [String] = []
+        let displayProject = projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+        lines.append("# \(displayProject.isEmpty ? "项目" : displayProject) · 深度复盘报告")
+        lines.append("")
+
+        if let cwd = projectCwd?.trimmingCharacters(in: .whitespacesAndNewlines), !cwd.isEmpty {
+            lines.append("- **项目路径**：`\(cwd)`")
+        }
+        if generatedAt > 0 {
+            let seconds = generatedAt > 10_000_000_000 ? generatedAt / 1000.0 : generatedAt
+            let date = Date(timeIntervalSince1970: seconds)
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "zh_CN")
+            formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+            lines.append("- **生成时间**：\(formatter.string(from: date))")
+        }
+        let trimmedModel = modelId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedModel.isEmpty {
+            lines.append("- **分析模型**：\(trimmedModel)")
+        }
+        lines.append(
+            "- **数据覆盖**：\(dossierStats.sessionCount) 个会话 / \(dossierStats.turnCount) 轮对话 / \(dossierStats.debugEpisodeCount) 次排错 / \(dossierStats.correctionEpisodeCount) 次纠偏 / \(dossierStats.hotspotFileCount) 个热点文件"
+        )
+        if let usage {
+            lines.append("- **Token 消耗**：总计 \(usage.totalTokens)（输入 \(usage.promptTokens) / 输出 \(usage.completionTokens)）")
+        }
+        if filteredHallucinationCount > 0 {
+            lines.append("- **事实校验**：已过滤 \(filteredHallucinationCount) 条无证据支撑的建议")
+        }
+
+        let trimmedSummary = executiveSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedSummary.isEmpty {
+            lines.append("")
+            lines.append("## 执行摘要")
+            lines.append("")
+            lines.append(trimmedSummary)
+        }
+
+        let cleanThemes = recurringThemes
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if !cleanThemes.isEmpty {
+            lines.append("")
+            lines.append("## 高频反复问题")
+            lines.append("")
+            for theme in cleanThemes {
+                lines.append("- \(theme)")
+            }
+        }
+
+        if !items.isEmpty {
+            lines.append("")
+            lines.append("## 沉淀产出建议（共 \(items.count) 项）")
+            for (index, item) in items.enumerated() {
+                let confidencePct = Int((max(0, min(1, item.confidence)) * 100).rounded())
+                lines.append("")
+                lines.append("### \(index + 1). [\(item.category.label)] \(item.title)（\(item.status.label) · 置信度 \(confidencePct)%）")
+                if !item.problemStatement.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    lines.append("- **问题描述**：\(item.problemStatement)")
+                }
+                if !item.rootCause.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    lines.append("- **根因归因**：\(item.rootCause)")
+                }
+                if !item.solutionBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    lines.append("- **改进方案**：\(item.solutionBody)")
+                }
+                if let anti = item.antiPattern?.trimmingCharacters(in: .whitespacesAndNewlines), !anti.isEmpty {
+                    lines.append("- **反面示例**：\(anti)")
+                }
+                if !item.impactSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    lines.append("- **预期收益**：\(item.impactSummary)")
+                }
+                if !item.affectedFiles.isEmpty {
+                    let files = item.affectedFiles.map { "`\($0)`" }.joined(separator: "、")
+                    lines.append("- **涉及文件**：\(files)")
+                }
+                if let hint = item.skillTriggerHint?.trimmingCharacters(in: .whitespacesAndNewlines), !hint.isEmpty {
+                    lines.append("- **触发时机**：\(hint)")
+                }
+                if let steps = item.skillSteps, !steps.isEmpty {
+                    lines.append("- **执行步骤**：")
+                    for (stepIdx, step) in steps.enumerated() {
+                        lines.append("  \(stepIdx + 1). \(step)")
+                    }
+                }
+                if let pattern = item.guardPattern?.trimmingCharacters(in: .whitespacesAndNewlines), !pattern.isEmpty {
+                    let actionLabel: String
+                    switch item.guardAction {
+                    case "deny": actionLabel = "直接拦截"
+                    case "confirm": actionLabel = "二次确认"
+                    default: actionLabel = item.guardAction ?? "拦截校验"
+                    }
+                    let kindLabel: String
+                    switch item.guardKind {
+                    case "commandGuard": kindLabel = "命令门禁"
+                    case "codeRule": kindLabel = "代码门禁"
+                    default: kindLabel = item.guardKind ?? "规则门禁"
+                    }
+                    lines.append("- **门禁规则（\(kindLabel) · \(actionLabel)）**：`\(pattern)`")
+                    if let gFiles = item.guardFiles, !gFiles.isEmpty {
+                        lines.append("- **门禁范围**：\(gFiles.map { "`\($0)`" }.joined(separator: "、"))")
+                    }
+                    if let blocked = item.blockedExample?.trimmingCharacters(in: .whitespacesAndNewlines), !blocked.isEmpty {
+                        lines.append("- **拦截示例**：`\(blocked)`")
+                    }
+                    if let allowed = item.allowedExample?.trimmingCharacters(in: .whitespacesAndNewlines), !allowed.isEmpty {
+                        lines.append("- **放行示例**：`\(allowed)`")
+                    }
+                }
+                if !item.evidenceRefs.isEmpty {
+                    lines.append("- **证据溯源**：")
+                    for ref in item.evidenceRefs {
+                        let datePrefix = ref.date.isEmpty ? "" : "[\(ref.date)] "
+                        lines.append("  - \(datePrefix)\(ref.episodeId)：\(ref.summary)")
+                    }
+                }
+                if let targetPath = item.adoptedTargetPath?.trimmingCharacters(in: .whitespacesAndNewlines), !targetPath.isEmpty {
+                    lines.append("- **落地位置**：`\(targetPath)`")
+                }
+            }
+        }
+
+        if !violatedExistingRules.isEmpty {
+            lines.append("")
+            lines.append("## 已有规则违背提醒")
+            for (index, note) in violatedExistingRules.enumerated() {
+                lines.append("")
+                lines.append("### \(index + 1). 来源：`\(note.sourceFile)`")
+                if !note.ruleExcerpt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    lines.append("- **既有规范**：\(note.ruleExcerpt)")
+                }
+                if !note.violationSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    lines.append("- **违背情况**：\(note.violationSummary)")
+                }
+                if !note.suggestion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    lines.append("- **改进建议**：\(note.suggestion)")
+                }
+            }
+        }
+
+        return lines.joined(separator: "\n")
+    }
+}
+
+public struct ProjectRetrospectiveSnapshot: Codable, Sendable, Equatable {
+    public let projects: [RetrospectiveProjectSummary]
+    public let reportsByProjectKey: [String: ProjectRetrospectiveReport]
+    public let runningProjectKey: String?
+    public let lastError: String?
+    public let updatedAt: Double
+
+    public init(
+        projects: [RetrospectiveProjectSummary] = [],
+        reportsByProjectKey: [String: ProjectRetrospectiveReport] = [:],
+        runningProjectKey: String? = nil,
+        lastError: String? = nil,
+        updatedAt: Double = 0
+    ) {
+        self.projects = projects
+        self.reportsByProjectKey = reportsByProjectKey
+        self.runningProjectKey = runningProjectKey
+        self.lastError = lastError
+        self.updatedAt = updatedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case projects, reportsByProjectKey, runningProjectKey, lastError, updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        projects = container.lossyArray(RetrospectiveProjectSummary.self, forKey: .projects)
+        if let rawDict = try? container.decodeIfPresent(
+            [String: LossyDecodableElement<ProjectRetrospectiveReport>].self,
+            forKey: .reportsByProjectKey
+        ) {
+            reportsByProjectKey = rawDict.compactMapValues(\.value)
+        } else {
+            reportsByProjectKey = [:]
+        }
+        runningProjectKey = container.tolerant(String.self, forKey: .runningProjectKey)
+        lastError = container.tolerant(String.self, forKey: .lastError)
+        updatedAt = container.tolerant(Double.self, forKey: .updatedAt) ?? 0
+    }
+}
+
+// ============================================================================
 // NDJSON IPC Wire Messages
 // ============================================================================
 
@@ -8160,6 +10005,8 @@ public enum IpcServerMessage: Sendable, Equatable {
         harnessWorkshop: HarnessWorkshopSnapshot?,
         managedArtifacts: ManagedArtifactsSnapshot?,
         approvalAudit: ApprovalAuditSnapshot?,
+        distilledObservability: DistilledObservabilitySnapshot? = nil,
+        projectRetrospective: ProjectRetrospectiveSnapshot? = nil,
         ts: Double
     )
     case sessionUpdate(
@@ -8186,6 +10033,14 @@ public enum IpcServerMessage: Sendable, Equatable {
     case assetCandidatesUpdate(
         assetCandidates: [AssetCandidate],
         lastDecision: AssetDecisionResult?,
+        rejectedCandidates: [RejectedAtomRecord]? = nil,
+        distillPolicy: DistillPolicyConfig? = nil,
+        migrationNotice: UpgradeMigrationNotice? = nil,
+        legacyAuditFindings: [LegacyAssetAuditFinding]? = nil,
+        idleBudgetStatus: DistillIdleBudgetStatus? = nil,
+        liveDistillPrompts: [LiveDistillPrompt]? = nil,
+        unreadCandidateCount: Int? = nil,
+        distilledObservability: DistilledObservabilitySnapshot? = nil,
         ts: Double
     )
     /// 按需 AI 复核 / 追问精修返回结果。
@@ -8248,6 +10103,16 @@ public enum IpcServerMessage: Sendable, Equatable {
     case interactionRemoteNotified(InteractionRemoteNotifiedPayload)
     /// Phase 6B: Worktree 创建 / 检查 / 合回 / 清理结果回执。
     case worktreeActionResult(requestId: String, result: WorktreeActionResult)
+    /// 单项目深度复盘状态与报告快照更新。
+    case retrospectiveSnapshot(
+        snapshot: ProjectRetrospectiveSnapshot,
+        lastActionMessage: String?,
+        lastActionOk: Bool?,
+        lastAdoptedAssetId: String?,
+        ts: Double
+    )
+    /// Vigil 自身 AI 调用全链路透明审计快照。
+    case llmUsageAuditUpdate(audit: LlmUsageAuditSnapshot, ts: Double)
 }
 
 extension IpcServerMessage: Decodable {
@@ -8255,9 +10120,12 @@ extension IpcServerMessage: Decodable {
         case type, sessions, session, sessionId, requestType, ok, detail, message, ts, llmUsage
         case workspaces, pendingInteractions, notch, request, requestId, action, response
         case assetCandidates, lastDecision, agentSources, lastResult
+        case rejectedCandidates, distillPolicy, migrationNotice
+        case legacyAuditFindings, idleBudgetStatus, liveDistillPrompts, unreadCandidateCount
+        case distilledObservability, projectRetrospective
         case candidateId, review, error
         case harnessWorkshop, workshop
-        case managedArtifacts, snapshot, lastActionMessage, lastActionOk
+        case managedArtifacts, snapshot, lastActionMessage, lastActionOk, lastAdoptedAssetId
         case llmConfig, result
         case approvalAudit, audit, lastRuleNotice
         case config, presenceState, summary, results, payload, notification
@@ -8280,9 +10148,10 @@ extension IpcServerMessage: Decodable {
             let harnessWorkshop = container.tolerant(HarnessWorkshopSnapshot.self, forKey: .harnessWorkshop)
             let managedArtifacts = container.tolerant(ManagedArtifactsSnapshot.self, forKey: .managedArtifacts)
             let approvalAudit = container.tolerant(ApprovalAuditSnapshot.self, forKey: .approvalAudit)
+            let distilledObservability = (try? container.decodeIfPresent(DistilledObservabilitySnapshot.self, forKey: .distilledObservability)) ?? nil
+            let projectRetrospective = container.tolerant(ProjectRetrospectiveSnapshot.self, forKey: .projectRetrospective)
             // Note: TS `snapshot` may also carry optional `assetCandidates` and `llmConfig`
             // (already pushed via dedicated `asset_candidates_update` / `llm_config_snapshot` messages).
-            // Keep `.snapshot(...)`'s 10-element associated value signature intact for `PulseStore.handle` compatibility.
             self = .snapshot(
                 sessions: sessions,
                 workspaces: workspaces,
@@ -8293,6 +10162,8 @@ extension IpcServerMessage: Decodable {
                 harnessWorkshop: harnessWorkshop,
                 managedArtifacts: managedArtifacts,
                 approvalAudit: approvalAudit,
+                distilledObservability: distilledObservability,
+                projectRetrospective: projectRetrospective,
                 ts: ts
             )
         case "session_update":
@@ -8309,7 +10180,8 @@ extension IpcServerMessage: Decodable {
         case "ack":
             let requestType = try container.decode(String.self, forKey: .requestType)
             let ok = try container.decode(Bool.self, forKey: .ok)
-            let detail = try container.decodeIfPresent(String.self, forKey: .detail)
+            let detail = (try container.decodeIfPresent(String.self, forKey: .detail))
+                ?? container.tolerant(String.self, forKey: .message)
             self = .ack(requestType: requestType, ok: ok, detail: detail, ts: ts)
         case "error":
             let message = try container.decode(String.self, forKey: .message)
@@ -8333,11 +10205,27 @@ extension IpcServerMessage: Decodable {
                 ts: ts
             )
         case "asset_candidates_update":
-            let candidates = container.tolerant([AssetCandidate].self, forKey: .assetCandidates) ?? []
+            let candidates = container.lossyArray(AssetCandidate.self, forKey: .assetCandidates)
             let lastDecision = container.tolerant(AssetDecisionResult.self, forKey: .lastDecision)
+            let rejectedCandidates = container.lossyOptionalArray(RejectedAtomRecord.self, forKey: .rejectedCandidates)
+            let distillPolicy = container.tolerant(DistillPolicyConfig.self, forKey: .distillPolicy)
+            let migrationNotice = container.tolerant(UpgradeMigrationNotice.self, forKey: .migrationNotice)
+            let legacyAuditFindings = container.lossyOptionalArray(LegacyAssetAuditFinding.self, forKey: .legacyAuditFindings)
+            let idleBudgetStatus = container.tolerant(DistillIdleBudgetStatus.self, forKey: .idleBudgetStatus)
+            let liveDistillPrompts = container.lossyOptionalArray(LiveDistillPrompt.self, forKey: .liveDistillPrompts)
+            let unreadCandidateCount = container.tolerant(Int.self, forKey: .unreadCandidateCount)
+            let distilledObservability = (try? container.decodeIfPresent(DistilledObservabilitySnapshot.self, forKey: .distilledObservability)) ?? nil
             self = .assetCandidatesUpdate(
                 assetCandidates: candidates,
                 lastDecision: lastDecision,
+                rejectedCandidates: rejectedCandidates,
+                distillPolicy: distillPolicy,
+                migrationNotice: migrationNotice,
+                legacyAuditFindings: legacyAuditFindings,
+                idleBudgetStatus: idleBudgetStatus,
+                liveDistillPrompts: liveDistillPrompts,
+                unreadCandidateCount: unreadCandidateCount,
+                distilledObservability: distilledObservability,
                 ts: ts
             )
         case "asset_ai_review_result":
@@ -8465,6 +10353,22 @@ extension IpcServerMessage: Decodable {
                 result = try WorktreeActionResult(from: decoder)
             }
             self = .worktreeActionResult(requestId: requestId, result: result)
+        case "retrospective_snapshot":
+            let snapshot = container.tolerant(ProjectRetrospectiveSnapshot.self, forKey: .snapshot)
+                ?? ProjectRetrospectiveSnapshot()
+            let lastActionMessage = container.tolerant(String.self, forKey: .lastActionMessage)
+            let lastActionOk = container.tolerant(Bool.self, forKey: .lastActionOk)
+            let lastAdoptedAssetId = container.tolerant(String.self, forKey: .lastAdoptedAssetId)
+            self = .retrospectiveSnapshot(
+                snapshot: snapshot,
+                lastActionMessage: lastActionMessage,
+                lastActionOk: lastActionOk,
+                lastAdoptedAssetId: lastAdoptedAssetId,
+                ts: ts
+            )
+        case "llm_usage_audit_update":
+            let audit = container.tolerant(LlmUsageAuditSnapshot.self, forKey: .audit) ?? .empty
+            self = .llmUsageAuditUpdate(audit: audit, ts: ts)
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .type,
@@ -8556,7 +10460,8 @@ public enum IpcClientMessage: Sendable, Encodable {
         cwd: String,
         waveId: String,
         checkpointId: String? = nil,
-        filePaths: [String]? = nil
+        filePaths: [String]? = nil,
+        reason: String? = nil
     )
     /// Phase 3 (P5): 撤销刚执行的波次回退。
     case undoWaveRollback(
@@ -8627,6 +10532,36 @@ public enum IpcClientMessage: Sendable, Encodable {
     )
     /// 同步「只看我的」聚焦开关与已认领工作区标识集合。
     case focusFilterUpdate(focusMineOnly: Bool, claimedKeys: [String])
+    /// Distillation v2: 局部更新沉淀策略配置。
+    case distillPolicyUpdate(patch: DistillPolicyPatch)
+    /// Distillation v2: 手动触发规则沉淀扫描。
+    case distillScanNow(includeSemanticJudge: Bool)
+    /// Distillation v2: 从未通过明细中捞回被拦截的候选原子。
+    case distillRescueRejected(fingerprint: String)
+    /// Distillation v2: 关闭升级迁移提示横幅。
+    case dismissMigrationNotice
+    /// Distillation v2: 响应灵动岛实时沉淀微条。
+    case liveDistillAction(promptId: String, action: String, dismissReason: AssetDismissReason? = nil)
+    /// Distillation v2: 标记待审经验候选已读，清零数字角标。
+    case distillMarkSeen(candidateIds: [String]? = nil)
+    /// Distillation v2: 对存量规则复检告警执行持久化保留或一键收窄。
+    case legacyAuditAction(assetId: String, code: String, action: String, narrowPattern: String? = nil)
+    /// Distillation v2: 停用并移除已生效的沉淀规则资产。
+    case distillDisableAsset(assetId: String)
+    /// Distillation v2: 对技能执行双向演化（绑定/解除提交前门禁，或退化转为项目规矩）。
+    case distillEvolveSkill(assetId: String, action: DistillSkillEvolutionAction)
+    /// Distillation v2: 将已启用的单项目规则一键升级为全局规则。
+    case distillPromoteAssetGlobal(assetId: String)
+    /// Distillation v2: 将已升级为全局的规则退回原项目单独生效。
+    case distillDemoteAssetProject(assetId: String)
+    /// 单项目深度复盘：拉取项目列表与已生成复盘快照。
+    case retrospectiveList
+    /// 单项目深度复盘：触发指定项目的深度复盘生成。
+    case retrospectiveRun(projectKey: String, force: Bool? = nil)
+    /// 单项目深度复盘：采纳或忽略复盘产出条目。
+    case retrospectiveDecideItem(projectKey: String, itemId: String, action: RetrospectiveDecisionAction)
+    /// 查询 Vigil 自身 AI 调用全链路审计快照。
+    case llmUsageAuditGet(limit: Int? = nil)
 
     private enum CodingKeys: String, CodingKey {
         case type, ts, sessionId, episodeId, turnId, response, decision, control, state, days, sync
@@ -8644,6 +10579,10 @@ public enum IpcClientMessage: Sendable, Encodable {
         case repoRoot, baseRef, branchSlug, targetDir, worktreePath, mainRepoRoot, branch, strategy
         case deleteBranch
         case focusMineOnly, claimedKeys
+        case patch, includeSemanticJudge, fingerprint, promptId, dismissReason
+        case candidateIds, assetId, code, narrowPattern
+        case projectKey, itemId
+        case limit
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -8754,13 +10693,17 @@ public enum IpcClientMessage: Sendable, Encodable {
             try container.encodeIfPresent(sessionId, forKey: .sessionId)
             try container.encodeIfPresent(ruleKey, forKey: .ruleKey)
             try container.encode(clearAll, forKey: .clearAll)
-        case let .rollbackWaveCheckpoint(requestId, cwd, waveId, checkpointId, filePaths):
+        case let .rollbackWaveCheckpoint(requestId, cwd, waveId, checkpointId, filePaths, reason):
             try container.encode("rollback_wave_checkpoint", forKey: .type)
             try container.encode(requestId, forKey: .requestId)
             try container.encode(cwd, forKey: .cwd)
             try container.encode(waveId, forKey: .waveId)
             try container.encodeIfPresent(checkpointId, forKey: .checkpointId)
             try container.encodeIfPresent(filePaths, forKey: .filePaths)
+            if let trimmedReason = reason?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !trimmedReason.isEmpty {
+                try container.encode(trimmedReason, forKey: .reason)
+            }
         case let .undoWaveRollback(requestId, cwd, waveId, checkpointId):
             try container.encode("undo_wave_rollback", forKey: .type)
             try container.encode(requestId, forKey: .requestId)
@@ -8832,6 +10775,62 @@ public enum IpcClientMessage: Sendable, Encodable {
             try container.encode("focus_filter_update", forKey: .type)
             try container.encode(focusMineOnly, forKey: .focusMineOnly)
             try container.encode(claimedKeys, forKey: .claimedKeys)
+        case let .distillPolicyUpdate(patch):
+            try container.encode("distill_policy_update", forKey: .type)
+            try container.encode(patch, forKey: .patch)
+        case let .distillScanNow(includeSemanticJudge):
+            try container.encode("distill_scan_now", forKey: .type)
+            try container.encode(includeSemanticJudge, forKey: .includeSemanticJudge)
+        case let .distillRescueRejected(fingerprint):
+            try container.encode("distill_rescue_rejected", forKey: .type)
+            try container.encode(fingerprint, forKey: .fingerprint)
+        case .dismissMigrationNotice:
+            try container.encode("dismiss_migration_notice", forKey: .type)
+        case let .liveDistillAction(promptId, action, dismissReason):
+            try container.encode("live_distill_action", forKey: .type)
+            try container.encode(promptId, forKey: .promptId)
+            try container.encode(action, forKey: .action)
+            try container.encodeIfPresent(dismissReason, forKey: .dismissReason)
+        case let .distillMarkSeen(candidateIds):
+            try container.encode("distill_mark_seen", forKey: .type)
+            try container.encodeIfPresent(candidateIds, forKey: .candidateIds)
+        case let .legacyAuditAction(assetId, code, action, narrowPattern):
+            try container.encode("legacy_audit_action", forKey: .type)
+            try container.encode(assetId, forKey: .assetId)
+            try container.encode(code, forKey: .code)
+            try container.encode(action, forKey: .action)
+            if action == "narrow",
+               let narrowPattern,
+               !narrowPattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                try container.encode(narrowPattern, forKey: .narrowPattern)
+            }
+        case let .distillDisableAsset(assetId):
+            try container.encode("distill_disable_asset", forKey: .type)
+            try container.encode(assetId, forKey: .assetId)
+        case let .distillEvolveSkill(assetId, action):
+            try container.encode("distill_evolve_skill", forKey: .type)
+            try container.encode(assetId, forKey: .assetId)
+            try container.encode(action.rawValue, forKey: .action)
+        case let .distillPromoteAssetGlobal(assetId):
+            try container.encode("distill_promote_asset_global", forKey: .type)
+            try container.encode(assetId, forKey: .assetId)
+        case let .distillDemoteAssetProject(assetId):
+            try container.encode("distill_demote_asset_project", forKey: .type)
+            try container.encode(assetId, forKey: .assetId)
+        case .retrospectiveList:
+            try container.encode("retrospective_list", forKey: .type)
+        case let .retrospectiveRun(projectKey, force):
+            try container.encode("retrospective_run", forKey: .type)
+            try container.encode(projectKey, forKey: .projectKey)
+            try container.encodeIfPresent(force, forKey: .force)
+        case let .retrospectiveDecideItem(projectKey, itemId, action):
+            try container.encode("retrospective_decide_item", forKey: .type)
+            try container.encode(projectKey, forKey: .projectKey)
+            try container.encode(itemId, forKey: .itemId)
+            try container.encode(action.rawValue, forKey: .action)
+        case let .llmUsageAuditGet(limit):
+            try container.encode("llm_usage_audit_get", forKey: .type)
+            try container.encodeIfPresent(limit, forKey: .limit)
         }
     }
 }

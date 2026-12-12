@@ -3,7 +3,9 @@ import { describe, expect, it } from 'vitest';
 import {
   extractLegacySmartFlowEntries,
   findManagedFenceSpan,
+  isManagedFencePinnedToTop,
   parsePlaybooksFromFenceContent,
+  promoteManagedFenceToTop,
   removeLegacySmartFlowEntries,
   removeManagedFence,
   upsertManagedFence,
@@ -283,5 +285,87 @@ describe('domain/fence-codec', () => {
     const bareCleaned = removeLegacySmartFlowEntries(bare);
     expect(bareCleaned.removedSectionHeading).toBe(true);
     expect(bareCleaned.content).toBe('');
+  });
+
+  it('detects top-pinned fences (including after YAML frontmatter) and promotes fences to top idempotently', () => {
+    const block = buildVigilManagedFenceBlock({
+      sourceId: 'codex',
+      enabledPlaybooks: ['checklist-anchoring', 'disjoint-parallel-subagents'],
+    });
+
+    // No fence -> not pinned, promote returns existing verbatim
+    const plain = '# User Rules\n\n- Keep clean.\n';
+    expect(isManagedFencePinnedToTop(plain)).toBe(false);
+    expect(promoteManagedFenceToTop(plain)).toBe(plain);
+
+    // Already at top (with optional leading whitespace) -> pinned & strictly idempotent
+    const alreadyTop = `${block}\n\n# User Rules\n\n- Keep clean.\n`;
+    expect(isManagedFencePinnedToTop(alreadyTop)).toBe(true);
+    expect(promoteManagedFenceToTop(alreadyTop)).toBe(alreadyTop);
+    const leadingBlankTop = `\n${block}\n\n# User Rules\n`;
+    expect(isManagedFencePinnedToTop(leadingBlankTop)).toBe(true);
+    expect(promoteManagedFenceToTop(leadingBlankTop)).toBe(leadingBlankTop);
+
+    // Fence at bottom -> promoted to top without losing user content
+    const atBottom = `# User Rules\n\n- Keep clean.\n\n${block}\n`;
+    expect(isManagedFencePinnedToTop(atBottom)).toBe(false);
+    const promotedFromBottom = promoteManagedFenceToTop(atBottom);
+    expect(promotedFromBottom).toBe(`${block}\n\n# User Rules\n\n- Keep clean.\n`);
+    expect(isManagedFencePinnedToTop(promotedFromBottom)).toBe(true);
+    expect(promoteManagedFenceToTop(promotedFromBottom)).toBe(promotedFromBottom);
+    expect(removeManagedFence(promotedFromBottom)).toBe('# User Rules\n\n- Keep clean.\n');
+
+    // Fence in middle -> promoted to top, both header & footer preserved
+    const inMiddle = `# Header\n\n${block}\n\n# Footer`;
+    expect(isManagedFencePinnedToTop(inMiddle)).toBe(false);
+    const promotedFromMiddle = promoteManagedFenceToTop(inMiddle);
+    expect(promotedFromMiddle).toBe(`${block}\n\n# Header\n\n# Footer\n`);
+    expect(isManagedFencePinnedToTop(promotedFromMiddle)).toBe(true);
+
+    // YAML frontmatter at top -> preserved before fence, user rules preserved after
+    const withFmBottom = [
+      '---',
+      'description: Custom agent instructions',
+      'alwaysApply: true',
+      '---',
+      '',
+      '# User Rules',
+      '',
+      '- Do not break tests.',
+      '',
+      block,
+      '',
+    ].join('\n');
+    expect(isManagedFencePinnedToTop(withFmBottom)).toBe(false);
+    const promotedWithFm = promoteManagedFenceToTop(withFmBottom);
+    expect(promotedWithFm).toBe(
+      [
+        '---',
+        'description: Custom agent instructions',
+        'alwaysApply: true',
+        '---',
+        block,
+        '',
+        '# User Rules',
+        '',
+        '- Do not break tests.',
+        '',
+      ].join('\n'),
+    );
+    expect(isManagedFencePinnedToTop(promotedWithFm)).toBe(true);
+    expect(promoteManagedFenceToTop(promotedWithFm)).toBe(promotedWithFm);
+    expect(removeManagedFence(promotedWithFm)).toBe(
+      ['---', 'description: Custom agent instructions', 'alwaysApply: true', '---', '', '# User Rules', '', '- Do not break tests.', ''].join('\n'),
+    );
+
+    // CRLF YAML frontmatter directly followed by fence -> detected as pinned
+    const crlfPinned = `---\r\nscope: global\r\n---\r\n${block}\r\n\r\n# Body\r\n`;
+    expect(isManagedFencePinnedToTop(crlfPinned)).toBe(true);
+    expect(promoteManagedFenceToTop(crlfPinned)).toBe(crlfPinned);
+
+    // Horizontal rule inside body must not be treated as frontmatter
+    const hrBody = `# Title\n\n---\n\n${block}\n`;
+    expect(isManagedFencePinnedToTop(hrBody)).toBe(false);
+    expect(promoteManagedFenceToTop(hrBody)).toBe(`${block}\n\n# Title\n\n---\n`);
   });
 });

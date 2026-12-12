@@ -484,8 +484,9 @@ describe('技术栈识别辅助函数', () => {
 // ============================================================================
 
 describe('evaluateRuntimeGuardrails', () => {
-  it('churn_while_failing：无失败的健康连改 3 次不误报；夹杂校验失败后连改 3 次标红；再次通过后清零', () => {
+  it('churn_while_failing：正常迭代（3~4 次修改 + 1~2 次校验失败）不误报；连续修改 ≥ 8 次且 ≥ 3 轮校验失败时触发 amber 静默提示；校验通过后清零', () => {
     const healthyEdits = new FactBuilder()
+      .edit(`${CWD}/src/a.ts`)
       .edit(`${CWD}/src/a.ts`)
       .edit(`${CWD}/src/a.ts`)
       .edit(`${CWD}/src/a.ts`)
@@ -494,9 +495,41 @@ describe('evaluateRuntimeGuardrails', () => {
       evaluateRuntimeGuardrails({ facts: healthyEdits, userPrompt: '优化一下逻辑', cwd: CWD }),
     ).toBeUndefined();
 
-    const failingChurn = new FactBuilder()
+    // 正常迭代：新建/修改 + 1 次单测失败 + 修改 2~3 次（共 4 次修改、2 次校验失败）绝不误报
+    const normalIteration = new FactBuilder()
       .edit(`${CWD}/src/a.ts`)
       .verify('npm test', { isError: true, errorSummary: 'AssertionError: expected 1 to be 2' })
+      .edit(`${CWD}/src/a.ts`)
+      .edit(`${CWD}/src/a.ts`)
+      .verify('npm test', { isError: true, errorSummary: 'AssertionError: expected 1 to be 3' })
+      .edit(`${CWD}/src/a.ts`)
+      .facts;
+    expect(
+      evaluateRuntimeGuardrails({ facts: normalIteration, userPrompt: '修一下测试', cwd: CWD }),
+    ).toBeUndefined();
+
+    // 仅 1 次校验失败即使改满 8 次也不触发 churn_while_failing
+    const eightEditsOneFail = new FactBuilder()
+      .edit(`${CWD}/src/a.ts`)
+      .verify('npm test', { isError: true, errorSummary: 'AssertionError: expected 1 to be 2' });
+    for (let i = 0; i < 7; i += 1) {
+      eightEditsOneFail.edit(`${CWD}/src/a.ts`);
+    }
+    expect(
+      evaluateRuntimeGuardrails({ facts: eightEditsOneFail.facts, userPrompt: '修一下测试', cwd: CWD }),
+    ).toBeUndefined();
+
+    // 极端场景：同文件改 ≥ 8 次 + ≥ 3 轮校验失败 -> 温和 amber 提示（proactiveBanner: false）
+    const failingChurn = new FactBuilder()
+      .edit(`${CWD}/src/a.ts`)
+      .verify('npm test', { isError: true, errorSummary: 'AssertionError: step 1' })
+      .edit(`${CWD}/src/a.ts`)
+      .edit(`${CWD}/src/a.ts`)
+      .verify('npm test', { isError: true, errorSummary: 'AssertionError: step 2' })
+      .edit(`${CWD}/src/a.ts`)
+      .edit(`${CWD}/src/a.ts`)
+      .verify('npm test', { isError: true, errorSummary: 'AssertionError: expected 1 to be 2' })
+      .edit(`${CWD}/src/a.ts`)
       .edit(`${CWD}/src/a.ts`)
       .edit(`${CWD}/src/a.ts`)
       .facts;
@@ -507,21 +540,19 @@ describe('evaluateRuntimeGuardrails', () => {
     });
     expect(alert).toBeDefined();
     expect(alert!.code).toBe('churn_while_failing');
-    expect(alert!.severity).toBe('red');
-    expect(alert!.proactiveBanner).toBe(true);
+    expect(alert!.severity).toBe('amber');
+    expect(alert!.proactiveBanner).toBe(false);
     expect(alert!.reason).toContain('a.ts');
+    expect(alert!.reason).toContain('8 次');
+    expect(alert!.reason).toContain('3 轮');
     expect(alert!.steeringPrompt).toContain('a.ts');
     expect(alert!.steeringPrompt).toContain('AssertionError');
 
-    const recovered = new FactBuilder()
-      .edit(`${CWD}/src/a.ts`)
-      .verify('npm test', { isError: true, errorSummary: 'fail' })
-      .edit(`${CWD}/src/a.ts`)
-      .edit(`${CWD}/src/a.ts`)
-      .verify('npm test', { isError: false, outputSummary: '测试 5 项通过' })
-      .facts;
+    const recovered = new FactBuilder();
+    recovered.facts.push(...failingChurn);
+    recovered.verify('npm test', { isError: false, outputSummary: '测试 5 项通过' });
     expect(
-      evaluateRuntimeGuardrails({ facts: recovered, userPrompt: '修一下测试', cwd: CWD }),
+      evaluateRuntimeGuardrails({ facts: recovered.facts, userPrompt: '修一下测试', cwd: CWD }),
     ).toBeUndefined();
   });
 
@@ -606,7 +637,14 @@ describe('evaluateRuntimeGuardrails', () => {
   it('严格优先级：stalled > error_loop > churn_while_failing > unverified_burst', () => {
     const facts = new FactBuilder()
       .edit(`${CWD}/src/f1.ts`)
-      .verify('npm test', { isError: true, errorSummary: 'err' })
+      .verify('npm test', { isError: true, errorSummary: 'err 1' })
+      .edit(`${CWD}/src/f1.ts`)
+      .verify('npm test', { isError: true, errorSummary: 'err 2' })
+      .edit(`${CWD}/src/f1.ts`)
+      .verify('npm test', { isError: true, errorSummary: 'err 3' })
+      .edit(`${CWD}/src/f1.ts`)
+      .edit(`${CWD}/src/f1.ts`)
+      .edit(`${CWD}/src/f1.ts`)
       .edit(`${CWD}/src/f1.ts`)
       .edit(`${CWD}/src/f1.ts`)
       .edit(`${CWD}/src/f2.ts`)

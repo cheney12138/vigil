@@ -347,6 +347,12 @@ describe('SqliteAssetWorkbenchAdapter Vigil isolation & corpus deduplication', (
     db.close();
 
     const workbench = new SqliteAssetWorkbenchAdapter({ dbPath, homeDir: home });
+    const defaultCandidates = workbench.listCandidates();
+    expect(
+      defaultCandidates.find((c) => c.title.includes('check:purity'))?.exportKind,
+    ).toBe('l1_rule');
+
+    workbench.updateDistillPolicy({ autoDeliveryContractsEnabled: true });
     const candidates = workbench.listCandidates();
 
     // Antigravity ~/.gemini/config/AGENTS.md & ~/.vigil/handbook/ rules are deduped
@@ -407,7 +413,8 @@ describe('SqliteAssetWorkbenchAdapter Vigil isolation & corpus deduplication', (
       candidateId: projContract!.id,
       action: 'promote',
     });
-    expect(resProjContract.ok).toBe(true);
+    expect(resProjContract.ok).toBe(false);
+    expect(resProjContract.message).toContain('已停用悬空交付契约写入');
 
     // Repo remains completely clean!
     expect(existsSync(path.join(repoDir, 'AGENTS.md'))).toBe(false);
@@ -429,19 +436,26 @@ describe('SqliteAssetWorkbenchAdapter Vigil isolation & corpus deduplication', (
     );
     expect(globalBoundaryContent).toContain('API Token');
 
-    // Private project policy automatically picked up by FsPolicyLoader
+    // Private project policy automatically picked up by FsPolicyLoader; deliveryContracts are no longer written to rules.json
     const mergedPolicy = loadMergedPolicySync(repoDir, undefined, { homeDir: home });
     expect(mergedPolicy.commandGuards.length).toBe(1);
     expect(mergedPolicy.commandGuards[0]?.assetId).toBe(projL3!.id);
-    expect(mergedPolicy.deliveryContracts.length).toBe(1);
-    expect(mergedPolicy.deliveryContracts[0]?.assetId).toBe(projContract!.id);
+    expect(mergedPolicy.deliveryContracts).toHaveLength(0);
+    const writtenPolicy = JSON.parse(
+      await readFile(vigilProjectPolicyPath(repoDir, { homeDir: home }), 'utf8'),
+    ) as { deliveryContracts?: unknown[] };
+    expect(writtenPolicy.deliveryContracts ?? []).toHaveLength(0);
 
     // Symlink distributed to existing ~/.agents/skills/vigil-handbook
     const agentsSkillLink = path.join(home, '.agents', 'skills', 'vigil-handbook');
     expect(lstatSync(agentsSkillLink).isSymbolicLink()).toBe(true);
 
-    // Candidates promoted into Vigil handbook/policy are no longer listed
-    expect(workbench.listCandidates()).toHaveLength(0);
+    // Candidates promoted into Vigil handbook/policy are no longer listed; rejected deliveryContract is not promoted
+    const remainingIds = workbench.listCandidates().map((c) => c.id);
+    expect(remainingIds).not.toContain(projL1!.id);
+    expect(remainingIds).not.toContain(globL1!.id);
+    expect(remainingIds).not.toContain(projL3!.id);
+    expect(remainingIds).toEqual([projContract!.id]);
   });
 
   it('preserves symlinks when explicitly exporting to repo AGENTS.md', async () => {

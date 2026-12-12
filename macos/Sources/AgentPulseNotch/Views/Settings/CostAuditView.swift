@@ -34,6 +34,9 @@ private struct ResolvedPanoramaMetrics {
     let cacheRead: Int
     let cacheWrite: Int
     let wastedTokens: Int
+    let cacheCliffTokens: Int
+    let actionableWasteTokens: Int
+    let cacheHitPct: Int?
     let wasteRatio: Double
     let affectedTaskCount: Int
     let subagentCallCount: Int
@@ -139,6 +142,9 @@ struct CostAuditView: View {
                 cacheRead: 0,
                 cacheWrite: 0,
                 wastedTokens: 0,
+                cacheCliffTokens: 0,
+                actionableWasteTokens: 0,
+                cacheHitPct: nil,
                 wasteRatio: 0,
                 affectedTaskCount: 0,
                 subagentCallCount: 0,
@@ -160,12 +166,23 @@ struct CostAuditView: View {
             let subagentTokens = tasksForAgent.reduce(0) { $0 + $1.subagentBurnTokens }
             let costs = tasksForAgent.compactMap(\.costUsd)
             let costUsd: Double? = costs.isEmpty ? nil : costs.reduce(0, +)
+            let totalInput = row.burnInput + row.cacheRead + row.cacheWrite
+            let cacheHitPct: Int? = totalInput > 0
+                ? Int((Double(row.cacheRead) / Double(totalInput) * 100).rounded())
+                : nil
+            let (cliffWasted, actionableWasted) = splitAgentTaskWaste(
+                tasks: tasksForAgent,
+                totalWasted: row.estimatedWastedBurnTokens
+            )
             return ResolvedPanoramaMetrics(
                 inputTokens: row.burnInput,
                 outputTokens: row.burnOutput,
                 cacheRead: row.cacheRead,
                 cacheWrite: row.cacheWrite,
                 wastedTokens: row.estimatedWastedBurnTokens,
+                cacheCliffTokens: cliffWasted,
+                actionableWasteTokens: actionableWasted,
+                cacheHitPct: cacheHitPct,
                 wasteRatio: wasteRatio,
                 affectedTaskCount: affectedCount > 0 ? affectedCount : row.taskCount,
                 subagentCallCount: row.subagentCallCount,
@@ -177,18 +194,53 @@ struct CostAuditView: View {
         let affectedCount = allTasks.filter {
             $0.estimatedWastedBurnTokens > 0 || !$0.findings.isEmpty
         }.count
+        let totalInput = snap.totals.burnInput + snap.totals.cacheRead + snap.totals.cacheWrite
+        let cacheHitPct: Int? = totalInput > 0
+            ? Int((Double(snap.totals.cacheRead) / Double(totalInput) * 100).rounded())
+            : nil
+        let rawCliffTokens = snap.behaviorInsights.first(where: { $0.kind == "cache_cliff" })?.estimatedSaveableBurnTokens ?? 0
+        let cacheCliffTokens = min(snap.totals.estimatedWastedBurnTokens, max(0, rawCliffTokens))
+        let actionableWasteTokens = max(0, snap.totals.estimatedWastedBurnTokens - cacheCliffTokens)
         return ResolvedPanoramaMetrics(
             inputTokens: snap.totals.burnInput,
             outputTokens: snap.totals.burnOutput,
             cacheRead: snap.totals.cacheRead,
             cacheWrite: snap.totals.cacheWrite,
             wastedTokens: snap.totals.estimatedWastedBurnTokens,
+            cacheCliffTokens: cacheCliffTokens,
+            actionableWasteTokens: actionableWasteTokens,
+            cacheHitPct: cacheHitPct,
             wasteRatio: snap.totals.wasteRatio,
             affectedTaskCount: affectedCount > 0 ? affectedCount : snap.totals.taskCount,
             subagentCallCount: snap.totals.subagentCallCount,
             subagentTokens: snap.totals.subagentBurnTokens,
             costUsd: snap.totals.costUsd
         )
+    }
+
+    private func splitAgentTaskWaste(tasks: [TaskCostUnit], totalWasted: Int) -> (cliffWasted: Int, actionableWasted: Int) {
+        guard totalWasted > 0 else { return (0, 0) }
+        guard !tasks.isEmpty else { return (0, totalWasted) }
+
+        var totalTaskCliff = 0
+        var totalTaskNonCliff = 0
+        for task in tasks {
+            let taskWaste = max(0, task.estimatedWastedBurnTokens)
+            guard taskWaste > 0 else { continue }
+            let cliffFindings = task.findings
+                .filter { $0.kind == "cache_cliff" }
+                .reduce(0) { $0 + max(0, $1.wastedBurnTokens) }
+            let taskCliff = min(taskWaste, cliffFindings)
+            totalTaskCliff += taskCliff
+            totalTaskNonCliff += max(0, taskWaste - taskCliff)
+        }
+
+        if totalTaskCliff == 0 && totalTaskNonCliff == 0 {
+            return (0, totalWasted)
+        }
+        let cliffWasted = min(totalWasted, totalTaskCliff)
+        let actionableWasted = min(max(0, totalWasted - cliffWasted), totalTaskNonCliff)
+        return (cliffWasted, actionableWasted)
     }
 
     var body: some View {
@@ -296,7 +348,6 @@ struct CostAuditView: View {
         let card = scorecard
         let totalOpp = opportunities.reduce(0) { $0 + max(0, $1.historicalCount) }
         let metrics = panoramaMetrics
-        let wastePct = Int((metrics.wasteRatio * 100).rounded())
         let cmdAndLoopCount = card.runawayCommandIntercepts + card.errorLoopBrakeIntercepts
 
         let interceptSubtitle: String = {
@@ -312,15 +363,38 @@ struct CostAuditView: View {
             return "开启下方任意护栏即可自动拦停浪费"
         }()
 
-        let savedTimeValue: String = card.totalIntercepts > 0
-            ? "约 \(formattedMinutes(card.estimatedSavedMinutes))"
-            : "近 \(selectedDays) 天可省约 \(wastePct)%"
-        let savedTimeTint: Color = card.totalIntercepts > 0
-            ? PulsePalette.emerald
-            : (wastePct > 0 ? PulsePalette.amber : VigilSettingsTheme.rowTitle)
-        let savedTimeSubtitle: String = card.totalIntercepts > 0
-            ? "约少塞 \(formatTokens(card.estimatedSavedTokens)) 重复上下文"
-            : "来自 \(metrics.affectedTaskCount) 个历史任务的实测浪费"
+        let middleColumn: (title: String, value: String, tint: Color, subtitle: String) = {
+            if card.totalIntercepts > 0 {
+                return (
+                    title: "预计省下等待",
+                    value: "约 \(formattedMinutes(card.estimatedSavedMinutes))",
+                    tint: PulsePalette.emerald,
+                    subtitle: "约少塞 \(formatTokens(card.estimatedSavedTokens)) 重复上下文"
+                )
+            }
+            if let hitPct = metrics.cacheHitPct {
+                if metrics.actionableWasteTokens > 0 {
+                    return (
+                        title: "行为可省空间",
+                        value: "可省 \(formatTokens(metrics.actionableWasteTokens))",
+                        tint: PulsePalette.amber,
+                        subtitle: "不含自然停顿缓存过期 · 来自反返工/防重复读"
+                    )
+                }
+                return (
+                    title: "缓存复用健康",
+                    value: "缓存命中 \(hitPct)%",
+                    tint: hitPct >= 70 ? PulsePalette.emerald : PulsePalette.amber,
+                    subtitle: "近 \(selectedDays) 天输入缓存复用表现稳定"
+                )
+            }
+            return (
+                title: "预计省下等待",
+                value: "待统计",
+                tint: VigilSettingsTheme.rowTitle,
+                subtitle: "触发护栏或产生新消耗后将展示健康度"
+            )
+        }()
 
         let savedReadValue: String = card.savedReadBytes > 0
             ? formatBytes(card.savedReadBytes)
@@ -346,11 +420,11 @@ struct CostAuditView: View {
                     verticalDivider
 
                     metricColumn(
-                        title: "预计省下等待",
-                        value: savedTimeValue,
-                        valueTint: savedTimeTint,
+                        title: middleColumn.title,
+                        value: middleColumn.value,
+                        valueTint: middleColumn.tint,
                         badge: nil,
-                        subtitle: savedTimeSubtitle
+                        subtitle: middleColumn.subtitle
                     )
 
                     verticalDivider
@@ -592,9 +666,15 @@ struct CostAuditView: View {
             guard let cost = metrics.costUsd, cost > 0 else { return "" }
             return "（约 $\(String(format: "%.2f", cost))）"
         }()
-        let wastedSuffix = metrics.wastedTokens > 0
-            ? " · 可省浪费约 \(formatTokens(metrics.wastedTokens))"
-            : ""
+        let wastedSuffix: String = {
+            if metrics.actionableWasteTokens > 0 {
+                return " · 行为可省约 \(formatTokens(metrics.actionableWasteTokens))"
+            }
+            if metrics.cacheCliffTokens > 0 {
+                return " · 含停顿重算 \(formatTokens(metrics.cacheCliffTokens))"
+            }
+            return ""
+        }()
         let summaryText = "近 \(selectedDays) 天新消耗 \(formatTokens(totalCostTokens))\(costSuffix) · 缓存复用 \(formatTokens(metrics.cacheRead))\(wastedSuffix)"
         let agents = snapshot?.byAgent ?? []
         let insights = snapshot?.behaviorInsights ?? []
@@ -692,7 +772,18 @@ struct CostAuditView: View {
 
     private func panoramaBreakdownContent(metrics: ResolvedPanoramaMetrics, agentRows: [CostAuditAgentRow]) -> some View {
         let totalCostTokens = metrics.inputTokens + metrics.outputTokens
-        let wastePct = Int((metrics.wasteRatio * 100).rounded())
+        let cacheBadge: (text: String, tint: Color)? = metrics.cacheHitPct.map { hitPct in
+            ("\(hitPct)% 命中", hitPct >= 70 ? PulsePalette.emerald : PulsePalette.amber)
+        }
+        let actionableValue: String = (metrics.actionableWasteTokens == 0 && metrics.cacheCliffTokens > 0)
+            ? "极低"
+            : formatTokens(metrics.actionableWasteTokens)
+        let actionableTint: Color = metrics.actionableWasteTokens > 0
+            ? PulsePalette.amber
+            : PulsePalette.emerald
+        let actionableSubtitle: String = metrics.cacheCliffTokens > 0
+            ? "另含停顿后缓存重算 \(formatTokens(metrics.cacheCliffTokens))"
+            : wasteSubtitle(affectedTaskCount: metrics.affectedTaskCount, primaryCause: primaryWasteCauseLabel)
 
         return VStack(spacing: 0) {
             HStack(alignment: .top, spacing: 0) {
@@ -710,18 +801,18 @@ struct CostAuditView: View {
                     title: "缓存复用省下",
                     value: formatTokens(metrics.cacheRead),
                     valueTint: metrics.cacheRead > 0 ? PulsePalette.emerald : VigilSettingsTheme.rowTitle,
-                    badge: nil,
+                    badge: cacheBadge,
                     subtitle: "缓存写入 \(formatTokens(metrics.cacheWrite)) · 命中复用免重算"
                 )
 
                 verticalDivider
 
                 metricColumn(
-                    title: "可省浪费估算",
-                    value: formatTokens(metrics.wastedTokens),
-                    valueTint: metrics.wastedTokens > 0 ? PulsePalette.amber : PulsePalette.emerald,
-                    badge: metrics.wastedTokens > 0 ? ("\(wastePct)%", PulsePalette.amber) : nil,
-                    subtitle: wasteSubtitle(affectedTaskCount: metrics.affectedTaskCount, primaryCause: primaryWasteCauseLabel)
+                    title: "行为可省估算",
+                    value: actionableValue,
+                    valueTint: actionableTint,
+                    badge: nil,
+                    subtitle: actionableSubtitle
                 )
 
                 verticalDivider
@@ -748,7 +839,7 @@ struct CostAuditView: View {
     private var primaryWasteCauseLabel: String? {
         var tokensByTitle: [String: Int] = [:]
         for task in agentFilteredTasks {
-            for finding in task.findings {
+            for finding in task.findings where finding.kind != "cache_cliff" {
                 let label = shortFindingLabel(for: finding)
                 tokensByTitle[label, default: 0] += max(0, finding.wastedBurnTokens)
             }
@@ -759,7 +850,7 @@ struct CostAuditView: View {
         }) {
             return best.key
         }
-        if let topInsight = snapshot?.behaviorInsights.first?.title, !topInsight.isEmpty {
+        if let topInsight = snapshot?.behaviorInsights.first(where: { $0.kind != "cache_cliff" && !$0.title.isEmpty })?.title {
             return sanitizeJargon(topInsight)
         }
         return nil

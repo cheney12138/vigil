@@ -68,6 +68,7 @@ const PI_MUTATING_FILE_TOOLS = new Set([
   'apply_patch',
   'notebookedit',
 ]);
+const PI_READ_FILE_TOOLS = new Set(['read', 'read_file', 'view_file', 'open_file']);
 
 export function defaultGuardConfigPath(homeDir) {
   return join(homeDir ?? homedir(), '.agentpulse', 'guard-config.json');
@@ -1319,14 +1320,32 @@ function resolveVigilRoot(options) {
   return join(home, '.vigil');
 }
 
-export function computeVigilProjectSlug(repoRoot) {
+export function resolveCanonicalProjectRootSync(cwd) {
+  const trimmed = typeof cwd === 'string' ? cwd.trim() : '';
+  const target = trimmed.length > 0 ? trimmed : cwd;
   let canonical;
   try {
-    canonical = realpathSync(repoRoot);
+    canonical = realpathSync(target);
   } catch {
-    canonical = resolve(repoRoot);
+    canonical = resolve(target);
   }
   canonical = canonical.replace(/[\\/]+$/u, '') || canonical;
+
+  let dir = canonical;
+  while (true) {
+    if (existsSync(join(dir, '.git'))) {
+      return dir;
+    }
+    const parent = dirname(dir);
+    if (parent === dir) {
+      return canonical;
+    }
+    dir = parent;
+  }
+}
+
+export function computeVigilProjectSlug(repoRoot) {
+  const canonical = resolveCanonicalProjectRootSync(repoRoot);
 
   const cleaned = basename(canonical)
     .toLowerCase()
@@ -1392,12 +1411,59 @@ export function formatCommandGuardReason(rule, kind) {
   return `【${scopeLabel}${actionLabel} · ${rule.id}】${rule.reason}`;
 }
 
+const PI_COMMAND_ACTION_RANK = {
+  allow: 0,
+  warn: 1,
+  confirm: 2,
+  deny: 3,
+};
+
+const PI_CODE_SEVERITY_RANK = {
+  amber: 1,
+  red: 2,
+};
+
+/**
+ * 3 层策略安全合并：
+ *   1. Global -> Private Project 允许用户私域覆写/禁用（allowDowngrade: true）
+ *   2. Merged Private -> Repo 强制 `allowDowngrade: false`：
+ *      若上层已启用（enabled !== false），仓库层同 id 不得设 enabled: false，
+ *      也不得降低 action（deny > confirm > warn > allow）或 severity（red > amber）。
+ */
+export function mergePiRulesLayers(globalRules, privateRules, repoRules, kind) {
+  const byId = new Map();
+  for (const rule of globalRules ?? []) {
+    byId.set(rule.id, rule);
+  }
+  for (const rule of privateRules ?? []) {
+    byId.set(rule.id, rule);
+  }
+  const getRank =
+    kind === 'commandGuards'
+      ? (rule) => PI_COMMAND_ACTION_RANK[rule?.action] ?? 0
+      : (rule) => PI_CODE_SEVERITY_RANK[rule?.severity === 'amber' ? 'amber' : 'red'] ?? 0;
+
+  for (const rule of repoRules ?? []) {
+    const existing = byId.get(rule.id);
+    if (existing !== undefined && existing.enabled !== false) {
+      if (rule.enabled === false) {
+        continue;
+      }
+      if (getRank(rule) < getRank(existing)) {
+        continue;
+      }
+    }
+    byId.set(rule.id, rule);
+  }
+  return [...byId.values()].filter((rule) => rule.enabled !== false);
+}
+
 /**
  * 轻量读取 3 层合并的 `commandGuards`（纯 node:fs，零外部依赖）。
- * 优先级（后层按 `id` 覆盖前层）：
+ * 优先级：
  *   1. Global (`~/.agentpulse/rules.json`)
  *   2. Private Project (`~/.vigil/projects/<slug>/rules.json`)
- *   3. Repo (`<cwd>/.agentpulse/rules.json`)
+ *   3. Repo (`<canonicalRepoRoot>/.agentpulse/rules.json`, allowDowngrade: false)
  * 文件不存在、体积超限、JSON 损坏或正则非法均静默忽略。
  */
 export function loadRepoCommandGuardsSync(cwd, options) {
@@ -1405,22 +1471,19 @@ export function loadRepoCommandGuardsSync(cwd, options) {
   const globalPath = nonEmptyTrimmed(options?.globalPolicyPath) ?? join(home, '.agentpulse', 'rules.json');
   const trimmedCwd = nonEmptyTrimmed(cwd);
 
-  const layers = [readCommandGuardFileSync(globalPath, 'global')];
+  const globalRules = readCommandGuardFileSync(globalPath, 'global');
+  let privateRules = [];
+  let repoRules = [];
   if (trimmedCwd !== undefined) {
-    const slug = computeVigilProjectSlug(trimmedCwd);
+    const canonicalRoot = resolveCanonicalProjectRootSync(trimmedCwd);
+    const slug = computeVigilProjectSlug(canonicalRoot);
     const privatePath = join(resolveVigilRoot(options), 'projects', slug, 'rules.json');
-    const repoPath = join(trimmedCwd, '.agentpulse', 'rules.json');
-    layers.push(readCommandGuardFileSync(privatePath, 'private_project'));
-    layers.push(readCommandGuardFileSync(repoPath, 'repo'));
+    const repoPath = join(canonicalRoot, '.agentpulse', 'rules.json');
+    privateRules = readCommandGuardFileSync(privatePath, 'private_project');
+    repoRules = readCommandGuardFileSync(repoPath, 'repo');
   }
 
-  const byId = new Map();
-  for (const rules of layers) {
-    for (const rule of rules) {
-      byId.set(rule.id, rule);
-    }
-  }
-  return [...byId.values()].filter((rule) => rule.enabled !== false);
+  return mergePiRulesLayers(globalRules, privateRules, repoRules, 'commandGuards');
 }
 
 function isValidPiRegex(pattern) {
@@ -1493,29 +1556,26 @@ function readCodeRuleFileSync(rulesPath) {
 
 /**
  * 轻量读取 3 层合并的 `codeRules`（纯 node:fs，零外部依赖）。
- * 优先级：Global (~/.agentpulse/rules.json) -> Private Project (~/.vigil/projects/<slug>/rules.json) -> Repo (<cwd>/.agentpulse/rules.json)
+ * 优先级：Global (~/.agentpulse/rules.json) -> Private Project (~/.vigil/projects/<slug>/rules.json) -> Repo (<canonicalRepoRoot>/.agentpulse/rules.json, allowDowngrade: false)
  */
 export function loadRepoCodeRulesSync(cwd, options) {
   const home = nonEmptyTrimmed(options?.homeDir) ?? homedir();
   const globalPath = nonEmptyTrimmed(options?.globalPolicyPath) ?? join(home, '.agentpulse', 'rules.json');
   const trimmedCwd = nonEmptyTrimmed(cwd);
 
-  const layers = [readCodeRuleFileSync(globalPath)];
+  const globalRules = readCodeRuleFileSync(globalPath);
+  let privateRules = [];
+  let repoRules = [];
   if (trimmedCwd !== undefined) {
-    const slug = computeVigilProjectSlug(trimmedCwd);
+    const canonicalRoot = resolveCanonicalProjectRootSync(trimmedCwd);
+    const slug = computeVigilProjectSlug(canonicalRoot);
     const privatePath = join(resolveVigilRoot(options), 'projects', slug, 'rules.json');
-    const repoPath = join(trimmedCwd, '.agentpulse', 'rules.json');
-    layers.push(readCodeRuleFileSync(privatePath));
-    layers.push(readCodeRuleFileSync(repoPath));
+    const repoPath = join(canonicalRoot, '.agentpulse', 'rules.json');
+    privateRules = readCodeRuleFileSync(privatePath);
+    repoRules = readCodeRuleFileSync(repoPath);
   }
 
-  const byId = new Map();
-  for (const rules of layers) {
-    for (const rule of rules) {
-      byId.set(rule.id, rule);
-    }
-  }
-  return [...byId.values()].filter((rule) => rule.enabled !== false);
+  return mergePiRulesLayers(globalRules, privateRules, repoRules, 'codeRules');
 }
 
 /**
@@ -2480,6 +2540,13 @@ function toPiRelativePolicyPath(rawPath, cwd) {
         const relReal = relative(realCwd, trimmed);
         if (relReal.length > 0 && !relReal.startsWith('..') && !isAbsolute(relReal)) {
           return normalizePiPolicyPath(relReal);
+        }
+      }
+      const canonicalRoot = resolveCanonicalProjectRootSync(cleanCwd);
+      if (canonicalRoot !== cleanCwd && canonicalRoot !== realCwd) {
+        const relRoot = relative(canonicalRoot, trimmed);
+        if (relRoot.length > 0 && !relRoot.startsWith('..') && !isAbsolute(relRoot)) {
+          return normalizePiPolicyPath(relRoot);
         }
       }
     } catch {
@@ -3946,7 +4013,9 @@ function emitBeacon(kind, ctx, extra) {
 function parsePiRuntimeGuardrailHint(raw) {
   const obj = asPlainObject(raw);
   if (!obj) return undefined;
-  if (obj.kind !== 'file_conflict' && obj.kind !== 'trap_recall') return undefined;
+  if (obj.kind !== 'file_conflict' && obj.kind !== 'trap_recall' && obj.kind !== 'file_hint') {
+    return undefined;
+  }
   const message = nonEmptyTrimmed(obj.message);
   if (message === undefined) return undefined;
   return { kind: obj.kind, message };
@@ -4517,7 +4586,7 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
     const shouldCheckHint =
       typeof pi.sendMessage === 'function' &&
       lowerTool !== undefined &&
-      PI_MUTATING_FILE_TOOLS.has(lowerTool) &&
+      (PI_MUTATING_FILE_TOOLS.has(lowerTool) || PI_READ_FILE_TOOLS.has(lowerTool)) &&
       typeof argsExtra.targetPath === 'string' &&
       argsExtra.targetPath.length > 0;
     if (shouldCheckHint) {
@@ -4693,6 +4762,36 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
                 )
                 .join('\n');
               return { block: true, reason };
+            }
+            const amberViolations = violations.filter((v) => v.severity === 'amber');
+            if (amberViolations.length > 0) {
+              const primaryAmber = amberViolations[0];
+              await recordPiPolicyHitBestEffort({
+                agent: AGENT_TYPE,
+                ...(projectKey !== undefined ? { projectKey } : {}),
+                ruleId: primaryAmber.ruleId,
+                ruleKind: 'code_rule',
+                decision: 'warn',
+                toolName: lowerTool,
+                target: primaryAmber.filePath,
+                ...(primaryAmber.assetId !== undefined ? { assetId: primaryAmber.assetId } : {}),
+              });
+              const amberWarning = amberViolations
+                .map(
+                  (v) =>
+                    `[Vigil 黄线提醒] ${v.reason}（规则 ${v.ruleId} · 文件 ${v.filePath}）。${v.fixPrompt}`,
+                )
+                .join('\n');
+              sendSoftPiMessage('vigil-code-rule-warning', amberWarning, {
+                deliverAs: 'steer',
+              });
+              try {
+                if (typeof ctx?.ui?.notify === 'function') {
+                  ctx.ui.notify(amberWarning, 'warning');
+                }
+              } catch {
+                /* fail-open */
+              }
             }
           }
         }

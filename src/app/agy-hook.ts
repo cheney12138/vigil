@@ -12,22 +12,30 @@
 //    里的 "agent-pulse" 独立键，保留注释/尾逗号/其它工具配置，并穿透软链接原子写回。
 // ============================================================================
 
-import { lstatSync, readFileSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
 import { connect } from 'node:net';
 import type { Socket } from 'node:net';
 import { homedir } from 'node:os';
-import { basename, dirname, extname, join } from 'node:path';
+import { basename, dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import {
-  evaluateCommandGuards,
-  type AgentPulsePolicy,
-} from '@agentpulse/policy';
+import type { AgentPulsePolicy } from '@agentpulse/policy';
 
-import { consumeHeadlessSteeringSync } from '../adapters/headless-steering/fs-steering-store.js';
+import {
+  consumeHeadlessSteeringSync,
+  normalizeSessionId,
+} from '../adapters/headless-steering/fs-steering-store.js';
 import { defaultSocketPath } from '../adapters/ipc/index.js';
-import { loadMergedPolicySync } from '../adapters/policy/fs-policy-loader.js';
 import { recordPolicyHitBestEffort } from '../adapters/smartflow/policy-hit-recorder.js';
 import { FileTraceRecorder } from '../adapters/trace-recorder/index.js';
 import type {
@@ -47,12 +55,15 @@ import {
 import {
   DANGEROUS_COMMAND_REASON,
   DANGEROUS_COMMAND_RULE_LABEL,
-  formatCommandGuardReason,
-  isDangerousCommand,
-  isDangerousCommandGuardEnabledSync,
-  shouldPromptDangerousCommand,
 } from './guard-config.js';
-import { evaluateEfficiencyPreToolGuard } from './efficiency-pretool-guard.js';
+import { consumeStagedFileHints } from './file-hint-runtime-guard.js';
+import { isFileMutationToolName } from './policy-pretool-guard.js';
+import {
+  appendSkillRunCommandGuide,
+  resolveUnifiedHookContext,
+  runUnifiedPostToolPipeline,
+  runUnifiedPreToolPipeline,
+} from './hooks/unified-hook-pipeline.js';
 export { isDangerousCommand } from './guard-config.js';
 
 // ============================================================================
@@ -78,6 +89,272 @@ const QUESTION_TOOL_NAMES = new Set([ASK_QUESTION_TOOL, 'askQuestion', 'ask-ques
 const COMMAND_TOOL_NAMES = new Set([RUN_COMMAND_TOOL, 'runCommand', 'run-command', 'run_terminal_cmd']);
 /** 从工具名集合直接派生的 PreToolUse matcher，覆盖全部别名避免漏拦截。 */
 export const HOOK_MATCHER = [...QUESTION_TOOL_NAMES, ...COMMAND_TOOL_NAMES].join('|');
+/** Antigravity PreToolUse 文件修改 codeRules 硬拦截 matcher。 */
+export const AGY_CODE_RULE_PRE_TOOL_MATCHER =
+  'edit_file|write_file|replace_file_content|write_to_file|multi_replace_file_content|mcp_agy-fast_fast_apply_edits';
+/** Antigravity PostToolUse 递纸条与命令结果追踪 matcher（读/写文件工具 + run_command 及其别名）。 */
+export const AGY_FILE_HINT_POST_TOOL_MATCHER =
+  'read_file|view_file|edit_file|write_file|replace_file_content|write_to_file|multi_replace_file_content|mcp_agy-fast_fast_apply_edits|mcp_agy-fast_fast_read_slices|mcp_agy-fast_fast_quick_outline|run_command|runCommand|run-command|run_terminal_cmd';
+const AGY_FILE_HINT_HOOK_TIMEOUT_SECONDS = 5;
+const MAX_AGY_HOOK_STDIN_BYTES = 4 * 1024 * 1024;
+const AGY_PENDING_HINT_TTL_MS = 5 * 60 * 1000;
+const MAX_AGY_PENDING_HINTS = 8;
+const MAX_AGY_PRE_INVOCATION_CHARS = 1200;
+
+interface AgyPendingHintEntry {
+  readonly ruleId: string;
+  readonly ruleKind: 'code_rule' | 'skill_runtime';
+  readonly toolName: string;
+  readonly target: string;
+  readonly assetId?: string;
+  readonly message: string;
+  readonly cwd?: string;
+  readonly stagedAt: number;
+}
+
+interface AgyPendingHintLedger {
+  readonly updatedAt: number;
+  readonly entries: readonly AgyPendingHintEntry[];
+}
+
+function shouldBypassAgyPendingHintsInTestEnv(deps: AgyHookDeps): boolean {
+  const isTestEnv =
+    process.env['VITEST'] === 'true' || process.env['NODE_ENV'] === 'test';
+  if (!isTestEnv) return false;
+  return (
+    deps.homeDir === undefined &&
+    deps.vigilRoot === undefined &&
+    deps.guardStateDir === undefined
+  );
+}
+
+function resolveAgyPendingHintPath(sessionId: string, deps: AgyHookDeps): string {
+  const normSid = normalizeSessionId(sessionId) ?? 'default';
+  const digest = createHash('sha256').update(normSid).digest('hex');
+  const baseDir =
+    typeof deps.guardStateDir === 'string' && deps.guardStateDir.trim().length > 0
+      ? deps.guardStateDir.trim()
+      : typeof deps.homeDir === 'string' && deps.homeDir.trim().length > 0
+        ? join(deps.homeDir.trim(), '.agentpulse', 'guard-state')
+        : typeof deps.vigilRoot === 'string' && deps.vigilRoot.trim().length > 0
+          ? join(deps.vigilRoot.trim(), 'guard-state')
+          : join(homedir(), '.agentpulse', 'guard-state');
+  return join(baseDir, 'agy-pending-hints', `${digest}.json`);
+}
+
+function readAgyPendingHintLedgerSync(
+  filePath: string,
+  nowMs: number,
+): readonly AgyPendingHintEntry[] {
+  try {
+    const raw = readFileSync(filePath, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    const obj = asRecord(parsed);
+    if (obj === undefined || !Array.isArray(obj.entries)) return [];
+    const entries: AgyPendingHintEntry[] = [];
+    for (const rawItem of obj.entries) {
+      const rec = asRecord(rawItem);
+      if (rec === undefined) continue;
+      const ruleId = typeof rec.ruleId === 'string' ? rec.ruleId.trim() : '';
+      const ruleKind = rec.ruleKind;
+      const toolName = typeof rec.toolName === 'string' ? rec.toolName.trim() : '';
+      const target = typeof rec.target === 'string' ? rec.target.trim() : '';
+      const message = typeof rec.message === 'string' ? rec.message.trim() : '';
+      const stagedAt = rec.stagedAt;
+      if (
+        ruleId.length === 0 ||
+        (ruleKind !== 'code_rule' && ruleKind !== 'skill_runtime') ||
+        toolName.length === 0 ||
+        message.length === 0 ||
+        typeof stagedAt !== 'number' ||
+        !Number.isFinite(stagedAt) ||
+        nowMs - stagedAt > AGY_PENDING_HINT_TTL_MS
+      ) {
+        continue;
+      }
+      entries.push({
+        ruleId,
+        ruleKind,
+        toolName,
+        target: target.length > 0 ? target : toolName,
+        ...(typeof rec.assetId === 'string' && rec.assetId.trim().length > 0
+          ? { assetId: rec.assetId.trim() }
+          : {}),
+        message,
+        ...(typeof rec.cwd === 'string' && rec.cwd.trim().length > 0
+          ? { cwd: rec.cwd.trim() }
+          : {}),
+        stagedAt,
+      });
+    }
+    return entries;
+  } catch {
+    return [];
+  }
+}
+
+function writeAgyPendingHintLedgerAtomicSync(
+  filePath: string,
+  ledger: AgyPendingHintLedger,
+): void {
+  const dir = dirname(filePath);
+  let tmpPath: string | undefined;
+  try {
+    mkdirSync(dir, { recursive: true });
+    tmpPath = join(dir, `.tmp-${process.pid}-${randomUUID()}.json`);
+    writeFileSync(tmpPath, JSON.stringify(ledger), 'utf8');
+    renameSync(tmpPath, filePath);
+  } catch {
+    if (tmpPath !== undefined) {
+      try {
+        rmSync(tmpPath, { force: true });
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
+function stageAgyPendingHint(
+  sessionId: string,
+  entry: AgyPendingHintEntry,
+  deps: AgyHookDeps,
+): void {
+  if (shouldBypassAgyPendingHintsInTestEnv(deps)) return;
+  try {
+    const filePath = resolveAgyPendingHintPath(sessionId, deps);
+    const existing = readAgyPendingHintLedgerSync(filePath, entry.stagedAt);
+    const deduped = existing.filter((item) => item.ruleId !== entry.ruleId);
+    const next = [...deduped, entry].slice(-MAX_AGY_PENDING_HINTS);
+    writeAgyPendingHintLedgerAtomicSync(filePath, {
+      updatedAt: entry.stagedAt,
+      entries: next,
+    });
+  } catch {
+    /* fail-open */
+  }
+}
+
+function consumeAgyPendingHints(
+  sessionId: string,
+  fallbackCwd: string | undefined,
+  deps: AgyHookDeps,
+): readonly AgyPendingHintEntry[] {
+  if (shouldBypassAgyPendingHintsInTestEnv(deps)) return [];
+  try {
+    const filePath = resolveAgyPendingHintPath(sessionId, deps);
+    if (!existsSync(filePath)) return [];
+    const nowMs = (deps.now ?? (() => Date.now()))();
+    const entries = readAgyPendingHintLedgerSync(filePath, nowMs);
+    writeAgyPendingHintLedgerAtomicSync(filePath, {
+      updatedAt: nowMs,
+      entries: [],
+    });
+    if (entries.length === 0) return [];
+    for (const entry of entries) {
+      const effectiveCwd = entry.cwd ?? fallbackCwd;
+      const projectKey =
+        effectiveCwd !== undefined && effectiveCwd.length > 0
+          ? resolveUnifiedHookContext({
+              agent: AGY_AGENT_TYPE,
+              cwd: effectiveCwd,
+              toolName: entry.toolName,
+              toolInput: {},
+            }).projectKey ?? 'project'
+          : undefined;
+      recordPolicyHitBestEffort(
+        {
+          agent: AGY_AGENT_TYPE,
+          ...(projectKey === undefined ? {} : { projectKey }),
+          ruleId: entry.ruleId,
+          ruleKind: entry.ruleKind,
+          decision: 'warn',
+          toolName: entry.toolName,
+          target: entry.target,
+          ...(entry.assetId === undefined ? {} : { assetId: entry.assetId }),
+          timestamp: nowMs,
+        },
+        deps.policyDbPath,
+      );
+    }
+    return entries;
+  } catch {
+    return [];
+  }
+}
+
+function normalizeAgyMutationArgsForGuard(args: Record<string, unknown>): Record<string, unknown> {
+  const normalized: Record<string, unknown> = { ...args };
+  if (
+    typeof args.TargetFile === 'string' &&
+    args.TargetFile.trim().length > 0 &&
+    normalized.file_path === undefined &&
+    normalized.Path === undefined
+  ) {
+    normalized.file_path = args.TargetFile.trim();
+  }
+  if (
+    typeof args.CodeContent === 'string' &&
+    args.CodeContent.length > 0 &&
+    normalized.content === undefined &&
+    normalized.Content === undefined
+  ) {
+    normalized.content = args.CodeContent;
+  }
+  if (
+    typeof args.ReplacementContent === 'string' &&
+    args.ReplacementContent.length > 0 &&
+    normalized.replacement === undefined
+  ) {
+    normalized.replacement = args.ReplacementContent;
+  }
+  return normalized;
+}
+
+function detectAgyPostToolError(payload: unknown): boolean {
+  const root = asRecord(payload);
+  if (root === undefined) return false;
+  const candidates = [
+    root,
+    asRecord(root.toolCall),
+    asRecord(root.tool_call),
+    asRecord(root.toolResult),
+    asRecord(root.tool_result),
+    asRecord(root.result),
+    asRecord(root.response),
+  ];
+  for (const obj of candidates) {
+    if (obj === undefined) continue;
+    if (obj.isError === true || obj.is_error === true || obj.success === false) {
+      return true;
+    }
+    const exitCode =
+      typeof obj.exitCode === 'number'
+        ? obj.exitCode
+        : typeof obj.exit_code === 'number'
+          ? obj.exit_code
+          : undefined;
+    if (exitCode !== undefined && exitCode !== 0) {
+      return true;
+    }
+    const status =
+      typeof obj.status === 'string'
+        ? obj.status.trim().toLowerCase()
+        : typeof obj.resultType === 'string'
+          ? obj.resultType.trim().toLowerCase()
+          : '';
+    if (status === 'error' || status === 'failed' || status === 'failure') {
+      return true;
+    }
+    if (
+      (typeof obj.error === 'string' && obj.error.trim().length > 0) ||
+      asRecord(obj.error) !== undefined
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 // ============================================================================
 // 问答结果 → 中文反馈（回灌给 AGY 的 deny reason）
@@ -300,6 +577,7 @@ export interface AgyHookDeps {
   readonly guardConfigPath?: string;
   readonly guardStateDir?: string;
   readonly homeDir?: string;
+  readonly vigilRoot?: string;
   readonly steeringDir?: string;
 }
 
@@ -545,6 +823,179 @@ function resolveCwd(payload: unknown, parsed: ParsedToolCall, deps: AgyHookDeps)
   return '';
 }
 
+function stripFileHintLineSuffix(raw: string): string {
+  return raw
+    .trim()
+    .replace(/#L\d+(?:-L?\d+)?$/iu, '')
+    .replace(/:\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$/u, '')
+    .trim();
+}
+
+function extractExplicitCwdFromPayload(
+  payload: unknown,
+  args: Record<string, unknown>,
+): string | undefined {
+  const root = asRecord(payload);
+  for (const source of [root, asRecord(root?.metadata), asRecord(root?.context)]) {
+    if (source === undefined) continue;
+    for (const key of ['cwd', 'workingDirectory', 'working_directory']) {
+      const usable = usableWorkspacePath(source[key]);
+      if (usable !== undefined) return usable;
+    }
+  }
+  for (const key of ['cwd', 'Cwd', 'workingDirectory', 'working_directory']) {
+    const usable = usableWorkspacePath(args[key]);
+    if (usable !== undefined) return usable;
+  }
+  return undefined;
+}
+
+function collectWorkspacePathsFromPayload(payload: unknown): string[] {
+  const root = asRecord(payload);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const source of [root, asRecord(root?.metadata), asRecord(root?.context)]) {
+    if (source === undefined) continue;
+    for (const key of ['workspacePaths', 'workspace_paths', 'workspaceUris', 'workspace_uris']) {
+      for (const candidate of extractWorkspaceCandidates(source[key])) {
+        const usable = usableWorkspacePath(candidate);
+        if (usable !== undefined && !seen.has(usable)) {
+          seen.add(usable);
+          out.push(usable);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function extractTargetFilePathsFromArgs(args: Record<string, unknown>): string[] {
+  const rawCandidates: string[] = [];
+  for (const key of [
+    'Path',
+    'path',
+    'file_path',
+    'filePath',
+    'TargetFile',
+    'AbsolutePath',
+    'target',
+    'file',
+    'notebook_path',
+    'target_file',
+    'targetFile',
+  ]) {
+    const val = args[key];
+    if (typeof val === 'string' && val.trim().length > 0) {
+      rawCandidates.push(val.trim());
+    }
+  }
+  for (const key of ['paths', 'outlines']) {
+    const arr = args[key];
+    if (Array.isArray(arr)) {
+      for (const item of arr) {
+        if (typeof item === 'string' && item.trim().length > 0) {
+          rawCandidates.push(item.trim());
+        }
+      }
+    }
+  }
+  if (Array.isArray(args.slices)) {
+    for (const item of args.slices) {
+      const rec = asRecord(item);
+      if (rec === undefined) continue;
+      const p = pickString(rec, ['path', 'Path']);
+      if (p !== undefined) rawCandidates.push(p);
+    }
+  }
+  if (Array.isArray(args.lineRanges)) {
+    for (const item of args.lineRanges) {
+      if (typeof item === 'string' && item.trim().length > 0) {
+        const cleaned = stripFileHintLineSuffix(item);
+        if (cleaned.length > 0) rawCandidates.push(cleaned);
+      }
+    }
+  }
+  if (Array.isArray(args.edits)) {
+    for (const item of args.edits) {
+      const rec = asRecord(item);
+      if (rec === undefined) continue;
+      const p = pickString(rec, ['path', 'Path', 'file_path', 'filePath']);
+      if (p !== undefined) rawCandidates.push(p);
+    }
+  }
+
+  const normalized: string[] = [];
+  for (const candidate of rawCandidates) {
+    const norm = normalizeWorkspacePath(candidate);
+    if (norm !== undefined) {
+      normalized.push(norm);
+    }
+  }
+  return normalized;
+}
+
+function resolveAncestorRealPathSync(targetPath: string): string {
+  let current = resolve(targetPath);
+  const tail: string[] = [];
+  while (true) {
+    try {
+      const real = realpathSync(current);
+      return tail.length === 0 ? real : resolve(real, ...tail.reverse());
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return resolve(targetPath);
+      tail.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
+function isTargetWithinWorkspacePrefix(targetPath: string, workspacePath: string): boolean {
+  const normCompare = (p: string): string => {
+    const slash = p.replace(/\\/gu, '/');
+    return slash.length > 1 ? slash.replace(/\/+$/u, '') : slash;
+  };
+  const normTarget = normCompare(targetPath);
+  const normWs = normCompare(workspacePath);
+  if (normTarget === normWs || normTarget.startsWith(normWs === '/' ? '/' : `${normWs}/`)) {
+    return true;
+  }
+  try {
+    const realTarget = normCompare(resolveAncestorRealPathSync(targetPath));
+    const realWs = normCompare(resolveAncestorRealPathSync(workspacePath));
+    return realTarget === realWs || realTarget.startsWith(realWs === '/' ? '/' : `${realWs}/`);
+  } catch {
+    return false;
+  }
+}
+
+function resolveFileHintCwd(
+  payload: unknown,
+  args: Record<string, unknown>,
+  deps: AgyHookDeps,
+): string | undefined {
+  if (typeof deps.cwd === 'string' && deps.cwd.trim().length > 0) {
+    return normalizeWorkspacePath(deps.cwd) ?? deps.cwd.trim();
+  }
+  const explicit = extractExplicitCwdFromPayload(payload, args);
+  if (explicit !== undefined) return explicit;
+
+  const workspaces = collectWorkspacePathsFromPayload(payload);
+  if (workspaces.length === 0) return undefined;
+  if (workspaces.length === 1) return workspaces[0];
+
+  const targetPaths = extractTargetFilePathsFromArgs(args);
+  let bestMatch: string | undefined;
+  for (const ws of workspaces) {
+    if (targetPaths.some((target) => isTargetWithinWorkspacePrefix(target, ws))) {
+      if (bestMatch === undefined || ws.length > bestMatch.length) {
+        bestMatch = ws;
+      }
+    }
+  }
+  return bestMatch ?? workspaces[0];
+}
+
 function buildRequest(
   payload: unknown,
   deps: AgyHookDeps,
@@ -728,7 +1179,12 @@ export async function handleAgyPreToolUse(
   const name = parsed.name;
   if (name.length === 0) return { decision: 'ask' };
 
-  const commandCwd = resolveCwd(payload, parsed, deps);
+  const isQuestion = QUESTION_TOOL_NAMES.has(name);
+  const isCommand = COMMAND_TOOL_NAMES.has(name);
+  const isFileMutation = isFileMutationToolName(name);
+  const commandCwd = isFileMutation
+    ? (resolveFileHintCwd(payload, parsed.args, deps) ?? resolveCwd(payload, parsed, deps))
+    : resolveCwd(payload, parsed, deps);
   const callerSessionId = resolveSessionId(payload, deps);
   const steeringDir =
     deps.steeringDir ??
@@ -753,10 +1209,6 @@ export async function handleAgyPreToolUse(
     };
   }
 
-  const isQuestion = QUESTION_TOOL_NAMES.has(name);
-  const isCommand = COMMAND_TOOL_NAMES.has(name);
-  if (!isQuestion && !isCommand) return { decision: 'ask' };
-
   if (isQuestion) {
     try {
       return await handleAskQuestion(payload, parsed, deps);
@@ -766,223 +1218,490 @@ export async function handleAgyPreToolUse(
     }
   }
 
-  const command = pickString(parsed.args, [
-    'CommandLine',
-    'command',
-    'commandLine',
-    'command_line',
-    'cmd',
-    'script',
-    'shell_command',
-  ]);
-  if (command === undefined) {
+  if (!isCommand && !isFileMutation) {
     return { decision: 'ask' };
   }
 
-  const bypassSandboxRequested = isBypassSandboxRequested(parsed.args);
-  const policy = deps.policy ?? loadMergedPolicySync(commandCwd, deps.globalPolicyPath);
-  const guardHit = evaluateCommandGuards(command, policy);
-  if (guardHit === undefined) {
-    const dangerousGuardEnabled =
-      deps.dangerousCommandGuardEnabled ??
-      isDangerousCommandGuardEnabledSync(
-        deps.guardConfigPath === undefined ? undefined : { configPath: deps.guardConfigPath },
-      );
-    if (dangerousGuardEnabled && shouldPromptDangerousCommand(command)) {
-      // AGY 原生对 BypassSandbox: true 强制弹出 GUI 确认框，外部 Hook 放行也无法跳过；
-      // 避免先弹 Vigil 卡片、再弹 AGY GUI 的双重确认，直接交回 AGY 单次确认。
-      if (bypassSandboxRequested) {
-        return { decision: 'ask' };
-      }
-      try {
-        return await handleDangerousCommand(
-          payload,
-          parsed,
-          command,
-          deps,
-          DANGEROUS_COMMAND_REASON,
-        );
-      } catch {
-        return { decision: 'ask' };
-      }
-    }
-    const efficiencyResult = evaluateEfficiencyPreToolGuard({
+  const command = isCommand
+    ? pickString(parsed.args, [
+        'CommandLine',
+        'command',
+        'commandLine',
+        'command_line',
+        'cmd',
+        'script',
+        'shell_command',
+      ])
+    : undefined;
+  if (isCommand && command === undefined) {
+    return { decision: 'ask' };
+  }
+
+  const nowMs = (deps.now ?? (() => Date.now()))();
+  const effectiveToolInput = isFileMutation
+    ? normalizeAgyMutationArgsForGuard(parsed.args)
+    : parsed.args;
+  const pipelineResult = runUnifiedPreToolPipeline(
+    {
       agent: AGY_AGENT_TYPE,
-      ...(callerSessionId === undefined ? {} : { sessionId: callerSessionId }),
       cwd: commandCwd,
+      sessionId: callerSessionId,
       toolName: name,
-      toolInput: parsed.args,
-      commandOverride: command,
-      ...(deps.now === undefined ? {} : { nowMs: deps.now() }),
+      toolInput: effectiveToolInput,
+      ...(command === undefined ? {} : { command }),
+      nowMs,
       ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
-      ...(deps.guardConfigPath === undefined ? {} : { guardConfigPath: deps.guardConfigPath }),
+      ...(deps.vigilRoot === undefined ? {} : { vigilRoot: deps.vigilRoot }),
+      ...(deps.policyDbPath === undefined ? {} : { dbPath: deps.policyDbPath }),
       ...(deps.guardStateDir === undefined ? {} : { guardStateDir: deps.guardStateDir }),
-      ...(deps.policyDbPath === undefined ? {} : { policyDbPath: deps.policyDbPath }),
+      ...(deps.guardConfigPath === undefined ? {} : { guardConfigPath: deps.guardConfigPath }),
+      ...(deps.globalPolicyPath === undefined ? {} : { globalPolicyPath: deps.globalPolicyPath }),
+      ...(deps.policy === undefined ? {} : { policy: deps.policy }),
+      ...(deps.dangerousCommandGuardEnabled === undefined
+        ? {}
+        : { dangerousCommandGuardEnabled: deps.dangerousCommandGuardEnabled }),
       preventRepeatLargeReadEnabled: false,
       ...(deps.preventRunawayCommandEnabled === undefined
         ? {}
         : { preventRunawayCommandEnabled: deps.preventRunawayCommandEnabled }),
-    });
-    if (efficiencyResult.decision === 'deny' && efficiencyResult.reason !== undefined) {
-      recordHookDecision(deps, {
-        action: 'deny',
-        ruleId: efficiencyResult.ruleId ?? 'efficiency_guard',
-        reason: efficiencyResult.reason,
-        command,
-        cwd: commandCwd,
-      });
-      return {
-        decision: 'deny',
-        reason: efficiencyResult.reason,
-      };
-    }
-    // 未命中显式仓库红线且未开启内置高危拦截：返回 ask 交回 AGY 原生权限模式，绝不静默绕过宿主确认。
-    return { decision: 'ask' };
-  }
+    },
+    {
+      fileHintsMode: 'skip',
+      deferCodeRuleWarnAudit: true,
+      deferSkillBypassAudit: true,
+      checkHeadlessGit: false,
+      checkDangerousCommand: true,
+      evaluateEfficiency: isCommand,
+    },
+  );
 
-  if (guardHit.rule.action === 'deny') {
+  if (pipelineResult.decision === 'deny') {
+    const blockReason = pipelineResult.blockReason ?? '命中安全拦截';
     recordHookDecision(deps, {
       action: 'deny',
-      ruleId: guardHit.rule.id,
-      reason: guardHit.rule.reason,
-      command,
+      ruleId: pipelineResult.denyRuleId ?? 'policy_guard',
+      reason: blockReason,
+      command: command ?? name,
       cwd: commandCwd,
     });
-    recordPolicyHitBestEffort(
-      {
-        agent: AGY_AGENT_TYPE,
-        ...(commandCwd ? { projectKey: basename(commandCwd) } : {}),
-        ruleId: guardHit.rule.id,
-        ruleKind: 'command_guard',
-        decision: 'deny',
-        toolName: parsed.name,
-        target: command,
-        ...(guardHit.rule.assetId !== undefined ? { assetId: guardHit.rule.assetId } : {}),
-      },
-      deps.policyDbPath,
-    );
-    return {
-      decision: 'deny',
-      reason: formatCommandGuardReason(guardHit.rule, 'deny'),
-    };
+    return { decision: 'deny', reason: blockReason };
   }
 
-  if (bypassSandboxRequested) {
-    // AGY 已携带 BypassSandbox: true 时宿主必然弹出原生权限确认框，
-    // 对 confirm 类规则不再前置叠加灵动岛卡片（deny 规则已在上方照常秒拒）。
-    recordHookDecision(deps, {
-      action: 'confirm',
-      ruleId: guardHit.rule.id,
-      reason: guardHit.rule.reason,
-      command,
-      cwd: commandCwd,
-    });
-    recordPolicyHitBestEffort(
+  if (
+    pipelineResult.stage1CodeRules.decision === 'warn' &&
+    pipelineResult.stage1CodeRules.additionalContext !== undefined
+  ) {
+    const primaryViolation = pipelineResult.stage1CodeRules.violations[0];
+    stageAgyPendingHint(
+      callerSessionId,
       {
-        agent: AGY_AGENT_TYPE,
-        ...(commandCwd ? { projectKey: basename(commandCwd) } : {}),
-        ruleId: guardHit.rule.id,
-        ruleKind: 'command_guard',
-        decision: 'confirm',
-        toolName: parsed.name,
-        target: command,
-        ...(guardHit.rule.assetId !== undefined ? { assetId: guardHit.rule.assetId } : {}),
+        ruleId: primaryViolation?.ruleId ?? 'code_rule',
+        ruleKind: 'code_rule',
+        toolName: name,
+        target: primaryViolation?.filePath ?? name,
+        ...(primaryViolation?.assetId === undefined
+          ? {}
+          : { assetId: primaryViolation.assetId }),
+        message: pipelineResult.stage1CodeRules.additionalContext,
+        ...(commandCwd.length > 0 ? { cwd: commandCwd } : {}),
+        stagedAt: nowMs,
       },
-      deps.policyDbPath,
-    );
-    return { decision: 'ask' };
-  }
-
-  try {
-    const result = await handleDangerousCommand(
-      payload,
-      parsed,
-      command,
       deps,
-      formatCommandGuardReason(guardHit.rule, 'confirm'),
-      guardHit.rule.id,
     );
-    if (result.decision === 'allow') {
-      recordPolicyHitBestEffort(
-        {
-          agent: AGY_AGENT_TYPE,
-          ...(commandCwd ? { projectKey: basename(commandCwd) } : {}),
-          ruleId: guardHit.rule.id,
-          ruleKind: 'command_guard',
-          decision: 'allow',
-          toolName: parsed.name,
-          target: command,
-          ...(guardHit.rule.assetId !== undefined ? { assetId: guardHit.rule.assetId } : {}),
-        },
-        deps.policyDbPath,
-      );
-    } else if (result.decision === 'deny') {
-      recordHookDecision(deps, {
-        action: 'deny',
-        ruleId: guardHit.rule.id,
-        reason: result.reason,
-        command,
-        cwd: commandCwd,
-      });
-      recordPolicyHitBestEffort(
-        {
-          agent: AGY_AGENT_TYPE,
-          ...(commandCwd ? { projectKey: basename(commandCwd) } : {}),
-          ruleId: guardHit.rule.id,
-          ruleKind: 'command_guard',
-          decision: 'deny',
-          toolName: parsed.name,
-          target: command,
-          ...(guardHit.rule.assetId !== undefined ? { assetId: guardHit.rule.assetId } : {}),
-        },
-        deps.policyDbPath,
-      );
-    } else {
-      recordHookDecision(deps, {
-        action: 'confirm',
-        ruleId: guardHit.rule.id,
-        reason: guardHit.rule.reason,
-        command,
-        cwd: commandCwd,
-      });
-      recordPolicyHitBestEffort(
-        {
-          agent: AGY_AGENT_TYPE,
-          ...(commandCwd ? { projectKey: basename(commandCwd) } : {}),
-          ruleId: guardHit.rule.id,
-          ruleKind: 'command_guard',
-          decision: 'confirm',
-          toolName: parsed.name,
-          target: command,
-          ...(guardHit.rule.assetId !== undefined ? { assetId: guardHit.rule.assetId } : {}),
-        },
-        deps.policyDbPath,
-      );
+  }
+
+  if (
+    pipelineResult.stage4SkillRuntime.decision === 'allow' &&
+    pipelineResult.stage4SkillRuntime.additionalContext !== undefined
+  ) {
+    stageAgyPendingHint(
+      callerSessionId,
+      {
+        ruleId: pipelineResult.stage4SkillRuntime.ruleId ?? 'skill-bypass',
+        ruleKind: 'skill_runtime',
+        toolName: name,
+        target: command ?? name,
+        ...(pipelineResult.stage4SkillRuntime.assetId === undefined
+          ? {}
+          : { assetId: pipelineResult.stage4SkillRuntime.assetId }),
+        message: pipelineResult.stage4SkillRuntime.additionalContext,
+        ...(commandCwd.length > 0 ? { cwd: commandCwd } : {}),
+        stagedAt: nowMs,
+      },
+      deps,
+    );
+  }
+
+  const bypassSandboxRequested = isBypassSandboxRequested(parsed.args);
+  const projectKey = pipelineResult.context.projectKey;
+  let commandGateAllowed = false;
+
+  for (const item of pipelineResult.pendingConfirmations) {
+    if (item.kind === 'skill_gate') {
+      try {
+        const result = await handleDangerousCommand(
+          payload,
+          parsed,
+          item.command,
+          deps,
+          item.reason,
+          item.ruleId,
+        );
+        if (result.decision === 'allow') {
+          recordPolicyHitBestEffort(
+            {
+              agent: AGY_AGENT_TYPE,
+              ...(projectKey === undefined ? {} : { projectKey }),
+              ruleId: item.ruleId,
+              ruleKind: 'delivery_contract',
+              decision: 'allow',
+              toolName: parsed.name,
+              target: item.command,
+              ...(item.assetId === undefined ? {} : { assetId: item.assetId }),
+            },
+            deps.policyDbPath,
+          );
+          return result;
+        }
+        if (result.decision === 'deny') {
+          const denyReason = appendSkillRunCommandGuide(result.reason, item.runCommand);
+          recordHookDecision(deps, {
+            action: 'deny',
+            ruleId: item.ruleId,
+            reason: denyReason,
+            command: item.command,
+            cwd: commandCwd,
+          });
+          recordPolicyHitBestEffort(
+            {
+              agent: AGY_AGENT_TYPE,
+              ...(projectKey === undefined ? {} : { projectKey }),
+              ruleId: item.ruleId,
+              ruleKind: 'delivery_contract',
+              decision: 'deny',
+              toolName: parsed.name,
+              target: item.command,
+              ...(item.assetId === undefined ? {} : { assetId: item.assetId }),
+            },
+            deps.policyDbPath,
+          );
+          return { decision: 'deny', reason: denyReason };
+        }
+        recordHookDecision(deps, {
+          action: 'confirm',
+          ruleId: item.ruleId,
+          reason: item.reason,
+          command: item.command,
+          cwd: commandCwd,
+        });
+        return result;
+      } catch {
+        return { decision: 'ask' };
+      }
     }
-    return result;
-  } catch {
-    recordHookDecision(deps, {
-      action: 'confirm',
-      ruleId: guardHit.rule.id,
-      reason: guardHit.rule.reason,
-      command,
-      cwd: commandCwd,
-    });
-    recordPolicyHitBestEffort(
+
+    if (bypassSandboxRequested) {
+      // AGY 已携带 BypassSandbox: true 时宿主必然弹出原生权限确认框，
+      // 对 commandGuards confirm / dangerousCommand 不再前置叠加灵动岛卡片（但绝不跳过后续 skill-gate）。
+      if (item.kind === 'command_guard') {
+        recordHookDecision(deps, {
+          action: 'confirm',
+          ruleId: item.ruleId,
+          reason: item.rawReason,
+          command: item.command,
+          cwd: commandCwd,
+        });
+        recordPolicyHitBestEffort(
+          {
+            agent: AGY_AGENT_TYPE,
+            ...(projectKey === undefined ? {} : { projectKey }),
+            ruleId: item.ruleId,
+            ruleKind: 'command_guard',
+            decision: 'confirm',
+            toolName: parsed.name,
+            target: item.command,
+            ...(item.assetId === undefined ? {} : { assetId: item.assetId }),
+          },
+          deps.policyDbPath,
+        );
+      }
+      continue;
+    }
+
+    try {
+      const result = await handleDangerousCommand(
+        payload,
+        parsed,
+        item.command,
+        deps,
+        item.reason,
+        item.ruleId,
+      );
+      if (result.decision === 'allow') {
+        commandGateAllowed = true;
+        if (item.kind === 'command_guard') {
+          recordPolicyHitBestEffort(
+            {
+              agent: AGY_AGENT_TYPE,
+              ...(projectKey === undefined ? {} : { projectKey }),
+              ruleId: item.ruleId,
+              ruleKind: 'command_guard',
+              decision: 'allow',
+              toolName: parsed.name,
+              target: item.command,
+              ...(item.assetId === undefined ? {} : { assetId: item.assetId }),
+            },
+            deps.policyDbPath,
+          );
+        }
+        continue;
+      }
+      if (result.decision === 'deny') {
+        if (item.kind === 'command_guard') {
+          recordHookDecision(deps, {
+            action: 'deny',
+            ruleId: item.ruleId,
+            reason: result.reason,
+            command: item.command,
+            cwd: commandCwd,
+          });
+          recordPolicyHitBestEffort(
+            {
+              agent: AGY_AGENT_TYPE,
+              ...(projectKey === undefined ? {} : { projectKey }),
+              ruleId: item.ruleId,
+              ruleKind: 'command_guard',
+              decision: 'deny',
+              toolName: parsed.name,
+              target: item.command,
+              ...(item.assetId === undefined ? {} : { assetId: item.assetId }),
+            },
+            deps.policyDbPath,
+          );
+        }
+        return result;
+      }
+      if (item.kind === 'command_guard') {
+        recordHookDecision(deps, {
+          action: 'confirm',
+          ruleId: item.ruleId,
+          reason: item.rawReason,
+          command: item.command,
+          cwd: commandCwd,
+        });
+        recordPolicyHitBestEffort(
+          {
+            agent: AGY_AGENT_TYPE,
+            ...(projectKey === undefined ? {} : { projectKey }),
+            ruleId: item.ruleId,
+            ruleKind: 'command_guard',
+            decision: 'confirm',
+            toolName: parsed.name,
+            target: item.command,
+            ...(item.assetId === undefined ? {} : { assetId: item.assetId }),
+          },
+          deps.policyDbPath,
+        );
+      }
+    } catch {
+      if (item.kind === 'command_guard') {
+        recordHookDecision(deps, {
+          action: 'confirm',
+          ruleId: item.ruleId,
+          reason: item.rawReason,
+          command: item.command,
+          cwd: commandCwd,
+        });
+        recordPolicyHitBestEffort(
+          {
+            agent: AGY_AGENT_TYPE,
+            ...(projectKey === undefined ? {} : { projectKey }),
+            ruleId: item.ruleId,
+            ruleKind: 'command_guard',
+            decision: 'confirm',
+            toolName: parsed.name,
+            target: item.command,
+            ...(item.assetId === undefined ? {} : { assetId: item.assetId }),
+          },
+          deps.policyDbPath,
+        );
+      }
+    }
+  }
+
+  return commandGateAllowed ? { decision: 'allow' } : { decision: 'ask' };
+}
+
+// ============================================================================
+// PostToolUse -> PreInvocation 两段式非阻塞文件触达递纸条
+// ============================================================================
+
+/**
+ * Antigravity PostToolUse 入口：
+ * - 命令工具（run_command 及其别名）：调用共享 PostToolUse 管线推进/失效技能验收台账；
+ * - 读/改文件工具：命中项目 `file-hints.json` 规则时暂存纸条到会话台账；
+ * 永远返回 `{}`（绝不返回 `overwriteResult` 破坏工具读取结果，全程 fail-open）。
+ */
+export function handleAgyPostToolUse(
+  payload: unknown,
+  deps: AgyHookDeps = {},
+): Record<string, unknown> {
+  try {
+    const parsed = parseToolCall(payload);
+    const toolName = parsed.name;
+    if (toolName.length === 0) {
+      return {};
+    }
+
+    const sessionId = resolveSessionId(payload, deps);
+    const isCommand = COMMAND_TOOL_NAMES.has(toolName);
+    const cwd =
+      resolveFileHintCwd(payload, parsed.args, deps) ??
+      (isCommand ? resolveCwd(payload, parsed, deps) : '');
+    if (cwd.length === 0) {
+      return {};
+    }
+
+    const command = isCommand
+      ? pickString(parsed.args, [
+          'CommandLine',
+          'command',
+          'commandLine',
+          'command_line',
+          'cmd',
+          'script',
+          'shell_command',
+        ])
+      : undefined;
+
+    runUnifiedPostToolPipeline(
       {
         agent: AGY_AGENT_TYPE,
-        ...(commandCwd ? { projectKey: basename(commandCwd) } : {}),
-        ruleId: guardHit.rule.id,
-        ruleKind: 'command_guard',
-        decision: 'confirm',
-        toolName: parsed.name,
-        target: command,
-        ...(guardHit.rule.assetId !== undefined ? { assetId: guardHit.rule.assetId } : {}),
+        cwd,
+        sessionId,
+        toolName,
+        toolInput: isFileMutationToolName(toolName)
+          ? normalizeAgyMutationArgsForGuard(parsed.args)
+          : parsed.args,
+        ...(command === undefined ? {} : { command }),
+        isError: detectAgyPostToolError(payload),
+        ...(deps.now === undefined ? {} : { nowMs: deps.now() }),
+        ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
+        ...(deps.vigilRoot === undefined ? {} : { vigilRoot: deps.vigilRoot }),
+        ...(deps.guardConfigPath === undefined ? {} : { guardConfigPath: deps.guardConfigPath }),
+        ...(deps.guardStateDir === undefined ? {} : { guardStateDir: deps.guardStateDir }),
+        ...(deps.policyDbPath === undefined ? {} : { dbPath: deps.policyDbPath }),
+        ...(deps.preventRunawayCommandEnabled === undefined
+          ? {}
+          : { preventRunawayCommandEnabled: deps.preventRunawayCommandEnabled }),
       },
-      deps.policyDbPath,
+      {
+        fileHintsMode: 'stage',
+        recordEfficiency: isCommand || isFileMutationToolName(toolName),
+      },
     );
-    return { decision: 'ask' };
+    return {};
+  } catch {
+    return {};
   }
+}
+
+/**
+ * Antigravity PreInvocation 入口：
+ * 极速消费会话台账中暂存的文件避坑纸条与 PreToolUse 轻推/amber 提醒，
+ * 命中时严格按 `PreInvocationHookResult` 协议返回
+ * `{ injectSteps: [{ systemMessage: { systemMessage } }], terminationBehavior: '' }`；
+ * 无暂存纸条或任何异常时返回 `{}`。
+ */
+export function handleAgyPreInvocation(
+  payload: unknown,
+  deps: AgyHookDeps = {},
+): Record<string, unknown> {
+  try {
+    const sessionId = resolveSessionId(payload, deps);
+    const cwd = resolveFileHintCwd(payload, {}, deps);
+    const fileHintResult = consumeStagedFileHints({
+      agent: AGY_AGENT_TYPE,
+      sessionId,
+      ...(cwd === undefined || cwd.length === 0 ? {} : { cwd }),
+      ...(deps.now === undefined ? {} : { nowMs: deps.now() }),
+      ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
+      ...(deps.guardStateDir === undefined ? {} : { guardStateDir: deps.guardStateDir }),
+      ...(deps.policyDbPath === undefined ? {} : { policyDbPath: deps.policyDbPath }),
+    });
+    const pendingHints = consumeAgyPendingHints(sessionId, cwd, deps);
+    const parts: string[] = [];
+    if (fileHintResult.hasHints && fileHintResult.systemMessage !== undefined) {
+      parts.push(fileHintResult.systemMessage);
+    }
+    for (const hint of pendingHints) {
+      parts.push(hint.message);
+    }
+    if (parts.length > 0) {
+      const joined = parts.join('\n');
+      const systemMessage =
+        joined.length <= MAX_AGY_PRE_INVOCATION_CHARS
+          ? joined
+          : `${joined.slice(0, MAX_AGY_PRE_INVOCATION_CHARS - 1).trimEnd()}…`;
+      return {
+        injectSteps: [
+          {
+            systemMessage: {
+              systemMessage,
+            },
+          },
+        ],
+        terminationBehavior: '',
+      };
+    }
+    return {};
+  } catch {
+    return {};
+  }
+}
+
+async function readAgyHookStdinText(): Promise<string> {
+  if (process.stdin.isTTY === true) {
+    return '';
+  }
+  const chunks: string[] = [];
+  let total = 0;
+  process.stdin.setEncoding('utf8');
+  for await (const chunk of process.stdin) {
+    const text = typeof chunk === 'string' ? chunk : String(chunk);
+    total += text.length;
+    if (total > MAX_AGY_HOOK_STDIN_BYTES) break;
+    chunks.push(text);
+  }
+  return chunks.join('');
+}
+
+async function runAgyJsonHookFromStdin(
+  handler: (payload: unknown, deps: AgyHookDeps) => Record<string, unknown>,
+  deps: AgyHookDeps = {},
+): Promise<number> {
+  let output: Record<string, unknown> = {};
+  try {
+    const raw = await readAgyHookStdinText();
+    const payload: unknown = raw.trim().length > 0 ? JSON.parse(raw) : {};
+    output = handler(payload, deps);
+  } catch {
+    output = {};
+  }
+  try {
+    process.stdout.write(`${JSON.stringify(output)}\n`);
+  } catch {
+    /* stdout 已关闭：忽略 */
+  }
+  return 0;
+}
+
+export async function runAgyPostToolHookFromStdin(deps: AgyHookDeps = {}): Promise<number> {
+  return runAgyJsonHookFromStdin(handleAgyPostToolUse, deps);
+}
+
+export async function runAgyPreInvocationHookFromStdin(deps: AgyHookDeps = {}): Promise<number> {
+  return runAgyJsonHookFromStdin(handleAgyPreInvocation, deps);
 }
 
 // ============================================================================
@@ -1037,16 +1756,49 @@ function buildAgentPulseHookEntry(
           },
         ],
       },
+      {
+        matcher: AGY_CODE_RULE_PRE_TOOL_MATCHER,
+        hooks: [
+          {
+            type: 'command',
+            timeout: AGY_FILE_HINT_HOOK_TIMEOUT_SECONDS,
+            command: buildHookCommand(cliDistPath, nodeExecutable),
+          },
+        ],
+      },
+    ],
+    PostToolUse: [
+      {
+        matcher: AGY_FILE_HINT_POST_TOOL_MATCHER,
+        hooks: [
+          {
+            type: 'command',
+            timeout: AGY_FILE_HINT_HOOK_TIMEOUT_SECONDS,
+            command: buildVigilHookCommand(cliDistPath, 'hook agy-post-tool', nodeExecutable),
+          },
+        ],
+      },
+    ],
+    PreInvocation: [
+      {
+        type: 'command',
+        timeout: AGY_FILE_HINT_HOOK_TIMEOUT_SECONDS,
+        command: buildVigilHookCommand(cliDistPath, 'hook agy-pre-invocation', nodeExecutable),
+      },
     ],
   };
 }
 
-function isVigilAgyCommand(command: unknown): boolean {
+function isVigilAgyCommand(command: unknown, subcommand = 'pre-tool'): boolean {
   if (typeof command !== 'string') return false;
   const trimmed = command.trim();
   if (trimmed.length === 0) return false;
-  const match =
-    /^("([^"\\]|\\.)+"|\S+)\s+("([^"\\]|\\.)+"|\S+)\s+hook\s+pre-tool(?:\s|$)/u.exec(trimmed);
+  const escapedSub = subcommand.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+  const pattern = new RegExp(
+    `^("([^"\\\\]|\\\\.)+"|\\S+)\\s+("([^"\\\\]|\\\\.)+"|\\S+)\\s+hook\\s+${escapedSub}(?:\\s|$)`,
+    'u',
+  );
+  const match = pattern.exec(trimmed);
   if (match === null) return false;
   const rawNodeToken = match[1]!;
   const unquotedNode =
@@ -1057,8 +1809,41 @@ function isVigilAgyCommand(command: unknown): boolean {
   return /^node(?:\.exe|\d.*)?$/iu.test(nodeName);
 }
 
+function matcherCoversRequiredTokens(matcher: unknown, requiredMatcher: string): boolean {
+  if (typeof matcher !== 'string' || matcher.trim().length === 0) return false;
+  const actualTokens = new Set(
+    matcher
+      .split('|')
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0),
+  );
+  for (const required of requiredMatcher.split('|')) {
+    if (!actualTokens.has(required)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function groupHasVigilCommand(group: unknown, subcommand: string): boolean {
+  const groupRec = asRecord(group);
+  if (groupRec === undefined) return false;
+  if (Array.isArray(groupRec.hooks)) {
+    return groupRec.hooks.some((hookItem) => {
+      const hookRec = asRecord(hookItem);
+      return hookRec !== undefined && isVigilAgyCommand(hookRec.command, subcommand);
+    });
+  }
+  return isVigilAgyCommand(groupRec.command, subcommand);
+}
+
 /**
- * 检查 Antigravity PreToolUse hook 是否已安装（兼容 JSONC、老格式 `node ...` 与新格式 `/abs/path/node ...`）。
+ * 检查 Antigravity Hook 是否完整安装且为最新版本：
+ * 必须同时具备：
+ * 1. `PreToolUse` commandGuards 条目（覆盖 `HOOK_MATCHER`）；
+ * 2. `PreToolUse` codeRules 条目（覆盖最新 `AGY_CODE_RULE_PRE_TOOL_MATCHER`）；
+ * 3. `PostToolUse` 递纸条与命令追踪条目（覆盖最新 `AGY_FILE_HINT_POST_TOOL_MATCHER`）；
+ * 4. `PreInvocation` 注入条目（`hook agy-pre-invocation`）。
  */
 export function isAgyHookInstalled(options: IsAgyHookInstalledOptions = {}): boolean {
   const hooksJsonPath = options.hooksJsonPath ?? defaultHooksJsonPath();
@@ -1078,19 +1863,49 @@ export function isAgyHookInstalled(options: IsAgyHookInstalledOptions = {}): boo
   }
 
   const entry = asRecord(config[HOOK_JSON_KEY]);
-  if (entry === undefined || !Array.isArray(entry.PreToolUse)) return false;
-
-  for (const group of entry.PreToolUse) {
-    const groupRec = asRecord(group);
-    if (groupRec === undefined || !Array.isArray(groupRec.hooks)) continue;
-    for (const hookItem of groupRec.hooks) {
-      const hookRec = asRecord(hookItem);
-      if (hookRec !== undefined && isVigilAgyCommand(hookRec.command)) {
-        return true;
-      }
-    }
+  if (
+    entry === undefined ||
+    !Array.isArray(entry.PreToolUse) ||
+    !Array.isArray(entry.PostToolUse) ||
+    !Array.isArray(entry.PreInvocation)
+  ) {
+    return false;
   }
-  return false;
+
+  const hasCommandGuardPreTool = entry.PreToolUse.some((group) => {
+    const rec = asRecord(group);
+    return (
+      rec !== undefined &&
+      matcherCoversRequiredTokens(rec.matcher, HOOK_MATCHER) &&
+      groupHasVigilCommand(rec, 'pre-tool')
+    );
+  });
+  if (!hasCommandGuardPreTool) return false;
+
+  const hasCodeRulePreTool = entry.PreToolUse.some((group) => {
+    const rec = asRecord(group);
+    return (
+      rec !== undefined &&
+      matcherCoversRequiredTokens(rec.matcher, AGY_CODE_RULE_PRE_TOOL_MATCHER) &&
+      groupHasVigilCommand(rec, 'pre-tool')
+    );
+  });
+  if (!hasCodeRulePreTool) return false;
+
+  const hasPostTool = entry.PostToolUse.some((group) => {
+    const rec = asRecord(group);
+    return (
+      rec !== undefined &&
+      matcherCoversRequiredTokens(rec.matcher, AGY_FILE_HINT_POST_TOOL_MATCHER) &&
+      groupHasVigilCommand(rec, 'agy-post-tool')
+    );
+  });
+  if (!hasPostTool) return false;
+
+  const hasPreInvocation = entry.PreInvocation.some((item) =>
+    groupHasVigilCommand(item, 'agy-pre-invocation'),
+  );
+  return hasPreInvocation;
 }
 
 /**

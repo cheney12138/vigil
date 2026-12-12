@@ -1,6 +1,43 @@
 import {
   DEFAULT_DINGTALK_STREAM_CONFIG,
+  type ApprovalAllowPattern,
+  type ApprovalAuditOutcome,
+  type ApprovalAuditRecord,
+  type ApprovalAuditSnapshot,
+  type ApprovalDecisionBrief,
+  type ApprovalDenyRuleSuggestion,
+  type ApprovalRiskLevel,
+  type ArtifactUninstallMode,
+  type ArtifactUninstallResult,
+  type AssetAiReview,
+  type AssetCandidate,
+  type AssetDecisionRequest,
+  type AssetDecisionResult,
+  type AssetDismissReason,
+  type AssetExportKind,
+  type AssetWorkbenchSnapshot,
   type DingtalkStreamConfig,
+  type DistilledObservabilitySnapshot,
+  type DistillIdleBudgetStatus,
+  type DistillPolicyConfig,
+  type FactEvent,
+  type HarnessPlaybookId,
+  type HeadlessSteeringMode,
+  type LegacyAssetAuditCode,
+  type LegacyAssetAuditFinding,
+  type LegacyMigrationResult,
+  type LifecycleState,
+  type LiveDistillPrompt,
+  type LlmConfigSaveRequest,
+  type LlmConfigSaveResult,
+  type LlmConfigSnapshot,
+  type LlmConfigTestRequest,
+  type LlmConnectivityTestResult,
+  type ManagedAgentSourceId,
+  type ManagedArtifactCategory,
+  type ManagedArtifactsSnapshot,
+  type MulticaIssueContext,
+  type NotchPillState,
   type OutboundChannelDispatchResult,
   type OutboundNotifyChannelConfig,
   type OutboundNotifyChannelKind,
@@ -8,10 +45,22 @@ import {
   type OutboundNotifyEventKind,
   type OutboundNotifyMessage,
   type OutboundNotifySeverity,
+  type PersistedCommandGuardSummary,
+  type PlanStepItem,
+  type PolicyRuleScope,
+  type ProjectRetrospectiveSnapshot,
+  type RejectedAtomRecord,
   type RemoteNotifyConfig,
   type RemoteNotifyQuietHours,
+  type SessionAlwaysAllowRuleSummary,
+  type SessionDiskFootprint,
+  type SessionProjection,
+  type StalledCommandDiagnosis,
+  type UpgradeMigrationNotice,
   type UserPresenceState,
-} from '../domain/remote-notify.js';
+  type WaveFileDiffInput,
+  type WorkspaceSummary,
+} from '../domain/types.js';
 
 export { DEFAULT_DINGTALK_STREAM_CONFIG };
 export type {
@@ -27,47 +76,10 @@ export type {
   OutboundNotifyMessage,
   OutboundChannelDispatchResult,
 };
-
 import type {
-  ApprovalAllowPattern,
-  ApprovalAuditOutcome,
-  ApprovalAuditRecord,
-  ApprovalAuditSnapshot,
-  ApprovalDecisionBrief,
-  ApprovalDenyRuleSuggestion,
-  ApprovalRiskLevel,
-  ArtifactUninstallMode,
-  ArtifactUninstallResult,
-  AssetAiReview,
-  AssetCandidate,
-  AssetDecisionRequest,
-  AssetDecisionResult,
-  AssetExportKind,
-  FactEvent,
-  HarnessPlaybookId,
-  HeadlessSteeringMode,
-  LegacyMigrationResult,
-  LifecycleState,
-  LlmConfigSaveRequest,
-  LlmConfigSaveResult,
-  LlmConfigSnapshot,
-  LlmConfigTestRequest,
-  LlmConnectivityTestResult,
-  ManagedAgentSourceId,
-  ManagedArtifactCategory,
-  ManagedArtifactsSnapshot,
-  MulticaIssueContext,
-  NotchPillState,
-  PersistedCommandGuardSummary,
-  PlanStepItem,
-  PolicyRuleScope,
-  SessionAlwaysAllowRuleSummary,
-  SessionDiskFootprint,
-  SessionProjection,
-  StalledCommandDiagnosis,
-  WaveFileDiffInput,
-  WorkspaceSummary,
-} from '../domain/types.js';
+  RetrospectiveDecisionResult,
+  RetrospectiveItemDecisionAction,
+} from './index.js';
 
 // ============================================================================
 // Live Beacon Events (from lightweight agent extensions, e.g. Pi beacon)
@@ -189,6 +201,43 @@ export interface LlmUsageSummary {
   readonly ledgerPath?: string;
 }
 
+export interface LlmUsageCategoryBreakdown {
+  readonly reason: string;
+  readonly label: string;
+  readonly triggerNote: string;
+  readonly remoteCalls: number;
+  readonly localCacheHits: number;
+  readonly degradedCalls: number;
+  readonly promptTokens: number;
+  readonly completionTokens: number;
+  readonly totalTokens: number;
+  readonly promptCacheHitTokens: number;
+  readonly avgLatencyMs: number;
+  readonly lastCallAt?: number;
+}
+
+export interface LlmUsageWindowStats {
+  readonly remoteCalls: number;
+  readonly localCacheHits: number;
+  readonly degradedCalls: number;
+  readonly promptTokens: number;
+  readonly completionTokens: number;
+  readonly totalTokens: number;
+  readonly promptCacheHitTokens: number;
+  readonly avgLatencyMs: number;
+  readonly lastCallAt?: number;
+  readonly byCategory: readonly LlmUsageCategoryBreakdown[];
+}
+
+export interface LlmUsageAuditSnapshot {
+  readonly generatedAt: number;
+  readonly ledgerPath?: string;
+  readonly today: LlmUsageWindowStats;
+  readonly last7Days: LlmUsageWindowStats;
+  readonly allTime: LlmUsageWindowStats;
+  readonly recentRecords: readonly LlmUsageRecord[];
+}
+
 // ============================================================================
 // Interactive Confirmation & Q&A Bus (v0.9: Pi / AGY Hook <-> Daemon <-> Notch)
 // ============================================================================
@@ -278,6 +327,7 @@ export type {
   SessionAlwaysAllowRuleSummary,
   ManagedAgentSourceId,
   HarnessPlaybookId,
+  LegacyAssetAuditCode,
   ArtifactUninstallMode,
   ArtifactUninstallResult,
   LegacyMigrationResult,
@@ -386,11 +436,12 @@ export type SourceControlOp =
   | 'remove_third_party_hook'
   | 'install_harness_pack'
   | 'uninstall_harness_pack'
-  | 'set_harness_playbook';
+  | 'set_harness_playbook'
+  | 'promote_harness_pack_top';
 
 // HarnessPlaybookId re-exported from ../domain/types.js above
 
-export type RuntimeGuardrailHintKind = 'file_conflict' | 'trap_recall';
+export type RuntimeGuardrailHintKind = 'file_conflict' | 'trap_recall' | 'file_hint';
 
 export interface RuntimeGuardrailHint {
   readonly kind: RuntimeGuardrailHintKind;
@@ -445,6 +496,7 @@ export interface HarnessPlaybookAgentState {
   readonly enabled: boolean;
   readonly targetPath: string;
   readonly rulePreview: string;
+  readonly rulePinnedToTop?: boolean;
   readonly recommended?: boolean;
   readonly recommendReason?: string;
   readonly abStatus?: 'untracked' | 'insufficient_samples' | 'no_baseline' | 'evaluated';
@@ -864,6 +916,7 @@ export type IpcClientMessage =
       readonly waveId: string;
       readonly checkpointId?: string;
       readonly filePaths?: readonly string[];
+      readonly reason?: string;
     }
   | {
       readonly type: 'undo_wave_rollback';
@@ -957,7 +1010,67 @@ export type IpcClientMessage =
       readonly worktreePath: string;
       readonly deleteBranch?: boolean;
       readonly force?: boolean;
-    };
+    }
+  | {
+      readonly type: 'distill_policy_update';
+      readonly patch: Partial<DistillPolicyConfig>;
+    }
+  | {
+      readonly type: 'distill_scan_now';
+      readonly includeSemanticJudge?: boolean;
+    }
+  | {
+      readonly type: 'distill_rescue_rejected';
+      readonly fingerprint: string;
+    }
+  | { readonly type: 'dismiss_migration_notice' }
+  | {
+      readonly type: 'live_distill_action';
+      readonly promptId: string;
+      readonly action: 'promote' | 'dismiss';
+      readonly dismissReason?: AssetDismissReason;
+    }
+  | {
+      readonly type: 'distill_mark_seen';
+      readonly candidateIds?: readonly string[];
+    }
+  | {
+      readonly type: 'legacy_audit_action';
+      readonly assetId: string;
+      readonly code: LegacyAssetAuditCode;
+      readonly action: 'keep' | 'narrow';
+      readonly narrowPattern?: string;
+    }
+  | {
+      readonly type: 'distill_disable_asset';
+      readonly assetId: string;
+    }
+  | {
+      readonly type: 'distill_evolve_skill';
+      readonly assetId: string;
+      readonly action: 'escalate_l3_gate' | 'revoke_l3_gate';
+    }
+  | {
+      readonly type: 'distill_promote_asset_global';
+      readonly assetId: string;
+    }
+  | {
+      readonly type: 'distill_demote_asset_project';
+      readonly assetId: string;
+    }
+  | { readonly type: 'retrospective_list' }
+  | {
+      readonly type: 'retrospective_run';
+      readonly projectKey: string;
+      readonly force?: boolean;
+    }
+  | {
+      readonly type: 'retrospective_decide_item';
+      readonly projectKey: string;
+      readonly itemId: string;
+      readonly action: RetrospectiveItemDecisionAction;
+    }
+  | { readonly type: 'llm_usage_audit_get'; readonly limit?: number };
 
 export type IpcServerMessage =
   | {
@@ -968,11 +1081,13 @@ export type IpcServerMessage =
       readonly llmUsage?: LlmUsageSummary;
       readonly pendingInteractions?: readonly InteractionRequest[];
       readonly assetCandidates?: readonly AssetCandidate[];
+      readonly distilledObservability?: DistilledObservabilitySnapshot;
       readonly agentSources?: readonly AgentSourceStatus[];
       readonly harnessWorkshop?: HarnessWorkshopSnapshot;
       readonly managedArtifacts?: ManagedArtifactsSnapshot;
       readonly llmConfig?: LlmConfigSnapshot;
       readonly approvalAudit?: ApprovalAuditSnapshot;
+      readonly projectRetrospective?: ProjectRetrospectiveSnapshot;
       readonly ts: number;
     }
   | {
@@ -1010,6 +1125,14 @@ export type IpcServerMessage =
       readonly type: 'asset_candidates_update';
       readonly assetCandidates: readonly AssetCandidate[];
       readonly lastDecision?: AssetDecisionResult;
+      readonly rejectedCandidates?: readonly RejectedAtomRecord[];
+      readonly distillPolicy?: DistillPolicyConfig;
+      readonly migrationNotice?: UpgradeMigrationNotice;
+      readonly legacyAuditFindings?: readonly LegacyAssetAuditFinding[];
+      readonly idleBudgetStatus?: DistillIdleBudgetStatus;
+      readonly liveDistillPrompts?: readonly LiveDistillPrompt[];
+      readonly unreadCandidateCount?: number;
+      readonly distilledObservability?: DistilledObservabilitySnapshot;
       readonly ts: number;
     }
   | {
@@ -1094,6 +1217,7 @@ export type IpcServerMessage =
       readonly requestType: string;
       readonly ok: boolean;
       readonly detail?: string;
+      readonly message?: string;
       readonly runtimeHint?: RuntimeGuardrailHint;
       readonly ts: number;
     }
@@ -1145,7 +1269,16 @@ export type IpcServerMessage =
       readonly type: 'worktree_action_result';
       readonly requestId: string;
       readonly result: WorktreeActionResult;
-    };
+    }
+  | {
+      readonly type: 'retrospective_snapshot';
+      readonly snapshot: ProjectRetrospectiveSnapshot;
+      readonly lastActionMessage?: string;
+      readonly lastActionOk?: boolean;
+      readonly lastAdoptedAssetId?: string;
+      readonly ts: number;
+    }
+  | { readonly type: 'llm_usage_audit_update'; readonly audit: LlmUsageAuditSnapshot; readonly ts: number };
 
 // ============================================================================
 // Live Ports (Hexagonal Boundaries for M3 Daemon)
@@ -1295,8 +1428,10 @@ export interface IpcServerHandlers {
   readonly getWorkspaces?: () => readonly WorkspaceSummary[];
   readonly getNotch?: () => NotchPillState;
   readonly getUsageSummary?: () => LlmUsageSummary | undefined;
+  readonly onLlmUsageAuditGet?: (req?: { readonly limit?: number }) => LlmUsageAuditSnapshot;
   readonly getPendingInteractions?: () => readonly InteractionRequest[];
   readonly getAssetCandidates?: () => readonly AssetCandidate[];
+  readonly getAssetWorkbenchSnapshot?: () => AssetWorkbenchSnapshot | undefined;
   readonly getAgentSources?: () => readonly AgentSourceStatus[];
   readonly getHarnessWorkshop?: () => HarnessWorkshopSnapshot | undefined;
   readonly getCostAuditSnapshot?: () => CostAuditSnapshot | undefined;
@@ -1377,6 +1512,7 @@ export interface IpcServerHandlers {
     readonly waveId: string;
     readonly checkpointId?: string;
     readonly filePaths?: readonly string[];
+    readonly reason?: string;
   }) => Promise<WaveCheckpointActionResult> | WaveCheckpointActionResult;
   readonly onUndoWaveRollback?: (req: {
     readonly requestId: string;
@@ -1438,6 +1574,139 @@ export interface IpcServerHandlers {
   readonly onWorktreeInspect?: (input: WorktreeInspectInput) => Promise<WorktreeActionResult>;
   readonly onWorktreeMergeBack?: (input: WorktreeMergeBackInput) => Promise<WorktreeActionResult>;
   readonly onWorktreeRemove?: (input: WorktreeRemoveInput) => Promise<WorktreeActionResult>;
+  readonly onDistillPolicyUpdate?: (
+    patch: Partial<DistillPolicyConfig>,
+  ) => Promise<AssetWorkbenchSnapshot | undefined> | AssetWorkbenchSnapshot | undefined;
+  readonly onDistillScanNow?: (req: {
+    readonly includeSemanticJudge?: boolean;
+  }) =>
+    | Promise<
+        | AssetWorkbenchSnapshot
+        | {
+            readonly ok?: boolean;
+            readonly message?: string;
+            readonly snapshot?: AssetWorkbenchSnapshot;
+          }
+        | undefined
+      >
+    | AssetWorkbenchSnapshot
+    | {
+        readonly ok?: boolean;
+        readonly message?: string;
+        readonly snapshot?: AssetWorkbenchSnapshot;
+      }
+    | undefined;
+  readonly onDistillRescueRejected?: (fingerprint: string) =>
+    | Promise<{
+        readonly ok: boolean;
+        readonly message?: string;
+        readonly snapshot?: AssetWorkbenchSnapshot;
+      }>
+    | {
+        readonly ok: boolean;
+        readonly message?: string;
+        readonly snapshot?: AssetWorkbenchSnapshot;
+      };
+  readonly onDistillDisableAsset?: (req: {
+    readonly assetId: string;
+  }) =>
+    | Promise<{
+        readonly ok: boolean;
+        readonly message?: string;
+        readonly snapshot?: AssetWorkbenchSnapshot;
+      }>
+    | {
+        readonly ok: boolean;
+        readonly message?: string;
+        readonly snapshot?: AssetWorkbenchSnapshot;
+      };
+  readonly onDistillPromoteAssetGlobal?: (req: {
+    readonly assetId: string;
+  }) =>
+    | Promise<{
+        readonly ok: boolean;
+        readonly message: string;
+        readonly snapshot?: AssetWorkbenchSnapshot;
+      }>
+    | {
+        readonly ok: boolean;
+        readonly message: string;
+        readonly snapshot?: AssetWorkbenchSnapshot;
+      };
+  readonly onDistillDemoteAssetProject?: (req: {
+    readonly assetId: string;
+  }) =>
+    | Promise<{
+        readonly ok: boolean;
+        readonly message: string;
+        readonly snapshot?: AssetWorkbenchSnapshot;
+      }>
+    | {
+        readonly ok: boolean;
+        readonly message: string;
+        readonly snapshot?: AssetWorkbenchSnapshot;
+      };
+  readonly onDistillEvolveSkill?: (req: {
+    readonly assetId: string;
+    readonly action: 'escalate_l3_gate' | 'revoke_l3_gate';
+  }) =>
+    | Promise<{
+        readonly ok: boolean;
+        readonly message: string;
+        readonly newAssetId?: string;
+        readonly snapshot?: AssetWorkbenchSnapshot;
+      }>
+    | {
+        readonly ok: boolean;
+        readonly message: string;
+        readonly newAssetId?: string;
+        readonly snapshot?: AssetWorkbenchSnapshot;
+      };
+  readonly onDismissMigrationNotice?: () =>
+    | Promise<AssetWorkbenchSnapshot | undefined>
+    | AssetWorkbenchSnapshot
+    | undefined;
+  readonly onLiveDistillAction?: (req: {
+    readonly promptId: string;
+    readonly action: 'promote' | 'dismiss';
+    readonly dismissReason?: AssetDismissReason;
+  }) => Promise<AssetDecisionResult> | AssetDecisionResult;
+  readonly onDistillMarkSeen?: (req: {
+    readonly candidateIds?: readonly string[];
+  }) => Promise<AssetWorkbenchSnapshot | undefined> | AssetWorkbenchSnapshot | undefined;
+  readonly onLegacyAuditAction?: (req: {
+    readonly assetId: string;
+    readonly code: LegacyAssetAuditCode;
+    readonly action: 'keep' | 'narrow';
+    readonly narrowPattern?: string;
+  }) =>
+    | Promise<{
+        readonly ok: boolean;
+        readonly message: string;
+        readonly snapshot?: AssetWorkbenchSnapshot;
+      }>
+    | {
+        readonly ok: boolean;
+        readonly message: string;
+        readonly snapshot?: AssetWorkbenchSnapshot;
+      };
+  readonly getProjectRetrospective?: () => ProjectRetrospectiveSnapshot | undefined;
+  readonly onRetrospectiveList?: () =>
+    | Promise<ProjectRetrospectiveSnapshot>
+    | ProjectRetrospectiveSnapshot;
+  readonly onRetrospectiveRun?: (req: {
+    readonly projectKey: string;
+    readonly force?: boolean;
+  }) => Promise<{
+    readonly ok: boolean;
+    readonly message: string;
+    readonly snapshot: ProjectRetrospectiveSnapshot;
+  }>;
+  readonly onRetrospectiveDecideItem?: (req: {
+    readonly projectKey: string;
+    readonly itemId: string;
+    readonly action: RetrospectiveItemDecisionAction;
+  }) => Promise<RetrospectiveDecisionResult> | RetrospectiveDecisionResult;
 }
 
 export interface IpcServerPort {

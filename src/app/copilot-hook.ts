@@ -16,18 +16,14 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { unlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, join } from 'node:path';
+import { join } from 'node:path';
 
-import {
-  evaluateCommandGuards,
-  type AgentPulsePolicy,
-} from '@agentpulse/policy';
+import type { AgentPulsePolicy } from '@agentpulse/policy';
 
 import { consumeHeadlessSteeringSync } from '../adapters/headless-steering/fs-steering-store.js';
 import { defaultSocketPath } from '../adapters/ipc/index.js';
 import { buildPrivateProjectHandbookHintSync } from '../adapters/managed-artifacts/fs-handbook-store.js';
 import { formatDisplayPath, vigilProjectPolicyPath } from '../adapters/managed-artifacts/paths.js';
-import { loadMergedPolicySync } from '../adapters/policy/fs-policy-loader.js';
 import { recordPolicyHitBestEffort } from '../adapters/smartflow/policy-hit-recorder.js';
 import { FileTraceRecorder } from '../adapters/trace-recorder/index.js';
 import type {
@@ -37,7 +33,6 @@ import type {
   TraceRecorderPort,
 } from '../ports/index.js';
 import { defaultCliDistPath } from './agy-hook.js';
-import { formatCommandGuardReason } from './guard-config.js';
 import {
   BEACON_TIMEOUT_MS,
   asRecord,
@@ -51,11 +46,11 @@ import {
   readOptionalTextFile,
   writeTextFilePreservingSymlink,
 } from './config-file-editor.js';
-import { evaluateFileMutationPreToolGuard } from './policy-pretool-guard.js';
 import {
-  evaluateEfficiencyPreToolGuard,
-  recordEfficiencyToolOutcomeSync,
-} from './efficiency-pretool-guard.js';
+  appendSkillRunCommandGuide,
+  runUnifiedPostToolPipeline,
+  runUnifiedPreToolPipeline,
+} from './hooks/unified-hook-pipeline.js';
 import { captureTerminalRoutingHint } from './terminal-env.js';
 
 export const COPILOT_HOOK_AGENT_TYPE = 'copilot';
@@ -510,20 +505,40 @@ export async function handleCopilotHook(
       };
       await sendBeacon(beaconEvent);
       if (eventNorm === 'posttooluse') {
-        recordEfficiencyToolOutcomeSync({
-          sessionId,
-          cwd,
-          toolName,
-          toolInput: rawToolArgs ?? toolArgs,
-          isError: detectToolResultError(root),
-          nowMs: ts,
-          ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
-          ...(deps.guardConfigPath === undefined ? {} : { guardConfigPath: deps.guardConfigPath }),
-          ...(deps.guardStateDir === undefined ? {} : { guardStateDir: deps.guardStateDir }),
-          ...(deps.preventRunawayCommandEnabled === undefined
-            ? {}
-            : { preventRunawayCommandEnabled: deps.preventRunawayCommandEnabled }),
-        });
+        const isOutcomeError = detectToolResultError(root);
+        const outcomeCommand = COPILOT_SHELL_TOOLS.has(toolName.trim().toLowerCase())
+          ? pickString(toolArgs, [
+              'command',
+              'cmd',
+              'script',
+              'shell_command',
+              'commandLine',
+              'command_line',
+            ])
+          : undefined;
+        runUnifiedPostToolPipeline(
+          {
+            agent: COPILOT_HOOK_AGENT_TYPE,
+            cwd,
+            sessionId,
+            toolName,
+            toolInput: rawToolArgs ?? toolArgs,
+            ...(outcomeCommand === undefined ? {} : { command: outcomeCommand }),
+            isError: isOutcomeError,
+            nowMs: ts,
+            ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
+            ...(deps.vigilRoot === undefined ? {} : { vigilRoot: deps.vigilRoot }),
+            ...(deps.guardConfigPath === undefined ? {} : { guardConfigPath: deps.guardConfigPath }),
+            ...(deps.guardStateDir === undefined ? {} : { guardStateDir: deps.guardStateDir }),
+            ...(deps.preventRunawayCommandEnabled === undefined
+              ? {}
+              : { preventRunawayCommandEnabled: deps.preventRunawayCommandEnabled }),
+          },
+          {
+            fileHintsMode: 'skip',
+            recordEfficiency: true,
+          },
+        );
       }
     }
 
@@ -554,145 +569,150 @@ export async function handleCopilotHook(
         };
       }
 
-      // 1) File-mutation physical guard (protectPath / forbidPattern)
-      const fileGuardResult = evaluateFileMutationPreToolGuard({
-        cwd,
-        toolName,
-        toolInput: rawToolArgs ?? toolArgs,
-        agent: COPILOT_HOOK_AGENT_TYPE,
-        ...(deps.policyDbPath === undefined ? {} : { dbPath: deps.policyDbPath }),
-        ...(deps.policy === undefined ? {} : { policy: deps.policy }),
-        ...(deps.globalPolicyPath === undefined
-          ? {}
-          : { globalPolicyPath: deps.globalPolicyPath }),
-        ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
-        ...(deps.vigilRoot === undefined ? {} : { vigilRoot: deps.vigilRoot }),
-      });
+      const lowerToolName = toolName.trim().toLowerCase();
+      const guardToolName = lowerToolName === 'apply_edits' ? 'fast_apply_edits' : toolName;
+      const fileHintToolName =
+        lowerToolName === 'view'
+          ? 'view_file'
+          : lowerToolName === 'apply_edits'
+            ? 'fast_apply_edits'
+            : toolName;
+      const shellCommand = COPILOT_SHELL_TOOLS.has(lowerToolName)
+        ? pickString(toolArgs, [
+            'command',
+            'cmd',
+            'script',
+            'shell_command',
+            'commandLine',
+            'command_line',
+          ])
+        : undefined;
 
-      if (fileGuardResult.decision === 'deny') {
-        const primaryViolation = fileGuardResult.violations[0];
-        const reason = fileGuardResult.reason ?? primaryViolation?.reason ?? '命中代码红线拦截';
-        recordCopilotDecision(deps, {
-          action: 'deny',
-          ruleId: primaryViolation?.ruleId ?? 'code-rule',
-          reason,
-          command: primaryViolation?.filePath ?? toolName,
-          cwd,
-        });
-        return {
-          stdoutJson: {
-            permissionDecision: 'deny',
-            permissionDecisionReason: reason,
-          },
-        };
-      }
-
-      // 2) Command guard (bash / shell / powershell / run_command)
-      let explicitCommandGuardMatched = false;
-      let shellCommand: string | undefined;
-      if (COPILOT_SHELL_TOOLS.has(toolName.trim().toLowerCase())) {
-        const command = pickString(toolArgs, [
-          'command',
-          'cmd',
-          'script',
-          'shell_command',
-          'commandLine',
-          'command_line',
-        ]);
-        shellCommand = command;
-        if (command !== undefined) {
-          const policy =
-            deps.policy ??
-            loadMergedPolicySync(cwd, deps.globalPolicyPath, {
-              ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
-              ...(deps.vigilRoot === undefined ? {} : { vigilRoot: deps.vigilRoot }),
-            });
-          const guardHit = evaluateCommandGuards(command, policy);
-          if (guardHit !== undefined) {
-            explicitCommandGuardMatched = true;
-            if (guardHit.rule.action === 'deny') {
-              const denyReason = formatCommandGuardReason(guardHit.rule, 'deny');
-              recordCopilotDecision(deps, {
-                action: 'deny',
-                ruleId: guardHit.rule.id,
-                reason: guardHit.rule.reason,
-                command,
-                cwd,
-              });
-              recordPolicyHitBestEffort(
-                {
-                  agent: COPILOT_HOOK_AGENT_TYPE,
-                  ...(cwd ? { projectKey: basename(cwd) } : {}),
-                  ruleId: guardHit.rule.id,
-                  ruleKind: 'command_guard',
-                  decision: 'deny',
-                  toolName: toolName || 'bash',
-                  target: command,
-                  ...(guardHit.rule.assetId !== undefined ? { assetId: guardHit.rule.assetId } : {}),
-                },
-                deps.policyDbPath,
-              );
-              return {
-                stdoutJson: {
-                  permissionDecision: 'deny',
-                  permissionDecisionReason: denyReason,
-                },
-              };
-            }
-
-            // Copilot PreToolUse 无交互式 confirm 弹窗，命中非 deny 门禁时静态放行并记录 allow
-            recordPolicyHitBestEffort(
-              {
-                agent: COPILOT_HOOK_AGENT_TYPE,
-                ...(cwd ? { projectKey: basename(cwd) } : {}),
-                ruleId: guardHit.rule.id,
-                ruleKind: 'command_guard',
-                decision: 'allow',
-                toolName: toolName || 'bash',
-                target: command,
-                ...(guardHit.rule.assetId !== undefined ? { assetId: guardHit.rule.assetId } : {}),
-              },
-              deps.policyDbPath,
-            );
-          }
-        }
-      }
-
-      if (!explicitCommandGuardMatched) {
-        const efficiencyResult = evaluateEfficiencyPreToolGuard({
+      const pipelineResult = runUnifiedPreToolPipeline(
+        {
           agent: COPILOT_HOOK_AGENT_TYPE,
-          sessionId,
           cwd,
+          sessionId,
           toolName,
           toolInput: rawToolArgs ?? toolArgs,
-          ...(shellCommand === undefined ? {} : { commandOverride: shellCommand }),
+          ...(shellCommand === undefined ? {} : { command: shellCommand }),
           nowMs: nowFn(),
           ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
-          ...(deps.guardConfigPath === undefined ? {} : { guardConfigPath: deps.guardConfigPath }),
+          ...(deps.vigilRoot === undefined ? {} : { vigilRoot: deps.vigilRoot }),
+          ...(deps.policyDbPath === undefined ? {} : { dbPath: deps.policyDbPath }),
           ...(deps.guardStateDir === undefined ? {} : { guardStateDir: deps.guardStateDir }),
-          ...(deps.policyDbPath === undefined ? {} : { policyDbPath: deps.policyDbPath }),
+          ...(deps.guardConfigPath === undefined ? {} : { guardConfigPath: deps.guardConfigPath }),
+          ...(deps.globalPolicyPath === undefined
+            ? {}
+            : { globalPolicyPath: deps.globalPolicyPath }),
+          ...(deps.policy === undefined ? {} : { policy: deps.policy }),
+          ...(deps.env === undefined ? {} : { env: deps.env }),
           ...(deps.preventRepeatLargeReadEnabled === undefined
             ? {}
             : { preventRepeatLargeReadEnabled: deps.preventRepeatLargeReadEnabled }),
           ...(deps.preventRunawayCommandEnabled === undefined
             ? {}
             : { preventRunawayCommandEnabled: deps.preventRunawayCommandEnabled }),
+        },
+        {
+          fileHintsMode: 'sync',
+          codeRuleToolName: guardToolName,
+          fileHintToolName,
+          skillToolName: guardToolName,
+          checkHeadlessGit: false,
+          checkDangerousCommand: false,
+          evaluateEfficiency: true,
+        },
+      );
+
+      if (pipelineResult.decision === 'deny') {
+        const denyReason = pipelineResult.blockReason ?? '命中安全拦截';
+        recordCopilotDecision(deps, {
+          action: 'deny',
+          ruleId: pipelineResult.denyRuleId ?? 'policy_guard',
+          reason: denyReason,
+          command: pipelineResult.denyTarget ?? toolName,
+          cwd,
         });
-        if (efficiencyResult.decision === 'deny' && efficiencyResult.reason !== undefined) {
+        return {
+          stdoutJson: {
+            permissionDecision: 'deny',
+            permissionDecisionReason: denyReason,
+          },
+        };
+      }
+
+      // Copilot CLI 无交互确认弹窗：任何 confirm 门禁（commandGuards confirm / skill-gate）一律安全阻断为 deny
+      if (pipelineResult.pendingConfirmations.length > 0) {
+        const primary = pipelineResult.pendingConfirmations[0]!;
+        const projectKey = pipelineResult.context.projectKey;
+        if (primary.kind === 'skill_gate') {
+          const denyReason = appendSkillRunCommandGuide(primary.reason, primary.runCommand);
           recordCopilotDecision(deps, {
             action: 'deny',
-            ruleId: efficiencyResult.ruleId ?? 'efficiency_guard',
-            reason: efficiencyResult.reason,
-            command: efficiencyResult.targetEncoded ?? toolName,
+            ruleId: primary.ruleId,
+            reason: denyReason,
+            command: shellCommand ?? toolName,
             cwd,
           });
+          recordPolicyHitBestEffort(
+            {
+              agent: COPILOT_HOOK_AGENT_TYPE,
+              ...(projectKey === undefined ? {} : { projectKey }),
+              ruleId: primary.ruleId,
+              ruleKind: 'delivery_contract',
+              decision: 'deny',
+              toolName: toolName || 'bash',
+              target: shellCommand ?? toolName,
+              ...(primary.assetId === undefined ? {} : { assetId: primary.assetId }),
+            },
+            deps.policyDbPath,
+          );
           return {
             stdoutJson: {
               permissionDecision: 'deny',
-              permissionDecisionReason: efficiencyResult.reason,
+              permissionDecisionReason: denyReason,
             },
           };
         }
+
+        const denyReason = `${primary.reason}（Copilot CLI 无交互确认弹窗，已按安全策略拦截）`;
+        recordCopilotDecision(deps, {
+          action: 'deny',
+          ruleId: primary.ruleId,
+          reason: primary.rawReason,
+          command: primary.command,
+          cwd,
+        });
+        recordPolicyHitBestEffort(
+          {
+            agent: COPILOT_HOOK_AGENT_TYPE,
+            ...(projectKey === undefined ? {} : { projectKey }),
+            ruleId: primary.ruleId,
+            ruleKind: 'command_guard',
+            decision: 'deny',
+            toolName: toolName || 'bash',
+            target: primary.command,
+            ...(primary.assetId === undefined ? {} : { assetId: primary.assetId }),
+          },
+          deps.policyDbPath,
+        );
+        return {
+          stdoutJson: {
+            permissionDecision: 'deny',
+            permissionDecisionReason: denyReason,
+          },
+        };
+      }
+
+      const combinedContext = pipelineResult.mergedAdditionalContext;
+      if (combinedContext !== undefined) {
+        return {
+          stdoutJson: {
+            permissionDecision: 'allow',
+            additionalContext: combinedContext,
+          },
+        };
       }
 
       return PRE_TOOL_ALLOW_RESULT;

@@ -296,6 +296,57 @@ export function splitWorkflowSteps(rawCmd: string): string[] {
   return out;
 }
 
+const UNSAFE_GIT_WORKFLOW_RE =
+  /(?:^|\s|\/)git(?:\s+(?:-[Cc]\s+(?:"[^"]*"|'[^']*'|\S+)|--(?:git-dir|work-tree)(?:=\S+|\s+\S+)|--[a-z-]+(?:=\S+)?))*\s+(?:add|commit|push|reset|rebase|checkout\s+-b|switch\s+-c|clean|tag|merge|cherry-pick)\b/iu;
+
+const DESTRUCTIVE_RM_RF_RE =
+  /\brm\s+(?:-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|--recursive\s+--force|--force\s+--recursive|-r\s+-f|-f\s+-r)\b/iu;
+
+const RM_SAFE_TMP_ONLY_RE =
+  /^rm\s+(?:-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|--recursive\s+--force|--force\s+--recursive|-r\s+-f|-f\s+-r)(?:\s+\/tmp\/[^\s;&|]+)+\s*$/iu;
+
+const DESTRUCTIVE_SYS_CMD_RE =
+  /\b(?:sudo|mkfs(?:\.[a-z0-9_]+)?|dd\b[^\n]*\bif=|kill\s+(?:-9|-KILL|-s\s*(?:9|KILL))|pkill\s+(?:-9|-KILL|-s\s*(?:9|KILL)))\b/iu;
+
+const EXTERNAL_RELEASE_SIDE_EFFECT_RE =
+  /\b(?:mcak\s+release|(?:npm|pnpm|yarn)\s+publish|gh\s+release\s+create|docker\s+push|kubectl(?:\s+(?:-[a-zA-Z]\s+\S+|--[a-z-]+(?:=\S+)?))*\s+(?:apply|delete)|terraform\s+(?:apply|destroy)|helm\s+(?:upgrade|install))\b/iu;
+
+const EPHEMERAL_SCRIPT_STEP_RE =
+  /\/tmp\/|\/var\/folders\/|<<|\bpython3?\s+-c\b|\bnode\s+-e\b/iu;
+
+/**
+ * 判断工作流原子步骤是否属于副作用、高危写操作、外部发版或一次性临时脚本。
+ * 命中后应作为 Episode 断层屏障，避免将前后无关步骤错误拼接。
+ */
+export function isSideEffectOrUnsafeWorkflowStep(
+  rawCommand: string,
+  skeleton: string,
+): boolean {
+  const raw = rawCommand.trim();
+  const skel = skeleton.trim();
+  const candidates = [raw, skel].filter(Boolean);
+  if (candidates.length === 0) return false;
+
+  for (const cmd of candidates) {
+    if (UNSAFE_GIT_WORKFLOW_RE.test(cmd)) return true;
+    if (DESTRUCTIVE_SYS_CMD_RE.test(cmd)) return true;
+    if (EXTERNAL_RELEASE_SIDE_EFFECT_RE.test(cmd)) return true;
+    if (EPHEMERAL_SCRIPT_STEP_RE.test(cmd)) return true;
+  }
+
+  if (
+    DESTRUCTIVE_RM_RF_RE.test(raw) &&
+    (!RM_SAFE_TMP_ONLY_RE.test(raw) || raw.includes(".."))
+  ) {
+    return true;
+  }
+  if (!raw && DESTRUCTIVE_RM_RF_RE.test(skel)) {
+    return true;
+  }
+
+  return false;
+}
+
 const READ_ONLY_QUERY_RE =
   /^(?:multica\s+issue\s+(?:get|list|metadata|comment\s+list)\b|gh\s+(?:issue|pr)\s+(?:view|list|status|checks)\b|kubectl\s+(?:get|describe|logs)\b|pi\s+models\b)/i;
 
@@ -344,19 +395,19 @@ interface OccurrenceRecord {
 }
 
 export interface WorkflowMinerOptions {
-  minSteps?: number; // default 3
-  maxSteps?: number; // default 8
+  minSteps?: number; // default 2
+  maxSteps?: number; // default 6
   minDistinctSessions?: number; // default 2
 }
 
 /**
- * 跨会话多步流程挖掘：清洗纯探查命令 -> 10min 窗口切分 Episode -> 提取 3~8 步频繁序列。
+ * 跨会话多步流程挖掘：清洗纯探查命令与副作用断层 -> 10min 窗口切分 Episode -> 提取 2~6 步频繁序列。
  */
 export function mineWorkflows(
   inputs: readonly SessionInvocationsInput[],
   options: WorkflowMinerOptions = {},
 ): Signal[] {
-  const minSteps = options.minSteps ?? 3;
+  const minSteps = options.minSteps ?? 2;
   const maxSteps = options.maxSteps ?? 6;
   const minDistinctSessions = options.minDistinctSessions ?? 2;
 
@@ -382,26 +433,41 @@ export function mineWorkflows(
         .filter((inv) => inv.actionKind === "exec" && inv.isError === 0)
         .sort((a, b) => a.seq - b.seq);
 
-      // 1. Split top-level && chains into atomic steps, validate command head, filter exploration-only, dedup adjacent prefixes
-      const clean: EpisodeStep[] = [];
+      // 1 & 2. Split top-level && chains, filter exploration-only, break episodes on side-effect/unsafe barriers,
+      // validate command head, dedup adjacent prefixes, and segment by 10-minute gaps
+      const episodes: EpisodeStep[][] = [];
+      let cur: EpisodeStep[] = [];
+      const flushEpisode = () => {
+        if (cur.length >= minSteps) episodes.push(cur);
+        cur = [];
+      };
+
       for (const inv of sorted) {
         const raw = inv.rawCommand ?? "";
         if (!raw) continue;
         const atomicParts = splitWorkflowSteps(raw);
         for (const part of atomicParts) {
-          if (!part || !isValidWorkflowStep(part) || isExplorationOnlyCommand(part)) continue;
+          if (!part) continue;
+          if (isExplorationOnlyCommand(part)) continue;
           const skel = toCommandSkeleton(part);
-          if (!skel) continue;
+          if (isSideEffectOrUnsafeWorkflowStep(part, skel)) {
+            flushEpisode();
+            continue;
+          }
+          if (!isValidWorkflowStep(part) || !skel) continue;
           const pref = commandPrefix(skel);
           if (!pref || /^[A-Za-z_][A-Za-z0-9_]*=<VAL>$/.test(skel)) continue;
+          if (cur.length > 0 && inv.timestamp - cur[cur.length - 1].timestamp > EPISODE_GAP_MS) {
+            flushEpisode();
+          }
           if (
-            clean.length > 0 &&
-            (clean[clean.length - 1].skeleton === skel ||
-              commandPrefix(clean[clean.length - 1].skeleton) === pref)
+            cur.length > 0 &&
+            (cur[cur.length - 1].skeleton === skel ||
+              commandPrefix(cur[cur.length - 1].skeleton) === pref)
           ) {
             continue;
           }
-          clean.push({
+          cur.push({
             skeleton: skel,
             rawCommand: part,
             invocationId: inv.invocationId,
@@ -409,20 +475,9 @@ export function mineWorkflows(
           });
         }
       }
+      flushEpisode();
 
-      // 2. Segment into episodes by 10-minute gaps
-      const episodes: EpisodeStep[][] = [];
-      let cur: EpisodeStep[] = [];
-      for (const step of clean) {
-        if (cur.length > 0 && step.timestamp - cur[cur.length - 1].timestamp > EPISODE_GAP_MS) {
-          if (cur.length >= minSteps) episodes.push(cur);
-          cur = [];
-        }
-        cur.push(step);
-      }
-      if (cur.length >= minSteps) episodes.push(cur);
-
-      // 3. Extract contiguous subsequences (len 3..maxSteps), requiring at least 1 non-read-only step
+      // 3. Extract contiguous subsequences (len minSteps..maxSteps), requiring at least 1 non-read-only step
       const seenInSession = new Set<string>();
       for (const ep of episodes) {
         const addCandidate = (steps: EpisodeStep[]) => {

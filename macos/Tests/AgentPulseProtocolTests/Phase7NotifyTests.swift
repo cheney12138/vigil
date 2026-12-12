@@ -540,17 +540,27 @@ final class Phase7NotifyTests: XCTestCase {
         )
         XCTAssertNotNil(try decodeJsonObject(configGetLine)["requestId"])
 
-        // 仅 idleSeconds 微小跳动且仍在 active 区间时，pushClientFocusState() 不应重复刷包
+        // 仅 idleSeconds 微小跳动且仍在 active 区间（<60s 保活周期内）时，pushClientFocusState() 不应重复刷包
         let countBeforeJitter = recorder.snapshot().count
+        let baseNow = Date()
         simulatedIdleSeconds = 42
-        store.pushClientFocusState()
+        store.pushClientFocusState(now: baseNow.addingTimeInterval(5))
         XCTAssertEqual(recorder.snapshot().count, countBeforeJitter)
+
+        // 活跃态持续超过 60s 保活周期后，即使签名完全不变也必须发送保活心跳刷新 daemon 侧 updatedAt，避免 10 分钟假过期
+        store.pushPresenceHeartbeat(now: baseNow.addingTimeInterval(PulseStore.focusKeepaliveIntervalSeconds + 1))
+        XCTAssertEqual(recorder.snapshot().count, countBeforeJitter + 1)
+
+        // 保活刚发完，15s 后再次心跳继续去重不刷屏
+        let countAfterKeepalive = recorder.snapshot().count
+        store.pushPresenceHeartbeat(now: baseNow.addingTimeInterval(PulseStore.focusKeepaliveIntervalSeconds + 16))
+        XCTAssertEqual(recorder.snapshot().count, countAfterKeepalive)
 
         // 锁屏后应立刻切为 away 并推送新的 client_focus_state
         sceneMonitor.apply(.screenLocked)
-        store.pushClientFocusState()
+        store.pushClientFocusState(now: baseNow.addingTimeInterval(PulseStore.focusKeepaliveIntervalSeconds + 20))
         XCTAssertEqual(store.currentPresenceState, "away")
-        XCTAssertGreaterThan(recorder.snapshot().count, countBeforeJitter)
+        XCTAssertGreaterThan(recorder.snapshot().count, countAfterKeepalive)
 
         // 2. saveRemoteNotifyConfig & .notifyConfigSnapshot 更新状态与反馈
         let updatedConfig = RemoteNotifyConfig(

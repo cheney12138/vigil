@@ -884,6 +884,7 @@ enum ApprovalAuditFilter {
                 record.outcome == .deny
                     || record.outcome == .denyAndRule
                     || record.outcome == .policyBlock
+                    || record.outcome == .policyConfirm
             case .timeout:
                 record.outcome == .timeout
             }
@@ -4157,8 +4158,10 @@ struct RulesAndAuditView: View {
     }
 
     private func auditRecordRow(_ record: ApprovalAuditRecord) -> some View {
+        let isEfficiencyGuard = (record.ruleId ?? "").hasPrefix("efficiency_")
         let riskMeta = Self.riskMeta(record.riskLevel)
-        let outcomeColor = Self.outcomeColor(record.outcome)
+        let outcomeColor = isEfficiencyGuard ? PulsePalette.amber : Self.outcomeColor(record.outcome)
+        let outcomeTitle = isEfficiencyGuard && record.outcome == .policyBlock ? "防浪费拦停" : record.outcome.label
         let isVigilRule = ApprovalAuditFilter.source(for: record) == .vigilPolicy
 
         return VStack(alignment: .leading, spacing: 5) {
@@ -4167,7 +4170,7 @@ struct RulesAndAuditView: View {
                     .fill(outcomeColor)
                     .frame(width: 6, height: 6)
 
-                Text(isVigilRule ? "Vigil 规则" : "宿主原生")
+                Text(isEfficiencyGuard ? "防浪费护栏" : (isVigilRule ? "Vigil 规则" : "宿主原生"))
                     .font(VigilSettingsTypography.captionMedium)
                     .foregroundStyle(VigilSettingsTheme.metaText)
                     .fixedSize()
@@ -4178,8 +4181,10 @@ struct RulesAndAuditView: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
 
-                VigilSoftTag(title: riskMeta.title, tint: riskMeta.tint, fillOpacity: 0.14)
-                VigilSoftTag(title: record.outcome.label, tint: outcomeColor, fillOpacity: 0.14)
+                if !isEfficiencyGuard {
+                    VigilSoftTag(title: riskMeta.title, tint: riskMeta.tint, fillOpacity: 0.14)
+                }
+                VigilSoftTag(title: outcomeTitle, tint: outcomeColor, fillOpacity: 0.14)
 
                 Spacer(minLength: 8)
 
@@ -4189,7 +4194,7 @@ struct RulesAndAuditView: View {
                     .foregroundStyle(VigilSettingsTheme.metaText)
                     .lineLimit(1)
 
-                if let prefillDraft = PolicyRulePrefillBuilder.fromAuditRecord(record) {
+                if !isEfficiencyGuard, let prefillDraft = PolicyRulePrefillBuilder.fromAuditRecord(record) {
                     VigilGhostLinkButton(title: "建规则", icon: "plus", tint: PulsePalette.sky) {
                         withAnimation(expandCollapseAnimation) {
                             selectSubtab(.vigilPreGate)
@@ -4205,7 +4210,7 @@ struct RulesAndAuditView: View {
                 .font(VigilSettingsTypography.code)
                 .foregroundStyle(Color.white.opacity(0.54))
                 .lineLimit(1)
-                .truncationMode(.middle)
+                .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 16)
@@ -4655,17 +4660,13 @@ struct RulesAndAuditView: View {
         if !project.isEmpty {
             parts.append(project)
         }
-        if let ruleId = record.ruleId?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !ruleId.isEmpty {
-            parts.append("rule:\(ruleId)")
-        }
         if let rawCommand = record.command?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawCommand.isEmpty {
             let singleLine = rawCommand
                 .components(separatedBy: .whitespacesAndNewlines)
                 .filter { !$0.isEmpty }
                 .joined(separator: " ")
-            let clipped = singleLine.count > 72 ? String(singleLine.prefix(72)) + "…" : singleLine
+            let clipped = singleLine.count > 120 ? String(singleLine.prefix(120)) + "…" : singleLine
             parts.append(clipped)
         } else if let matched = record.matchedPattern?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !matched.isEmpty {

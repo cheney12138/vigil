@@ -134,7 +134,7 @@ describe('Antigravity sandboxed run_command error denoising', () => {
     expect(projection.alerts.filter((alert) => alert.code === 'error_loop')).toEqual([]);
   });
 
-  it('produces identical fingerprints and still fires error_loop for 3 consecutive identical sandboxed errors', () => {
+  it('produces identical fingerprints and still fires error_loop for 4 consecutive identical sandboxed errors', () => {
     const events = parseRows([
       userInput('修复 parseLine 报错', 0),
       planner(1, [{ name: 'run_command', args: agyArgs([['CommandLine', 'node eval1.mjs']]) }]),
@@ -158,11 +158,19 @@ describe('Antigravity sandboxed run_command error denoising', () => {
           'file:///Users/dev/agentBuild/eval1.mjs:25\n  allFacts.push(...parser.parseLine(l));\n                          ^\n\nTypeError: foo is not a function',
         ),
       ),
+      planner(7, [{ name: 'run_command', args: agyArgs([['CommandLine', 'node eval1.mjs']]) }]),
+      generic(
+        8,
+        sandboxFailureOutput(
+          'file:///Users/dev/agentBuild/eval1.mjs:29\n  allFacts.push(...parser.parseLine(l));\n                          ^\n\nTypeError: foo is not a function',
+        ),
+      ),
     ]);
 
     const results = finishedActions(events);
-    expect(results).toHaveLength(3);
+    expect(results).toHaveLength(4);
     expect(results.map((item) => item.errorFingerprint)).toEqual([
+      'foo is not a function',
       'foo is not a function',
       'foo is not a function',
       'foo is not a function',
@@ -171,7 +179,7 @@ describe('Antigravity sandboxed run_command error denoising', () => {
     const projection = evaluateSession(events);
     const loop = projection.alerts.find((alert) => alert.code === 'error_loop');
     expect(loop).toBeDefined();
-    expect(loop?.metricValue).toBe(3);
+    expect(loop?.metricValue).toBe(4);
   });
 
   it('preserves Command exited with code 1. fallback when sandboxed command produces empty output', () => {

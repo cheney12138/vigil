@@ -442,6 +442,8 @@ test("7. extractSessionEpisodes computes plan, subagent, compaction, tokens, rew
   assert.equal(ep1.usedSubagent, false);
   assert.equal(ep1.compactionCount, 1);
   assert.equal(ep1.totalInputTokens, 5_000);
+  // netBurnTokens = burn.input (1_200) + burn.output (0) + cache.write (800) = 2_000（不含 cacheRead 3_000）
+  assert.equal(ep1.netBurnTokens, 2_000);
   assert.equal(ep1.reworkCount, 1); // unclosed mutate->err->mutate cycle
   assert.equal(ep1.hasUserCorrection, true); // next user turn t4 is a correction
   assert.equal(ep1.durationMs, 10_000);
@@ -450,6 +452,7 @@ test("7. extractSessionEpisodes computes plan, subagent, compaction, tokens, rew
   assert.equal(ep2.usedPlanTool, false);
   assert.equal(ep2.compactionCount, 0);
   assert.equal(ep2.totalInputTokens, 1_000);
+  assert.equal(ep2.netBurnTokens, 600);
   assert.equal(ep2.reworkCount, 0);
 });
 

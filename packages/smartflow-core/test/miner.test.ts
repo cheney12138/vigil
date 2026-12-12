@@ -3,6 +3,7 @@ import { test } from "node:test";
 import {
   emptyTokenAmount,
   isExplorationOnlyCommand,
+  isSideEffectOrUnsafeWorkflowStep,
   mineCorrections,
   mineTraps,
   mineWorkflows,
@@ -352,4 +353,151 @@ test("mineCorrections: filters [Your previous response...] and [system ...] inje
   ];
   const corrs = mineCorrections([{ session: s, turns, invocations: [] }]);
   assert.equal(corrs.length, 0);
+});
+
+test("isSideEffectOrUnsafeWorkflowStep: blocks unsafe git, destructive sys, external release, and ephemeral scripts", () => {
+  const blocked = [
+    "git add .",
+    "git -C /repo commit -m 'save'",
+    "git push origin main",
+    "git reset --hard HEAD~1",
+    "git rebase main",
+    "git checkout -b feat/test",
+    "git switch -c feat/test",
+    "git clean -fd",
+    "git tag v1.0.0",
+    "git merge main",
+    "git cherry-pick abc123",
+    "rm -rf ./dist",
+    "rm -fr build",
+    "rm --recursive --force dist",
+    "rm -rf /tmp/../etc",
+    "sudo npm run build",
+    "mkfs.ext4 /dev/sdb1",
+    "dd if=/dev/zero of=/tmp/img",
+    "kill -9 12345",
+    "pkill -9 node",
+    "mcak release 0.1.6",
+    "npm publish",
+    "pnpm publish",
+    "yarn publish",
+    "gh release create v0.1.6",
+    "docker push ghcr.io/org/app:latest",
+    "kubectl apply -f k8s.yaml",
+    "kubectl delete pod demo",
+    "terraform apply -auto-approve",
+    "terraform destroy",
+    "helm upgrade my-app ./chart",
+    "helm install my-app ./chart",
+    "bash /tmp/check.sh",
+    "bash /var/folders/aa/bb/run.sh",
+    "cat <<EOF > out.txt",
+    "python3 -c 'print(1)'",
+    "node -e 'console.log(1)'",
+  ];
+  for (const cmd of blocked) {
+    assert.equal(
+      isSideEffectOrUnsafeWorkflowStep(cmd, toCommandSkeleton(cmd)),
+      true,
+      `expected blocked: ${cmd}`,
+    );
+  }
+
+  const allowed = [
+    "npm run typecheck",
+    "npx vitest run",
+    "swift test",
+    "mcak dev --no-restart",
+    "kubectl get pods",
+    "git status",
+    "python3 scripts/verify.py",
+    "node probes/check.mjs",
+  ];
+  for (const cmd of allowed) {
+    assert.equal(
+      isSideEffectOrUnsafeWorkflowStep(cmd, toCommandSkeleton(cmd)),
+      false,
+      `expected allowed: ${cmd}`,
+    );
+  }
+});
+
+test("mineWorkflows: extracts pure 2-step cross-session workflow", () => {
+  const s1 = makeSession("pi:two1", "vigil");
+  const s2 = makeSession("pi:two2", "vigil");
+  const t0 = 1_700_000_000_000;
+
+  const invs1 = [
+    makeExec(s1.sessionId, 1, t0, "npm run typecheck", 0),
+    makeExec(s1.sessionId, 2, t0 + 2_000, "npx vitest run", 0),
+  ];
+  const invs2 = [
+    makeExec(s2.sessionId, 1, t0 + 60_000, "npm run typecheck", 0),
+    makeExec(s2.sessionId, 2, t0 + 63_000, "npx vitest run", 0),
+  ];
+
+  const wf = mineWorkflows([
+    { session: s1, invocations: invs1 },
+    { session: s2, invocations: invs2 },
+  ]);
+  assert.equal(wf.length, 2);
+  assert.equal(wf[0].fingerprint, wf[1].fingerprint);
+  assert.equal((wf[0].payload as Record<string, unknown>).stepCount, 2);
+  assert.deepEqual((wf[0].payload as Record<string, unknown>).skeletons, [
+    "npm run typecheck",
+    "npx vitest run",
+  ]);
+});
+
+test("mineWorkflows: preserves clean 2-step prefix before git commit/push and prevents cross-barrier stitching", () => {
+  const s1 = makeSession("pi:bar1", "barrier-proj");
+  const s2 = makeSession("pi:bar2", "barrier-proj");
+  const s3 = makeSession("pi:stitch1", "stitch-proj");
+  const s4 = makeSession("pi:stitch2", "stitch-proj");
+  const t0 = 1_700_000_000_000;
+
+  // Clean 2-step workflow followed by git add / commit / push -> must keep npm run build -> npm test
+  const bar1 = [
+    makeExec(s1.sessionId, 1, t0, "npm run build", 0),
+    makeExec(s1.sessionId, 2, t0 + 1_000, "npm test", 0),
+    makeExec(s1.sessionId, 3, t0 + 2_000, "git add .", 0),
+    makeExec(s1.sessionId, 4, t0 + 3_000, 'git commit -m "chore: save"', 0),
+    makeExec(s1.sessionId, 5, t0 + 4_000, "git push origin main", 0),
+  ];
+  const bar2 = [
+    makeExec(
+      s2.sessionId,
+      1,
+      t0 + 20_000,
+      'npm run build && npm test && git add . && git commit -m "feat: update" && git push',
+      0,
+    ),
+  ];
+
+  // Unrelated commands separated by git push -> barrier MUST prevent stitching npm run build -> npm run lint
+  const stitch1 = [
+    makeExec(s3.sessionId, 1, t0, "npm run build", 0),
+    makeExec(s3.sessionId, 2, t0 + 1_000, "git push", 0),
+    makeExec(s3.sessionId, 3, t0 + 2_000, "npm run lint", 0),
+  ];
+  const stitch2 = [
+    makeExec(s4.sessionId, 1, t0 + 10_000, "npm run build", 0),
+    makeExec(s4.sessionId, 2, t0 + 11_000, "git push", 0),
+    makeExec(s4.sessionId, 3, t0 + 12_000, "npm run lint", 0),
+  ];
+
+  const wfs = mineWorkflows([
+    { session: s1, invocations: bar1 },
+    { session: s2, invocations: bar2 },
+    { session: s3, invocations: stitch1 },
+    { session: s4, invocations: stitch2 },
+  ]);
+
+  assert.equal(wfs.length, 2);
+  assert.equal(wfs[0].projectKey, "barrier-proj");
+  assert.equal((wfs[0].payload as Record<string, unknown>).stepCount, 2);
+  assert.deepEqual((wfs[0].payload as Record<string, unknown>).skeletons, [
+    "npm run build",
+    "npm test",
+  ]);
 });

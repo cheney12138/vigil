@@ -264,7 +264,7 @@ describe('P0/P1/P2 backend architecture hardening', () => {
     expect(workbench.listCandidates().some((c) => c.id === trapCandidate!.id)).toBe(true);
   });
 
-  it('2. surfaces violated L1_RULE at top as l3_hook upgrade candidate and marks original L1 upgraded on promotion', async () => {
+  it('2. surfaces violated L1_RULE at top as l3_hook upgrade candidate, archives original L1 as upgraded_to_l3, and cleans disk carrier', async () => {
     const home = await makeTempDir('vigil-violated-');
     const smartflowDir = path.join(home, '.smartflow');
     const repoDir = path.join(home, 'work', 'backend-svc');
@@ -308,6 +308,16 @@ describe('P0/P1/P2 backend architecture hardening', () => {
       );
     }
 
+    // Seed the original L1 rule disk carrier before upgrading to L3
+    const l1HandbookPath = vigilProjectHandbookPath(repoDir, { homeDir: home });
+    await mkdir(path.dirname(l1HandbookPath), { recursive: true });
+    await writeFile(
+      l1HandbookPath,
+      '<!-- smartflow-asset: asset-l1-log-warn -->\n- **禁止在 Java 代码中使用 log.warn**：严禁在 Java 代码中使用 log.warn\n',
+      'utf8',
+    );
+    expect(existsSync(l1HandbookPath)).toBe(true);
+
     // Insert a violated L1_RULE asset
     db.prepare(
       `INSERT INTO assets
@@ -318,7 +328,7 @@ describe('P0/P1/P2 backend architecture hardening', () => {
       '禁止在 Java 代码中使用 log.warn',
       'cluster:boundary:forbid_log_warn',
       'corr:logwarn123',
-      JSON.stringify([vigilProjectHandbookPath(repoDir, { homeDir: home })]),
+      JSON.stringify([l1HandbookPath]),
       'hash1',
       JSON.stringify(['sig-1']),
       now - 100,
@@ -350,11 +360,15 @@ describe('P0/P1/P2 backend architecture hardening', () => {
     const policyRaw = await readFile(policyPath, 'utf8');
     expect(policyRaw).toContain('log\\\\.warn');
 
+    // Original L1 disk carrier must be cleaned up after upgrading to L3
+    expect(existsSync(l1HandbookPath)).toBe(false);
+
     const dbAfter = new DatabaseSync(dbPath, { readOnly: true });
     const origRow = dbAfter
-      .prepare("SELECT status FROM assets WHERE asset_id = 'asset-l1-log-warn'")
-      .get() as { status: string };
-    expect(origRow.status).toBe('upgraded');
+      .prepare("SELECT status, dismiss_reason FROM assets WHERE asset_id = 'asset-l1-log-warn'")
+      .get() as { status: string; dismiss_reason: string | null };
+    expect(origRow.status).toBe('archived');
+    expect(origRow.dismiss_reason).toBe('upgraded_to_l3');
     const newL3Row = dbAfter
       .prepare('SELECT level, status FROM assets WHERE asset_id = ?')
       .get(top.id) as { level: string; status: string };
@@ -447,7 +461,32 @@ describe('P0/P1/P2 backend architecture hardening', () => {
     db.close();
 
     const workbench = new SqliteAssetWorkbenchAdapter({ dbPath, homeDir: home });
-    const candidates = workbench.listCandidates();
+    // Without LLM configured, raw signals.correction is cleanly filtered into rejectedCandidates (no raw keyword mining)
+    const offlineSnap = workbench.getWorkbenchSnapshot({ hasLlmConfigured: false });
+    expect(offlineSnap.candidates.some((c) => c.rawSignalFingerprint === 'corr:chatter')).toBe(false);
+    expect(
+      offlineSnap.rejectedCandidates.some((r) => r.filteredReasonCode === 'llm_not_configured'),
+    ).toBe(true);
+
+    // With cached semantic judge verdicts applied, reusable corrections surface while chatter stays rejected
+    workbench.applySemanticVerdict('corr:console_log', {
+      reusable: true,
+      confidence: 0.92,
+      suggestedLayer: 'L3',
+      normalizedTitle: '禁止生产代码残留 console.log',
+      normalizedConstraint: '严禁在生产代码中残留 `console.log`',
+      rationale: '明确工程代码红线',
+    });
+    workbench.applySemanticVerdict('corr:readme_sync', {
+      reusable: true,
+      confidence: 0.88,
+      suggestedLayer: 'L1',
+      normalizedTitle: '新增 CLI 参数同步更新 README',
+      normalizedConstraint: '新增 CLI 参数后必须同步更新 README 用法说明',
+      rationale: '跨会话稳定工作流规范',
+    });
+
+    const candidates = workbench.getWorkbenchSnapshot({ hasLlmConfigured: true }).candidates;
 
     const l3Cand = candidates.find((c) => c.rawSignalFingerprint === 'corr:console_log');
     expect(l3Cand).toBeDefined();
@@ -788,6 +827,7 @@ describe('P0/P1/P2 backend architecture hardening', () => {
     db.close();
 
     const workbench = new SqliteAssetWorkbenchAdapter({ dbPath, homeDir: home });
+    workbench.updateDistillPolicy({ autoDeliveryContractsEnabled: true });
     const candidates = workbench.listCandidates();
     const contract = candidates.find((c) => c.title.includes('自动交付契约'));
     expect(contract).toBeDefined();

@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -835,5 +836,163 @@ describe('removeThirdPartyHookFromConfig', () => {
 
     const agyAfter = registry.getStatuses().find((s) => s.id === 'antigravity');
     expect(agyAfter?.hookIssues).toBeUndefined();
+  });
+
+  it('cleans all 6 events from Copilot sibling file codeisland.json (using bash field), backs up & removes empty sibling file, and clears inspectThirdPartyHooksSync', async () => {
+    const homeDir = await makeTempDir();
+    const stateDir = path.join(homeDir, '.agentpulse');
+    const copilotHooksDir = path.join(homeDir, '.copilot', 'hooks');
+    const backupDir = path.join(stateDir, 'backups');
+    await mkdir(copilotHooksDir, { recursive: true });
+
+    const vigilJsonPath = path.join(copilotHooksDir, 'vigil.json');
+    const codeislandJsonPath = path.join(copilotHooksDir, 'codeisland.json');
+
+    const vigilRaw = JSON.stringify(
+      {
+        version: 1,
+        hooks: {
+          preToolUse: [
+            {
+              type: 'command',
+              bash: '/usr/local/bin/node /opt/vigil/dist/cli.js hook copilot',
+            },
+          ],
+        },
+      },
+      null,
+      2,
+    );
+    await writeFile(vigilJsonPath, vigilRaw, 'utf8');
+
+    const events = [
+      'sessionStart',
+      'userPromptSubmitted',
+      'postToolUse',
+      'sessionEnd',
+      'preToolUse',
+      'errorOccurred',
+    ] as const;
+    const codeislandHooks: Record<string, unknown[]> = {};
+    for (const ev of events) {
+      codeislandHooks[ev] = [
+        {
+          type: 'command',
+          bash: `${homeDir}/.codeisland/codeisland-bridge --source copilot --event ${ev}`,
+        },
+      ];
+    }
+    const codeislandRaw = JSON.stringify(
+      {
+        version: 1,
+        hooks: codeislandHooks,
+      },
+      null,
+      2,
+    );
+    await writeFile(codeislandJsonPath, codeislandRaw, 'utf8');
+
+    // 1. 巡检能发现 codeisland.json 中的 6 处失效 Hook
+    const issuesBefore = inspectThirdPartyHooksSync({
+      sourceId: 'copilot',
+      configPath: vigilJsonPath,
+      displayConfigPath: '~/.copilot/hooks/vigil.json',
+      homeDir,
+      existsFn: () => false,
+    });
+    expect(issuesBefore).toHaveLength(1);
+    expect(issuesBefore[0]?.name).toBe('codeisland');
+    expect(issuesBefore[0]?.configPath).toBe('~/.copilot/hooks/codeisland.json');
+    expect(issuesBefore[0]?.events).toEqual([...events]);
+    expect(issuesBefore[0]?.entries).toHaveLength(6);
+
+    // 2. 通过默认 configPath（vigil.json）一键清理 codeisland，自动定位并清理兄弟文件
+    const cleanRes = await removeThirdPartyHookFromConfig({
+      sourceId: 'copilot',
+      configPath: vigilJsonPath,
+      displayPath: '~/.copilot/hooks/vigil.json',
+      hookName: 'codeisland',
+      hookCommands: issuesBefore[0]!.entries!.map((e) => e.command),
+      backupDir,
+      homeDir,
+    });
+
+    expect(cleanRes.ok).toBe(true);
+    expect(cleanRes.removedCount).toBe(6);
+    expect(cleanRes.backupPath).toBeDefined();
+    expect(cleanRes.message).toContain(
+      '已从 ~/.copilot/hooks/codeisland.json 清理「codeisland」的 6 处配置并移除空配置文件',
+    );
+    expect(await readFile(cleanRes.backupPath!, 'utf8')).toBe(codeislandRaw);
+
+    // 3. 空残余兄弟文件 codeisland.json 已被删除，vigil.json 完好无损
+    expect(existsSync(codeislandJsonPath)).toBe(false);
+    expect(await readFile(vigilJsonPath, 'utf8')).toBe(vigilRaw);
+
+    // 4. 再次巡检返回 []
+    const issuesAfter = inspectThirdPartyHooksSync({
+      sourceId: 'copilot',
+      configPath: vigilJsonPath,
+      displayConfigPath: '~/.copilot/hooks/vigil.json',
+      homeDir,
+      existsFn: () => false,
+    });
+    expect(issuesAfter).toEqual([]);
+  });
+
+  it('preserves Copilot sibling file when other third-party hooks remain after removing target hook', async () => {
+    const homeDir = await makeTempDir();
+    const copilotHooksDir = path.join(homeDir, '.copilot', 'hooks');
+    const backupDir = path.join(homeDir, '.agentpulse', 'backups');
+    await mkdir(copilotHooksDir, { recursive: true });
+
+    const vigilJsonPath = path.join(copilotHooksDir, 'vigil.json');
+    const mixedSiblingPath = path.join(copilotHooksDir, 'custom.json');
+    await writeFile(vigilJsonPath, JSON.stringify({ version: 1, hooks: {} }), 'utf8');
+    await writeFile(
+      mixedSiblingPath,
+      JSON.stringify(
+        {
+          version: 1,
+          hooks: {
+            preToolUse: [
+              {
+                type: 'command',
+                bash: `${homeDir}/.codeisland/codeisland-bridge --source copilot --event preToolUse`,
+              },
+              {
+                type: 'command',
+                bash: '/opt/other-tool/guard.sh --copilot',
+              },
+            ],
+          },
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+
+    const res = await removeThirdPartyHookFromConfig({
+      sourceId: 'copilot',
+      configPath: vigilJsonPath,
+      displayPath: '~/.copilot/hooks/vigil.json',
+      hookName: 'codeisland',
+      backupDir,
+      homeDir,
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.removedCount).toBe(1);
+    expect(existsSync(mixedSiblingPath)).toBe(true);
+    const updated = JSON.parse(await readFile(mixedSiblingPath, 'utf8')) as {
+      hooks: { preToolUse: Array<{ bash: string }> };
+    };
+    expect(updated.hooks.preToolUse).toEqual([
+      {
+        type: 'command',
+        bash: '/opt/other-tool/guard.sh --copilot',
+      },
+    ]);
   });
 });

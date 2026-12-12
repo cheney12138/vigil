@@ -38,6 +38,39 @@ public struct HarnessPlaybookBatchTarget: Sendable, Equatable {
     }
 }
 
+public struct DistillObservabilityNotice: Equatable, Sendable {
+    public let id: UUID
+    public let ok: Bool
+    public let message: String
+    public let showJumpToExperience: Bool
+
+    public init(id: UUID = UUID(), ok: Bool, message: String, showJumpToExperience: Bool = false) {
+        self.id = id
+        self.ok = ok
+        self.message = message
+        self.showJumpToExperience = showJumpToExperience
+    }
+}
+
+public struct ProjectRetrospectiveNotice: Equatable, Identifiable, Sendable {
+    public let id: UUID
+    public let message: String
+    public let isError: Bool
+    public let showJumpToActiveRules: Bool
+
+    public init(
+        id: UUID = UUID(),
+        message: String,
+        isError: Bool = false,
+        showJumpToActiveRules: Bool = false
+    ) {
+        self.id = id
+        self.message = message
+        self.isError = isError
+        self.showJumpToActiveRules = showJumpToActiveRules
+    }
+}
+
 @MainActor
 @Observable
 public final class PulseStore {
@@ -227,9 +260,43 @@ public final class PulseStore {
     public var assetCandidates: [AssetCandidate] = []
     public var selectedAssetScope: String = "all"
     public var inFlightAssetIds: Set<String> = []
+    public private(set) var inFlightAssetActions: [String: AssetDecisionAction] = [:]
+    private var optimisticRemovedAssets: [String: (candidate: AssetCandidate, index: Int)] = [:]
     public private(set) var inFlightAssetReviewIds: Set<String> = []
     public private(set) var assetReviewErrorByCandidateId: [String: String] = [:]
     public private(set) var assetReviewsByCandidateId: [String: AssetAiReview] = [:]
+    /// Distillation v2 可观测状态：未通过原因明细、策略配置、迁移横幅、旧资产审计、预算、实时微条与未读计数。
+    public private(set) var rejectedAssetCandidates: [RejectedAtomRecord] = []
+    public private(set) var distillPolicy: DistillPolicyConfig = .default
+    public private(set) var distillMigrationNotice: UpgradeMigrationNotice? = nil
+    public private(set) var legacyAssetAuditFindings: [LegacyAssetAuditFinding] = []
+    public private(set) var inFlightLegacyAuditIds: Set<String> = []
+    public private(set) var distillIdleBudgetStatus: DistillIdleBudgetStatus? = nil
+    public private(set) var liveDistillPrompts: [LiveDistillPrompt] = []
+    public private(set) var unreadDistillCandidateCount: Int = 0
+    public private(set) var isDistillScanning: Bool = false
+    public private(set) var distillScanIncludedAi: Bool = false
+    public private(set) var hasMoreAiDistillPendingAfterLastRun: Bool = false
+    public private(set) var distilledObservability: DistilledObservabilitySnapshot? = nil
+    public private(set) var inFlightDisableAssetIds: Set<String> = []
+    public private(set) var inFlightSkillEvolutionAssetIds: Set<String> = []
+    public var inFlightPromoteGlobalAssetIds: Set<String> = []
+    public var inFlightDemoteProjectAssetIds: Set<String> = []
+    public private(set) var distillObservabilityNotice: DistillObservabilityNotice?
+    public private(set) var projectRetrospective: ProjectRetrospectiveSnapshot? = nil
+    public var selectedRetrospectiveProjectKey: String? = nil
+    public private(set) var pendingRunRetrospectiveProjectKey: String? = nil
+    public private(set) var isRefreshingRetrospectiveProjects: Bool = false
+    public private(set) var inFlightRetrospectiveItemIds: Set<String> = []
+    public private(set) var retrospectiveNotice: ProjectRetrospectiveNotice? = nil
+    public private(set) var unreadNewlyEnabledAssetIds: Set<String> = []
+    public private(set) var highlightedNewlyEnabledAssetIds: Set<String> = []
+    private var hasPendingDowngradeEvolution: Bool = false
+    public var unreadNewlyEnabledAssetCount: Int { unreadNewlyEnabledAssetIds.count }
+    public var activeDistilledRuleCount: Int { distilledObservability?.summary.totalActive ?? 0 }
+    public var attentionDistilledRuleCount: Int { distilledObservability?.summary.attentionCount ?? 0 }
+    public var isLocalDistillRefreshing: Bool { isDistillScanning && !distillScanIncludedAi }
+    public var isAiDistillRunning: Bool { isDistillScanning && distillScanIncludedAi }
     /// 首次展开 3 步微型气泡引导当前步骤（nil 表示未激活）。
     public var activeOnboardingStep: OnboardingGuideStep? = nil
 
@@ -351,6 +418,9 @@ public final class PulseStore {
     public var lastLlmSaveFeedback: (ok: Bool, message: String)?
     public var lastLlmTestResult: LlmConnectivityTestResult?
     public var testingLlmTargetKey: String?
+    /// Vigil 自身 AI 调用全链路透明审计快照。
+    public var llmUsageAudit: LlmUsageAuditSnapshot?
+    public var isLoadingLlmUsageAudit: Bool = false
 
     /// 审批决策简报审计与会话同类放行规则。
     public private(set) var approvalAudit: ApprovalAuditSnapshot = .empty
@@ -417,6 +487,9 @@ public final class PulseStore {
     @ObservationIgnored private var inFlightHookCleanupTimeoutTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var inFlightPlaybookTimeoutTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var assetReviewTimeoutTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var distillScanTimeoutTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingAuthorizeDistillRequestId: String?
+    @ObservationIgnored private var authorizeDistillFallbackTask: Task<Void, Never>?
     @ObservationIgnored private var checkpointTimeoutTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var worktreeTimeoutTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var worktreeBusyKeyByRequestId: [String: String] = [:]
@@ -428,6 +501,10 @@ public final class PulseStore {
     @ObservationIgnored private var userClearedSteeringUntilByKey: [String: Date] = [:]
     @ObservationIgnored private var managedArtifactsActionTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var managedArtifactsRefreshTimeoutTask: Task<Void, Never>?
+    @ObservationIgnored private var legacyAuditActionTimeoutTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var skillEvolutionTimeoutTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var promoteGlobalTimeoutTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var demoteProjectTimeoutTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var pendingBatchHookInstallSourceIds: Set<String> = []
     @ObservationIgnored private var batchHookInstallTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var daemonProbeTask: Task<Void, Never>?
@@ -437,12 +514,15 @@ public final class PulseStore {
     @ObservationIgnored private var activeLlmTestRequestId: String?
     @ObservationIgnored private var llmSaveTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var llmTestTimeoutTask: Task<Void, Never>?
+    @ObservationIgnored private var llmUsageAuditTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var pendingPlaybookBatchQueue: [HarnessPlaybookBatchTarget] = []
     @ObservationIgnored private var activeBatchPlaybookKey: String?
     @ObservationIgnored private var batchHadError: Bool = false
     @ObservationIgnored private var batchLastErrorMessage: String?
     @ObservationIgnored private var toastGeneration = 0
     @ObservationIgnored private var toastTask: Task<Void, Never>?
+    @ObservationIgnored private var distillObservabilityNoticeTask: Task<Void, Never>?
+    @ObservationIgnored private var retrospectiveNoticeTask: Task<Void, Never>?
     /// 已经冒过泡 / 已经展开展示过的告警指纹，避免同一条报错反复弹。
     @ObservationIgnored private var seenAlertBannerIds: Set<String> = []
     @ObservationIgnored private var alertBannerGeneration = 0
@@ -473,8 +553,11 @@ public final class PulseStore {
     @ObservationIgnored private(set) var allMountedAntigravitySessionIds: Set<String> = []
     @ObservationIgnored private var mountedApprovalAntigravitySessionIds: Set<String> = []
     @ObservationIgnored private(set) var isAntigravityTurboMode: Bool = false
+    @ObservationIgnored internal var frontmostAppOverrideForTesting: (bundleId: String?, appName: String?)?
     @ObservationIgnored nonisolated(unsafe) private var frontmostAppObserver: NSObjectProtocol?
     @ObservationIgnored private var lastSentFocusSignature: String?
+    @ObservationIgnored private var lastSentFocusAt: Date?
+    internal static let focusKeepaliveIntervalSeconds: TimeInterval = 60
     @ObservationIgnored private var lastSentWorkspaceDisplayConfigSignature: String?
     @ObservationIgnored private var lastSentRuntimeGuardrailConfigSignature: String?
     @ObservationIgnored private var lastSentFocusFilterSignature: String?
@@ -732,6 +815,8 @@ public final class PulseStore {
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     self?.pushClientFocusState()
+                    self?.evaluateWaitingUserAutoExpand()
+                    self?.axApprovalBridge?.triggerImmediateScan()
                 }
             }
         }
@@ -767,11 +852,27 @@ public final class PulseStore {
             lastSentFocusFilterSignature = nil
             syncFocusFilterToDaemon()
             refreshLlmConfig()
+            refreshLlmUsageAudit()
             refreshRemoteNotifyConfig()
         } else {
             notchState = nil
             inFlightAssetIds.removeAll()
+            inFlightAssetActions.removeAll()
+            optimisticRemovedAssets.removeAll()
             clearInFlightAssetReviews()
+            clearInFlightLegacyAuditActions()
+            distillScanTimeoutTask?.cancel()
+            distillScanTimeoutTask = nil
+            isDistillScanning = false
+            distillScanIncludedAi = false
+            hasMoreAiDistillPendingAfterLastRun = false
+            distilledObservability = nil
+            inFlightDisableAssetIds.removeAll()
+            clearInFlightSkillEvolutionActions()
+            clearInFlightPromoteGlobalActions()
+            clearInFlightDemoteProjectActions()
+            isRefreshingRetrospectiveProjects = false
+            inFlightRetrospectiveItemIds.removeAll()
             clearInFlightSources()
             clearInFlightLlmRequests()
             clearInFlightNotifyRequests()
@@ -779,6 +880,7 @@ public final class PulseStore {
             resetRedAlertSoundTracking()
             resetPendingSteeringTracking()
             lastSentFocusSignature = nil
+            lastSentFocusAt = nil
             lastSentWorkspaceDisplayConfigSignature = nil
             lastSentRuntimeGuardrailConfigSignature = nil
             lastSentFocusFilterSignature = nil
@@ -802,6 +904,7 @@ public final class PulseStore {
             self.frontmostAppObserver = nil
         }
         lastSentFocusSignature = nil
+            lastSentFocusAt = nil
         lastSentWorkspaceDisplayConfigSignature = nil
         lastSentRuntimeGuardrailConfigSignature = nil
         lastSentFocusFilterSignature = nil
@@ -810,7 +913,10 @@ public final class PulseStore {
         isConnected = false
         notchState = nil
         inFlightAssetIds.removeAll()
+        inFlightAssetActions.removeAll()
+        optimisticRemovedAssets.removeAll()
         clearInFlightAssetReviews()
+        clearInFlightLegacyAuditActions()
         clearInFlightSources()
         clearInFlightLlmRequests()
         clearInFlightNotifyRequests()
@@ -1322,6 +1428,8 @@ public final class PulseStore {
         foregroundDeferralMode = mode
         userDefaults.set(mode.rawValue, forKey: VigilPreferenceKeys.foregroundDeferralMode)
         pushClientFocusState()
+        evaluateWaitingUserAutoExpand()
+        axApprovalBridge?.triggerImmediateScan()
     }
 
     public func setCompletedTabRetentionPreset(_ preset: CompletedTabRetentionPreset) {
@@ -1915,6 +2023,22 @@ public final class PulseStore {
 
     public var pendingAssetCount: Int { assetCandidates.count }
 
+    /// 项目深度复盘各项目的待审建议总数（与「经验资产库 -> 经验沉淀」首屏待审数保持一致）。
+    public var retrospectivePendingItemCount: Int {
+        (projectRetrospective?.projects ?? []).reduce(0) { partial, project in
+            partial + max(0, project.pendingItemCount)
+        }
+    }
+
+    /// 侧边栏「经验资产库」角标计数：优先展示项目深度复盘待审总数；为 0 时兼容历史未读零散候选数。
+    public var assetsPendingBadgeCount: Int {
+        let retroPending = retrospectivePendingItemCount
+        if retroPending > 0 {
+            return retroPending
+        }
+        return unreadDistillCandidateCount
+    }
+
     public var filteredAssetCandidates: [AssetCandidate] {
         filterAssetCandidates(assetCandidates, scope: selectedAssetScope)
     }
@@ -2110,6 +2234,10 @@ public final class PulseStore {
         inFlightAssetReviewIds.removeAll()
     }
 
+    public func inFlightAssetAction(for candidateId: String) -> AssetDecisionAction? {
+        inFlightAssetActions[candidateId]
+    }
+
     public func submitAssetDecision(
         candidateId: String,
         action: AssetDecisionAction,
@@ -2134,6 +2262,28 @@ public final class PulseStore {
         }
         AppTraceRecorder.shared.record("user_action", data: traceData)
         inFlightAssetIds.insert(candidateId)
+        inFlightAssetActions[candidateId] = action
+        if let idx = assetCandidates.firstIndex(where: { $0.id == candidateId }) {
+            let removed = assetCandidates.remove(at: idx)
+            optimisticRemovedAssets[candidateId] = (candidate: removed, index: idx)
+            if unreadDistillCandidateCount > 0 {
+                unreadDistillCandidateCount = max(0, unreadDistillCandidateCount - 1)
+            }
+            if selectedAssetScope != "all", filteredAssetCandidates.isEmpty {
+                selectedAssetScope = "all"
+            }
+            switch action {
+            case .dismiss:
+                showToast("已忽略")
+            case .archiveCovered:
+                showToast("已归档")
+            case .promote:
+                markDistilledAssetNewlyEnabled(candidateId)
+                showToast("已在后台启用规则…")
+            }
+        } else if action == .promote {
+            markDistilledAssetNewlyEnabled(candidateId)
+        }
         client.send(
             .assetDecision(
                 AssetDecisionRequest(
@@ -2149,13 +2299,103 @@ public final class PulseStore {
 
     public func applyAssetCandidatesUpdate(
         _ candidates: [AssetCandidate],
-        lastDecision: AssetDecisionResult? = nil
+        lastDecision: AssetDecisionResult? = nil,
+        rejectedCandidates: [RejectedAtomRecord]? = nil,
+        distillPolicy: DistillPolicyConfig? = nil,
+        migrationNotice: UpgradeMigrationNotice? = nil,
+        legacyAuditFindings: [LegacyAssetAuditFinding]? = nil,
+        idleBudgetStatus: DistillIdleBudgetStatus? = nil,
+        liveDistillPrompts: [LiveDistillPrompt]? = nil,
+        unreadCandidateCount: Int? = nil,
+        distilledObservability: DistilledObservabilitySnapshot? = nil
     ) {
-        if assetCandidates != candidates {
-            assetCandidates = candidates
+        if !distillScanIncludedAi {
+            distillScanTimeoutTask?.cancel()
+            distillScanTimeoutTask = nil
+            isDistillScanning = false
+            distillScanIncludedAi = false
         }
-        let validIds = Set(candidates.map(\.id))
-        for candidate in candidates {
+
+        var resolvedCandidates = candidates
+        if let decision = lastDecision {
+            let saved = optimisticRemovedAssets.removeValue(forKey: decision.candidateId)
+            if !decision.ok {
+                if decision.action == .promote {
+                    removeNewlyEnabledDistilledAsset(decision.candidateId)
+                }
+                if let saved, !resolvedCandidates.contains(where: { $0.id == saved.candidate.id }) {
+                    let insertIdx = min(saved.index, resolvedCandidates.count)
+                    resolvedCandidates.insert(saved.candidate, at: insertIdx)
+                }
+            }
+        }
+        if !optimisticRemovedAssets.isEmpty {
+            let stillPendingIds = Set(optimisticRemovedAssets.keys)
+            resolvedCandidates.removeAll { stillPendingIds.contains($0.id) }
+        }
+
+        if assetCandidates != resolvedCandidates {
+            assetCandidates = resolvedCandidates
+        }
+        if let rejectedCandidates, rejectedAssetCandidates != rejectedCandidates {
+            rejectedAssetCandidates = rejectedCandidates
+        }
+        if let distillPolicy, self.distillPolicy != distillPolicy {
+            self.distillPolicy = distillPolicy
+        }
+        if let migrationNotice {
+            if distillMigrationNotice != migrationNotice {
+                distillMigrationNotice = migrationNotice
+            }
+        } else if distillPolicy != nil {
+            if distillMigrationNotice != nil {
+                distillMigrationNotice = nil
+            }
+        }
+        if let legacyAuditFindings {
+            if legacyAssetAuditFindings != legacyAuditFindings {
+                legacyAssetAuditFindings = legacyAuditFindings
+            }
+            let validFindingIds = Set(legacyAuditFindings.map(\.id))
+            for staleId in inFlightLegacyAuditIds where !validFindingIds.contains(staleId) {
+                inFlightLegacyAuditIds.remove(staleId)
+                legacyAuditActionTimeoutTasks.removeValue(forKey: staleId)?.cancel()
+            }
+        }
+        if let idleBudgetStatus, distillIdleBudgetStatus != idleBudgetStatus {
+            distillIdleBudgetStatus = idleBudgetStatus
+        }
+        if (distillIdleBudgetStatus?.pendingSemanticCount ?? 0) == 0 {
+            hasMoreAiDistillPendingAfterLastRun = false
+        }
+        if let distilledObservability {
+            if self.distilledObservability != distilledObservability {
+                if hasPendingDowngradeEvolution, let previousObs = self.distilledObservability {
+                    let prevIds = Set(previousObs.activeRules.map(\.assetId))
+                    let addedIds = distilledObservability.activeRules
+                        .map(\.assetId)
+                        .filter { !prevIds.contains($0) }
+                    for addedId in addedIds {
+                        highlightedNewlyEnabledAssetIds.insert(addedId)
+                    }
+                    if !addedIds.isEmpty {
+                        hasPendingDowngradeEvolution = false
+                    }
+                }
+                self.distilledObservability = distilledObservability
+            }
+            reconcileInFlightPromoteGlobalActions(with: distilledObservability)
+            reconcileInFlightDemoteProjectActions(with: distilledObservability)
+        }
+        if let liveDistillPrompts, self.liveDistillPrompts != liveDistillPrompts {
+            self.liveDistillPrompts = liveDistillPrompts
+        }
+        let nextUnreadCount = max(0, (unreadCandidateCount ?? resolvedCandidates.count) - optimisticRemovedAssets.count)
+        if unreadDistillCandidateCount != nextUnreadCount {
+            unreadDistillCandidateCount = nextUnreadCount
+        }
+        let validIds = Set(resolvedCandidates.map(\.id))
+        for candidate in resolvedCandidates {
             guard let candidateReview = candidate.aiReview else { continue }
             if let existing = assetReviewsByCandidateId[candidate.id] {
                 if candidateReview.reviewedAt > existing.reviewedAt {
@@ -2175,19 +2415,547 @@ public final class PulseStore {
             inFlightAssetReviewIds.remove(reviewId)
             assetReviewTimeoutTasks.removeValue(forKey: reviewId)?.cancel()
         }
-        var nextInFlight = inFlightAssetIds.intersection(validIds)
+        var nextInFlight = inFlightAssetIds.intersection(validIds.union(Set(optimisticRemovedAssets.keys)))
         if let decidedId = lastDecision?.candidateId {
             nextInFlight.remove(decidedId)
         }
         if inFlightAssetIds != nextInFlight {
             inFlightAssetIds = nextInFlight
         }
+        for staleId in Array(inFlightAssetActions.keys) where !nextInFlight.contains(staleId) {
+            inFlightAssetActions.removeValue(forKey: staleId)
+        }
         if selectedAssetScope != "all", filteredAssetCandidates.isEmpty {
             selectedAssetScope = "all"
         }
         if let decision = lastDecision, !decision.message.isEmpty {
-            showToast(decision.message)
+            let suppressRedundantToast = decision.ok && (decision.action == .dismiss || decision.action == .archiveCovered)
+            if !suppressRedundantToast {
+                showToast(decision.message)
+            }
         }
+    }
+
+    // MARK: - Distillation v2 Queries & Actions
+
+    /// 按项目名/作用域匹配当前工作区关联的最新一条高置信实时沉淀提示（先精确匹配 projectKey/projectName，全局提示可回落匹配）。
+    public func liveDistillPrompt(forWorkspace workspace: WorkspaceSummary) -> LiveDistillPrompt? {
+        guard distillPolicy.liveStripEnabled else { return nil }
+        guard !liveDistillPrompts.isEmpty else { return nil }
+
+        let normalizedWorkspaceCwd = Self.normalizedPathForMatching(workspace.cwd)
+        let normalizedWorkspaceId = workspace.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedWorkspaceProject = workspace.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let sortedPrompts = liveDistillPrompts.sorted { lhs, rhs in
+            if lhs.createdAt == rhs.createdAt {
+                return lhs.promptId < rhs.promptId
+            }
+            return lhs.createdAt > rhs.createdAt
+        }
+
+        // 1) 先精确匹配 projectKey（cwd 或 workspace.id）
+        if let byProjectKey = sortedPrompts.first(where: { prompt in
+            guard !Self.isGlobalPrompt(prompt) else { return false }
+            guard let rawKey = prompt.draftProjectKey ?? prompt.draft?.projectKey else { return false }
+            let normalizedKey = Self.normalizedPathForMatching(rawKey)
+            guard !normalizedKey.isEmpty else { return false }
+            return (!normalizedWorkspaceCwd.isEmpty && normalizedKey == normalizedWorkspaceCwd)
+                || (!normalizedWorkspaceId.isEmpty && normalizedKey == normalizedWorkspaceId)
+        }) {
+            return byProjectKey
+        }
+
+        // 2) 再按非全局项目名精确匹配
+        if !normalizedWorkspaceProject.isEmpty,
+           let byProjectName = sortedPrompts.first(where: { prompt in
+               guard !Self.isGlobalPrompt(prompt) else { return false }
+               let promptProject = prompt.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+               let draftProject = prompt.draft?.projectName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+               return promptProject == normalizedWorkspaceProject || draftProject == normalizedWorkspaceProject
+           }) {
+            return byProjectName
+        }
+
+        // 3) 最后回落到全局高置信提示
+        return sortedPrompts.first(where: { Self.isGlobalPrompt($0) })
+    }
+
+    /// 按 assetId 或 title 匹配托管资产对应的只读复检告警（优先返回 warn 级别）。
+    public func legacyAuditFinding(forArtifact artifact: ManagedArtifactItem) -> LegacyAssetAuditFinding? {
+        let artifactId = artifact.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !artifactId.isEmpty {
+            let byId = legacyAssetAuditFindings.filter {
+                $0.assetId.trimmingCharacters(in: .whitespacesAndNewlines) == artifactId
+            }
+            if let match = byId.first(where: { $0.severity == "warn" }) ?? byId.first {
+                return match
+            }
+        }
+        let normalizedTitle = artifact.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedTitle.isEmpty else { return nil }
+        let byTitle = legacyAssetAuditFindings.filter {
+            $0.title.trimmingCharacters(in: .whitespacesAndNewlines) == normalizedTitle
+        }
+        return byTitle.first(where: { $0.severity == "warn" }) ?? byTitle.first
+    }
+
+    public func updateDistillPolicy(_ patch: DistillPolicyPatch) {
+        let nextPolicy = distillPolicy.applying(patch)
+        if nextPolicy != distillPolicy {
+            distillPolicy = nextPolicy
+        }
+        if let nextBudgetLimit = patch.idleSemanticBudgetPerDay,
+           let currentBudget = distillIdleBudgetStatus {
+            distillIdleBudgetStatus = DistillIdleBudgetStatus(
+                usedToday: currentBudget.usedToday,
+                dailyLimit: max(0, nextBudgetLimit),
+                dateKey: currentBudget.dateKey,
+                hasLlmConfigured: currentBudget.hasLlmConfigured,
+                pendingSemanticCount: currentBudget.pendingSemanticCount,
+                lastRunModel: currentBudget.lastRunModel,
+                manualDefaultMigratedNotice: currentBudget.manualDefaultMigratedNotice
+            )
+        }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "update_distill_policy"]
+        )
+        client.send(.distillPolicyUpdate(patch: patch))
+    }
+
+    public func markDistillCandidatesSeen() {
+        guard unreadDistillCandidateCount > 0 || !assetCandidates.isEmpty else { return }
+        unreadDistillCandidateCount = 0
+        let candidateIds = assetCandidates.map(\.id)
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "distill_mark_seen",
+                "count": "\(candidateIds.count)",
+            ]
+        )
+        client.send(.distillMarkSeen(candidateIds: candidateIds))
+    }
+
+    public func keepLegacyAuditFinding(_ finding: LegacyAssetAuditFinding) {
+        legacyAssetAuditFindings.removeAll {
+            $0.assetId == finding.assetId && $0.code == finding.code
+        }
+        inFlightLegacyAuditIds.remove(finding.id)
+        legacyAuditActionTimeoutTasks.removeValue(forKey: finding.id)?.cancel()
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "keep_legacy_audit_finding",
+                "assetId": finding.assetId,
+                "code": finding.code,
+            ]
+        )
+        client.send(
+            .legacyAuditAction(
+                assetId: finding.assetId,
+                code: finding.code,
+                action: "keep",
+                narrowPattern: nil
+            )
+        )
+    }
+
+    public func narrowLegacyAuditFinding(_ finding: LegacyAssetAuditFinding, narrowPattern: String) {
+        let trimmedPattern = narrowPattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPattern.isEmpty else { return }
+        let findingId = finding.id
+        guard !inFlightLegacyAuditIds.contains(findingId) else { return }
+        inFlightLegacyAuditIds.insert(findingId)
+        managedArtifactsFeedbackMessage = nil
+        managedArtifactsFeedbackIsError = false
+        legacyAuditActionTimeoutTasks[findingId]?.cancel()
+        legacyAuditActionTimeoutTasks[findingId] = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            guard !Task.isCancelled, let self, self.inFlightLegacyAuditIds.contains(findingId) else {
+                return
+            }
+            self.inFlightLegacyAuditIds.remove(findingId)
+            self.legacyAuditActionTimeoutTasks.removeValue(forKey: findingId)
+            let message = "存量规则收窄响应超时，请稍后重试"
+            self.managedArtifactsFeedbackMessage = message
+            self.managedArtifactsFeedbackIsError = true
+            self.showToast(message)
+        }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "narrow_legacy_audit_finding",
+                "assetId": finding.assetId,
+                "code": finding.code,
+            ]
+        )
+        client.send(
+            .legacyAuditAction(
+                assetId: finding.assetId,
+                code: finding.code,
+                action: "narrow",
+                narrowPattern: narrowPattern
+            )
+        )
+    }
+
+    private func clearInFlightLegacyAuditActions() {
+        for task in legacyAuditActionTimeoutTasks.values {
+            task.cancel()
+        }
+        legacyAuditActionTimeoutTasks.removeAll()
+        inFlightLegacyAuditIds.removeAll()
+    }
+
+    public func triggerDistillScanNow(includeSemanticJudge: Bool = false) {
+        distillScanIncludedAi = includeSemanticJudge
+        isDistillScanning = true
+        distillScanTimeoutTask?.cancel()
+        let timeoutNanoseconds: UInt64 = includeSemanticJudge ? 75_000_000_000 : 45_000_000_000
+        distillScanTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+            guard !Task.isCancelled, let self else { return }
+            self.isDistillScanning = false
+            self.distillScanIncludedAi = false
+            self.distillScanTimeoutTask = nil
+        }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "trigger_distill_scan_now",
+                "includeSemanticJudge": includeSemanticJudge ? "true" : "false",
+            ]
+        )
+        client.send(.distillScanNow(includeSemanticJudge: includeSemanticJudge))
+    }
+
+    public func isNewlyEnabledDistilledAssetHighlighted(_ assetId: String) -> Bool {
+        highlightedNewlyEnabledAssetIds.contains(assetId)
+    }
+
+    public func markDistilledAssetNewlyEnabled(_ assetId: String, includeTabBadge: Bool = true) {
+        let trimmed = assetId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        highlightedNewlyEnabledAssetIds.insert(trimmed)
+        if includeTabBadge {
+            unreadNewlyEnabledAssetIds.insert(trimmed)
+        }
+    }
+
+    public func markNewlyEnabledDistilledTabViewed() {
+        guard !unreadNewlyEnabledAssetIds.isEmpty else { return }
+        unreadNewlyEnabledAssetIds.removeAll()
+    }
+
+    public func clearHighlightedNewlyEnabledAsset(_ assetId: String) {
+        highlightedNewlyEnabledAssetIds.remove(assetId)
+    }
+
+    public func clearAllHighlightedNewlyEnabledAssets() {
+        guard !highlightedNewlyEnabledAssetIds.isEmpty else { return }
+        highlightedNewlyEnabledAssetIds.removeAll()
+    }
+
+    private func removeNewlyEnabledDistilledAsset(_ assetId: String) {
+        unreadNewlyEnabledAssetIds.remove(assetId)
+        highlightedNewlyEnabledAssetIds.remove(assetId)
+    }
+
+    public func disableDistilledAsset(assetId: String) {
+        let trimmed = assetId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        guard !inFlightDisableAssetIds.contains(trimmed) else { return }
+        removeNewlyEnabledDistilledAsset(trimmed)
+        inFlightDisableAssetIds.insert(trimmed)
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "distill_disable_asset",
+                "assetId": trimmed,
+            ]
+        )
+        client.send(.distillDisableAsset(assetId: trimmed))
+    }
+
+    public func evolveDistilledSkill(assetId: String, action: DistillSkillEvolutionAction) {
+        let trimmed = assetId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        guard !inFlightSkillEvolutionAssetIds.contains(trimmed) else { return }
+        inFlightSkillEvolutionAssetIds.insert(trimmed)
+        if action == .downgradeL1Rule {
+            hasPendingDowngradeEvolution = true
+        }
+        skillEvolutionTimeoutTasks[trimmed]?.cancel()
+        skillEvolutionTimeoutTasks[trimmed] = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            guard !Task.isCancelled, let self, self.inFlightSkillEvolutionAssetIds.contains(trimmed) else {
+                return
+            }
+            self.inFlightSkillEvolutionAssetIds.remove(trimmed)
+            self.skillEvolutionTimeoutTasks.removeValue(forKey: trimmed)
+            self.showToast("技能状态更新响应超时，请稍后重试")
+        }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "distill_evolve_skill",
+                "assetId": trimmed,
+                "evolutionAction": action.rawValue,
+            ]
+        )
+        client.send(.distillEvolveSkill(assetId: trimmed, action: action))
+    }
+
+    private func clearInFlightSkillEvolutionActions() {
+        for task in skillEvolutionTimeoutTasks.values {
+            task.cancel()
+        }
+        skillEvolutionTimeoutTasks.removeAll()
+        inFlightSkillEvolutionAssetIds.removeAll()
+    }
+
+    public func promoteDistilledAssetToGlobal(assetId: String) {
+        let trimmed = assetId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        guard !inFlightPromoteGlobalAssetIds.contains(trimmed) else { return }
+        inFlightPromoteGlobalAssetIds.insert(trimmed)
+        promoteGlobalTimeoutTasks[trimmed]?.cancel()
+        promoteGlobalTimeoutTasks[trimmed] = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            guard !Task.isCancelled, let self, self.inFlightPromoteGlobalAssetIds.contains(trimmed) else {
+                return
+            }
+            self.inFlightPromoteGlobalAssetIds.remove(trimmed)
+            self.promoteGlobalTimeoutTasks.removeValue(forKey: trimmed)
+            self.showToast("升级为全局规则响应超时，请稍后重试")
+        }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "distill_promote_asset_global",
+                "assetId": trimmed,
+            ]
+        )
+        client.send(.distillPromoteAssetGlobal(assetId: trimmed))
+    }
+
+    private func clearInFlightPromoteGlobalActions() {
+        for task in promoteGlobalTimeoutTasks.values {
+            task.cancel()
+        }
+        promoteGlobalTimeoutTasks.removeAll()
+        inFlightPromoteGlobalAssetIds.removeAll()
+    }
+
+    private func reconcileInFlightPromoteGlobalActions(with snapshot: DistilledObservabilitySnapshot) {
+        guard !inFlightPromoteGlobalAssetIds.isEmpty else { return }
+        let rulesById = Dictionary(
+            snapshot.activeRules.map { ($0.assetId, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        for assetId in Array(inFlightPromoteGlobalAssetIds) {
+            if let rule = rulesById[assetId], rule.scope != "global" {
+                continue
+            }
+            inFlightPromoteGlobalAssetIds.remove(assetId)
+            promoteGlobalTimeoutTasks.removeValue(forKey: assetId)?.cancel()
+        }
+    }
+
+    public func demoteActiveAssetToProject(assetId: String) {
+        let trimmed = assetId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        guard !inFlightDemoteProjectAssetIds.contains(trimmed) else { return }
+        inFlightDemoteProjectAssetIds.insert(trimmed)
+        demoteProjectTimeoutTasks[trimmed]?.cancel()
+        demoteProjectTimeoutTasks[trimmed] = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            guard !Task.isCancelled, let self, self.inFlightDemoteProjectAssetIds.contains(trimmed) else {
+                return
+            }
+            self.inFlightDemoteProjectAssetIds.remove(trimmed)
+            self.demoteProjectTimeoutTasks.removeValue(forKey: trimmed)
+            self.showToast("退回原项目响应超时，请稍后重试")
+        }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "distill_demote_asset_project",
+                "assetId": trimmed,
+            ]
+        )
+        client.send(.distillDemoteAssetProject(assetId: trimmed))
+    }
+
+    private func clearInFlightDemoteProjectActions() {
+        for task in demoteProjectTimeoutTasks.values {
+            task.cancel()
+        }
+        demoteProjectTimeoutTasks.removeAll()
+        inFlightDemoteProjectAssetIds.removeAll()
+    }
+
+    private func reconcileInFlightDemoteProjectActions(with snapshot: DistilledObservabilitySnapshot) {
+        guard !inFlightDemoteProjectAssetIds.isEmpty else { return }
+        let rulesById = Dictionary(
+            snapshot.activeRules.map { ($0.assetId, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        for assetId in Array(inFlightDemoteProjectAssetIds) {
+            if let rule = rulesById[assetId], rule.scope == "global" {
+                continue
+            }
+            inFlightDemoteProjectAssetIds.remove(assetId)
+            demoteProjectTimeoutTasks.removeValue(forKey: assetId)?.cancel()
+        }
+    }
+
+    public func authorizeLlmAndRunDistill() {
+        authorizeDistillFallbackTask?.cancel()
+        authorizeDistillFallbackTask = nil
+        pendingAuthorizeDistillRequestId = nil
+
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "authorize_llm_and_run_distill"]
+        )
+        saveLlmConfig(["enabled": true])
+        guard let targetRequestId = activeLlmSaveRequestId else { return }
+        pendingAuthorizeDistillRequestId = targetRequestId
+        showToast("已启用模型，正在提炼历史线索…")
+
+        authorizeDistillFallbackTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled, let self,
+                  self.pendingAuthorizeDistillRequestId == targetRequestId else {
+                return
+            }
+            self.pendingAuthorizeDistillRequestId = nil
+            self.authorizeDistillFallbackTask = nil
+            self.triggerDistillScanNow(includeSemanticJudge: true)
+        }
+    }
+
+    func requestOpenSettings(tab: SettingsTab, dataSourcesSubtab: DataSourcesSubtab? = nil) {
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "request_open_settings",
+                "tab": tab.rawValue,
+                "subtab": dataSourcesSubtab?.rawValue ?? "",
+            ]
+        )
+        if let dataSourcesSubtab {
+            SettingsNavigationModel.requestPendingDataSourcesSubtab(dataSourcesSubtab)
+        }
+        SettingsWindowController.open(tab: tab, store: self)
+    }
+
+    func requestOpenPolicyRuleDraft(_ draft: PolicyRulePrefillDraft) {
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "request_open_policy_rule_draft",
+                "ruleIdHint": draft.ruleIdHint ?? "",
+            ]
+        )
+        SettingsNavigationModel.requestPendingPolicyRuleDraft(draft)
+        SettingsWindowController.open(tab: .rulesAndAudit, store: self)
+    }
+
+    func requestOpenAiUsageAudit() {
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "request_open_ai_usage_audit"]
+        )
+        SettingsNavigationModel.requestPendingDataSourcesSubtab(.models)
+        SettingsNavigationModel.requestPendingScrollTarget(SettingsNavigationModel.aiUsageAuditAnchorId)
+        SettingsNavigationModel.requestPendingAiUsageAuditHighlight()
+        SettingsWindowController.open(tab: .dataSources, store: self)
+    }
+
+    public func rescueRejectedCandidate(fingerprint: String) {
+        let trimmed = fingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        rejectedAssetCandidates.removeAll { $0.fingerprint == trimmed }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "rescue_rejected_candidate",
+                "fingerprint": trimmed,
+            ]
+        )
+        client.send(.distillRescueRejected(fingerprint: trimmed))
+    }
+
+    public func dismissDistillMigrationNotice() {
+        distillMigrationNotice = nil
+        if let currentBudget = distillIdleBudgetStatus, currentBudget.manualDefaultMigratedNotice == true {
+            distillIdleBudgetStatus = DistillIdleBudgetStatus(
+                usedToday: currentBudget.usedToday,
+                dailyLimit: currentBudget.dailyLimit,
+                dateKey: currentBudget.dateKey,
+                hasLlmConfigured: currentBudget.hasLlmConfigured,
+                pendingSemanticCount: currentBudget.pendingSemanticCount,
+                lastRunModel: currentBudget.lastRunModel,
+                manualDefaultMigratedNotice: false
+            )
+        }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "dismiss_distill_migration_notice"]
+        )
+        client.send(.dismissMigrationNotice)
+    }
+
+    public func respondToLiveDistillPrompt(
+        promptId: String,
+        action: String,
+        dismissReason: AssetDismissReason? = nil
+    ) {
+        let trimmedId = promptId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedId.isEmpty else { return }
+        let matchedPrompt = liveDistillPrompts.first(where: { $0.promptId == trimmedId })
+        liveDistillPrompts.removeAll { $0.promptId == trimmedId }
+        if action == "promote" {
+            let resolvedAssetId = matchedPrompt?.atomId
+                ?? (trimmedId.hasPrefix("live:") ? String(trimmedId.dropFirst("live:".count)) : trimmedId)
+            markDistilledAssetNewlyEnabled(resolvedAssetId)
+        }
+        var traceData: [String: String] = [
+            "action": "live_distill_action",
+            "promptId": trimmedId,
+            "decision": action,
+        ]
+        if let dismissReason {
+            traceData["dismissReason"] = dismissReason.rawValue
+        }
+        AppTraceRecorder.shared.record("user_action", data: traceData)
+        client.send(.liveDistillAction(promptId: trimmedId, action: action, dismissReason: dismissReason))
+    }
+
+    private static func isGlobalPrompt(_ prompt: LiveDistillPrompt) -> Bool {
+        let scope = (prompt.draftScope ?? prompt.draft?.scope ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if scope == "global" {
+            return true
+        }
+        if scope == "project" {
+            return false
+        }
+        let name = prompt.projectName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return name == "global" || name.isEmpty
+    }
+
+    private static func normalizedPathForMatching(_ path: String) -> String {
+        var normalized = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        while normalized.count > 1 && normalized.hasSuffix("/") {
+            normalized.removeLast()
+        }
+        return normalized
     }
 
     // MARK: - 四源监听开关与 Hook 挂载控制
@@ -2512,6 +3280,18 @@ public final class PulseStore {
                     activeBatchPlaybookKey = nil
                     dispatchNextBatchPlaybook()
                 }
+            case .promoteHarnessPackTop:
+                let prefix = "\(lastResult.sourceId):"
+                let matchedKeys = inFlightPlaybookKeys.filter { $0.hasPrefix(prefix) && $0.hasSuffix(":promote") }
+                for key in matchedKeys {
+                    inFlightPlaybookKeys.remove(key)
+                    inFlightPlaybookTimeoutTasks.removeValue(forKey: key)?.cancel()
+                }
+                if !lastResult.ok {
+                    harnessWorkshopFeedbackMessage = lastResult.message ?? "置顶规则失败"
+                } else if let message = lastResult.message, !message.isEmpty {
+                    harnessWorkshopFeedbackMessage = message
+                }
             case .removeThirdPartyHook:
                 let prefix = "\(lastResult.sourceId)::"
                 for key in inFlightHookCleanupKeys where key.hasPrefix(prefix) {
@@ -2662,6 +3442,40 @@ public final class PulseStore {
         )
     }
 
+    public func promoteHarnessPackToTop(sourceId: String, playbookId: String? = nil) {
+        let key = "\(sourceId):\(playbookId ?? "pack"):promote"
+        guard !inFlightPlaybookKeys.contains(key) else { return }
+
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "promote_harness_pack_top",
+                "sourceId": sourceId,
+                "playbookId": playbookId ?? "",
+            ]
+        )
+
+        harnessWorkshopFeedbackMessage = nil
+        inFlightPlaybookKeys.insert(key)
+        inFlightPlaybookTimeoutTasks[key]?.cancel()
+        inFlightPlaybookTimeoutTasks[key] = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.inFlightPlaybookKeys.remove(key)
+            self.inFlightPlaybookTimeoutTasks.removeValue(forKey: key)
+        }
+
+        client.send(
+            .sourceControl(
+                SourceControlAction(
+                    sourceId: sourceId,
+                    op: .promoteHarnessPackTop,
+                    playbookId: playbookId
+                )
+            )
+        )
+    }
+
     public func applyHarnessWorkshopUpdate(_ workshop: HarnessWorkshopSnapshot) {
         let hadPendingPlaybook = !inFlightPlaybookKeys.isEmpty
         let completedActiveBatch = activeBatchPlaybookKey != nil
@@ -2722,6 +3536,22 @@ public final class PulseStore {
             data: ["action": "refresh_llm_config"]
         )
         client.send(.llmConfigRefresh)
+    }
+
+    public func refreshLlmUsageAudit(limit: Int = 80) {
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "refresh_llm_usage_audit", "limit": "\(limit)"]
+        )
+        isLoadingLlmUsageAudit = true
+        llmUsageAuditTimeoutTask?.cancel()
+        llmUsageAuditTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.isLoadingLlmUsageAudit = false
+            self.llmUsageAuditTimeoutTask = nil
+        }
+        client.send(.llmUsageAuditGet(limit: limit))
     }
 
     public func saveLlmConfig(_ payload: [String: Any]) {
@@ -2794,10 +3624,16 @@ public final class PulseStore {
         llmSaveTimeoutTask = nil
         llmTestTimeoutTask?.cancel()
         llmTestTimeoutTask = nil
+        llmUsageAuditTimeoutTask?.cancel()
+        llmUsageAuditTimeoutTask = nil
+        authorizeDistillFallbackTask?.cancel()
+        authorizeDistillFallbackTask = nil
+        pendingAuthorizeDistillRequestId = nil
         activeLlmSaveRequestId = nil
         activeLlmTestRequestId = nil
         isLlmConfigSaving = false
         isLlmConfigTesting = false
+        isLoadingLlmUsageAudit = false
     }
 
     // MARK: - 托管与卸载（Managed Artifacts）
@@ -2886,6 +3722,7 @@ public final class PulseStore {
         inFlightManagedArtifactAction = nil
         managedArtifactsActionTimeoutTask?.cancel()
         managedArtifactsActionTimeoutTask = nil
+        clearInFlightLegacyAuditActions()
 
         if let message, !message.isEmpty {
             managedArtifactsFeedbackMessage = message
@@ -3100,7 +3937,7 @@ public final class PulseStore {
         }
     }
 
-    internal func pushPresenceHeartbeat() {
+    internal func pushPresenceHeartbeat(now: Date = Date()) {
         let sceneState = sceneMonitor.state
         let idleSeconds = max(0, idleSecondsProvider())
         let presenceState = SceneMuteMonitor.computePresenceState(
@@ -3110,10 +3947,10 @@ public final class PulseStore {
             idleSeconds: idleSeconds,
             awayThresholdSec: Double(remoteNotifyConfig.awayIdleThresholdSec)
         )
-        pushClientFocusState(force: presenceState != "active")
+        pushClientFocusState(force: presenceState != "active", now: now)
     }
 
-    public func pushClientFocusState(force: Bool = false) {
+    public func pushClientFocusState(force: Bool = false, now: Date = Date()) {
         let sceneState = sceneMonitor.state
         let idleSeconds = max(0, idleSecondsProvider())
         let presenceState = SceneMuteMonitor.computePresenceState(
@@ -3135,17 +3972,23 @@ public final class PulseStore {
         let sortedMounted = allMountedAntigravitySessionIds.sorted()
         let modeRaw = foregroundDeferralMode.rawValue
         let signature = "\(bundleId ?? "")|\(appName ?? "")|\(pid.map(String.init) ?? "")|\(sortedMounted.joined(separator: ","))|\(modeRaw)|\(sceneState.screenLocked)|\(sceneState.displaysAsleep)|\(sceneState.screensaverRunning)|\(presenceState)"
-        if !force, lastSentFocusSignature == signature {
+        // 即使签名不变、用户持续活跃在同窗口内，每 >= 60s 仍须发一次保活心跳，
+        // 防止 daemon 超过 CLIENT_FOCUS_MAX_AGE_MS（10 分钟）后将 clientFocusState 当作过期清空。
+        let keepaliveDue = lastSentFocusAt.map {
+            now.timeIntervalSince($0) >= Self.focusKeepaliveIntervalSeconds
+        } ?? true
+        if !force, !keepaliveDue, lastSentFocusSignature == signature {
             return
         }
         lastSentFocusSignature = signature
+        lastSentFocusAt = now
         let state = ClientFocusState(
             frontmostBundleId: bundleId,
             frontmostAppName: appName,
             frontmostPid: pid,
             mountedAntigravitySessionIds: sortedMounted,
             deferralMode: modeRaw,
-            updatedAt: Date().timeIntervalSince1970 * 1000,
+            updatedAt: now.timeIntervalSince1970 * 1000,
             isScreenLocked: sceneState.screenLocked,
             isDisplaysAsleep: sceneState.displaysAsleep,
             isScreensaverRunning: sceneState.screensaverRunning,
@@ -3455,7 +4298,8 @@ public final class PulseStore {
         cwd: String,
         waveId: String,
         checkpointId: String?,
-        filePaths: [String]?
+        filePaths: [String]?,
+        reason: String? = nil
     ) {
         let trimmedWaveId = waveId.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3481,7 +4325,8 @@ public final class PulseStore {
                 cwd: trimmedCwd,
                 waveId: trimmedWaveId,
                 checkpointId: checkpointId,
-                filePaths: filePaths
+                filePaths: filePaths,
+                reason: reason
             )
         )
     }
@@ -4204,6 +5049,7 @@ public final class PulseStore {
         isConnected = running
         if !running {
             lastSentFocusSignature = nil
+            lastSentFocusAt = nil
             lastSentWorkspaceDisplayConfigSignature = nil
         }
         axApprovalBridge?.skipLiveAXTreeScanForTesting = true
@@ -4682,7 +5528,7 @@ public final class PulseStore {
 
     public func handle(_ message: IpcServerMessage) {
         switch message {
-        case let .snapshot(incoming, incomingWorkspaces, usage, incomingInteractions, incomingNotch, incomingAgentSources, incomingHarnessWorkshop, incomingManagedArtifacts, incomingApprovalAudit, _):
+        case let .snapshot(incoming, incomingWorkspaces, usage, incomingInteractions, incomingNotch, incomingAgentSources, incomingHarnessWorkshop, incomingManagedArtifacts, incomingApprovalAudit, incomingDistilledObservability, incomingProjectRetrospective, _):
             if !hasSyncedFocusFilterOnSnapshot {
                 syncFocusFilterToDaemon(force: false)
             }
@@ -4695,7 +5541,9 @@ public final class PulseStore {
                 agentSources: incomingAgentSources,
                 harnessWorkshop: incomingHarnessWorkshop,
                 managedArtifacts: incomingManagedArtifacts,
-                approvalAudit: incomingApprovalAudit
+                approvalAudit: incomingApprovalAudit,
+                distilledObservability: incomingDistilledObservability,
+                projectRetrospective: incomingProjectRetrospective
             )
 
         case let .sessionUpdate(session, incomingWorkspaces, usage, incomingNotch, _):
@@ -4751,8 +5599,31 @@ public final class PulseStore {
         case let .interactionResolved(requestId, _, _):
             removeInteraction(requestId)
 
-        case let .assetCandidatesUpdate(candidates, lastDecision, _):
-            applyAssetCandidatesUpdate(candidates, lastDecision: lastDecision)
+        case let .assetCandidatesUpdate(
+            candidates,
+            lastDecision,
+            rejectedCandidates,
+            distillPolicy,
+            migrationNotice,
+            legacyAuditFindings,
+            idleBudgetStatus,
+            liveDistillPrompts,
+            unreadCandidateCount,
+            distilledObservability,
+            _
+        ):
+            applyAssetCandidatesUpdate(
+                candidates,
+                lastDecision: lastDecision,
+                rejectedCandidates: rejectedCandidates,
+                distillPolicy: distillPolicy,
+                migrationNotice: migrationNotice,
+                legacyAuditFindings: legacyAuditFindings,
+                idleBudgetStatus: idleBudgetStatus,
+                liveDistillPrompts: liveDistillPrompts,
+                unreadCandidateCount: unreadCandidateCount,
+                distilledObservability: distilledObservability
+            )
 
         case let .assetAiReviewResult(candidateId, ok, review, error, _):
             applyAssetAiReviewResult(candidateId: candidateId, ok: ok, review: review, error: error)
@@ -4787,6 +5658,17 @@ public final class PulseStore {
                     llmConfig = nextSnapshot
                 }
             }
+            if pendingAuthorizeDistillRequestId == requestId {
+                pendingAuthorizeDistillRequestId = nil
+                authorizeDistillFallbackTask?.cancel()
+                authorizeDistillFallbackTask = nil
+                if result.ok {
+                    triggerDistillScanNow(includeSemanticJudge: true)
+                } else {
+                    let message = result.message.trimmingCharacters(in: .whitespacesAndNewlines)
+                    showToast(message.isEmpty ? "启用模型失败，请稍后重试" : message)
+                }
+            }
 
         case let .llmConfigTestResult(requestId, result, _):
             if activeLlmTestRequestId == nil || activeLlmTestRequestId == requestId {
@@ -4796,6 +5678,12 @@ public final class PulseStore {
                 isLlmConfigTesting = false
                 lastLlmTestResult = result
             }
+
+        case let .llmUsageAuditUpdate(audit, _):
+            llmUsageAuditTimeoutTask?.cancel()
+            llmUsageAuditTimeoutTask = nil
+            llmUsageAudit = audit
+            isLoadingLlmUsageAudit = false
 
         case let .approvalAuditUpdate(audit, lastRuleNotice, _):
             self.approvalAudit = audit
@@ -5016,7 +5904,144 @@ public final class PulseStore {
             }
             refreshSnapshot()
 
-        case .ack, .pong:
+        case let .retrospectiveSnapshot(snapshot, lastActionMessage, lastActionOk, lastAdoptedAssetId, _):
+            applyProjectRetrospectiveSnapshot(snapshot)
+            if snapshot.runningProjectKey == nil {
+                pendingRunRetrospectiveProjectKey = nil
+            } else if snapshot.runningProjectKey == pendingRunRetrospectiveProjectKey {
+                pendingRunRetrospectiveProjectKey = nil
+            }
+            isRefreshingRetrospectiveProjects = false
+            reconcileInFlightRetrospectiveItems(with: snapshot, lastActionOk: lastActionOk)
+            let trimmedAssetId = lastAdoptedAssetId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let adoptedSuccessfully = !trimmedAssetId.isEmpty && lastActionOk != false
+            if adoptedSuccessfully {
+                markDistilledAssetNewlyEnabled(trimmedAssetId)
+            }
+            if let rawMessage = lastActionMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawMessage.isEmpty {
+                showRetrospectiveNotice(
+                    message: rawMessage,
+                    isError: lastActionOk == false,
+                    showJumpToActiveRules: adoptedSuccessfully
+                )
+            }
+
+        case let .ack(requestType, ok, detail, _):
+            let trimmedDetail = detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            switch requestType {
+            case "asset_decision":
+                if !ok {
+                    for (assetId, action) in inFlightAssetActions where action == .promote {
+                        removeNewlyEnabledDistilledAsset(assetId)
+                    }
+                    if !optimisticRemovedAssets.isEmpty {
+                        var restored = assetCandidates
+                        for entry in optimisticRemovedAssets.values.sorted(by: { $0.index < $1.index }) {
+                            if !restored.contains(where: { $0.id == entry.candidate.id }) {
+                                let insertIdx = min(entry.index, restored.count)
+                                restored.insert(entry.candidate, at: insertIdx)
+                            }
+                        }
+                        assetCandidates = restored
+                        optimisticRemovedAssets.removeAll()
+                    }
+                    inFlightAssetIds.removeAll()
+                    inFlightAssetActions.removeAll()
+                    showToast(trimmedDetail.isEmpty ? "操作失败，请稍后重试" : trimmedDetail)
+                }
+            case "distill_scan_now":
+                let includedAi = distillScanIncludedAi
+                distillScanTimeoutTask?.cancel()
+                distillScanTimeoutTask = nil
+                isDistillScanning = false
+                distillScanIncludedAi = false
+                if includedAi {
+                    hasMoreAiDistillPendingAfterLastRun = ((distillIdleBudgetStatus?.pendingSemanticCount ?? 0) > 0)
+                }
+                if !trimmedDetail.isEmpty {
+                    showToast(trimmedDetail)
+                }
+            case "distill_disable_asset":
+                inFlightDisableAssetIds.removeAll()
+                let msg = trimmedDetail.isEmpty
+                    ? (ok ? "已停用并退回「经验沉淀」待审列表，可随时重新启用" : "停用失败，请重试")
+                    : trimmedDetail
+                showToast(msg)
+                showDistillObservabilityNotice(msg, ok: ok, showJumpToExperience: ok)
+                refreshSnapshot()
+                refreshManagedArtifacts()
+            case "distill_evolve_skill":
+                clearInFlightSkillEvolutionActions()
+                if !ok {
+                    hasPendingDowngradeEvolution = false
+                }
+                let msg = trimmedDetail.isEmpty
+                    ? (ok ? "技能保护方式已更新" : "操作失败，请重试")
+                    : trimmedDetail
+                showToast(msg)
+                showDistillObservabilityNotice(msg, ok: ok, showJumpToExperience: false)
+                refreshSnapshot()
+                refreshManagedArtifacts()
+            case "distill_promote_asset_global":
+                clearInFlightPromoteGlobalActions()
+                let msg = trimmedDetail.isEmpty
+                    ? (ok ? "已升级为全局规则，将在本机所有项目中生效" : "升级为全局规则失败，请重试")
+                    : trimmedDetail
+                showToast(msg)
+                showDistillObservabilityNotice(msg, ok: ok, showJumpToExperience: false)
+                refreshSnapshot()
+                refreshManagedArtifacts()
+            case "distill_demote_asset_project":
+                clearInFlightDemoteProjectActions()
+                let msg = trimmedDetail.isEmpty
+                    ? (ok ? "已退回原项目单独生效，不再影响其他项目" : "退回原项目失败，请重试")
+                    : trimmedDetail
+                showToast(msg)
+                showDistillObservabilityNotice(msg, ok: ok, showJumpToExperience: false)
+                refreshSnapshot()
+                refreshManagedArtifacts()
+            case "legacy_audit_action":
+                clearInFlightLegacyAuditActions()
+                if !ok {
+                    let message = trimmedDetail.isEmpty ? "存量规则处理失败，请稍后重试" : trimmedDetail
+                    managedArtifactsFeedbackMessage = message
+                    managedArtifactsFeedbackIsError = true
+                    showToast(message)
+                    refreshSnapshot()
+                } else if !trimmedDetail.isEmpty {
+                    managedArtifactsFeedbackMessage = trimmedDetail
+                    managedArtifactsFeedbackIsError = false
+                    showToast(trimmedDetail)
+                }
+            case "live_distill_action":
+                if !ok {
+                    let message = trimmedDetail.isEmpty ? "实时沉淀操作未完成，请稍后重试" : trimmedDetail
+                    showToast(message)
+                    refreshSnapshot()
+                }
+            case "retrospective_list":
+                isRefreshingRetrospectiveProjects = false
+                if !ok {
+                    let message = trimmedDetail.isEmpty ? "刷新复盘项目列表失败，请稍后重试" : trimmedDetail
+                    showRetrospectiveNotice(message: message, isError: true)
+                }
+            case "retrospective_run":
+                pendingRunRetrospectiveProjectKey = nil
+                if !ok {
+                    let message = trimmedDetail.isEmpty ? "深度复盘失败，请稍后重试" : trimmedDetail
+                    showRetrospectiveNotice(message: message, isError: true)
+                }
+            case "retrospective_decide_item":
+                if !ok {
+                    inFlightRetrospectiveItemIds.removeAll()
+                    let message = trimmedDetail.isEmpty ? "处理复盘建议失败，请稍后重试" : trimmedDetail
+                    showRetrospectiveNotice(message: message, isError: true)
+                }
+            default:
+                break
+            }
+        case .pong:
             break
         }
     }
@@ -5031,7 +6056,9 @@ public final class PulseStore {
         harnessWorkshop incomingHarnessWorkshop: HarnessWorkshopSnapshot? = nil,
         managedArtifacts incomingManagedArtifacts: ManagedArtifactsSnapshot? = nil,
         llmConfig incomingLlmConfig: LlmConfigSnapshot? = nil,
-        approvalAudit incomingApprovalAudit: ApprovalAuditSnapshot? = nil
+        approvalAudit incomingApprovalAudit: ApprovalAuditSnapshot? = nil,
+        distilledObservability incomingDistilledObservability: DistilledObservabilitySnapshot? = nil,
+        projectRetrospective incomingProjectRetrospective: ProjectRetrospectiveSnapshot? = nil
     ) {
         rawSessions = Self.sortedByRecency(incoming)
         if let incomingWorkspaces { rawWorkspaces = incomingWorkspaces }
@@ -5054,6 +6081,16 @@ public final class PulseStore {
         }
         if let incomingApprovalAudit {
             approvalAudit = incomingApprovalAudit
+        }
+        if let incomingDistilledObservability {
+            if distilledObservability != incomingDistilledObservability {
+                distilledObservability = incomingDistilledObservability
+            }
+            reconcileInFlightPromoteGlobalActions(with: incomingDistilledObservability)
+            reconcileInFlightDemoteProjectActions(with: incomingDistilledObservability)
+        }
+        if let incomingProjectRetrospective {
+            applyProjectRetrospectiveSnapshot(incomingProjectRetrospective)
         }
         // v0.9：daemon 主动下发待处理队列时以它为准（重连 / 重放后的唯一真源）；
         // 旧版 daemon 不发该字段 → 保留本地队列，只做一次过期清扫。
@@ -5591,6 +6628,9 @@ public final class PulseStore {
                       Self.isDeterministicWaitingUser(waitingSession) else {
                     continue
                 }
+                if shouldDeferWaitingUserAutoExpand(for: waitingSession) {
+                    continue
+                }
                 let signature = waitingCallSignature(for: wave, in: workspace)
                 activeItems.append(
                     WaitingUserAutoExpandItem(
@@ -5645,6 +6685,76 @@ public final class PulseStore {
         }
         let prompt = session.waitingPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return prompt == "等待你回答问题"
+    }
+
+    /// 供前后台切屏事件与测试复用：判断 `waiting_user` 自动展开是否应退让给当前前台桌面端宿主。
+    internal func reevaluateWaitingUserAutoExpandForTesting() {
+        evaluateWaitingUserAutoExpand()
+    }
+
+    internal func shouldDeferWaitingUserAutoExpand(for session: LiveSessionSnapshot) -> Bool {
+        guard foregroundDeferralMode != .off else { return false }
+        guard currentPresenceState == "active" else { return false }
+
+        let frontBundle: String
+        let frontApp: String
+        if let override = frontmostAppOverrideForTesting {
+            frontBundle = (override.bundleId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            frontApp = (override.appName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        } else {
+            let frontmost = NSWorkspace.shared.frontmostApplication
+            frontBundle = (frontmost?.bundleIdentifier ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            frontApp = (frontmost?.localizedName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+        guard !frontBundle.isEmpty || !frontApp.isEmpty else { return false }
+
+        let agent = session.agentType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        func distinctActiveMainSessionCount(matching predicate: (LiveSessionSnapshot) -> Bool) -> Int {
+            var ids: Set<String> = []
+            for item in sessions where item.isActive && predicate(item) {
+                let parent = item.parentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if parent.isEmpty || item.sessionId == session.sessionId {
+                    ids.insert(item.sessionId)
+                }
+            }
+            if !session.sessionId.isEmpty {
+                ids.insert(session.sessionId)
+            }
+            return ids.count
+        }
+
+        if agent == "antigravity" {
+            let isFrontmost = frontBundle.contains("antigravity") || frontApp.contains("antigravity")
+            guard isFrontmost else { return false }
+            if !allMountedAntigravitySessionIds.isEmpty {
+                return allMountedAntigravitySessionIds.contains(session.sessionId)
+            }
+            return distinctActiveMainSessionCount {
+                $0.agentType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "antigravity"
+            } <= 1
+        }
+
+        if agent == "workbuddy" {
+            let isFrontmost = frontBundle.contains("workbuddy")
+                || frontBundle.contains("codebuddy")
+                || frontApp.contains("workbuddy")
+                || frontApp.contains("codebuddy")
+            guard isFrontmost else { return false }
+            return distinctActiveMainSessionCount {
+                $0.agentType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "workbuddy"
+            } <= 1
+        }
+
+        if agent == "codex" {
+            let isFrontmost = frontBundle == "com.openai.codex" || frontApp == "codex"
+            guard isFrontmost else { return false }
+            return distinctActiveMainSessionCount {
+                $0.agentType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "codex"
+            } <= 1
+        }
+
+        return false
     }
 
     private func isCriticalAlert(for wave: WorkWave) -> Bool {
@@ -6283,7 +7393,188 @@ public final class PulseStore {
         }
     }
 
-    // MARK: - Toast
+    // MARK: - Toast & Distill Observability Notice
+
+    public func showDistillObservabilityNotice(
+        _ message: String,
+        ok: Bool,
+        showJumpToExperience: Bool = false
+    ) {
+        let notice = DistillObservabilityNotice(
+            ok: ok,
+            message: message,
+            showJumpToExperience: showJumpToExperience
+        )
+        distillObservabilityNotice = notice
+        distillObservabilityNoticeTask?.cancel()
+        distillObservabilityNoticeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard let self,
+                  !Task.isCancelled,
+                  self.distillObservabilityNotice?.id == notice.id else {
+                return
+            }
+            self.distillObservabilityNotice = nil
+        }
+    }
+
+    public func dismissDistillObservabilityNotice() {
+        distillObservabilityNoticeTask?.cancel()
+        distillObservabilityNoticeTask = nil
+        distillObservabilityNotice = nil
+    }
+
+    // MARK: - Project Deep Retrospective
+
+    public var selectedRetrospectiveProject: RetrospectiveProjectSummary? {
+        guard let projects = projectRetrospective?.projects, !projects.isEmpty else {
+            return nil
+        }
+        if let key = selectedRetrospectiveProjectKey,
+           let matched = projects.first(where: { $0.projectKey == key }) {
+            return matched
+        }
+        return projects.first
+    }
+
+    public var selectedRetrospectiveReport: ProjectRetrospectiveReport? {
+        guard let key = selectedRetrospectiveProject?.projectKey else {
+            return nil
+        }
+        return projectRetrospective?.reportsByProjectKey[key]
+    }
+
+    public func selectRetrospectiveProject(_ projectKey: String) {
+        let trimmed = projectKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        selectedRetrospectiveProjectKey = trimmed
+    }
+
+    public func refreshProjectRetrospective() {
+        isRefreshingRetrospectiveProjects = true
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "retrospective_list"]
+        )
+        client.send(.retrospectiveList)
+    }
+
+    public var activeRunningRetrospectiveProjectKey: String? {
+        projectRetrospective?.runningProjectKey ?? pendingRunRetrospectiveProjectKey
+    }
+
+    public func runProjectRetrospective(projectKey: String, force: Bool = false) {
+        let trimmed = projectKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        guard activeRunningRetrospectiveProjectKey == nil else { return }
+        selectedRetrospectiveProjectKey = trimmed
+        pendingRunRetrospectiveProjectKey = trimmed
+        dismissRetrospectiveNotice()
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "retrospective_run",
+                "projectKey": trimmed,
+                "force": force ? "true" : "false",
+            ]
+        )
+        client.send(.retrospectiveRun(projectKey: trimmed, force: force ? true : nil))
+    }
+
+    public func decideRetrospectiveItem(
+        projectKey: String,
+        itemId: String,
+        action: RetrospectiveDecisionAction
+    ) {
+        let trimmedProject = projectKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedItem = itemId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedProject.isEmpty, !trimmedItem.isEmpty else { return }
+        guard !inFlightRetrospectiveItemIds.contains(trimmedItem) else { return }
+        inFlightRetrospectiveItemIds.insert(trimmedItem)
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "retrospective_decide_item",
+                "projectKey": trimmedProject,
+                "itemId": trimmedItem,
+                "decision": action.rawValue,
+            ]
+        )
+        client.send(.retrospectiveDecideItem(projectKey: trimmedProject, itemId: trimmedItem, action: action))
+    }
+
+    public func showRetrospectiveNotice(
+        message: String,
+        isError: Bool = false,
+        showJumpToActiveRules: Bool = false
+    ) {
+        let notice = ProjectRetrospectiveNotice(
+            message: message,
+            isError: isError,
+            showJumpToActiveRules: showJumpToActiveRules
+        )
+        retrospectiveNotice = notice
+        retrospectiveNoticeTask?.cancel()
+        if !isError {
+            retrospectiveNoticeTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 6_000_000_000)
+                guard let self,
+                      !Task.isCancelled,
+                      self.retrospectiveNotice?.id == notice.id else {
+                    return
+                }
+                self.retrospectiveNotice = nil
+            }
+        } else {
+            retrospectiveNoticeTask = nil
+        }
+    }
+
+    public func dismissRetrospectiveNotice() {
+        retrospectiveNoticeTask?.cancel()
+        retrospectiveNoticeTask = nil
+        retrospectiveNotice = nil
+    }
+
+    private func applyProjectRetrospectiveSnapshot(_ snapshot: ProjectRetrospectiveSnapshot) {
+        if projectRetrospective != snapshot {
+            projectRetrospective = snapshot
+        }
+        if snapshot.projects.isEmpty {
+            selectedRetrospectiveProjectKey = nil
+        } else if let current = selectedRetrospectiveProjectKey,
+                  snapshot.projects.contains(where: { $0.projectKey == current }) {
+            // 保留用户当前选中项目
+        } else {
+            selectedRetrospectiveProjectKey = snapshot.projects.first?.projectKey
+        }
+    }
+
+    private func reconcileInFlightRetrospectiveItems(
+        with snapshot: ProjectRetrospectiveSnapshot,
+        lastActionOk: Bool?
+    ) {
+        if lastActionOk == false {
+            inFlightRetrospectiveItemIds.removeAll()
+            return
+        }
+        guard !inFlightRetrospectiveItemIds.isEmpty else { return }
+        var statusByItemId: [String: RetrospectiveItemStatus] = [:]
+        for report in snapshot.reportsByProjectKey.values {
+            for item in report.items {
+                statusByItemId[item.itemId] = item.status
+            }
+        }
+        for itemId in inFlightRetrospectiveItemIds {
+            if let status = statusByItemId[itemId] {
+                if status != .pending {
+                    inFlightRetrospectiveItemIds.remove(itemId)
+                }
+            } else {
+                inFlightRetrospectiveItemIds.remove(itemId)
+            }
+        }
+    }
 
     func showToast(_ text: String) {
         toastGeneration += 1

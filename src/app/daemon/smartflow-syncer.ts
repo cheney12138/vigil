@@ -31,6 +31,7 @@ export interface SmartFlowBackgroundSyncerOptions {
   readonly mineTimeoutMs?: number;
   readonly runner?: (args: readonly string[], timeoutMs: number) => Promise<string>;
   readonly onSynced?: (summary: SmartFlowSyncSummary) => void;
+  readonly onIdleAfterSync?: (summary: SmartFlowSyncSummary) => Promise<void> | void;
   readonly onError?: (detail: string) => void;
 }
 
@@ -296,6 +297,14 @@ export class SmartFlowBackgroundSyncer {
 
       if (syncedFiles > 0 || newInvocations > 0) {
         this.options.onSynced?.(summary);
+      }
+      if (!this.stopped && this.options.onIdleAfterSync !== undefined) {
+        try {
+          await this.options.onIdleAfterSync(summary);
+        } catch (idleError) {
+          const detail = idleError instanceof Error ? idleError.message : String(idleError);
+          this.options.onError?.(`idle semantic judge error: ${detail}`);
+        }
       }
       return summary;
     } catch (error) {

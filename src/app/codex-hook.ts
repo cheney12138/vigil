@@ -11,31 +11,23 @@
 //    ~/.codex/hooks.json，绝不破坏其它配置或第三方 hooks。
 // ============================================================================
 
-import { closeSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
 import { unlink } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
-import {
-  evaluateCommandGuards,
-  type AgentPulsePolicy,
-} from '@agentpulse/policy';
+import type { AgentPulsePolicy } from '@agentpulse/policy';
 
 import { defaultSocketPath } from '../adapters/ipc/index.js';
 import {
   consumeHeadlessSteeringSync,
-  isHeadlessGitGuardEnabledSync,
   isHeadlessRuntimeProcess,
 } from '../adapters/headless-steering/fs-steering-store.js';
 import { buildPrivateProjectHandbookHintSync } from '../adapters/managed-artifacts/fs-handbook-store.js';
-import { loadMergedPolicySync } from '../adapters/policy/fs-policy-loader.js';
 import { recordPolicyHitBestEffort } from '../adapters/smartflow/policy-hit-recorder.js';
 import { FileTraceRecorder } from '../adapters/trace-recorder/index.js';
-import {
-  matchHeadlessGitWriteGuard,
-  type HeadlessSteeringMode,
-} from '../domain/headless-control.js';
+import type { HeadlessSteeringMode } from '../domain/headless-control.js';
 import type {
   BeaconEvent,
   BeaconEventKind,
@@ -72,21 +64,17 @@ import {
   writeTextFilePreservingSymlink,
 } from './config-file-editor.js';
 import { captureTerminalRoutingHint } from './terminal-env.js';
+import { isFileMutationToolName } from './policy-pretool-guard.js';
 import {
-  DANGEROUS_COMMAND_REASON,
-  DANGEROUS_COMMAND_RULE_LABEL,
-  formatCommandGuardReason,
-  isDangerousCommandGuardEnabledSync,
-  shouldPromptDangerousCommand,
-} from './guard-config.js';
-import {
-  evaluateFileMutationPreToolGuard,
-  isFileMutationToolName,
-} from './policy-pretool-guard.js';
-import {
-  evaluateEfficiencyPreToolGuard,
-  recordEfficiencyToolOutcomeSync,
-} from './efficiency-pretool-guard.js';
+  appendSkillRunCommandGuide,
+  combineAdditionalContext,
+  evaluateCommandPreToolGuard,
+  evaluateEfficiencyGuardForContext,
+  resolveUnifiedHookContext,
+  runUnifiedPostToolPipeline,
+  runUnifiedPreToolPipeline,
+} from './hooks/unified-hook-pipeline.js';
+export { combineAdditionalContext } from './hooks/unified-hook-pipeline.js';
 
 export const CODEX_AGENT_TYPE = 'codex';
 /** 交互等待客户端超时（0 表示无超时，直到用户操作、宿主中止或连接断开）。 */
@@ -391,21 +379,6 @@ function buildCodexBeaconEvent(
     ...(terminal === undefined ? {} : { terminal }),
     ...extra,
   };
-}
-
-export function combineAdditionalContext(
-  ...parts: ReadonlyArray<string | undefined>
-): string | undefined {
-  const seen = new Set<string>();
-  const normalized: string[] = [];
-  for (const part of parts) {
-    if (typeof part !== 'string') continue;
-    const trimmed = part.trim();
-    if (trimmed.length === 0 || seen.has(trimmed)) continue;
-    seen.add(trimmed);
-    normalized.push(trimmed);
-  }
-  return normalized.length > 0 ? normalized.join('\n') : undefined;
 }
 
 function buildPreToolUseContextResult(additionalContext: string | undefined): CodexHookResult {
@@ -1446,22 +1419,6 @@ export async function handleCodexHook(
   const sendBeacon = resolveBeaconSender(deps);
   const sendHintedBeacon = resolveHintBeaconSender(deps);
   const requestInteraction = resolveInteractionRequestor(deps);
-  const fileGuardResult =
-    hookEventName === 'PreToolUse'
-      ? evaluateFileMutationPreToolGuard({
-          cwd,
-          toolName,
-          toolInput: fileGuardToolInput,
-          agent: CODEX_AGENT_TYPE,
-          ...(deps.policyDbPath === undefined ? {} : { dbPath: deps.policyDbPath }),
-          ...(deps.policy === undefined ? {} : { policy: deps.policy }),
-          ...(deps.globalPolicyPath === undefined
-            ? {}
-            : { globalPolicyPath: deps.globalPolicyPath }),
-          ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
-          ...(deps.vigilRoot === undefined ? {} : { vigilRoot: deps.vigilRoot }),
-        })
-      : undefined;
 
   const mappedKind = CODEX_BEACON_EVENT_MAP[hookEventName];
   let runtimeHint: RuntimeGuardrailHint | undefined;
@@ -1476,21 +1433,30 @@ export async function handleCodexHook(
     }
     if (hookEventName === 'PostToolUse') {
       const outcomeCommand = unwrapCodexShellCommand(toolInput);
-      recordEfficiencyToolOutcomeSync({
-        sessionId,
-        cwd,
-        toolName,
-        toolInput: fileGuardToolInput,
-        ...(outcomeCommand === undefined ? {} : { commandOverride: outcomeCommand }),
-        isError: root.is_error === true || root.isError === true || root.success === false,
-        nowMs,
-        ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
-        ...(deps.guardConfigPath === undefined ? {} : { guardConfigPath: deps.guardConfigPath }),
-        ...(deps.guardStateDir === undefined ? {} : { guardStateDir: deps.guardStateDir }),
-        ...(deps.preventRunawayCommandEnabled === undefined
-          ? {}
-          : { preventRunawayCommandEnabled: deps.preventRunawayCommandEnabled }),
-      });
+      const isError = root.is_error === true || root.isError === true || root.success === false;
+      runUnifiedPostToolPipeline(
+        {
+          agent: CODEX_AGENT_TYPE,
+          cwd,
+          sessionId,
+          toolName,
+          toolInput: fileGuardToolInput,
+          ...(outcomeCommand === undefined ? {} : { command: outcomeCommand }),
+          isError,
+          nowMs,
+          ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
+          ...(deps.vigilRoot === undefined ? {} : { vigilRoot: deps.vigilRoot }),
+          ...(deps.guardConfigPath === undefined ? {} : { guardConfigPath: deps.guardConfigPath }),
+          ...(deps.guardStateDir === undefined ? {} : { guardStateDir: deps.guardStateDir }),
+          ...(deps.preventRunawayCommandEnabled === undefined
+            ? {}
+            : { preventRunawayCommandEnabled: deps.preventRunawayCommandEnabled }),
+        },
+        {
+          fileHintsMode: 'skip',
+          recordEfficiency: true,
+        },
+      );
     }
   }
 
@@ -1532,12 +1498,6 @@ export async function handleCodexHook(
     ? 'PermissionRequest'
     : 'PreToolUse';
 
-  // Phase 6A (所有 PreToolUse 会话均生效): 实时纠偏指令处理
-  // - hard_brake 优先拦截；
-  // - soft_inject 与 tool_start 仅在确认不被本地红线/交互拒绝时再消费和发送；
-  // - isHeadlessSession 仍严格限定无窗防乱推护栏 (matchHeadlessGitWriteGuard) 绝不向常规会话扩面。
-  const isHeadlessSession =
-    isPreToolUse && isHeadlessRuntimeProcess(cwd, deps.env ?? process.env);
   const steeringDir =
     deps.steeringDir ??
     (deps.homeDir !== undefined ? join(deps.homeDir, '.agentpulse', 'steering') : undefined);
@@ -1549,12 +1509,13 @@ export async function handleCodexHook(
       ...(modes === undefined ? {} : { modes }),
     });
   let preToolStartEmitted = false;
+  let preToolFileGuardDenied = false;
   const emitPreToolStart = async (): Promise<void> => {
     if (preToolStartEmitted || !isPreToolUse) return;
     preToolStartEmitted = true;
     const beaconEvent = buildCodexBeaconEvent('tool_start', root, toolInput, nowFn(), terminal);
     const isMutatingPreToolGate =
-      fileGuardResult?.decision !== 'deny' &&
+      !preToolFileGuardDenied &&
       (CODEX_MUTATING_FILE_TOOLS.has(toolName.trim().toLowerCase()) ||
         isFileMutationToolName(toolName)) &&
       beaconEvent.targetPath !== undefined &&
@@ -1565,12 +1526,7 @@ export async function handleCodexHook(
       await sendBeacon(beaconEvent);
     }
   };
-  const fileGuardWarnContext =
-    fileGuardResult?.decision === 'warn' ? fileGuardResult.additionalContext : undefined;
-  const buildAllowAdditionalContext = (): string | undefined =>
-    isPreToolUse
-      ? combineAdditionalContext(softSteeringContext, fileGuardWarnContext, runtimeHint?.message)
-      : undefined;
+  let softSteeringContext: string | undefined;
   const buildHardBrakeDenyResult = (formattedHookMessage: string): CodexHookResult => {
     recordCodexDecision(deps, {
       action: 'deny',
@@ -1584,27 +1540,11 @@ export async function handleCodexHook(
     };
   };
 
-  let softSteeringContext: string | undefined;
   if (isPreToolUse) {
     const hardBrakeDirective = consumePreToolSteering(['hard_brake']);
     if (hardBrakeDirective?.mode === 'hard_brake') {
       return buildHardBrakeDenyResult(hardBrakeDirective.formattedHookMessage);
     }
-  }
-
-  // 0) PreToolUse：文件写入 / apply_patch 命中 codeRules 时直接物理拦截（warn 留待确认放行后再合并输出）
-  if (isPreToolUse && fileGuardResult?.decision === 'deny') {
-    const primaryViolation = fileGuardResult.violations[0];
-    recordCodexDecision(deps, {
-      action: 'deny',
-      ruleId: primaryViolation?.ruleId ?? 'code-rule',
-      reason: fileGuardResult.reason ?? primaryViolation?.reason ?? '命中代码红线拦截',
-      command: primaryViolation?.filePath ?? toolName,
-      cwd,
-    });
-    return {
-      stdoutJson: buildCodexDecisionStdout('PreToolUse', 'deny', fileGuardResult.reason),
-    };
   }
 
   const configTomlPath =
@@ -1625,7 +1565,7 @@ export async function handleCodexHook(
           softSteeringContext = steeringDirective.formattedHookMessage;
         }
         await emitPreToolStart();
-        return buildPreToolUseContextResult(buildAllowAdditionalContext());
+        return buildPreToolUseContextResult(combineAdditionalContext(softSteeringContext, runtimeHint?.message));
       }
       return {};
     }
@@ -1700,7 +1640,7 @@ export async function handleCodexHook(
           softSteeringContext = steeringDirective.formattedHookMessage;
         }
         await emitPreToolStart();
-        return buildPreToolUseContextResult(buildAllowAdditionalContext());
+        return buildPreToolUseContextResult(combineAdditionalContext(softSteeringContext, runtimeHint?.message));
       }
 
       return {};
@@ -1713,39 +1653,306 @@ export async function handleCodexHook(
     }
   }
 
-  // 2) PreToolUse 非壳工具直接放行（合并软纠偏 / amber 告警 / runtimeHint）
+  const isHeadlessSession = isHeadlessRuntimeProcess(cwd, deps.env ?? process.env);
   const unwrappedShell = isCodexShellTool(toolName) ? unwrapCodexShellCommand(toolInput) : undefined;
   const shellCommandForRules = unwrappedShell ?? unwrapCodexShellCommand(toolInput);
-  if (isPreToolUse && unwrappedShell === undefined) {
-    const efficiencyResult = evaluateEfficiencyPreToolGuard({
-      agent: CODEX_AGENT_TYPE,
-      sessionId,
-      cwd,
-      toolName,
-      toolInput: fileGuardToolInput,
-      nowMs: nowFn(),
-      ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
-      ...(deps.guardConfigPath === undefined ? {} : { guardConfigPath: deps.guardConfigPath }),
-      ...(deps.guardStateDir === undefined ? {} : { guardStateDir: deps.guardStateDir }),
-      ...(deps.policyDbPath === undefined ? {} : { policyDbPath: deps.policyDbPath }),
-      ...(deps.preventRepeatLargeReadEnabled === undefined
-        ? {}
-        : { preventRepeatLargeReadEnabled: deps.preventRepeatLargeReadEnabled }),
-      ...(deps.preventRunawayCommandEnabled === undefined
-        ? {}
-        : { preventRunawayCommandEnabled: deps.preventRunawayCommandEnabled }),
-    });
-    if (efficiencyResult.decision === 'deny' && efficiencyResult.reason !== undefined) {
+
+  // 2) PreToolUse：统一 4 阶段确定性管线（Stage 1..4 顺序执行，绝不因非 deny 分支早退旁路）
+  if (isPreToolUse) {
+    const pipelineResult = runUnifiedPreToolPipeline(
+      {
+        agent: CODEX_AGENT_TYPE,
+        cwd,
+        sessionId,
+        toolName,
+        toolInput: fileGuardToolInput,
+        ...(unwrappedShell === undefined ? {} : { command: unwrappedShell }),
+        nowMs: nowFn(),
+        ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
+        ...(deps.vigilRoot === undefined ? {} : { vigilRoot: deps.vigilRoot }),
+        ...(deps.policyDbPath === undefined ? {} : { dbPath: deps.policyDbPath }),
+        ...(deps.guardStateDir === undefined ? {} : { guardStateDir: deps.guardStateDir }),
+        ...(deps.guardConfigPath === undefined ? {} : { guardConfigPath: deps.guardConfigPath }),
+        ...(deps.globalPolicyPath === undefined
+          ? {}
+          : { globalPolicyPath: deps.globalPolicyPath }),
+        ...(deps.policy === undefined ? {} : { policy: deps.policy }),
+        ...(deps.env === undefined ? {} : { env: deps.env }),
+        ...(deps.dangerousCommandGuardEnabled === undefined
+          ? {}
+          : { dangerousCommandGuardEnabled: deps.dangerousCommandGuardEnabled }),
+        ...(deps.preventRepeatLargeReadEnabled === undefined
+          ? {}
+          : { preventRepeatLargeReadEnabled: deps.preventRepeatLargeReadEnabled }),
+        ...(deps.preventRunawayCommandEnabled === undefined
+          ? {}
+          : { preventRunawayCommandEnabled: deps.preventRunawayCommandEnabled }),
+      },
+      {
+        fileHintsMode: 'sync',
+        checkHeadlessGit: isHeadlessSession,
+        checkDangerousCommand: true,
+        evaluateEfficiency: true,
+      },
+    );
+
+    if (pipelineResult.decision === 'deny') {
+      if (pipelineResult.denySource === 'code_rule') {
+        preToolFileGuardDenied = true;
+      }
+      const denyReason = pipelineResult.blockReason ?? '命中安全拦截';
       recordCodexDecision(deps, {
         action: 'deny',
-        ruleId: efficiencyResult.ruleId ?? 'efficiency_guard',
-        reason: efficiencyResult.reason,
-        command: efficiencyResult.targetEncoded ?? toolName,
+        ruleId: pipelineResult.denyRuleId ?? 'policy_guard',
+        reason: denyReason,
+        command: pipelineResult.denyTarget ?? toolName,
         cwd,
       });
       return {
-        stdoutJson: buildCodexDecisionStdout('PreToolUse', 'deny', efficiencyResult.reason),
+        stdoutJson: buildCodexDecisionStdout('PreToolUse', 'deny', denyReason),
       };
+    }
+
+    const projectKey = pipelineResult.context.projectKey;
+    const commandSummary = shellCommandForRules ?? summarizeCodexInput(toolName || 'tool', toolInput);
+    let commandGateAllowDecision = false;
+
+    const buildAllowAdditionalContext = (): string | undefined =>
+      combineAdditionalContext(
+        softSteeringContext,
+        ...pipelineResult.additionalContexts,
+        runtimeHint?.message,
+      );
+
+    for (const item of pipelineResult.pendingConfirmations) {
+      if (item.kind === 'skill_gate') {
+        const createdAt = nowFn();
+        const skillRequest: InteractionRequest = {
+          requestId: randomUUID(),
+          kind: 'permission',
+          origin: 'vigil_policy_hook',
+          transport: 'protocol_hook',
+          presentationMode: 'policy_gate',
+          policyRuleLabel: item.ruleId,
+          agentType: CODEX_AGENT_TYPE,
+          sessionId,
+          cwd,
+          projectName,
+          toolName: toolName || 'shell',
+          createdAt,
+          expiresAt: CODEX_PERMISSION_TIMEOUT_MS > 0 ? createdAt + CODEX_PERMISSION_TIMEOUT_MS : 0,
+          ...(toolUseId === undefined ? {} : { toolUseId }),
+          ...(agentId === undefined ? {} : { agentId }),
+          ...(terminal === undefined ? {} : { terminal }),
+          command: commandSummary,
+          reason: item.reason,
+        };
+        const skillResponse = await requestInteraction(
+          skillRequest,
+          CODEX_PERMISSION_TIMEOUT_MS,
+        ).catch(
+          (): InteractionResponse => ({ requestId: skillRequest.requestId, action: 'fallback_native' }),
+        );
+
+        if (skillResponse.action === 'deny') {
+          const baseDenyReason =
+            skillResponse.reason?.trim() || '用户在 Vigil 灵动岛拒绝了该操作';
+          const denyReason = appendSkillRunCommandGuide(baseDenyReason, item.runCommand);
+          recordCodexDecision(deps, {
+            action: 'deny',
+            ruleId: item.ruleId,
+            reason: denyReason,
+            command: commandSummary,
+            cwd,
+          });
+          recordPolicyHitBestEffort(
+            {
+              agent: CODEX_AGENT_TYPE,
+              ...(projectKey === undefined ? {} : { projectKey }),
+              ruleId: item.ruleId,
+              ruleKind: 'delivery_contract',
+              decision: 'deny',
+              toolName: toolName || 'shell',
+              target: commandSummary,
+              ...(item.assetId === undefined ? {} : { assetId: item.assetId }),
+            },
+            deps.policyDbPath,
+          );
+          return {
+            stdoutJson: buildCodexDecisionStdout('PreToolUse', 'deny', denyReason),
+          };
+        }
+
+        const steeringDirective = consumePreToolSteering();
+        if (steeringDirective !== undefined) {
+          if (steeringDirective.mode === 'hard_brake') {
+            return buildHardBrakeDenyResult(steeringDirective.formattedHookMessage);
+          }
+          softSteeringContext = steeringDirective.formattedHookMessage;
+        }
+        await emitPreToolStart();
+
+        if (skillResponse.action === 'always_allow' || skillResponse.action === 'allow') {
+          recordPolicyHitBestEffort(
+            {
+              agent: CODEX_AGENT_TYPE,
+              ...(projectKey === undefined ? {} : { projectKey }),
+              ruleId: item.ruleId,
+              ruleKind: 'delivery_contract',
+              decision: 'allow',
+              toolName: toolName || 'shell',
+              target: commandSummary,
+              ...(item.assetId === undefined ? {} : { assetId: item.assetId }),
+            },
+            deps.policyDbPath,
+          );
+          return {
+            stdoutJson: buildCodexDecisionStdout(
+              'PreToolUse',
+              'allow',
+              undefined,
+              buildAllowAdditionalContext(),
+            ),
+          };
+        }
+
+        recordCodexDecision(deps, {
+          action: 'confirm',
+          ruleId: item.ruleId,
+          reason: item.reason,
+          command: commandSummary,
+          cwd,
+        });
+        return buildPreToolUseContextResult(buildAllowAdditionalContext());
+      }
+
+      // Stage 3: command_guard / headless_git / dangerous_command 交互确认
+      const createdAt = nowFn();
+      const request: InteractionRequest = {
+        requestId: randomUUID(),
+        kind: 'permission',
+        origin: 'vigil_policy_hook',
+        transport: 'protocol_hook',
+        presentationMode: 'policy_gate',
+        policyRuleLabel: item.ruleId,
+        agentType: CODEX_AGENT_TYPE,
+        sessionId,
+        cwd,
+        projectName,
+        toolName: toolName || 'shell',
+        createdAt,
+        expiresAt: CODEX_PERMISSION_TIMEOUT_MS > 0 ? createdAt + CODEX_PERMISSION_TIMEOUT_MS : 0,
+        ...(toolUseId === undefined ? {} : { toolUseId }),
+        ...(agentId === undefined ? {} : { agentId }),
+        ...(terminal === undefined ? {} : { terminal }),
+        command: commandSummary,
+        reason: item.reason,
+      };
+      const response = await requestInteraction(request, CODEX_PERMISSION_TIMEOUT_MS).catch(
+        (): InteractionResponse => ({ requestId: request.requestId, action: 'fallback_native' }),
+      );
+
+      if (response.action === 'deny') {
+        const denyReason = response.reason?.trim() || '用户在 Vigil 灵动岛拒绝了该操作';
+        recordCodexDecision(deps, {
+          action: 'deny',
+          ruleId: item.ruleId,
+          reason: denyReason,
+          command: commandSummary,
+          cwd,
+        });
+        if (item.kind === 'command_guard') {
+          recordPolicyHitBestEffort(
+            {
+              agent: CODEX_AGENT_TYPE,
+              ...(projectKey === undefined ? {} : { projectKey }),
+              ruleId: item.ruleId,
+              ruleKind: 'command_guard',
+              decision: 'deny',
+              toolName: toolName || 'shell',
+              target: commandSummary,
+              ...(item.assetId === undefined ? {} : { assetId: item.assetId }),
+            },
+            deps.policyDbPath,
+          );
+        }
+        return {
+          stdoutJson: buildCodexDecisionStdout('PreToolUse', 'deny', denyReason),
+        };
+      }
+
+      if (response.action === 'always_allow' || response.action === 'allow') {
+        if (item.kind === 'command_guard') {
+          recordPolicyHitBestEffort(
+            {
+              agent: CODEX_AGENT_TYPE,
+              ...(projectKey === undefined ? {} : { projectKey }),
+              ruleId: item.ruleId,
+              ruleKind: 'command_guard',
+              decision: 'allow',
+              toolName: toolName || 'shell',
+              target: commandSummary,
+              ...(item.assetId === undefined ? {} : { assetId: item.assetId }),
+            },
+            deps.policyDbPath,
+          );
+        }
+        if (
+          response.action === 'always_allow' &&
+          item.kind === 'command_guard' &&
+          shellCommandForRules !== undefined
+        ) {
+          const rulesPath = deps.rulesPath ?? defaultCodexRulesPath(deps.codexRoot);
+          await appendCodexPrefixRule(shellCommandForRules, rulesPath).catch(() => false);
+        } else if (
+          response.action === 'always_allow' &&
+          item.kind === 'command_guard' &&
+          parseCodexMcpToolName(toolName) !== undefined
+        ) {
+          await persistCodexMcpToolApproval(toolName, configTomlPath).catch(() => false);
+        }
+        commandGateAllowDecision = true;
+      } else {
+        recordCodexDecision(deps, {
+          action: 'confirm',
+          ruleId: item.ruleId,
+          reason: item.reason,
+          command: commandSummary,
+          cwd,
+        });
+        if (item.kind === 'command_guard') {
+          recordPolicyHitBestEffort(
+            {
+              agent: CODEX_AGENT_TYPE,
+              ...(projectKey === undefined ? {} : { projectKey }),
+              ruleId: item.ruleId,
+              ruleKind: 'command_guard',
+              decision: 'confirm',
+              toolName: toolName || 'shell',
+              target: commandSummary,
+              ...(item.assetId === undefined ? {} : { assetId: item.assetId }),
+            },
+            deps.policyDbPath,
+          );
+        }
+      }
+
+      // Stage 3 confirm 放行后补跑效率守卫
+      if (unwrappedShell !== undefined) {
+        const deferredEfficiency = evaluateEfficiencyGuardForContext(pipelineResult.context);
+        if (deferredEfficiency.decision === 'deny' && deferredEfficiency.reason !== undefined) {
+          recordCodexDecision(deps, {
+            action: 'deny',
+            ruleId: deferredEfficiency.ruleId ?? 'efficiency_guard',
+            reason: deferredEfficiency.reason,
+            command: unwrappedShell,
+            cwd,
+          });
+          return {
+            stdoutJson: buildCodexDecisionStdout('PreToolUse', 'deny', deferredEfficiency.reason),
+          };
+        }
+      }
     }
 
     const steeringDirective = consumePreToolSteering();
@@ -1756,142 +1963,73 @@ export async function handleCodexHook(
       softSteeringContext = steeringDirective.formattedHookMessage;
     }
     await emitPreToolStart();
+    if (commandGateAllowDecision) {
+      return {
+        stdoutJson: buildCodexDecisionStdout(
+          'PreToolUse',
+          'allow',
+          undefined,
+          buildAllowAdditionalContext(),
+        ),
+      };
+    }
     return buildPreToolUseContextResult(buildAllowAdditionalContext());
   }
 
-  // 3) 壳命令先检查 .agentpulse/rules.json 显式 commandGuards、无窗 P7 防乱推/提交门禁与内置高危拦截（不受 auto_review 旁路）
-  let guardRuleId: string | undefined;
-  let guardAssetId: string | undefined;
-  let isPolicyCommandGuard = false;
-  let isHeadlessGitGate = false;
-  let isDangerousCommandGate = false;
-  let permissionReason = 'Codex 正在等待操作授权确认';
-  if (unwrappedShell !== undefined) {
-    const policy =
-      deps.policy ??
-      loadMergedPolicySync(cwd, deps.globalPolicyPath, {
-        ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
-        ...(deps.vigilRoot === undefined ? {} : { vigilRoot: deps.vigilRoot }),
-      });
-    const guardHit = evaluateCommandGuards(unwrappedShell, policy);
-    if (guardHit !== undefined) {
-      if (guardHit.rule.action === 'deny') {
-        recordCodexDecision(deps, {
-          action: 'deny',
-          ruleId: guardHit.rule.id,
-          reason: guardHit.rule.reason,
-          command: unwrappedShell,
-          cwd,
-        });
-        recordPolicyHitBestEffort(
-          {
-            agent: CODEX_AGENT_TYPE,
-            ...(cwd ? { projectKey: basename(cwd) } : {}),
-            ruleId: guardHit.rule.id,
-            ruleKind: 'command_guard',
-            decision: 'deny',
-            toolName: toolName || 'shell',
-            target: unwrappedShell,
-            ...(guardHit.rule.assetId !== undefined ? { assetId: guardHit.rule.assetId } : {}),
-          },
-          deps.policyDbPath,
-        );
-        return {
-          stdoutJson: buildCodexDecisionStdout(
-            hookEventKind,
-            'deny',
-            formatCommandGuardReason(guardHit.rule, 'deny'),
-          ),
-        };
-      }
-      isPolicyCommandGuard = true;
-      guardRuleId = guardHit.rule.id;
-      guardAssetId = guardHit.rule.assetId;
-      permissionReason = formatCommandGuardReason(guardHit.rule, 'confirm');
-    } else {
-      const headlessGitGuardActive =
-        (isHeadlessSession || (isPermissionRequest && isHeadlessRuntimeProcess(cwd, deps.env ?? process.env))) &&
-        isHeadlessGitGuardEnabledSync(deps.homeDir, deps.guardConfigPath);
-      const headlessGitMatch = headlessGitGuardActive
-        ? matchHeadlessGitWriteGuard(unwrappedShell)
-        : undefined;
-      if (headlessGitMatch !== undefined) {
-        isHeadlessGitGate = true;
-        guardRuleId = '无窗防乱推护栏';
-        permissionReason = headlessGitMatch.reason;
-      } else {
-        const dangerousGuardEnabled = isPreToolUse
-          ? (deps.dangerousCommandGuardEnabled ??
-              isDangerousCommandGuardEnabledSync({
-                ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
-                ...(deps.guardConfigPath === undefined ? {} : { configPath: deps.guardConfigPath }),
-                ...(deps.env === undefined ? {} : { env: deps.env }),
-              }))
-          : false;
-        if (dangerousGuardEnabled && shouldPromptDangerousCommand(unwrappedShell)) {
-          isDangerousCommandGate = true;
-          guardRuleId = DANGEROUS_COMMAND_RULE_LABEL;
-          permissionReason = DANGEROUS_COMMAND_REASON;
-        } else if (isPreToolUse) {
-          const efficiencyResult = evaluateEfficiencyPreToolGuard({
-            agent: CODEX_AGENT_TYPE,
-            sessionId,
-            cwd,
-            toolName,
-            toolInput: fileGuardToolInput,
-            commandOverride: unwrappedShell,
-            nowMs: nowFn(),
-            ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
-            ...(deps.guardConfigPath === undefined ? {} : { guardConfigPath: deps.guardConfigPath }),
-            ...(deps.guardStateDir === undefined ? {} : { guardStateDir: deps.guardStateDir }),
-            ...(deps.policyDbPath === undefined ? {} : { policyDbPath: deps.policyDbPath }),
-            ...(deps.preventRepeatLargeReadEnabled === undefined
-              ? {}
-              : { preventRepeatLargeReadEnabled: deps.preventRepeatLargeReadEnabled }),
-            ...(deps.preventRunawayCommandEnabled === undefined
-              ? {}
-              : { preventRunawayCommandEnabled: deps.preventRunawayCommandEnabled }),
-          });
-          if (efficiencyResult.decision === 'deny' && efficiencyResult.reason !== undefined) {
-            recordCodexDecision(deps, {
-              action: 'deny',
-              ruleId: efficiencyResult.ruleId ?? 'efficiency_guard',
-              reason: efficiencyResult.reason,
-              command: unwrappedShell,
-              cwd,
-            });
-            return {
-              stdoutJson: buildCodexDecisionStdout('PreToolUse', 'deny', efficiencyResult.reason),
-            };
-          }
+  // 3) PermissionRequest：先检查共享 Stage 3 命令门禁（不受 auto_review 旁路），其余让渡给 auto_review 或灵动岛确认
+  const permCtx = resolveUnifiedHookContext({
+    agent: CODEX_AGENT_TYPE,
+    cwd,
+    sessionId,
+    toolName,
+    toolInput: fileGuardToolInput,
+    ...(unwrappedShell === undefined ? {} : { command: unwrappedShell }),
+    nowMs: nowFn(),
+    ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
+    ...(deps.vigilRoot === undefined ? {} : { vigilRoot: deps.vigilRoot }),
+    ...(deps.policyDbPath === undefined ? {} : { dbPath: deps.policyDbPath }),
+    ...(deps.guardConfigPath === undefined ? {} : { guardConfigPath: deps.guardConfigPath }),
+    ...(deps.globalPolicyPath === undefined ? {} : { globalPolicyPath: deps.globalPolicyPath }),
+    ...(deps.policy === undefined ? {} : { policy: deps.policy }),
+    ...(deps.env === undefined ? {} : { env: deps.env }),
+  });
+  const permStage3 = evaluateCommandPreToolGuard(permCtx, {
+    checkHeadlessGit: isHeadlessSession,
+    checkDangerousCommand: false,
+    recordPolicyHitOnDeny: true,
+  });
 
-          const steeringDirective = consumePreToolSteering();
-          if (steeringDirective !== undefined) {
-            if (steeringDirective.mode === 'hard_brake') {
-              return buildHardBrakeDenyResult(steeringDirective.formattedHookMessage);
-            }
-            softSteeringContext = steeringDirective.formattedHookMessage;
-          }
-          await emitPreToolStart();
-          return buildPreToolUseContextResult(buildAllowAdditionalContext());
-        }
-      }
-    }
+  if (permStage3.decision === 'deny') {
+    const denyReason = permStage3.reason ?? '命中命令安全拦截';
+    recordCodexDecision(deps, {
+      action: 'deny',
+      ruleId: permStage3.ruleId ?? 'command_guard',
+      reason: denyReason,
+      command: unwrappedShell ?? toolName,
+      cwd,
+    });
+    return {
+      stdoutJson: buildCodexDecisionStdout('PermissionRequest', 'deny', denyReason),
+    };
   }
 
-  // 4) approvals_reviewer = auto_review / guardian_subagent 仅让渡 Codex 原生权限弹窗；
-  //    任何 Vigil 确定性门禁（commandGuards / 无窗防乱推护栏）已优先判定且绝不被旁路。
-  if (guardRuleId === undefined && isAutoReview) {
+  const hasStage3Confirm = permStage3.decision === 'confirm';
+  if (!hasStage3Confirm && isAutoReview) {
     return {};
   }
 
-  if (isPermissionRequest) {
-    await sendBeacon(
-      buildCodexBeaconEvent('ui_prompt_start', root, toolInput, nowFn(), terminal, {
-        promptMessage: `Codex 请求授权：${toolName || '工具调用'}`,
-      }),
-    );
-  }
+  const guardRuleId = hasStage3Confirm ? permStage3.ruleId : undefined;
+  const guardAssetId = hasStage3Confirm ? permStage3.assetId : undefined;
+  const isPolicyCommandGuard = hasStage3Confirm && permStage3.source === 'command_guard';
+  const isHeadlessGitGate = hasStage3Confirm && permStage3.source === 'headless_git';
+  const permissionReason =
+    (hasStage3Confirm ? permStage3.reason : undefined) ?? 'Codex 正在等待操作授权确认';
+
+  await sendBeacon(
+    buildCodexBeaconEvent('ui_prompt_start', root, toolInput, nowFn(), terminal, {
+      promptMessage: `Codex 请求授权：${toolName || '工具调用'}`,
+    }),
+  );
 
   try {
     const commandSummary = shellCommandForRules ?? summarizeCodexInput(toolName || 'tool', toolInput);
@@ -1934,7 +2072,7 @@ export async function handleCodexHook(
         recordPolicyHitBestEffort(
           {
             agent: CODEX_AGENT_TYPE,
-            ...(cwd ? { projectKey: basename(cwd) } : {}),
+            ...(permCtx.projectKey === undefined ? {} : { projectKey: permCtx.projectKey }),
             ruleId: guardRuleId,
             ruleKind: 'command_guard',
             decision: 'deny',
@@ -1946,27 +2084,16 @@ export async function handleCodexHook(
         );
       }
       return {
-        stdoutJson: buildCodexDecisionStdout(hookEventKind, 'deny', denyReason),
+        stdoutJson: buildCodexDecisionStdout('PermissionRequest', 'deny', denyReason),
       };
     }
 
-    if (isPreToolUse) {
-      const steeringDirective = consumePreToolSteering();
-      if (steeringDirective !== undefined) {
-        if (steeringDirective.mode === 'hard_brake') {
-          return buildHardBrakeDenyResult(steeringDirective.formattedHookMessage);
-        }
-        softSteeringContext = steeringDirective.formattedHookMessage;
-      }
-      await emitPreToolStart();
-    }
-
-    if (response.action === 'always_allow') {
+    if (response.action === 'always_allow' || response.action === 'allow') {
       if (isPolicyCommandGuard && guardRuleId !== undefined) {
         recordPolicyHitBestEffort(
           {
             agent: CODEX_AGENT_TYPE,
-            ...(cwd ? { projectKey: basename(cwd) } : {}),
+            ...(permCtx.projectKey === undefined ? {} : { projectKey: permCtx.projectKey }),
             ruleId: guardRuleId,
             ruleKind: 'command_guard',
             decision: 'allow',
@@ -1977,49 +2104,22 @@ export async function handleCodexHook(
           deps.policyDbPath,
         );
       }
-      if (!isHeadlessGitGate && !isDangerousCommandGate && shellCommandForRules !== undefined) {
+      if (
+        response.action === 'always_allow' &&
+        !isHeadlessGitGate &&
+        shellCommandForRules !== undefined
+      ) {
         const rulesPath = deps.rulesPath ?? defaultCodexRulesPath(deps.codexRoot);
         await appendCodexPrefixRule(shellCommandForRules, rulesPath).catch(() => false);
       } else if (
+        response.action === 'always_allow' &&
         !isHeadlessGitGate &&
-        !isDangerousCommandGate &&
         parseCodexMcpToolName(toolName) !== undefined
       ) {
         await persistCodexMcpToolApproval(toolName, configTomlPath).catch(() => false);
       }
       return {
-        stdoutJson: buildCodexDecisionStdout(
-          hookEventKind,
-          'allow',
-          undefined,
-          buildAllowAdditionalContext(),
-        ),
-      };
-    }
-
-    if (response.action === 'allow') {
-      if (isPolicyCommandGuard && guardRuleId !== undefined) {
-        recordPolicyHitBestEffort(
-          {
-            agent: CODEX_AGENT_TYPE,
-            ...(cwd ? { projectKey: basename(cwd) } : {}),
-            ruleId: guardRuleId,
-            ruleKind: 'command_guard',
-            decision: 'allow',
-            toolName: toolName || 'shell',
-            target: commandSummary,
-            ...(guardAssetId !== undefined ? { assetId: guardAssetId } : {}),
-          },
-          deps.policyDbPath,
-        );
-      }
-      return {
-        stdoutJson: buildCodexDecisionStdout(
-          hookEventKind,
-          'allow',
-          undefined,
-          buildAllowAdditionalContext(),
-        ),
+        stdoutJson: buildCodexDecisionStdout('PermissionRequest', 'allow'),
       };
     }
 
@@ -2035,7 +2135,7 @@ export async function handleCodexHook(
         recordPolicyHitBestEffort(
           {
             agent: CODEX_AGENT_TYPE,
-            ...(cwd ? { projectKey: basename(cwd) } : {}),
+            ...(permCtx.projectKey === undefined ? {} : { projectKey: permCtx.projectKey }),
             ruleId: guardRuleId,
             ruleKind: 'command_guard',
             decision: 'confirm',
@@ -2048,13 +2148,11 @@ export async function handleCodexHook(
       }
     }
 
-    return isPreToolUse ? buildPreToolUseContextResult(buildAllowAdditionalContext()) : {};
+    return {};
   } finally {
-    if (isPermissionRequest) {
-      await sendBeacon(
-        buildCodexBeaconEvent('ui_prompt_end', root, toolInput, nowFn(), terminal),
-      ).catch(() => false);
-    }
+    await sendBeacon(
+      buildCodexBeaconEvent('ui_prompt_end', root, toolInput, nowFn(), terminal),
+    ).catch(() => false);
   }
 }
 
@@ -2591,14 +2689,69 @@ export function buildCodexHookCommand(cliDistPath: string, nodeExecutable?: stri
   return buildVigilHookCommand(cliDistPath, 'hook codex', nodeExecutable);
 }
 
+function isCodexFeaturesHooksEnabledSync(configTomlPath: string): boolean {
+  let raw: string;
+  try {
+    raw = readFileSync(configTomlPath, 'utf8');
+  } catch {
+    return false;
+  }
+  const statements = parseTomlStatements(raw);
+  let currentSection: readonly string[] | undefined;
+  let hooksEnabled = false;
+  for (const stmt of statements) {
+    if (stmt.kind === 'table_header') {
+      currentSection = stmt.path;
+      continue;
+    }
+    if (stmt.kind === 'array_table_header') {
+      currentSection = undefined;
+      continue;
+    }
+    if (stmt.kind !== 'key_value') continue;
+    const valText = raw.slice(stmt.valueStart, stmt.valueEnd).trim();
+    if (currentSection === undefined && samePath(stmt.keyPath, ['features', 'hooks'])) {
+      hooksEnabled = isSimpleBoolTrue(valText);
+    } else if (
+      currentSection !== undefined &&
+      samePath(currentSection, ['features']) &&
+      samePath(stmt.keyPath, ['hooks'])
+    ) {
+      hooksEnabled = isSimpleBoolTrue(valText);
+    } else if (currentSection === undefined && samePath(stmt.keyPath, ['features'])) {
+      if (/\bhooks\s*=\s*true\b/u.test(valText)) {
+        hooksEnabled = true;
+      } else if (/\bhooks\s*=\s*false\b/u.test(valText)) {
+        hooksEnabled = false;
+      }
+    }
+  }
+  return hooksEnabled;
+}
+
 export function isCodexHookInstalled(
-  options: { readonly hooksPath?: string; readonly codexRoot?: string } = {},
+  options: {
+    readonly hooksPath?: string;
+    readonly codexRoot?: string;
+    readonly configTomlPath?: string;
+  } = {},
 ): boolean {
   const hooksPath = options.hooksPath ?? defaultCodexHooksPath(options.codexRoot);
+  const configTomlPath =
+    options.configTomlPath ??
+    (options.hooksPath !== undefined
+      ? join(dirname(options.hooksPath), 'config.toml')
+      : defaultCodexConfigTomlPath(options.codexRoot));
   try {
     const raw = readFileSync(hooksPath, 'utf8');
     const parsed = parseJsoncObject(raw, hooksPath);
-    return hasVigilHookInMap(asRecord(parsed.hooks), HOOK_MARKER_SUBSTRINGS);
+    if (!hasVigilHookInMap(asRecord(parsed.hooks), HOOK_MARKER_SUBSTRINGS)) {
+      return false;
+    }
+    if (existsSync(configTomlPath) && !isCodexFeaturesHooksEnabledSync(configTomlPath)) {
+      return false;
+    }
+    return true;
   } catch {
     return false;
   }

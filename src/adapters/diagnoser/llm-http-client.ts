@@ -46,6 +46,8 @@ export interface LlmCompletionResponse {
   readonly resolvedEndpoint: string;
   readonly httpStatus: number;
   readonly usage: LlmTokenUsage;
+  readonly finishReason?: string;
+  readonly truncated?: boolean;
 }
 
 export interface TestLlmEndpointRequest {
@@ -61,12 +63,19 @@ export interface TestLlmEndpointRequest {
 export class LlmHttpError extends Error {
   readonly httpStatus?: number;
   readonly resolvedEndpoint: string;
+  readonly usage?: LlmTokenUsage;
 
-  constructor(message: string, resolvedEndpoint: string, httpStatus?: number) {
+  constructor(
+    message: string,
+    resolvedEndpoint: string,
+    httpStatus?: number,
+    usage?: LlmTokenUsage,
+  ) {
     super(message);
     this.name = 'LlmHttpError';
     this.resolvedEndpoint = resolvedEndpoint;
     this.httpStatus = httpStatus;
+    this.usage = usage;
   }
 }
 
@@ -216,9 +225,13 @@ function extractTextFromResponse(
         const texts: string[] = [];
         for (const item of output) {
           const itemRecord = asRecord(item);
-          const contentList = itemRecord?.['content'];
-          if (!Array.isArray(contentList)) continue;
-          for (const part of contentList) {
+          const contentRaw = itemRecord?.['content'];
+          if (typeof contentRaw === 'string' && contentRaw.trim().length > 0) {
+            texts.push(contentRaw);
+            continue;
+          }
+          if (!Array.isArray(contentRaw)) continue;
+          for (const part of contentRaw) {
             const partRecord = asRecord(part);
             if (partRecord === undefined) continue;
             const partType = partRecord['type'];
@@ -232,6 +245,16 @@ function extractTextFromResponse(
         }
         const joined = texts.join('\n').trim();
         if (joined.length > 0) return joined;
+      }
+
+      if (root['status'] === 'incomplete') {
+        const reason = asRecord(root['incomplete_details'])?.['reason'];
+        const detail = typeof reason === 'string' && reason.trim().length > 0 ? reason.trim() : 'incomplete';
+        throw new LlmHttpError(
+          `模型输出未完成（${detail}），未生成最终正文（若为深度思考模型请增大输出上限或换用轻量模型）`,
+          resolvedEndpoint,
+          httpStatus,
+        );
       }
 
       throw new LlmHttpError('响应缺少 output_text 或 output[].content[].text', resolvedEndpoint, httpStatus);
@@ -285,6 +308,53 @@ function extractUsageFromResponse(body: unknown, apiFormat: LlmApiFormat): LlmTo
       const totalTokens = promptTokens + completionTokens;
       const promptCacheHitTokens = readTokenCount(usage['cache_read_input_tokens']) ?? 0;
       return { promptTokens, completionTokens, totalTokens, promptCacheHitTokens };
+    }
+  }
+}
+
+export function extractFinishInfoFromResponse(
+  body: unknown,
+  apiFormat: LlmApiFormat,
+): { readonly finishReason?: string; readonly truncated: boolean } {
+  const root = asRecord(body);
+  if (root === undefined) return { truncated: false };
+
+  switch (apiFormat) {
+    case 'openai-completions': {
+      const choices = root['choices'];
+      const firstChoice = Array.isArray(choices) && choices.length > 0 ? asRecord(choices[0]) : undefined;
+      const rawReason = firstChoice?.['finish_reason'];
+      const finishReason = typeof rawReason === 'string' && rawReason.trim().length > 0
+        ? rawReason.trim()
+        : undefined;
+      return {
+        ...(finishReason !== undefined ? { finishReason } : {}),
+        truncated: finishReason === 'length',
+      };
+    }
+    case 'openai-responses': {
+      const status = root['status'];
+      if (status === 'incomplete') {
+        const rawReason = asRecord(root['incomplete_details'])?.['reason'];
+        const finishReason = typeof rawReason === 'string' && rawReason.trim().length > 0
+          ? rawReason.trim()
+          : 'incomplete';
+        return { finishReason, truncated: true };
+      }
+      if (typeof status === 'string' && status.trim().length > 0) {
+        return { finishReason: status.trim(), truncated: false };
+      }
+      return { truncated: false };
+    }
+    case 'anthropic-messages': {
+      const rawReason = root['stop_reason'];
+      const finishReason = typeof rawReason === 'string' && rawReason.trim().length > 0
+        ? rawReason.trim()
+        : undefined;
+      return {
+        ...(finishReason !== undefined ? { finishReason } : {}),
+        truncated: finishReason === 'max_tokens',
+      };
     }
   }
 }
@@ -372,14 +442,29 @@ export async function callLlmCompletion(req: LlmCompletionRequest): Promise<LlmC
     clearTimeout(timer);
   }
 
-  const text = extractTextFromResponse(parsedBody, apiFormat, resolvedEndpoint, httpStatus);
   const usage = extractUsageFromResponse(parsedBody, apiFormat);
+  let text: string;
+  try {
+    text = extractTextFromResponse(parsedBody, apiFormat, resolvedEndpoint, httpStatus);
+  } catch (error) {
+    if (
+      error instanceof LlmHttpError &&
+      error.usage === undefined &&
+      (usage.totalTokens > 0 || usage.promptTokens > 0 || usage.completionTokens > 0)
+    ) {
+      throw new LlmHttpError(error.message, error.resolvedEndpoint, error.httpStatus, usage);
+    }
+    throw error;
+  }
+  const finishInfo = extractFinishInfoFromResponse(parsedBody, apiFormat);
 
   return {
     text,
     resolvedEndpoint,
     httpStatus,
     usage,
+    ...(finishInfo.finishReason !== undefined ? { finishReason: finishInfo.finishReason } : {}),
+    truncated: finishInfo.truncated,
   };
 }
 
@@ -415,9 +500,11 @@ export async function testLlmEndpoint(req: TestLlmEndpointRequest): Promise<LlmC
       model,
       httpStatus: result.httpStatus,
       replyPreview: result.text.trim().slice(0, 120),
+      usage: result.usage,
     };
   } catch (error) {
     const httpStatus = error instanceof LlmHttpError ? error.httpStatus : undefined;
+    const usage = error instanceof LlmHttpError ? error.usage : undefined;
     const rawMessage = error instanceof Error && error.message.trim().length > 0
       ? error.message.trim()
       : '未知错误';
@@ -430,6 +517,7 @@ export async function testLlmEndpoint(req: TestLlmEndpointRequest): Promise<LlmC
       apiFormat,
       model,
       ...(httpStatus !== undefined ? { httpStatus } : {}),
+      ...(usage !== undefined ? { usage } : {}),
       errorMessage,
     };
   }

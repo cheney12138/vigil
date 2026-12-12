@@ -8,6 +8,16 @@ import type {
   PendingHeadlessSteeringSummary,
   WaveSteeringCapabilities,
 } from './headless-control.js';
+import type {
+  AtomDetectorId,
+  DistilledObservabilitySnapshot,
+  DistillPolicyConfig,
+  GateDecisionStep,
+  LegacyAssetAuditFinding,
+  LiveDistillPrompt,
+  RejectedAtomRecord,
+  UpgradeMigrationNotice,
+} from './distillation/types.js';
 
 export type {
   ExecutionSurface,
@@ -357,6 +367,8 @@ export interface FileConflictDetail {
   readonly agentLabels: readonly string[];
 }
 
+export type StalledActionability = 'action_required' | 'wait_for_timeout';
+
 export interface GuardrailAlert {
   readonly code: GuardrailCode;
   readonly severity: 'red' | 'amber';
@@ -366,6 +378,8 @@ export interface GuardrailAlert {
   readonly reason: string;
   /** Surgical 0-token steering prompt naming exact files/errors */
   readonly steeringPrompt: string;
+  /** Optional host-aware next-step action hint shown on cards */
+  readonly actionHint?: string;
 }
 
 export type StopAttributionKind =
@@ -841,6 +855,7 @@ export interface WaveWorkerSummary {
   readonly steeringGuidance?: SteeringGuidance;
   readonly multicaIssue?: MulticaIssueContext;
   readonly stalledDetail?: string;
+  readonly stalledActionability?: StalledActionability;
 }
 
 export interface WorkWave {
@@ -1088,6 +1103,10 @@ export interface StalledCommandDiagnosis {
   readonly diagnosisHeadline: string;
   /** Targeted post-Esc steering prompt tailored to the anti-pattern & probe verdict. */
   readonly steeringPrompt: string;
+  /** Whether the stalled command requires user intervention or can wait for bounded tool timeout. */
+  readonly actionability?: StalledActionability;
+  /** Host-aware human-readable Chinese action hint for the stalled command. */
+  readonly actionHint?: string;
 }
 
 export interface DiscoveredSession {
@@ -1144,6 +1163,9 @@ export interface AssetShadowReplaySummary {
   readonly confidenceLevel: AssetShadowReplayConfidence;
   readonly headline: string;
   readonly sampleMatches?: readonly string[];
+  readonly verified?: boolean;
+  readonly sampleFalsePositives?: readonly string[];
+  readonly overBroadWarning?: string;
 }
 
 export interface AssetCandidate {
@@ -1178,6 +1200,35 @@ export interface AssetCandidate {
   readonly violatedAssetId?: string;
   readonly violationCount?: number;
   readonly shadowReplay?: AssetShadowReplaySummary;
+  readonly detectorId?: AtomDetectorId;
+  readonly detectorLabel?: string;
+  readonly decisionTrace?: readonly GateDecisionStep[];
+  readonly overBroadWarning?: string;
+  readonly downgradedFromL3Reason?: string;
+  readonly triggeredInLiveFlow?: boolean;
+  readonly originModel?: string;
+}
+
+export interface DistillIdleBudgetStatus {
+  readonly usedToday: number;
+  readonly dailyLimit: number;
+  readonly dateKey: string;
+  readonly hasLlmConfigured: boolean;
+  readonly pendingSemanticCount?: number;
+  readonly lastRunModel?: string;
+  readonly manualDefaultMigratedNotice?: boolean;
+}
+
+export interface AssetWorkbenchSnapshot {
+  readonly candidates: readonly AssetCandidate[];
+  readonly rejectedCandidates: readonly RejectedAtomRecord[];
+  readonly distillPolicy: DistillPolicyConfig;
+  readonly migrationNotice?: UpgradeMigrationNotice;
+  readonly legacyAuditFindings: readonly LegacyAssetAuditFinding[];
+  readonly idleBudgetStatus: DistillIdleBudgetStatus;
+  readonly livePrompts: readonly LiveDistillPrompt[];
+  readonly unreadCandidateCount: number;
+  readonly observability?: DistilledObservabilitySnapshot;
 }
 
 export type AssetReviewVerdict = 'promote' | 'narrow_scope' | 'redundant' | 'low_value';
@@ -1208,6 +1259,9 @@ export interface AssetAiReview {
   readonly modelId: string;
   readonly verdict: AssetReviewVerdict;
   readonly summary: string;
+  readonly whyDistilled?: string;
+  readonly applicability?: string;
+  readonly adoptionAdvice?: string;
   readonly risks: readonly string[];
   readonly coveredBy?: AssetReviewCoveredBy;
   readonly proposals: readonly AssetReviewProposal[];
@@ -1260,6 +1314,23 @@ export type HarnessPlaybookId =
   | 'small-task-fast-path'
   | 'targeted-verify-first';
 
+export { DEFAULT_DINGTALK_STREAM_CONFIG } from './remote-notify.js';
+export type {
+  DingtalkStreamConfig,
+  OutboundChannelDispatchResult,
+  OutboundNotifyChannelConfig,
+  OutboundNotifyChannelKind,
+  OutboundNotifyDispatchKind,
+  OutboundNotifyEventKind,
+  OutboundNotifyMessage,
+  OutboundNotifySeverity,
+  RemoteNotifyConfig,
+  RemoteNotifyQuietHours,
+  UserPresenceState,
+} from './remote-notify.js';
+export type { DingtalkCardAction } from './dingtalk-card-action.js';
+export type * from './distillation/types.js';
+export type * from './distillation/retrospective-types.js';
 export type * from './managed-artifacts.js';
 export type * from './llm-config.js';
 export type {

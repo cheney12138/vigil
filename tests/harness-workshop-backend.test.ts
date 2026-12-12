@@ -28,10 +28,14 @@ import {
   defaultHarnessPackTargetPath,
   installHarnessPack,
   isHarnessPackInstalledSync,
+  isHarnessPackPinnedToTopSync,
+  promoteHarnessPackToTop,
   readInstalledHarnessPlaybooksSync,
   setHarnessPlaybookEnabled,
 } from '../src/app/harness-pack.js';
-import type { HarnessPlaybookId, HarnessWorkshopSnapshot } from '../src/ports/index.js';
+import { UnixSocketClient } from '../src/adapters/ipc/unix-socket-client.js';
+import { UnixSocketServer } from '../src/adapters/ipc/unix-socket-server.js';
+import type { HarnessPlaybookId, HarnessWorkshopSnapshot, IpcServerMessage } from '../src/ports/index.js';
 
 const tempDirs: string[] = [];
 const originalSmartflowDbEnv = process.env['AGENT_PULSE_SMARTFLOW_DB_PATH'];
@@ -1289,5 +1293,198 @@ describe('Phase 4B Harness Workshop Backend', () => {
     expect(adapterSource).not.toMatch(/from\s+['"]\.\.\/\.\.\/app\//u);
     expect(adapterSource).toContain("from '../../domain/harness-playbooks.js'");
     expect(adapterSource).toContain("from '../../domain/fence-codec.js'");
+  });
+
+  it('11. promoteHarnessPackToTop + SourceRegistry promote_harness_pack_top + IPC roundtrip + rulePinnedToTop', async () => {
+    const home = await makeTempDir('vigil-promote-top-');
+    const codexPath = defaultHarnessPackTargetPath('codex', { homeDir: home });
+    const userRules = '# Codex User Rules\n\n- Keep PRs small.\n';
+    await mkdir(path.dirname(codexPath), { recursive: true });
+    await writeFile(codexPath, userRules, 'utf8');
+
+    // Before install: promoteHarnessPackToTop returns installed=false, changed=false
+    const notInstalled = await promoteHarnessPackToTop({ sourceId: 'codex', homeDir: home });
+    expect(notInstalled.installed).toBe(false);
+    expect(notInstalled.changed).toBe(false);
+    expect(isHarnessPackPinnedToTopSync(codexPath)).toBe(false);
+
+    const recorded: HarnessAdoptionRecordInput[] = [];
+    const registry = createTestRegistry(home, {
+      adoptionRecorder: {
+        record(input) {
+          recorded.push(input);
+        },
+      },
+    });
+
+    // Uninstalled via SourceRegistry -> ok: false
+    const failRes = await registry.applyControl({
+      sourceId: 'codex',
+      op: 'promote_harness_pack_top',
+    });
+    expect(failRes.ok).toBe(false);
+
+    // Enable checklist-anchoring -> appended to bottom, so pinned=false
+    await registry.applyControl({
+      sourceId: 'codex',
+      op: 'set_harness_playbook',
+      playbookId: 'checklist-anchoring',
+      enabled: true,
+    });
+    expect(isHarnessPackPinnedToTopSync(codexPath)).toBe(false);
+
+    // Wire HarnessWorkshopService with injectable resolvers + low_compliance insight
+    const dbPath = path.join(home, '.smartflow', 'trace.db');
+    const store = new SqliteTraceStore(dbPath);
+    store.close();
+    const broadcasts: HarnessWorkshopSnapshot[] = [];
+
+    const service = new HarnessWorkshopService({
+      dbPath,
+      resolvePlaybooksForSource: (sourceId) => registry.getInstalledHarnessPlaybooks(sourceId),
+      resolveRulePinnedToTopForSource: (sourceId) =>
+        isHarnessPackPinnedToTopSync(defaultHarnessPackTargetPath(sourceId, { homeDir: home })),
+      onUpdate: (snapshot) => broadcasts.push(snapshot),
+      auditRunner: async () => ({
+        durationMs: 5,
+        days: 30,
+        sinceMs: 0,
+        minSamples: 5,
+        scannedSessions: 5,
+        totalEpisodes: 5,
+        readOnlyEpisodes: 0,
+        mutatingEpisodes: 5,
+        scaleCounts: { S: 0, M: 5, L: 0 },
+        report: { minSamples: 5, matrix: [], internalComparisons: [], insights: [] },
+        topParallelizableEpisodes: [],
+        topUnplannedReworkEpisodes: [],
+        topSmallTaskOverheadEpisodes: [],
+        topUnverifiedMutationEpisodes: [],
+        abReport: {
+          minSamples: 5,
+          trackedAgents: 1,
+          activeAgents: 1,
+          events: [],
+          evaluations: [],
+          playbookEvaluations: [
+            {
+              agent: 'codex',
+              playbookId: 'checklist-anchoring',
+              isActive: true,
+              adoptedAt: 1000,
+              disabledAt: null,
+              status: 'evaluated',
+              verdict: 'low_compliance',
+              minSamples: 5,
+              afterSampleCount: 5,
+              beforeSampleCount: 5,
+              complianceRate: 0.1,
+              complianceDelta: -0.1,
+              netBenefitScore: 0,
+              warnings: [],
+              recommendation: '建议置顶',
+            },
+          ],
+        },
+      }),
+    });
+
+    const snapBeforePromote = await service.refresh();
+    const codexBefore = snapBeforePromote.playbooks
+      .find((p) => p.id === 'checklist-anchoring')!
+      .agents.find((a) => a.sourceId === 'codex')!;
+    const piDisabled = snapBeforePromote.playbooks
+      .find((p) => p.id === 'checklist-anchoring')!
+      .agents.find((a) => a.sourceId === 'pi')!;
+    expect(codexBefore.enabled).toBe(true);
+    expect(codexBefore.rulePinnedToTop).toBe(false);
+    expect(piDisabled.enabled).toBe(false);
+    expect(piDisabled.rulePinnedToTop).toBeUndefined();
+    expect('rulePinnedToTop' in piDisabled).toBe(false);
+
+    const lowComplianceInsight = snapBeforePromote.insights.find(
+      (i) => i.kind === 'ab_low_compliance' && i.agent === 'codex',
+    );
+    expect(lowComplianceInsight?.summary).toContain('一键置顶规则提高权重');
+
+    // Promote via UnixSocketServer IPC source_control
+    const socketPath = path.join(home, 'pulse.sock');
+    const server = new UnixSocketServer({ socketPath });
+    await server.start({
+      getSnapshot: () => [],
+      onSourceControl: async (control) => {
+        const res = await registry.applyControl(control);
+        if (res.ok && control.op === 'promote_harness_pack_top') {
+          service.syncLocalPlaybookStates();
+        }
+        return res;
+      },
+    });
+
+    const client = new UnixSocketClient({ socketPath, reconnect: false });
+    const msgs: IpcServerMessage[] = [];
+    client.onMessage((m) => msgs.push(m));
+    try {
+      await client.connect();
+      client.send({
+        type: 'source_control',
+        control: { sourceId: 'codex', op: 'promote_harness_pack_top' },
+      });
+
+      const deadline = Date.now() + 3000;
+      let ack: Extract<IpcServerMessage, { type: 'ack' }> | undefined;
+      let sourceUpdate: Extract<IpcServerMessage, { type: 'agent_sources_update' }> | undefined;
+      while (Date.now() < deadline) {
+        ack = msgs.find(
+          (m): m is Extract<IpcServerMessage, { type: 'ack' }> =>
+            m.type === 'ack' && m.requestType === 'source_control',
+        );
+        sourceUpdate = msgs.find(
+          (m): m is Extract<IpcServerMessage, { type: 'agent_sources_update' }> =>
+            m.type === 'agent_sources_update' &&
+            m.lastResult?.sourceId === 'codex' &&
+            m.lastResult?.op === 'promote_harness_pack_top',
+        );
+        if (ack !== undefined && sourceUpdate !== undefined) break;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      expect(ack?.ok).toBe(true);
+      expect(ack?.detail).toContain('置顶至规则文件顶部');
+      expect(sourceUpdate?.lastResult?.ok).toBe(true);
+      expect(sourceUpdate?.lastResult?.message).toContain('置顶至规则文件顶部');
+      expect(isHarnessPackPinnedToTopSync(codexPath)).toBe(true);
+      const promotedContent = await readFile(codexPath, 'utf8');
+      expect(promotedContent.startsWith('<!-- vigil-managed:start')).toBe(true);
+      expect(promotedContent).toContain(userRules.trim());
+
+      // Recorded adoption with note: 'promoted_to_top'
+      expect(recorded.at(-1)).toEqual({
+        agent: 'codex',
+        packVersion: 'v2:checklist-anchoring',
+        action: 'enabled',
+        targetPath: '~/.codex/AGENTS.md',
+        note: 'promoted_to_top',
+      });
+
+      // HarnessWorkshopService synced rulePinnedToTop=true and broadcast update
+      const lastSnap = broadcasts.at(-1)!;
+      const codexAfter = lastSnap.playbooks
+        .find((p) => p.id === 'checklist-anchoring')!
+        .agents.find((a) => a.sourceId === 'codex')!;
+      expect(codexAfter.rulePinnedToTop).toBe(true);
+
+      // Second promote is idempotent (ok: true, no duplicate adoption record)
+      const countBefore = recorded.length;
+      const secondRes = await registry.applyControl({
+        sourceId: 'codex',
+        op: 'promote_harness_pack_top',
+      });
+      expect(secondRes.ok).toBe(true);
+      expect(secondRes.message).toContain('已在规则文件顶部');
+      expect(recorded.length).toBe(countBefore);
+    } finally {
+      await client.close();
+      await server.stop();
+    }
   });
 });

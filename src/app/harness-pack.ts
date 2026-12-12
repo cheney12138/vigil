@@ -17,7 +17,9 @@ import { join } from 'node:path';
 
 import {
   findManagedFenceSpan,
+  isManagedFencePinnedToTop,
   parsePlaybooksFromFenceContent,
+  promoteManagedFenceToTop,
   removeManagedFence,
   upsertManagedFence,
 } from '../domain/fence-codec.js';
@@ -238,6 +240,15 @@ export function isHarnessPackInstalledSync(targetPath: string): boolean {
   }
 }
 
+export function isHarnessPackPinnedToTopSync(targetPath: string): boolean {
+  try {
+    const content = readFileSync(targetPath, 'utf8');
+    return isManagedFencePinnedToTop(content);
+  } catch {
+    return false;
+  }
+}
+
 async function uninstallBlockFromFile(params: {
   readonly targetPath: string;
   readonly displayPath: string;
@@ -441,5 +452,48 @@ export async function setHarnessPlaybookEnabled(
   return {
     ...res,
     enabledPlaybooks: nextPlaybooks,
+  };
+}
+
+export async function promoteHarnessPackToTop(
+  options: {
+    readonly sourceId: ManagedAgentSourceId;
+    readonly targetPath?: string;
+  } & HarnessPackPathOptions,
+): Promise<SetHarnessPlaybookResult> {
+  if (!isHarnessPackSupported(options.sourceId)) {
+    throw new Error(`${options.sourceId} 暂不支持 Harness Efficacy Pack`);
+  }
+
+  const sourceId = options.sourceId;
+  const targetPath = options.targetPath ?? defaultHarnessPackTargetPath(sourceId, options);
+  const displayPath = harnessPackDisplayPath(sourceId) ?? targetPath;
+  const existing = await readOptionalTextFile(targetPath);
+
+  if (existing === undefined || findManagedFenceSpan(existing) === undefined) {
+    return {
+      targetPath,
+      displayPath,
+      packVersion: formatHarnessPackVersion([]),
+      installed: false,
+      changed: false,
+      enabledPlaybooks: [],
+    };
+  }
+
+  const nextContent = promoteManagedFenceToTop(existing);
+  const changed = nextContent !== existing;
+  if (changed) {
+    await writeTextFilePreservingSymlink(targetPath, nextContent);
+  }
+
+  const enabledPlaybooks = parsePlaybooksFromFenceContent(nextContent);
+  return {
+    targetPath,
+    displayPath,
+    packVersion: formatHarnessPackVersion(enabledPlaybooks),
+    installed: true,
+    changed,
+    enabledPlaybooks,
   };
 }

@@ -85,6 +85,24 @@ const ROLE_KEYWORD_PATTERN =
 const PUNCT_EDGE_PATTERN = /^[\s,，、:：;；。.…\-—–|>》*#]+|[\s,，、:：;；。.…\-—–|]+$/gu;
 /** 编号/项目符号前缀：`1.` `2、` `- ` `• ` `## ` —— 展示时只是噪声。 */
 const LIST_PREFIX_PATTERN = /^\s*(?:\d+[.)、]|[-*•·]|#+)\s*/u;
+const ASSIGNMENT_PREFIX_PATTERN = /^(?:你是|请你作为|你负责|请负责)\s*(?:[:：,，]\s*)?/u;
+const TRAILING_ISOLATED_PUNCT_PATTERN = /[(（\[【「『:：,，、;；\-—–|\s]+$/u;
+const BRACKET_PAIRS: Readonly<Record<string, string>> = {
+  '(': ')',
+  '（': '）',
+  '[': ']',
+  '【': '】',
+  '「': '」',
+  '『': '』',
+};
+const CLOSING_TO_OPENING: Readonly<Record<string, string>> = {
+  ')': '(',
+  '）': '（',
+  ']': '[',
+  '】': '【',
+  '」': '「',
+  '』': '『',
+};
 
 function collapseWhitespace(text: string): string {
   return text.replace(/\s+/gu, ' ').trim();
@@ -449,6 +467,61 @@ export function cleanPromptText(raw: string): string {
   return clipText(stripListPrefix(tidied), MAX_CLEAN_CHARS);
 }
 
+function stripUnclosedTrailingBrackets(text: string): string {
+  const stack: Array<{ open: string; index: number }> = [];
+  for (let index = 0; index < text.length; index += 1) {
+    const ch = text[index];
+    if (ch === undefined) continue;
+    if (BRACKET_PAIRS[ch] !== undefined) {
+      stack.push({ open: ch, index });
+      continue;
+    }
+    const expectedOpen = CLOSING_TO_OPENING[ch];
+    if (expectedOpen !== undefined) {
+      for (let j = stack.length - 1; j >= 0; j -= 1) {
+        if (stack[j]?.open === expectedOpen) {
+          stack.splice(j, 1);
+          break;
+        }
+      }
+    }
+  }
+  const earliest = stack[0];
+  if (earliest === undefined) {
+    return text;
+  }
+  const before = text.slice(0, earliest.index).trimEnd();
+  if (before.length > 0) {
+    return before;
+  }
+  return text.replace(/^[(（\[【「『\s]+/u, '').trim();
+}
+
+/**
+ * 清理并截断子任务展示标题：
+ * - 剥离「你是 / 请你作为 / 你负责 / 请负责」指派口头禅前缀；
+ * - 截断时自动清理末尾未闭合左括号及残缺片段，同时保留完整闭合短括号；
+ * - 清理尾部孤立标点。
+ */
+export function sanitizeWorkerDisplayTitle(title: string, maxChars = 24): string {
+  const source = collapseWhitespace(typeof title === 'string' ? title : '');
+  if (source.length === 0 || maxChars <= 0) {
+    return '';
+  }
+  let text = source.replace(ASSIGNMENT_PREFIX_PATTERN, '').trim();
+  if (text.length === 0) {
+    return '';
+  }
+  if (text.length > maxChars) {
+    text = CJK_PATTERN.test(text) ? clipText(text, maxChars) : clipWords(text, maxChars);
+  }
+  text = stripUnclosedTrailingBrackets(text);
+  text = text.replace(TRAILING_ISOLATED_PUNCT_PATTERN, '').trim();
+  text = stripUnclosedTrailingBrackets(text);
+  text = text.replace(TRAILING_ISOLATED_PUNCT_PATTERN, '').trim();
+  return text;
+}
+
 /**
  * 压缩成「并行波次 worker」可读的角色标题。
  *
@@ -458,15 +531,21 @@ export function cleanPromptText(raw: string): string {
 export function extractWorkerRoleTitle(prompt: string, stageTitle?: string): string {
   const stage = collapseWhitespace(stageTitle ?? '').replace(PUNCT_EDGE_PATTERN, '');
   if (stage.length >= 2 && stage.length <= MAX_ROLE_CHARS) {
-    return stage;
+    const sanitizedStage = sanitizeWorkerDisplayTitle(stage, MAX_ROLE_CHARS);
+    return sanitizedStage.length > 0 ? sanitizedStage : FALLBACK_ROLE_TITLE;
   }
 
   const cleaned = cleanPromptText(prompt);
   if (cleaned.length === 0) {
-    return stage.length > 0 ? normalizeRole(clipText(stage, MAX_ROLE_CHARS)) : FALLBACK_ROLE_TITLE;
+    if (stage.length > 0) {
+      const sanitizedStage = sanitizeWorkerDisplayTitle(stage, MAX_ROLE_CHARS);
+      return sanitizedStage.length > 0 ? normalizeRole(sanitizedStage) : FALLBACK_ROLE_TITLE;
+    }
+    return FALLBACK_ROLE_TITLE;
   }
   if (cleaned.length <= MAX_ROLE_CHARS) {
-    return normalizeRole(cleaned);
+    const sanitized = sanitizeWorkerDisplayTitle(cleaned, MAX_ROLE_CHARS);
+    return normalizeRole(sanitized.length > 0 ? sanitized : cleaned);
   }
 
   const role =
@@ -475,16 +554,13 @@ export function extractWorkerRoleTitle(prompt: string, stageTitle?: string): str
     extractLocationRoleCore(prompt) ??
     extractLocationRoleCore(cleaned);
   if (role !== undefined && role.length > 0) {
-    return normalizeRole(clipText(role, MAX_ROLE_CHARS));
+    return normalizeRole(sanitizeWorkerDisplayTitle(role, MAX_ROLE_CHARS));
   }
 
   const joined = stripListPrefix(cleaned);
   const clause = stripListPrefix(takeFirstSentence(joined));
   const candidate = clause.length > 0 ? clause : joined;
-  const clipped = CJK_PATTERN.test(candidate)
-    ? clipText(candidate, MAX_ROLE_CHARS)
-    : clipWords(candidate, MAX_ROLE_CHARS);
-  return normalizeRole(clipped);
+  return normalizeRole(sanitizeWorkerDisplayTitle(candidate, MAX_ROLE_CHARS));
 }
 
 /** 标题首尾不带标点（`📎 [截图]. 样式没做好.` => `📎 [截图]. 样式没做好`）。 */

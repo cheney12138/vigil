@@ -357,6 +357,8 @@ struct VigilSegmentedPicker<Option: Hashable>: View {
     let options: [Option]
     let selection: Option
     let titleForOption: (Option) -> String
+    var badgeForOption: ((Option) -> String?)? = nil
+    var badgeTintForOption: ((Option) -> Color)? = nil
     var expands: Bool = true
     let onSelect: (Option) -> Void
 
@@ -368,32 +370,54 @@ struct VigilSegmentedPicker<Option: Hashable>: View {
             ForEach(options, id: \.self) { option in
                 let isSelected = option == selection
                 let isHovered = hoveredOption == option
+                let badge = badgeForOption?(option)
+                let badgeTint = badgeTintForOption?(option) ?? PulsePalette.sky
 
                 Button {
                     onSelect(option)
                 } label: {
-                    Text(titleForOption(option))
-                        .font(isSelected ? VigilSettingsTypography.controlStrong : VigilSettingsTypography.control)
-                        .foregroundStyle(
-                            Color.white.opacity(isSelected ? 0.96 : (isHovered ? 0.85 : 0.62))
-                        )
-                        .lineLimit(1)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
-                        .frame(maxWidth: expands ? .infinity : nil)
-                        .background {
-                            if isSelected {
-                                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                                    .fill(Color.white.opacity(0.14))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                                            .stroke(Color.white.opacity(0.20), lineWidth: 1)
-                                    )
-                            } else if isHovered {
-                                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                                    .fill(Color.white.opacity(0.05))
-                            }
+                    HStack(spacing: 5) {
+                        Text(titleForOption(option))
+                            .font(isSelected ? VigilSettingsTypography.controlStrong : VigilSettingsTypography.control)
+                            .foregroundStyle(
+                                Color.white.opacity(isSelected ? 0.96 : (isHovered ? 0.85 : 0.62))
+                            )
+                            .lineLimit(1)
+
+                        if let badge, !badge.isEmpty {
+                            Text(badge)
+                                .font(.system(size: 10, weight: .semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(isSelected ? PulsePalette.primaryText : badgeTint)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(
+                                    Capsule(style: .continuous)
+                                        .fill(badgeTint.opacity(isSelected ? 0.30 : 0.16))
+                                )
+                                .overlay(
+                                    Capsule(style: .continuous)
+                                        .strokeBorder(badgeTint.opacity(isSelected ? 0.45 : 0.28), lineWidth: 0.5)
+                                )
+                                .fixedSize()
                         }
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: expands ? .infinity : nil)
+                    .background {
+                        if isSelected {
+                            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                .fill(Color.white.opacity(0.14))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                        .stroke(Color.white.opacity(0.20), lineWidth: 1)
+                                )
+                        } else if isHovered {
+                            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                .fill(Color.white.opacity(0.05))
+                        }
+                    }
                 }
                 .buttonStyle(VigilSegmentPressStyle(reduceMotion: reduceMotion))
                 .focusable(false)

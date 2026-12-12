@@ -26,7 +26,10 @@ import {
 } from '@smartflow/core';
 import { SqliteTraceStore } from '@smartflow/adapters';
 
-import { parsePlaybooksFromFenceContent } from '../../domain/fence-codec.js';
+import {
+  isManagedFencePinnedToTop,
+  parsePlaybooksFromFenceContent,
+} from '../../domain/fence-codec.js';
 import {
   HARNESS_PACK_SUPPORTED_SOURCES,
   HARNESS_PLAYBOOK_CATALOG,
@@ -61,6 +64,9 @@ export interface HarnessWorkshopServiceOptions {
   readonly resolvePlaybooksForSource?: (
     sourceId: HarnessPackSourceId,
   ) => readonly HarnessPlaybookId[];
+  readonly resolveRulePinnedToTopForSource?: (
+    sourceId: HarnessPackSourceId,
+  ) => boolean;
   readonly onUpdate?: (snapshot: HarnessWorkshopSnapshot) => void;
   readonly onLog?: (message: string) => void;
   readonly now?: () => number;
@@ -213,6 +219,17 @@ function defaultResolvePlaybooksForSource(
     return parsePlaybooksFromFenceContent(content);
   } catch {
     return [];
+  }
+}
+
+function defaultResolveRulePinnedToTopForSource(
+  sourceId: HarnessPackSourceId,
+): boolean {
+  try {
+    const content = readFileSync(resolveDefaultTargetPathForSource(sourceId), 'utf8');
+    return isManagedFencePinnedToTop(content);
+  } catch {
+    return false;
   }
 }
 
@@ -929,7 +946,7 @@ function buildInsightsFromPlaybooks(
         scale,
         agent: sourceId,
         title: `${label} 较常忽略已开启的「${pbTitle}」`,
-        summary: `规则实际遵循率仅 ${fmtPct(ev.complianceRate)}，建议精简规则表述或搭配轻量提醒。`,
+        summary: `按规则执行比例仅 ${fmtPct(ev.complianceRate)}，可尝试一键置顶规则提高权重，或直接关闭减少上下文噪音。`,
         severity: 'warning',
         playbookId: ev.playbookId,
       });
@@ -965,7 +982,7 @@ function buildInsightsFromPlaybooks(
         scale,
         agent: ev.agent,
         title: `${label} 已验证产生正向效率收益`,
-        summary: `开启「${pbTitle}」后整体指标改善（规则遵循率 ${fmtPct(ev.complianceRate)}），建议保持开启。`,
+        summary: `开启「${pbTitle}」后整体指标改善（按规则执行比例 ${fmtPct(ev.complianceRate)}），建议保持开启。`,
         severity: 'positive',
       });
     }
@@ -1005,7 +1022,7 @@ function buildInsightsFromLegacy(
         scale: 'M/L',
         agent: sourceId,
         title: `${label} 较常忽略已开启的效率规则`,
-        summary: `多文件任务中规则实际遵循率仅 ${fmtPct(ev.compliance.combinedComplianceRate)}，建议精简规则表述或搭配轻量提醒。`,
+        summary: `按规则执行比例仅 ${fmtPct(ev.compliance.combinedComplianceRate)}，可尝试一键置顶规则提高权重，或直接关闭减少上下文噪音。`,
         severity: 'warning',
       });
     } else if (ev.verdict === 'tighten_small_task_floor') {
@@ -1034,7 +1051,7 @@ function buildInsightsFromLegacy(
         scale: 'M/L',
         agent: ev.agent,
         title: `${label} 已验证产生正向效率收益`,
-        summary: `开启策略后多文件任务返工与耗时整体改善（规则遵循率 ${fmtPct(ev.compliance.combinedComplianceRate)}），建议保持开启。`,
+        summary: `开启策略后多文件任务返工与耗时整体改善（按规则执行比例 ${fmtPct(ev.compliance.combinedComplianceRate)}），建议保持开启。`,
         severity: 'positive',
       });
     }
@@ -1051,6 +1068,9 @@ export class HarnessWorkshopService {
   private readonly resolvePlaybooks: (
     sourceId: HarnessPackSourceId,
   ) => readonly HarnessPlaybookId[];
+  private readonly resolveRulePinnedToTop: (
+    sourceId: HarnessPackSourceId,
+  ) => boolean;
   private snapshot: HarnessWorkshopSnapshot;
   private inFlightRefresh: Promise<HarnessWorkshopSnapshot> | undefined;
 
@@ -1061,6 +1081,8 @@ export class HarnessWorkshopService {
     this.now = options.now ?? (() => Date.now());
     this.resolvePlaybooks =
       options.resolvePlaybooksForSource ?? defaultResolvePlaybooksForSource;
+    this.resolveRulePinnedToTop =
+      options.resolveRulePinnedToTopForSource ?? defaultResolveRulePinnedToTopForSource;
     this.snapshot = this.buildEmptySnapshot('idle', this.defaultDays);
   }
 
@@ -1294,11 +1316,20 @@ export class HarnessWorkshopService {
     return enabledBySource;
   }
 
+  private readPinnedMap(): Map<HarnessPackSourceId, boolean> {
+    const pinnedBySource = new Map<HarnessPackSourceId, boolean>();
+    for (const sourceId of HARNESS_PACK_SUPPORTED_SOURCES) {
+      pinnedBySource.set(sourceId, this.resolveRulePinnedToTop(sourceId));
+    }
+    return pinnedBySource;
+  }
+
   private refreshSnapshotPlaybookStates(snapshot: HarnessWorkshopSnapshot): {
     readonly snapshot: HarnessWorkshopSnapshot;
     readonly changed: boolean;
   } {
     const enabledBySource = this.readEnabledMap();
+    const pinnedBySource = this.readPinnedMap();
     let changed = false;
 
     const nextPlaybooks = snapshot.playbooks.map((item) => {
@@ -1306,12 +1337,18 @@ export class HarnessWorkshopService {
       const nextAgents = item.agents.map((agentState) => {
         const sourceId = agentState.sourceId as HarnessPackSourceId;
         const enabled = enabledBySource.get(sourceId)?.has(item.id) ?? false;
-        if (enabled === agentState.enabled) {
+        const nextPinned = enabled ? (pinnedBySource.get(sourceId) ?? false) : undefined;
+        if (enabled === agentState.enabled && nextPinned === agentState.rulePinnedToTop) {
           return agentState;
         }
         itemChanged = true;
         changed = true;
-        return { ...agentState, enabled };
+        const { rulePinnedToTop: _prevPinned, ...rest } = agentState;
+        return {
+          ...rest,
+          enabled,
+          ...(nextPinned !== undefined ? { rulePinnedToTop: nextPinned } : {}),
+        };
       });
       return itemChanged ? { ...item, agents: nextAgents } : item;
     });
@@ -1351,6 +1388,7 @@ export class HarnessWorkshopService {
   private buildAgentStates(
     playbookId: HarnessPlaybookId,
     enabledBySource: ReadonlyMap<HarnessPackSourceId, ReadonlySet<HarnessPlaybookId>>,
+    pinnedBySource: ReadonlyMap<HarnessPackSourceId, boolean>,
     playbookEvalByKey: ReadonlyMap<string, PlaybookAdoptionEvaluation>,
     legacyEvaluationByAgent: ReadonlyMap<string, AgentAdoptionEvaluation>,
     useLegacyFallback: boolean,
@@ -1358,6 +1396,7 @@ export class HarnessWorkshopService {
   ): HarnessPlaybookAgentState[] {
     return HARNESS_PACK_SUPPORTED_SOURCES.map((sourceId) => {
       const enabled = enabledBySource.get(sourceId)?.has(playbookId) ?? false;
+      const rulePinnedToTop = enabled ? (pinnedBySource.get(sourceId) ?? false) : undefined;
       const targetPath = harnessPackDisplayPath(sourceId) ?? '';
       const rulePreview = buildHarnessPlaybookRuleLine(sourceId, playbookId);
       const normAgent = normalizeSmartflowAgent(sourceId);
@@ -1373,6 +1412,8 @@ export class HarnessWorkshopService {
                 : {}),
             }
           : {};
+      const pinnedFields =
+        rulePinnedToTop !== undefined ? { rulePinnedToTop } : {};
 
       if (pbEv !== undefined) {
         const beforeRate =
@@ -1390,6 +1431,7 @@ export class HarnessWorkshopService {
           enabled,
           targetPath,
           rulePreview,
+          ...pinnedFields,
           ...recFields,
           abStatus: pbEv.status,
           abVerdict: pbEv.verdict,
@@ -1408,6 +1450,7 @@ export class HarnessWorkshopService {
           enabled,
           targetPath,
           rulePreview,
+          ...pinnedFields,
           ...recFields,
           abStatus: legacyEv.status,
           abVerdict: legacyEv.verdict,
@@ -1425,6 +1468,7 @@ export class HarnessWorkshopService {
         enabled,
         targetPath,
         rulePreview,
+        ...pinnedFields,
         ...recFields,
         abStatus: 'untracked',
       };
@@ -1436,6 +1480,7 @@ export class HarnessWorkshopService {
     days: number,
   ): HarnessWorkshopSnapshot {
     const enabledBySource = this.readEnabledMap();
+    const pinnedBySource = this.readPinnedMap();
     const emptyPlaybookMap = new Map<string, PlaybookAdoptionEvaluation>();
     const emptyEvalMap = new Map<string, AgentAdoptionEvaluation>();
 
@@ -1449,6 +1494,7 @@ export class HarnessWorkshopService {
       agents: this.buildAgentStates(
         meta.id,
         enabledBySource,
+        pinnedBySource,
         emptyPlaybookMap,
         emptyEvalMap,
         false,
@@ -1476,6 +1522,7 @@ export class HarnessWorkshopService {
     durationMs: number,
   ): HarnessWorkshopSnapshot {
     const enabledBySource = this.readEnabledMap();
+    const pinnedBySource = this.readPinnedMap();
     const emptyPlaybookMap = new Map<string, PlaybookAdoptionEvaluation>();
     const emptyEvalMap = new Map<string, AgentAdoptionEvaluation>();
     const progress = `0/${this.minSamples}`;
@@ -1511,6 +1558,7 @@ export class HarnessWorkshopService {
         agents: this.buildAgentStates(
           meta.id,
           enabledBySource,
+          pinnedBySource,
           emptyPlaybookMap,
           emptyEvalMap,
           false,
@@ -1541,6 +1589,7 @@ export class HarnessWorkshopService {
     analyzedAt: number,
   ): HarnessWorkshopSnapshot {
     const enabledBySource = this.readEnabledMap();
+    const pinnedBySource = this.readPinnedMap();
     const rawPlaybookEvals = audit.abReport?.playbookEvaluations;
     const useLegacyFallback = rawPlaybookEvals === undefined || rawPlaybookEvals.length === 0;
 
@@ -1590,6 +1639,7 @@ export class HarnessWorkshopService {
         agents: this.buildAgentStates(
           meta.id,
           enabledBySource,
+          pinnedBySource,
           playbookEvalByKey,
           evaluationByAgent,
           useLegacyFallback,

@@ -1,4 +1,3 @@
-import type { SessionEnginePort } from '../ports/index.js';
 import { AnomalyEngine, verifyAnnotation } from './anomaly-engine.js';
 import type { AnomalyThresholds } from './anomaly-engine.js';
 import { EpisodeProjector } from './episode-projector.js';
@@ -35,7 +34,7 @@ function withRuleAlerts(episode: Episode, alerts: readonly RuleAlert[]): Episode
  * Nothing here calls an LLM: health, alerts and evidence badges are 100% derived
  * from the fact ledger plus the deterministic state machines.
  */
-export class SessionEngine implements SessionEnginePort {
+export class SessionEngine {
   private readonly ledger: FactEvent[] = [];
   private readonly factsById = new Map<string, FactEvent>();
   private readonly fsm = new LifecycleFSM();

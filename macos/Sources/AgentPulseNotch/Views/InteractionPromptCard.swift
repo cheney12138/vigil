@@ -183,6 +183,8 @@ private struct InteractionCardBody: View {
     @State private var persistDenyRuleChecked = false
     @State private var isLoadingGitDiff = false
     @State private var gitDiffSnapshot: ApprovalRepoDiffSnapshot? = nil
+    /// 缓存辅助功能授权状态，避免在 60/120Hz 弹簧动画的每一帧 body 里同步发起 AXIsProcessTrusted XPC。
+    @State private var axProcessTrusted = AXIsProcessTrusted()
     @FocusState private var isDenyReasonFocused: Bool
     @AppStorage(VigilHotKeyPreferenceKeys.enabled) private var hotKeysEnabled = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -278,7 +280,11 @@ private struct InteractionCardBody: View {
                 .stroke(Color.white.opacity(0.14), lineWidth: 1)
         )
         .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.9), value: clampedQuestionIndex)
+        .onAppear {
+            axProcessTrusted = AXIsProcessTrusted()
+        }
         .onChange(of: request.requestId) { _, _ in
+            axProcessTrusted = AXIsProcessTrusted()
             isCommandExpanded = false
             persistDenyRuleChecked = false
             showDenyReasonField = false
@@ -303,7 +309,7 @@ private struct InteractionCardBody: View {
                 return ("macwindow", "\(hostShortName) 原生", PulsePalette.sky)
             case .backgroundHint:
                 if pipeline.mode == .openHostOnly {
-                    if AXIsProcessTrusted() {
+                    if axProcessTrusted {
                         return ("macwindow.on.rectangle", "\(hostShortName) 后台待确认", PulsePalette.sky)
                     }
                     return ("exclamationmark.bubble", "\(hostShortName) 疑似待确认", PulsePalette.amber)
@@ -1170,7 +1176,7 @@ private struct InteractionCardBody: View {
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 6)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 7, style: .continuous)
                 .fill(Color.black.opacity(0.36))
@@ -1190,8 +1196,15 @@ private struct InteractionCardBody: View {
         isLoadingGitDiff = true
         let snapshot = await ApprovalGitDiffInspector.loadRepoChanges(target: target)
         guard !Task.isCancelled, request.requestId == capturedRequestId else { return }
-        gitDiffSnapshot = snapshot
-        isLoadingGitDiff = false
+        if reduceMotion {
+            gitDiffSnapshot = snapshot
+            isLoadingGitDiff = false
+        } else {
+            withAnimation(.easeOut(duration: 0.16)) {
+                gitDiffSnapshot = snapshot
+                isLoadingGitDiff = false
+            }
+        }
     }
 
     private func persistDenyRuleRow(_ suggestion: ApprovalDenyRuleSuggestion) -> some View {

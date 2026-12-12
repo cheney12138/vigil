@@ -92,3 +92,4 @@ export {
 export type { ParsedDiffLine } from './silent-risk-scanner.js';
 export * from './headless-control.js';
 export * from './efficiency-guard.js';
+export * from './distillation/index.js';

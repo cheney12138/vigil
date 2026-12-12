@@ -491,6 +491,7 @@ describe('Asset AI Review & Extended Asset Decision IPC', () => {
       'managed_artifacts_update', // start() 初始扫描异步完成后忽略顺序，但这里按实际检查
       'asset_ai_review_result',
       'asset_candidates_update',
+      'llm_usage_audit_update',
     ].filter((t) => ipc.broadcasts.some((b) => b.type === t)));
 
     const reviewResultMsgs = ipc.broadcasts.filter((b) => b.type === 'asset_ai_review_result');

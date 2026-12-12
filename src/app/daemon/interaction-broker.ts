@@ -416,6 +416,11 @@ export class InteractionBroker {
           reason: `foreground_host:${decision.reason}`,
         };
       }
+      if (decision !== undefined) {
+        this.options.log(
+          `交互请求未前台退让（${enriched.agentType} / ${enriched.toolName} / session=${enriched.sessionId}）：${decision.reason}`,
+        );
+      }
     }
     return this.enqueue(
       enriched,
@@ -580,6 +585,53 @@ export class InteractionBroker {
       reason,
     });
     return true;
+  }
+
+  /**
+   * 焦点切回前台面板时复检挂起的原生问答（仅 `kind === 'question'` 且 `origin === 'host_native_prompt'`）：
+   * 避免因切 App 或 1.2s AX 轮询空窗截留后，用户切回 Antigravity 仍卡在「No answer provided」不出原生问题卡。
+   */
+  async recheckPendingForegroundDeferrals(): Promise<number> {
+    const check = this.options.shouldDeferToForeground;
+    if (check === undefined || this.pendingInteractions.size === 0) {
+      return 0;
+    }
+    const candidates = [...this.pendingInteractions.entries()].filter(
+      ([, entry]) =>
+        entry.request.kind === 'question' &&
+        entry.request.origin === 'host_native_prompt',
+    );
+    if (candidates.length === 0) {
+      return 0;
+    }
+    let deferredCount = 0;
+    for (const [requestId, entry] of candidates) {
+      if (this.pendingInteractions.get(requestId) !== entry) {
+        continue;
+      }
+      let decision: ForegroundDeferralDecision | undefined;
+      try {
+        decision = await check(entry.request);
+      } catch {
+        decision = undefined;
+      }
+      if (decision?.defer !== true) {
+        continue;
+      }
+      if (this.pendingInteractions.get(requestId) !== entry) {
+        continue;
+      }
+      this.options.log(
+        `挂起问答随前台切回自动退让（${entry.request.agentType} / ${entry.request.toolName}）：${decision.reason}`,
+      );
+      this.settle(requestId, {
+        requestId,
+        action: 'fallback_native',
+        reason: `foreground_host_returned:${decision.reason}`,
+      });
+      deferredCount += 1;
+    }
+    return deferredCount;
   }
 
   /**

@@ -1,0 +1,822 @@
+// ============================================================================
+// Unified Hook Deterministic Pipeline (<5ms, Synchronous, Fail-Safe)
+//
+// 跨宿主共享的确定性裁决管线（Antigravity / Claude Code / Codex / Copilot）：
+// 1. resolveUnifiedHookContext：统一通过 resolveCanonicalProjectRootSync 对齐 Git Root
+//    与 projectKey，消除嵌套子目录 cwd 导致的策略/账本漂移；
+// 2. runUnifiedPreToolPipeline：按固定 4 阶段顺序编排（不可因非 deny 分支早退旁路）：
+//    - Stage 1: codeRules 文件变更硬/软拦截（evaluateFileMutationPreToolGuard）
+//    - Stage 2: file-hints 文件触达递纸条（sync 直接消费 或 skip 交两段式处理）
+//    - Stage 3: commandGuards / headlessGit / dangerousCommand 命令门禁评估
+//    - Stage 4: skill-gate / 轻推评估（结构性保证永不因 confirm/allow 早退跳过）
+// 3. runUnifiedPostToolPipeline：统一处理命令执行结果与文件变更后的状态推进/失效
+//    及两段式 file-hints 暂存。
+// ============================================================================
+
+import { basename } from 'node:path';
+
+import {
+  evaluateCommandGuards,
+  type AgentPulsePolicy,
+  type CommandGuardRule,
+} from '@agentpulse/policy';
+
+import { isHeadlessGitGuardEnabledSync } from '../../adapters/headless-steering/fs-steering-store.js';
+import { resolveCanonicalProjectRootSync } from '../../adapters/managed-artifacts/paths.js';
+import { loadMergedPolicySync } from '../../adapters/policy/fs-policy-loader.js';
+import { recordPolicyHitBestEffort } from '../../adapters/smartflow/policy-hit-recorder.js';
+import { matchHeadlessGitWriteGuard } from '../../domain/headless-control.js';
+import {
+  evaluateEfficiencyPreToolGuard,
+  recordEfficiencyToolOutcomeSync,
+  type EfficiencyPreToolGuardResult,
+} from '../efficiency-pretool-guard.js';
+import {
+  evaluateFileHintPreToolGuard,
+  isFileHintEligibleToolName,
+  stageFileHintForNextModelCall,
+  type FileHintPreToolGuardResult,
+} from '../file-hint-runtime-guard.js';
+import {
+  DANGEROUS_COMMAND_REASON,
+  DANGEROUS_COMMAND_RULE_LABEL,
+  formatCommandGuardReason,
+  isDangerousCommandGuardEnabledSync,
+  shouldPromptDangerousCommand,
+} from '../guard-config.js';
+import {
+  evaluateFileMutationPreToolGuard,
+  extractMutatedFilesFromToolInput,
+  isFileMutationToolName,
+  type FileMutationPreToolGuardResult,
+} from '../policy-pretool-guard.js';
+import {
+  evaluateSkillRuntimePreToolGuard,
+  recordSkillRuntimeFileMutation,
+  recordSkillRuntimeToolOutcome,
+  type SkillRuntimePreToolGuardResult,
+} from '../skill-runtime-guard.js';
+
+export interface UnifiedHookContextInput {
+  readonly agent: string;
+  readonly cwd?: string;
+  readonly sessionId?: string;
+  readonly toolName: string;
+  readonly toolInput: unknown;
+  readonly command?: string;
+  readonly homeDir?: string;
+  readonly vigilRoot?: string;
+  readonly dbPath?: string;
+  readonly guardStateDir?: string;
+  readonly guardConfigPath?: string;
+  readonly globalPolicyPath?: string;
+  readonly policy?: AgentPulsePolicy;
+  readonly nowMs?: number;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly dangerousCommandGuardEnabled?: boolean;
+  readonly preventRepeatLargeReadEnabled?: boolean;
+  readonly preventRunawayCommandEnabled?: boolean;
+}
+
+export interface UnifiedHookContext {
+  readonly agent: string;
+  readonly rawCwd: string;
+  readonly canonicalProjectRoot: string;
+  readonly projectKey?: string;
+  readonly sessionId: string;
+  readonly toolName: string;
+  readonly toolInput: unknown;
+  readonly command?: string;
+  readonly homeDir?: string;
+  readonly vigilRoot?: string;
+  readonly dbPath?: string;
+  readonly guardStateDir?: string;
+  readonly guardConfigPath?: string;
+  readonly globalPolicyPath?: string;
+  readonly policy?: AgentPulsePolicy;
+  readonly nowMs: number;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly dangerousCommandGuardEnabled?: boolean;
+  readonly preventRepeatLargeReadEnabled?: boolean;
+  readonly preventRunawayCommandEnabled?: boolean;
+}
+
+export type CommandPreToolGuardDecision = 'allow' | 'warn' | 'confirm' | 'deny';
+
+export type CommandPreToolGuardSource =
+  | 'command_guard'
+  | 'headless_git'
+  | 'dangerous_command';
+
+export interface CommandPreToolGuardOptions {
+  readonly checkHeadlessGit?: boolean;
+  readonly checkDangerousCommand?: boolean;
+  readonly recordPolicyHitOnDeny?: boolean;
+}
+
+export interface CommandPreToolGuardResult {
+  readonly decision: CommandPreToolGuardDecision;
+  readonly command?: string;
+  readonly source?: CommandPreToolGuardSource;
+  readonly ruleId?: string;
+  readonly assetId?: string;
+  readonly reason?: string;
+  readonly rawReason?: string;
+  readonly additionalContext?: string;
+  readonly matchedRule?: CommandGuardRule;
+}
+
+export type FileHintsPipelineMode = 'sync' | 'skip';
+
+export interface UnifiedPreToolPipelineOptions {
+  readonly fileHintsMode?: FileHintsPipelineMode;
+  readonly codeRuleToolName?: string;
+  readonly codeRuleToolInput?: unknown;
+  readonly fileHintToolName?: string;
+  readonly skillToolName?: string;
+  readonly skillToolInput?: unknown;
+  readonly deferCodeRuleWarnAudit?: boolean;
+  readonly deferSkillBypassAudit?: boolean;
+  readonly checkHeadlessGit?: boolean;
+  readonly checkDangerousCommand?: boolean;
+  readonly evaluateEfficiency?: boolean;
+}
+
+export type UnifiedPendingConfirmation =
+  | {
+      readonly kind: 'command_guard' | 'headless_git' | 'dangerous_command';
+      readonly ruleId: string;
+      readonly assetId?: string;
+      readonly reason: string;
+      readonly rawReason: string;
+      readonly command: string;
+      readonly matchedRule?: CommandGuardRule;
+    }
+  | {
+      readonly kind: 'skill_gate';
+      readonly ruleId: string;
+      readonly assetId?: string;
+      readonly reason: string;
+      readonly command: string;
+      readonly skillSlug?: string;
+      readonly skillTitle?: string;
+      readonly runCommand?: string;
+      readonly matchedFiles?: readonly string[];
+    };
+
+export interface UnifiedPreToolPipelineResult {
+  readonly context: UnifiedHookContext;
+  readonly decision: 'allow' | 'confirm' | 'deny';
+  readonly blockReason?: string;
+  readonly denyRuleId?: string;
+  readonly denySource?: 'code_rule' | 'command_guard' | 'efficiency_guard';
+  readonly denyTarget?: string;
+  readonly stage1CodeRules: FileMutationPreToolGuardResult;
+  readonly stage2FileHints: FileHintPreToolGuardResult;
+  readonly stage3CommandGuards: CommandPreToolGuardResult;
+  readonly stage4SkillRuntime: SkillRuntimePreToolGuardResult;
+  readonly efficiencyGuard: EfficiencyPreToolGuardResult;
+  readonly pendingConfirmations: readonly UnifiedPendingConfirmation[];
+  readonly additionalContexts: readonly string[];
+  readonly mergedAdditionalContext?: string;
+}
+
+export interface UnifiedPostToolPipelineInput extends UnifiedHookContextInput {
+  readonly isError: boolean;
+}
+
+export interface UnifiedPostToolPipelineOptions {
+  readonly fileHintsMode?: 'stage' | 'skip';
+  readonly fileHintToolName?: string;
+  readonly efficiencyToolInput?: unknown;
+  readonly recordEfficiency?: boolean;
+}
+
+export interface UnifiedPostToolPipelineResult {
+  readonly context: UnifiedHookContext;
+  readonly skillOutcomeRecorded: boolean;
+  readonly fileMutationRecorded: boolean;
+  readonly mutatedFilePaths: readonly string[];
+  readonly stagedFileHintCount: number;
+}
+
+const HEADLESS_GIT_RULE_LABEL = '无窗防乱推护栏';
+
+const ALLOW_CODE_RULES: FileMutationPreToolGuardResult = Object.freeze({
+  decision: 'allow',
+  violations: [],
+});
+
+const UNMATCHED_FILE_HINT: FileHintPreToolGuardResult = Object.freeze({
+  matched: false,
+  matchedRules: [],
+});
+
+const ALLOW_COMMAND_GUARD: CommandPreToolGuardResult = Object.freeze({
+  decision: 'allow',
+});
+
+const ALLOW_SKILL_RUNTIME: SkillRuntimePreToolGuardResult = Object.freeze({
+  decision: 'allow',
+});
+
+const ALLOW_EFFICIENCY: EfficiencyPreToolGuardResult = Object.freeze({
+  decision: 'allow',
+});
+
+// 不存在的父目录路径：确保 deferCodeRuleWarnAudit 模式下 evaluateFileMutationPreToolGuard
+// 不会在 PreToolUse 提前写入 warn 审计（recordPolicyHitBestEffort 检测到目录不存在即跳过）。
+const DEFER_AUDIT_SENTINEL_DB_PATH =
+  process.platform === 'win32'
+    ? '\\\\.\\NUL\\vigil-defer-audit\\trace.db'
+    : '/dev/null/vigil-defer-audit/trace.db';
+
+/**
+ * 过滤空白片段、去重并按顺序合并多条注入上下文。
+ */
+export function combineAdditionalContext(
+  ...parts: ReadonlyArray<string | undefined>
+): string | undefined {
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const part of parts) {
+    if (typeof part !== 'string') continue;
+    const trimmed = part.trim();
+    if (trimmed.length === 0 || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    normalized.push(trimmed);
+  }
+  return normalized.length > 0 ? normalized.join('\n') : undefined;
+}
+
+/**
+ * 在技能交付门禁拒绝原因末尾附带推荐执行命令指引（幂等去重）。
+ */
+export function appendSkillRunCommandGuide(
+  reason: string,
+  runCommand: string | undefined,
+): string {
+  if (runCommand === undefined || runCommand.length === 0 || reason.includes(runCommand)) {
+    return reason;
+  }
+  return `${reason}（请先执行 ${runCommand}）`;
+}
+
+/**
+ * 统一解析宿主无关的 Hook 上下文，自动对齐 Git Root 与 projectKey。
+ */
+export function resolveUnifiedHookContext(
+  input: UnifiedHookContextInput,
+): UnifiedHookContext {
+  const rawCwd = typeof input.cwd === 'string' ? input.cwd.trim() : '';
+  const canonicalProjectRoot =
+    rawCwd.length > 0 ? resolveCanonicalProjectRootSync(rawCwd) : '';
+  const rootBase = canonicalProjectRoot.length > 0 ? basename(canonicalProjectRoot) : '';
+  const projectKey = rootBase.length > 0 ? rootBase : undefined;
+  const sessionId =
+    typeof input.sessionId === 'string' && input.sessionId.trim().length > 0
+      ? input.sessionId.trim()
+      : 'unknown';
+  const command =
+    typeof input.command === 'string' && input.command.trim().length > 0
+      ? input.command.trim()
+      : undefined;
+  const nowMs =
+    typeof input.nowMs === 'number' && Number.isFinite(input.nowMs)
+      ? input.nowMs
+      : Date.now();
+
+  return {
+    agent: input.agent,
+    rawCwd,
+    canonicalProjectRoot,
+    ...(projectKey === undefined ? {} : { projectKey }),
+    sessionId,
+    toolName: input.toolName,
+    toolInput: input.toolInput,
+    ...(command === undefined ? {} : { command }),
+    ...(input.homeDir === undefined ? {} : { homeDir: input.homeDir }),
+    ...(input.vigilRoot === undefined ? {} : { vigilRoot: input.vigilRoot }),
+    ...(input.dbPath === undefined ? {} : { dbPath: input.dbPath }),
+    ...(input.guardStateDir === undefined ? {} : { guardStateDir: input.guardStateDir }),
+    ...(input.guardConfigPath === undefined ? {} : { guardConfigPath: input.guardConfigPath }),
+    ...(input.globalPolicyPath === undefined ? {} : { globalPolicyPath: input.globalPolicyPath }),
+    ...(input.policy === undefined ? {} : { policy: input.policy }),
+    nowMs,
+    ...(input.env === undefined ? {} : { env: input.env }),
+    ...(input.dangerousCommandGuardEnabled === undefined
+      ? {}
+      : { dangerousCommandGuardEnabled: input.dangerousCommandGuardEnabled }),
+    ...(input.preventRepeatLargeReadEnabled === undefined
+      ? {}
+      : { preventRepeatLargeReadEnabled: input.preventRepeatLargeReadEnabled }),
+    ...(input.preventRunawayCommandEnabled === undefined
+      ? {}
+      : { preventRunawayCommandEnabled: input.preventRunawayCommandEnabled }),
+  };
+}
+
+/**
+ * 统一评估 Stage 3 命令门禁（commandGuards / headlessGit / dangerousCommand）。
+ */
+export function evaluateCommandPreToolGuard(
+  ctx: UnifiedHookContext,
+  options: CommandPreToolGuardOptions = {},
+): CommandPreToolGuardResult {
+  const command = ctx.command;
+  if (command === undefined || command.length === 0) {
+    return ALLOW_COMMAND_GUARD;
+  }
+
+  const policyCwd = ctx.canonicalProjectRoot.length > 0 ? ctx.canonicalProjectRoot : ctx.rawCwd;
+  const policy =
+    ctx.policy ??
+    loadMergedPolicySync(policyCwd, ctx.globalPolicyPath, {
+      ...(ctx.homeDir === undefined ? {} : { homeDir: ctx.homeDir }),
+      ...(ctx.vigilRoot === undefined ? {} : { vigilRoot: ctx.vigilRoot }),
+    });
+
+  const guardHit = evaluateCommandGuards(command, policy);
+  if (guardHit !== undefined) {
+    if (guardHit.rule.action === 'deny') {
+      const reason = formatCommandGuardReason(guardHit.rule, 'deny');
+      if (options.recordPolicyHitOnDeny !== false) {
+        recordPolicyHitBestEffort(
+          {
+            agent: ctx.agent,
+            ...(ctx.projectKey === undefined ? {} : { projectKey: ctx.projectKey }),
+            ruleId: guardHit.rule.id,
+            ruleKind: 'command_guard',
+            decision: 'deny',
+            toolName: ctx.toolName || 'shell',
+            target: command,
+            ...(guardHit.rule.assetId !== undefined ? { assetId: guardHit.rule.assetId } : {}),
+            timestamp: ctx.nowMs,
+          },
+          ctx.dbPath,
+        );
+      }
+      return {
+        decision: 'deny',
+        command,
+        source: 'command_guard',
+        ruleId: guardHit.rule.id,
+        ...(guardHit.rule.assetId !== undefined ? { assetId: guardHit.rule.assetId } : {}),
+        reason,
+        rawReason: guardHit.rule.reason,
+        matchedRule: guardHit.rule,
+      };
+    }
+
+    return {
+      decision: 'confirm',
+      command,
+      source: 'command_guard',
+      ruleId: guardHit.rule.id,
+      ...(guardHit.rule.assetId !== undefined ? { assetId: guardHit.rule.assetId } : {}),
+      reason: formatCommandGuardReason(guardHit.rule, 'confirm'),
+      rawReason: guardHit.rule.reason,
+      matchedRule: guardHit.rule,
+    };
+  }
+
+  if (
+    options.checkHeadlessGit === true &&
+    isHeadlessGitGuardEnabledSync(ctx.homeDir, ctx.guardConfigPath)
+  ) {
+    const headlessGitMatch = matchHeadlessGitWriteGuard(command);
+    if (headlessGitMatch !== undefined) {
+      return {
+        decision: 'confirm',
+        command,
+        source: 'headless_git',
+        ruleId: HEADLESS_GIT_RULE_LABEL,
+        reason: headlessGitMatch.reason,
+        rawReason: headlessGitMatch.reason,
+      };
+    }
+  }
+
+  if (options.checkDangerousCommand === true) {
+    const dangerousGuardEnabled =
+      ctx.dangerousCommandGuardEnabled ??
+      isDangerousCommandGuardEnabledSync({
+        ...(ctx.homeDir === undefined ? {} : { homeDir: ctx.homeDir }),
+        ...(ctx.guardConfigPath === undefined ? {} : { configPath: ctx.guardConfigPath }),
+        ...(ctx.env === undefined ? {} : { env: ctx.env }),
+      });
+    if (dangerousGuardEnabled && shouldPromptDangerousCommand(command)) {
+      return {
+        decision: 'confirm',
+        command,
+        source: 'dangerous_command',
+        ruleId: DANGEROUS_COMMAND_RULE_LABEL,
+        reason: DANGEROUS_COMMAND_REASON,
+        rawReason: DANGEROUS_COMMAND_REASON,
+      };
+    }
+  }
+
+  return {
+    decision: 'allow',
+    command,
+  };
+}
+
+function collectDedupedContexts(parts: readonly string[]): readonly string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (trimmed.length === 0 || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function evaluateStage4SkillRuntime(
+  ctx: UnifiedHookContext,
+  options: UnifiedPreToolPipelineOptions,
+): SkillRuntimePreToolGuardResult {
+  const rawSkillToolName = options.skillToolName ?? ctx.toolName;
+  const rawSkillToolInput = options.skillToolInput ?? ctx.toolInput;
+  const skillCwd = ctx.canonicalProjectRoot.length > 0 ? ctx.canonicalProjectRoot : ctx.rawCwd;
+
+  let effectiveToolName = rawSkillToolName;
+  let effectiveToolInput = rawSkillToolInput;
+  if (
+    isFileMutationToolName(rawSkillToolName) &&
+    ctx.rawCwd.length > 0 &&
+    ctx.canonicalProjectRoot.length > 0 &&
+    ctx.rawCwd !== ctx.canonicalProjectRoot
+  ) {
+    const mutated = extractMutatedFilesFromToolInput(
+      rawSkillToolName,
+      rawSkillToolInput,
+      ctx.rawCwd,
+    );
+    if (mutated.length > 0) {
+      effectiveToolName = 'mcp_agy-fast_fast_apply_edits';
+      effectiveToolInput = { edits: mutated.map((entry) => ({ path: entry.path })) };
+    }
+  }
+
+  return evaluateSkillRuntimePreToolGuard({
+    agent: ctx.agent,
+    sessionId: ctx.sessionId,
+    cwd: skillCwd,
+    toolName: effectiveToolName,
+    toolInput: effectiveToolInput,
+    ...(ctx.command === undefined ? {} : { commandOverride: ctx.command }),
+    ...(options.deferSkillBypassAudit === undefined
+      ? {}
+      : { deferBypassAudit: options.deferSkillBypassAudit }),
+    nowMs: ctx.nowMs,
+    ...(ctx.homeDir === undefined ? {} : { homeDir: ctx.homeDir }),
+    ...(ctx.vigilRoot === undefined ? {} : { vigilRoot: ctx.vigilRoot }),
+    ...(ctx.guardStateDir === undefined ? {} : { guardStateDir: ctx.guardStateDir }),
+    ...(ctx.dbPath === undefined ? {} : { policyDbPath: ctx.dbPath }),
+  });
+}
+
+export function evaluateEfficiencyGuardForContext(
+  ctx: UnifiedHookContext,
+): EfficiencyPreToolGuardResult {
+  return evaluateEfficiencyPreToolGuard({
+    agent: ctx.agent,
+    sessionId: ctx.sessionId,
+    cwd: ctx.rawCwd,
+    toolName: ctx.toolName,
+    toolInput: ctx.toolInput,
+    ...(ctx.command === undefined ? {} : { commandOverride: ctx.command }),
+    nowMs: ctx.nowMs,
+    ...(ctx.homeDir === undefined ? {} : { homeDir: ctx.homeDir }),
+    ...(ctx.guardConfigPath === undefined ? {} : { guardConfigPath: ctx.guardConfigPath }),
+    ...(ctx.guardStateDir === undefined ? {} : { guardStateDir: ctx.guardStateDir }),
+    ...(ctx.dbPath === undefined ? {} : { policyDbPath: ctx.dbPath }),
+    ...(ctx.preventRepeatLargeReadEnabled === undefined
+      ? {}
+      : { preventRepeatLargeReadEnabled: ctx.preventRepeatLargeReadEnabled }),
+    ...(ctx.preventRunawayCommandEnabled === undefined
+      ? {}
+      : { preventRunawayCommandEnabled: ctx.preventRunawayCommandEnabled }),
+  });
+}
+
+/**
+ * 统一 PreToolUse 4 阶段确定性裁决管线：
+ * - Stage 1：codeRules（red 立即阻断；warn 汇总上下文并继续）
+ * - Stage 2：file-hints（'sync' 直接消费，'skip' 交给两段式宿主）
+ * - Stage 3：commandGuards（deny 立即阻断；confirm 入队确认项且绝不早退跳过 Stage 4）
+ * - Stage 4：skill-gate / 轻推（只要未被前置 red/deny 物理阻断，必然执行）
+ */
+export function runUnifiedPreToolPipeline(
+  input: UnifiedHookContextInput,
+  options: UnifiedPreToolPipelineOptions = {},
+): UnifiedPreToolPipelineResult {
+  const ctx = resolveUnifiedHookContext(input);
+  const rawContexts: string[] = [];
+  const pendingConfirmations: UnifiedPendingConfirmation[] = [];
+
+  // Stage 1: 文件变更 codeRules 评估
+  const codeRuleToolName = options.codeRuleToolName ?? ctx.toolName;
+  const codeRuleToolInput = options.codeRuleToolInput ?? ctx.toolInput;
+  const stage1CodeRules = evaluateFileMutationPreToolGuard({
+    cwd: ctx.rawCwd,
+    toolName: codeRuleToolName,
+    toolInput: codeRuleToolInput,
+    agent: ctx.agent,
+    dbPath: options.deferCodeRuleWarnAudit === true ? DEFER_AUDIT_SENTINEL_DB_PATH : ctx.dbPath,
+    ...(ctx.policy === undefined ? {} : { policy: ctx.policy }),
+    ...(ctx.globalPolicyPath === undefined ? {} : { globalPolicyPath: ctx.globalPolicyPath }),
+    ...(ctx.homeDir === undefined ? {} : { homeDir: ctx.homeDir }),
+    ...(ctx.vigilRoot === undefined ? {} : { vigilRoot: ctx.vigilRoot }),
+  });
+
+  if (stage1CodeRules.decision === 'deny') {
+    const primaryViolation = stage1CodeRules.violations[0];
+    const blockReason =
+      stage1CodeRules.reason ?? primaryViolation?.reason ?? '命中代码红线拦截';
+    if (options.deferCodeRuleWarnAudit === true && primaryViolation !== undefined) {
+      recordPolicyHitBestEffort(
+        {
+          agent: ctx.agent,
+          ...(ctx.projectKey === undefined ? {} : { projectKey: ctx.projectKey }),
+          ruleId: primaryViolation.ruleId,
+          ruleKind: 'code_rule',
+          decision: 'deny',
+          toolName: codeRuleToolName,
+          ...(primaryViolation.filePath !== undefined
+            ? { target: primaryViolation.filePath }
+            : {}),
+          ...(primaryViolation.assetId !== undefined ? { assetId: primaryViolation.assetId } : {}),
+          timestamp: ctx.nowMs,
+        },
+        ctx.dbPath,
+      );
+    }
+    return {
+      context: ctx,
+      decision: 'deny',
+      blockReason,
+      denyRuleId: primaryViolation?.ruleId ?? 'code-rule',
+      denySource: 'code_rule',
+      denyTarget: primaryViolation?.filePath ?? ctx.toolName,
+      stage1CodeRules,
+      stage2FileHints: UNMATCHED_FILE_HINT,
+      stage3CommandGuards: ALLOW_COMMAND_GUARD,
+      stage4SkillRuntime: ALLOW_SKILL_RUNTIME,
+      efficiencyGuard: ALLOW_EFFICIENCY,
+      pendingConfirmations: [],
+      additionalContexts: [],
+    };
+  }
+
+  if (stage1CodeRules.decision === 'warn' && stage1CodeRules.additionalContext !== undefined) {
+    rawContexts.push(stage1CodeRules.additionalContext);
+  }
+
+  // Stage 3: 命令 commandGuards 评估（对命令工具先判定 deny/confirm，防止后续阶段在已拦截命令上误消费配额）
+  const stage3CommandGuards = evaluateCommandPreToolGuard(ctx, {
+    ...(options.checkHeadlessGit === undefined ? {} : { checkHeadlessGit: options.checkHeadlessGit }),
+    ...(options.checkDangerousCommand === undefined
+      ? {}
+      : { checkDangerousCommand: options.checkDangerousCommand }),
+    recordPolicyHitOnDeny: true,
+  });
+
+  if (stage3CommandGuards.decision === 'deny') {
+    const deduped = collectDedupedContexts(rawContexts);
+    const merged = combineAdditionalContext(...deduped);
+    return {
+      context: ctx,
+      decision: 'deny',
+      blockReason: stage3CommandGuards.reason ?? '命中命令安全拦截',
+      denyRuleId: stage3CommandGuards.ruleId ?? 'command_guard',
+      denySource: 'command_guard',
+      denyTarget: ctx.command ?? ctx.toolName,
+      stage1CodeRules,
+      stage2FileHints: UNMATCHED_FILE_HINT,
+      stage3CommandGuards,
+      stage4SkillRuntime: ALLOW_SKILL_RUNTIME,
+      efficiencyGuard: ALLOW_EFFICIENCY,
+      pendingConfirmations: [],
+      additionalContexts: deduped,
+      ...(merged === undefined ? {} : { mergedAdditionalContext: merged }),
+    };
+  }
+
+  if (stage3CommandGuards.decision === 'confirm') {
+    pendingConfirmations.push({
+      kind: stage3CommandGuards.source ?? 'command_guard',
+      ruleId: stage3CommandGuards.ruleId ?? 'command_guard',
+      ...(stage3CommandGuards.assetId === undefined ? {} : { assetId: stage3CommandGuards.assetId }),
+      reason: stage3CommandGuards.reason ?? '命令需要安全确认',
+      rawReason: stage3CommandGuards.rawReason ?? stage3CommandGuards.reason ?? '命令需要安全确认',
+      command: stage3CommandGuards.command ?? ctx.command ?? ctx.toolName,
+      ...(stage3CommandGuards.matchedRule === undefined
+        ? {}
+        : { matchedRule: stage3CommandGuards.matchedRule }),
+    });
+  } else if (
+    stage3CommandGuards.decision === 'warn' &&
+    stage3CommandGuards.additionalContext !== undefined
+  ) {
+    rawContexts.push(stage3CommandGuards.additionalContext);
+  }
+
+  // 效率守卫（在未命中显式 commandGuards 规则时运行，阻止重复大文件读 / 失控搜索 / 连错死循环）
+  let efficiencyGuard = ALLOW_EFFICIENCY;
+  if (options.evaluateEfficiency !== false && stage3CommandGuards.decision !== 'confirm') {
+    efficiencyGuard = evaluateEfficiencyGuardForContext(ctx);
+    if (efficiencyGuard.decision === 'deny' && efficiencyGuard.reason !== undefined) {
+      const deduped = collectDedupedContexts(rawContexts);
+      const merged = combineAdditionalContext(...deduped);
+      return {
+        context: ctx,
+        decision: 'deny',
+        blockReason: efficiencyGuard.reason,
+        denyRuleId: efficiencyGuard.ruleId ?? 'efficiency_guard',
+        denySource: 'efficiency_guard',
+        denyTarget: efficiencyGuard.targetEncoded ?? ctx.command ?? ctx.toolName,
+        stage1CodeRules,
+        stage2FileHints: UNMATCHED_FILE_HINT,
+        stage3CommandGuards,
+        stage4SkillRuntime: ALLOW_SKILL_RUNTIME,
+        efficiencyGuard,
+        pendingConfirmations: [],
+        additionalContexts: deduped,
+        ...(merged === undefined ? {} : { mergedAdditionalContext: merged }),
+      };
+    }
+  }
+
+  // Stage 2: 文件触达 file-hints 递纸条评估
+  const fileHintsMode = options.fileHintsMode ?? 'sync';
+  const stage2FileHints =
+    fileHintsMode === 'sync'
+      ? evaluateFileHintPreToolGuard({
+          agent: ctx.agent,
+          sessionId: ctx.sessionId,
+          cwd: ctx.rawCwd,
+          toolName: options.fileHintToolName ?? ctx.toolName,
+          toolInput: ctx.toolInput,
+          nowMs: ctx.nowMs,
+          ...(ctx.homeDir === undefined ? {} : { homeDir: ctx.homeDir }),
+          ...(ctx.vigilRoot === undefined ? {} : { vigilRoot: ctx.vigilRoot }),
+          ...(ctx.guardConfigPath === undefined ? {} : { guardConfigPath: ctx.guardConfigPath }),
+          ...(ctx.guardStateDir === undefined ? {} : { guardStateDir: ctx.guardStateDir }),
+          ...(ctx.dbPath === undefined ? {} : { policyDbPath: ctx.dbPath }),
+        })
+      : UNMATCHED_FILE_HINT;
+
+  if (stage2FileHints.additionalContext !== undefined) {
+    rawContexts.push(stage2FileHints.additionalContext);
+  }
+
+  // Stage 4: 技能交付门禁 skill-gate / JIT 轻推（结构性保证永不因 Stage 3 confirm/allow 早退跳过）
+  const stage4SkillRuntime = evaluateStage4SkillRuntime(ctx, options);
+  if (stage4SkillRuntime.decision === 'confirm') {
+    pendingConfirmations.push({
+      kind: 'skill_gate',
+      ruleId: stage4SkillRuntime.ruleId ?? 'skill-gate',
+      ...(stage4SkillRuntime.assetId === undefined ? {} : { assetId: stage4SkillRuntime.assetId }),
+      reason: stage4SkillRuntime.reason ?? '提交前缺验证，请在灵动岛确认是否继续执行。',
+      command: ctx.command ?? ctx.toolName,
+      ...(stage4SkillRuntime.skillSlug === undefined
+        ? {}
+        : { skillSlug: stage4SkillRuntime.skillSlug }),
+      ...(stage4SkillRuntime.skillTitle === undefined
+        ? {}
+        : { skillTitle: stage4SkillRuntime.skillTitle }),
+      ...(stage4SkillRuntime.runCommand === undefined
+        ? {}
+        : { runCommand: stage4SkillRuntime.runCommand }),
+      ...(stage4SkillRuntime.matchedFiles === undefined
+        ? {}
+        : { matchedFiles: stage4SkillRuntime.matchedFiles }),
+    });
+  } else if (stage4SkillRuntime.additionalContext !== undefined) {
+    rawContexts.push(stage4SkillRuntime.additionalContext);
+  }
+
+  const additionalContexts = collectDedupedContexts(rawContexts);
+  const mergedAdditionalContext = combineAdditionalContext(...additionalContexts);
+  const decision = pendingConfirmations.length > 0 ? 'confirm' : 'allow';
+
+  return {
+    context: ctx,
+    decision,
+    stage1CodeRules,
+    stage2FileHints,
+    stage3CommandGuards,
+    stage4SkillRuntime,
+    efficiencyGuard,
+    pendingConfirmations,
+    additionalContexts,
+    ...(mergedAdditionalContext === undefined ? {} : { mergedAdditionalContext }),
+  };
+}
+
+/**
+ * 统一 PostToolUse 确定性管线：
+ * - 命令结果记录（仅 !isError 标记通过，isError 清除旧通过态）与效率报错状态更新；
+ * - 文件改动后登记/失效 skill-runtime 状态（!isError 时）；
+ * - 两段式宿主（fileHintsMode: 'stage'）暂存文件触达纸条。
+ */
+export function runUnifiedPostToolPipeline(
+  input: UnifiedPostToolPipelineInput,
+  options: UnifiedPostToolPipelineOptions = {},
+): UnifiedPostToolPipelineResult {
+  const ctx = resolveUnifiedHookContext(input);
+  const effectiveCwd =
+    ctx.canonicalProjectRoot.length > 0 ? ctx.canonicalProjectRoot : ctx.rawCwd;
+
+  if (options.recordEfficiency !== false) {
+    recordEfficiencyToolOutcomeSync({
+      sessionId: ctx.sessionId,
+      cwd: effectiveCwd,
+      toolName: ctx.toolName,
+      toolInput: options.efficiencyToolInput ?? ctx.toolInput,
+      ...(ctx.command === undefined ? {} : { commandOverride: ctx.command }),
+      isError: input.isError,
+      nowMs: ctx.nowMs,
+      ...(ctx.homeDir === undefined ? {} : { homeDir: ctx.homeDir }),
+      ...(ctx.guardConfigPath === undefined ? {} : { guardConfigPath: ctx.guardConfigPath }),
+      ...(ctx.guardStateDir === undefined ? {} : { guardStateDir: ctx.guardStateDir }),
+      ...(ctx.preventRunawayCommandEnabled === undefined
+        ? {}
+        : { preventRunawayCommandEnabled: ctx.preventRunawayCommandEnabled }),
+    });
+  }
+
+  let skillOutcomeRecorded = false;
+  if (effectiveCwd.length > 0) {
+    recordSkillRuntimeToolOutcome({
+      sessionId: ctx.sessionId,
+      cwd: effectiveCwd,
+      toolName: ctx.toolName,
+      toolInput: ctx.toolInput,
+      ...(ctx.command === undefined ? {} : { commandOverride: ctx.command }),
+      isError: input.isError,
+      nowMs: ctx.nowMs,
+      ...(ctx.homeDir === undefined ? {} : { homeDir: ctx.homeDir }),
+      ...(ctx.vigilRoot === undefined ? {} : { vigilRoot: ctx.vigilRoot }),
+      ...(ctx.guardStateDir === undefined ? {} : { guardStateDir: ctx.guardStateDir }),
+    });
+    skillOutcomeRecorded = true;
+  }
+
+  let fileMutationRecorded = false;
+  let mutatedFilePaths: readonly string[] = [];
+  if (!input.isError && effectiveCwd.length > 0 && isFileMutationToolName(ctx.toolName)) {
+    const mutated = extractMutatedFilesFromToolInput(
+      ctx.toolName,
+      ctx.toolInput,
+      ctx.rawCwd.length > 0 ? ctx.rawCwd : effectiveCwd,
+    );
+    mutatedFilePaths = mutated.map((entry) => entry.path);
+    if (mutatedFilePaths.length > 0) {
+      recordSkillRuntimeFileMutation({
+        sessionId: ctx.sessionId,
+        cwd: effectiveCwd,
+        filePaths: mutatedFilePaths,
+        nowMs: ctx.nowMs,
+        ...(ctx.homeDir === undefined ? {} : { homeDir: ctx.homeDir }),
+        ...(ctx.vigilRoot === undefined ? {} : { vigilRoot: ctx.vigilRoot }),
+        ...(ctx.guardStateDir === undefined ? {} : { guardStateDir: ctx.guardStateDir }),
+      });
+      fileMutationRecorded = true;
+    }
+  }
+
+  let stagedFileHintCount = 0;
+  if (options.fileHintsMode === 'stage') {
+    const hintToolName = options.fileHintToolName ?? ctx.toolName;
+    if (ctx.rawCwd.length > 0 && isFileHintEligibleToolName(hintToolName)) {
+      const staged = stageFileHintForNextModelCall({
+        agent: ctx.agent,
+        sessionId: ctx.sessionId,
+        cwd: ctx.rawCwd,
+        toolName: hintToolName,
+        toolInput: ctx.toolInput,
+        nowMs: ctx.nowMs,
+        ...(ctx.homeDir === undefined ? {} : { homeDir: ctx.homeDir }),
+        ...(ctx.vigilRoot === undefined ? {} : { vigilRoot: ctx.vigilRoot }),
+        ...(ctx.guardConfigPath === undefined ? {} : { guardConfigPath: ctx.guardConfigPath }),
+        ...(ctx.guardStateDir === undefined ? {} : { guardStateDir: ctx.guardStateDir }),
+        ...(ctx.dbPath === undefined ? {} : { policyDbPath: ctx.dbPath }),
+      });
+      stagedFileHintCount = staged.stagedCount;
+    }
+  }
+
+  return {
+    context: ctx,
+    skillOutcomeRecorded,
+    fileMutationRecorded,
+    mutatedFilePaths,
+    stagedFileHintCount,
+  };
+}

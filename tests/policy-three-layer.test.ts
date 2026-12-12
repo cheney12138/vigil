@@ -372,8 +372,9 @@ describe('3 层策略合并（Global → Private Project → Repo）', () => {
       'utf8',
     );
 
+    // Repo 层强制 allowDowngrade: false，无法禁用全局规则 g1
     const guards = loadRepoCommandGuardsSync(repoDir, { homeDir: fakeHome, vigilRoot });
-    expect(guards.map((g: { id: string }) => g.id)).toEqual(['g2', 'p1', 'r1']);
+    expect(guards.map((g: { id: string }) => g.id)).toEqual(['g1', 'g2', 'p1', 'r1']);
     expect(guards.find((g: { id: string }) => g.id === 'g2')?.reason).toBe('private');
 
     // 私密项目手册首轮提示：统计 <!-- vigil-rule 数量（无标记时按 1 计）

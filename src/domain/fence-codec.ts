@@ -150,6 +150,49 @@ export function removeManagedFence(existing: string): string | undefined {
   return `${beforeClean}\n\n${afterClean}`;
 }
 
+const YAML_FRONTMATTER_RE = /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/u;
+
+export function isManagedFencePinnedToTop(content: string): boolean {
+  const span = findManagedFenceSpan(content);
+  if (span === undefined) {
+    return false;
+  }
+  const prefix = content.slice(0, span.startIdx);
+  const stripped = prefix.replace(YAML_FRONTMATTER_RE, '');
+  return stripped.trim().length === 0;
+}
+
+export function promoteManagedFenceToTop(existing: string): string {
+  const span = findManagedFenceSpan(existing);
+  if (span === undefined || isManagedFencePinnedToTop(existing)) {
+    return existing;
+  }
+
+  const block = existing.slice(span.startIdx, span.endIdx + span.endMarkerLength);
+  const remainder = removeManagedFence(existing);
+  if (remainder === undefined) {
+    return existing;
+  }
+  if (remainder.trim().length === 0) {
+    return `${block}\n`;
+  }
+
+  const fmMatch = YAML_FRONTMATTER_RE.exec(remainder);
+  if (fmMatch !== null) {
+    const frontmatter = fmMatch[0].replace(/(?:\r?\n)+$/u, '');
+    const body = remainder.slice(fmMatch[0].length).replace(/^(?:\r?\n)+/u, '');
+    if (body.trim().length === 0) {
+      return `${frontmatter}\n${block}\n`;
+    }
+    const normalizedBody = body.endsWith('\n') ? body : `${body}\n`;
+    return `${frontmatter}\n${block}\n\n${normalizedBody}`;
+  }
+
+  const body = remainder.replace(/^(?:\r?\n)+/u, '');
+  const normalizedBody = body.endsWith('\n') ? body : `${body}\n`;
+  return `${block}\n\n${normalizedBody}`;
+}
+
 // ============================================================================
 // Legacy `## SmartFlow 沉淀规范` Extraction & Safe Removal
 // ============================================================================

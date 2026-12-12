@@ -32,10 +32,12 @@ import {
   asRecord,
   defaultClaudeConfigDir,
   defaultClaudeSettingsPath,
+  hasVigilHookInMap,
   installClaudeHook,
   isClaudeHookInstalled,
   writeJsonFileAtomically,
 } from '../claude-hook.js';
+import { parseJsoncObject } from '../config-file-editor.js';
 import {
   defaultCodexHooksPath,
   defaultCodexRootDir,
@@ -68,6 +70,7 @@ import {
   installHarnessPack,
   isHarnessPackInstalledSync,
   isHarnessPackSupported,
+  promoteHarnessPackToTop,
   readInstalledHarnessPlaybooksSync,
   setHarnessPlaybookEnabled,
 } from '../harness-pack.js';
@@ -347,32 +350,188 @@ export class SourceRegistry implements LiveIngestionPort {
   }
 
   /**
-   * 校验并安全修复/升级已安装但过期的 Hook 扩展（如 Pi 心跳扩展与源码内容/指纹不一致）。
-   * 未曾安装扩展的源不会被强行写入，避免打扰已卸载或未使用的用户。
+   * 校验并安全修复/升级已安装但过期或失效的 Hook 扩展（覆盖 Pi、Antigravity、Claude、WorkBuddy、Codex、DSH、Copilot）。
+   * 未曾安装过且未预期启用 Hook 的源不会被强行写入，用户显式关闭或卸载的源也不会被强制恢复。
    */
   async verifyAndRepairHooks(): Promise<VerifyAndRepairHooksResult> {
     const repairedSources: ManagedAgentSourceId[] = [];
     let piBeaconUpgraded = false;
 
-    if (existsSync(this.piBeaconTargetPath) && !this.isHookInstalled('pi')) {
+    for (const sourceId of MANAGED_SOURCE_IDS) {
+      if (!this.isMonitoringEnabled(sourceId)) continue;
+      if (this.config[sourceId].hookExpected === false) continue;
+
+      if (sourceId === 'pi') {
+        if (existsSync(this.piBeaconTargetPath) && !this.isHookInstalled('pi')) {
+          try {
+            const result = await installPiBeaconFile({
+              sourcePath: this.piBeaconSourcePath,
+              targetPath: this.piBeaconTargetPath,
+              homeDir: this.homeDir,
+              uninstall: false,
+            });
+            if (result.changed) {
+              piBeaconUpgraded = true;
+              repairedSources.push('pi');
+              this.log(`已自动升级过期的 Pi 心跳扩展：${this.piBeaconTargetPath}`);
+            }
+          } catch (error) {
+            this.log(`自动升级 Pi 心跳扩展失败：${errorMessage(error)}`);
+          }
+        }
+        continue;
+      }
+
+      const expectedAndDetected =
+        this.config[sourceId].hookExpected === true && this.isDetectedOnDisk(sourceId);
+      const hasLegacyOrExistingInstall = this.hasExistingVigilHookArtifact(sourceId);
+      if (!hasLegacyOrExistingInstall && !expectedAndDetected) {
+        continue;
+      }
+
+      const needsRepair =
+        !this.isHookInstalled(sourceId) || this.isLegacyHookMissingModernEvents(sourceId);
+      if (!needsRepair) {
+        continue;
+      }
+
       try {
-        const result = await installPiBeaconFile({
+        const changed = await this.repairOrUpgradeSourceHook(sourceId);
+        if (changed) {
+          repairedSources.push(sourceId);
+          this.log(`已自动升级/修复 ${sourceId} Hook：${this.hookConfigDisplayPath(sourceId)}`);
+        }
+      } catch (error) {
+        this.log(`自动升级 ${sourceId} Hook 失败：${errorMessage(error)}`);
+      }
+    }
+
+    return { piBeaconUpgraded, repairedSources };
+  }
+
+  private hasExistingVigilHookArtifact(sourceId: ManagedAgentSourceId): boolean {
+    switch (sourceId) {
+      case 'pi':
+        return existsSync(this.piBeaconTargetPath);
+      case 'antigravity': {
+        const parsed = readJsoncObjectSafeSync(this.agyHooksJsonPath);
+        return parsed !== undefined && asRecord(parsed['agent-pulse']) !== undefined;
+      }
+      case 'claude-code': {
+        const parsed = readJsoncObjectSafeSync(this.claudeSettingsPath);
+        return hasVigilHookInMap(asRecord(parsed?.hooks), ['hook claude', 'vigil-claude-hook']);
+      }
+      case 'workbuddy': {
+        const parsed = readJsoncObjectSafeSync(this.workBuddySettingsPath);
+        return hasVigilHookInMap(asRecord(parsed?.hooks), [
+          'hook workbuddy',
+          'vigil-workbuddy-hook',
+        ]);
+      }
+      case 'codex': {
+        const parsed = readJsoncObjectSafeSync(this.codexHooksPath);
+        return hasVigilHookInMap(asRecord(parsed?.hooks), ['hook codex', 'vigil-codex-hook']);
+      }
+      case 'dsh': {
+        const parsed = readJsoncObjectSafeSync(this.dshHooksPath);
+        return hasVigilHookInMap(asRecord(parsed?.hooks), ['hook dsh', 'vigil-dsh-hook']);
+      }
+      case 'copilot':
+        return existsSync(this.copilotHookPath);
+    }
+  }
+
+  private isLegacyHookMissingModernEvents(sourceId: ManagedAgentSourceId): boolean {
+    switch (sourceId) {
+      case 'pi':
+      case 'antigravity':
+        return false;
+      case 'claude-code':
+        return isHooksMapMissingEvents(
+          readJsoncObjectSafeSync(this.claudeSettingsPath)?.hooks,
+          ['hook claude', 'vigil-claude-hook'],
+          ['SessionStart', 'PreToolUse', 'PostToolUse'],
+        );
+      case 'workbuddy':
+        return isHooksMapMissingEvents(
+          readJsoncObjectSafeSync(this.workBuddySettingsPath)?.hooks,
+          ['hook workbuddy', 'vigil-workbuddy-hook'],
+          ['SessionStart', 'PreToolUse', 'PostToolUse'],
+        );
+      case 'codex':
+        return isHooksMapMissingEvents(
+          readJsoncObjectSafeSync(this.codexHooksPath)?.hooks,
+          ['hook codex', 'vigil-codex-hook'],
+          ['SessionStart', 'PreToolUse', 'PostToolUse'],
+        );
+      case 'dsh':
+        return isHooksMapMissingEvents(
+          readJsoncObjectSafeSync(this.dshHooksPath)?.hooks,
+          ['hook dsh', 'vigil-dsh-hook'],
+          ['SessionStart', 'PreToolUse', 'PostToolUse'],
+        );
+      case 'copilot':
+        return isCopilotHooksMapMissingEvents(
+          readJsoncObjectSafeSync(this.copilotHookPath)?.hooks,
+          ['sessionStart', 'preToolUse', 'postToolUse'],
+        );
+    }
+  }
+
+  private async repairOrUpgradeSourceHook(sourceId: ManagedAgentSourceId): Promise<boolean> {
+    switch (sourceId) {
+      case 'pi': {
+        const res = await installPiBeaconFile({
           sourcePath: this.piBeaconSourcePath,
           targetPath: this.piBeaconTargetPath,
           homeDir: this.homeDir,
           uninstall: false,
         });
-        if (result.changed) {
-          piBeaconUpgraded = true;
-          repairedSources.push('pi');
-          this.log(`已自动升级过期的 Pi 心跳扩展：${this.piBeaconTargetPath}`);
-        }
-      } catch (error) {
-        this.log(`自动升级 Pi 心跳扩展失败：${errorMessage(error)}`);
+        return res.changed;
+      }
+      case 'antigravity': {
+        const res = await installAgyHook({
+          hooksJsonPath: this.agyHooksJsonPath,
+          cliDistPath: this.cliDistPath,
+        });
+        return res.changed;
+      }
+      case 'claude-code': {
+        const res = await installClaudeHook({
+          settingsPath: this.claudeSettingsPath,
+          cliDistPath: this.cliDistPath,
+        });
+        return res.changed;
+      }
+      case 'workbuddy': {
+        const res = await installWorkBuddyHook({
+          settingsPath: this.workBuddySettingsPath,
+          cliDistPath: this.cliDistPath,
+        });
+        return res.changed;
+      }
+      case 'codex': {
+        const res = await installCodexHook({
+          hooksPath: this.codexHooksPath,
+          cliDistPath: this.cliDistPath,
+        });
+        return res.changed;
+      }
+      case 'dsh': {
+        const res = await installDshHook({
+          settingsPath: this.dshHooksPath,
+          cliDistPath: this.cliDistPath,
+        });
+        return res.changed;
+      }
+      case 'copilot': {
+        const res = await installCopilotHook({
+          hookPath: this.copilotHookPath,
+          cliDistPath: this.cliDistPath,
+        });
+        return res.changed;
       }
     }
-
-    return { piBeaconUpgraded, repairedSources };
   }
 
   async start(onBatch: (batch: LiveFactsBatch) => void): Promise<void> {
@@ -754,6 +913,56 @@ export class SourceRegistry implements LiveIngestionPort {
       }
     }
 
+    if (op === 'promote_harness_pack_top') {
+      if (!isHarnessPackSupported(sourceId)) {
+        return {
+          sourceId,
+          op,
+          ok: false,
+          message: `${sourceId} 暂不支持 Harness Efficacy Pack`,
+        };
+      }
+      try {
+        const result = await promoteHarnessPackToTop({
+          sourceId,
+          targetPath: this.harnessPackTargetPath(sourceId),
+        });
+        if (!result.installed) {
+          return {
+            sourceId,
+            op,
+            ok: false,
+            message: `${sourceId} 尚未安装效率约定包（${result.displayPath}），无法置顶`,
+          };
+        }
+        if (result.changed) {
+          this.recordHarnessAdoptionSafe({
+            agent: sourceId,
+            packVersion: result.packVersion,
+            action: 'enabled',
+            targetPath: result.displayPath,
+            note: 'promoted_to_top',
+          });
+        }
+        await this.notifyExternalArtifactMutatedSafe();
+        return {
+          sourceId,
+          op,
+          ok: true,
+          message: result.changed
+            ? `已将 ${sourceId} 效率约定置顶至规则文件顶部（${result.displayPath}）`
+            : `${sourceId} 效率约定已在规则文件顶部（${result.displayPath}）`,
+        };
+      } catch (error) {
+        return {
+          sourceId,
+          op,
+          ok: false,
+          message: `置顶 ${sourceId} 效率约定失败：${errorMessage(error)}`,
+        };
+      }
+    }
+
     if (op === 'remove_third_party_hook') {
       const hookName = action.hookName?.trim();
       if (hookName === undefined || hookName.length === 0) {
@@ -1077,6 +1286,57 @@ export class SourceRegistry implements LiveIngestionPort {
   private log(message: string): void {
     this.options.onLog?.(message);
   }
+}
+
+function readJsoncObjectSafeSync(filePath: string): Record<string, unknown> | undefined {
+  try {
+    const raw = readFileSync(filePath, 'utf8');
+    if (raw.trim().length === 0) return undefined;
+    return parseJsoncObject(raw, filePath);
+  } catch {
+    return undefined;
+  }
+}
+
+function isHooksMapMissingEvents(
+  rawHooks: unknown,
+  markers: readonly string[],
+  requiredEvents: readonly string[],
+): boolean {
+  const hooksMap = asRecord(rawHooks);
+  if (hooksMap === undefined) return false;
+  for (const eventName of requiredEvents) {
+    if (!hasVigilHookInMap({ [eventName]: hooksMap[eventName] }, markers)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isCopilotHooksMapMissingEvents(
+  rawHooks: unknown,
+  requiredEvents: readonly string[],
+): boolean {
+  const hooksMap = asRecord(rawHooks);
+  if (hooksMap === undefined) return false;
+  const markers = ['copilot-hook', 'vigil-copilot-hook'];
+  for (const eventName of requiredEvents) {
+    const entries = hooksMap[eventName];
+    if (!Array.isArray(entries)) return true;
+    const found = entries.some((entry) => {
+      const rec = asRecord(entry);
+      if (rec === undefined) return false;
+      const cmd =
+        typeof rec.bash === 'string'
+          ? rec.bash
+          : typeof rec.command === 'string'
+            ? rec.command
+            : '';
+      return markers.some((marker) => cmd.includes(marker));
+    });
+    if (!found) return true;
+  }
+  return false;
 }
 
 function errorMessage(error: unknown): string {

@@ -42,7 +42,11 @@ import type {
   WorkspaceSilentRiskInput,
   WorkspaceSummary,
 } from './types.js';
-import { cleanPromptText, extractWorkerRoleTitle } from './prompt-cleaner.js';
+import {
+  cleanPromptText,
+  extractWorkerRoleTitle,
+  sanitizeWorkerDisplayTitle,
+} from './prompt-cleaner.js';
 import {
   deriveMulticaContextFromFacts,
   extractMulticaWorkspaceRefFromText,
@@ -907,7 +911,7 @@ function buildWorker(
   const rawSubagentType = nonEmpty(session.subagentType);
   const roleTitle =
     rawSubagentType !== undefined && !GENERIC_SUBAGENT_TYPES.has(rawSubagentType.toLowerCase())
-      ? clip(rawSubagentType, 36)
+      ? sanitizeWorkerDisplayTitle(rawSubagentType, 36) || clip(rawSubagentType, 36)
       : extractWorkerRoleTitle(promptSource, view.stageTitle);
   const episodes = projection.episodes;
   const lastEpisode = episodes[episodes.length - 1];
@@ -1038,9 +1042,11 @@ function buildWorker(
   if (liveState !== 'stalled') {
     return baseWorker;
   }
+  const stalledActionability = session.stalledDiagnosis?.actionability;
   return {
     ...baseWorker,
     stalledDetail: resolveStalledDetail({ session, turn, worker: baseWorker }, nowMs),
+    ...(stalledActionability === undefined ? {} : { stalledActionability }),
   };
 }
 
@@ -2403,6 +2409,7 @@ export function resolveStalledDetail(entry: WorkerEntry, nowMs?: number): string
 function buildStalledGuardrail(
   entry: WorkerEntry,
   nowMs?: number,
+  hasOtherRunningWorkers = false,
 ): GuardrailAlert | undefined {
   const isChildWorker = entry.worker.role === 'worker';
   const diagnosis = entry.session.stalledDiagnosis;
@@ -2419,6 +2426,8 @@ function buildStalledGuardrail(
     return undefined;
   }
   const workerName = nonEmpty(entry.worker.roleTitle);
+  const cleanWorkerName =
+    workerName !== undefined ? sanitizeWorkerDisplayTitle(workerName, 24) : '';
   const detail = entry.worker.stalledDetail ?? resolveStalledDetail(entry, nowMs);
   if (
     isChildWorker &&
@@ -2427,7 +2436,7 @@ function buildStalledGuardrail(
     errMsg === undefined
   ) {
     const reason =
-      workerName !== undefined ? `子任务「${clip(workerName, 28)}」${detail}` : detail;
+      cleanWorkerName.length > 0 ? `子任务「${cleanWorkerName}」${detail}` : detail;
     return {
       code: 'stalled',
       severity: 'amber',
@@ -2439,8 +2448,8 @@ function buildStalledGuardrail(
   }
   let reason: string;
   let steeringPrompt: string;
-  if (isChildWorker && workerName !== undefined) {
-    reason = `子任务「${clip(workerName, 28)}」${detail}`;
+  if (isChildWorker && cleanWorkerName.length > 0) {
+    reason = `子任务「${cleanWorkerName}」${detail}`;
     steeringPrompt = `${reason}，请先说明当前进展，或中止后换用更轻量的命令重试。`;
   } else if (errMsg !== undefined) {
     reason = detail;
@@ -2463,10 +2472,11 @@ function buildStalledGuardrail(
       steeringPrompt = `「${concreteStep}」已长时间无响应，请先说明当前进展，或中止后缩小范围、换用更轻量的命令重试。`;
     }
   }
+  const downgradeSilentChild = isChildWorker && hasOtherRunningWorkers && errMsg === undefined;
   return {
     code: 'stalled',
-    severity: 'red',
-    proactiveBanner: true,
+    severity: downgradeSilentChild ? 'amber' : 'red',
+    proactiveBanner: !downgradeSilentChild,
     reason,
     steeringPrompt,
   };
@@ -2475,22 +2485,50 @@ function buildStalledGuardrail(
 function buildStalledDiagnosisGuardrail(
   entry: WorkerEntry,
   diagnosis: StalledCommandDiagnosis,
-): GuardrailAlert {
+  hasOtherRunningWorkers = false,
+): GuardrailAlert | undefined {
   const isChildWorker = entry.worker.role === 'worker';
+  if (diagnosis.actionability === 'wait_for_timeout' && isChildWorker && hasOtherRunningWorkers) {
+    return undefined;
+  }
   const workerName = nonEmpty(entry.worker.roleTitle);
+  const cleanWorkerName =
+    workerName !== undefined ? sanitizeWorkerDisplayTitle(workerName, 24) : '';
   const reason =
     isChildWorker &&
-    workerName !== undefined &&
+    cleanWorkerName.length > 0 &&
     !diagnosis.diagnosisHeadline.includes('子任务「')
-      ? `子任务「${clip(workerName, 24)}」：${diagnosis.diagnosisHeadline}`
+      ? `子任务「${cleanWorkerName}」：${diagnosis.diagnosisHeadline}`
       : diagnosis.diagnosisHeadline;
+  if (diagnosis.actionability === 'wait_for_timeout') {
+    return {
+      code: 'stalled',
+      severity: 'amber',
+      proactiveBanner: false,
+      reason,
+      steeringPrompt: diagnosis.steeringPrompt,
+      ...(diagnosis.actionHint === undefined ? {} : { actionHint: diagnosis.actionHint }),
+    };
+  }
   return {
     code: 'stalled',
     severity: 'red',
     proactiveBanner: true,
     reason,
     steeringPrompt: diagnosis.steeringPrompt,
+    ...(diagnosis.actionHint === undefined ? {} : { actionHint: diagnosis.actionHint }),
   };
+}
+
+function resolveEntryStalledGuardrail(
+  entry: WorkerEntry,
+  diagnosis: StalledCommandDiagnosis | undefined,
+  hasOtherRunningWorkers: boolean,
+  nowMs?: number,
+): GuardrailAlert | undefined {
+  return diagnosis !== undefined
+    ? buildStalledDiagnosisGuardrail(entry, diagnosis, hasOtherRunningWorkers)
+    : buildStalledGuardrail(entry, nowMs, hasOtherRunningWorkers);
 }
 
 function collectGuardrailCandidates(
@@ -2507,31 +2545,40 @@ function collectGuardrailCandidates(
       continue;
     }
     const diagnosis = entry.session.stalledDiagnosis;
+    const hasOtherRunningWorkers = entries.some(
+      (other) =>
+        other !== entry &&
+        other.worker.sessionId !== entry.worker.sessionId &&
+        workerIsRunning(other) &&
+        other.worker.liveState !== 'stalled',
+    );
     if (entry.turn?.activeGuardrail !== undefined) {
       if (
         entry.turn.activeGuardrail.code === 'stalled' &&
         entry.worker.liveState === 'stalled'
       ) {
-        if (diagnosis !== undefined) {
-          candidates.push(buildStalledDiagnosisGuardrail(entry, diagnosis));
-        } else {
-          const guardrail = buildStalledGuardrail(entry, nowMs);
-          if (guardrail !== undefined) {
-            candidates.push(guardrail);
-          }
+        const guardrail = resolveEntryStalledGuardrail(
+          entry,
+          diagnosis,
+          hasOtherRunningWorkers,
+          nowMs,
+        );
+        if (guardrail !== undefined) {
+          candidates.push(guardrail);
         }
       } else {
         candidates.push(entry.turn.activeGuardrail);
       }
     }
     if (entry.worker.liveState === 'stalled' && entry.turn?.activeGuardrail?.code !== 'stalled') {
-      if (diagnosis !== undefined) {
-        candidates.push(buildStalledDiagnosisGuardrail(entry, diagnosis));
-      } else {
-        const guardrail = buildStalledGuardrail(entry, nowMs);
-        if (guardrail !== undefined) {
-          candidates.push(guardrail);
-        }
+      const guardrail = resolveEntryStalledGuardrail(
+        entry,
+        diagnosis,
+        hasOtherRunningWorkers,
+        nowMs,
+      );
+      if (guardrail !== undefined) {
+        candidates.push(guardrail);
       }
     }
     const redAlerts = redAlertsFor(entry.session.projection, entry.turn);
@@ -3506,8 +3553,12 @@ function buildOrchestratedWave(
       // 若主控已进入后续 steering 新 Turn，历史被取代 Turn 上残留的 stalled/未收口子任务必须收口，
       // 严禁继续亮红「响应停滞」或把旧 Turn 重新拖回进行中。
       if (!window.isLatestTurn && (roleWorker.liveState === 'stalled' || roleWorker.isRunning)) {
-        const { stalledDetail: _stalledDetail, steeringGuidance: _steeringGuidance, ...settled } =
-          roleWorker;
+        const {
+          stalledDetail: _stalledDetail,
+          stalledActionability: _stalledActionability,
+          steeringGuidance: _steeringGuidance,
+          ...settled
+        } = roleWorker;
         return {
           ...entry,
           worker: {
@@ -3522,11 +3573,14 @@ function buildOrchestratedWave(
       if (roleWorker.liveState !== 'stalled') {
         return nextEntry;
       }
+      const stalledActionability =
+        roleWorker.stalledActionability ?? nextEntry.session.stalledDiagnosis?.actionability;
       return {
         ...nextEntry,
         worker: {
           ...roleWorker,
           stalledDetail: resolveStalledDetail(nextEntry, nowMs),
+          ...(stalledActionability === undefined ? {} : { stalledActionability }),
         },
       };
     })
@@ -3537,7 +3591,11 @@ function buildOrchestratedWave(
   // 双保险：只要还有活子任务在跑，主控等待回执绝不算卡住，抹掉残留的 orchestrator stalled 状态。
   let master: WorkerEntry = rawMaster;
   if (counts.running > 0 && rawMaster.worker.liveState === 'stalled') {
-    const { stalledDetail: _stalledDetail, ...healedMasterWorker } = rawMaster.worker;
+    const {
+      stalledDetail: _stalledDetail,
+      stalledActionability: _stalledActionability,
+      ...healedMasterWorker
+    } = rawMaster.worker;
     master = {
       ...rawMaster,
       worker: { ...healedMasterWorker, liveState: 'thinking', isRunning: true },
@@ -4140,7 +4198,12 @@ function settleSupersededSameSessionWaves(waves: readonly WorkWave[]): WorkWave[
       if (!worker.isRunning && worker.liveState !== 'stalled') {
         return worker;
       }
-      const { stalledDetail: _stalledDetail, steeringGuidance: _steeringGuidance, ...rest } = worker;
+      const {
+        stalledDetail: _stalledDetail,
+        stalledActionability: _stalledActionability,
+        steeringGuidance: _steeringGuidance,
+        ...rest
+      } = worker;
       return {
         ...rest,
         liveState: (worker.liveState === 'stalled' ? 'aborted' : 'idle') as LifecycleState,

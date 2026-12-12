@@ -51,11 +51,14 @@ import {
   NoOpDiagnoserAdapter,
   OpenAIAssetReviewerAdapter,
   OpenAICompatibleDiagnoserAdapter,
+  OpenAIProjectRetrospectiveSynthesizer,
   buildTurnCacheKey,
   defaultPulseStateDir,
   resolveLlmConfig,
+  type LlmConfigManagerOptions,
   type ResolvedLlmEndpoint,
 } from '../adapters/diagnoser/index.js';
+import { OpenAISemanticJudgeAdapter } from '../adapters/diagnoser/openai-semantic-judge.js';
 import { GitGroundTruthAdapter } from '../adapters/git-ground-truth/index.js';
 import { FsPolicyEvaluator } from '../adapters/policy/fs-policy-loader.js';
 import { SqliteTrapMemoryAdapter } from '../adapters/smartflow/trap-memory.js';
@@ -64,6 +67,7 @@ import {
   defaultSmartFlowTraceDbPath,
 } from '../adapters/smartflow/command-baselines.js';
 import { SqliteAssetWorkbenchAdapter } from '../adapters/smartflow/asset-workbench.js';
+import { DistillPolicyStore } from '../adapters/smartflow/distill-policy-store.js';
 import { SqliteHarnessAdoptionRecorder } from '../adapters/smartflow/harness-adoption-recorder.js';
 import { createArtifactEffectivenessEnricher } from '../adapters/smartflow/artifact-effectiveness-evaluator.js';
 import { createMulticaIssueResolver } from '../adapters/multica/issue-resolver.js';
@@ -76,17 +80,25 @@ import {
 } from '../adapters/trace-recorder/index.js';
 import { HarnessWorkshopService } from '../adapters/smartflow/harness-workshop.js';
 import { CostWorkshopService } from '../adapters/smartflow/cost-workshop.js';
+import { ProjectRetrospectiveService } from '../adapters/smartflow/project-retrospective-service.js';
 import type {
   AssetReviewerPort,
   EventIngestionPort,
   IpcServerMessage,
   LiveSessionSnapshot,
   ManagedAgentSourceId,
+  ProjectRetrospectiveSynthesizerPort,
   SemanticCachePort,
   SemanticDiagnoserPort,
+  SemanticJudgePort,
   UsageLedgerPort,
 } from '../ports/index.js';
-import { handleAgyPreToolUse, installAgyHook } from './agy-hook.js';
+import {
+  handleAgyPreToolUse,
+  installAgyHook,
+  runAgyPostToolHookFromStdin,
+  runAgyPreInvocationHookFromStdin,
+} from './agy-hook.js';
 import { handleClaudeHook, installClaudeHook } from './claude-hook.js';
 import { handleCodexHook, installCodexHook } from './codex-hook.js';
 import { handleWorkBuddyHook, installWorkBuddyHook } from './workbuddy-hook.js';
@@ -161,6 +173,8 @@ const USAGE = `Vigil — 面向 Coding Agent 的离线回放诊断器
   artifacts <status|migrate|uninstall> [options]  盘点、迁移或无痕卸载 Vigil 托管产出物（默认保留本地历史库）
   copilot-hook --event <name>         GitHub Copilot CLI Hook 入口：stdin 读 JSON，fail-open 输出决策
   hook pre-tool                       AGY PreToolUse Hook 入口：stdin 读 JSON，stdout 写 decision
+  hook agy-post-tool                  AGY PostToolUse Hook 入口：stdin 读 JSON，暂存文件避坑纸条并输出 {}
+  hook agy-pre-invocation             AGY PreInvocation Hook 入口：stdin 读 JSON，按需注入已暂存纸条
   hook claude                         Claude Code Hook 入口：stdin 读 JSON，按需写 hookSpecificOutput
   hook codex                          OpenAI Codex Hook 入口：stdin 读 JSON，按需写 hookSpecificOutput
   hook workbuddy                      WorkBuddy Hook 入口：stdin 读 JSON，按需写 hookSpecificOutput
@@ -255,6 +269,8 @@ type CliCommand =
   | 'artifacts'
   | 'copilot-hook'
   | 'hook-pre-tool'
+  | 'hook-agy-post-tool'
+  | 'hook-agy-pre-invocation'
   | 'hook-claude'
   | 'hook-codex'
   | 'hook-workbuddy'
@@ -803,33 +819,43 @@ function parseArgs(argv: readonly string[]): CliOptions {
   if (command === 'hook') {
     const sub = positional[0];
     if (sub === undefined) {
-      throw new UsageError('hook 需要子命令：pre-tool | claude | codex | workbuddy | dsh | copilot');
+      throw new UsageError(
+        'hook 需要子命令：pre-tool | agy-post-tool | agy-pre-invocation | claude | codex | workbuddy | dsh | copilot',
+      );
     }
     if (
       sub !== 'pre-tool' &&
+      sub !== 'agy-post-tool' &&
+      sub !== 'agy-pre-invocation' &&
       sub !== 'claude' &&
       sub !== 'codex' &&
       sub !== 'workbuddy' &&
       sub !== 'dsh' &&
       sub !== 'copilot'
     ) {
-      throw new UsageError(`未知 hook 子命令：${sub}（支持 pre-tool | claude | codex | workbuddy | dsh | copilot）`);
+      throw new UsageError(
+        `未知 hook 子命令：${sub}（支持 pre-tool | agy-post-tool | agy-pre-invocation | claude | codex | workbuddy | dsh | copilot）`,
+      );
     }
     if (positional.length > 1) {
       throw new UsageError(`hook ${sub} 不接受额外参数，多余参数：${positional.slice(1).join(' ')}`);
     }
     const hookCmd: CliCommand =
-      sub === 'claude'
-        ? 'hook-claude'
-        : sub === 'codex'
-          ? 'hook-codex'
-          : sub === 'workbuddy'
-            ? 'hook-workbuddy'
-            : sub === 'dsh'
-              ? 'hook-dsh'
-              : sub === 'copilot'
-                ? 'copilot-hook'
-                : 'hook-pre-tool';
+      sub === 'agy-post-tool'
+        ? 'hook-agy-post-tool'
+        : sub === 'agy-pre-invocation'
+          ? 'hook-agy-pre-invocation'
+          : sub === 'claude'
+            ? 'hook-claude'
+            : sub === 'codex'
+              ? 'hook-codex'
+              : sub === 'workbuddy'
+                ? 'hook-workbuddy'
+                : sub === 'dsh'
+                  ? 'hook-dsh'
+                  : sub === 'copilot'
+                    ? 'copilot-hook'
+                    : 'hook-pre-tool';
     return { ...base, command: hookCmd };
   }
   throw new UsageError(`未知子命令：${command}`);
@@ -907,10 +933,13 @@ function buildLlmAdaptersFromManager(
     readonly fallback: SemanticDiagnoserPort;
     readonly cache: SemanticCachePort;
     readonly usageLedger: UsageLedgerPort;
+    readonly policyStore?: DistillPolicyStore;
   },
 ): {
   readonly diagnoser: SemanticDiagnoserPort;
   readonly assetReviewer?: AssetReviewerPort;
+  readonly semanticJudge?: SemanticJudgePort;
+  readonly projectRetrospectiveSynthesizer?: ProjectRetrospectiveSynthesizerPort;
   readonly diagnosisEndpoint?: ResolvedLlmEndpoint;
   readonly assetReviewEndpoint?: ResolvedLlmEndpoint;
 } {
@@ -951,11 +980,121 @@ function buildLlmAdaptersFromManager(
           usageLedger: deps.usageLedger,
         });
 
+  const judgeEndpoint = assetReviewEndpoint ?? diagnosisEndpoint;
+  const semanticJudge: SemanticJudgePort | undefined =
+    judgeEndpoint === undefined
+      ? undefined
+      : new OpenAISemanticJudgeAdapter({
+          baseUrl: judgeEndpoint.baseUrl,
+          apiKey: judgeEndpoint.apiKey,
+          model: judgeEndpoint.model,
+          apiFormat: judgeEndpoint.apiFormat,
+          authHeaderMode: judgeEndpoint.authHeaderMode,
+          providerName: judgeEndpoint.providerName,
+          ...(judgeEndpoint.timeoutMs === undefined
+            ? {}
+            : { timeoutMs: judgeEndpoint.timeoutMs }),
+          usageLedger: deps.usageLedger,
+          ...(deps.policyStore === undefined ? {} : { policyStore: deps.policyStore }),
+        });
+
+  const projectRetrospectiveSynthesizer: ProjectRetrospectiveSynthesizerPort | undefined =
+    judgeEndpoint === undefined
+      ? undefined
+      : new OpenAIProjectRetrospectiveSynthesizer({
+          baseUrl: judgeEndpoint.baseUrl,
+          apiKey: judgeEndpoint.apiKey,
+          model: judgeEndpoint.model,
+          apiFormat: judgeEndpoint.apiFormat,
+          authHeaderMode: judgeEndpoint.authHeaderMode,
+          providerName: judgeEndpoint.providerName,
+          timeoutMs: Math.max(judgeEndpoint.timeoutMs ?? 0, 120_000),
+          usageLedger: deps.usageLedger,
+        });
+
   return {
     diagnoser,
     ...(assetReviewer === undefined ? {} : { assetReviewer }),
+    ...(semanticJudge === undefined ? {} : { semanticJudge }),
+    ...(projectRetrospectiveSynthesizer === undefined ? {} : { projectRetrospectiveSynthesizer }),
     ...(diagnosisEndpoint === undefined ? {} : { diagnosisEndpoint }),
     ...(assetReviewEndpoint === undefined ? {} : { assetReviewEndpoint }),
+  };
+}
+
+export interface LlmAdapterUpdatePayload {
+  readonly diagnoser: SemanticDiagnoserPort;
+  readonly assetReviewer?: AssetReviewerPort;
+  readonly semanticJudge?: SemanticJudgePort;
+  readonly projectRetrospectiveSynthesizer?: ProjectRetrospectiveSynthesizerPort;
+}
+
+export function toLlmAdapterUpdatePayload(adapters: {
+  readonly diagnoser: SemanticDiagnoserPort;
+  readonly assetReviewer?: AssetReviewerPort;
+  readonly semanticJudge?: SemanticJudgePort;
+  readonly projectRetrospectiveSynthesizer?: ProjectRetrospectiveSynthesizerPort;
+}): LlmAdapterUpdatePayload {
+  return {
+    diagnoser: adapters.diagnoser,
+    ...(adapters.assetReviewer === undefined
+      ? {}
+      : { assetReviewer: adapters.assetReviewer }),
+    ...(adapters.semanticJudge === undefined
+      ? {}
+      : { semanticJudge: adapters.semanticJudge }),
+    ...(adapters.projectRetrospectiveSynthesizer === undefined
+      ? {}
+      : { projectRetrospectiveSynthesizer: adapters.projectRetrospectiveSynthesizer }),
+  };
+}
+
+export function buildLlmConfigLifecycleHandlers(deps: {
+  readonly llmConfigManager: LlmConfigManager;
+  readonly fallback: SemanticDiagnoserPort;
+  readonly cache: SemanticCachePort;
+  readonly usageLedger: UsageLedgerPort;
+  readonly policyStore?: DistillPolicyStore;
+  readonly getDaemon: () => Pick<
+    LiveDaemon,
+    'updateLlmAdapters' | 'broadcastLlmConfigSnapshot'
+  >;
+}): {
+  readonly getLlmConfig: () => ReturnType<LlmConfigManager['getSnapshot']>;
+  readonly onLlmConfigRefresh: () => ReturnType<LlmConfigManager['refresh']>;
+  readonly onLlmConfigSave: (
+    req: Parameters<LlmConfigManager['save']>[0],
+  ) => ReturnType<LlmConfigManager['save']>;
+  readonly onLlmConfigTest: (
+    req: Parameters<LlmConfigManager['testConnectivity']>[0],
+  ) => ReturnType<LlmConfigManager['testConnectivity']>;
+} {
+  const reloadAdapters = (): void => {
+    const nextAdapters = buildLlmAdaptersFromManager(deps.llmConfigManager, {
+      fallback: deps.fallback,
+      cache: deps.cache,
+      usageLedger: deps.usageLedger,
+      ...(deps.policyStore === undefined ? {} : { policyStore: deps.policyStore }),
+    });
+    deps.getDaemon().updateLlmAdapters(toLlmAdapterUpdatePayload(nextAdapters));
+  };
+
+  return {
+    getLlmConfig: () => deps.llmConfigManager.getSnapshot(),
+    onLlmConfigRefresh: () => {
+      const snapshot = deps.llmConfigManager.refresh();
+      reloadAdapters();
+      deps.getDaemon().broadcastLlmConfigSnapshot(snapshot);
+      return snapshot;
+    },
+    onLlmConfigSave: (req) => {
+      const result = deps.llmConfigManager.save(req);
+      if (result.ok) {
+        reloadAdapters();
+      }
+      return result;
+    },
+    onLlmConfigTest: (req) => deps.llmConfigManager.testConnectivity(req),
   };
 }
 
@@ -1254,10 +1393,15 @@ async function removeSocketFile(socketPath: string): Promise<void> {
   }
 }
 
-async function runDaemon(options: CliOptions): Promise<number> {
-  const socketPath = options.socketPath ?? defaultSocketPath();
-  const llmConfigManager = new LlmConfigManager({
-    defaultEnabled: options.llm !== 'off',
+export function createDaemonLlmConfigManager(
+  options: Pick<CliOptions, 'llm' | 'baseUrl' | 'model'>,
+  managerOptions?: Omit<LlmConfigManagerOptions, 'defaultEnabled' | 'explicitOverride'>,
+): LlmConfigManager {
+  const hasExplicitOverride =
+    Boolean(options.baseUrl?.trim()) || Boolean(options.model?.trim());
+  return new LlmConfigManager({
+    ...managerOptions,
+    defaultEnabled: options.llm !== 'off' && hasExplicitOverride,
     ...(options.baseUrl || options.model
       ? {
           explicitOverride: {
@@ -1267,16 +1411,41 @@ async function runDaemon(options: CliOptions): Promise<number> {
         }
       : {}),
   });
+}
+
+async function runDaemon(options: CliOptions): Promise<number> {
+  const socketPath = options.socketPath ?? defaultSocketPath();
+  let usageLedger: JsonlUsageLedger | undefined;
+  const usageLedgerDelegate: UsageLedgerPort = {
+    record: (entry) => usageLedger?.record(entry),
+    getSummary: () =>
+      usageLedger?.getSummary() ?? {
+        model: 'unknown',
+        remoteCalls: 0,
+        localCacheHits: 0,
+        degradedCalls: 0,
+        promptTokens: 0,
+        completionTokens: 0,
+        totalTokens: 0,
+        promptCacheHitTokens: 0,
+        avgLatencyMs: 0,
+      },
+  };
+  const llmConfigManager = createDaemonLlmConfigManager(options, {
+    usageLedger: usageLedgerDelegate,
+  });
   const fallback = new NoOpDiagnoserAdapter();
   const cache = new FileSemanticCache();
   const initialDiagEndpoint = llmConfigManager.resolveActiveDiagnosis();
-  const usageLedger = new JsonlUsageLedger(
+  usageLedger = new JsonlUsageLedger(
     initialDiagEndpoint === undefined ? {} : { defaultModel: initialDiagEndpoint.model },
   );
+  const distillPolicyStore = new DistillPolicyStore();
   const initialAdapters = buildLlmAdaptersFromManager(llmConfigManager, {
     fallback,
     cache,
     usageLedger,
+    policyStore: distillPolicyStore,
   });
   if (initialAdapters.diagnosisEndpoint !== undefined) {
     const ep = initialAdapters.diagnosisEndpoint;
@@ -1285,7 +1454,7 @@ async function runDaemon(options: CliOptions): Promise<number> {
     );
   } else if (options.llm !== 'off') {
     process.stderr.write(
-      '未找到可用 LLM 配置（--base-url/--model、AGENT_PULSE_LLM_* 或 ~/.pi/agent/models.json），已降级为离线确定性诊断。\n',
+      '未启用外部 LLM 诊断（默认仅发现本机配置、不自动调用外部模型；如需启用请在设置中授权或传入 --base-url/--model）。\n',
     );
   }
 
@@ -1354,7 +1523,12 @@ async function runDaemon(options: CliOptions): Promise<number> {
   const groundTruth = new GitGroundTruthAdapter({ timeoutMs: 1500 });
   const policyEvaluator = new FsPolicyEvaluator();
   const trapMemory = new SqliteTrapMemoryAdapter();
-  const assetWorkbench = new SqliteAssetWorkbenchAdapter();
+  const assetWorkbench = new SqliteAssetWorkbenchAdapter({
+    policyStore: distillPolicyStore,
+    hasLlmConfigured: () =>
+      llmConfigManager.resolveActiveAssetReview() !== undefined ||
+      llmConfigManager.resolveActiveDiagnosis() !== undefined,
+  });
   const commandBaselinesAdapter = new SqliteCommandBaselinesAdapter();
   const commandBaselines = commandBaselinesAdapter.loadBaselines();
   const processProbe = new MacOsProcessProbeAdapter();
@@ -1383,17 +1557,34 @@ async function runDaemon(options: CliOptions): Promise<number> {
     },
     onLog: (message) => process.stderr.write(`[vigil] ${message}\n`),
   });
+  const projectRetrospective = new ProjectRetrospectiveService({
+    synthesizer: initialAdapters.projectRetrospectiveSynthesizer,
+    onSnapshotChange: (snapshot, meta) => {
+      daemonRef?.broadcastProjectRetrospectiveSnapshot(snapshot, meta);
+    },
+    onLog: (message) => process.stderr.write(`[vigil] ${message}\n`),
+  });
+  const { projectRetrospectiveSynthesizer: _initRetrospectiveSynth, ...initialDaemonAdapters } =
+    toLlmAdapterUpdatePayload(initialAdapters);
+  const llmConfigHandlers = buildLlmConfigLifecycleHandlers({
+    llmConfigManager,
+    fallback,
+    cache,
+    usageLedger,
+    policyStore: distillPolicyStore,
+    getDaemon: () => daemon,
+  });
   const daemon: LiveDaemon = new LiveDaemon({
     ingestion: sourceRegistry,
     ipc: server,
-    diagnoser: initialAdapters.diagnoser,
-    ...(initialAdapters.assetReviewer === undefined
-      ? {}
-      : { assetReviewer: initialAdapters.assetReviewer }),
+    ...initialDaemonAdapters,
     groundTruth,
     policyEvaluator,
     trapMemory,
     assetWorkbench,
+    onBeforeDistillScan: async () => {
+      await smartflowSyncer?.runOrWait();
+    },
     commandBaselines,
     processProbe,
     multicaResolver,
@@ -1406,41 +1597,7 @@ async function runDaemon(options: CliOptions): Promise<number> {
     traceRecorder,
     sourceRegistry,
     runtimeStateStore,
-    getLlmConfig: () => llmConfigManager.getSnapshot(),
-    onLlmConfigRefresh: () => {
-      const snapshot = llmConfigManager.refresh();
-      const nextAdapters = buildLlmAdaptersFromManager(llmConfigManager, {
-        fallback,
-        cache,
-        usageLedger,
-      });
-      daemon.updateLlmAdapters({
-        diagnoser: nextAdapters.diagnoser,
-        ...(nextAdapters.assetReviewer === undefined
-          ? {}
-          : { assetReviewer: nextAdapters.assetReviewer }),
-      });
-      daemon.broadcastLlmConfigSnapshot(snapshot);
-      return snapshot;
-    },
-    onLlmConfigSave: (req) => {
-      const result = llmConfigManager.save(req);
-      if (result.ok) {
-        const nextAdapters = buildLlmAdaptersFromManager(llmConfigManager, {
-          fallback,
-          cache,
-          usageLedger,
-        });
-        daemon.updateLlmAdapters({
-          diagnoser: nextAdapters.diagnoser,
-          ...(nextAdapters.assetReviewer === undefined
-            ? {}
-            : { assetReviewer: nextAdapters.assetReviewer }),
-        });
-      }
-      return result;
-    },
-    onLlmConfigTest: (req) => llmConfigManager.testConnectivity(req),
+    ...llmConfigHandlers,
     enableCodexAppServer: options.codex,
     codexRoot,
     ...(options.antigravityRoot === undefined ? {} : { antigravityRoot: options.antigravityRoot }),
@@ -1463,7 +1620,8 @@ async function runDaemon(options: CliOptions): Promise<number> {
         result.ok &&
         (control.op === 'install_harness_pack' ||
           control.op === 'uninstall_harness_pack' ||
-          control.op === 'set_harness_playbook')
+          control.op === 'set_harness_playbook' ||
+          control.op === 'promote_harness_pack_top')
       ) {
         harnessWorkshop.syncLocalPlaybookStates();
         void harnessWorkshop.refresh();
@@ -1475,6 +1633,7 @@ async function runDaemon(options: CliOptions): Promise<number> {
       await harnessWorkshop.refresh({ ...opts, forceSync: true });
     },
     costWorkshop,
+    projectRetrospective,
     isSourceMonitoringEnabled: (sourceId) => sourceRegistry.isMonitoringEnabled(sourceId),
     onSessionSettled: () => {
       smartflowSyncer?.scheduleSettledSync();
@@ -1501,6 +1660,9 @@ async function runDaemon(options: CliOptions): Promise<number> {
         void costWorkshop.refresh({ days: costSnap.days, sync: false });
       }
       traceRecorder.record('smartflow_sync', { ...summary, baselineCount: refreshed.size });
+    },
+    onIdleAfterSync: async () => {
+      await daemon.runIdleSemanticJudgePass();
     },
     onError: (detail) => {
       traceRecorder.record('smartflow_sync_error', { detail: detail.slice(0, 400) });
@@ -2521,6 +2683,12 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     }
     if (options.command === 'hook-pre-tool') {
       return await runHookPreTool();
+    }
+    if (options.command === 'hook-agy-post-tool') {
+      return await runAgyPostToolHookFromStdin();
+    }
+    if (options.command === 'hook-agy-pre-invocation') {
+      return await runAgyPreInvocationHookFromStdin();
     }
     if (options.command === 'hook-claude') {
       return await runHookClaude();

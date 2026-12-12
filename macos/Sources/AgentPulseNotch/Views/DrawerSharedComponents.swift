@@ -560,6 +560,9 @@ struct DeliveryReceiptStrip: View {
     var isCheckpointBusy: Bool = false
     var onRollbackCheckpoint: (() -> Void)? = nil
     var onUndoRollback: (() -> Void)? = nil
+    var embeddedInHeader: Bool = false
+    var headerDurationText: String? = nil
+    var headerTrailingView: AnyView? = nil
 
     @State private var isConfirmingRollback = false
     @State private var isDiffButtonHovered = false
@@ -583,7 +586,10 @@ struct DeliveryReceiptStrip: View {
         checkpoint: WaveCheckpointInfo? = nil,
         isCheckpointBusy: Bool = false,
         onRollbackCheckpoint: (() -> Void)? = nil,
-        onUndoRollback: (() -> Void)? = nil
+        onUndoRollback: (() -> Void)? = nil,
+        embeddedInHeader: Bool = false,
+        headerDurationText: String? = nil,
+        headerTrailingView: AnyView? = nil
     ) {
         self.receipt = receipt
         self.handoffSummary = handoffSummary
@@ -603,6 +609,9 @@ struct DeliveryReceiptStrip: View {
         self.isCheckpointBusy = isCheckpointBusy
         self.onRollbackCheckpoint = onRollbackCheckpoint
         self.onUndoRollback = onUndoRollback
+        self.embeddedInHeader = embeddedInHeader
+        self.headerDurationText = headerDurationText
+        self.headerTrailingView = headerTrailingView
     }
 
     private var isGentleWarn: Bool {
@@ -817,40 +826,75 @@ struct DeliveryReceiptStrip: View {
     }
 
     var body: some View {
-        let stripCard = VStack(alignment: .leading, spacing: 6) {
-            Group {
-                if hasAnyActionButton {
-                    HStack(alignment: .center, spacing: 10) {
+        let stripCard = VStack(alignment: .leading, spacing: embeddedInHeader ? 6 : 6) {
+            if embeddedInHeader {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .center, spacing: 8) {
                         ViewThatFits(in: .horizontal) {
                             summaryRow(singleLine: true, includeDelta: true)
                             summaryRow(singleLine: false, includeDelta: true)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                        HStack(alignment: .center, spacing: 5) {
-                            actionButtonsRow
+                        HStack(alignment: .center, spacing: 6) {
+                            if let duration = headerDurationText, !duration.isEmpty {
+                                Text(duration)
+                                    .font(NotchTypography.rowSecondaryMono)
+                                    .monospacedDigit()
+                                    .foregroundStyle(PulsePalette.metaText)
+                                    .fixedSize()
+                            }
+                            if let trailing = headerTrailingView {
+                                trailing
+                            }
                         }
                         .fixedSize()
-                        .layoutPriority(1)
+                        .layoutPriority(2)
                     }
-                } else {
-                    ViewThatFits(in: .horizontal) {
-                        summaryRow(singleLine: true, includeDelta: true)
-                        summaryRow(singleLine: false, includeDelta: true)
+
+                    if hasAnyActionButton {
+                        HStack(alignment: .center, spacing: 5) {
+                            actionButtonsRow
+                            Spacer(minLength: 0)
+                        }
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                Group {
+                    if hasAnyActionButton {
+                        HStack(alignment: .center, spacing: 10) {
+                            ViewThatFits(in: .horizontal) {
+                                summaryRow(singleLine: true, includeDelta: true)
+                                summaryRow(singleLine: false, includeDelta: true)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                            HStack(alignment: .center, spacing: 5) {
+                                actionButtonsRow
+                            }
+                            .fixedSize()
+                            .layoutPriority(1)
+                        }
+                    } else {
+                        ViewThatFits(in: .horizontal) {
+                            summaryRow(singleLine: true, includeDelta: true)
+                            summaryRow(singleLine: false, includeDelta: true)
+                        }
+                    }
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 8.5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(isGentleWarn ? PulsePalette.warn.opacity(0.04) : tint.opacity(0.065))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(isGentleWarn ? PulsePalette.warn.opacity(0.14) : tint.opacity(0.18), lineWidth: 0.5)
+                )
             }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 8.5)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(isGentleWarn ? PulsePalette.warn.opacity(0.042) : tint.opacity(0.08))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(isGentleWarn ? PulsePalette.warn.opacity(0.15) : tint.opacity(0.22), lineWidth: 1)
-            )
 
             if receipt != nil, let note = rolledBackStatusNote {
                 HStack(spacing: 5) {
@@ -916,133 +960,73 @@ struct DeliveryReceiptStrip: View {
         }
     }
 
+    private var isDiffPrimary: Bool {
+        !canRiskFix && followUpPrompt == nil
+    }
+
     private func riskFixButton(label: String, action: @escaping () -> Void) -> some View {
         let buttonTint = hasHighSilentRisk ? PulsePalette.coral : PulsePalette.amber
         let isCommentAction = label.contains("发评论") || label.contains("评论") || label.contains("打回") || label.contains("回评")
         let iconName = isCommentAction ? "arrow.uturn.forward" : "wrench.and.screwdriver"
-        return Button(action: action) {
-            HStack(spacing: 3.5) {
-                Image(systemName: iconName)
-                    .font(.system(size: 9, weight: .semibold))
-                Text(label)
-                    .font(NotchTypography.rowSecondaryStrong)
-                    .lineLimit(1)
-            }
-            .foregroundStyle(buttonTint)
-            .padding(.horizontal, 7.5)
-            .padding(.vertical, 3.5)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(buttonTint.opacity(0.15))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .stroke(buttonTint.opacity(0.35), lineWidth: 1)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .fixedSize()
-        }
-        .buttonStyle(.plain)
-        .help(isCommentAction ? "带入代码隐患修复清单并展开评论框，发送后将公开发表到 Multica Issue 并唤醒 AI 重跑" : "复制代码隐患修复指令，直接粘贴给 Agent 修复")
+        return ReceiptGhostActionButton(
+            icon: iconName,
+            iconSize: 9,
+            title: label,
+            foreground: buttonTint,
+            hoverForeground: buttonTint,
+            defaultFill: buttonTint.opacity(0.15),
+            hoverFill: buttonTint.opacity(0.22),
+            strokeColor: buttonTint.opacity(0.32),
+            helpText: isCommentAction ? "带入代码隐患修复清单并展开评论框，发送后将公开发表到 Multica Issue 并唤醒 AI 重跑" : "复制代码隐患修复指令，直接粘贴给 Agent 修复",
+            action: action
+        )
     }
 
     private func rollbackButton() -> some View {
         let highlightTint = receipt?.isFailingExit == true ? PulsePalette.coral : PulsePalette.amber
-        let foreground: Color = if isConfirmingRollback {
-            PulsePalette.amber
-        } else if isRiskyDelivery {
-            highlightTint
-        } else {
-            PulsePalette.secondaryText
-        }
-        let fill: Color = if isConfirmingRollback {
-            PulsePalette.amber.opacity(0.16)
-        } else if isRiskyDelivery {
-            highlightTint.opacity(0.14)
-        } else {
-            Color.white.opacity(0.055)
-        }
-        let stroke: Color = if isConfirmingRollback {
-            PulsePalette.amber.opacity(0.38)
-        } else if isRiskyDelivery {
-            highlightTint.opacity(0.34)
-        } else {
-            PulsePalette.hairline
-        }
-        let visibleActionCount = (onToggleDiff != nil ? 1 : 0)
-            + (canRiskFix ? 1 : 0)
-            + (followUpPrompt != nil ? 1 : 0)
-            + ((trimmedHandoff != nil && onCopyHandoff != nil) ? 1 : 0)
-            + ((canRollback || canUndoRollback) ? 1 : 0)
-        let rollbackLabel = visibleActionCount >= 4 ? "撤销改动" : "撤销本轮改动"
+        let isEmphasized = isConfirmingRollback || isRiskyDelivery
+        let accentColor = isConfirmingRollback ? PulsePalette.amber : highlightTint
+        let foreground = isEmphasized ? accentColor : PulsePalette.secondaryText
+        let hoverForeground = isEmphasized ? accentColor : PulsePalette.primaryText
+        let defaultFill = isEmphasized ? accentColor.opacity(0.14) : Color.clear
+        let hoverFill = isEmphasized ? accentColor.opacity(0.20) : Color.white.opacity(0.08)
+        let strokeColor: Color? = isEmphasized ? accentColor.opacity(0.34) : nil
 
-        return Button {
+        return ReceiptGhostActionButton(
+            icon: "arrow.uturn.backward",
+            iconSize: 9,
+            title: "撤销",
+            foreground: foreground,
+            hoverForeground: hoverForeground,
+            defaultFill: defaultFill,
+            hoverFill: hoverFill,
+            strokeColor: strokeColor,
+            isLoading: isCheckpointBusy,
+            isDisabled: isCheckpointBusy,
+            helpText: "仅撤销本轮改动，不影响其他修改"
+        ) {
             withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.9)) {
                 isConfirmingRollback.toggle()
             }
-        } label: {
-            HStack(spacing: 3.5) {
-                if isCheckpointBusy {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .scaleEffect(0.6)
-                        .frame(width: 9, height: 9)
-                } else {
-                    Image(systemName: "arrow.uturn.backward")
-                        .font(.system(size: 9, weight: .semibold))
-                }
-                Text(rollbackLabel)
-                    .font(NotchTypography.rowSecondaryStrong)
-                    .lineLimit(1)
-            }
-            .foregroundStyle(foreground)
-            .padding(.horizontal, 7.5)
-            .padding(.vertical, 3.5)
-            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(fill))
-            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(stroke, lineWidth: 1))
-            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .fixedSize()
         }
-        .buttonStyle(.plain)
-        .disabled(isCheckpointBusy)
-        .help("仅撤销本轮改动，不影响其他修改")
     }
 
     private func undoRollbackButton() -> some View {
-        Button {
+        ReceiptGhostActionButton(
+            icon: "arrow.uturn.forward",
+            iconSize: 9,
+            title: "还原撤销",
+            foreground: PulsePalette.amber,
+            hoverForeground: PulsePalette.amber,
+            defaultFill: PulsePalette.amber.opacity(0.14),
+            hoverFill: PulsePalette.amber.opacity(0.20),
+            strokeColor: PulsePalette.amber.opacity(0.34),
+            isLoading: isCheckpointBusy,
+            isDisabled: isCheckpointBusy,
+            helpText: "还原刚刚撤销的本轮改动"
+        ) {
             onUndoRollback?()
-        } label: {
-            HStack(spacing: 3.5) {
-                if isCheckpointBusy {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .scaleEffect(0.6)
-                        .frame(width: 9, height: 9)
-                } else {
-                    Image(systemName: "arrow.uturn.forward")
-                        .font(.system(size: 9, weight: .semibold))
-                }
-                Text("还原撤销")
-                    .font(NotchTypography.rowSecondaryStrong)
-                    .lineLimit(1)
-            }
-            .foregroundStyle(PulsePalette.amber)
-            .padding(.horizontal, 7.5)
-            .padding(.vertical, 3.5)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(PulsePalette.amber.opacity(0.14))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .stroke(PulsePalette.amber.opacity(0.34), lineWidth: 1)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .fixedSize()
         }
-        .buttonStyle(.plain)
-        .disabled(isCheckpointBusy)
-        .help("还原刚刚撤销的本轮改动")
     }
 
     private func rollbackConfirmStrip(_ cp: WaveCheckpointInfo) -> some View {
@@ -1107,11 +1091,13 @@ struct DeliveryReceiptStrip: View {
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .stroke(PulsePalette.hairline, lineWidth: 1)
+                                .stroke(PulsePalette.hairline, lineWidth: 0.5)
                         )
                         .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .focusable(false)
+                .focusEffectDisabled()
 
                 Button {
                     isConfirmingRollback = false
@@ -1128,11 +1114,13 @@ struct DeliveryReceiptStrip: View {
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .stroke(confirmTint.opacity(0.38), lineWidth: 1)
+                                .stroke(confirmTint.opacity(0.38), lineWidth: 0.5)
                         )
                         .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .focusable(false)
+                .focusEffectDisabled()
             }
         }
         .padding(.horizontal, 12)
@@ -1144,119 +1132,177 @@ struct DeliveryReceiptStrip: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(PulsePalette.amber.opacity(0.32), lineWidth: 1)
+                .stroke(PulsePalette.amber.opacity(0.32), lineWidth: 0.5)
         )
     }
 
     private func diffToggleButton(action: @escaping () -> Void) -> some View {
         let title = isDiffActive ? "收起 Diff" : "看 Diff"
+        let foreground: Color = if isDiffActive {
+            PulsePalette.sky
+        } else if isDiffPrimary {
+            PulsePalette.primaryText
+        } else {
+            isDiffButtonHovered ? PulsePalette.primaryText : PulsePalette.secondaryText
+        }
+        let fill: Color = if isDiffActive {
+            PulsePalette.sky.opacity(0.14)
+        } else if isDiffPrimary {
+            Color.white.opacity(isDiffButtonHovered ? 0.16 : 0.11)
+        } else {
+            Color.white.opacity(isDiffButtonHovered ? 0.08 : 0.0)
+        }
+        let strokeColor: Color = if isDiffActive {
+            PulsePalette.sky.opacity(0.35)
+        } else if isDiffPrimary {
+            Color.white.opacity(isDiffButtonHovered ? 0.26 : 0.16)
+        } else {
+            Color.clear
+        }
+
         return Button(action: action) {
             Text(title)
                 .font(NotchTypography.rowSecondaryStrong)
                 .lineLimit(1)
-                .foregroundStyle(
-                    isDiffActive
-                        ? PulsePalette.sky
-                        : (isDiffButtonHovered ? PulsePalette.primaryText : PulsePalette.primaryText.opacity(0.86))
-                )
+                .foregroundStyle(foreground)
                 .padding(.horizontal, 7.5)
                 .padding(.vertical, 3.5)
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(
-                            isDiffActive
-                                ? PulsePalette.sky.opacity(0.14)
-                                : Color.white.opacity(isDiffButtonHovered ? 0.12 : 0.055)
-                        )
+                        .fill(fill)
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .stroke(
-                            isDiffActive
-                                ? PulsePalette.sky.opacity(0.35)
-                                : Color.white.opacity(isDiffButtonHovered ? 0.22 : 0.11),
-                            lineWidth: 0.5
-                        )
+                        .stroke(strokeColor, lineWidth: 0.5)
                 )
                 .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 .fixedSize()
         }
         .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
         .onHover { hovering in
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
+            if reduceMotion {
                 isDiffButtonHovered = hovering
+            } else {
+                withAnimation(.easeOut(duration: 0.14)) {
+                    isDiffButtonHovered = hovering
+                }
             }
         }
         .help(isDiffActive ? "收起代码改动差异" : "在独立只读窗口查看本轮完整代码改动")
     }
 
     private func handoffCopyButton(_ handoff: String, action: @escaping (String) -> Void) -> some View {
-        Button {
+        ReceiptGhostActionButton(
+            icon: "doc.on.doc",
+            iconSize: 9,
+            title: "接力",
+            foreground: PulsePalette.secondaryText,
+            hoverForeground: PulsePalette.primaryText,
+            defaultFill: .clear,
+            hoverFill: Color.white.opacity(0.08),
+            strokeColor: nil,
+            helpText: "复制接力摘要供新会话粘贴，不会关闭当前窗口"
+        ) {
             action(handoff)
-        } label: {
-            Text("复制接力摘要")
-                .font(NotchTypography.rowSecondaryStrong)
-                .lineLimit(1)
-                .foregroundStyle(PulsePalette.secondaryText)
-                .padding(.horizontal, 7.5)
-                .padding(.vertical, 3.5)
-                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.white.opacity(0.055)))
-                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(PulsePalette.hairline, lineWidth: 1))
-                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .fixedSize()
         }
-        .buttonStyle(.plain)
-        .help("仅复制接力摘要到剪贴板供新会话粘贴，不会关闭当前窗口")
     }
 
     private func followUpCopyButton(_ prompt: String) -> some View {
-        Button {
-            onCopyFollowUp(prompt)
-        } label: {
-            HStack(spacing: 3.5) {
-                Image(systemName: "doc.on.doc")
-                    .font(.system(size: 9, weight: .semibold))
-                Text("复制追问")
-                    .font(NotchTypography.rowSecondaryStrong)
-                    .lineLimit(1)
-            }
-            .foregroundStyle(tint)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3.5)
-            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(tint.opacity(isGentleWarn ? 0.10 : 0.18)))
-            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(tint.opacity(isGentleWarn ? 0.24 : 0.36), lineWidth: 1))
-            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .fixedSize()
-        }
-        .buttonStyle(.plain)
-        .help(
-            receipt?.isSandboxBlocked == true
+        ReceiptGhostActionButton(
+            icon: "doc.on.doc",
+            iconSize: 9,
+            title: "复制追问",
+            foreground: tint,
+            hoverForeground: tint,
+            defaultFill: tint.opacity(isGentleWarn ? 0.10 : 0.18),
+            hoverFill: tint.opacity(isGentleWarn ? 0.16 : 0.24),
+            strokeColor: tint.opacity(isGentleWarn ? 0.24 : 0.36),
+            helpText: receipt?.isSandboxBlocked == true
                 ? "复制放行重跑指令，直接粘给 Agent 在沙箱外补跑校验"
                 : "复制追问指令，直接粘给 Agent 补跑验证或修复报错"
-        )
+        ) {
+            onCopyFollowUp(prompt)
+        }
     }
 
     private func acknowledgeButton(action: @escaping () -> Void) -> some View {
+        ReceiptGhostActionButton(
+            icon: "checkmark",
+            iconSize: 8.5,
+            title: "已阅",
+            foreground: PulsePalette.emerald.opacity(0.92),
+            hoverForeground: PulsePalette.emerald,
+            defaultFill: .clear,
+            hoverFill: PulsePalette.emerald.opacity(0.14),
+            strokeColor: nil,
+            helpText: "确认本轮交付并收起抽屉",
+            action: action
+        )
+    }
+}
+
+private struct ReceiptGhostActionButton: View {
+    var icon: String? = nil
+    var iconSize: CGFloat = 9
+    let title: String
+    let foreground: Color
+    var hoverForeground: Color? = nil
+    var defaultFill: Color = .clear
+    let hoverFill: Color
+    var strokeColor: Color? = nil
+    var isLoading: Bool = false
+    var isDisabled: Bool = false
+    let helpText: String
+    let action: () -> Void
+
+    @State private var isHovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        let activeForeground = isHovered ? (hoverForeground ?? foreground) : foreground
+
         Button(action: action) {
-            Text("已阅收起")
-                .font(NotchTypography.rowSecondaryStrong)
-                .lineLimit(1)
-                .foregroundStyle(PulsePalette.emerald)
-                .padding(.horizontal, 7.5)
-                .padding(.vertical, 3.5)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(PulsePalette.emerald.opacity(0.12))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .stroke(PulsePalette.emerald.opacity(0.30), lineWidth: 1)
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .fixedSize()
+            HStack(spacing: 3.5) {
+                if isLoading {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.6)
+                        .frame(width: iconSize, height: iconSize)
+                } else if let icon, !icon.isEmpty {
+                    Image(systemName: icon)
+                        .font(.system(size: iconSize, weight: .semibold))
+                }
+                Text(title)
+                    .font(NotchTypography.rowSecondaryStrong)
+                    .lineLimit(1)
+            }
+            .foregroundStyle(activeForeground)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3.5)
+            .background(shape.fill(isHovered ? hoverFill : defaultFill))
+            .overlay(
+                shape.stroke(strokeColor ?? Color.clear, lineWidth: 0.5)
+            )
+            .contentShape(shape)
+            .fixedSize()
         }
         .buttonStyle(.plain)
-        .help("确认本轮交付并优雅收起抽屉")
+        .focusable(false)
+        .focusEffectDisabled()
+        .disabled(isDisabled)
+        .onHover { hovering in
+            if reduceMotion {
+                isHovered = hovering
+            } else {
+                withAnimation(.easeOut(duration: 0.14)) {
+                    isHovered = hovering
+                }
+            }
+        }
+        .help(helpText)
     }
 }
 

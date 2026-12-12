@@ -1,11 +1,11 @@
-import type { DingtalkCardAction } from '../domain/dingtalk-card-action.js';
 import type {
+  DingtalkCardAction,
   DingtalkStreamConfig,
   OutboundChannelDispatchResult,
   OutboundNotifyChannelConfig,
   OutboundNotifyMessage,
   RemoteNotifyConfig,
-} from '../domain/remote-notify.js';
+} from '../domain/types.js';
 
 export interface OutboundNotifierPort {
   send(

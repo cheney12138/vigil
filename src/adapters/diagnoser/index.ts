@@ -28,3 +28,11 @@ export type {
 } from './llm-http-client.js';
 export { LlmConfigManager } from './llm-config-manager.js';
 export type { LlmConfigManagerOptions, ResolvedLlmEndpoint } from './llm-config-manager.js';
+export {
+  OpenAIProjectRetrospectiveSynthesizer,
+  formatProjectCausalDossierPrompt,
+} from './openai-project-retrospective.js';
+export type {
+  OpenAIProjectRetrospectiveOptions,
+  ProjectRetrospectiveSynthesizerPort,
+} from './openai-project-retrospective.js';

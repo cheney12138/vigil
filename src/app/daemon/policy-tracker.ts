@@ -7,6 +7,7 @@ const DEFAULT_MIN_REFRESH_MS = 2500;
 export interface PolicyWorkspaceTrackerOptions {
   readonly evaluator: FsPolicyEvaluator;
   readonly onUpdated: (cwdKey: string) => void;
+  readonly onEvaluationRecorded?: (cwd: string, evaluation: WorkspacePolicyEvaluation) => void;
   readonly now?: () => number;
   readonly minRefreshMs?: number;
   readonly onLog?: (message: string) => void;
@@ -48,6 +49,10 @@ function fingerprintEvaluation(evaluation: WorkspacePolicyEvaluation): string {
 export class PolicyWorkspaceTracker {
   private readonly evaluator: FsPolicyEvaluator;
   private readonly onUpdated: (cwdKey: string) => void;
+  private readonly onEvaluationRecorded?: (
+    cwd: string,
+    evaluation: WorkspacePolicyEvaluation,
+  ) => void;
   private readonly nowFn: () => number;
   private readonly minRefreshMs: number;
   private readonly onLog?: (message: string) => void;
@@ -57,6 +62,9 @@ export class PolicyWorkspaceTracker {
   constructor(options: PolicyWorkspaceTrackerOptions) {
     this.evaluator = options.evaluator;
     this.onUpdated = options.onUpdated;
+    if (options.onEvaluationRecorded !== undefined) {
+      this.onEvaluationRecorded = options.onEvaluationRecorded;
+    }
     this.nowFn = options.now ?? (() => Date.now());
     this.minRefreshMs = positiveOrDefault(options.minRefreshMs, DEFAULT_MIN_REFRESH_MS);
     if (options.onLog !== undefined) {
@@ -164,6 +172,12 @@ export class PolicyWorkspaceTracker {
       return;
     }
     if (changed) {
+      if (
+        entry.evaluation !== undefined &&
+        (entry.evaluation.codeViolations.length > 0 || entry.evaluation.contractGaps.length > 0)
+      ) {
+        this.onEvaluationRecorded?.(cwdSnapshot, entry.evaluation);
+      }
       this.onUpdated(entry.cwdKey);
     }
     if (entry.refreshAgain) {

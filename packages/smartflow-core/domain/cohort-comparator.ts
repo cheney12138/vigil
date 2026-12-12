@@ -157,8 +157,10 @@ export function computeCohortMetrics(episodes: readonly HarnessEpisode[]): Cohor
     durations.push(ep.durationMs);
     const fileCount = Math.max(1, ep.dag.uniqueMutatedFiles.length);
     durationPerFile.push(ep.durationMs / fileCount);
-    if (ep.totalInputTokens > 0) {
-      tokensPerFile.push(ep.totalInputTokens / fileCount);
+    // 优先采用真实净消耗（burn.input + burn.output + cache.write），避免 95%+ cache.read 复读失真
+    const effectiveTokens = ep.netBurnTokens ?? ep.totalInputTokens;
+    if (effectiveTokens > 0) {
+      tokensPerFile.push(effectiveTokens / fileCount);
     }
   }
 

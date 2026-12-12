@@ -554,15 +554,18 @@ describe('P1-3: anomaly-engine & verifyAnnotation hardening', () => {
     b.action({ tool: 'bash', category: 'verify', command: 'npm test', isError: true, errorSummary: 'TS2304: Cannot find Foo' });
     b.action({ tool: 'bash', category: 'inspect', command: 'rg Foo src', isError: false });
     b.action({ tool: 'bash', category: 'verify', command: 'npm test', isError: true, errorSummary: 'TS2304: Cannot find Foo' });
+    b.action({ tool: 'bash', category: 'inspect', command: 'cat src/a.ts', isError: false });
+    b.action({ tool: 'bash', category: 'verify', command: 'npm test', isError: true, errorSummary: 'TS2304: Cannot find Foo' });
 
     const res = evalAnomaly(b.facts);
     const loop = res.alerts.find((a) => a.code === 'error_loop');
     expect(loop).toBeDefined();
-    expect(loop!.metricValue).toBe(3);
+    expect(loop!.metricValue).toBe(4);
 
     // Ensure every listed read-only command fails to clear an active loop
     for (const cmd of readOnlyCommands) {
       const builder = new FactSeqBuilder().prompt('fix build');
+      builder.action({ tool: 'bash', category: 'verify', command: 'npm test', isError: true, errorSummary: 'Error: failed' });
       builder.action({ tool: 'bash', category: 'verify', command: 'npm test', isError: true, errorSummary: 'Error: failed' });
       builder.action({ tool: 'bash', category: 'verify', command: 'npm test', isError: true, errorSummary: 'Error: failed' });
       builder.action({ tool: 'bash', category: 'inspect', command: cmd, isError: false });
@@ -573,7 +576,7 @@ describe('P1-3: anomaly-engine & verifyAnnotation hardening', () => {
 
   it('recognizes mcp_agy-fast_fast_run_checks (hyphen) as a shell execution tool', () => {
     const b = new FactSeqBuilder().prompt('run checks');
-    for (let i = 0; i < 3; i += 1) {
+    for (let i = 0; i < 4; i += 1) {
       b.action({ tool: 'read_file', category: 'inspect', targetPath: 'src/a.ts', isError: false });
       b.action({
         tool: 'mcp_agy-fast_fast_run_checks',
@@ -584,7 +587,7 @@ describe('P1-3: anomaly-engine & verifyAnnotation hardening', () => {
     }
     const loop = evalAnomaly(b.facts).alerts.find((a) => a.code === 'error_loop');
     expect(loop).toBeDefined();
-    expect(loop!.metricValue).toBe(3);
+    expect(loop!.metricValue).toBe(4);
   });
 
   it('never exempts real security denials in isBenignPluginPreToolHookBlock even for inspect tools', () => {
@@ -939,9 +942,9 @@ describe('AGY sandbox error denoising & generic exit-code error_loop scoping', (
     expect(evalAnomaly(b.facts).alerts.filter((a) => a.code === 'error_loop')).toEqual([]);
   });
 
-  it('DOES fire error_loop when the exact same shell command fails 3 times with empty Command exited with code 1.', () => {
+  it('DOES fire error_loop when the exact same shell command fails 4 times with empty Command exited with code 1.', () => {
     const b = new FactSeqBuilder().prompt('retry same command');
-    for (let i = 0; i < 3; i += 1) {
+    for (let i = 0; i < 4; i += 1) {
       b.action({
         tool: 'run_command',
         category: 'verify',
@@ -953,6 +956,6 @@ describe('AGY sandbox error denoising & generic exit-code error_loop scoping', (
 
     const loop = evalAnomaly(b.facts).alerts.find((a) => a.code === 'error_loop');
     expect(loop).toBeDefined();
-    expect(loop?.metricValue).toBe(3);
+    expect(loop?.metricValue).toBe(4);
   });
 });

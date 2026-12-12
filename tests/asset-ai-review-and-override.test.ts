@@ -421,6 +421,114 @@ describe('OpenAIAssetReviewerAdapter', () => {
     expect(ledgerContent).not.toContain(secretKey);
     expect(ledger.getSummary().degradedCalls).toBe(2);
   });
+
+  it('parses AI 解读 fields (whyDistilled, applicability, adoptionAdvice), allows empty proposals on narrow_scope review, and injects detector/shadowReplay context', async () => {
+    let capturedPrompt = '';
+    const reviewer = new OpenAIAssetReviewerAdapter({
+      baseUrl: 'https://api.example.test/v1',
+      apiKey: 'sk-test-interpret',
+      model: 'deepseek-chat',
+      fetchImpl: (async (_input, init) => {
+        capturedPrompt = String(init?.body ?? '');
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    verdict: 'narrow_scope',
+                    summary: '建议仅在生产构建环境拦截，避免阻塞本地测试。',
+                    whyDistilled: '因为近 2 周在 2 个会话里连续出现误跑迁移命令导致的报错。',
+                    applicability: '适用于修改线上库配置前；本地单测和 dry-run 不应拦截。',
+                    adoptionAdvice: '值得开启，但建议限定到非测试目录。',
+                    risks: ['若不排除 test 目录会误伤测试辅助脚本'],
+                    proposals: [],
+                  }),
+                },
+              },
+            ],
+            usage: { prompt_tokens: 200, completion_tokens: 80, total_tokens: 280 },
+          }),
+          { status: 200 },
+        );
+      }) as typeof fetch,
+    });
+
+    const baseCandidate = makeMockCandidate();
+    const enrichedCandidate: AssetCandidate = {
+      ...baseCandidate,
+      detectorId: 'approval_reject_exact',
+      detectorLabel: '人工驳回精确模式',
+      downgradedFromL3Reason: '历史正常命令存在少量命中，先降级为 L1 人工确认',
+      shadowReplay: {
+        windowDays: 30,
+        scannedInvocations: 42,
+        matchedFailureCount: 4,
+        potentialFalsePositiveCount: 1,
+        falsePositiveRate: 0.2,
+        estimatedAvoidedTokens: 1200,
+        confidenceLevel: 'medium',
+        headline: '命中 4 次失败，1 次潜在误伤',
+        overBroadWarning: '建议补充目录限定条件',
+        sampleMatches: ['npx prisma migrate reset --force'],
+        sampleFalsePositives: ['npx prisma migrate reset --dry-run'],
+      },
+    };
+
+    const review = await reviewer.reviewCandidate({
+      context: {
+        candidate: enrichedCandidate,
+        sourceDigest: enrichedCandidate.sourceDigest!,
+        existingRulesExcerpt: '',
+      },
+    });
+
+    expect(review.verdict).toBe('narrow_scope');
+    expect(review.proposals).toEqual([]);
+    expect(review.whyDistilled).toBe('因为近 2 周在 2 个会话里连续出现误跑迁移命令导致的报错。');
+    expect(review.applicability).toBe('适用于修改线上库配置前；本地单测和 dry-run 不应拦截。');
+    expect(review.adoptionAdvice).toBe('值得开启，但建议限定到非测试目录。');
+
+    expect(capturedPrompt).toContain('人工驳回精确模式 (approval_reject_exact)');
+    expect(capturedPrompt).toContain('先降级为 L1 人工确认');
+    expect(capturedPrompt).toContain('matchedFailureCount: 4');
+    expect(capturedPrompt).toContain('falsePositiveCount: 1');
+    expect(capturedPrompt).toContain('建议补充目录限定条件');
+    expect(capturedPrompt).toContain('npx prisma migrate reset --force');
+    expect(capturedPrompt).toContain('npx prisma migrate reset --dry-run');
+
+    // refine mode must still reject empty proposals
+    const refineEmptyReviewer = new OpenAIAssetReviewerAdapter({
+      baseUrl: 'https://api.example.test/v1',
+      apiKey: 'sk-test-interpret',
+      model: 'deepseek-chat',
+      fetchImpl: (async () =>
+        new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    verdict: 'promote',
+                    summary: 'ok',
+                    risks: [],
+                    proposals: [],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        )) as typeof fetch,
+    });
+
+    await expect(
+      refineEmptyReviewer.refineCandidate({
+        context: makeMockReviewContext(),
+        instruction: '改为 L3 硬门禁',
+      }),
+    ).rejects.toThrow(/proposals/);
+  });
 });
 
 describe('SqliteAssetWorkbenchAdapter AI review cache, overrideDraft & fingerprint anchoring', () => {

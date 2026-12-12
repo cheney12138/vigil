@@ -46,6 +46,8 @@ public struct NotchRootView: View {
     private var peekShowSpring: Animation { .spring(response: 0.34, dampingFraction: 0.85) }
     /// 完成微展收回：干脆利落回弹进刘海。
     private var peekHideSpring: Animation { .spring(response: 0.26, dampingFraction: 0.94) }
+    /// 展开态内容高度变化（如审批卡插入/收起）：与抽屉内 VStack 共用同一根弹簧，避免外框与内容脱节。
+    private var contentResizeSpring: Animation { .spring(response: 0.30, dampingFraction: 0.88) }
 
     // MARK: - Body
 
@@ -75,14 +77,12 @@ public struct NotchRootView: View {
             island(shape: shape, size: islandSize, expanded: expanded, peeking: peeking, peekSize: peekSize)
                 .animation(reduceMotion ? nil : (expanded ? expandSpring : collapseSpring), value: expanded)
                 .animation(reduceMotion ? nil : (peeking ? peekShowSpring : peekHideSpring), value: peeking)
+                .animation(
+                    (!reduceMotion && expanded) ? contentResizeSpring : nil,
+                    value: expandedHeight
+                )
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .animation(
-            (!reduceMotion && expanded && !store.isAnimatingExpansion)
-                ? .spring(response: 0.28, dampingFraction: 0.90)
-                : nil,
-            value: expandedHeight
-        )
         .environment(store)
         .accessibilityElement(children: .contain)
         .onAppear {
@@ -292,47 +292,56 @@ struct CompletionPeekBarView: View {
                         .truncationMode(.tail)
                 }
 
-                Spacer(minLength: 6)
+                if trimmedFollowUpPrompt != nil || canJumpToHost {
+                    Spacer(minLength: 6)
 
-                HStack(alignment: .center, spacing: 5) {
-                    if trimmedFollowUpPrompt != nil {
-                        let followUpTint = peek.tone == .failed ? PulsePalette.coral : PulsePalette.warn
-                        compactPeekButton(
-                            title: "复制追问",
-                            foreground: followUpTint,
-                            fill: followUpTint.opacity(0.14),
-                            stroke: followUpTint.opacity(0.32),
-                            action: { onCopyFollowUp?() }
-                        )
-                        compactPeekButton(
-                            title: "去窗口",
-                            foreground: PulsePalette.primaryText.opacity(0.88),
-                            fill: Color.white.opacity(0.065),
-                            stroke: Color.white.opacity(0.12),
-                            action: { onJumpToHost?() }
-                        )
-                    } else {
-                        compactPeekButton(
-                            title: "展开查看",
-                            foreground: PulsePalette.primaryText.opacity(0.92),
-                            fill: Color.white.opacity(0.08),
-                            stroke: Color.white.opacity(0.14),
-                            action: onTap
-                        )
-                        .help("展开灵动岛查看本次任务结果与代码改动")
-                        if canJumpToHost {
+                    HStack(alignment: .center, spacing: 6) {
+                        if trimmedFollowUpPrompt != nil {
+                            let followUpTint = peek.tone == .failed ? PulsePalette.coral : PulsePalette.warn
+                            compactPeekButton(
+                                title: "复制追问",
+                                foreground: followUpTint,
+                                fill: followUpTint.opacity(0.14),
+                                stroke: followUpTint.opacity(0.32),
+                                horizontalPadding: 11,
+                                height: 28,
+                                cornerRadius: 7,
+                                font: .system(size: 11, weight: .semibold),
+                                action: { onCopyFollowUp?() }
+                            )
                             compactPeekButton(
                                 title: "去窗口",
-                                foreground: PulsePalette.secondaryText,
-                                fill: Color.white.opacity(0.05),
-                                stroke: Color.white.opacity(0.10),
+                                systemImage: "arrow.up.forward",
+                                foreground: PulsePalette.primaryText.opacity(0.92),
+                                fill: Color.white.opacity(0.09),
+                                stroke: Color.white.opacity(0.16),
+                                horizontalPadding: 12,
+                                height: 28,
+                                cornerRadius: 7,
+                                font: .system(size: 11, weight: .semibold),
                                 action: { onJumpToHost?() }
                             )
+                            .help("跳转到对应工具窗口")
+                        } else if canJumpToHost {
+                            compactPeekButton(
+                                title: "去窗口",
+                                systemImage: "arrow.up.forward",
+                                foreground: PulsePalette.primaryText.opacity(0.95),
+                                fill: Color.white.opacity(0.10),
+                                stroke: Color.white.opacity(0.18),
+                                horizontalPadding: 14,
+                                height: 30,
+                                cornerRadius: 8,
+                                font: NotchTypography.compactTitle,
+                                minWidth: 76,
+                                action: { onJumpToHost?() }
+                            )
+                            .help("跳转到对应工具窗口")
                         }
                     }
+                    .fixedSize()
+                    .layoutPriority(1)
                 }
-                .fixedSize()
-                .layoutPriority(1)
             }
             .padding(.horizontal, 18)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
@@ -345,28 +354,40 @@ struct CompletionPeekBarView: View {
 
     private func compactPeekButton(
         title: String,
+        systemImage: String? = nil,
         foreground: Color,
         fill: Color,
         stroke: Color,
+        horizontalPadding: CGFloat = 10,
+        height: CGFloat = 28,
+        cornerRadius: CGFloat = 7,
+        font: Font = NotchTypography.rowSecondaryStrong,
+        minWidth: CGFloat? = nil,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            Text(title)
-                .font(NotchTypography.rowSecondaryStrong)
-                .lineLimit(1)
-                .foregroundStyle(foreground)
-                .padding(.horizontal, 8)
-                .frame(height: 22)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(fill)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .stroke(stroke, lineWidth: 0.75)
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .fixedSize()
+            HStack(spacing: 4) {
+                Text(title)
+                    .font(font)
+                    .lineLimit(1)
+                if let systemImage {
+                    Image(systemName: systemImage)
+                        .font(.system(size: 10, weight: .semibold))
+                }
+            }
+            .foregroundStyle(foreground)
+            .padding(.horizontal, horizontalPadding)
+            .frame(minWidth: minWidth, minHeight: height, maxHeight: height)
+            .background(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(fill)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .stroke(stroke, lineWidth: 0.75)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .fixedSize()
         }
         .buttonStyle(.plain)
     }

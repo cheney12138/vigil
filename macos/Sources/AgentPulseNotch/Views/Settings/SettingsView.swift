@@ -13,9 +13,10 @@ enum HarnessWorkshopSubtab: String, CaseIterable, Identifiable, Sendable {
     case strategies
     case costAudit
     case experience
+    case activeRules
 
     static var allCases: [HarnessWorkshopSubtab] {
-        [.strategies, .experience]
+        [.strategies, .experience, .activeRules]
     }
 
     var id: String { rawValue }
@@ -25,6 +26,7 @@ enum HarnessWorkshopSubtab: String, CaseIterable, Identifiable, Sendable {
         case .strategies: return "效率策略"
         case .costAudit: return "耗能解剖"
         case .experience: return "经验沉淀"
+        case .activeRules: return "已启用与审计"
         }
     }
 }
@@ -66,7 +68,59 @@ struct SettingsRoute: Equatable, Sendable {
 @MainActor
 @Observable
 final class SettingsNavigationModel {
+    static let aiUsageAuditAnchorId = "vigil-ai-usage-audit"
+
     private static let maxHistoryDepth = 40
+    private static var pendingWorkshopSubtab: HarnessWorkshopSubtab?
+    private static var pendingDataSourcesSubtab: DataSourcesSubtab?
+    private static var pendingScrollTargetId: String?
+    private static var pendingPolicyRuleDraftRequest: PolicyRulePrefillDraft?
+    private static var pendingAiUsageAuditHighlight: Bool = false
+
+    static func requestPendingWorkshopSubtab(_ subtab: HarnessWorkshopSubtab?) {
+        pendingWorkshopSubtab = subtab
+    }
+
+    static func consumePendingWorkshopSubtab() -> HarnessWorkshopSubtab? {
+        defer { pendingWorkshopSubtab = nil }
+        return pendingWorkshopSubtab
+    }
+
+    static func requestPendingDataSourcesSubtab(_ subtab: DataSourcesSubtab?) {
+        pendingDataSourcesSubtab = subtab
+    }
+
+    static func consumePendingDataSourcesSubtab() -> DataSourcesSubtab? {
+        defer { pendingDataSourcesSubtab = nil }
+        return pendingDataSourcesSubtab
+    }
+
+    static func requestPendingScrollTarget(_ targetId: String?) {
+        pendingScrollTargetId = targetId
+    }
+
+    static func consumePendingScrollTarget() -> String? {
+        defer { pendingScrollTargetId = nil }
+        return pendingScrollTargetId
+    }
+
+    static func requestPendingPolicyRuleDraft(_ draft: PolicyRulePrefillDraft?) {
+        pendingPolicyRuleDraftRequest = draft
+    }
+
+    static func consumePendingPolicyRuleDraftRequest() -> PolicyRulePrefillDraft? {
+        defer { pendingPolicyRuleDraftRequest = nil }
+        return pendingPolicyRuleDraftRequest
+    }
+
+    static func requestPendingAiUsageAuditHighlight() {
+        pendingAiUsageAuditHighlight = true
+    }
+
+    static func consumePendingAiUsageAuditHighlight() -> Bool {
+        defer { pendingAiUsageAuditHighlight = false }
+        return pendingAiUsageAuditHighlight
+    }
 
     var selectedTab: SettingsTab
     var dataSourcesSubtab: DataSourcesSubtab
@@ -78,6 +132,7 @@ final class SettingsNavigationModel {
     var focusedSourceNonce: Int = 0
     var scrollTargetId: String?
     var scrollTargetNonce: Int = 0
+    var highlightedAiUsageAuditNonce: Int = 0
     var pendingPolicyRuleDraft: PolicyRulePrefillDraft?
     var pendingInspectPolicyArtifact: ManagedArtifactItem?
     var policyRuleHandoffNonce: Int = 0
@@ -230,6 +285,17 @@ final class SettingsNavigationModel {
         requestScroll(to: "settingsTopAnchor")
     }
 
+    func openAiUsageAudit() {
+        let previous = currentRoute
+        selectedTab = .dataSources
+        dataSourcesSubtab = .models
+        focusedPlaybookId = nil
+        focusedSourceId = nil
+        highlightedAiUsageAuditNonce &+= 1
+        pushHistoryIfChanged(from: previous)
+        requestScroll(to: Self.aiUsageAuditAnchorId)
+    }
+
     func focusAgentSource(_ sourceId: String?) {
         let previous = currentRoute
         selectedTab = .dataSources
@@ -314,7 +380,7 @@ enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .islandScreen: return "灵动岛与提醒"
         case .rulesAndAudit: return "安全拦截"
-        case .assets: return "规范与规则沉淀"
+        case .assets: return "经验资产库"
         case .automation: return "运行与守护"
         case .dataSources: return "AI 工具与模型"
         case .costAudit: return "省时防浪费"
@@ -339,10 +405,19 @@ private struct VigilEmbedInScrollViewKey: EnvironmentKey {
     static let defaultValue: Bool = true
 }
 
+private struct VigilSettingsNavigationKey: EnvironmentKey {
+    static let defaultValue: SettingsNavigationModel? = nil
+}
+
 extension EnvironmentValues {
     var vigilEmbedInScrollView: Bool {
         get { self[VigilEmbedInScrollViewKey.self] }
         set { self[VigilEmbedInScrollViewKey.self] = newValue }
+    }
+
+    var vigilSettingsNavigation: SettingsNavigationModel? {
+        get { self[VigilSettingsNavigationKey.self] }
+        set { self[VigilSettingsNavigationKey.self] = newValue }
     }
 }
 
@@ -436,9 +511,24 @@ struct SettingsView: View {
         }
         .coordinateSpace(name: SettingsTourCoordinateSpace.name)
         .environment(\.vigilSettingsTourActive, tourController.isActive)
+        .environment(\.vigilSettingsNavigation, navigation)
         .onPreferenceChange(SettingsTourAnchorsPreferenceKey.self) { nextAnchors in
             if SettingsTourPlacementEngine.anchorsDiffer(tourAnchors, nextAnchors) {
                 tourAnchors = nextAnchors
+            }
+        }
+        .onAppear {
+            applyPendingWorkshopSubtabIfNeeded()
+            applyPendingDataSourcesSubtabIfNeeded()
+            applyPendingRulesDraftIfNeeded()
+        }
+        .onChange(of: navigation.selectedTab) { _, nextTab in
+            if nextTab == .assets {
+                applyPendingWorkshopSubtabIfNeeded()
+            } else if nextTab == .dataSources {
+                applyPendingDataSourcesSubtabIfNeeded()
+            } else if nextTab == .rulesAndAudit {
+                applyPendingRulesDraftIfNeeded()
             }
         }
         .onChange(of: tourController.activeStep) { _, newStep in
@@ -455,15 +545,44 @@ struct SettingsView: View {
         .focusEffectDisabled()
     }
 
+    private func applyPendingWorkshopSubtabIfNeeded() {
+        guard navigation.selectedTab == .assets,
+              let subtab = SettingsNavigationModel.consumePendingWorkshopSubtab() else {
+            return
+        }
+        navigation.selectWorkshopSubtab(subtab)
+    }
+
+    private func applyPendingDataSourcesSubtabIfNeeded() {
+        guard navigation.selectedTab == .dataSources else { return }
+        if let subtab = SettingsNavigationModel.consumePendingDataSourcesSubtab() {
+            navigation.selectDataSourcesSubtab(subtab)
+        }
+        if let targetId = SettingsNavigationModel.consumePendingScrollTarget() {
+            navigation.requestScroll(to: targetId)
+        }
+        if SettingsNavigationModel.consumePendingAiUsageAuditHighlight() {
+            navigation.highlightedAiUsageAuditNonce &+= 1
+        }
+    }
+
+    private func applyPendingRulesDraftIfNeeded() {
+        guard navigation.selectedTab == .rulesAndAudit,
+              let draft = SettingsNavigationModel.consumePendingPolicyRuleDraftRequest() else {
+            return
+        }
+        navigation.openPolicyRuleDraft(draft)
+    }
+
     // MARK: - 左侧导航栏
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
             // 为窗口左上角红黄绿交通灯留出 38pt 安全内边距
             VigilSidebarBrandHeader()
-                .padding(.top, 38)
-                .padding(.horizontal, 20)
-                .padding(.bottom, 14)
+                .padding(.top, 40)
+                .padding(.horizontal, 18)
+                .padding(.bottom, 12)
 
             VStack(spacing: 4) {
                 ForEach(SettingsTab.primaryTabs) { tab in
@@ -499,46 +618,91 @@ struct SettingsView: View {
     private func sidebarButton(for tab: SettingsTab) -> some View {
         let isSelected = navigation.selectedTab == tab
         let isHovered = hoveredTab == tab
+        let retroPendingCount = tab == .assets ? store.retrospectivePendingItemCount : 0
+        let unreadCount = tab == .assets ? store.assetsPendingBadgeCount : 0
+        let badgeLabel: String = {
+            if retroPendingCount > 0 {
+                return retroPendingCount > 99 ? "99+ 待审" : "\(retroPendingCount) 待审"
+            }
+            return unreadCount > 99 ? "99+ 新" : "\(unreadCount) 新"
+        }()
+        let badgeHelpText: String = {
+            if retroPendingCount > 0 {
+                return "「经验沉淀（项目深度复盘）」共有 \(retroPendingCount) 条待审建议，点击直达查看"
+            }
+            if unreadCount > 0 {
+                return "「经验沉淀」新增 \(unreadCount) 条未读候选，点击直达查看"
+            }
+            return ""
+        }()
 
         return Button {
             if navigation.selectedTab == tab {
-                scrollToTopNonce &+= 1
+                if tab == .assets && unreadCount > 0 && navigation.workshopSubtab != .experience {
+                    navigation.selectWorkshopSubtab(.experience)
+                } else {
+                    scrollToTopNonce &+= 1
+                }
+            } else if tab == .assets && unreadCount > 0 {
+                navigation.navigate(to: tab, workshopSubtab: .experience)
             } else {
                 navigation.navigate(to: tab)
             }
         } label: {
-            HStack(spacing: 10) {
-                if isSelected {
-                    Capsule(style: .continuous)
-                        .fill(PulsePalette.emerald)
-                        .frame(width: 2.5, height: 14)
-                } else {
-                    Color.clear
-                        .frame(width: 2.5, height: 14)
+            HStack(spacing: 0) {
+                HStack(spacing: 10) {
+                    if isSelected {
+                        Capsule(style: .continuous)
+                            .fill(PulsePalette.emerald)
+                            .frame(width: 2.5, height: 14)
+                    } else {
+                        Color.clear
+                            .frame(width: 2.5, height: 14)
+                    }
+
+                    Image(systemName: tab.icon)
+                        .font(isSelected ? VigilSettingsTypography.rowTitleStrong : VigilSettingsTypography.rowTitle)
+                        .foregroundStyle(
+                            isSelected
+                                ? VigilSettingsTheme.pageTitle
+                                : Color.white.opacity(isHovered ? 0.80 : 0.56)
+                        )
+                        .frame(width: 18, alignment: .center)
+
+                    Text(tab.title)
+                        .font(isSelected ? VigilSettingsTypography.rowTitleStrong : VigilSettingsTypography.rowTitle)
+                        .foregroundStyle(
+                            isSelected
+                                ? VigilSettingsTheme.pageTitle
+                                : Color.white.opacity(isHovered ? 0.86 : 0.56)
+                        )
+                        .lineLimit(1)
                 }
 
-                Image(systemName: tab.icon)
-                    .font(isSelected ? VigilSettingsTypography.rowTitleStrong : VigilSettingsTypography.rowTitle)
-                    .foregroundStyle(
-                        isSelected
-                            ? VigilSettingsTheme.pageTitle
-                            : Color.white.opacity(isHovered ? 0.80 : 0.56)
-                    )
-                    .frame(width: 18, alignment: .center)
+                Spacer(minLength: 4)
 
-                Text(tab.title)
-                    .font(isSelected ? VigilSettingsTypography.rowTitleStrong : VigilSettingsTypography.rowTitle)
-                    .foregroundStyle(
-                        isSelected
-                            ? VigilSettingsTheme.pageTitle
-                            : Color.white.opacity(isHovered ? 0.86 : 0.56)
-                    )
-
-                Spacer(minLength: 0)
+                if unreadCount > 0 {
+                    Text(badgeLabel)
+                        .font(.system(size: 10, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(isSelected ? PulsePalette.primaryText : PulsePalette.sky)
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(PulsePalette.sky.opacity(isSelected ? 0.28 : 0.14))
+                        )
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(PulsePalette.sky.opacity(isSelected ? 0.42 : 0.22), lineWidth: 0.5)
+                        )
+                        .fixedSize()
+                }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 9)
             .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .help(badgeHelpText)
             .background {
                 if isSelected {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -559,7 +723,7 @@ struct SettingsView: View {
         .onHover { hovering in
             hoveredTab = hovering ? tab : (hoveredTab == tab ? nil : hoveredTab)
         }
-        .animation(.easeOut(duration: 0.12), value: isHovered)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isHovered)
     }
 
     // MARK: - 右侧内容区
@@ -573,7 +737,7 @@ struct SettingsView: View {
     @ViewBuilder
     private var contentPane: some View {
         let showHistoryBar = navigation.canGoBack || navigation.canGoForward
-        let paneContent = LazyVStack(alignment: .leading, spacing: 0) {
+        let paneContent = VStack(alignment: .leading, spacing: 0) {
             switch navigation.selectedTab {
             case .islandScreen:
                 IslandScreenSettingsTab(store: store)
@@ -620,13 +784,14 @@ struct SettingsView: View {
                 if embedInScrollView {
                     ScrollViewReader { proxy in
                         ScrollView(.vertical, showsIndicators: true) {
-                            LazyVStack(alignment: .leading, spacing: 0) {
+                            VStack(alignment: .leading, spacing: 0) {
                                 Color.clear
                                     .frame(height: 0)
                                     .id("settingsTopAnchor")
 
                                 paneContent
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .id(navigation.selectedTab)
                         .onAppear {

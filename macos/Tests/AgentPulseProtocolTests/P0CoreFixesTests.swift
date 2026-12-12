@@ -110,7 +110,7 @@ final class P0CoreFixesTests: XCTestCase {
         """
 
         let decoded = try JSONDecoder().decode(IpcServerMessage.self, from: Data(json.utf8))
-        guard case let .snapshot(sessions, workspaces, _, _, _, _, _, _, _, ts) = decoded else {
+        guard case let .snapshot(sessions, workspaces, _, _, _, _, _, _, _, _, _, ts) = decoded else {
             return XCTFail("Expected .snapshot message")
         }
 
@@ -199,11 +199,10 @@ final class P0CoreFixesTests: XCTestCase {
         await bridge.performSingleScanForTesting()
         let card = try XCTUnwrap(store.pendingInteractions.first)
 
-        // ⌘Tab 切入 Antigravity：不再退避，卡片稳定留在灵动岛、无虚假 Toast、保留 seen
+        // ⌘Tab 切入 Antigravity：前台退让隐藏卡片、无虚假 Toast、保留 seen 状态防止切走后误报
         bridge.mockAntigravityFrontmostForTesting = true
         await bridge.performSingleScanForTesting()
-        XCTAssertEqual(store.pendingInteractions.count, 1)
-        XCTAssertEqual(store.pendingInteractions.first?.presentationMode, .hostPermission)
+        XCTAssertTrue(store.pendingInteractions.isEmpty)
         XCTAssertNil(store.toastMessage)
         XCTAssertTrue(store.isInteractionSeenForTesting(card.requestId))
 

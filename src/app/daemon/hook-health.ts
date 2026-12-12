@@ -11,8 +11,8 @@
 //   2. `coexisting_hook`：宿主同时挂载了正常存在的第三方交互/阻塞式 Hook（PreToolUse 等）。
 // ============================================================================
 
-import { existsSync, readFileSync } from 'node:fs';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
@@ -213,6 +213,28 @@ interface ExtractedHookCommand {
   readonly jsonPath: string;
 }
 
+function extractHookCommandEntry(
+  obj: Record<string, unknown>,
+): { readonly field: 'command' | 'bash'; readonly command: string } | undefined {
+  const entryType = obj.type;
+  if (entryType !== undefined && entryType !== 'command') {
+    return undefined;
+  }
+  if (typeof obj.command === 'string') {
+    const trimmed = obj.command.trim();
+    if (trimmed.length > 0) {
+      return { field: 'command', command: trimmed };
+    }
+  }
+  if (typeof obj.bash === 'string') {
+    const trimmed = obj.bash.trim();
+    if (trimmed.length > 0) {
+      return { field: 'bash', command: trimmed };
+    }
+  }
+  return undefined;
+}
+
 function extractCommandsFromEventEntries(
   entries: unknown,
   eventName: string,
@@ -247,21 +269,16 @@ function extractCommandsFromEventEntries(
         ? entryObj.matcher.trim()
         : undefined;
 
-    if (typeof entryObj.command === 'string') {
-      const entryType = entryObj.type;
-      if (entryType === undefined || entryType === 'command') {
-        const trimmed = entryObj.command.trim();
-        if (trimmed.length > 0) {
-          extracted.push({
-            command: trimmed,
-            entryIndex,
-            useNestedSpan: false,
-            ...(matcher === undefined ? {} : { matcher }),
-            snippet: JSON.stringify(entry, null, 2),
-            jsonPath: entryJsonPath,
-          });
-        }
-      }
+    const directCmd = extractHookCommandEntry(entryObj);
+    if (directCmd !== undefined) {
+      extracted.push({
+        command: directCmd.command,
+        entryIndex,
+        useNestedSpan: false,
+        ...(matcher === undefined ? {} : { matcher }),
+        snippet: JSON.stringify(entry, null, 2),
+        jsonPath: entryJsonPath,
+      });
     }
 
     if (Array.isArray(entryObj.hooks)) {
@@ -274,12 +291,7 @@ function extractCommandsFromEventEntries(
           continue;
         }
         const nestedObj = asPlainObject(nested);
-        if (
-          nestedObj !== undefined &&
-          (nestedObj.type === undefined || nestedObj.type === 'command') &&
-          typeof nestedObj.command === 'string' &&
-          nestedObj.command.trim().length > 0
-        ) {
+        if (nestedObj !== undefined && extractHookCommandEntry(nestedObj) !== undefined) {
           siblingHookCount += 1;
         }
       }
@@ -292,13 +304,8 @@ function extractCommandsFromEventEntries(
           if (t.length > 0) trimmed = t;
         } else {
           const nestedObj = asPlainObject(nested);
-          if (
-            nestedObj !== undefined &&
-            (nestedObj.type === undefined || nestedObj.type === 'command') &&
-            typeof nestedObj.command === 'string'
-          ) {
-            const t = nestedObj.command.trim();
-            if (t.length > 0) trimmed = t;
+          if (nestedObj !== undefined) {
+            trimmed = extractHookCommandEntry(nestedObj)?.command;
           }
         }
         if (trimmed === undefined) continue;
@@ -1042,6 +1049,91 @@ function mergeAndPrioritizeFindings(
   return issues;
 }
 
+function inspectStandardHookFileSync(options: {
+  readonly filePath: string;
+  readonly displayConfigPath?: string;
+  readonly homeDir: string;
+  readonly existsFn: (path: string) => boolean;
+}): ThirdPartyHookIssue[] {
+  const raw = readFileSync(options.filePath, 'utf8');
+  if (raw.trim().length === 0) {
+    return [];
+  }
+
+  const parsed = parseJsoncObject(raw, options.filePath);
+  const findings: RawFinding[] = [];
+
+  if (parsed.hooks !== undefined) {
+    const hooksMap = asPlainObject(parsed.hooks);
+    if (hooksMap === undefined) return [];
+    findings.push(
+      ...collectHookFindingsFromEventMap(hooksMap, {
+        homeDir: options.homeDir,
+        existsFn: options.existsFn,
+        rawText: raw,
+        wrappedInHooks: true,
+      }),
+    );
+    return mergeAndPrioritizeFindings(findings, options.displayConfigPath);
+  }
+
+  findings.push(
+    ...collectHookFindingsFromEventMap(parsed, {
+      homeDir: options.homeDir,
+      existsFn: options.existsFn,
+      rawText: raw,
+      wrappedInHooks: false,
+      requireKnownEventKey: true,
+    }),
+  );
+  return mergeAndPrioritizeFindings(findings, options.displayConfigPath);
+}
+
+function listCopilotHookFilesSync(configPath: string): string[] {
+  const hooksDir = dirname(configPath);
+  const files: string[] = [];
+  const seen = new Set<string>();
+
+  try {
+    const entries = readdirSync(hooksDir, { withFileTypes: true });
+    const jsonNames = entries
+      .filter((entry) => !entry.isDirectory() && entry.name.toLowerCase().endsWith('.json'))
+      .map((entry) => entry.name)
+      .sort((a, b) => a.localeCompare(b));
+    for (const name of jsonNames) {
+      const fullPath = join(hooksDir, name);
+      if (!seen.has(fullPath)) {
+        seen.add(fullPath);
+        files.push(fullPath);
+      }
+    }
+  } catch {
+    /* hooksDir 不存在时退回仅检查 configPath */
+  }
+
+  if (!seen.has(configPath) && existsSync(configPath)) {
+    files.push(configPath);
+  }
+
+  return files;
+}
+
+function resolveSiblingDisplayPath(
+  filePath: string,
+  baseConfigPath: string,
+  baseDisplayConfigPath: string | undefined,
+  homeDir: string,
+): string {
+  if (baseDisplayConfigPath !== undefined && baseDisplayConfigPath.trim().length > 0) {
+    if (filePath === baseConfigPath) {
+      return baseDisplayConfigPath;
+    }
+    const displayDir = dirname(baseDisplayConfigPath.replace(/\\/gu, '/'));
+    return displayDir === '.' ? basename(filePath) : `${displayDir}/${basename(filePath)}`;
+  }
+  return formatDisplayPath(filePath, homeDir);
+}
+
 /**
  * 严格只读检查宿主 Hook 配置中是否存在第三方失效/共存 Hook。
  * 任何文件不存在、权限不足或语法损坏均静默返回 `[]`，永不抛异常。
@@ -1056,6 +1148,33 @@ export function inspectThirdPartyHooksSync(
 
     const homeDir = input.homeDir ?? homedir();
     const existsFn = input.existsFn ?? existsSync;
+
+    if (input.sourceId === 'copilot') {
+      const files = listCopilotHookFilesSync(input.configPath);
+      const issues: ThirdPartyHookIssue[] = [];
+      for (const filePath of files) {
+        try {
+          const displayPath = resolveSiblingDisplayPath(
+            filePath,
+            input.configPath,
+            input.displayConfigPath,
+            homeDir,
+          );
+          issues.push(
+            ...inspectStandardHookFileSync({
+              filePath,
+              displayConfigPath: displayPath,
+              homeDir,
+              existsFn,
+            }),
+          );
+        } catch {
+          /* 单个损坏的兄弟文件不影响其余文件巡检 */
+        }
+      }
+      return issues;
+    }
+
     const raw = readFileSync(input.configPath, 'utf8');
     if (raw.trim().length === 0) {
       return [];
@@ -1135,6 +1254,36 @@ function runSerializedByConfigPath<T>(configPath: string, task: () => Promise<T>
   return next;
 }
 
+function hasAnyHookEntries(parsed: Record<string, unknown>): boolean {
+  const hooksMap = asPlainObject(parsed.hooks);
+  if (hooksMap !== undefined) {
+    for (const entries of Object.values(hooksMap)) {
+      if (Array.isArray(entries) && entries.length > 0) {
+        return true;
+      }
+    }
+  }
+  for (const [key, value] of Object.entries(parsed)) {
+    if (!KNOWN_HOOK_EVENT_NAMES_LOWER.has(key.trim().toLowerCase())) {
+      continue;
+    }
+    if (Array.isArray(value) && value.length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+interface RemoveSingleFileOutcome {
+  readonly ok: boolean;
+  readonly removedCount: number;
+  readonly backupPath?: string;
+  readonly deletedEmptyFile?: boolean;
+  readonly displayPath: string;
+  readonly notFound?: boolean;
+  readonly message: string;
+}
+
 /**
  * 仅在用户显式触发时，从宿主 Hook 配置文件中定向清理指定的第三方 Hook 条目：
  * - 永不删除 Vigil 自身注册的 Hook；
@@ -1142,14 +1291,6 @@ function runSerializedByConfigPath<T>(configPath: string, task: () => Promise<T>
  * - 写入前强制校验目标内容可解析，并备份原始文件至 `backupDir`。
  */
 export async function removeThirdPartyHookFromConfig(
-  input: RemoveThirdPartyHookInput,
-): Promise<RemoveThirdPartyHookResult> {
-  return runSerializedByConfigPath(input.configPath, () =>
-    removeThirdPartyHookFromConfigUnlocked(input),
-  );
-}
-
-async function removeThirdPartyHookFromConfigUnlocked(
   input: RemoveThirdPartyHookInput,
 ): Promise<RemoveThirdPartyHookResult> {
   if (input.sourceId === 'pi') {
@@ -1169,6 +1310,139 @@ async function removeThirdPartyHookFromConfigUnlocked(
     };
   }
 
+  const homeDir = input.homeDir ?? homedir();
+
+  if (input.sourceId === 'copilot') {
+    const files = listCopilotHookFilesSync(input.configPath);
+    if (files.length === 0) {
+      return {
+        ok: false,
+        removedCount: 0,
+        message: '配置文件不存在或为空，无需清理',
+      };
+    }
+
+    const primaryBaseLower = basename(input.configPath).toLowerCase();
+    const outcomes: RemoveSingleFileOutcome[] = [];
+    for (const filePath of files) {
+      const siblingDisplayPath = resolveSiblingDisplayPath(
+        filePath,
+        input.configPath,
+        input.displayPath,
+        homeDir,
+      );
+      const isNonPrimarySibling = basename(filePath).toLowerCase() !== primaryBaseLower;
+      const outcome = await runSerializedByConfigPath(filePath, () =>
+        removeThirdPartyHookFromSingleFileUnlocked(
+          {
+            ...input,
+            configPath: filePath,
+            displayPath: siblingDisplayPath,
+            hookName,
+            homeDir,
+          },
+          { deleteIfEmptySibling: isNonPrimarySibling },
+        ),
+      );
+      outcomes.push(outcome);
+    }
+
+    const affected = outcomes.filter((item) => item.ok && item.removedCount > 0);
+    if (affected.length === 0) {
+      if (outcomes.length === 1 && outcomes[0] !== undefined) {
+        return {
+          ok: false,
+          removedCount: 0,
+          message: outcomes[0].message,
+        };
+      }
+      const firstHardError = outcomes.find((item) => item.notFound !== true);
+      if (firstHardError !== undefined && outcomes.every((item) => item.notFound !== true)) {
+        return {
+          ok: false,
+          removedCount: 0,
+          message: firstHardError.message,
+        };
+      }
+      return {
+        ok: false,
+        removedCount: 0,
+        message: `未在配置文件中找到「${hookName}」的匹配条目（可能已被手动清理）`,
+      };
+    }
+
+    const totalRemoved = affected.reduce((sum, item) => sum + item.removedCount, 0);
+    const primaryBackupPath = affected[0]?.backupPath;
+    const displayBackupPath =
+      primaryBackupPath !== undefined ? formatDisplayPath(primaryBackupPath, homeDir) : undefined;
+    const deletedCount = affected.filter((item) => item.deletedEmptyFile === true).length;
+
+    let message: string;
+    if (affected.length === 1) {
+      const single = affected[0]!;
+      const backupSuffix =
+        displayBackupPath !== undefined ? `（原配置已备份至 ${displayBackupPath}）` : '（原配置已备份）';
+      if (single.deletedEmptyFile === true) {
+        message = `已从 ${single.displayPath} 清理「${hookName}」的 ${single.removedCount} 处配置并移除空配置文件${backupSuffix}`;
+      } else {
+        message = `已从 ${single.displayPath} 清理 ${single.removedCount} 处「${hookName}」Hook${backupSuffix}`;
+      }
+    } else {
+      const pathsLabel = affected.map((item) => item.displayPath).join('、');
+      const deletedClause = deletedCount > 0 ? `并移除 ${deletedCount} 个空配置文件` : '';
+      const backupSuffix =
+        displayBackupPath !== undefined ? `（原配置已备份至 ${displayBackupPath}）` : '（原配置已备份）';
+      message = `已从 ${pathsLabel} 清理 ${totalRemoved} 处「${hookName}」Hook${deletedClause}${backupSuffix}`;
+    }
+
+    return {
+      ok: true,
+      removedCount: totalRemoved,
+      ...(primaryBackupPath === undefined ? {} : { backupPath: primaryBackupPath }),
+      message,
+    };
+  }
+
+  const singleOutcome = await runSerializedByConfigPath(input.configPath, () =>
+    removeThirdPartyHookFromSingleFileUnlocked({ ...input, hookName, homeDir }),
+  );
+  return {
+    ok: singleOutcome.ok,
+    removedCount: singleOutcome.removedCount,
+    ...(singleOutcome.backupPath === undefined ? {} : { backupPath: singleOutcome.backupPath }),
+    message: singleOutcome.message,
+  };
+}
+
+async function removeThirdPartyHookFromSingleFileUnlocked(
+  input: RemoveThirdPartyHookInput,
+  options?: { readonly deleteIfEmptySibling?: boolean },
+): Promise<RemoveSingleFileOutcome> {
+  const homeDir = input.homeDir ?? homedir();
+  const displayPath =
+    input.displayPath !== undefined && input.displayPath.trim().length > 0
+      ? input.displayPath
+      : formatDisplayPath(input.configPath, homeDir);
+
+  if (input.sourceId === 'pi') {
+    return {
+      ok: false,
+      removedCount: 0,
+      displayPath,
+      message: 'Pi 扩展不支持通过 Hook 配置清理工具操作',
+    };
+  }
+
+  const hookName = input.hookName.trim();
+  if (hookName.length === 0) {
+    return {
+      ok: false,
+      removedCount: 0,
+      displayPath,
+      message: '未指定待清理的第三方 Hook 名称',
+    };
+  }
+
   let raw: string | undefined;
   try {
     raw = await readOptionalTextFile(input.configPath);
@@ -1177,6 +1451,7 @@ async function removeThirdPartyHookFromConfigUnlocked(
     return {
       ok: false,
       removedCount: 0,
+      displayPath,
       message: `读取配置文件失败：${detail}`,
     };
   }
@@ -1185,6 +1460,8 @@ async function removeThirdPartyHookFromConfigUnlocked(
     return {
       ok: false,
       removedCount: 0,
+      displayPath,
+      notFound: true,
       message: '配置文件不存在或为空，无需清理',
     };
   }
@@ -1197,11 +1474,11 @@ async function removeThirdPartyHookFromConfigUnlocked(
     return {
       ok: false,
       removedCount: 0,
+      displayPath,
       message: `配置文件语法无效，已中止清理以保护原配置：${detail}`,
     };
   }
 
-  const homeDir = input.homeDir ?? homedir();
   const normalizedTargets = (input.hookCommands ?? [])
     .map((cmd) => cmd.trim())
     .filter((cmd) => cmd.length > 0);
@@ -1255,11 +1532,9 @@ async function removeThirdPartyHookFromConfigUnlocked(
         continue;
       }
 
-      const hasDirectCommand =
-        typeof entryObj.command === 'string' &&
-        (entryObj.type === undefined || entryObj.type === 'command');
+      const directCmd = extractHookCommandEntry(entryObj);
       const directMatches =
-        hasDirectCommand && shouldRemoveCommand(entryObj.command as string, providerName);
+        directCmd !== undefined && shouldRemoveCommand(directCmd.command, providerName);
 
       let nextHooks: unknown[] | undefined;
       let nestedRemoved = 0;
@@ -1275,12 +1550,8 @@ async function removeThirdPartyHookFromConfigUnlocked(
             continue;
           }
           const nestedObj = asPlainObject(nested);
-          if (
-            nestedObj !== undefined &&
-            (nestedObj.type === undefined || nestedObj.type === 'command') &&
-            typeof nestedObj.command === 'string' &&
-            shouldRemoveCommand(nestedObj.command, providerName)
-          ) {
+          const nestedCmd = nestedObj !== undefined ? extractHookCommandEntry(nestedObj) : undefined;
+          if (nestedCmd !== undefined && shouldRemoveCommand(nestedCmd.command, providerName)) {
             nestedRemoved += 1;
             continue;
           }
@@ -1297,15 +1568,15 @@ async function removeThirdPartyHookFromConfigUnlocked(
       removedInEvent += removedInEntry;
       changed = true;
 
-      const directRemains = hasDirectCommand && !directMatches;
+      const directRemains = directCmd !== undefined && !directMatches;
       const hooksRemain = nextHooks !== undefined && nextHooks.length > 0;
       if (!directRemains && !hooksRemain) {
         continue;
       }
 
       const copy: Record<string, unknown> = { ...entryObj };
-      if (directMatches) {
-        delete copy.command;
+      if (directMatches && directCmd !== undefined) {
+        delete copy[directCmd.field];
       }
       if (nextHooks !== undefined) {
         if (nextHooks.length > 0) {
@@ -1388,20 +1659,27 @@ async function removeThirdPartyHookFromConfigUnlocked(
     return {
       ok: false,
       removedCount: 0,
+      displayPath,
+      notFound: true,
       message: `未在配置文件中找到「${hookName}」的匹配条目（可能已被手动清理）`,
     };
   }
 
+  let nextParsed: Record<string, unknown>;
   try {
-    parseJsoncObject(nextRaw, input.configPath);
+    nextParsed = parseJsoncObject(nextRaw, input.configPath);
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     return {
       ok: false,
       removedCount: 0,
+      displayPath,
       message: `生成清理后配置校验失败，已保留原文件：${detail}`,
     };
   }
+
+  const shouldDeleteEmptySibling =
+    options?.deleteIfEmptySibling === true && !hasAnyHookEntries(nextParsed);
 
   const uniqueSuffix = Math.random().toString(16).slice(2, 8);
   const backupPath = join(
@@ -1411,12 +1689,17 @@ async function removeThirdPartyHookFromConfigUnlocked(
   try {
     await mkdir(input.backupDir, { recursive: true });
     await writeFile(backupPath, raw, 'utf8');
-    await writeTextFilePreservingSymlink(input.configPath, nextRaw);
+    if (shouldDeleteEmptySibling) {
+      await rm(input.configPath, { force: true });
+    } else {
+      await writeTextFilePreservingSymlink(input.configPath, nextRaw);
+    }
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     return {
       ok: false,
       removedCount: 0,
+      displayPath,
       message: `备份或写入配置文件失败：${detail}`,
     };
   }
@@ -1426,6 +1709,10 @@ async function removeThirdPartyHookFromConfigUnlocked(
     ok: true,
     removedCount: totalRemoved,
     backupPath,
-    message: `已清理 ${totalRemoved} 处「${hookName}」Hook（原配置已备份至 ${displayBackupPath}）`,
+    deletedEmptyFile: shouldDeleteEmptySibling,
+    displayPath,
+    message: shouldDeleteEmptySibling
+      ? `已从 ${displayPath} 清理「${hookName}」的 ${totalRemoved} 处配置并移除空配置文件（原配置已备份至 ${displayBackupPath}）`
+      : `已清理 ${totalRemoved} 处「${hookName}」Hook（原配置已备份至 ${displayBackupPath}）`,
   };
 }

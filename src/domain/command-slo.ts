@@ -15,8 +15,10 @@ import type {
   CommandBudgetTier,
   CommandSloEvaluation,
   ProcessProbeResult,
+  StalledActionability,
   StalledCommandDiagnosis,
 } from './types.js';
+import { sanitizeWorkerDisplayTitle } from './prompt-cleaner.js';
 
 interface TierBudgetSpec {
   readonly rank: number;
@@ -1270,12 +1272,62 @@ export interface StalledDiagnosisInput {
   readonly elapsedMs: number;
   readonly probe?: ProcessProbeResult;
   readonly workerRoleTitle?: string;
+  readonly toolName?: string;
+  readonly agentType?: string;
+  readonly isSubagent?: boolean;
+}
+
+const BOUNDED_TIMEOUT_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'mcp_agy-fast_fast_run_checks',
+  'mcp_agy_fast_fast_run_checks',
+  'fast_run_checks',
+  'run_checks',
+]);
+
+/** 识别自带硬超时熔断的托管工具（大小写不敏感）。 */
+export function isBoundedTimeoutTool(toolName: string | undefined): boolean {
+  if (toolName === undefined) {
+    return false;
+  }
+  const normalized = toolName.trim().toLowerCase();
+  if (normalized.length === 0) {
+    return false;
+  }
+  return BOUNDED_TIMEOUT_TOOL_NAMES.has(normalized) || normalized.endsWith('_run_checks');
+}
+
+export interface StalledActionabilityInput {
+  readonly toolName?: string;
+  readonly evaluation: CommandSloEvaluation;
+  readonly elapsedMs: number;
+  readonly probe?: ProcessProbeResult;
+}
+
+/** 将卡住命令分流为「暂无需介入」或「必须介入」。 */
+export function classifyStalledActionability(
+  input: StalledActionabilityInput,
+): StalledActionability {
+  const { toolName, evaluation, elapsedMs, probe } = input;
+  if (probe?.verdict === 'active_build_tree' || probe?.verdict === 'running') {
+    return 'wait_for_timeout';
+  }
+  if (
+    isBoundedTimeoutTool(toolName) &&
+    evaluation.antiPatterns.length === 0 &&
+    probe?.verdict !== 'waiting_io_or_input' &&
+    probe?.verdict !== 'cpu_spin_runaway' &&
+    elapsedMs < Math.max(180_000, evaluation.effectiveTimeoutMs * 2)
+  ) {
+    return 'wait_for_timeout';
+  }
+  return 'action_required';
 }
 
 export function buildStalledCommandDiagnosis(
   input: StalledDiagnosisInput,
 ): StalledCommandDiagnosis {
-  const { evaluation, elapsedMs, probe, workerRoleTitle } = input;
+  const { evaluation, elapsedMs, probe, workerRoleTitle, agentType, isSubagent } = input;
+  const actionability = classifyStalledActionability(input);
   const elapsedLabel = formatCompactDuration(elapsedMs);
   const baselinePart =
     evaluation.historicalP95Ms !== undefined
@@ -1283,12 +1335,14 @@ export function buildStalledCommandDiagnosis(
       : '';
 
   const probeCause = describeProbeVerdict(probe);
-  const cause = evaluation.reasonSummary ?? probeCause ?? '超出该类命令预期耗时';
+  const cause =
+    evaluation.reasonSummary ??
+    probeCause ??
+    (actionability === 'wait_for_timeout' ? '工具会在超时后自动回收' : '超出该类命令预期耗时');
 
-  const prefix =
-    workerRoleTitle !== undefined && workerRoleTitle.trim().length > 0
-      ? `子任务「${workerRoleTitle.trim().slice(0, 24)}」的 `
-      : '';
+  const cleanSubtaskTitle =
+    workerRoleTitle !== undefined ? sanitizeWorkerDisplayTitle(workerRoleTitle, 24) : '';
+  const prefix = cleanSubtaskTitle.length > 0 ? `子任务「${cleanSubtaskTitle}」的 ` : '';
 
   const commandDisplay =
     evaluation.commandKey === 'shell' ? '命令' : `${evaluation.commandKey} `;
@@ -1304,7 +1358,33 @@ export function buildStalledCommandDiagnosis(
 
   const cmdPromptSubject =
     evaluation.commandKey === 'shell' ? '当前命令' : `「${evaluation.commandKey}」`;
-  const steeringPrompt = `${cmdPromptSubject}已运行 ${elapsedLabel}${baselinePart}仍无响应（${cause}），请先说明当前进展或中止后重试：${fixPart}。`;
+  const defaultSteeringPrompt = `${cmdPromptSubject}已运行 ${elapsedLabel}${baselinePart}仍无响应（${cause}），请先说明当前进展或中止后重试：${fixPart}。`;
+
+  let actionHint: string;
+  let steeringPrompt: string;
+  if (actionability === 'wait_for_timeout') {
+    actionHint = '暂无需介入 · 等待工具超时自动回收，超 2 分钟仍无进展再处理';
+    steeringPrompt = defaultSteeringPrompt;
+  } else {
+    const lowerAgent = (agentType ?? '').toLowerCase();
+    const isIdeHost =
+      lowerAgent.includes('antigravity') ||
+      lowerAgent.includes('agy') ||
+      lowerAgent.includes('cursor') ||
+      lowerAgent.includes('windsurf') ||
+      lowerAgent.includes('workbuddy') ||
+      lowerAgent.includes('codebuddy');
+    if (isIdeHost && isSubagent === true) {
+      actionHint = '子任务疑似死挂 · 复制止损指令发给主控中止或重派';
+      steeringPrompt = `子任务${cleanSubtaskTitle.length > 0 ? `「${cleanSubtaskTitle}」` : ''}的${cmdPromptSubject}已运行 ${elapsedLabel}${baselinePart}仍无响应（${cause}），请中止该子任务或改用更轻量的分步方案重派：${fixPart}。`;
+    } else if (isIdeHost) {
+      actionHint = '疑似阻塞 · 切回宿主窗口停止该步，再粘纠偏';
+      steeringPrompt = defaultSteeringPrompt;
+    } else {
+      actionHint = '不会自动恢复 · 切终端按 Esc 中断，再粘纠偏';
+      steeringPrompt = defaultSteeringPrompt;
+    }
+  }
 
   return {
     commandKey: evaluation.commandKey,
@@ -1321,6 +1401,8 @@ export function buildStalledCommandDiagnosis(
     ...(probe?.detail === undefined ? {} : { probeDetail: probe.detail }),
     diagnosisHeadline,
     steeringPrompt,
+    actionability,
+    actionHint,
   };
 }
 

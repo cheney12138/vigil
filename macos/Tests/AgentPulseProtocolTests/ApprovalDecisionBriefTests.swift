@@ -260,7 +260,7 @@ final class ApprovalDecisionBriefTests: XCTestCase {
         """
 
         let snapshotMsg = try JSONDecoder().decode(IpcServerMessage.self, from: Data(snapshotJson.utf8))
-        guard case let .snapshot(_, _, _, _, _, _, _, _, approvalAudit, ts) = snapshotMsg else {
+        guard case let .snapshot(_, _, _, _, _, _, _, _, approvalAudit, _, _, ts) = snapshotMsg else {
             return XCTFail("expected .snapshot, got \(snapshotMsg)")
         }
         XCTAssertEqual(ts, 1_759_260_105_000)

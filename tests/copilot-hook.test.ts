@@ -229,7 +229,7 @@ describe('copilot hook handler & fail-open guarantees', () => {
     expect(String(patternBlock.stdoutJson?.permissionDecisionReason)).not.toContain('forbid-eval');
   });
 
-  it('preToolUse 未命中红线（或仅命中 confirm）返回 permissionDecision: allow', async () => {
+  it('preToolUse 未命中红线返回 permissionDecision: allow；命中 confirm 规则安全阻断返回 deny 并附带指引', async () => {
     const clean = await handleCopilotHook(
       {
         session_id: 'cp-3',
@@ -245,7 +245,7 @@ describe('copilot hook handler & fail-open guarantees', () => {
     );
     expect(clean.stdoutJson).toEqual({ permissionDecision: 'allow' });
 
-    // Non-deny confirm rule should not block Copilot's 5s preToolUse hook
+    // Copilot CLI has no interactive confirm prompt; confirm rules safely block with deny + guidance
     const confirmRule = await handleCopilotHook(
       {
         sessionId: 'cp-3',
@@ -259,7 +259,11 @@ describe('copilot hook handler & fail-open guarantees', () => {
         sendBeacon: () => undefined,
       },
     );
-    expect(confirmRule.stdoutJson).toEqual({ permissionDecision: 'allow' });
+    expect(confirmRule.stdoutJson).toEqual({
+      permissionDecision: 'deny',
+      permissionDecisionReason:
+        '【仓库安全确认】高危删除（Copilot CLI 无交互确认弹窗，已按安全策略拦截）',
+    });
   });
 
   it('VIGIL_INTERNAL_CALL=1 防递归放行，且异常/非法 JSON 严格 fail-open 返回 allow', async () => {

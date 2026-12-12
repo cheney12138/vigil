@@ -355,7 +355,8 @@ describe('AssetWorkbench 30-day Shadow Replay', () => {
       matchedFailureCount: 3,
       potentialFalsePositiveCount: 0,
       falsePositiveRate: 0,
-      estimatedAvoidedTokens: 24_000,
+      estimatedAvoidedTokens: 0,
+      verified: true,
       confidenceLevel: 'high',
     });
     expect(highCandidate?.shadowReplay?.sampleMatches).toEqual([
@@ -371,9 +372,12 @@ describe('AssetWorkbench 30-day Shadow Replay', () => {
       matchedFailureCount: 1,
       potentialFalsePositiveCount: 4,
       falsePositiveRate: 0.8,
-      estimatedAvoidedTokens: 8_000,
+      estimatedAvoidedTokens: 0,
+      verified: true,
       confidenceLevel: 'noisy',
     });
+    expect(noisyCandidate?.shadowReplay?.overBroadWarning).toContain('误伤率 80%');
+    expect(noisyCandidate?.shadowReplay?.sampleFalsePositives?.length).toBeGreaterThan(0);
     expect(noisyCandidate?.shadowReplay?.sampleMatches).toEqual([
       'git push origin main --force',
     ]);
@@ -486,6 +490,7 @@ describe('AssetWorkbench 30-day Shadow Replay', () => {
     db.close();
 
     const workbench = new SqliteAssetWorkbenchAdapter({ dbPath, homeDir: home });
+    workbench.updateDistillPolicy({ autoL2ScriptsEnabled: true });
     const candidates = workbench.listCandidates();
 
     const l1Candidate = candidates.find(
@@ -617,11 +622,10 @@ describe('AssetWorkbench 30-day Shadow Replay', () => {
     expect(verdictCand).toBeDefined();
     expect(verdictCand?.shadowReplay).toBeDefined();
     expect(verdictCand?.shadowReplay?.scannedInvocations).toBe(0);
-    expect(verdictCand?.shadowReplay?.matchedFailureCount).toBe(verdictCand?.hitCount);
-    expect(verdictCand?.shadowReplay?.estimatedAvoidedTokens).toBe(
-      (verdictCand?.hitCount ?? 0) * 8_000,
-    );
-    expect(verdictCand?.shadowReplay?.sampleMatches?.length).toBeGreaterThan(0);
+    expect(verdictCand?.shadowReplay?.matchedFailureCount).toBe(0);
+    expect(verdictCand?.shadowReplay?.verified).toBe(false);
+    expect(verdictCand?.shadowReplay?.estimatedAvoidedTokens).toBe(0);
+    expect(verdictCand?.shadowReplay?.headline).toContain('历史暂未搜到同类命令');
   });
 
   it('边界情况：非法正则安全忽略、项目作用域隔离与 buildShadowReplaySummary 阈值计算', async () => {

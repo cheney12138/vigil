@@ -34,6 +34,7 @@ function makeEpisode(
     compactionCount?: number;
     isParallelizable?: boolean;
     totalInputTokens?: number;
+    netBurnTokens?: number;
     verifiedPass?: boolean;
   },
 ): HarnessEpisode {
@@ -55,6 +56,7 @@ function makeEpisode(
     usedSubagent: opts.usedSubagent ?? false,
     compactionCount: opts.compactionCount ?? 0,
     totalInputTokens: opts.totalInputTokens ?? 1000,
+    ...(opts.netBurnTokens !== undefined ? { netBurnTokens: opts.netBurnTokens } : {}),
     reworkCount: opts.reworkCount ?? 0,
     hasUserCorrection: opts.hasUserCorrection ?? false,
     verifiedPass: opts.verifiedPass ?? false,
@@ -1266,4 +1268,231 @@ test("15. rollupChildSessionEpisodes merges disjoint subagent edits into parent 
   assert.ok(parPb);
   assert.equal(parPb.afterSampleCount, 1);
   assert.equal(parPb.complianceRate, 1);
+});
+
+test("17. A/B token delta prefers netBurnTokens over cache-read-inflated totalInputTokens and guards small samples", () => {
+  const adoptTs = T0 + 10 * DAY;
+  const events = [makeAdoption("a-burn", "pi", "enabled", adoptTs, "v2:checklist-anchoring")];
+  // Before: 12 episodes, raw totalInputTokens=800k (mostly cacheRead), real netBurnTokens=20k
+  const beforeEps = Array.from({ length: 12 }, (_, i) =>
+    makeEpisode(`before-${i}`, {
+      agent: "pi",
+      startedAt: T0 + i * 10_000,
+      fileCount: 4,
+      durationMs: 40_000,
+      totalInputTokens: 800_000,
+      netBurnTokens: 20_000,
+      reworkCount: 1,
+    }),
+  );
+  // After: 6 episodes (<10), raw cacheRead jumps +51% to 1.21M, but real netBurnTokens drops -10% to 18k
+  const afterEps = Array.from({ length: 6 }, (_, i) =>
+    makeEpisode(`after-${i}`, {
+      agent: "pi",
+      startedAt: adoptTs + (i + 1) * 10_000,
+      fileCount: 4,
+      durationMs: 40_000,
+      usedPlanTool: true,
+      totalInputTokens: 1_210_000,
+      netBurnTokens: 18_000,
+      reworkCount: 0,
+    }),
+  );
+
+  const report = evaluateHarnessAdoptions([...beforeEps, ...afterEps], events, { minSamples: 5 });
+  const ev = report.evaluations[0]!;
+  assert.equal(ev.mlDelta.before.medianTokensPerFile, 5_000);
+  assert.equal(ev.mlDelta.after.medianTokensPerFile, 4_500);
+  assert.equal(ev.mlDelta.tokensPerFileDeltaRatio, -0.1);
+  const pbEv = report.playbookEvaluations.find((p) => p.playbookId === "checklist-anchoring")!;
+  assert.equal(pbEv.verdict, "effective");
+  assert.ok(!pbEv.evidenceSummary?.includes("Token +"));
+
+  // Small sample (<10) suppresses moderate +50% netBurn jitter from evidenceSummary, while >=10 surfaces it
+  const afterModerateSmall = Array.from({ length: 6 }, (_, i) =>
+    makeEpisode(`after-mod-s-${i}`, {
+      agent: "pi",
+      startedAt: adoptTs + (i + 1) * 10_000,
+      fileCount: 4,
+      durationMs: 40_000,
+      usedPlanTool: true,
+      netBurnTokens: 30_000, // +50%
+    }),
+  );
+  const smallReport = evaluateHarnessAdoptions([...beforeEps, ...afterModerateSmall], events, {
+    minSamples: 5,
+  });
+  const smallPb = smallReport.playbookEvaluations.find((p) => p.playbookId === "checklist-anchoring")!;
+  assert.ok(!smallPb.evidenceSummary?.includes("Token"));
+
+  const afterModerateLarge = Array.from({ length: 10 }, (_, i) =>
+    makeEpisode(`after-mod-l-${i}`, {
+      agent: "pi",
+      startedAt: adoptTs + (i + 1) * 10_000,
+      fileCount: 4,
+      durationMs: 40_000,
+      usedPlanTool: true,
+      netBurnTokens: 30_000, // +50% with N=10
+    }),
+  );
+  const largeReport = evaluateHarnessAdoptions([...beforeEps, ...afterModerateLarge], events, {
+    minSamples: 5,
+  });
+  const largePb = largeReport.playbookEvaluations.find((p) => p.playbookId === "checklist-anchoring")!;
+  assert.ok(largePb.evidenceSummary?.includes("Token +50%"));
+});
+
+test("18. disjoint-parallel-subagents gates low_compliance behind parallelizable sample count", () => {
+  const adoptTs = T0 + 10 * DAY;
+  const events: HarnessAdoptionEvent[] = [
+    makeAdoption("e-par", "codex", "enabled", adoptTs, "v2:disjoint-parallel-subagents"),
+  ];
+  const beforeEps = Array.from({ length: 5 }, (_, i) =>
+    makeEpisode(`b-${i}`, {
+      agent: "codex",
+      startedAt: T0 + i * DAY,
+      fileCount: 4,
+      durationMs: 40_000,
+    }),
+  );
+
+  // 6 M/L episodes after adoption, but only 2 are parallelizable (0 usedSubagent -> complianceRate=0)
+  // Must stay pending_samples with afterSampleCount=2 (2/5), NOT low_compliance!
+  const afterTooFewParallel = Array.from({ length: 6 }, (_, i) =>
+    makeEpisode(`a-few-${i}`, {
+      agent: "codex",
+      startedAt: adoptTs + (i + 1) * DAY,
+      fileCount: 4,
+      durationMs: 40_000,
+      isParallelizable: i < 2,
+      usedSubagent: false,
+    }),
+  );
+  const resPending = evaluateHarnessAdoptions(
+    [...beforeEps, ...afterTooFewParallel],
+    events,
+    { minSamples: 5 },
+  );
+  const pbPending = resPending.playbookEvaluations.find(
+    (p) => p.playbookId === "disjoint-parallel-subagents",
+  )!;
+  assert.equal(pbPending.status, "insufficient_samples");
+  assert.equal(pbPending.verdict, "pending_samples");
+  assert.equal(pbPending.afterSampleCount, 2);
+  assert.equal(pbPending.netBenefitScore, null);
+  assert.match(pbPending.recommendation, /可并行任务样本仅 2\/5/);
+  assert.deepEqual(pbPending.warnings, []);
+
+  // Once >= 5 parallelizable tasks accumulate with 0 compliance -> evaluates to low_compliance
+  const afterEnoughParallel = Array.from({ length: 5 }, (_, i) =>
+    makeEpisode(`a-enough-${i}`, {
+      agent: "codex",
+      startedAt: adoptTs + (i + 1) * DAY,
+      fileCount: 4,
+      durationMs: 40_000,
+      isParallelizable: true,
+      usedSubagent: false,
+    }),
+  );
+  const resLow = evaluateHarnessAdoptions(
+    [...beforeEps, ...afterEnoughParallel],
+    events,
+    { minSamples: 5 },
+  );
+  const pbLow = resLow.playbookEvaluations.find(
+    (p) => p.playbookId === "disjoint-parallel-subagents",
+  )!;
+  assert.equal(pbLow.status, "evaluated");
+  assert.equal(pbLow.verdict, "low_compliance");
+  assert.equal(pbLow.afterSampleCount, 5);
+  assert.ok(pbLow.warnings.length > 0);
+});
+
+test("19. promoted_to_top resets observation window without polluting baseline with pre-promotion episodes", () => {
+  const tEnable = T0 + 10 * DAY;
+  const tPromote = T0 + 25 * DAY;
+
+  const events: HarnessAdoptionEvent[] = [
+    makeAdoption("e1", "pi", "enabled", tEnable, "v2:checklist-anchoring"),
+    {
+      adoptionId: "e2",
+      agent: "pi",
+      packVersion: "v2:checklist-anchoring",
+      action: "enabled",
+      adoptedAt: tPromote,
+      note: "promoted_to_top",
+    },
+  ];
+
+  const episodes: HarnessEpisode[] = [
+    // Pure baseline before tEnable (N=5, rework=1)
+    ...Array.from({ length: 5 }, (_, i) =>
+      makeEpisode(`pre-${i}`, {
+        agent: "pi",
+        startedAt: T0 + i * DAY,
+        fileCount: 4,
+        durationMs: 60_000,
+        reworkCount: 1,
+        usedPlanTool: false,
+      }),
+    ),
+    // Pre-promotion active period [tEnable, tPromote): N=5 ignored checklist & 0 rework
+    // Must neither count into afterEps nor leak into beforeEps!
+    ...Array.from({ length: 5 }, (_, i) =>
+      makeEpisode(`mid-${i}`, {
+        agent: "pi",
+        startedAt: tEnable + (i + 1) * DAY,
+        fileCount: 4,
+        durationMs: 60_000,
+        reworkCount: 0,
+        usedPlanTool: false,
+      }),
+    ),
+    // Post-promotion observation period (>= tPromote): only 2 samples so far, compliant
+    ...Array.from({ length: 2 }, (_, i) =>
+      makeEpisode(`post-${i}`, {
+        agent: "pi",
+        startedAt: tPromote + (i + 1) * DAY,
+        fileCount: 4,
+        durationMs: 40_000,
+        reworkCount: 0,
+        usedPlanTool: true,
+      }),
+    ),
+  ];
+
+  const report = evaluateHarnessAdoptions(episodes, events, { minSamples: 5 });
+  const pb = report.playbookEvaluations.find(
+    (p) => p.agent === "pi" && p.playbookId === "checklist-anchoring",
+  )!;
+  assert.equal(pb.isActive, true);
+  assert.equal(pb.adoptedAt, tPromote);
+  assert.equal(pb.beforeSampleCount, 5);
+  assert.equal(pb.afterSampleCount, 2);
+  assert.equal(pb.status, "insufficient_samples");
+  assert.equal(pb.verdict, "pending_samples");
+  assert.equal(pb.complianceRate, 1);
+
+  // Add 3 more post-promotion samples (total 5) -> evaluates against pure pre-tEnable baseline (5/5 rework -> 0/5 rework)
+  const extraPost = Array.from({ length: 3 }, (_, i) =>
+    makeEpisode(`post-extra-${i}`, {
+      agent: "pi",
+      startedAt: tPromote + (i + 3) * DAY,
+      fileCount: 4,
+      durationMs: 40_000,
+      reworkCount: 0,
+      usedPlanTool: true,
+    }),
+  );
+  const fullReport = evaluateHarnessAdoptions([...episodes, ...extraPost], events, {
+    minSamples: 5,
+  });
+  const fullPb = fullReport.playbookEvaluations.find(
+    (p) => p.agent === "pi" && p.playbookId === "checklist-anchoring",
+  )!;
+  assert.equal(fullPb.status, "evaluated");
+  assert.equal(fullPb.verdict, "effective");
+  assert.equal(fullPb.beforeSampleCount, 5);
+  assert.equal(fullPb.afterSampleCount, 5);
+  assert.ok(fullPb.evidenceSummary?.includes("返工 -100%"));
 });

@@ -503,6 +503,7 @@ describe('Phase 4: Visual Policy Rules CRUD & Live Correction Backflow', () => {
         projectName: 'demo-app',
         title: '波次变更回退',
         detail: '已回退 2 个文件',
+        reason: '禁止批量覆盖未测试的核心路由文件',
         sessionId: 's-3',
         timestamp: now - 500,
       },
@@ -516,6 +517,7 @@ describe('Phase 4: Visual Policy Rules CRUD & Live Correction Backflow', () => {
         projectName: 'demo-app',
         title: '波次变更回退',
         detail: '已回退 1 个文件',
+        reason: '禁止批量覆盖未测试的核心路由文件',
         sessionId: 's-4',
         timestamp: now - 100,
       },
@@ -541,7 +543,7 @@ describe('Phase 4: Visual Policy Rules CRUD & Live Correction Backflow', () => {
     const rollbackCandidate = candidates.find((c) => c.exportKind === 'l1_rule');
     expect(rollbackCandidate).toBeDefined();
     expect(rollbackCandidate!.source).toBe('live_correction');
-    expect(rollbackCandidate!.draftContent).toContain('已触发 2 次');
+    expect(rollbackCandidate!.hitCount).toBe(2);
 
     // Promote command candidate to vigil private policy
     const promoteRes = workbench.applyDecision({
@@ -672,12 +674,13 @@ describe('Phase 4: Visual Policy Rules CRUD & Live Correction Backflow', () => {
     // Record live correction via IPC + InteractionBroker deny backflow
     client.send({
       type: 'record_live_correction',
-      kind: 'copy_steering',
+      kind: 'approval_deny_rule',
       agent: 'claude-code',
       cwd: projectDir,
       projectName: 'workspace-proj',
-      title: '先跑 typecheck 再交付',
-      reason: '必须先类型检查',
+      title: '禁止强推主分支',
+      command: 'git push --force origin main',
+      reason: '必须先确认再强推远程主分支',
       sessionId: 'sess-ipc-1',
     });
     const corrAck = await waitFor(
@@ -692,12 +695,13 @@ describe('Phase 4: Visual Policy Rules CRUD & Live Correction Backflow', () => {
 
     client.send({
       type: 'record_live_correction',
-      kind: 'copy_steering',
+      kind: 'approval_deny_rule',
       agent: 'claude-code',
       cwd: projectDir,
       projectName: 'workspace-proj',
-      title: '先跑 typecheck 再交付',
-      reason: '必须先类型检查',
+      title: '禁止强推主分支',
+      command: 'git push --force origin main',
+      reason: '必须先确认再强推远程主分支',
       sessionId: 'sess-ipc-2',
     });
 

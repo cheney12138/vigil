@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 // ============================================================================
@@ -49,11 +50,181 @@ private enum LlmSaveOrigin {
     case providerList
 }
 
+enum LlmUsageAuditWindow: String, CaseIterable, Identifiable {
+    case today
+    case last7Days
+    case allTime
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .today: return "今日"
+        case .last7Days: return "近 7 天"
+        case .allTime: return "累计"
+        }
+    }
+}
+
+enum LlmUsageAuditHelper {
+    static let knownReasonLabels: [String: String] = [
+        "project_retrospective": "项目深度复盘",
+        "alert_review": "异常告警诊断",
+        "episode_closed": "片段复盘诊断",
+        "manual_request": "灵动岛手动解读",
+        "distill_semantic_judge": "经验语义精判",
+        "asset_review": "经验 AI 复核",
+        "asset_refine": "经验追问改写",
+        "connectivity_test": "模型连通测试",
+    ]
+
+    static func windowStats(
+        in snapshot: LlmUsageAuditSnapshot?,
+        window: LlmUsageAuditWindow
+    ) -> LlmUsageWindowStats {
+        guard let snapshot else { return .empty }
+        switch window {
+        case .today:
+            return snapshot.today
+        case .last7Days:
+            return snapshot.last7Days
+        case .allTime:
+            return snapshot.allTime
+        }
+    }
+
+    static func reasonLabel(for reason: String) -> String {
+        let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        return knownReasonLabels[trimmed] ?? "其他 AI 调用"
+    }
+
+    static func outcomeLabel(for outcome: String) -> (text: String, isWarning: Bool, isSaved: Bool) {
+        let trimmed = outcome.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch trimmed {
+        case "remote_call":
+            return ("成功", false, false)
+        case "local_hit":
+            return ("本地免消耗", false, true)
+        case "degraded":
+            return ("失败降级", true, false)
+        default:
+            return (trimmed.isEmpty ? "未知" : trimmed, false, false)
+        }
+    }
+
+    static func formatTokenCount(_ count: Int) -> String {
+        if count <= 0 {
+            return "0"
+        }
+        if count < 1_000 {
+            return "\(count)"
+        }
+        if count < 1_000_000 {
+            return String(format: "%.1fk", Double(count) / 1_000.0)
+        }
+        return String(format: "%.2fM", Double(count) / 1_000_000.0)
+    }
+
+    static func formatLatency(_ ms: Int) -> String {
+        if ms <= 0 {
+            return "0ms"
+        }
+        if ms < 1_000 {
+            return "\(ms)ms"
+        }
+        return String(format: "%.1fs", Double(ms) / 1_000.0)
+    }
+
+    static func shortModelName(_ model: String) -> String {
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tail = trimmed.split(separator: "/").last.map(String.init) ?? trimmed
+        return tail.isEmpty ? "未知模型" : tail
+    }
+
+    static func formatRecordTimestamp(_ ts: Double) -> String {
+        guard ts > 0 else { return "—" }
+        let seconds = ts > 10_000_000_000 ? ts / 1000.0 : ts
+        let date = Date(timeIntervalSince1970: seconds)
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "MM-dd HH:mm"
+        return formatter.string(from: date)
+    }
+
+    static func remoteCallSummary(for stats: LlmUsageWindowStats) -> (
+        totalRemoteCalls: Int,
+        valueText: String,
+        subtitleText: String,
+        hasDegraded: Bool
+    ) {
+        let totalRemoteCalls = stats.remoteCalls + stats.degradedCalls
+        let hasDegraded = stats.degradedCalls > 0
+        let valueText = "\(totalRemoteCalls) 次"
+        let subtitleText = hasDegraded
+            ? "成功 \(stats.remoteCalls) · 异常 \(stats.degradedCalls)"
+            : "全部成功"
+        return (totalRemoteCalls, valueText, subtitleText, hasDegraded)
+    }
+
+    static func todayAutoDiagnoseUsedCount(in audit: LlmUsageAuditSnapshot?) -> Int {
+        guard let categories = audit?.today.byCategory else { return 0 }
+        return categories.reduce(0) { partial, item in
+            guard item.reason == "alert_review" || item.reason == "episode_closed" else {
+                return partial
+            }
+            return partial + max(0, item.remoteCalls) + max(0, item.degradedCalls)
+        }
+    }
+
+    static func dailyAutoDiagnoseStatusText(usedToday: Int, limit: Int) -> String {
+        let clampedLimit = min(500, max(0, limit))
+        let clampedUsed = max(0, usedToday)
+        if clampedLimit <= 0 {
+            return "今日已用 \(clampedUsed) 次 · 自动旁路诊断已暂停（不影响手动点击与项目深度复盘）"
+        }
+        return "今日已用 \(clampedUsed) / \(clampedLimit) 次（不影响手动点击与项目深度复盘）"
+    }
+
+    static func filteredRecords(
+        _ records: [LlmUsageAuditRecord],
+        window: LlmUsageAuditWindow,
+        categoryReason: String?,
+        now: Date = Date()
+    ) -> [LlmUsageAuditRecord] {
+        let todayStartSeconds = Calendar.current.startOfDay(for: now).timeIntervalSince1970
+        let last7DaysStartSeconds = now.timeIntervalSince1970 - 7 * 24 * 60 * 60
+        let rawCategory = categoryReason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeCategory = (rawCategory?.isEmpty == false) ? rawCategory : nil
+
+        return records.filter { record in
+            let seconds = record.ts > 10_000_000_000 ? record.ts / 1000.0 : record.ts
+            switch window {
+            case .today:
+                guard record.ts > 0, seconds >= todayStartSeconds else { return false }
+            case .last7Days:
+                guard record.ts > 0, seconds >= last7DaysStartSeconds else { return false }
+            case .allTime:
+                break
+            }
+
+            if let activeCategory {
+                let recordReason = record.reason.trimmingCharacters(in: .whitespacesAndNewlines)
+                if activeCategory == "other" {
+                    return recordReason == "other" || knownReasonLabels[recordReason] == nil
+                }
+                return recordReason == activeCategory
+            }
+            return true
+        }
+    }
+}
+
 struct LlmSettingsView: View {
     let store: PulseStore
     var showPageHeader: Bool = true
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.vigilSettingsNavigation) private var settingsNavigation
 
     // 场景模型分配草稿态
     @State private var draftDiagnosisProfileId: String = ""
@@ -74,6 +245,18 @@ struct LlmSettingsView: View {
     @State private var revealApiKeyInEditor: Bool = false
     @State private var closeEditorOnNextSaveSuccess: Bool = false
     @State private var lastSaveOrigin: LlmSaveOrigin = .assignment
+
+    // Vigil AI 用量审计态
+    @State private var selectedAuditWindow: LlmUsageAuditWindow = .allTime
+    @State private var selectedAuditCategoryReason: String? = nil
+    @State private var showAllAuditRecords: Bool = false
+    @State private var isAuditSectionHighlighted: Bool = false
+
+    private var auditExpandAnimation: Animation {
+        reduceMotion
+            ? .easeOut(duration: 0.12)
+            : .spring(response: 0.24, dampingFraction: 0.84)
+    }
 
     private var snapshot: LlmConfigSnapshot? {
         store.llmConfig
@@ -101,12 +284,35 @@ struct LlmSettingsView: View {
             if showPageHeader {
                 SettingsPageHeader(
                     title: "外部模型配置",
-                    subtitle: "自动发现本机已登录模型渠道，为「灵动岛异常解读」与「经验复核」独立指定模型，或接入外部与本地模型。灵动岛异常解读仅在点击灵动岛任务卡左侧 AI 图标时触发，不点不调用不花钱。"
+                    subtitle: "自动发现本机已登录模型渠道，为「项目深度复盘、单条经验解读与实时异常诊断」指定模型，或接入外部与本地模型。复盘与解读仅在手动点击时调用，不点不调用不花钱。"
                 )
             }
 
             externalModelAndRoleSection
                 .settingsTourAnchor(.llmAssignment)
+
+            aiUsageAuditSection
+                .id(SettingsNavigationModel.aiUsageAuditAnchorId)
+                .overlay(
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.card, style: .continuous)
+                        .stroke(
+                            isAuditSectionHighlighted ? PulsePalette.sky.opacity(0.60) : Color.clear,
+                            lineWidth: 1.5
+                        )
+                        .padding(.top, 26)
+                )
+                .task(id: settingsNavigation?.highlightedAiUsageAuditNonce ?? 0) {
+                    let nonce = settingsNavigation?.highlightedAiUsageAuditNonce ?? 0
+                    guard nonce > 0 else { return }
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                        isAuditSectionHighlighted = true
+                    }
+                    try? await Task.sleep(nanoseconds: 2_400_000_000)
+                    guard !Task.isCancelled, (settingsNavigation?.highlightedAiUsageAuditNonce ?? 0) == nonce else { return }
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.28)) {
+                        isAuditSectionHighlighted = false
+                    }
+                }
 
             providerManagementSection
         }
@@ -115,6 +321,7 @@ struct LlmSettingsView: View {
             syncDraftsFromSnapshot(force: true)
             if store.isConnected {
                 store.refreshLlmConfig()
+                store.refreshLlmUsageAudit()
             }
         }
         .onChange(of: store.llmConfig) { _, newValue in
@@ -152,7 +359,7 @@ struct LlmSettingsView: View {
             profile: assetProfile
         )
 
-        let masterTitle = "启用外部模型（灵动岛异常解读与 AI 复核）"
+        let masterTitle = "启用外部模型（复盘、经验解读与实时异常诊断）"
         let masterDescription = "开启后按下方场景分配调用外部或本地模型；关闭时仅运行本地 0-Token 规则引擎。"
 
         return VigilSettingsSection("外部模型与场景分配", isFirst: true) {
@@ -170,18 +377,31 @@ struct LlmSettingsView: View {
                     store.saveLlmConfig(["enabled": nextValue])
                 }
             } footer: {
-                if !isEnabled {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(PulsePalette.amber)
-                            .frame(width: 5.5, height: 5.5)
-                        Text("已暂停 · 当前仅运行本地 0-Token 规则引擎")
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "info.circle")
+                            .font(VigilSettingsTypography.captionMedium)
+                            .foregroundStyle(PulsePalette.sky.opacity(0.88))
+                            .padding(.top, 1)
+                        Text("此模型配置统一用于项目深度复盘、单条经验解读与实时异常诊断（复盘与解读仅在手动点击时调用）")
                             .font(VigilSettingsTypography.caption)
                             .foregroundStyle(VigilSettingsTheme.rowDescription)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    .padding(.top, 2)
+
+                    if !isEnabled {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(PulsePalette.amber)
+                                .frame(width: 5.5, height: 5.5)
+                            Text("已暂停 · 当前仅运行本地 0-Token 规则引擎")
+                                .font(VigilSettingsTypography.caption)
+                                .foregroundStyle(VigilSettingsTheme.rowDescription)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
                 }
+                .padding(.top, 2)
             }
 
             if snapshot == nil {
@@ -213,16 +433,20 @@ struct LlmSettingsView: View {
 
             VigilSettingsDivider()
 
-            // Row 3：经验沉淀 · AI 复核与改写
+            dailyAutoDiagnoseQuotaBlock
+
+            VigilSettingsDivider()
+
+            // Row 3：项目深度复盘与单条经验解读
             VigilSettingsRow(
-                title: "经验沉淀 · AI 复核与改写",
+                title: "项目深度复盘与单条经验解读",
                 description: shareAssetReviewWithDiagnosis
-                    ? "与灵动岛异常解读共用：当前沿用 \(sharedDiagnosisSummary(diagnosisProfile: diagnosisProfile))"
-                    : "独立指定用于单卡 AI 复核与改写的推理模型"
+                    ? "与实时异常诊断共用：当前沿用 \(sharedDiagnosisSummary(diagnosisProfile: diagnosisProfile))"
+                    : "独立指定用于项目深度复盘、单条经验解读与改写的推理模型"
             ) {
                 VigilAnimatedToggle(
                     isOn: shareAssetReviewWithDiagnosis,
-                    accessibilityTitle: "与灵动岛异常解读共用同一模型",
+                    accessibilityTitle: "与实时异常诊断共用同一模型",
                     isDisabled: !store.isConnected || store.isLlmConfigSaving
                 ) { nextValue in
                     shareAssetReviewWithDiagnosis = nextValue
@@ -240,8 +464,8 @@ struct LlmSettingsView: View {
             if !shareAssetReviewWithDiagnosis {
                 VigilSettingsDivider()
                 roleAssignmentBlock(
-                    title: "独立指定 AI 复核模型",
-                    description: "仅影响经验沉淀卡片的「AI 复核」与「追问改写」，可独立切换为强推理模型。",
+                    title: "独立指定复盘与解读模型",
+                    description: "用于项目深度复盘、单条经验解读与追问改写（仅在手动点击时调用），可独立切换为强推理模型。",
                     testTargetKey: "asset_review",
                     profileId: $draftAssetReviewProfileId,
                     modelId: $draftAssetReviewModel,
@@ -256,12 +480,98 @@ struct LlmSettingsView: View {
                 VigilSettingsDivider()
                 unsavedAssignmentBar
             }
+        }
+    }
 
-            if let usage = store.llmUsage, usage.remoteCalls > 0 {
-                VigilSettingsDivider()
-                usageSummaryFooter(usage)
+    private static let dailyAutoDiagnoseLimitOptions: [(value: Int, label: String)] = [
+        (0, "暂停 (0)"),
+        (20, "20 次"),
+        (40, "40 次（推荐）"),
+        (100, "100 次"),
+        (200, "200 次"),
+    ]
+
+    private var dailyAutoDiagnoseQuotaBlock: some View {
+        let currentLimit = snapshot?.resolvedDailyAutoDiagnoseLimit ?? 40
+        let usedToday = LlmUsageAuditHelper.todayAutoDiagnoseUsedCount(in: store.llmUsageAudit)
+        let statusText = LlmUsageAuditHelper.dailyAutoDiagnoseStatusText(
+            usedToday: usedToday,
+            limit: currentLimit
+        )
+        let isExhausted = currentLimit > 0 && usedToday >= currentLimit
+        let isControlsDisabled = !store.isConnected || store.isLlmConfigSaving
+
+        return VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("实时异常自动诊断每日上限")
+                    .font(VigilSettingsTypography.rowTitleStrong)
+                    .foregroundStyle(VigilSettingsTheme.rowTitle)
+                Text("仅约束异常告警与片段结束时的后台自动旁路调用；达上限后当天自动静默省流，次日自动恢复。")
+                    .font(VigilSettingsTypography.body)
+                    .foregroundStyle(VigilSettingsTheme.rowDescription)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack(spacing: 6) {
+                ForEach(Self.dailyAutoDiagnoseLimitOptions, id: \.value) { option in
+                    let isSelected = currentLimit == option.value
+                    Button {
+                        lastSaveOrigin = .assignment
+                        store.saveLlmConfig(["dailyAutoDiagnoseLimit": option.value])
+                    } label: {
+                        Text(option.label)
+                            .font(isSelected ? VigilSettingsTypography.captionStrong : VigilSettingsTypography.captionMedium)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .foregroundStyle(
+                                isSelected
+                                    ? VigilSettingsTheme.cardTitle
+                                    : VigilSettingsTheme.rowDescription
+                            )
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(isSelected ? PulsePalette.sky.opacity(0.22) : Color.white.opacity(0.05))
+                                    .overlay(
+                                        Capsule(style: .continuous)
+                                            .stroke(
+                                                isSelected ? PulsePalette.sky.opacity(0.55) : Color.white.opacity(0.08),
+                                                lineWidth: 1
+                                            )
+                                    )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .focusEffectDisabled()
+                    .disabled(isControlsDisabled)
+                    .opacity(isControlsDisabled ? 0.56 : 1.0)
+                }
+            }
+
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(
+                        currentLimit <= 0
+                            ? PulsePalette.amber
+                            : (isExhausted ? PulsePalette.amber : PulsePalette.emerald)
+                    )
+                    .frame(width: 5.5, height: 5.5)
+                Text(statusText)
+                    .font(VigilSettingsTypography.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(
+                        (currentLimit <= 0 || isExhausted)
+                            ? PulsePalette.warn
+                            : VigilSettingsTheme.rowDescription
+                    )
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 13)
     }
 
     @ViewBuilder
@@ -604,25 +914,542 @@ struct LlmSettingsView: View {
         .background((ok ? PulsePalette.emerald : PulsePalette.coral).opacity(0.08))
     }
 
-    private func usageSummaryFooter(_ usage: LlmUsageSummary) -> some View {
-        let hitRateText = usage.promptCacheHitRate.map { "\($0)%" } ?? "—"
-        let totalTokenText = formatCompactCount(usage.totalTokens)
-        let localHitSuffix = usage.localCacheHits > 0 ? " · 本地命中 \(usage.localCacheHits) 次" : ""
+    // MARK: - 2. Vigil AI 用量审计
 
-        return HStack(spacing: 8) {
-            Text("累计调用 \(usage.remoteCalls) 次 · 缓存命中率 \(hitRateText) · 总 Token \(totalTokenText)\(localHitSuffix)")
-                .font(VigilSettingsTypography.code)
-                .monospacedDigit()
-                .foregroundStyle(VigilSettingsTheme.rowDescription)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+    private var aiUsageAuditSection: some View {
+        let audit = store.llmUsageAudit
+        let stats = LlmUsageAuditHelper.windowStats(in: audit, window: selectedAuditWindow)
+        let filteredRecords = LlmUsageAuditHelper.filteredRecords(
+            audit?.recentRecords ?? [],
+            window: selectedAuditWindow,
+            categoryReason: selectedAuditCategoryReason
+        )
+        let hasAnyUsageInWindow = stats.totalTokens > 0 || stats.totalEvents > 0
+
+        return VigilSettingsSection("Vigil AI 用量审计") {
+            auditHeaderBar(ledgerPath: audit?.ledgerPath)
+
+            VigilSettingsDivider()
+
+            if audit == nil && store.isLoadingLlmUsageAudit {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("正在读取本地 AI 用量审计账本…")
+                        .font(VigilSettingsTypography.body)
+                        .foregroundStyle(VigilSettingsTheme.rowDescription)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 14)
+            } else {
+                auditOverviewGrid(stats)
+
+                VigilSettingsDivider()
+
+                if !hasAnyUsageInWindow {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.shield")
+                            .font(VigilSettingsTypography.controlStrong)
+                            .foregroundStyle(PulsePalette.emerald)
+                        Text("当前时间段内 Vigil 未发起任何 AI 调用（0 Token 消耗）")
+                            .font(VigilSettingsTypography.body)
+                            .monospacedDigit()
+                            .foregroundStyle(VigilSettingsTheme.rowDescription)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 14)
+                } else {
+                    auditCategoryBreakdownBlock(stats)
+                }
+
+                if !(audit?.recentRecords.isEmpty ?? true) || selectedAuditCategoryReason != nil {
+                    VigilSettingsDivider()
+                    auditRecordsBlock(filteredRecords)
+                }
+            }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
     }
 
-    // MARK: - 2. 模型渠道 & 内嵌添加/编辑表单
+    private func auditHeaderBar(ledgerPath: String?) -> some View {
+        let trimmedLedger = ledgerPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        return HStack(alignment: .center, spacing: 8) {
+            HStack(spacing: 4) {
+                ForEach(LlmUsageAuditWindow.allCases) { window in
+                    let isSelected = selectedAuditWindow == window
+                    Button {
+                        withAnimation(auditExpandAnimation) {
+                            selectedAuditWindow = window
+                            selectedAuditCategoryReason = nil
+                            showAllAuditRecords = false
+                        }
+                    } label: {
+                        Text(window.title)
+                            .font(isSelected ? VigilSettingsTypography.captionStrong : VigilSettingsTypography.captionMedium)
+                            .monospacedDigit()
+                            .foregroundStyle(isSelected ? VigilSettingsTheme.cardTitle : VigilSettingsTheme.rowDescription)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(isSelected ? Color.white.opacity(0.12) : Color.white.opacity(0.04))
+                                    .overlay(
+                                        Capsule(style: .continuous)
+                                            .stroke(isSelected ? Color.white.opacity(0.16) : Color.clear, lineWidth: 1)
+                                    )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .focusEffectDisabled()
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 6) {
+                if !trimmedLedger.isEmpty {
+                    Button {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: trimmedLedger)])
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "doc.text.magnifyingglass")
+                                .font(VigilSettingsTypography.captionStrong)
+                            Text("原始账本")
+                                .font(VigilSettingsTypography.captionStrong)
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                .fill(Color.white.opacity(0.06))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                        .stroke(Color.white.opacity(0.10), lineWidth: 1)
+                                )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .focusEffectDisabled()
+                    .help("在访达中定位本地 AI 调用原始记录文件")
+                }
+
+                Button {
+                    store.refreshLlmUsageAudit()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(VigilSettingsTypography.captionStrong)
+                        Text(store.isLoadingLlmUsageAudit ? "刷新中" : "刷新")
+                            .font(VigilSettingsTypography.captionStrong)
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(VigilSettingsTheme.rowTitle)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                            .fill(Color.white.opacity(0.07))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                    .stroke(Color.white.opacity(0.10), lineWidth: 1)
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .focusEffectDisabled()
+                .disabled(!store.isConnected || store.isLoadingLlmUsageAudit)
+                .opacity((!store.isConnected || store.isLoadingLlmUsageAudit) ? 0.55 : 1.0)
+            }
+            .layoutPriority(1)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 11)
+    }
+
+    private func auditOverviewGrid(_ stats: LlmUsageWindowStats) -> some View {
+        let totalValue = LlmUsageAuditHelper.formatTokenCount(stats.totalTokens)
+        let ioSubtitle = "入 \(LlmUsageAuditHelper.formatTokenCount(stats.promptTokens)) · 出 \(LlmUsageAuditHelper.formatTokenCount(stats.completionTokens))"
+
+        let callSummary = LlmUsageAuditHelper.remoteCallSummary(for: stats)
+
+        let cacheValue = stats.promptCacheHitRate.map { "\($0)%" } ?? "—"
+        let cacheActive = (stats.promptCacheHitRate ?? 0) > 0 || stats.localCacheHits > 0
+        let cacheSubtitle = stats.localCacheHits > 0
+            ? "本地免消耗 \(stats.localCacheHits) 次"
+            : "前缀缓存命中"
+
+        let latencyValue = stats.remoteCalls > 0
+            ? LlmUsageAuditHelper.formatLatency(stats.avgLatencyMs)
+            : "—"
+
+        return HStack(alignment: .top, spacing: 0) {
+            auditMetricColumn(
+                title: "总消耗 Token",
+                value: totalValue,
+                valueTint: stats.totalTokens > 0 ? VigilSettingsTheme.rowTitle : VigilSettingsTheme.metaText,
+                subtitle: ioSubtitle,
+                subtitleTint: VigilSettingsTheme.metaText
+            )
+
+            auditVerticalDivider
+
+            auditMetricColumn(
+                title: "模型调用",
+                value: callSummary.valueText,
+                valueTint: callSummary.hasDegraded ? PulsePalette.amber : (callSummary.totalRemoteCalls > 0 ? VigilSettingsTheme.rowTitle : VigilSettingsTheme.metaText),
+                subtitle: callSummary.subtitleText,
+                subtitleTint: callSummary.hasDegraded ? PulsePalette.coral : VigilSettingsTheme.metaText
+            )
+
+            auditVerticalDivider
+
+            auditMetricColumn(
+                title: "缓存省流",
+                value: cacheValue,
+                valueTint: cacheActive ? PulsePalette.emerald : VigilSettingsTheme.metaText,
+                subtitle: cacheSubtitle,
+                subtitleTint: stats.localCacheHits > 0 ? PulsePalette.emerald : VigilSettingsTheme.metaText
+            )
+
+            auditVerticalDivider
+
+            auditMetricColumn(
+                title: "平均耗时",
+                value: latencyValue,
+                valueTint: stats.remoteCalls > 0 ? VigilSettingsTheme.rowTitle : VigilSettingsTheme.metaText,
+                subtitle: "单次远程响应",
+                subtitleTint: VigilSettingsTheme.metaText
+            )
+        }
+        .padding(.vertical, 12)
+    }
+
+    private var auditVerticalDivider: some View {
+        Rectangle()
+            .fill(VigilSettingsTheme.rowDivider)
+            .frame(width: 1)
+            .padding(.vertical, 3)
+    }
+
+    private func auditMetricColumn(
+        title: String,
+        value: String,
+        valueTint: Color,
+        subtitle: String,
+        subtitleTint: Color
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(VigilSettingsTypography.captionMedium)
+                .foregroundStyle(VigilSettingsTheme.rowDescription)
+                .lineLimit(1)
+
+            Text(value)
+                .font(VigilSettingsTypography.kpiCompact)
+                .monospacedDigit()
+                .foregroundStyle(valueTint)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+
+            Text(subtitle)
+                .font(VigilSettingsTypography.caption)
+                .monospacedDigit()
+                .foregroundStyle(subtitleTint)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12)
+    }
+
+    private func auditCategoryBreakdownBlock(_ stats: LlmUsageWindowStats) -> some View {
+        let maxTokens = max(1, stats.totalTokens)
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text("按功能拆解")
+                    .font(VigilSettingsTypography.subsectionTitle)
+                    .foregroundStyle(VigilSettingsTheme.subsectionTitle)
+                Spacer(minLength: 0)
+                Text("点击行可筛选明细")
+                    .font(VigilSettingsTypography.caption)
+                    .foregroundStyle(VigilSettingsTheme.metaText)
+            }
+
+            VStack(spacing: 5) {
+                ForEach(stats.byCategory) { item in
+                    let isSelected = selectedAuditCategoryReason == item.reason
+                    let displayLabel = item.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? LlmUsageAuditHelper.reasonLabel(for: item.reason)
+                        : item.label
+                    let totalCalls = item.remoteCalls + item.localCacheHits + item.degradedCalls
+                    let ratio = item.totalTokens > 0
+                        ? min(1.0, max(0.04, Double(item.totalTokens) / Double(maxTokens)))
+                        : 0.0
+
+                    Button {
+                        withAnimation(auditExpandAnimation) {
+                            if selectedAuditCategoryReason == item.reason {
+                                selectedAuditCategoryReason = nil
+                            } else {
+                                selectedAuditCategoryReason = item.reason
+                            }
+                            showAllAuditRecords = false
+                        }
+                    } label: {
+                        HStack(alignment: .center, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(displayLabel)
+                                    .font(VigilSettingsTypography.control)
+                                    .foregroundStyle(isSelected ? VigilSettingsTheme.cardTitle : VigilSettingsTheme.rowTitle)
+                                    .lineLimit(1)
+
+                                if !item.triggerNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    Text(item.triggerNote)
+                                        .font(VigilSettingsTypography.caption)
+                                        .foregroundStyle(VigilSettingsTheme.metaText)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+
+                            HStack(spacing: 8) {
+                                ZStack(alignment: .leading) {
+                                    Capsule(style: .continuous)
+                                        .fill(Color.white.opacity(0.08))
+                                    if ratio > 0 {
+                                        Capsule(style: .continuous)
+                                            .fill(isSelected ? PulsePalette.sky : PulsePalette.sky.opacity(0.72))
+                                            .frame(width: 44 * ratio)
+                                    }
+                                }
+                                .frame(width: 44, height: 4)
+
+                                HStack(spacing: 4) {
+                                    Text("\(totalCalls) 次")
+                                        .font(VigilSettingsTypography.caption)
+                                        .monospacedDigit()
+                                        .foregroundStyle(VigilSettingsTheme.metaText)
+                                    if item.degradedCalls > 0 {
+                                        Text("失败\(item.degradedCalls)")
+                                            .font(VigilSettingsTypography.caption)
+                                            .monospacedDigit()
+                                            .foregroundStyle(PulsePalette.coral)
+                                    }
+                                }
+
+                                Text(LlmUsageAuditHelper.formatTokenCount(item.totalTokens))
+                                    .font(VigilSettingsTypography.controlStrong)
+                                    .monospacedDigit()
+                                    .foregroundStyle(item.totalTokens > 0 ? VigilSettingsTheme.rowTitle : VigilSettingsTheme.metaText)
+                                    .frame(minWidth: 42, alignment: .trailing)
+                            }
+                            .layoutPriority(1)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(
+                            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                .fill(isSelected ? PulsePalette.sky.opacity(0.11) : VigilSettingsTheme.insetSurface)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                        .stroke(isSelected ? PulsePalette.sky.opacity(0.45) : Color.clear, lineWidth: 1)
+                                )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .focusEffectDisabled()
+                    .help(
+                        "输入 \(LlmUsageAuditHelper.formatTokenCount(item.promptTokens)) · 输出 \(LlmUsageAuditHelper.formatTokenCount(item.completionTokens)) · 缓存命中 \(LlmUsageAuditHelper.formatTokenCount(item.promptCacheHitTokens))"
+                    )
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    private func auditRecordsBlock(_ records: [LlmUsageAuditRecord]) -> some View {
+        let displayed = showAllAuditRecords ? records : Array(records.prefix(6))
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
+                Text("调用审计明细（\(records.count) 条）")
+                    .font(VigilSettingsTypography.subsectionTitle)
+                    .monospacedDigit()
+                    .foregroundStyle(VigilSettingsTheme.subsectionTitle)
+
+                Spacer(minLength: 0)
+
+                if let activeReason = selectedAuditCategoryReason {
+                    Button {
+                        withAnimation(auditExpandAnimation) {
+                            selectedAuditCategoryReason = nil
+                            showAllAuditRecords = false
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("全部场景（已筛选：\(LlmUsageAuditHelper.reasonLabel(for: activeReason))）")
+                                .font(VigilSettingsTypography.captionMedium)
+                                .lineLimit(1)
+                            Image(systemName: "xmark.circle.fill")
+                                .font(VigilSettingsTypography.caption)
+                        }
+                        .foregroundStyle(PulsePalette.sky)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(PulsePalette.sky.opacity(0.12))
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .focusEffectDisabled()
+                }
+            }
+
+            if records.isEmpty {
+                Text("当前筛选条件下暂无调用记录")
+                    .font(VigilSettingsTypography.caption)
+                    .foregroundStyle(VigilSettingsTheme.metaText)
+                    .padding(.vertical, 4)
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(displayed.enumerated()), id: \.offset) { idx, record in
+                        if idx > 0 {
+                            VigilSettingsDivider()
+                        }
+                        auditRecordRow(record)
+                    }
+                }
+                .background(
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                        .fill(VigilSettingsTheme.insetSurface)
+                )
+
+                if records.count > 6 {
+                    Button {
+                        withAnimation(auditExpandAnimation) {
+                            showAllAuditRecords.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(showAllAuditRecords ? "收起明细" : "展开其余 \(records.count - 6) 条")
+                                .font(VigilSettingsTypography.captionMedium)
+                                .monospacedDigit()
+                            Image(systemName: showAllAuditRecords ? "chevron.up" : "chevron.down")
+                                .font(VigilSettingsTypography.caption)
+                        }
+                        .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                .fill(Color.white.opacity(0.04))
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .focusEffectDisabled()
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    private func auditRecordRow(_ record: LlmUsageAuditRecord) -> some View {
+        let outcome = LlmUsageAuditHelper.outcomeLabel(for: record.outcome)
+        let outcomeTint: Color = outcome.isWarning
+            ? PulsePalette.coral
+            : (outcome.isSaved ? PulsePalette.emerald : VigilSettingsTheme.rowDescription)
+        let primaryToken = (record.outcome == "local_hit" && record.totalTokens == 0)
+            ? "免消耗"
+            : LlmUsageAuditHelper.formatTokenCount(record.totalTokens)
+        let trimmedTarget = record.targetId.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(LlmUsageAuditHelper.formatRecordTimestamp(record.ts))
+                        .font(VigilSettingsTypography.code)
+                        .monospacedDigit()
+                        .foregroundStyle(VigilSettingsTheme.metaText)
+
+                    VigilSoftTag(
+                        title: LlmUsageAuditHelper.reasonLabel(for: record.reason),
+                        tint: PulsePalette.sky,
+                        fillOpacity: 0.12
+                    )
+
+                    if !trimmedTarget.isEmpty, trimmedTarget != "unknown" {
+                        Text(trimmedTarget)
+                            .font(VigilSettingsTypography.captionMedium)
+                            .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    Text(LlmUsageAuditHelper.shortModelName(record.model))
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    Text("·")
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(VigilSettingsTheme.regexText)
+
+                    Text(outcome.text)
+                        .font(VigilSettingsTypography.captionMedium)
+                        .foregroundStyle(outcomeTint)
+
+                    if record.latencyMs > 0 {
+                        Text("·")
+                            .font(VigilSettingsTypography.caption)
+                            .foregroundStyle(VigilSettingsTheme.regexText)
+                        Text(LlmUsageAuditHelper.formatLatency(record.latencyMs))
+                            .font(VigilSettingsTypography.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(VigilSettingsTheme.metaText)
+                    }
+                }
+            }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+
+            VStack(alignment: .trailing, spacing: 2) {
+                Text(primaryToken)
+                    .font(VigilSettingsTypography.controlStrong)
+                    .monospacedDigit()
+                    .foregroundStyle(outcome.isSaved ? PulsePalette.emerald : VigilSettingsTheme.rowTitle)
+
+                if record.promptTokens > 0 || record.completionTokens > 0 {
+                    Text("入 \(LlmUsageAuditHelper.formatTokenCount(record.promptTokens)) / 出 \(LlmUsageAuditHelper.formatTokenCount(record.completionTokens))")
+                        .font(VigilSettingsTypography.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(VigilSettingsTheme.metaText)
+                        .lineLimit(1)
+                }
+            }
+            .layoutPriority(1)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+    }
+
+    // MARK: - 3. 模型渠道 & 内嵌添加/编辑表单
 
     private var providerManagementSection: some View {
         VigilSettingsSection("模型渠道") {
@@ -1758,16 +2585,6 @@ struct LlmSettingsView: View {
         case "env": return "环境变量"
         default: return source
         }
-    }
-
-    private func formatCompactCount(_ count: Int) -> String {
-        if count >= 1_000_000 {
-            return String(format: "%.1fM", Double(count) / 1_000_000.0)
-        }
-        if count >= 1_000 {
-            return String(format: "%.1fK", Double(count) / 1_000.0)
-        }
-        return "\(count)"
     }
 
     private static let fallbackPresets: [LlmProviderPresetSpec] = [

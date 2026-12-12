@@ -17,6 +17,7 @@ import {
   type PolicyViolation,
 } from '@agentpulse/policy';
 
+import { resolveCanonicalProjectRootSync } from '../adapters/managed-artifacts/paths.js';
 import { loadMergedPolicySync } from '../adapters/policy/fs-policy-loader.js';
 import { recordPolicyHitBestEffort } from '../adapters/smartflow/policy-hit-recorder.js';
 
@@ -62,12 +63,16 @@ export const FILE_MUTATING_TOOL_NAMES: ReadonlySet<string> = new Set([
   'multi_replace_file_content',
   'patch_file',
   'apply_patch',
+  'apply_edits',
+  'delete_file',
   'notebookedit',
 ]);
 
 const PATH_KEYS: readonly string[] = [
   'file_path',
   'path',
+  'Path',
+  'AbsolutePath',
   'target_file',
   'TargetFile',
   'notebook_path',
@@ -78,11 +83,14 @@ const PATH_KEYS: readonly string[] = [
 
 const CONTENT_KEYS: readonly string[] = [
   'content',
+  'Content',
   'new_string',
   'new_str',
   'newText',
   'replacement',
+  'Replacement',
   'ReplacementContent',
+  'CodeContent',
   'new_source',
   'file_text',
   'code',
@@ -91,7 +99,8 @@ const CONTENT_KEYS: readonly string[] = [
 const PATCH_KEYS: readonly string[] = ['input', 'patch', 'diff'];
 
 export function isFileMutationToolName(toolName: string): boolean {
-  return FILE_MUTATING_TOOL_NAMES.has(toolName.trim().toLowerCase());
+  const norm = toolName.trim().toLowerCase();
+  return FILE_MUTATING_TOOL_NAMES.has(norm) || norm.endsWith('_apply_edits');
 }
 
 function asPlainObject(value: unknown): Record<string, unknown> | undefined {
@@ -154,32 +163,34 @@ function toProjectRelativePolicyPath(rawPath: string, cwd: string | undefined): 
   const cleanCwd = typeof cwd === 'string' ? cwd.trim() : '';
   if (cleanCwd.length > 0) {
     const resolvedCwd = resolve(cleanCwd);
-    const resolvedTarget = resolve(resolvedCwd, slashInput);
-    const rel = relative(resolvedCwd, resolvedTarget).replace(/\\/gu, '/');
+    const canonicalRoot = resolveCanonicalProjectRootSync(resolvedCwd);
+    const resolvedTarget = isAbsolute(slashInput)
+      ? resolve(slashInput)
+      : resolve(resolvedCwd, slashInput);
+    const rel = relative(canonicalRoot, resolvedTarget).replace(/\\/gu, '/');
     if (rel === '' || rel === '.') {
       return '';
     }
     if (rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel)) {
       return normalizePolicyPath(rel);
     }
-    // Handle macOS /var vs /private/var symlink mismatch when paths originate differently.
-    if (isAbsolute(slashInput)) {
-      try {
-        const realCwd = realpathSync(resolvedCwd);
-        const realTarget = resolveExistingAncestorSync(resolvedTarget);
-        const relFromReal = relative(realCwd, realTarget).replace(/\\/gu, '/');
-        if (
-          relFromReal.length > 0 &&
-          relFromReal !== '.' &&
-          relFromReal !== '..' &&
-          !relFromReal.startsWith('../') &&
-          !isAbsolute(relFromReal)
-        ) {
-          return normalizePolicyPath(relFromReal);
-        }
-      } catch {
-        /* ignore */
+    // Handle macOS /var vs /private/var symlink mismatch across relative or absolute inputs.
+    try {
+      const realRoot = resolveExistingAncestorSync(canonicalRoot);
+      const realTarget = resolveExistingAncestorSync(resolvedTarget);
+      const relFromReal = relative(realRoot, realTarget).replace(/\\/gu, '/');
+      if (relFromReal === '' || relFromReal === '.') {
+        return '';
       }
+      if (
+        relFromReal !== '..' &&
+        !relFromReal.startsWith('../') &&
+        !isAbsolute(relFromReal)
+      ) {
+        return normalizePolicyPath(relFromReal);
+      }
+    } catch {
+      /* ignore */
     }
     return normalizePolicyPath(rel);
   }
@@ -344,13 +355,55 @@ export function extractMutatedFilesFromToolInput(
       recordMutation(byPath, topPath, cwd, directContent);
     }
 
+    const inputCwd = pickNonEmptyString(obj, ['cwd', 'Cwd']);
+    const cleanOuterCwd = typeof cwd === 'string' && cwd.trim().length > 0 ? cwd.trim() : undefined;
+
     const edits = obj['edits'];
     if (Array.isArray(edits)) {
       for (const item of edits) {
         const editObj = asPlainObject(item);
         if (editObj === undefined) continue;
-        const itemPath = pickNonEmptyString(editObj, PATH_KEYS) ?? topPath;
+        const rawItemPath = pickNonEmptyString(editObj, PATH_KEYS) ?? topPath;
+        if (typeof editObj['create'] === 'string' || Array.isArray(editObj['hunks'])) {
+          const itemCwd = pickNonEmptyString(editObj, ['cwd', 'Cwd']) ?? inputCwd;
+          const targetPath =
+            rawItemPath !== undefined &&
+            itemCwd !== undefined &&
+            !isAbsolute(rawItemPath.replace(/\\/gu, '/'))
+              ? resolve(itemCwd, rawItemPath)
+              : rawItemPath;
+          const effectiveCwd = cleanOuterCwd ?? itemCwd;
+          recordMutation(
+            byPath,
+            targetPath,
+            effectiveCwd,
+            typeof editObj['create'] === 'string' && editObj['create'].length > 0
+              ? editObj['create']
+              : undefined,
+          );
+          const hunks = editObj['hunks'];
+          if (Array.isArray(hunks)) {
+            for (const hunk of hunks) {
+              const hunkObj = asPlainObject(hunk);
+              if (hunkObj === undefined) continue;
+              const hunkContent = pickRawString(hunkObj, CONTENT_KEYS);
+              recordMutation(byPath, targetPath, effectiveCwd, hunkContent);
+            }
+          }
+          continue;
+        }
         const itemContent = pickRawString(editObj, CONTENT_KEYS);
+        recordMutation(byPath, rawItemPath, cwd, itemContent);
+      }
+    }
+
+    const capitalEdits = obj['Edits'];
+    if (Array.isArray(capitalEdits)) {
+      for (const item of capitalEdits) {
+        const editObj = asPlainObject(item);
+        if (editObj === undefined) continue;
+        const itemPath = pickNonEmptyString(editObj, PATH_KEYS) ?? topPath;
+        const itemContent = pickRawString(editObj, ['Replacement', 'replacement']);
         recordMutation(byPath, itemPath, cwd, itemContent);
       }
     }
@@ -436,13 +489,18 @@ export function evaluateFileMutationPreToolGuard(
       return ALLOW_RESULT;
     }
 
+    const canonicalProjectRoot =
+      typeof input.cwd === 'string' && input.cwd.trim().length > 0
+        ? resolveCanonicalProjectRootSync(input.cwd.trim())
+        : undefined;
+
     const redViolations = violations.filter((v) => v.severity === 'red');
     if (redViolations.length > 0) {
       const primary = redViolations[0]!;
       recordPolicyHitBestEffort(
         {
           agent: input.agent ?? 'unknown',
-          ...(input.cwd ? { projectKey: basename(input.cwd) } : {}),
+          ...(canonicalProjectRoot ? { projectKey: basename(canonicalProjectRoot) } : {}),
           ruleId: primary.ruleId,
           ruleKind: 'code_rule',
           decision: 'deny',
@@ -461,6 +519,20 @@ export function evaluateFileMutationPreToolGuard(
 
     const amberViolations = violations.filter((v) => v.severity === 'amber');
     if (amberViolations.length > 0) {
+      const primary = amberViolations[0]!;
+      recordPolicyHitBestEffort(
+        {
+          agent: input.agent ?? 'unknown',
+          ...(canonicalProjectRoot ? { projectKey: basename(canonicalProjectRoot) } : {}),
+          ruleId: primary.ruleId,
+          ruleKind: 'code_rule',
+          decision: 'warn',
+          toolName: input.toolName,
+          ...(primary.filePath !== undefined ? { target: primary.filePath } : {}),
+          ...(primary.assetId !== undefined ? { assetId: primary.assetId } : {}),
+        },
+        input.dbPath,
+      );
       return {
         decision: 'warn',
         violations,

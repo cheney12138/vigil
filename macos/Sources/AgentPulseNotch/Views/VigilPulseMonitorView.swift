@@ -52,7 +52,7 @@ enum VitalPulseMode: Equatable {
         case .disconnected:
             return "未连接后台服务"
         case .idle(let verified):
-            return verified ? "当前无进行中任务（上轮已实测通过）" : "当前无进行中任务"
+            return verified ? "已实测通过 · 当前平稳待命" : "当前平稳待命"
         case .thinking:
             return "AI 正在深度思考"
         case .executing(let workers, let watch):
@@ -105,7 +105,7 @@ struct WaveInlinePulseMonitorView: View {
         if wave.isRunning {
             return .thinking
         }
-        return .idle(verified: wave.evidenceLevel == .verifiedPass)
+        return .idle(verified: wave.deliveryReceipt?.isVerifiedPass == true || wave.evidenceLevel == .verifiedPass)
     }
 
     static func shouldAnimate(
@@ -136,7 +136,7 @@ struct WaveInlinePulseMonitorView: View {
 
         WaveInlineOscilloscopeCanvas(mode: mode, isAnimated: isAnimated)
             .equatable()
-            .frame(minWidth: 96, maxWidth: 210, minHeight: 18, maxHeight: 18)
+            .frame(minWidth: 56, maxWidth: .infinity, minHeight: 18, maxHeight: 18)
             .help(helpText)
             .accessibilityLabel(helpText)
     }
@@ -176,11 +176,18 @@ private struct WaveInlineOscilloscopeCanvas: View, Equatable {
                 drawInlineStaticTrace(
                     in: &ctx,
                     size: size,
+                    verified: verified,
                     color: verified ? PulsePalette.emerald : Color.white,
-                    alpha: verified ? 0.55 : 0.28
+                    alpha: verified ? 0.82 : 0.26
                 )
             case .disconnected:
-                drawInlineStaticTrace(in: &ctx, size: size, color: PulsePalette.tertiaryText, alpha: 0.5)
+                drawInlineStaticTrace(
+                    in: &ctx,
+                    size: size,
+                    verified: false,
+                    color: PulsePalette.tertiaryText,
+                    alpha: 0.5
+                )
             }
         }
     }
@@ -220,7 +227,7 @@ private struct WaveInlineOscilloscopeCanvas: View, Equatable {
         let midY = size.height * 0.5
         let peakAmp: CGFloat = 6.2
         let samples = max(84, Int(size.width * 1.1))
-        let cycles = max(1.8, Double(size.width) / 72.0)
+        let cycles = max(1.0, Double(size.width) / 72.0)
 
         var primaryPath = Path()
         var secondaryPath = Path()
@@ -266,7 +273,7 @@ private struct WaveInlineOscilloscopeCanvas: View, Equatable {
         let midY = size.height * 0.56
         let peakAmp: CGFloat = 7.3
         let samples = max(96, Int(size.width * 1.3))
-        let cycles = max(2.0, Double(size.width) / 62.0)
+        let cycles = max(1.0, Double(size.width) / 62.0)
 
         var primaryPath = Path()
         var secondaryPath = Path()
@@ -309,7 +316,7 @@ private struct WaveInlineOscilloscopeCanvas: View, Equatable {
         let midY = size.height * 0.5
         let peakAmp: CGFloat = 6.5
         let samples = max(84, Int(size.width * 1.1))
-        let spatialSpan = max(1.8, Double(size.width) / 56.0)
+        let spatialSpan = max(1.0, Double(size.width) / 56.0)
         let scrollSpeed = 0.50
         let morphSpeed = 0.42
         let m = time * morphSpeed
@@ -369,7 +376,7 @@ private struct WaveInlineOscilloscopeCanvas: View, Equatable {
         let midY = size.height * 0.58
         let peakAmp: CGFloat = 7.2
         let samples = max(100, Int(size.width * 1.35))
-        let cycles = max(2.2, Double(size.width) / 54.0)
+        let cycles = max(1.0, Double(size.width) / 54.0)
         let scrollSpeed = workers > 1 ? 1.12 : 0.86
 
         let primaryColor = watch ? PulsePalette.warn : PulsePalette.emerald
@@ -416,9 +423,14 @@ private struct WaveInlineOscilloscopeCanvas: View, Equatable {
     private func drawInlineStaticTrace(
         in ctx: inout GraphicsContext,
         size: CGSize,
+        verified: Bool = false,
         color: Color,
         alpha: Double
     ) {
+        if verified {
+            drawVerifiedRestingEcgTrace(in: &ctx, size: size)
+            return
+        }
         let midY = size.height * 0.5
         var path = Path()
         path.move(to: CGPoint(x: 0, y: midY))
@@ -426,7 +438,62 @@ private struct WaveInlineOscilloscopeCanvas: View, Equatable {
         ctx.stroke(
             path,
             with: edgeFadedShading(color: color, alpha: alpha, size: size),
-            style: StrokeStyle(lineWidth: 1.1, lineCap: .round)
+            style: StrokeStyle(lineWidth: 1.05, lineCap: .round)
+        )
+    }
+
+    /// 0% CPU 静默定格的翠绿平稳心电波形：按固定像素跨度绘制中央 QRS 脉冲，宽屏下拉伸不胖化。
+    private func drawVerifiedRestingEcgTrace(
+        in ctx: inout GraphicsContext,
+        size: CGSize
+    ) {
+        let midX = size.width * 0.5
+        let midY = size.height * 0.56
+        let peakAmp: CGFloat = 4.8
+        let pulseHalfWidthPx = min(CGFloat(28), max(CGFloat(14), size.width * 0.22))
+        let phaseSpanPx = min(CGFloat(64), max(CGFloat(32), size.width * 0.55))
+        let samples = max(120, Int(size.width * 1.5))
+
+        var primaryPath = Path()
+        var secondaryPath = Path()
+
+        for i in 0...samples {
+            let u = Double(i) / Double(samples)
+            let x = CGFloat(u) * size.width
+            let dx = Double(x - midX)
+
+            let envelope = exp(-pow(dx / Double(pulseHalfWidthPx), 2))
+            let phase1 = 0.39 + dx / Double(phaseSpanPx)
+            let v1 = (phase1 > 0.0 && phase1 < 1.0)
+                ? VitalWaveSynth.ecgComplex(phase1, seed: 701) * envelope
+                : 0.0
+
+            let phase2 = phase1 - 0.05
+            let v2 = (phase2 > 0.0 && phase2 < 1.0)
+                ? VitalWaveSynth.ecgComplex(phase2, seed: 709) * envelope * 0.52
+                : 0.0
+
+            let pt1 = CGPoint(x: x, y: midY - CGFloat(v1) * peakAmp)
+            let pt2 = CGPoint(x: x, y: midY - CGFloat(v2) * peakAmp)
+
+            if i == 0 {
+                primaryPath.move(to: pt1)
+                secondaryPath.move(to: pt2)
+            } else {
+                primaryPath.addLine(to: pt1)
+                secondaryPath.addLine(to: pt2)
+            }
+        }
+
+        ctx.stroke(
+            secondaryPath,
+            with: edgeFadedShading(color: PulsePalette.emerald, alpha: 0.26, size: size),
+            style: StrokeStyle(lineWidth: 1.0, lineCap: .round, lineJoin: .round)
+        )
+        ctx.stroke(
+            primaryPath,
+            with: edgeFadedShading(color: PulsePalette.emerald, alpha: 0.82, size: size),
+            style: StrokeStyle(lineWidth: 1.35, lineCap: .round, lineJoin: .round)
         )
     }
 }

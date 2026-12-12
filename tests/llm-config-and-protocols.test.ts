@@ -12,6 +12,7 @@ import {
   OpenAICompatibleDiagnoserAdapter,
   testLlmEndpoint,
 } from '../src/adapters/diagnoser/index.js';
+import { createDaemonLlmConfigManager } from '../src/app/cli.js';
 import type { Episode, FactEvent, L2DiagnosisRequest } from '../src/domain/types.js';
 import type { AssetReviewContext } from '../src/ports/index.js';
 
@@ -277,6 +278,146 @@ describe('llm-http-client (3 protocols)', () => {
     expect(result.apiFormat).toBe('openai-responses');
     expect(result.resolvedEndpoint).toBe('https://api.openai.com/v1/responses');
     expect(result.replyPreview).toBe('OK, ready');
+  });
+
+  it('extracts finishReason and truncated flag across all 3 protocols', async () => {
+    // 1. openai-completions: length -> truncated: true; stop -> truncated: false
+    const completionsTruncated = await callLlmCompletion({
+      baseUrl: 'https://api.deepseek.com/v1',
+      apiKey: 'sk-test-trunc-1',
+      model: 'deepseek-v4.1-flash',
+      apiFormat: 'openai-completions',
+      systemPrompt: 's',
+      userPrompt: 'u',
+      fetchImpl: (async () =>
+        new Response(
+          JSON.stringify({
+            choices: [{ finish_reason: 'length', message: { content: '{"partial":' } }],
+            usage: { prompt_tokens: 100, completion_tokens: 16384, total_tokens: 16484 },
+          }),
+          { status: 200 },
+        )) as typeof fetch,
+    });
+    expect(completionsTruncated.finishReason).toBe('length');
+    expect(completionsTruncated.truncated).toBe(true);
+
+    const completionsNormal = await callLlmCompletion({
+      baseUrl: 'https://api.deepseek.com/v1',
+      apiKey: 'sk-test-trunc-1',
+      model: 'deepseek-v4.1-flash',
+      apiFormat: 'openai-completions',
+      systemPrompt: 's',
+      userPrompt: 'u',
+      fetchImpl: (async () =>
+        new Response(
+          JSON.stringify({
+            choices: [{ finish_reason: 'stop', message: { content: '{"ok":true}' } }],
+          }),
+          { status: 200 },
+        )) as typeof fetch,
+    });
+    expect(completionsNormal.finishReason).toBe('stop');
+    expect(completionsNormal.truncated).toBe(false);
+
+    // 2. openai-responses: incomplete (with partial output_text) -> truncated: true; completed -> truncated: false
+    const responsesTruncated = await callLlmCompletion({
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-test-trunc-2',
+      model: 'o3',
+      apiFormat: 'openai-responses',
+      systemPrompt: 's',
+      userPrompt: 'u',
+      fetchImpl: (async () =>
+        new Response(
+          JSON.stringify({
+            status: 'incomplete',
+            incomplete_details: { reason: 'max_output_tokens' },
+            output_text: '{"executiveSummary":"partial',
+            usage: { input_tokens: 100, output_tokens: 16384, total_tokens: 16484 },
+          }),
+          { status: 200 },
+        )) as typeof fetch,
+    });
+    expect(responsesTruncated.text).toBe('{"executiveSummary":"partial');
+    expect(responsesTruncated.finishReason).toBe('max_output_tokens');
+    expect(responsesTruncated.truncated).toBe(true);
+
+    const responsesIncompleteFallback = await callLlmCompletion({
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-test-trunc-2',
+      model: 'o3',
+      apiFormat: 'openai-responses',
+      systemPrompt: 's',
+      userPrompt: 'u',
+      fetchImpl: (async () =>
+        new Response(
+          JSON.stringify({
+            status: 'incomplete',
+            output_text: '{"partial":1',
+          }),
+          { status: 200 },
+        )) as typeof fetch,
+    });
+    expect(responsesIncompleteFallback.finishReason).toBe('incomplete');
+    expect(responsesIncompleteFallback.truncated).toBe(true);
+
+    const responsesNormal = await callLlmCompletion({
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-test-trunc-2',
+      model: 'o3',
+      apiFormat: 'openai-responses',
+      systemPrompt: 's',
+      userPrompt: 'u',
+      fetchImpl: (async () =>
+        new Response(
+          JSON.stringify({
+            status: 'completed',
+            output_text: '{"ok":true}',
+          }),
+          { status: 200 },
+        )) as typeof fetch,
+    });
+    expect(responsesNormal.finishReason).toBe('completed');
+    expect(responsesNormal.truncated).toBe(false);
+
+    // 3. anthropic-messages: max_tokens -> truncated: true; end_turn -> truncated: false
+    const anthropicTruncated = await callLlmCompletion({
+      baseUrl: 'https://api.anthropic.com',
+      apiKey: 'sk-test-trunc-3',
+      model: 'claude-sonnet-4-5',
+      apiFormat: 'anthropic-messages',
+      systemPrompt: 's',
+      userPrompt: 'u',
+      fetchImpl: (async () =>
+        new Response(
+          JSON.stringify({
+            stop_reason: 'max_tokens',
+            content: [{ type: 'text', text: '{"executiveSummary":"partial' }],
+          }),
+          { status: 200 },
+        )) as typeof fetch,
+    });
+    expect(anthropicTruncated.finishReason).toBe('max_tokens');
+    expect(anthropicTruncated.truncated).toBe(true);
+
+    const anthropicNormal = await callLlmCompletion({
+      baseUrl: 'https://api.anthropic.com',
+      apiKey: 'sk-test-trunc-3',
+      model: 'claude-sonnet-4-5',
+      apiFormat: 'anthropic-messages',
+      systemPrompt: 's',
+      userPrompt: 'u',
+      fetchImpl: (async () =>
+        new Response(
+          JSON.stringify({
+            stop_reason: 'end_turn',
+            content: [{ type: 'text', text: '{"ok":true}' }],
+          }),
+          { status: 200 },
+        )) as typeof fetch,
+    });
+    expect(anthropicNormal.finishReason).toBe('end_turn');
+    expect(anthropicNormal.truncated).toBe(false);
   });
 });
 
@@ -704,5 +845,32 @@ describe('LlmConfigManager', () => {
     expect(r2.ok).toBe(true);
     expect(capturedCalls[1]?.url).toBe('https://draft.example.com/v1/responses');
     expect(capturedCalls[1]?.headers['authorization']).toBe('Bearer sk-catboss-secret-9988');
+  });
+
+  it('daemon discovers local profiles read-only on fresh install without auto-enabling external LLM unless CLI override or saved enabled=true exists', async () => {
+    const homeDir = await setupLocalWorkspace();
+
+    // 1) Fresh install (no ~/.vigil/models.json, no --base-url/--model): discovers profiles, but enabled === false
+    const freshMgr = createDaemonLlmConfigManager({}, { homeDir, env: {} });
+    const freshSnap = freshMgr.getSnapshot();
+    expect(freshSnap.enabled).toBe(false);
+    expect(freshSnap.profiles.length).toBeGreaterThan(0);
+    expect(freshSnap.profiles.some((p) => p.id === 'discovered:pi:catboss')).toBe(true);
+    expect(freshMgr.resolveActiveDiagnosis()).toBeUndefined();
+    expect(freshMgr.resolveActiveAssetReview()).toBeUndefined();
+
+    // 2) Explicit CLI --model or --base-url enables defaultEnabled = true
+    const cliOverrideMgr = createDaemonLlmConfigManager(
+      { baseUrl: 'https://override.example.com/v1', model: 'gpt-4o-mini' },
+      { homeDir, env: {} },
+    );
+    expect(cliOverrideMgr.getSnapshot().enabled).toBe(true);
+    expect(cliOverrideMgr.resolveActiveDiagnosis()?.model).toBe('gpt-4o-mini');
+
+    // 3) User explicitly authorized & saved enabled=true -> preserved on subsequent daemon startup
+    freshMgr.save({ enabled: true });
+    const savedEnabledMgr = createDaemonLlmConfigManager({}, { homeDir, env: {} });
+    expect(savedEnabledMgr.getSnapshot().enabled).toBe(true);
+    expect(savedEnabledMgr.resolveActiveDiagnosis()).toBeDefined();
   });
 });

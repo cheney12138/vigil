@@ -85,7 +85,30 @@ struct HarnessWorkshopView: View {
                         return store.pendingAssetCount > 0
                             ? "经验沉淀 (\(store.pendingAssetCount))"
                             : "经验沉淀"
+                    case .activeRules:
+                        return store.activeDistilledRuleCount > 0
+                            ? "已启用与审计 (\(store.activeDistilledRuleCount))"
+                            : "已启用与审计"
                     }
+                },
+                badgeForOption: { subtab in
+                    switch subtab {
+                    case .experience:
+                        guard store.unreadDistillCandidateCount > 0 else { return nil }
+                        return store.unreadDistillCandidateCount > 99
+                            ? "+99 新"
+                            : "+\(store.unreadDistillCandidateCount) 新"
+                    case .activeRules:
+                        guard store.unreadNewlyEnabledAssetCount > 0 else { return nil }
+                        return store.unreadNewlyEnabledAssetCount > 99
+                            ? "+99"
+                            : "+\(store.unreadNewlyEnabledAssetCount)"
+                    default:
+                        return nil
+                    }
+                },
+                badgeTintForOption: { subtab in
+                    subtab == .activeRules ? PulsePalette.emerald : PulsePalette.sky
                 },
                 expands: false
             ) { subtab in
@@ -111,6 +134,12 @@ struct HarnessWorkshopView: View {
 
             case .experience:
                 ExperienceDistillView(store: store)
+
+            case .activeRules:
+                DistilledObservabilityView(
+                    store: store,
+                    onJumpToExperience: { navigation.selectWorkshopSubtab(.experience) }
+                )
             }
         }
         .onAppear {
@@ -146,7 +175,12 @@ struct HarnessWorkshopView: View {
     }
 
     private var pageSubtitle: String {
-        "向各 AI 工具写入可撤回的行为规范，并审阅自动提炼的规则候选。"
+        switch navigation.workshopSubtab {
+        case .strategies, .costAudit, .experience:
+            return "向各 AI 工具写入可撤回的行为规范，并审阅自动提炼的规则候选。"
+        case .activeRules:
+            return "查看已启用沉淀规则的命中表现、是否冗余及完整触发审计记录。"
+        }
     }
 
     // MARK: - 分组 1：轻量体检状态条
@@ -1055,150 +1089,376 @@ struct HarnessWorkshopView: View {
 
     private func abStatusRow(agent: HarnessPlaybookAgentState, playbookId: String) -> some View {
         let displayName = displayAgentName(for: agent.sourceId)
-        let presentation = abStatusPresentation(for: agent, playbookId: playbookId)
+        let presentation = Self.abStatusPresentation(for: agent, playbookId: playbookId)
         let key = "\(agent.sourceId):\(playbookId)"
+        let promoteKey = "\(agent.sourceId):\(playbookId):promote"
         let isInFlight = store.inFlightPlaybookKeys.contains(key)
+        let isPromoting = store.inFlightPlaybookKeys.contains(promoteKey)
 
         return HStack(alignment: .center, spacing: 8) {
-            Circle()
-                .fill(presentation.barColor)
-                .frame(width: 6, height: 6)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Circle()
+                        .fill(presentation.barColor)
+                        .frame(width: 6, height: 6)
+                        .offset(y: -1)
 
-            HStack(spacing: 6) {
-                Text(displayName)
-                    .font(VigilSettingsTypography.captionStrong)
-                    .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
-                    .fixedSize(horizontal: true, vertical: false)
+                    Text(displayName)
+                        .font(VigilSettingsTypography.captionStrong)
+                        .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
+                        .fixedSize(horizontal: true, vertical: false)
 
-                Text(presentation.message)
-                    .font(VigilSettingsTypography.caption)
-                    .monospacedDigit()
-                    .foregroundStyle(presentation.textColor)
-                    .lineSpacing(1.5)
-                    .fixedSize(horizontal: false, vertical: true)
+                    Text(presentation.message)
+                        .font(VigilSettingsTypography.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(presentation.textColor)
+                        .lineSpacing(1.5)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if !presentation.metrics.isEmpty {
+                    abEvidenceMetricsLine(
+                        presentation.metrics,
+                        isNegativeVerdict: presentation.isNegativeVerdict
+                    )
+                    .padding(.leading, 12)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            if presentation.showRollbackButton {
-                VigilActionButton(
-                    title: isInFlight ? "撤回中…" : "一键撤回",
-                    icon: "arrow.uturn.backward",
-                    tone: .destructive,
-                    compact: true
-                ) {
-                    store.setHarnessPlaybook(
-                        sourceId: agent.sourceId,
-                        playbookId: playbookId,
-                        enabled: false
-                    )
+            if presentation.showPromoteButton || presentation.showRollbackButton {
+                HStack(spacing: 6) {
+                    if presentation.showPromoteButton {
+                        VigilActionButton(
+                            title: isPromoting ? "置顶中…" : "置顶规则",
+                            icon: "arrow.up.to.line",
+                            tone: .accent,
+                            compact: true
+                        ) {
+                            store.promoteHarnessPackToTop(
+                                sourceId: agent.sourceId,
+                                playbookId: playbookId
+                            )
+                        }
+                        .disabled(isPromoting || isInFlight)
+                        .opacity((isPromoting || isInFlight) ? 0.65 : 1.0)
+                        .focusable(false)
+                        .focusEffectDisabled()
+                        .help("将 Vigil 规则挪到该工具规则文件最顶部，提高模型遵循权重并重新观察")
+                    }
+
+                    if presentation.showRollbackButton {
+                        VigilActionButton(
+                            title: isInFlight ? "关闭中…" : presentation.rollbackButtonTitle,
+                            icon: presentation.rollbackButtonTitle == "一键撤回" ? "arrow.uturn.backward" : "xmark",
+                            tone: .destructive,
+                            compact: true
+                        ) {
+                            store.setHarnessPlaybook(
+                                sourceId: agent.sourceId,
+                                playbookId: playbookId,
+                                enabled: false
+                            )
+                        }
+                        .disabled(isInFlight || isPromoting)
+                        .opacity((isInFlight || isPromoting) ? 0.65 : 1.0)
+                        .focusable(false)
+                        .focusEffectDisabled()
+                    }
                 }
-                .disabled(isInFlight)
-                .opacity(isInFlight ? 0.65 : 1.0)
             }
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .padding(.vertical, presentation.metrics.isEmpty ? 6 : 8)
         .background(
             RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
                 .fill(VigilSettingsTheme.insetSurface)
         )
     }
 
-    private struct ABStatusPresentation {
-        let message: String
-        let barColor: Color
-        let textColor: Color
-        let showRollbackButton: Bool
+    private func abEvidenceMetricsLine(
+        _ metrics: [ABEvidenceMetric],
+        isNegativeVerdict: Bool
+    ) -> some View {
+        var composed = AttributedString("对比开启前：")
+        composed.foregroundColor = VigilSettingsTheme.metaText
+
+        let negativeColor = isNegativeVerdict
+            ? PulsePalette.coral.opacity(0.92)
+            : PulsePalette.warn.opacity(0.92)
+
+        for (index, metric) in metrics.enumerated() {
+            if index > 0 {
+                var separator = AttributedString(" · ")
+                separator.foregroundColor = VigilSettingsTheme.metaText.opacity(0.6)
+                composed.append(separator)
+            }
+            var segment = AttributedString(metric.text)
+            switch metric.polarity {
+            case .positive:
+                segment.foregroundColor = PulsePalette.emerald.opacity(0.92)
+            case .negative:
+                segment.foregroundColor = negativeColor
+            case .neutral:
+                segment.foregroundColor = VigilSettingsTheme.bodyEmphasis
+            }
+            composed.append(segment)
+        }
+
+        return Text(composed)
+            .font(VigilSettingsTypography.caption)
+            .monospacedDigit()
+            .lineSpacing(1.5)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func abStatusPresentation(
+    enum ABEvidencePolarity: Equatable {
+        case positive
+        case negative
+        case neutral
+    }
+
+    struct ABEvidenceMetric: Equatable {
+        let text: String
+        let polarity: ABEvidencePolarity
+    }
+
+    struct ABStatusPresentation {
+        let message: String
+        let metrics: [ABEvidenceMetric]
+        let isNegativeVerdict: Bool
+        let barColor: Color
+        let textColor: Color
+        let showPromoteButton: Bool
+        let showRollbackButton: Bool
+        let rollbackButtonTitle: String
+    }
+
+    static func playbookActionLabel(for playbookId: String) -> String {
+        switch playbookId {
+        case "checklist-anchoring":
+            return "列清单"
+        case "disjoint-parallel-subagents":
+            return "并行派发"
+        case "targeted-verify-first":
+            return "先跑验真"
+        case "small-task-fast-path":
+            return "小活直改"
+        default:
+            return "按规则执行"
+        }
+    }
+
+    static func complianceSummary(
+        beforeRate: Double?,
+        afterRate: Double?,
+        playbookId: String
+    ) -> String {
+        let action = playbookActionLabel(for: playbookId)
+        guard let afterRate else {
+            return "\(action) --"
+        }
+        let afterPct = Int((afterRate * 100).rounded())
+        guard let beforeRate else {
+            return "\(action) \(afterPct)%"
+        }
+        let beforePct = Int((beforeRate * 100).rounded())
+        if afterPct > beforePct {
+            return "\(action)从 \(beforePct)% 升到 \(afterPct)%"
+        }
+        if afterPct < beforePct {
+            return "\(action)从 \(beforePct)% 降到 \(afterPct)%"
+        }
+        return "\(action)保持 \(afterPct)%"
+    }
+
+    static func parseEvidenceMetrics(from raw: String?) -> [ABEvidenceMetric] {
+        guard let trimmedRaw = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmedRaw.isEmpty else {
+            return []
+        }
+
+        let segments = trimmedRaw
+            .split(separator: "·")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        var parsed: [ABEvidenceMetric] = []
+        for segment in segments {
+            guard let match = segment.range(
+                of: #"([+-])(\d+%)$"#,
+                options: .regularExpression
+            ) else {
+                parsed.append(ABEvidenceMetric(text: segment, polarity: .neutral))
+                continue
+            }
+
+            let signedPart = String(segment[match])
+            let isIncrease = signedPart.hasPrefix("+")
+            let magnitude = String(signedPart.dropFirst())
+            let label = segment[..<match.lowerBound]
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+
+            switch label {
+            case "验证通过率", "测试通过率":
+                parsed.append(ABEvidenceMetric(
+                    text: isIncrease ? "测试通过提高 \(magnitude)" : "测试通过降低 \(magnitude)",
+                    polarity: isIncrease ? .positive : .negative
+                ))
+            case "返工", "返工率":
+                parsed.append(ABEvidenceMetric(
+                    text: isIncrease ? "返工增加 \(magnitude)" : "返工减少 \(magnitude)",
+                    polarity: isIncrease ? .negative : .positive
+                ))
+            case "纠偏", "纠偏率":
+                parsed.append(ABEvidenceMetric(
+                    text: isIncrease ? "纠偏增加 \(magnitude)" : "纠偏减少 \(magnitude)",
+                    polarity: isIncrease ? .negative : .positive
+                ))
+            case "单文件耗时", "耗时":
+                parsed.append(ABEvidenceMetric(
+                    text: isIncrease ? "单文件变慢 \(magnitude)" : "单文件变快 \(magnitude)",
+                    polarity: isIncrease ? .negative : .positive
+                ))
+            case "Token", "单文件 Token":
+                parsed.append(ABEvidenceMetric(
+                    text: isIncrease ? "耗 Token 增加 \(magnitude)" : "耗 Token 减少 \(magnitude)",
+                    polarity: isIncrease ? .negative : .positive
+                ))
+            default:
+                parsed.append(ABEvidenceMetric(text: segment, polarity: .neutral))
+            }
+        }
+
+        // 先展示变好项（绿），再展示变差项（橙/红），最后兜底中性项，保持组内顺序
+        let positives = parsed.filter { $0.polarity == .positive }
+        let negatives = parsed.filter { $0.polarity == .negative }
+        let neutrals = parsed.filter { $0.polarity == .neutral }
+        return positives + negatives + neutrals
+    }
+
+    static func abStatusPresentation(
         for agent: HarnessPlaybookAgentState,
         playbookId: String
     ) -> ABStatusPresentation {
         let abStatus = agent.abStatus ?? "untracked"
         let verdict = agent.abVerdict ?? ""
-        let pct = agent.abComplianceRate.map { "\(Int(($0 * 100).rounded()))%" } ?? "--"
-        let beforePct = agent.abBeforeComplianceRate.map { "\(Int(($0 * 100).rounded()))%" }
-        let rateText: String = {
-            if let beforePct, agent.abComplianceRate != nil {
-                return "开启前 \(beforePct) → \(pct)"
-            }
-            return pct
+        let complianceText = complianceSummary(
+            beforeRate: agent.abBeforeComplianceRate,
+            afterRate: agent.abComplianceRate,
+            playbookId: playbookId
+        )
+        let sampleProgress: String = {
+            let trimmed = agent.abSampleProgress?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return trimmed.isEmpty ? "0/5" : trimmed
         }()
-        let sampleProgress = nonEmpty(agent.abSampleProgress) ?? "0/5"
 
-        if abStatus == "insufficient_samples" || verdict == "insufficient_samples" {
-            let insufficientMessage = playbookId == "small-task-fast-path"
-                ? "观察中 · 已完成 \(sampleProgress) 个小改动（1~2 文件），满 5 个后对比效果"
-                : "观察中 · 已完成 \(sampleProgress) 个多文件任务（≥3 文件），满 5 个后对比效果"
+        if abStatus == "insufficient_samples" || verdict == "insufficient_samples" || abStatus == "pending_samples" || verdict == "pending_samples" {
+            let insufficientMessage: String
+            switch playbookId {
+            case "small-task-fast-path":
+                insufficientMessage = "观察中 · 已完成 \(sampleProgress) 个小改动（1~2 文件），满 5 个后对比效果"
+            case "disjoint-parallel-subagents":
+                insufficientMessage = "观察中 · 已完成 \(sampleProgress) 个可并行任务，满 5 个后对比效果"
+            default:
+                insufficientMessage = "观察中 · 已完成 \(sampleProgress) 个多文件任务（≥3 文件），满 5 个后对比效果"
+            }
             return ABStatusPresentation(
                 message: insufficientMessage,
+                metrics: [],
+                isNegativeVerdict: false,
                 barColor: Color.white.opacity(0.24),
                 textColor: Color.white.opacity(0.66),
-                showRollbackButton: false
+                showPromoteButton: false,
+                showRollbackButton: false,
+                rollbackButtonTitle: ""
             )
         }
 
-        if verdict == "low_compliance" {
+        if verdict == "low_compliance" || abStatus == "low_compliance" {
+            let isPinned = agent.rulePinnedToTop == true
             return ABStatusPresentation(
-                message: "模型较少遵守（\(rateText)）· 建议调整规则位置",
+                message: isPinned
+                    ? "规则已置顶但模型仍很少照做 · \(complianceText)"
+                    : "模型很少照做 · \(complianceText)",
+                metrics: [],
+                isNegativeVerdict: false,
                 barColor: PulsePalette.amber,
                 textColor: PulsePalette.warn.opacity(0.95),
-                showRollbackButton: false
+                showPromoteButton: !isPinned,
+                showRollbackButton: true,
+                rollbackButtonTitle: isPinned ? "一键关闭" : "关闭"
             )
         }
 
         if abStatus == "no_baseline" || verdict == "no_baseline" {
             return ABStatusPresentation(
-                message: "已启用 · 遵循率 \(pct)（暂无开启前对照数据）",
+                message: "已启用 · \(complianceText)（暂无开启前对比数据）",
+                metrics: [],
+                isNegativeVerdict: false,
                 barColor: Color.white.opacity(0.32),
                 textColor: VigilSettingsTheme.bodyEmphasis,
-                showRollbackButton: false
+                showPromoteButton: false,
+                showRollbackButton: false,
+                rollbackButtonTitle: ""
             )
         }
 
-        let evidence = nonEmpty(agent.abEvidenceSummary)
+        let metrics = parseEvidenceMetrics(from: agent.abEvidenceSummary)
 
         switch verdict {
         case "effective":
-            let detail = evidence.map { "（\($0)）" } ?? "，返工与纠偏下降"
             return ABStatusPresentation(
-                message: "实测有效 · 遵循率 \(rateText)\(detail)",
+                message: metrics.isEmpty
+                    ? "实测有效 · \(complianceText)，返工与纠偏下降"
+                    : "实测有效 · \(complianceText)",
+                metrics: metrics,
+                isNegativeVerdict: false,
                 barColor: PulsePalette.emerald,
                 textColor: PulsePalette.emerald.opacity(0.95),
-                showRollbackButton: false
+                showPromoteButton: false,
+                showRollbackButton: false,
+                rollbackButtonTitle: ""
             )
 
         case "tighten_small_task_floor":
-            let detail = evidence.map { "（\($0)）" } ?? ""
             return ABStatusPresentation(
-                message: "小活耗时偏高\(detail) · 建议配套开启「小活直改防过度仪式感」",
+                message: "小活耗时偏高 · 建议配套开启「小活直改防过度仪式感」",
+                metrics: metrics,
+                isNegativeVerdict: false,
                 barColor: PulsePalette.amber,
                 textColor: PulsePalette.warn.opacity(0.95),
-                showRollbackButton: false
+                showPromoteButton: false,
+                showRollbackButton: false,
+                rollbackButtonTitle: ""
             )
 
         case "rollback_recommended":
-            let message: String = {
-                if let evidence {
-                    return "已按规则执行（遵循率 \(rateText)），但 \(evidence)，建议撤回"
-                }
-                return "效果变差（遵循率 \(rateText)）· 返工或耗时上升，建议撤回"
-            }()
             return ABStatusPresentation(
-                message: message,
+                message: metrics.isEmpty
+                    ? "效果变差 · \(complianceText)，返工或耗时上升，建议撤回"
+                    : "效果变差 · \(complianceText)，建议撤回",
+                metrics: metrics,
+                isNegativeVerdict: true,
                 barColor: PulsePalette.coral,
                 textColor: PulsePalette.coral.opacity(0.95),
-                showRollbackButton: true
+                showPromoteButton: false,
+                showRollbackButton: true,
+                rollbackButtonTitle: "一键撤回"
             )
 
         default:
-            let detail = evidence.map { "（\($0)）" } ?? "，继续观察"
             return ABStatusPresentation(
-                message: "效果持平 · 遵循率 \(rateText)\(detail)",
+                message: metrics.isEmpty
+                    ? "效果持平 · \(complianceText)，继续观察"
+                    : "效果持平 · \(complianceText)",
+                metrics: metrics,
+                isNegativeVerdict: false,
                 barColor: Color.white.opacity(0.28),
                 textColor: VigilSettingsTheme.bodyEmphasis,
-                showRollbackButton: false
+                showPromoteButton: false,
+                showRollbackButton: false,
+                rollbackButtonTitle: ""
             )
         }
     }

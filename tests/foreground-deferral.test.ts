@@ -635,4 +635,82 @@ describe('foreground-deferral engine', () => {
       ),
     ).toBe(true);
   });
+
+  it('11. 挂起的原生问答（ask_question）在用户切回前台面板后应自动退让交回原窗口，不影响策略门禁权限卡', async () => {
+    const broadcasts: IpcServerMessage[] = [];
+    const sessionRecord = {
+      key: 'antigravity:conv-return',
+      sessionId: 'conv-return',
+      agentType: 'antigravity',
+      cwd: '/work/agentBuild',
+      projectName: 'agentBuild',
+      liveState: 'thinking' as LiveSessionState,
+      lastActivityAt: NOW,
+      hasSeenRealActivity: true,
+    };
+
+    let agyReturnedToForeground = false;
+    const broker = new InteractionBroker({
+      findSession: () => sessionRecord,
+      getSessionByKey: (key) => (key === sessionRecord.key ? sessionRecord : undefined),
+      onSessionUpdated: vi.fn(),
+      broadcast: (msg) => broadcasts.push(msg),
+      now: () => NOW,
+      log: vi.fn(),
+      shouldDeferToForeground: async (req) => {
+        if (req.origin === 'vigil_policy_hook') {
+          return { defer: false, reason: 'explicit_policy_guard' };
+        }
+        return agyReturnedToForeground
+          ? { defer: true, reason: 'antigravity_mounted_panel' }
+          : { defer: false, reason: 'antigravity_other_panel' };
+      },
+    });
+
+    // 1. 刚触发时用户还在别的 Tab，问题卡与策略门禁卡均先入队
+    const qPromise = broker.handleRequest(
+      makeRequest({
+        requestId: 'req-q-return',
+        kind: 'question',
+        origin: 'host_native_prompt',
+        agentType: 'antigravity',
+        sessionId: 'conv-return',
+        toolName: 'ask_question',
+      }),
+      { hasSubscribers: true },
+    );
+    const guardPromise = broker.handleRequest(
+      makeRequest({
+        requestId: 'req-guard-stay',
+        kind: 'permission',
+        origin: 'vigil_policy_hook',
+        presentationMode: 'policy_gate',
+        agentType: 'antigravity',
+        sessionId: 'conv-return',
+        toolName: 'run_command',
+      }),
+      { hasSubscribers: true },
+    );
+
+    await vi.waitFor(() => {
+      expect(broker.getPendingInteractions()).toHaveLength(2);
+    });
+
+    // 2. 用户切回 Antigravity 对应会话面板并上报焦点更新 → 仅问答卡自动 fallback_native 退让
+    agyReturnedToForeground = true;
+    const deferredCount = await broker.recheckPendingForegroundDeferrals();
+    expect(deferredCount).toBe(1);
+
+    const qRes = await qPromise;
+    expect(qRes).toEqual({
+      requestId: 'req-q-return',
+      action: 'fallback_native',
+      reason: 'foreground_host_returned:antigravity_mounted_panel',
+    });
+
+    // 策略门禁权限卡必须纹丝不动保留在灵动岛里
+    expect(broker.getPendingInteractions().map((item) => item.requestId)).toEqual(['req-guard-stay']);
+    broker.handleResponse({ requestId: 'req-guard-stay', action: 'allow' });
+    await expect(guardPromise).resolves.toEqual({ requestId: 'req-guard-stay', action: 'allow' });
+  });
 });

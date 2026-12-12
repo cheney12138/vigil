@@ -541,8 +541,10 @@ describe('全 Agent 真实 ~/.vigil/projects/<slug>/rules.json PreToolUse 物理
       'utf8',
     );
 
+    // Repo 层强制 allowDowngrade: false，无法禁用全局规则 global-disable-me
     const loaded = loadRepoCodeRulesSync(repoDir, { homeDir: fakeHome, vigilRoot });
     expect(loaded.map((r: { id: string }) => r.id)).toEqual([
+      'global-disable-me',
       'protect-env',
       'no-node-fs-in-domain',
       'amber-todo',

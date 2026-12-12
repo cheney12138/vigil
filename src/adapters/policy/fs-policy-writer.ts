@@ -24,10 +24,11 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import {
   POLICY_SCHEMA_VERSION,
   type CommandGuardRule,
+  type DeliveryContractRule,
 } from '@agentpulse/policy';
 
 import type { PersistedCommandGuardSummary, PolicyRuleScope } from '../../domain/types.js';
-import { resolveVigilRoot } from '../managed-artifacts/paths.js';
+import { resolveVigilRoot, vigilProjectPolicyPath } from '../managed-artifacts/paths.js';
 import {
   defaultGlobalPolicyPath,
   privateProjectPolicyPath,
@@ -187,14 +188,32 @@ function buildUpdatedPolicyPayload(
   baseDoc: Record<string, unknown>,
   nextCommandGuards: readonly unknown[],
 ): Record<string, unknown> {
+  return buildPolicyPayloadWithUpdates(baseDoc, { commandGuards: nextCommandGuards });
+}
+
+function buildPolicyPayloadWithUpdates(
+  baseDoc: Record<string, unknown>,
+  updates: {
+    readonly commandGuards?: readonly unknown[];
+    readonly deliveryContracts?: readonly unknown[];
+  },
+): Record<string, unknown> {
   return {
     ...baseDoc,
-    version: baseDoc['version'] ?? POLICY_SCHEMA_VERSION,
-    commandGuards: [...nextCommandGuards],
+    version: POLICY_SCHEMA_VERSION,
+    commandGuards:
+      updates.commandGuards !== undefined
+        ? [...updates.commandGuards]
+        : Array.isArray(baseDoc['commandGuards'])
+          ? [...baseDoc['commandGuards']]
+          : [],
     codeRules: Array.isArray(baseDoc['codeRules']) ? [...baseDoc['codeRules']] : [],
-    deliveryContracts: Array.isArray(baseDoc['deliveryContracts'])
-      ? [...baseDoc['deliveryContracts']]
-      : [],
+    deliveryContracts:
+      updates.deliveryContracts !== undefined
+        ? [...updates.deliveryContracts]
+        : Array.isArray(baseDoc['deliveryContracts'])
+          ? [...baseDoc['deliveryContracts']]
+          : [],
   };
 }
 
@@ -753,6 +772,242 @@ export function deleteCommandGuardRuleSync(
       filePath,
       notice: `删除规则失败：${message}`,
       error: message,
+    };
+  }
+}
+
+// ============================================================================
+// Project Delivery Contract Persistence (~/.vigil/projects/<slug>/rules.json)
+// ============================================================================
+
+function normalizeNonEmptyStrings(items: readonly string[] | undefined): string[] {
+  if (!Array.isArray(items)) return [];
+  const out: string[] = [];
+  for (const item of items) {
+    const trimmed = nonEmptyTrimmed(item);
+    if (trimmed !== undefined) {
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+function validateAndNormalizeDeliveryContract(
+  contract: DeliveryContractRule,
+): { readonly ok: true; readonly contract: DeliveryContractRule } | { readonly ok: false; readonly error: string } {
+  const id = nonEmptyTrimmed(contract.id);
+  if (id === undefined) {
+    return { ok: false, error: '交付契约 id 不能为空' };
+  }
+  const whenModified = normalizeNonEmptyStrings(contract.whenModified);
+  if (whenModified.length === 0) {
+    return { ok: false, error: '交付契约 whenModified 至少包含一个文件路径模式' };
+  }
+  const requireVerify = normalizeNonEmptyStrings(contract.requireVerify);
+  if (requireVerify.length === 0) {
+    return { ok: false, error: '交付契约 requireVerify 至少包含一个校验命令模式' };
+  }
+  for (const pattern of requireVerify) {
+    const regexError = validateRegexPattern(pattern);
+    if (regexError !== undefined) {
+      return { ok: false, error: `交付契约 requireVerify ${regexError}` };
+    }
+  }
+  const label = nonEmptyTrimmed(contract.label);
+  if (label === undefined) {
+    return { ok: false, error: '交付契约 label 不能为空' };
+  }
+  const verifyHint = nonEmptyTrimmed(contract.verifyHint);
+  if (verifyHint === undefined) {
+    return { ok: false, error: '交付契约 verifyHint 不能为空' };
+  }
+
+  const exclude = normalizeNonEmptyStrings(contract.exclude);
+  const assetId = nonEmptyTrimmed(contract.assetId);
+
+  return {
+    ok: true,
+    contract: {
+      id,
+      whenModified,
+      ...(exclude.length > 0 ? { exclude } : {}),
+      requireVerify,
+      label,
+      verifyHint,
+      ...(typeof contract.enabled === 'boolean' ? { enabled: contract.enabled } : {}),
+      ...(assetId !== undefined ? { assetId } : {}),
+      ...(contract.source === 'manual' || contract.source === 'smartflow'
+        ? { source: contract.source }
+        : {}),
+    },
+  };
+}
+
+/**
+ * 幂等写入或更新项目私有交付契约（`~/.vigil/projects/<slug>/rules.json`），
+ * 完整保留既有的 `commandGuards`、`codeRules` 及其他 `deliveryContracts`，绝不污染项目 Git 工作区。
+ */
+export function upsertProjectDeliveryContractSync(params: {
+  readonly projectCwd: string;
+  readonly contract: DeliveryContractRule;
+  readonly homeDir?: string;
+  readonly vigilRoot?: string;
+}): { readonly ok: boolean; readonly policyPath: string; readonly error?: string } {
+  const trimmedCwd = typeof params.projectCwd === 'string' ? params.projectCwd.trim() : '';
+  if (trimmedCwd.length === 0) {
+    return {
+      ok: false,
+      policyPath: '',
+      error: '缺少项目路径 projectCwd，无法写入项目交付契约',
+    };
+  }
+
+  const policyPath = vigilProjectPolicyPath(trimmedCwd, {
+    ...(params.homeDir === undefined ? {} : { homeDir: params.homeDir }),
+    ...(params.vigilRoot === undefined ? {} : { vigilRoot: params.vigilRoot }),
+  });
+
+  const validated = validateAndNormalizeDeliveryContract(params.contract);
+  if (!validated.ok) {
+    return {
+      ok: false,
+      policyPath,
+      error: validated.error,
+    };
+  }
+
+  try {
+    const readRes = readPolicyDocumentStrictSync(policyPath);
+    if (readRes.kind === 'error') {
+      return {
+        ok: false,
+        policyPath,
+        error: readRes.error,
+      };
+    }
+
+    const baseDoc: Record<string, unknown> =
+      readRes.kind === 'ok'
+        ? readRes.doc
+        : {
+            version: POLICY_SCHEMA_VERSION,
+            commandGuards: [],
+            codeRules: [],
+            deliveryContracts: [],
+          };
+
+    const rawContracts = Array.isArray(baseDoc['deliveryContracts'])
+      ? baseDoc['deliveryContracts']
+      : [];
+    const existingIdx = rawContracts.findIndex((item) => {
+      const obj = asPlainRecord(item);
+      return obj !== undefined && nonEmptyTrimmed(obj['id']) === validated.contract.id;
+    });
+    const nextContracts =
+      existingIdx >= 0
+        ? rawContracts.map((item, idx) => (idx === existingIdx ? validated.contract : item))
+        : [...rawContracts, validated.contract];
+
+    writeJsonAtomicSync(
+      policyPath,
+      buildPolicyPayloadWithUpdates(baseDoc, { deliveryContracts: nextContracts }),
+    );
+    return {
+      ok: true,
+      policyPath,
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      policyPath,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+/**
+ * 从项目私有策略（`~/.vigil/projects/<slug>/rules.json`）中移除指定 `contractId` 的交付契约，
+ * 完整保留其他规则；文件不存在或未命中时返回 `{ ok: true, removed: false, policyPath }`。
+ */
+export function removeProjectDeliveryContractSync(params: {
+  readonly projectCwd: string;
+  readonly contractId: string;
+  readonly homeDir?: string;
+  readonly vigilRoot?: string;
+}): { readonly ok: boolean; readonly removed: boolean; readonly policyPath: string; readonly error?: string } {
+  const trimmedCwd = typeof params.projectCwd === 'string' ? params.projectCwd.trim() : '';
+  if (trimmedCwd.length === 0) {
+    return {
+      ok: false,
+      removed: false,
+      policyPath: '',
+      error: '缺少项目路径 projectCwd，无法移除项目交付契约',
+    };
+  }
+
+  const policyPath = vigilProjectPolicyPath(trimmedCwd, {
+    ...(params.homeDir === undefined ? {} : { homeDir: params.homeDir }),
+    ...(params.vigilRoot === undefined ? {} : { vigilRoot: params.vigilRoot }),
+  });
+
+  const contractId = nonEmptyTrimmed(params.contractId);
+  if (contractId === undefined) {
+    return {
+      ok: false,
+      removed: false,
+      policyPath,
+      error: '缺少 contractId',
+    };
+  }
+
+  try {
+    const readRes = readPolicyDocumentStrictSync(policyPath);
+    if (readRes.kind === 'missing') {
+      return {
+        ok: true,
+        removed: false,
+        policyPath,
+      };
+    }
+    if (readRes.kind === 'error') {
+      return {
+        ok: false,
+        removed: false,
+        policyPath,
+        error: readRes.error,
+      };
+    }
+
+    const rawContracts = Array.isArray(readRes.doc['deliveryContracts'])
+      ? readRes.doc['deliveryContracts']
+      : [];
+    const nextContracts = rawContracts.filter((item) => {
+      const obj = asPlainRecord(item);
+      return obj === undefined || nonEmptyTrimmed(obj['id']) !== contractId;
+    });
+    if (nextContracts.length === rawContracts.length) {
+      return {
+        ok: true,
+        removed: false,
+        policyPath,
+      };
+    }
+
+    writeJsonAtomicSync(
+      policyPath,
+      buildPolicyPayloadWithUpdates(readRes.doc, { deliveryContracts: nextContracts }),
+    );
+    return {
+      ok: true,
+      removed: true,
+      policyPath,
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      removed: false,
+      policyPath,
+      error: error instanceof Error ? error.message : String(error),
     };
   }
 }

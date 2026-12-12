@@ -28,7 +28,11 @@ import {
 } from '@agentpulse/policy';
 
 import type { WorkWave, WorkspacePolicyEvaluation } from '../../domain/types.js';
-import { vigilProjectPolicyPath, type VigilPathOptions } from '../managed-artifacts/paths.js';
+import {
+  resolveCanonicalProjectRootSync,
+  vigilProjectPolicyPath,
+  type VigilPathOptions,
+} from '../managed-artifacts/paths.js';
 
 const POLICY_REL_PATH = join('.agentpulse', 'rules.json');
 const MAX_POLICY_FILE_BYTES = 256 * 1024;
@@ -52,7 +56,7 @@ export function privateProjectPolicyPath(
 }
 
 export function repoPolicyPath(cwd: string): string {
-  return join(cwd, POLICY_REL_PATH);
+  return join(resolveCanonicalProjectRootSync(cwd), POLICY_REL_PATH);
 }
 
 function readPolicyFileSync(filePath: string): AgentPulsePolicy | undefined {
@@ -113,12 +117,14 @@ export function loadMergedPolicySync(
     globalPolicyPath ?? defaultGlobalPolicyPath(options?.homeDir);
   const globalPolicy = readPolicyFileSync(resolvedGlobalPath);
   const trimmedCwd = typeof cwd === 'string' ? cwd.trim() : '';
+  const canonicalCwd =
+    trimmedCwd.length > 0 ? resolveCanonicalProjectRootSync(trimmedCwd) : '';
   const privateProjectPolicy =
-    trimmedCwd.length > 0
-      ? readPolicyFileSync(privateProjectPolicyPath(trimmedCwd, options))
+    canonicalCwd.length > 0
+      ? readPolicyFileSync(privateProjectPolicyPath(canonicalCwd, options))
       : undefined;
   const repoPolicy =
-    trimmedCwd.length > 0 ? readPolicyFileSync(repoPolicyPath(trimmedCwd)) : undefined;
+    canonicalCwd.length > 0 ? readPolicyFileSync(repoPolicyPath(canonicalCwd)) : undefined;
   return mergeThreeLayerPolicies(
     tagPolicyOriginScope(globalPolicy, 'global'),
     tagPolicyOriginScope(privateProjectPolicy, 'private_project'),
@@ -251,13 +257,14 @@ export class FsPolicyEvaluator {
 
   async loadMergedPolicy(cwd: string): Promise<AgentPulsePolicy> {
     const trimmed = cwd.trim();
+    const canonicalRoot = trimmed.length > 0 ? resolveCanonicalProjectRootSync(trimmed) : '';
     const [globalPolicy, privateProjectPolicy, repoPolicy] = await Promise.all([
       this.readCachedPolicy(this.globalPolicyPath),
-      trimmed.length > 0
-        ? this.readCachedPolicy(privateProjectPolicyPath(trimmed, this.vigilPathOptions))
+      canonicalRoot.length > 0
+        ? this.readCachedPolicy(privateProjectPolicyPath(canonicalRoot, this.vigilPathOptions))
         : Promise.resolve(undefined),
-      trimmed.length > 0
-        ? this.readCachedPolicy(repoPolicyPath(trimmed))
+      canonicalRoot.length > 0
+        ? this.readCachedPolicy(repoPolicyPath(canonicalRoot))
         : Promise.resolve(undefined),
     ]);
     return mergeThreeLayerPolicies(
@@ -270,7 +277,8 @@ export class FsPolicyEvaluator {
   async evaluateWave(cwd: string, wave: WorkWave): Promise<WorkspacePolicyEvaluation | undefined> {
     const trimmedCwd = cwd.trim();
     if (trimmedCwd.length === 0) return undefined;
-    const policy = await this.loadMergedPolicy(trimmedCwd);
+    const canonicalRoot = resolveCanonicalProjectRootSync(trimmedCwd);
+    const policy = await this.loadMergedPolicy(canonicalRoot);
     const ruleCount =
       policy.commandGuards.length + policy.codeRules.length + policy.deliveryContracts.length;
     if (ruleCount === 0) {
@@ -279,7 +287,7 @@ export class FsPolicyEvaluator {
 
     const relPaths: string[] = [];
     const addPath = (raw: string): void => {
-      const rel = toRelativeProjectPath(raw, trimmedCwd);
+      const rel = toRelativeProjectPath(raw, canonicalRoot);
       if (rel.length > 0 && !relPaths.includes(rel)) {
         relPaths.push(rel);
       }
@@ -318,10 +326,10 @@ export class FsPolicyEvaluator {
         continue;
       }
       scannedCount += 1;
-      const absPath = resolve(trimmedCwd, relPath);
+      const absPath = resolve(canonicalRoot, relPath);
       try {
         const [realCwd, realTarget] = await Promise.all([
-          realpath(trimmedCwd).catch(() => resolve(trimmedCwd)),
+          realpath(canonicalRoot).catch(() => resolve(canonicalRoot)),
           realpath(absPath),
         ]);
         const realRel = relative(realCwd, realTarget).replace(/\\/gu, '/');

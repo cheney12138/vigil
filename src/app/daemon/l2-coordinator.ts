@@ -1,3 +1,7 @@
+import {
+  clampDailyAutoDiagnoseLimit,
+  DEFAULT_DAILY_AUTO_DIAGNOSE_LIMIT,
+} from '../../domain/llm-config.js';
 import type {
   Episode,
   L2DiagnosisRequest,
@@ -29,6 +33,18 @@ const TRIGGER_RANK: Readonly<Record<L2DiagnosisRequest['reason'], number>> = {
   episode_closed: 2,
 };
 
+function isAutoBypassReason(reason: L2DiagnosisRequest['reason']): boolean {
+  return reason === 'alert_review' || reason === 'episode_closed';
+}
+
+function localDateKey(nowMs: number): string {
+  const d = new Date(nowMs);
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
 export interface L2CoordinatorOptions {
   readonly diagnoser: SemanticDiagnoserPort;
   readonly usageLedger?: UsageLedgerPort;
@@ -40,21 +56,101 @@ export interface L2CoordinatorOptions {
   readonly l2AutoMode: L2AutoMode;
   readonly maxL2PerSession: number;
   readonly maxTurnsAutoDiagnose: number;
+  readonly getDailyAutoDiagnoseLimit?: () => number;
+  readonly nowMs?: () => number;
   readonly onSessionUpdated: (record: SessionRecord) => void;
   readonly log: (message: string) => void;
 }
 
 /**
  * Layer 3 语义诊断调度与统计协调器：
- * 负责自动策略门控（`manual_only` / `alerts_only` / `all_turns`）、手动按需诊断、
+ * 负责自动策略门控（`manual_only` / `alerts_only` / `all_turns`）、每日旁路限流配额、手动按需诊断、
  * 按 Turn contentHash 的零成本本地缓存回填、内核 `attachAnnotation`（`verifyAnnotation` 反查防幻觉）
  * 以及并发去重与用量汇总。
  */
 export class L2Coordinator {
   private readonly options: L2CoordinatorOptions;
+  private readonly autoDiagnoseCountsByDate = new Map<string, number>();
+  private lastQuotaLoggedDateKey: string | undefined;
 
   constructor(options: L2CoordinatorOptions) {
     this.options = options;
+  }
+
+  getDailyAutoDiagnoseStatus(): {
+    readonly usedToday: number;
+    readonly limit: number;
+    readonly dateKey: string;
+  } {
+    const nowMs = this.currentNowMs();
+    const dateKey = localDateKey(nowMs);
+    return {
+      usedToday: this.getTodayUsedAutoDiagnoseCount(nowMs, dateKey),
+      limit: this.resolveDailyAutoDiagnoseLimit(),
+      dateKey,
+    };
+  }
+
+  private currentNowMs(): number {
+    const raw = this.options.nowMs?.();
+    return typeof raw === 'number' && Number.isFinite(raw) ? raw : Date.now();
+  }
+
+  private resolveDailyAutoDiagnoseLimit(): number {
+    return clampDailyAutoDiagnoseLimit(
+      this.options.getDailyAutoDiagnoseLimit?.(),
+      DEFAULT_DAILY_AUTO_DIAGNOSE_LIMIT,
+    );
+  }
+
+  private getTodayUsedAutoDiagnoseCount(nowMs: number, dateKey: string): number {
+    const inMemory = this.autoDiagnoseCountsByDate.get(dateKey) ?? 0;
+    const audit = this.options.usageLedger?.getAuditSnapshot?.({ limit: 1, nowMs });
+    let ledgerCount = 0;
+    for (const cat of audit?.today?.byCategory ?? []) {
+      if (cat.reason === 'alert_review' || cat.reason === 'episode_closed') {
+        ledgerCount += (cat.remoteCalls ?? 0) + (cat.degradedCalls ?? 0);
+      }
+    }
+    return Math.max(ledgerCount, inMemory);
+  }
+
+  private recordAutoDiagnoseUsage(nowMs: number): void {
+    const dateKey = localDateKey(nowMs);
+    this.autoDiagnoseCountsByDate.set(dateKey, (this.autoDiagnoseCountsByDate.get(dateKey) ?? 0) + 1);
+    if (this.autoDiagnoseCountsByDate.size > 7) {
+      for (const existingKey of this.autoDiagnoseCountsByDate.keys()) {
+        if (existingKey !== dateKey) {
+          this.autoDiagnoseCountsByDate.delete(existingKey);
+          if (this.autoDiagnoseCountsByDate.size <= 7) {
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  private canRunAutoDiagnose(): boolean {
+    const nowMs = this.currentNowMs();
+    const dateKey = localDateKey(nowMs);
+    const limit = this.resolveDailyAutoDiagnoseLimit();
+    const usedToday = this.getTodayUsedAutoDiagnoseCount(nowMs, dateKey);
+    if (limit <= 0 || usedToday >= limit) {
+      if (this.lastQuotaLoggedDateKey !== dateKey) {
+        this.lastQuotaLoggedDateKey = dateKey;
+        if (limit <= 0) {
+          this.options.log(
+            '旁路自动诊断已暂停（每日上限为 0；手动点击与项目深度复盘不受影响）',
+          );
+        } else {
+          this.options.log(
+            `旁路自动诊断已达今日上限（${usedToday}/${limit}），跳过自动触发（手动点击与项目深度复盘不受影响）`,
+          );
+        }
+      }
+      return false;
+    }
+    return true;
   }
 
   /**
@@ -194,10 +290,23 @@ export class L2Coordinator {
 
     // v0.2: Schedule L2 at Turn granularity for the latest N turns only.
     // Cuts LLM invocations by ~80% and aligns narratives 1:1 with Notch Turn cards.
-    if ((projection.turns ?? []).length > 0) {
-      return this.nextTurnTrigger(record, projection);
+    const candidate =
+      (projection.turns ?? []).length > 0
+        ? this.nextTurnTrigger(record, projection)
+        : this.nextLegacyTrigger(record, projection);
+    if (candidate === undefined) {
+      return undefined;
     }
+    if (isAutoBypassReason(candidate.reason) && !this.canRunAutoDiagnose()) {
+      return undefined;
+    }
+    return candidate;
+  }
 
+  private nextLegacyTrigger(
+    record: SessionRecord,
+    projection: SessionProjection,
+  ): L2DiagnosisRequest | undefined {
     // Legacy / mock-engine fallback: episode-level triggers.
     const candidates = projection.pendingL2Triggers.filter(
       (trigger) =>
@@ -372,6 +481,9 @@ export class L2Coordinator {
   }
 
   private async runDiagnose(record: SessionRecord, trigger: L2DiagnosisRequest): Promise<void> {
+    if (isAutoBypassReason(trigger.reason) && !this.canRunAutoDiagnose()) {
+      return;
+    }
     const flightKey = trigger.turn?.id ?? trigger.episode.id;
     if (record.inFlightEpisodes.has(flightKey)) {
       return;
@@ -396,6 +508,9 @@ export class L2Coordinator {
       // Local disk cache hits cost 0 remote tokens and do not burn the per-session remote budget.
       if (!wasLocalCacheHit) {
         record.l2Issued += 1;
+        if (isAutoBypassReason(trigger.reason)) {
+          this.recordAutoDiagnoseUsage(this.currentNowMs());
+        }
       }
       if (trigger.turn !== undefined) {
         record.diagnosedTurnSignatures.add(`${trigger.turn.id}::${trigger.turn.contentHash}`);

@@ -64,7 +64,7 @@ private struct DrawerHeaderHeightKey: PreferenceKey {
 }
 
 /// 首帧尚未完成测量时的顶栏兜底高度。
-private let drawerHeaderHeightFallback: CGFloat = 36
+private let drawerHeaderHeightFallback: CGFloat = 28
 
 private struct VigilDrawerVisibleKey: EnvironmentKey {
     static let defaultValue: Bool = true
@@ -96,9 +96,25 @@ struct ExpandedDrawerView: View {
     @State private var lastAppliedFocusWorkspaceId: String? = nil
     @State private var showManualDaemonCommand: Bool = false
 
-    /// 展开态内容需要避开屏幕顶部的物理刘海。
+    /// 展开态内容需要避开屏幕顶部的物理刘海（尽量贴紧刘海下缘，不留多余黑带）。
     private var topInset: CGFloat {
-        metrics.hasNotch ? max(12, metrics.notchHeight + 6) : 16
+        metrics.hasNotch ? max(10, metrics.notchHeight + 2) : 12
+    }
+
+    /// 与 NotchRootView.contentResizeSpring 同曲线，保证审批卡滑入/滑出与外框伸缩在同帧同步完成。
+    private static let interactionTransitionSpring: Animation = .spring(response: 0.30, dampingFraction: 0.88)
+
+    private var interactionLayoutKey: String {
+        let alive = store.pendingInteractions.filter { !$0.isExpired() }
+        guard !alive.isEmpty else { return "" }
+        let workspaceId = store.selectedWorkspace?.id ?? ""
+        return workspaceId + "|" + alive.map(\.requestId).joined(separator: ",")
+    }
+
+    private var smoothTopInsertTransition: AnyTransition {
+        reduceMotion
+            ? .opacity
+            : .opacity.combined(with: .scale(scale: 0.985, anchor: .top))
     }
 
     // MARK: - Body
@@ -141,7 +157,7 @@ struct ExpandedDrawerView: View {
                                 NotificationCenter.default.post(name: .vigilOpenSettingsTour, object: nil)
                             }
                         )
-                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
+                        .transition(smoothTopInsertTransition)
                     }
 
                     // v0.9：交互请求永远置顶 —— 按当前项目隔离；跨项目待审批收敛为一行轻量切换条。
@@ -176,6 +192,10 @@ struct ExpandedDrawerView: View {
                 .padding(.bottom, 18)
                 .frame(width: drawerWidth, alignment: .leading)
                 .clipped()
+                .animation(
+                    reduceMotion ? nil : Self.interactionTransitionSpring,
+                    value: interactionLayoutKey
+                )
                 .background(sectionHeightReader(DrawerScrollContentHeightKey.self))
             }
         }
@@ -225,12 +245,12 @@ struct ExpandedDrawerView: View {
         .onPreferenceChange(DrawerHeaderHeightKey.self) { height in
             guard height > 0, abs(height - measuredHeaderHeight) >= 0.5 else { return }
             measuredHeaderHeight = height
-            scheduleDesiredHeightReport()
+            reportDesiredHeightImmediatelyIfAllowed()
         }
         .onPreferenceChange(DrawerScrollContentHeightKey.self) { height in
             guard abs(height - measuredContentHeight) >= 0.5 else { return }
             measuredContentHeight = height
-            scheduleDesiredHeightReport()
+            reportDesiredHeightImmediatelyIfAllowed()
         }
         .onDisappear {
             heightReportTask?.cancel()
@@ -293,6 +313,15 @@ struct ExpandedDrawerView: View {
         }
     }
 
+    /// 在展开态 / 展开途中同步提交测高，避免经 `Task` 滞后 1~2 帧导致外框和内部审批卡动画脱节；
+    /// 仅在收起回弹途中冻结高度，防止底部跳动。
+    private func reportDesiredHeightImmediatelyIfAllowed() {
+        heightReportTask?.cancel()
+        heightReportTask = nil
+        guard !(store.isAnimatingExpansion && !store.isExpanded) else { return }
+        reportDesiredHeight()
+    }
+
     /// 合并同一布局周期的高度回调；仅在收起回弹途中冻结高度，
     /// 展开态及展开动画期间实时刷新真实内容高度，避免短内容先按旧高度撑大再回缩。
     private func scheduleDesiredHeightReport() {
@@ -334,12 +363,15 @@ struct ExpandedDrawerView: View {
                 let partitioned = partitionInteractions(alive, selectedWorkspace: selectedWorkspace)
                 if !partitioned.otherRequests.isEmpty {
                     crossProjectInteractionStrip(otherRequests: partitioned.otherRequests)
+                        .transition(smoothTopInsertTransition)
                 }
                 if !partitioned.currentRequests.isEmpty {
                     InteractionPromptCard(store: store, requests: partitioned.currentRequests)
+                        .transition(smoothTopInsertTransition)
                 }
             } else {
                 InteractionPromptCard(store: store, requests: alive)
+                    .transition(smoothTopInsertTransition)
             }
         }
     }

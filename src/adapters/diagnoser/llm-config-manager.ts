@@ -27,6 +27,8 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import {
+  clampDailyAutoDiagnoseLimit,
+  DEFAULT_DAILY_AUTO_DIAGNOSE_LIMIT,
   defaultAuthHeaderMode,
   LLM_PROVIDER_PRESETS,
   maskSecretApiKey,
@@ -45,7 +47,15 @@ import {
   type LlmProviderProfileView,
   type LlmRoleBinding,
 } from '../../domain/llm-config.js';
-import { testLlmEndpoint } from './llm-http-client.js';
+import type { LlmUsageRecord, UsageLedgerPort } from '../../ports/index.js';
+import { testLlmEndpoint, type LlmTokenUsage } from './llm-http-client.js';
+
+const EMPTY_USAGE: LlmTokenUsage = {
+  promptTokens: 0,
+  completionTokens: 0,
+  totalTokens: 0,
+  promptCacheHitTokens: 0,
+};
 
 export interface ResolvedLlmEndpoint {
   readonly profileId: string;
@@ -72,6 +82,7 @@ export interface LlmConfigManagerOptions {
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly fetchImpl?: typeof fetch;
   readonly defaultEnabled?: boolean;
+  readonly usageLedger?: UsageLedgerPort;
   readonly explicitOverride?: {
     readonly baseUrl?: string;
     readonly apiKey?: string;
@@ -111,6 +122,7 @@ interface PersistedProfile {
 interface PersistedModelsFile {
   readonly version: 1;
   readonly enabled: boolean;
+  readonly dailyAutoDiagnoseLimit?: number;
   readonly diagnosis?: LlmRoleBinding;
   readonly assetReview?: LlmRoleBinding;
   readonly profiles: readonly PersistedProfile[];
@@ -615,9 +627,11 @@ export class LlmConfigManager {
   private readonly env: Readonly<Record<string, string | undefined>>;
   private readonly fetchImpl?: typeof fetch;
   private readonly defaultEnabled: boolean;
+  private readonly usageLedger?: UsageLedgerPort;
   private readonly explicitOverride?: LlmConfigManagerOptions['explicitOverride'];
 
   private enabled: boolean;
+  private dailyAutoDiagnoseLimit: number = DEFAULT_DAILY_AUTO_DIAGNOSE_LIMIT;
   private diagnosis?: LlmRoleBinding;
   private assetReview?: LlmRoleBinding;
   private updatedAt = 0;
@@ -643,6 +657,7 @@ export class LlmConfigManager {
     this.env = options?.env ?? process.env;
     this.fetchImpl = options?.fetchImpl;
     this.defaultEnabled = options?.defaultEnabled ?? true;
+    this.usageLedger = options?.usageLedger;
     this.explicitOverride = options?.explicitOverride;
     this.enabled = this.defaultEnabled;
 
@@ -653,6 +668,10 @@ export class LlmConfigManager {
     this.loadPersisted();
     this.discoverLocalProfiles();
     return this.getSnapshot();
+  }
+
+  getDailyAutoDiagnoseLimit(): number {
+    return this.dailyAutoDiagnoseLimit;
   }
 
   getSnapshot(): LlmConfigSnapshot {
@@ -684,6 +703,7 @@ export class LlmConfigManager {
 
     return {
       enabled: this.enabled,
+      dailyAutoDiagnoseLimit: this.dailyAutoDiagnoseLimit,
       ...(this.diagnosis !== undefined ? { diagnosis: this.diagnosis } : {}),
       ...(this.assetReview !== undefined ? { assetReview: this.assetReview } : {}),
       ...(diag !== undefined ? { activeDiagnosis: toActiveRoleView(diag) } : {}),
@@ -884,6 +904,9 @@ export class LlmConfigManager {
     if (req.enabled !== undefined) {
       this.enabled = req.enabled;
     }
+    if (typeof req.dailyAutoDiagnoseLimit === 'number' && Number.isFinite(req.dailyAutoDiagnoseLimit)) {
+      this.dailyAutoDiagnoseLimit = clampDailyAutoDiagnoseLimit(req.dailyAutoDiagnoseLimit);
+    }
 
     const allProfilesAfterMutation = this.getAllInternalProfiles();
 
@@ -967,7 +990,7 @@ export class LlmConfigManager {
       const apiKey = readNonEmpty(req.apiKey) ?? this.getSecret(profile.id) ?? '';
       const timeoutMs = req.timeoutMs ?? profile.timeoutMs;
 
-      return testLlmEndpoint({
+      const res = await testLlmEndpoint({
         baseUrl,
         apiKey,
         model,
@@ -976,6 +999,13 @@ export class LlmConfigManager {
         timeoutMs,
         fetchImpl: this.fetchImpl,
       });
+      this.recordConnectivityTestUsage({
+        provider: profile.name,
+        model: res.model ?? (model || 'unknown'),
+        targetId: profileId || model || 'unknown',
+        result: res,
+      });
+      return res;
     }
 
     const baseUrl = readNonEmpty(req.baseUrl) ?? '';
@@ -998,7 +1028,11 @@ export class LlmConfigManager {
       };
     }
 
-    return testLlmEndpoint({
+    const fallbackProfile =
+      fallbackId !== undefined
+        ? this.getAllInternalProfiles().find((p) => p.id === fallbackId)
+        : undefined;
+    const res = await testLlmEndpoint({
       baseUrl,
       apiKey,
       model,
@@ -1007,6 +1041,45 @@ export class LlmConfigManager {
       timeoutMs: req.timeoutMs,
       fetchImpl: this.fetchImpl,
     });
+    this.recordConnectivityTestUsage({
+      provider: fallbackProfile?.name ?? apiFormat,
+      model: res.model ?? (model || 'unknown'),
+      targetId: profileId || model || 'unknown',
+      result: res,
+    });
+    return res;
+  }
+
+  private recordConnectivityTestUsage(params: {
+    readonly provider: string;
+    readonly model: string;
+    readonly targetId: string;
+    readonly result: LlmConnectivityTestResult;
+  }): void {
+    const ledger = this.usageLedger;
+    if (ledger === undefined) return;
+
+    const usage = params.result.usage ?? EMPTY_USAGE;
+    const entry: LlmUsageRecord = {
+      ts: Date.now(),
+      provider: params.provider,
+      model: params.model,
+      sessionId: 'llm-settings',
+      targetId: params.targetId,
+      reason: 'connectivity_test',
+      outcome: params.result.ok ? 'remote_call' : 'degraded',
+      promptTokens: usage.promptTokens,
+      completionTokens: usage.completionTokens,
+      totalTokens: usage.totalTokens,
+      promptCacheHitTokens: usage.promptCacheHitTokens,
+      latencyMs: Math.max(0, Math.round(params.result.latencyMs)),
+    };
+
+    try {
+      ledger.record(entry);
+    } catch {
+      // 账本写盘失败不得中断连通性测试结果返回。
+    }
   }
 
   // --- internals -----------------------------------------------------------
@@ -1154,6 +1227,7 @@ export class LlmConfigManager {
     const rawModels = asRecord(readJsonFile(this.modelsJsonPath));
     if (rawModels === undefined) {
       this.enabled = this.defaultEnabled;
+      this.dailyAutoDiagnoseLimit = DEFAULT_DAILY_AUTO_DIAGNOSE_LIMIT;
       this.diagnosis = undefined;
       this.assetReview = undefined;
       this.customProfiles = [];
@@ -1161,6 +1235,10 @@ export class LlmConfigManager {
     } else {
       this.enabled =
         typeof rawModels['enabled'] === 'boolean' ? rawModels['enabled'] : this.defaultEnabled;
+      this.dailyAutoDiagnoseLimit = clampDailyAutoDiagnoseLimit(
+        rawModels['dailyAutoDiagnoseLimit'],
+        DEFAULT_DAILY_AUTO_DIAGNOSE_LIMIT,
+      );
       this.diagnosis = parseRoleBinding(rawModels['diagnosis']);
       this.assetReview = parseRoleBinding(rawModels['assetReview']);
       this.updatedAt = readPositiveInt(rawModels['updatedAt']) ?? 0;
@@ -1219,6 +1297,7 @@ export class LlmConfigManager {
     const payload: PersistedModelsFile = {
       version: 1,
       enabled: this.enabled,
+      dailyAutoDiagnoseLimit: this.dailyAutoDiagnoseLimit,
       ...(this.diagnosis !== undefined ? { diagnosis: this.diagnosis } : {}),
       ...(this.assetReview !== undefined ? { assetReview: this.assetReview } : {}),
       profiles: this.customProfiles,

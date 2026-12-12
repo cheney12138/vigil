@@ -3,14 +3,22 @@ import type {
   AssetCandidate,
   AssetDecisionRequest,
   AssetDecisionResult,
+  AssetDismissReason,
   AssetExportKind,
+  AssetWorkbenchSnapshot,
   CommandBaselineStats,
   DiscoveredSession,
+  DistillPolicyConfig,
   FactEvent,
   L2DiagnosisRequest,
   ProcessProbeResult,
+  ProjectCausalDossier,
+  ProjectRetrospectiveReport,
+  ProjectRetrospectiveSnapshot,
   SemanticAnnotation,
+  SemanticVerdictInput,
   SessionProjection,
+  SignalAtom,
   WorkspaceGroundTruth,
 } from '../domain/types.js';
 
@@ -58,7 +66,7 @@ export interface SessionEnginePort {
   getFactById(factId: string): FactEvent | undefined;
 }
 
-import type { LlmUsageRecord, LlmUsageSummary } from './live.js';
+import type { LlmUsageAuditSnapshot, LlmUsageRecord, LlmUsageSummary } from './live.js';
 
 /**
  * Outbound Port: Persistent local cache for L2 semantic annotations.
@@ -76,6 +84,7 @@ export interface SemanticCachePort {
 export interface UsageLedgerPort {
   record(entry: LlmUsageRecord): void;
   getSummary(): LlmUsageSummary;
+  getAuditSnapshot?(options?: { readonly limit?: number; readonly nowMs?: number }): LlmUsageAuditSnapshot;
 }
 
 /**
@@ -149,6 +158,70 @@ export interface AssetWorkbenchPort {
     readonly assetIds?: readonly string[];
     readonly purgeAllActive?: boolean;
   }): number;
+  getWorkbenchSnapshot?(options?: {
+    readonly hasLlmConfigured?: boolean;
+    readonly nowMs?: number;
+  }): AssetWorkbenchSnapshot;
+  refreshSnapshotAfterMutation?(options?: {
+    readonly hasLlmConfigured?: boolean;
+    readonly nowMs?: number;
+    readonly removedCandidateId?: string;
+    readonly restoredAssetId?: string;
+    readonly pruneCoveredSkills?: boolean;
+    readonly refreshObservability?: boolean;
+  }): AssetWorkbenchSnapshot;
+  updateDistillPolicy?(patch: Partial<DistillPolicyConfig>): DistillPolicyConfig;
+  rescueRejectedCandidate?(fingerprint: string): boolean;
+  dismissMigrationNotice?(): void;
+  handleLiveDistillAction?(input: {
+    readonly promptId: string;
+    readonly action: 'promote' | 'dismiss';
+    readonly dismissReason?: AssetDismissReason;
+  }): AssetDecisionResult;
+  getPendingSemanticBatch?(): readonly SignalAtom[];
+  applySemanticVerdict?(fingerprint: string, verdict: SemanticVerdictInput): void;
+  needsV2MigrationScan?(): boolean;
+  markV2MigrationCompleted?(stats: {
+    readonly filteredCount: number;
+    readonly preservedActiveCount: number;
+  }): void;
+  runV2MigrationScanIfNeeded?(): AssetWorkbenchSnapshot | undefined;
+  disableActiveAsset?(assetId: string): { readonly ok: boolean; readonly message: string };
+  promoteActiveAssetToGlobal?(assetId: string): { readonly ok: boolean; readonly message: string };
+  demoteActiveAssetToProject?(assetId: string): { readonly ok: boolean; readonly message: string };
+  reconcileDiskTruth?(): { readonly archivedAssetIds: readonly string[] };
+  syncExternalPolicyRuleDeleted?(ruleId: string): {
+    readonly affectedAssetIds: readonly string[];
+    readonly snapshotChanged: boolean;
+  };
+  syncExternalPolicyRuleUpserted?(
+    ruleId: string,
+    patch?: {
+      readonly pattern?: string;
+      readonly action?: string;
+      readonly enabled?: boolean;
+    },
+  ): {
+    readonly affectedAssetIds: readonly string[];
+    readonly snapshotChanged: boolean;
+  };
+  recordRetrospectiveDismissalNegativeSample?(params: {
+    readonly projectKey: string;
+    readonly title: string;
+    readonly category: string;
+    readonly pattern?: string;
+  }): void;
+}
+
+/**
+ * Outbound Port: Idle lightweight semantic judge for ambiguous correction atoms.
+ */
+export interface SemanticJudgePort {
+  readonly modelId: string;
+  judgeBatch(
+    atoms: readonly SignalAtom[],
+    options?: { readonly maxItems?: number; readonly manual?: boolean },
+  ): Promise<ReadonlyMap<string, SemanticVerdictInput>>;
 }
 
 export interface WaveCheckpointCaptureResult {
@@ -216,6 +289,27 @@ export interface OrchestratorBridgePort {
   readonly provider: string;
   canHandle(input: { readonly cwd?: string; readonly issueId?: string }): boolean;
   postFollowUpComment(request: OrchestratorCommentRequest): Promise<OrchestratorCommentResult>;
+}
+
+/**
+ * Outbound Port: Layer 3 LLM synthesizer for per-project deep retrospective reports.
+ */
+export interface ProjectRetrospectiveSynthesizerPort {
+  readonly modelId: string;
+  synthesize(dossier: ProjectCausalDossier): Promise<ProjectRetrospectiveReport>;
+}
+
+export type RetrospectiveItemDecisionAction = 'adopt' | 'dismiss';
+
+export interface RetrospectiveDecisionResult {
+  readonly ok: boolean;
+  readonly projectKey: string;
+  readonly itemId: string;
+  readonly action: RetrospectiveItemDecisionAction;
+  readonly message: string;
+  readonly adoptedAssetId?: string;
+  readonly targetPath?: string;
+  readonly snapshot: ProjectRetrospectiveSnapshot;
 }
 
 export * from './live.js';

@@ -30,7 +30,7 @@ import type {
   LlmUsageRecord,
   UsageLedgerPort,
 } from '../../ports/index.js';
-import { callLlmCompletion, type LlmTokenUsage } from './llm-http-client.js';
+import { callLlmCompletion, LlmHttpError, type LlmTokenUsage } from './llm-http-client.js';
 
 export interface OpenAIAssetReviewerOptions {
   readonly baseUrl: string;
@@ -71,13 +71,13 @@ const EMPTY_USAGE: LlmTokenUsage = {
 
 class ReviewerResponseError extends Error {}
 
-const REVIEW_SYSTEM_PROMPT = `你是 Vigil 的资深工程规范审查官。你的职责是客观评估从开发轨迹提取的候选规范，判断它是否真正有长期沉淀价值、是否已被现有规则覆盖、是否有范围过宽或误伤风险，并给出 1~2 个更精准的可落地修订版。
+const REVIEW_SYSTEM_PROMPT = `你是 Vigil 的规则解读与审查顾问。你的首要任务是用直白、客观的语言帮用户看懂：这条规则为什么会被沉淀出来、适用范围与不该拦的边界在哪里、存在哪些误伤或覆盖风险，以及到底值不值得开启；修订草案 "proposals" 为可选项（0~2 条），仅当改写文案、收窄范围或升维为 L3 硬门禁能明显改善规则质量时再提供（在精修模式下则按用户指令必须返回修订方案）。
 
 你必须严格输出单个纯 JSON 对象，不要输出任何 markdown 围栏外的解释、寒暄或杂文本。
 
 ## 四种 verdict 判定标准
-- "promote"：高价值，建议直接沉淀（仍可附 1 个更精炼版或 L3 硬门禁升维版）。
-- "narrow_scope"：核心有效但作用域太宽或缺少前置条件，必须给出 1~2 个收窄边界后的修订版。
+- "promote"：高价值，建议直接沉淀（如需要可附 0~2 个更精炼版或 L3 硬门禁升维版）。
+- "narrow_scope"：核心有效但作用域太宽或缺少前置条件，建议说明边界风险并给出收窄建议（proposals 可附 0~2 个修订版）。
 - "redundant"：已被现有规则同义覆盖，必须填写 "coveredBy": { "filePath": "...", "excerpt": "..." }。
 - "low_value"：一次性调试噪音或过度拟合，建议忽略（若用户后续点「精修」仍可重写）。
 
@@ -86,10 +86,18 @@ const REVIEW_SYSTEM_PROMPT = `你是 Vigil 的资深工程规范审查官。你�
 1. "draftContent" 必须是合法的 JSON 字符串（内容为 CommandGuardRule \`{ "id": string, "pattern": string, "action": "deny"|"confirm", "reason": string }\` 或包装对象 \`{ "kind": "commandGuard"|"codeRule", "rule": {...} }\`），pattern/forbidPattern 严禁为空或 ".*" / ".+" 等全匹配。
 2. 必须附带 2 条 "previewExamples"：1 条 \`outcome: "block"\`（预期命中拦截的输入）与 1 条 \`outcome: "allow"\`（预期放行的正常输入）。
 
+## L2 可执行技能（exportKind = "l2_skill"）润色要求
+当候选规范或某条 proposal 的 exportKind 为 "l2_skill" 时：
+1. 审查与润色重点：触发描述是否清晰且写明「仅限当前仓库」、适用场景是否精准、步骤说明与失败排查是否实用；
+2. 严格安全红线：若给出 exportKind = "l2_skill" 的 proposal，**必须原样保留** \`<!-- vigil-executable-skill slug=... -->\` 注释以及 \`\`\`bash 代码块中的每一条命令行（**严禁篡改、增删或改写命令本体**），仅允许润色标题、\`触发描述：...\`、\`## 适用场景\`、\`## 失败排查\` 与步骤中文说明。
+
 ## 输出 JSON Schema
 {
   "verdict": "promote" | "narrow_scope" | "redundant" | "low_value",
   "summary": "1~2 句客观审查结论（中文）",
+  "whyDistilled": "1~2 句大白话说明起因与历史表现：为什么会沉淀出这条规则",
+  "applicability": "说明适用范围与不该拦的边界：什么时候生效、哪些正常情况不该误伤",
+  "adoptionAdvice": "直白给出是否值得开启/沉淀的建议与理由",
   "risks": ["潜在误伤、覆盖冲突或边界风险（可为空数组）"],
   "coveredBy": { "filePath": "已覆盖该规范的现有文件路径", "excerpt": "对应规则原文片段" },
   "proposals": [
@@ -141,13 +149,64 @@ function formatContextBlock(context: AssetReviewContext): string {
       ? context.existingRulesExcerpt.trim()
       : '（暂无现有规则摘录）';
 
+  const detectorLine =
+    candidate.detectorLabel !== undefined || candidate.detectorId !== undefined
+      ? `\n- detector: ${candidate.detectorLabel ?? candidate.detectorId}${
+          candidate.detectorLabel !== undefined && candidate.detectorId !== undefined
+            ? ` (${candidate.detectorId})`
+            : ''
+        }`
+      : '';
+
+  const downgradedLine =
+    candidate.downgradedFromL3Reason !== undefined &&
+    candidate.downgradedFromL3Reason.trim().length > 0
+      ? `\n- downgradedFromL3Reason: ${candidate.downgradedFromL3Reason.trim()}`
+      : '';
+
+  const shadowReplay = candidate.shadowReplay;
+  const shadowReplayBlock =
+    shadowReplay !== undefined
+      ? `\n\n## 历史影子回放（Shadow Replay）
+- windowDays: ${shadowReplay.windowDays}
+- matchedFailureCount: ${shadowReplay.matchedFailureCount}
+- falsePositiveCount: ${shadowReplay.potentialFalsePositiveCount}${
+          shadowReplay.overBroadWarning !== undefined
+            ? `\n- overBroadWarning: ${shadowReplay.overBroadWarning}`
+            : ''
+        }${
+          shadowReplay.sampleMatches !== undefined && shadowReplay.sampleMatches.length > 0
+            ? `\n- sampleMatchedCommands:\n${shadowReplay.sampleMatches
+                .slice(0, 5)
+                .map((cmd) => `  - ${cmd}`)
+                .join('\n')}`
+            : ''
+        }${
+          shadowReplay.sampleFalsePositives !== undefined &&
+          shadowReplay.sampleFalsePositives.length > 0
+            ? `\n- sampleFalsePositives:\n${shadowReplay.sampleFalsePositives
+                .slice(0, 5)
+                .map((cmd) => `  - ${cmd}`)
+                .join('\n')}`
+            : ''
+        }`
+      : '';
+
+  const l2SkillGuidanceBlock =
+    candidate.exportKind === 'l2_skill'
+      ? `\n\n## L2 可执行技能专项润色提示
+- 这是一条与当前仓库（${candidate.projectName}）绑定的可执行技能工作流（exportKind = "l2_skill"）。
+- 你必须严格遵守命令不可篡改红线：proposal 的 draftContent 中必须原样保留 \`<!-- vigil-executable-skill slug=... -->\` 注释以及 \`\`\`bash 代码块中的每一条命令行（严禁篡改、增删或改写命令本体），仅允许润色标题、\`触发描述：...\`、\`## 适用场景\`、\`## 失败排查\` 与步骤中文说明。
+- 请优先给出 1 条润色版 \`l2_skill\` proposal，确保触发描述明确写明「仅限当前仓库 ${candidate.projectName}」，方便用户一键预览并点击「启用修订版技能」。`
+      : '';
+
   return `## 候选规范信息
 - candidateId: ${candidate.id}
 - sourceDigest: ${context.sourceDigest}
 - scope: ${candidate.scope}
 - projectName: ${candidate.projectName}
 - categoryLabel: ${candidate.categoryLabel}
-- exportKind: ${candidate.exportKind}
+- exportKind: ${candidate.exportKind}${detectorLine}${downgradedLine}
 - hitCount: ${candidate.hitCount}, distinctSessionCount: ${candidate.distinctSessionCount}, confidence: ${candidate.confidence.toFixed(2)}
 - title: ${candidate.title}
 - draftContent:
@@ -157,7 +216,7 @@ ${candidate.draftContent}
 ${optionsText}
 
 ## 证据片段
-${evidencesText}
+${evidencesText}${shadowReplayBlock}${l2SkillGuidanceBlock}
 
 ## 目标仓与托管手册现有规则摘录
 ${existingExcerpt}
@@ -167,9 +226,13 @@ ${dismissedText}`;
 }
 
 function buildReviewUserPrompt(input: AssetAiReviewInput): string {
+  const l2Hint =
+    input.context.candidate.exportKind === 'l2_skill'
+      ? '\n注意：本候选为 L2 可执行技能，请优先给出 1 条润色版 l2_skill proposal（严禁改动 bash 代码块中的任何命令），方便用户一键预览并点击「启用修订版技能」。'
+      : '';
   return `${formatContextBlock(input.context)}
 
-请严格按照 System Prompt 的 JSON Schema 返回本次审查结果（纯 JSON）。`;
+请严格按照 System Prompt 的 JSON Schema 返回本次审查结果（纯 JSON）。${l2Hint}`;
 }
 
 function buildRefineUserPrompt(input: AssetAiRefineInput): string {
@@ -182,6 +245,15 @@ function buildRefineUserPrompt(input: AssetAiRefineInput): string {
           {
             verdict: input.previousReview.verdict,
             summary: input.previousReview.summary,
+            ...(input.previousReview.whyDistilled !== undefined
+              ? { whyDistilled: input.previousReview.whyDistilled }
+              : {}),
+            ...(input.previousReview.applicability !== undefined
+              ? { applicability: input.previousReview.applicability }
+              : {}),
+            ...(input.previousReview.adoptionAdvice !== undefined
+              ? { adoptionAdvice: input.previousReview.adoptionAdvice }
+              : {}),
             risks: input.previousReview.risks,
             coveredBy: input.previousReview.coveredBy,
             proposals: input.previousReview.proposals,
@@ -222,6 +294,12 @@ function readText(value: unknown): string | undefined {
   const trimmed = value.trim();
   if (trimmed.length === 0 || trimmed.toLowerCase() === 'null') return undefined;
   return trimmed;
+}
+
+function readBoundedText(value: unknown, maxChars = 400): string | undefined {
+  const text = readText(value);
+  if (text === undefined) return undefined;
+  return text.length > maxChars ? `${text.slice(0, maxChars - 1)}…` : text;
 }
 
 function parseJson(text: string): unknown {
@@ -370,6 +448,10 @@ function buildAssetAiReview(params: {
   const summary = readText(record['summary']);
   if (summary === undefined) throw new ReviewerResponseError('AI 返回的 summary 不能为空');
 
+  const whyDistilled = readBoundedText(record['whyDistilled']);
+  const applicability = readBoundedText(record['applicability']);
+  const adoptionAdvice = readBoundedText(record['adoptionAdvice']);
+
   const rawRisks = record['risks'];
   const risks: string[] = Array.isArray(rawRisks)
     ? rawRisks.map((r) => readText(r)).filter((r): r is string => r !== undefined)
@@ -384,9 +466,6 @@ function buildAssetAiReview(params: {
   if (requireProposals && proposals.length === 0) {
     throw new ReviewerResponseError('AI 精修未返回可用的修订方案 proposals');
   }
-  if (verdict === 'narrow_scope' && proposals.length === 0) {
-    throw new ReviewerResponseError('verdict 为 narrow_scope 时必须提供 1~2 个修订方案');
-  }
 
   return {
     candidateId: context.candidate.id,
@@ -394,6 +473,9 @@ function buildAssetAiReview(params: {
     modelId,
     verdict,
     summary,
+    ...(whyDistilled !== undefined ? { whyDistilled } : {}),
+    ...(applicability !== undefined ? { applicability } : {}),
+    ...(adoptionAdvice !== undefined ? { adoptionAdvice } : {}),
     risks,
     ...(coveredBy !== undefined ? { coveredBy } : {}),
     proposals,
@@ -481,6 +563,7 @@ export class OpenAIAssetReviewerAdapter implements AssetReviewerPort {
   }): Promise<AssetAiReview> {
     const { context, userPrompt, reason, requireProposals } = params;
     const startedAt = Date.now();
+    let spentUsage: LlmTokenUsage | undefined;
 
     try {
       const completion = await callLlmCompletion({
@@ -495,6 +578,7 @@ export class OpenAIAssetReviewerAdapter implements AssetReviewerPort {
         timeoutMs: this.timeoutMs,
         fetchImpl: this.fetchImpl,
       });
+      spentUsage = completion.usage;
 
       const payload = extractJsonPayload(completion.text);
       const review = buildAssetAiReview({
@@ -514,11 +598,13 @@ export class OpenAIAssetReviewerAdapter implements AssetReviewerPort {
 
       return review;
     } catch (error) {
+      const usage =
+        spentUsage ?? (error instanceof LlmHttpError ? error.usage : undefined) ?? EMPTY_USAGE;
       this.recordUsage({
         context,
         reason,
         outcome: 'degraded',
-        usage: EMPTY_USAGE,
+        usage,
         latencyMs: Date.now() - startedAt,
       });
 

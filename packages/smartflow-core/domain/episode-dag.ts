@@ -72,7 +72,13 @@ export interface HarnessEpisode {
   usedPlanTool: boolean;
   usedSubagent: boolean;
   compactionCount: number;
+  /** 历史兼容口径：input + cache.read + cache.write（含上下文缓存复读） */
   totalInputTokens: number;
+  /**
+   * 真实净消耗口径：burn.input + burn.output + cache.write（不含 cache.read 复读）。
+   * 对齐 usage.ts 双口径约束，避免长会话 KV 缓存复读放大 Token 变化。
+   */
+  netBurnTokens?: number;
   reworkCount: number;
   hasUserCorrection: boolean;
   verifiedPass: boolean;
@@ -806,12 +812,15 @@ function buildEpisodeFromBucket(
 
   let compactionCount = 0;
   let totalInputTokens = 0;
+  let netBurnTokens = 0;
   for (const t of epTurns) {
     if (t.role === "compaction") {
       compactionCount++;
     } else if (t.role === "assistant") {
       totalInputTokens +=
         t.tokens.burn.input + t.tokens.cache.read + t.tokens.cache.write;
+      netBurnTokens +=
+        t.tokens.burn.input + t.tokens.burn.output + t.tokens.cache.write;
     }
   }
 
@@ -853,6 +862,7 @@ function buildEpisodeFromBucket(
     usedSubagent,
     compactionCount,
     totalInputTokens,
+    netBurnTokens,
     reworkCount,
     hasUserCorrection,
     verifiedPass,
@@ -1125,6 +1135,8 @@ function mergeParentEpisodeWithChildren(
   let usedPlanTool = parent.usedPlanTool;
   let compactionCount = parent.compactionCount;
   let totalInputTokens = parent.totalInputTokens;
+  let netBurnTokens = parent.netBurnTokens ?? parent.totalInputTokens;
+  let hasExplicitNetBurn = parent.netBurnTokens !== undefined;
   let reworkCount = parent.reworkCount;
   let hasUserCorrection = parent.hasUserCorrection;
   let verifiedPass = parent.verifiedPass;
@@ -1135,6 +1147,8 @@ function mergeParentEpisodeWithChildren(
     if (child.usedPlanTool) usedPlanTool = true;
     compactionCount += child.compactionCount;
     totalInputTokens += child.totalInputTokens;
+    if (child.netBurnTokens !== undefined) hasExplicitNetBurn = true;
+    netBurnTokens += child.netBurnTokens ?? child.totalInputTokens;
     reworkCount += child.reworkCount;
     if (child.hasUserCorrection) hasUserCorrection = true;
     if (child.verifiedPass) verifiedPass = true;
@@ -1203,6 +1217,7 @@ function mergeParentEpisodeWithChildren(
     usedSubagent: true,
     compactionCount,
     totalInputTokens,
+    ...(hasExplicitNetBurn ? { netBurnTokens } : {}),
     reworkCount,
     hasUserCorrection,
     verifiedPass,

@@ -340,13 +340,13 @@ export const SPECULATIVE_UNVERIFIED_EDIT_CASE: GoldenCase = {
 };
 
 /**
- * 3) Same compile error three times, with reads/edits in between.
+ * 3) Same compile error four times, with reads/edits in between.
  * Expectation: alert + error_loop.
  */
 export const COMPILE_ERROR_LOOP_CASE: GoldenCase = {
   id: 'compile_error_loop',
   name: '同指纹编译错误死循环',
-  description: '同一处类型错误连续三次未修好：改一次 -> 类型检查报同一个 TS2322 -> 换文件读一下再改同一个文件。',
+  description: '同一处类型错误连续四次未修好：改一次 -> 类型检查报同一个 TS2322 -> 换文件读一下再改同一个文件。',
   events: buildSession({
     sessionId: 'golden-error-loop',
     cwd: '/Users/dev/agentpulse-golden',
@@ -371,6 +371,15 @@ export const COMPILE_ERROR_LOOP_CASE: GoldenCase = {
         fingerprint: 'ts2322 type string is not assignable to type number',
       },
       { kind: 'read', path: 'src/render/theme.ts' },
+      { kind: 'edit', path: 'src/render/layout.ts' },
+      {
+        kind: 'verify',
+        command: 'npm run typecheck',
+        ok: false,
+        error: "src/render/layout.ts(44,7): error TS2322: Type 'string' is not assignable to type 'number'.",
+        fingerprint: 'ts2322 type string is not assignable to type number',
+      },
+      { kind: 'read', path: 'src/render/styles.ts' },
       { kind: 'edit', path: 'src/render/layout.ts' },
       {
         kind: 'verify',

@@ -124,6 +124,23 @@ describe('isBenignPluginPreToolHookBlock', () => {
       ),
     ).toBe(false);
   });
+
+  it('recognizes Vigil notch direct answers to ask_question even when reply mentions API Key or git push', () => {
+    expect(
+      isBenignPluginPreToolHookBlock(
+        'tool call denied by pre-tool hook: 用户已在 Vigil 灵动岛直接回答了以下问题：请提供 API Key 配置方式，并确认允许 git push',
+        'other',
+        'ask_question',
+      ),
+    ).toBe(true);
+    expect(
+      isBenignPluginPreToolHookBlock(
+        'blocked by pre-tool hook: 已在 Vigil 灵动岛直接回复确认，无需再次调用 ask_question',
+        'other',
+        'ask_question',
+      ),
+    ).toBe(true);
+  });
 });
 
 describe('AnomalyEngine error_loop plugin hook & non-shell reset behavior', () => {
@@ -190,9 +207,9 @@ describe('AnomalyEngine error_loop plugin hook & non-shell reset behavior', () =
     expect(evaluateErrorLoops(readBuilder.facts).alerts.filter((alert) => alert.code === 'error_loop')).toEqual([]);
   });
 
-  it('still fires error_loop for 3 repeated shell/verify compile failures interleaved with read_file and edit_file successes', () => {
+  it('still fires error_loop for 4 repeated shell/verify compile failures interleaved with read_file and edit_file successes', () => {
     const b = new SessionBuilder().prompt('fix build');
-    for (let index = 0; index < 3; index += 1) {
+    for (let index = 0; index < 4; index += 1) {
       b.action({ tool: 'read_file', category: 'inspect', targetPath: 'src/a.ts' }, false);
       b.action({ tool: 'edit_file', category: 'mutate', targetPath: 'src/a.ts' }, false);
       b.action(
@@ -210,12 +227,12 @@ describe('AnomalyEngine error_loop plugin hook & non-shell reset behavior', () =
     const alert = result.alerts.find((candidate) => candidate.code === 'error_loop');
     expect(alert).toBeDefined();
     expect(alert?.severity).toBe('alert');
-    expect(alert?.metricValue).toBe(3);
+    expect(alert?.metricValue).toBe(4);
   });
 
-  it('still fires error_loop when the same non-shell tool fails 3 times consecutively without any intervening success', () => {
+  it('still fires error_loop when the same non-shell tool fails 4 times consecutively without any intervening success', () => {
     const b = new SessionBuilder().prompt('edit file');
-    for (let index = 0; index < 3; index += 1) {
+    for (let index = 0; index < 4; index += 1) {
       b.action(
         {
           tool: 'edit_file',
@@ -231,12 +248,12 @@ describe('AnomalyEngine error_loop plugin hook & non-shell reset behavior', () =
     const alert = result.alerts.find((candidate) => candidate.code === 'error_loop');
     expect(alert).toBeDefined();
     expect(alert?.severity).toBe('alert');
-    expect(alert?.metricValue).toBe(3);
+    expect(alert?.metricValue).toBe(4);
   });
 
   it('still fires error_loop when a hard pre-tool security hook repeatedly denies rm -rf', () => {
     const b = new SessionBuilder().prompt('cleanup');
-    for (let index = 0; index < 3; index += 1) {
+    for (let index = 0; index < 4; index += 1) {
       b.action(
         {
           tool: 'bash',
@@ -251,7 +268,31 @@ describe('AnomalyEngine error_loop plugin hook & non-shell reset behavior', () =
     const result = evaluateErrorLoops(b.facts, 'cleanup');
     const alert = result.alerts.find((candidate) => candidate.code === 'error_loop');
     expect(alert).toBeDefined();
-    expect(alert?.metricValue).toBe(3);
+    expect(alert?.metricValue).toBe(4);
+  });
+
+  it('does not trigger error_loop on 5 consecutive Vigil notch ask_question pre-tool hook replies containing API Key / git push', () => {
+    const b = new SessionBuilder().prompt('interactive setup');
+    const replies = [
+      'tool call denied by pre-tool hook: 用户已在 Vigil 灵动岛直接回答了以下问题：选择本地配置 API Key（无需 git push）',
+      'tool call denied by pre-tool hook: 用户已在 Vigil 灵动岛直接回答了以下问题：使用环境变量里的 API Key',
+      'tool call denied by pre-tool hook: 用户已在 Vigil 灵动岛直接回答了以下问题：仅构建本地产物，不要执行 git push',
+      'tool call denied by pre-tool hook: 已在 Vigil 灵动岛直接确认（保留现有 API Key，跳过 git push），无需再次调用 ask_question',
+      'tool call denied by pre-tool hook: 用户已在 Vigil 灵动岛直接回答了以下问题：全部确认完毕',
+    ];
+    for (const errorSummary of replies) {
+      b.action(
+        {
+          tool: 'ask_question',
+          category: 'other',
+          errorSummary,
+        },
+        true,
+      );
+    }
+
+    const result = evaluateErrorLoops(b.facts, 'interactive setup');
+    expect(result.alerts.filter((alert) => alert.code === 'error_loop')).toEqual([]);
   });
 
   it('deduplicates same-batch parallel read_file errors dispatched before first error returns (no false error_loop)', () => {
@@ -271,9 +312,9 @@ describe('AnomalyEngine error_loop plugin hook & non-shell reset behavior', () =
     expect(result.alerts.filter((alert) => alert.code === 'error_loop')).toEqual([]);
   });
 
-  it('still fires error_loop for 3 sequential read_file or run_command errors and marks resolved when same non-shell tool later succeeds', () => {
+  it('still fires error_loop for 4 sequential read_file or run_command errors and marks resolved when same non-shell tool later succeeds', () => {
     const seqRead = new SessionBuilder().prompt('read sequentially');
-    for (let index = 0; index < 3; index += 1) {
+    for (let index = 0; index < 4; index += 1) {
       seqRead.action(
         {
           tool: 'read_file',
@@ -287,10 +328,10 @@ describe('AnomalyEngine error_loop plugin hook & non-shell reset behavior', () =
     const seqReadRes = evaluateErrorLoops(seqRead.facts, 'read sequentially');
     const seqReadAlert = seqReadRes.alerts.find((candidate) => candidate.code === 'error_loop');
     expect(seqReadAlert).toBeDefined();
-    expect(seqReadAlert?.metricValue).toBe(3);
+    expect(seqReadAlert?.metricValue).toBe(4);
     expect(seqReadAlert?.resolved).toBeUndefined();
 
-    // When a 4th read_file call succeeds afterwards, the non-shell error_loop is marked resolved
+    // When a 5th read_file call succeeds afterwards, the non-shell error_loop is marked resolved
     seqRead.action({ tool: 'read_file', category: 'inspect', targetPath: '/abs/ok.ts' }, false);
     const resolvedRes = evaluateErrorLoops(seqRead.facts, 'read sequentially');
     const resolvedAlert = resolvedRes.alerts.find((candidate) => candidate.code === 'error_loop');
@@ -298,7 +339,7 @@ describe('AnomalyEngine error_loop plugin hook & non-shell reset behavior', () =
     expect(resolvedRes.health).toBe('healthy');
 
     const seqCmd = new SessionBuilder().prompt('run command');
-    for (let index = 0; index < 3; index += 1) {
+    for (let index = 0; index < 4; index += 1) {
       seqCmd.action(
         {
           tool: 'run_command',
@@ -312,7 +353,7 @@ describe('AnomalyEngine error_loop plugin hook & non-shell reset behavior', () =
     const seqCmdRes = evaluateErrorLoops(seqCmd.facts, 'run command');
     const seqCmdAlert = seqCmdRes.alerts.find((candidate) => candidate.code === 'error_loop');
     expect(seqCmdAlert).toBeDefined();
-    expect(seqCmdAlert?.metricValue).toBe(3);
+    expect(seqCmdAlert?.metricValue).toBe(4);
   });
 });
 
@@ -364,7 +405,7 @@ describe('isBenignUpstreamRetryError & upstream retry exemption', () => {
       },
       true,
     );
-    for (let index = 0; index < 3; index += 1) {
+    for (let index = 0; index < 4; index += 1) {
       b.action(
         {
           tool: 'bash',
@@ -379,6 +420,6 @@ describe('isBenignUpstreamRetryError & upstream retry exemption', () => {
     const result = evaluateErrorLoops(b.facts, 'fix tests');
     const alert = result.alerts.find((candidate) => candidate.code === 'error_loop');
     expect(alert).toBeDefined();
-    expect(alert?.metricValue).toBe(3);
+    expect(alert?.metricValue).toBe(4);
   });
 });

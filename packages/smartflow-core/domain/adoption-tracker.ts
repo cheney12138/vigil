@@ -289,6 +289,13 @@ function buildPlaybookIntervals(
     if (activeInEvent) {
       if (openStart === null) {
         openStart = ev.adoptedAt;
+      } else if (
+        ev.action === "enabled" &&
+        ev.note === "promoted_to_top" &&
+        ev.adoptedAt > openStart
+      ) {
+        intervals.push({ start: openStart, end: ev.adoptedAt });
+        openStart = ev.adoptedAt;
       }
     } else if (openStart !== null) {
       intervals.push({ start: openStart, end: ev.adoptedAt });
@@ -349,10 +356,15 @@ function formatAbEvidenceSummary(delta: AdoptionScaleDelta): string | undefined 
       text: `单文件耗时 ${formatSignedPct(delta.durationPerFileDeltaRatio)}`,
     });
   }
+  // Token 单文件波动方差偏高：开启前后均满 10 个样本按常规门槛展示；小样本期仅展示极端波动，避免误导
+  const hasStableTokenSamples =
+    delta.before.sampleCount >= 10 && delta.after.sampleCount >= 10;
+  const tokenUpThreshold = hasStableTokenSamples ? 0.35 : 0.8;
+  const tokenDownThreshold = hasStableTokenSamples ? -0.2 : -0.35;
   if (
     delta.tokensPerFileDeltaRatio !== null &&
-    (delta.tokensPerFileDeltaRatio >= 0.35 ||
-      delta.tokensPerFileDeltaRatio <= -0.2)
+    (delta.tokensPerFileDeltaRatio >= tokenUpThreshold ||
+      delta.tokensPerFileDeltaRatio <= tokenDownThreshold)
   ) {
     items.push({
       priority: 5,
@@ -483,18 +495,19 @@ function evaluatePlaybookForAgent(
   const scaleLabel: ScaleBucket | "M/L" =
     playbookId === "small-task-fast-path" ? "S" : "M/L";
   const delta = buildScaleDelta(scaleLabel, beforeEps, afterEps);
-  const afterSampleCount = afterEps.length;
+  let afterSampleCount = afterEps.length;
   const beforeSampleCount = beforeEps.length;
 
   let complianceRate = 0;
   let complianceDelta: number | null = null;
+  let parAfter: HarnessEpisode[] = [];
 
   if (playbookId === "checklist-anchoring") {
     complianceRate =
       afterSampleCount > 0 ? round4(delta.after.planUsageRate) : 0;
     complianceDelta = delta.planUsageDelta;
   } else if (playbookId === "disjoint-parallel-subagents") {
-    const parAfter = afterEps.filter(isParallelCandidateEpisode);
+    parAfter = afterEps.filter(isParallelCandidateEpisode);
     if (parAfter.length >= 2) {
       complianceRate = round4(
         parAfter.filter((ep) => ep.usedSubagent).length / parAfter.length,
@@ -534,6 +547,10 @@ function evaluatePlaybookForAgent(
 
   const hasEnoughAfter = afterSampleCount >= opts.minSamples;
   const hasEnoughBefore = beforeSampleCount >= opts.minSamples;
+  const isParallelInsufficientSamples =
+    playbookId === "disjoint-parallel-subagents" &&
+    parAfter.length < opts.minSamples &&
+    complianceRate < opts.complianceLowThreshold;
 
   let netBenefitScore: number | null = null;
   let status: AdoptionEvaluationStatus;
@@ -541,7 +558,12 @@ function evaluatePlaybookForAgent(
   const warnings: string[] = [];
   let recommendation: string;
 
-  if (!hasEnoughAfter) {
+  if (isParallelInsufficientSamples) {
+    afterSampleCount = parAfter.length;
+    status = "insufficient_samples";
+    verdict = "pending_samples";
+    recommendation = `可并行任务样本仅 ${parAfter.length}/${opts.minSamples}，继续积累后再评估。`;
+  } else if (!hasEnoughAfter) {
     status = "insufficient_samples";
     verdict = "pending_samples";
     recommendation = `采纳后样本仅 ${afterSampleCount}/${opts.minSamples}，继续积累样本后再评估。`;

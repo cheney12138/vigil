@@ -1,0 +1,436 @@
+import { describe, expect, it } from 'vitest';
+
+import {
+  buildDistilledObservabilitySummary,
+  evaluateDistilledActiveRule,
+  type DistilledActiveRuleItem,
+  type DistilledRuleAuditRecord,
+} from '../../src/domain/distillation/index.js';
+
+describe('distilled active rule observability domain evaluator', () => {
+  describe('L3_HOOK (hard_guard)', () => {
+    it('marks rule as noisy when overrideAllowCount >= 2 and overrideRate > 0.3', () => {
+      const res = evaluateDistilledActiveRule({
+        level: 'L3_HOOK',
+        activeDays: 10,
+        observedSessions: 8,
+        denyCount: 1,
+        confirmCount: 1,
+        overrideAllowCount: 2,
+        warnCount: 0,
+      });
+
+      expect(res.ruleKind).toBe('hard_guard');
+      expect(res.totalHits).toBe(4);
+      expect(res.precisionRate).toBeCloseTo(0.5, 5);
+      expect(res.status).toBe('noisy');
+      expect(res.statusLabel).toBe('误伤偏多');
+      expect(res.recommendation).toBe('narrow');
+      expect(res.recommendationLabel).toBe('建议收窄或关闭');
+      expect(res.verdictReason).toContain('人工放行 2 次');
+    });
+
+    it('marks rule as noisy when overbroadRegex is true even with 0 hits', () => {
+      const res = evaluateDistilledActiveRule({
+        level: 'L3_HOOK',
+        activeDays: 3,
+        observedSessions: 2,
+        overbroadRegex: true,
+      });
+
+      expect(res.status).toBe('noisy');
+      expect(res.recommendation).toBe('narrow');
+      expect(res.precisionRate).toBeUndefined();
+    });
+
+    it('marks rule as effective when deny/confirm/warn > 0 and overrideRate <= 0.3', () => {
+      const res = evaluateDistilledActiveRule({
+        level: 'L3_HOOK',
+        activeDays: 5,
+        observedSessions: 4,
+        denyCount: 3,
+        confirmCount: 1,
+        overrideAllowCount: 1,
+        warnCount: 1,
+      });
+
+      expect(res.totalHits).toBe(6);
+      expect(res.precisionRate).toBeCloseTo(5 / 6, 5);
+      expect(res.status).toBe('effective');
+      expect(res.statusLabel).toBe('生效中');
+      expect(res.recommendation).toBe('keep');
+      expect(res.recommendationLabel).toBe('继续保留');
+      expect(res.verdictReason).toContain('已命中 6 次');
+    });
+
+    it('marks rule as unnecessary after 14+ active days and 5+ sessions with 0 hits', () => {
+      const res = evaluateDistilledActiveRule({
+        level: 'L3_HOOK',
+        activeDays: 14,
+        observedSessions: 5,
+      });
+
+      expect(res.status).toBe('unnecessary');
+      expect(res.statusLabel).toBe('长期未命中');
+      expect(res.recommendation).toBe('disable');
+      expect(res.recommendationLabel).toBe('可考虑关闭');
+      expect(res.verdictReason).toContain('14 天');
+      expect(res.verdictReason).toContain('5 个会话');
+    });
+
+    it('marks rule as observing before 14 days or 5 sessions with 0 hits', () => {
+      const res = evaluateDistilledActiveRule({
+        level: 'L3_HOOK',
+        activeDays: 10,
+        observedSessions: 4,
+      });
+
+      expect(res.status).toBe('observing');
+      expect(res.statusLabel).toBe('观察中');
+      expect(res.recommendation).toBe('keep');
+      expect(res.recommendationLabel).toBe('继续观察');
+    });
+  });
+
+  describe('L1_RULE (soft_rule)', () => {
+    it('marks rule as violated when violationCount >= 2 or afterRecurrenceCount >= 2 or isViolatedStatus', () => {
+      const byViolations = evaluateDistilledActiveRule({
+        level: 'L1_RULE',
+        activeDays: 6,
+        observedSessions: 5,
+        handbookReadCount: 1,
+        violationCount: 2,
+      });
+      expect(byViolations.ruleKind).toBe('soft_rule');
+      expect(byViolations.totalHits).toBe(3);
+      expect(byViolations.status).toBe('violated');
+      expect(byViolations.statusLabel).toBe('多次未遵守');
+      expect(byViolations.recommendation).toBe('upgrade_to_l3');
+      expect(byViolations.recommendationLabel).toBe('建议升为硬拦截');
+
+      const byRecurrence = evaluateDistilledActiveRule({
+        level: 'L1_RULE',
+        activeDays: 6,
+        observedSessions: 5,
+        afterRecurrenceCount: 3,
+      });
+      expect(byRecurrence.status).toBe('violated');
+      expect(byRecurrence.verdictReason).toContain('复发 3 次');
+
+      const byFlag = evaluateDistilledActiveRule({
+        level: 'L1_RULE',
+        activeDays: 2,
+        observedSessions: 1,
+        isViolatedStatus: true,
+      });
+      expect(byFlag.status).toBe('violated');
+    });
+
+    it('marks rule as effective when before/after recurrence drops or handbook read without recurrence', () => {
+      const dropped = evaluateDistilledActiveRule({
+        level: 'L1_RULE',
+        activeDays: 10,
+        observedSessions: 6,
+        beforeRecurrenceCount: 4,
+        afterRecurrenceCount: 1,
+      });
+      expect(dropped.status).toBe('effective');
+      expect(dropped.recommendation).toBe('keep');
+      expect(dropped.verdictReason).toContain('降至 1 次');
+
+      const readNoRecur = evaluateDistilledActiveRule({
+        level: 'L1_RULE',
+        activeDays: 3,
+        observedSessions: 2,
+        handbookReadCount: 2,
+        afterRecurrenceCount: 0,
+      });
+      expect(readNoRecur.status).toBe('effective');
+      expect(readNoRecur.verdictReason).toContain('查阅 2 次');
+    });
+
+    it('marks rule as unnecessary after 14+ days and 5+ sessions with zero reads and zero recurrences', () => {
+      const res = evaluateDistilledActiveRule({
+        level: 'L1_RULE',
+        activeDays: 15,
+        observedSessions: 6,
+        handbookReadCount: 0,
+        beforeRecurrenceCount: 0,
+        afterRecurrenceCount: 0,
+      });
+      expect(res.status).toBe('unnecessary');
+      expect(res.recommendation).toBe('disable');
+    });
+
+    it('marks rule as observing otherwise', () => {
+      const res = evaluateDistilledActiveRule({
+        level: 'L1_RULE',
+        activeDays: 5,
+        observedSessions: 2,
+        handbookReadCount: 0,
+      });
+      expect(res.status).toBe('observing');
+      expect(res.recommendation).toBe('keep');
+    });
+  });
+
+  describe('L2_SKILL (script)', () => {
+    it('evaluates effective, unnecessary, and observing states for L2 scripts', () => {
+      const eff = evaluateDistilledActiveRule({
+        level: 'L2_SKILL',
+        activeDays: 4,
+        observedSessions: 3,
+        scriptRunCount: 2,
+      });
+      expect(eff.ruleKind).toBe('script');
+      expect(eff.totalHits).toBe(2);
+      expect(eff.status).toBe('effective');
+      expect(eff.recommendation).toBe('keep');
+
+      const unnec = evaluateDistilledActiveRule({
+        level: 'L2_SKILL',
+        activeDays: 20,
+        observedSessions: 10,
+        scriptRunCount: 0,
+      });
+      expect(unnec.status).toBe('unnecessary');
+      expect(unnec.recommendation).toBe('downgrade_to_l1');
+      expect(unnec.recommendationLabel).toBe('可降为文字规矩');
+      expect(unnec.verdictReason).toContain('可降为文字规矩');
+
+      const obs = evaluateDistilledActiveRule({
+        level: 'L2_SKILL',
+        activeDays: 3,
+        observedSessions: 2,
+        scriptRunCount: 0,
+      });
+      expect(obs.status).toBe('observing');
+      expect(obs.recommendation).toBe('keep');
+
+      // Bypass >= 2 and > totalHits suggests upgrading to L3 delivery gate when eligible
+      const bypassed = evaluateDistilledActiveRule({
+        level: 'L2_SKILL',
+        activeDays: 7,
+        observedSessions: 6,
+        scriptRunCount: 1,
+        bypassCount: 3,
+      });
+      expect(bypassed.status).toBe('violated');
+      expect(bypassed.statusLabel).toBe('多次被绕过');
+      expect(bypassed.recommendation).toBe('upgrade_to_l3');
+      expect(bypassed.recommendationLabel).toBe('建议设为必跑验收');
+      expect(bypassed.verdictReason).toContain('绕过 3 次');
+      expect(bypassed.verdictReason).toContain('实际调用 1 次');
+      expect(bypassed.verdictReason).toContain('建议设为提交前必跑验收');
+
+      // Non-verification skill (deliveryGateEligible: false) does not suggest upgrading to L3 gate
+      const bypassedNonVerification = evaluateDistilledActiveRule({
+        level: 'L2_SKILL',
+        activeDays: 7,
+        observedSessions: 6,
+        scriptRunCount: 1,
+        bypassCount: 3,
+        deliveryGateEligible: false,
+      });
+      expect(bypassedNonVerification.status).toBe('observing');
+      expect(bypassedNonVerification.statusLabel).toBe('观察中');
+      expect(bypassedNonVerification.recommendation).toBe('keep');
+      expect(bypassedNonVerification.recommendationLabel).toBe('继续观察');
+      expect(bypassedNonVerification.verdictReason).toContain('绕过 3 次');
+      expect(bypassedNonVerification.verdictReason).toContain('可继续观察或降为文字规矩');
+
+      // Effective with partial bypass notes bypass count while keeping
+      const effWithBypass = evaluateDistilledActiveRule({
+        level: 'L2_SKILL',
+        activeDays: 7,
+        observedSessions: 6,
+        scriptRunCount: 3,
+        bypassCount: 2,
+      });
+      expect(effWithBypass.status).toBe('effective');
+      expect(effWithBypass.recommendation).toBe('keep');
+      expect(effWithBypass.verdictReason).toContain('绕过 2 次');
+
+      // Delivery gate active with gate blocks or script runs
+      const gateActive = evaluateDistilledActiveRule({
+        level: 'L2_SKILL',
+        activeDays: 5,
+        observedSessions: 4,
+        scriptRunCount: 1,
+        deliveryGateEnabled: true,
+        gateBlockCount: 2,
+      });
+      expect(gateActive.status).toBe('effective');
+      expect(gateActive.statusLabel).toBe('提交前必检');
+      expect(gateActive.recommendation).toBe('keep');
+      expect(gateActive.recommendationLabel).toBe('保持必跑验收');
+      expect(gateActive.verdictReason).toContain('1 次');
+      expect(gateActive.verdictReason).toContain('拦停提醒 2 次');
+
+      // Delivery gate bound with 0 hits & 0 blocks stays observing
+      const gateObserving = evaluateDistilledActiveRule({
+        level: 'L2_SKILL',
+        activeDays: 20,
+        observedSessions: 10,
+        scriptRunCount: 0,
+        deliveryGateEnabled: true,
+        gateBlockCount: 0,
+      });
+      expect(gateObserving.status).toBe('observing');
+      expect(gateObserving.statusLabel).toBe('提交前守护中');
+      expect(gateObserving.recommendation).toBe('keep');
+      expect(gateObserving.recommendationLabel).toBe('保持必跑验收');
+    });
+  });
+
+  describe('buildDistilledObservabilitySummary', () => {
+    it('aggregates active rule counts and 30-day audit events accurately', () => {
+      const nowMs = 1_800_000_000_000;
+      const baseItem = {
+        scope: 'project' as const,
+        projectName: 'demo',
+        adoptedAt: nowMs - 10 * 86_400_000,
+        activeDays: 10,
+        targetPaths: ['~/.vigil/projects/demo/rules.json'],
+        ruleIds: ['r1'],
+        contentPreview: 'preview',
+        denyCount: 0,
+        confirmCount: 0,
+        overrideAllowCount: 0,
+        warnCount: 0,
+        violationCount: 0,
+        handbookReadCount: 0,
+        observedSessions: 6,
+      };
+
+      const activeRules: DistilledActiveRuleItem[] = [
+        {
+          ...baseItem,
+          assetId: 'a1',
+          title: 'Effective rule',
+          ruleKind: 'hard_guard',
+          level: 'L3_HOOK',
+          status: 'effective',
+          statusLabel: '生效中',
+          verdictReason: 'ok',
+          recommendation: 'keep',
+          recommendationLabel: '继续保留',
+          totalHits: 3,
+          denyCount: 3,
+        },
+        {
+          ...baseItem,
+          assetId: 'a2',
+          title: 'Noisy rule',
+          ruleKind: 'hard_guard',
+          level: 'L3_HOOK',
+          status: 'noisy',
+          statusLabel: '误伤偏多',
+          verdictReason: 'noisy',
+          recommendation: 'narrow',
+          recommendationLabel: '建议收窄或关闭',
+          totalHits: 4,
+          overrideAllowCount: 3,
+        },
+        {
+          ...baseItem,
+          assetId: 'a3',
+          title: 'Violated rule',
+          ruleKind: 'soft_rule',
+          level: 'L1_RULE',
+          status: 'violated',
+          statusLabel: '多次未遵守',
+          verdictReason: 'violated',
+          recommendation: 'upgrade_to_l3',
+          recommendationLabel: '建议升为硬拦截',
+          totalHits: 2,
+          violationCount: 2,
+        },
+        {
+          ...baseItem,
+          assetId: 'a4',
+          title: 'Unnecessary rule',
+          ruleKind: 'script',
+          level: 'L2_SKILL',
+          status: 'unnecessary',
+          statusLabel: '长期未命中',
+          verdictReason: 'unused',
+          recommendation: 'downgrade_to_l1',
+          recommendationLabel: '可降为文字规矩',
+          totalHits: 0,
+          skillSlug: 'verify-flow',
+          fileScopes: ['src/**'],
+          deliveryGateEnabled: false,
+          bypassCount: 0,
+          gateBlockCount: 0,
+        },
+        {
+          ...baseItem,
+          assetId: 'a5',
+          title: 'Observing rule',
+          ruleKind: 'soft_rule',
+          level: 'L1_RULE',
+          status: 'observing',
+          statusLabel: '观察中',
+          verdictReason: 'observing',
+          recommendation: 'keep',
+          recommendationLabel: '继续观察',
+          totalHits: 0,
+        },
+      ];
+
+      const auditRecords: DistilledRuleAuditRecord[] = [
+        {
+          id: 'e1',
+          ts: nowMs - 1_000,
+          assetId: 'a1',
+          ruleTitle: 'Effective rule',
+          ruleKind: 'hard_guard',
+          outcome: 'blocked',
+          agentType: 'claude',
+          projectName: 'demo',
+        },
+        {
+          id: 'e2',
+          ts: nowMs - 29 * 86_400_000,
+          assetId: 'a2',
+          ruleTitle: 'Noisy rule',
+          ruleKind: 'hard_guard',
+          outcome: 'override_allow',
+          agentType: 'codex',
+          projectName: 'demo',
+        },
+        {
+          id: 'e3',
+          ts: nowMs - 31 * 86_400_000, // older than 30 days
+          assetId: 'a3',
+          ruleTitle: 'Violated rule',
+          ruleKind: 'soft_rule',
+          outcome: 'rule_violated',
+          agentType: 'claude',
+          projectName: 'demo',
+        },
+        {
+          id: 'e4',
+          ts: nowMs - 500,
+          assetId: 'a4',
+          ruleTitle: 'Skill bypass',
+          ruleKind: 'script',
+          outcome: 'skill_bypass',
+          agentType: 'codex',
+          projectName: 'demo',
+        },
+      ];
+
+      const summary = buildDistilledObservabilitySummary(activeRules, auditRecords, nowMs);
+      expect(summary).toEqual({
+        totalActive: 5,
+        hitRuleCount: 3,
+        effectiveCount: 1,
+        attentionCount: 3,
+        unnecessaryCount: 1,
+        totalAuditEvents30d: 3,
+      });
+    });
+  });
+});

@@ -165,7 +165,8 @@ const FRAMEWORK_PROSE_NAMES: ReadonlySet<string> = new Set<string>([
   'Chart.js',
 ]);
 
-const CHURN_WHILE_FAILING_THRESHOLD = 3;
+const CHURN_WHILE_FAILING_MUTATION_THRESHOLD = 8;
+const CHURN_WHILE_FAILING_VERIFY_FAIL_THRESHOLD = 3;
 const UNVERIFIED_BURST_THRESHOLD = 5;
 const MAX_FAIL_SUMMARY_CHARS = 48;
 
@@ -1039,7 +1040,7 @@ function toScopeCanonical(token: string, cwd: string): string {
  * Evaluates live runtime guardrails in strict priority order:
  *   1. `stalled` (red, proactiveBanner: true)
  *   2. `error_loop` (red, proactiveBanner: true)
- *   3. `churn_while_failing` (red, proactiveBanner: true)
+ *   3. `churn_while_failing` (amber, proactiveBanner: false)
  *   4. `unverified_burst` (amber, proactiveBanner: false)
  */
 export function evaluateRuntimeGuardrails(
@@ -1079,7 +1080,7 @@ export function evaluateRuntimeGuardrails(
   const callMap = new Map<string, { readonly fact: ActionStartedFact; readonly order: number }>();
 
   const sinceLastPass = new Map<string, number>();
-  let sawVerifyFailSinceLastPass = false;
+  let verifyFailCountSinceLastPass = 0;
   let lastFailSnippet: string | undefined;
   let lastSourceMutationTs = 0;
   let lastSourceMutationOrder = -1;
@@ -1122,21 +1123,21 @@ export function evaluateRuntimeGuardrails(
       unverifiedBurstFiles = [];
       if (!fact.isError) {
         sinceLastPass.clear();
-        sawVerifyFailSinceLastPass = false;
+        verifyFailCountSinceLastPass = 0;
         lastFailSnippet = undefined;
       } else {
-        sawVerifyFailSinceLastPass = true;
+        verifyFailCountSinceLastPass += 1;
         lastFailSnippet = firstCleanErrorLine(fact.errorSummary ?? fact.outputSummary);
       }
     }
   }
 
-  // 3. churn_while_failing (red)
-  if (sawVerifyFailSinceLastPass) {
+  // 3. churn_while_failing (amber, quiet: proactiveBanner = false)
+  if (verifyFailCountSinceLastPass >= CHURN_WHILE_FAILING_VERIFY_FAIL_THRESHOLD) {
     let worstFile: string | undefined;
     let worstCount = 0;
     for (const [filePath, count] of sinceLastPass) {
-      if (count >= CHURN_WHILE_FAILING_THRESHOLD && count >= worstCount) {
+      if (count >= CHURN_WHILE_FAILING_MUTATION_THRESHOLD && count >= worstCount) {
         worstFile = filePath;
         worstCount = count;
       }
@@ -1147,10 +1148,10 @@ export function evaluateRuntimeGuardrails(
         lastFailSnippet === undefined ? '' : `（最近报错：${clipText(lastFailSnippet, 42)}）`;
       return {
         code: 'churn_while_failing',
-        severity: 'red',
-        proactiveBanner: true,
-        reason: `${fileName} 反复修改 ${worstCount} 次且校验仍失败`,
-        steeringPrompt: `文件 ${fileName} 已经反复修改了 ${worstCount} 次但校验仍未通过${failHint}。请先暂停继续试错，梳理清根因和最小修复路径后再改代码。`,
+        severity: 'amber',
+        proactiveBanner: false,
+        reason: `${fileName} 已连续修改 ${worstCount} 次且近 ${verifyFailCountSinceLastPass} 轮校验仍未通过`,
+        steeringPrompt: `文件 ${fileName} 已连续修改 ${worstCount} 次且近 ${verifyFailCountSinceLastPass} 轮校验仍未通过${failHint}。建议先梳理根因与最小修复路径后再继续修改。`,
       };
     }
   }

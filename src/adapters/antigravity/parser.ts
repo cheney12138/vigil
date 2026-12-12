@@ -1818,9 +1818,8 @@ function pickCommand(args: JsonObject): string | undefined {
     const value = asString(args[key]);
     if (value !== undefined && value.trim().length > 0) return value;
   }
-  const array = asArray(args['commands']);
-  if (array !== undefined) {
-    const command = extractChecksCommands({ commands: array });
+  if (args['commands'] !== undefined) {
+    const command = extractChecksCommands({ commands: args['commands'] });
     if (command.length > 0) return command;
   }
   return undefined;
@@ -1964,10 +1963,39 @@ function pickReadRange(normalizedTool: string, args: JsonObject): string | undef
   return undefined;
 }
 
-/** run_checks 的 commands 是 [{ name, command }]，commands 也可能是字符串数组。 */
-function extractChecksCommands(args: JsonObject): string {
+function extractChecksCommandsFromTruncatedString(raw: string): string {
+  const commands: string[] = [];
+  const completePattern = /"command"\s*:\s*"((?:[^"\\]|\\.)+)"/gu;
+  for (const match of raw.matchAll(completePattern)) {
+    const captured = match[1];
+    if (captured === undefined) continue;
+    const decoded = decodeStringLiteral(`"${captured}"`) ?? captured;
+    const trimmed = decoded.trim();
+    if (trimmed.length > 0) commands.push(trimmed);
+  }
+  const tailPattern = /"command"\s*:\s*"((?:[^"\\]|\\.){3,})$/u;
+  const tailMatch = raw.match(tailPattern);
+  const rawTail = tailMatch?.[1];
+  if (rawTail !== undefined) {
+    const unescaped = rawTail.replace(/\\"/gu, '"').replace(/\\\\/gu, '\\');
+    const cleaned = unescaped
+      .replace(/\s*<truncated\s+\d+\s+bytes>\s*$/u, '')
+      .replace(/(?:\.\.\.|…)+$/u, '')
+      .trim();
+    if (cleaned.length > 0) commands.push(cleaned);
+  }
+  return commands.join('\n');
+}
+
+/** run_checks 的 commands 是 [{ name, command }]，commands 也可能是字符串数组或被截断的原始串。 */
+export function extractChecksCommands(args: JsonObject): string {
   const raw = asArray(args['commands']);
   if (raw === undefined) {
+    const rawString = asString(args['commands']);
+    if (rawString !== undefined) {
+      const extracted = extractChecksCommandsFromTruncatedString(rawString);
+      if (extracted.length > 0) return extracted;
+    }
     const single = asString(args['command']);
     return single ?? '';
   }

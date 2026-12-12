@@ -27,7 +27,7 @@ import type {
 } from '../../ports/index.js';
 import { packDiagnosisPrompt } from './context-packer.js';
 import { buildTurnCacheKey } from './file-semantic-cache.js';
-import { callLlmCompletion, type LlmTokenUsage } from './llm-http-client.js';
+import { callLlmCompletion, LlmHttpError, type LlmTokenUsage } from './llm-http-client.js';
 import { NoOpDiagnoserAdapter } from './noop-diagnoser.js';
 
 export interface OpenAICompatibleDiagnoserOptions {
@@ -275,8 +275,11 @@ export class OpenAICompatibleDiagnoserAdapter implements SemanticDiagnoserPort {
 
     // 2) 远程调用：成功后写入缓存 + 账本；任何失败走降级且绝不污染缓存。
     const startedAt = Date.now();
+    let spentUsage: LlmTokenUsage | undefined;
     try {
-      const remote = await this.requestAnnotation(request, targetId, contentHash);
+      const remote = await this.requestAnnotation(request, targetId, contentHash, (usage) => {
+        spentUsage = usage;
+      });
       this.recordUsage({
         request,
         targetId,
@@ -290,7 +293,9 @@ export class OpenAICompatibleDiagnoserAdapter implements SemanticDiagnoserPort {
       }
       return remote.annotation;
     } catch (error) {
-      return this.degrade(request, error, startedAt, targetId, contentHash);
+      const usage =
+        spentUsage ?? (error instanceof LlmHttpError ? error.usage : undefined) ?? EMPTY_USAGE;
+      return this.degrade(request, error, startedAt, targetId, contentHash, usage);
     }
   }
 
@@ -300,6 +305,7 @@ export class OpenAICompatibleDiagnoserAdapter implements SemanticDiagnoserPort {
     request: L2DiagnosisRequest,
     targetId: string,
     contentHash: string | undefined,
+    onUsage?: (usage: LlmTokenUsage) => void,
   ): Promise<{ annotation: SemanticAnnotation; usage: LlmTokenUsage }> {
     const { systemPrompt, userPrompt } = packDiagnosisPrompt(request);
 
@@ -315,6 +321,7 @@ export class OpenAICompatibleDiagnoserAdapter implements SemanticDiagnoserPort {
       timeoutMs: this.timeoutMs,
       fetchImpl: this.fetchImpl,
     });
+    onUsage?.(completion.usage);
 
     const payload = extractJsonPayload(completion.text);
     return {
@@ -330,13 +337,14 @@ export class OpenAICompatibleDiagnoserAdapter implements SemanticDiagnoserPort {
     startedAt: number,
     targetId: string,
     contentHash: string | undefined,
+    usage: LlmTokenUsage = EMPTY_USAGE,
   ): Promise<SemanticAnnotation> {
     this.recordUsage({
       request,
       targetId,
       contentHash,
       outcome: 'degraded',
-      usage: EMPTY_USAGE,
+      usage,
       latencyMs: Date.now() - startedAt,
     });
 

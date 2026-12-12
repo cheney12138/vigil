@@ -81,7 +81,13 @@ class SessionBuilder {
     callId: string,
     tool: string,
     isError = false,
-    extra: { errorSummary?: string; errorFingerprint?: string; durationMs?: number; diffLines?: number } = {},
+    extra: {
+      errorSummary?: string;
+      errorFingerprint?: string;
+      outputSummary?: string;
+      durationMs?: number;
+      diffLines?: number;
+    } = {},
   ): this {
     const ts = this.nextTs();
     this.facts.push({
@@ -106,11 +112,17 @@ class SessionBuilder {
       readRange?: string;
       command?: string;
       errorSummary?: string;
+      errorFingerprint?: string;
+      outputSummary?: string;
     },
     isError = false,
   ): this {
     const callId = this.start(options);
-    return this.finish(callId, options.tool, isError, options.errorSummary === undefined ? {} : { errorSummary: options.errorSummary });
+    return this.finish(callId, options.tool, isError, {
+      ...(options.errorSummary === undefined ? {} : { errorSummary: options.errorSummary }),
+      ...(options.errorFingerprint === undefined ? {} : { errorFingerprint: options.errorFingerprint }),
+      ...(options.outputSummary === undefined ? {} : { outputSummary: options.outputSummary }),
+    });
   }
 
   note(text = 'done', stopReason?: string): this {
@@ -758,7 +770,7 @@ describe('AnomalyEngine thresholds', () => {
     expect(DEFAULT_ANOMALY_THRESHOLDS).toEqual({
       unverifiedMutationWatch: 6,
       unverifiedMutationAlert: 12,
-      errorLoopAlert: 3,
+      errorLoopAlert: 4,
       fileChurnWatch: 6,
       fileChurnAlert: 10,
       scopeDriftWatchDirs: 3,
@@ -838,7 +850,7 @@ describe('AnomalyEngine rules', () => {
     expect(result.health).toBe('healthy');
   });
 
-  it('error_loop fires on 3 identical error fingerprints', () => {
+  it('error_loop stays silent on 3 identical errors and fires on 4 identical error fingerprints', () => {
     const b = new SessionBuilder().prompt('fix');
     for (let index = 0; index < 3; index += 1) {
       b.action(
@@ -846,6 +858,18 @@ describe('AnomalyEngine rules', () => {
         true,
       );
     }
+    const threeErrors = new AnomalyEngine().evaluate({
+      sessionId: 's',
+      userPrompt: 'fix',
+      facts: b.facts,
+      episodes: project(b.facts).episodes,
+    });
+    expect(threeErrors.alerts.filter((candidate) => candidate.code === 'error_loop')).toEqual([]);
+
+    b.action(
+      { tool: 'bash', category: 'verify', command: 'npm test', errorSummary: 'Error: boom in (src/a.ts:1:1)' },
+      true,
+    );
     const { episodes } = project(b.facts);
     const result = new AnomalyEngine().evaluate({
       sessionId: 's',
@@ -855,8 +879,8 @@ describe('AnomalyEngine rules', () => {
     });
     const alert = result.alerts.find((candidate) => candidate.code === 'error_loop')!;
     expect(alert.severity).toBe('alert');
-    expect(alert.metricValue).toBe(3);
-    expect(alert.factIds).toHaveLength(3);
+    expect(alert.metricValue).toBe(4);
+    expect(alert.factIds).toHaveLength(4);
     expect(result.health).toBe('alert');
   });
 
@@ -880,7 +904,7 @@ describe('AnomalyEngine rules', () => {
 
   it('error_loop still catches repeated compile failures interleaved with read/edit', () => {
     const b = new SessionBuilder().prompt('fix');
-    for (let index = 0; index < 3; index += 1) {
+    for (let index = 0; index < 4; index += 1) {
       b.action({ tool: 'read', category: 'inspect', targetPath: 'src/a.ts' }, false);
       b.action({ tool: 'edit', category: 'mutate', targetPath: 'src/a.ts' }, false);
       b.action(
@@ -897,8 +921,61 @@ describe('AnomalyEngine rules', () => {
     });
     const alert = result.alerts.find((candidate) => candidate.code === 'error_loop')!;
     expect(alert.severity).toBe('alert');
-    expect(alert.metricValue).toBe(3);
+    expect(alert.metricValue).toBe(4);
     expect(result.health).toBe('alert');
+  });
+
+  it('error_loop extracts real error fingerprint from outputSummary when errorSummary is generic exit code', () => {
+    const distinctOutputs = [
+      "Sources/A.swift:12:5: error: cannot find type 'Foo' in scope",
+      "Sources/B.swift:28:9: error: value of type 'Bar' has no member 'baz'",
+      "Sources/C.swift:41:3: error: missing argument for parameter 'id' in call",
+      'Tests/FooTests.swift:15:10: error: XCTAssertEqual failed: ("1") is not equal to ("2")',
+    ];
+    const distinctBuilder = new SessionBuilder().prompt('fix swift tests');
+    for (const outputSummary of distinctOutputs) {
+      distinctBuilder.action(
+        {
+          tool: 'bash',
+          category: 'verify',
+          command: 'swift test',
+          errorSummary: 'Command exited with code 1',
+          outputSummary,
+        },
+        true,
+      );
+    }
+    const distinctResult = new AnomalyEngine().evaluate({
+      sessionId: 's',
+      userPrompt: 'fix swift tests',
+      facts: distinctBuilder.facts,
+      episodes: project(distinctBuilder.facts).episodes,
+    });
+    expect(distinctResult.alerts.filter((candidate) => candidate.code === 'error_loop')).toEqual([]);
+
+    const identicalBuilder = new SessionBuilder().prompt('fix swift tests');
+    for (let index = 0; index < 4; index += 1) {
+      identicalBuilder.action(
+        {
+          tool: 'bash',
+          category: 'verify',
+          command: 'swift test',
+          errorSummary: 'Command exited with code 1',
+          outputSummary: "Sources/A.swift:12:5: error: cannot find type 'Foo' in scope",
+        },
+        true,
+      );
+    }
+    const identicalResult = new AnomalyEngine().evaluate({
+      sessionId: 's',
+      userPrompt: 'fix swift tests',
+      facts: identicalBuilder.facts,
+      episodes: project(identicalBuilder.facts).episodes,
+    });
+    const alert = identicalResult.alerts.find((candidate) => candidate.code === 'error_loop');
+    expect(alert).toBeDefined();
+    expect(alert!.metricValue).toBe(4);
+    expect(identicalResult.health).toBe('alert');
   });
 
   it('error_loop ignores benign grep/inspect exit code 1 with no output', () => {

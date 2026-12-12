@@ -10,6 +10,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AgentPulsePolicy } from '@agentpulse/policy';
 
 import {
+  AGY_CODE_RULE_PRE_TOOL_MATCHER,
+  AGY_FILE_HINT_POST_TOOL_MATCHER,
   HOOK_MATCHER,
   buildHookCommand,
   defaultCliDistPath,
@@ -989,6 +991,35 @@ describe('installAgyHook', () => {
             },
           ],
         },
+        {
+          matcher: AGY_CODE_RULE_PRE_TOOL_MATCHER,
+          hooks: [
+            {
+              type: 'command',
+              timeout: 5,
+              command: '/opt/homebrew/bin/node /opt/agent-pulse/dist/app/cli.js hook pre-tool',
+            },
+          ],
+        },
+      ],
+      PostToolUse: [
+        {
+          matcher: AGY_FILE_HINT_POST_TOOL_MATCHER,
+          hooks: [
+            {
+              type: 'command',
+              timeout: 5,
+              command: '/opt/homebrew/bin/node /opt/agent-pulse/dist/app/cli.js hook agy-post-tool',
+            },
+          ],
+        },
+      ],
+      PreInvocation: [
+        {
+          type: 'command',
+          timeout: 5,
+          command: '/opt/homebrew/bin/node /opt/agent-pulse/dist/app/cli.js hook agy-pre-invocation',
+        },
       ],
     });
   });
@@ -1152,16 +1183,18 @@ describe('installAgyHook', () => {
     expect(isAgyHookInstalled({ hooksJsonPath: linkFile })).toBe(false);
   });
 
-  it('isAgyHookInstalled 兼容老格式 node ... 与新格式 /abs/path/node ...', async () => {
+  it('isAgyHookInstalled 要求完整现代条目，旧版仅 PreToolUse 返回 false，升级后返回 true', async () => {
     const dir = await tempDir();
 
     const missingPath = path.join(dir, 'missing.json');
     expect(isAgyHookInstalled({ hooksJsonPath: missingPath })).toBe(false);
 
+    // 仅含旧版 PreToolUse -> 必须判为 false 以触发升级
     const legacyPath = path.join(dir, 'legacy-hooks.json');
     await writeFile(
       legacyPath,
       JSON.stringify({
+        'context-compact-reminder': { enabled: true },
         'agent-pulse': {
           PreToolUse: [
             {
@@ -1173,12 +1206,111 @@ describe('installAgyHook', () => {
       }),
       'utf8',
     );
-    expect(isAgyHookInstalled({ hooksJsonPath: legacyPath })).toBe(true);
+    expect(isAgyHookInstalled({ hooksJsonPath: legacyPath })).toBe(false);
+
+    // 缺失 replace_file_content/write_to_file 或缺失 run_command 的半旧版 -> 也返回 false
+    const halfUpdatedPath = path.join(dir, 'half-updated-hooks.json');
+    await writeFile(
+      halfUpdatedPath,
+      JSON.stringify({
+        'agent-pulse': {
+          PreToolUse: [
+            {
+              matcher: HOOK_MATCHER,
+              hooks: [{ type: 'command', command: 'node /opt/cli.js hook pre-tool' }],
+            },
+            {
+              matcher: 'edit_file|write_file|mcp_agy-fast_fast_apply_edits',
+              hooks: [{ type: 'command', command: 'node /opt/cli.js hook pre-tool' }],
+            },
+          ],
+          PostToolUse: [
+            {
+              matcher: 'read_file|view_file|edit_file|write_file',
+              hooks: [{ type: 'command', command: 'node /opt/cli.js hook agy-post-tool' }],
+            },
+          ],
+          PreInvocation: [{ type: 'command', command: 'node /opt/cli.js hook agy-pre-invocation' }],
+        },
+      }),
+      'utf8',
+    );
+    expect(isAgyHookInstalled({ hooksJsonPath: halfUpdatedPath })).toBe(false);
+
+    // 完整现代版（兼容裸 node 与绝对路径 node）-> 返回 true
+    const modernBarePath = path.join(dir, 'modern-bare-hooks.json');
+    await writeFile(
+      modernBarePath,
+      JSON.stringify({
+        'agent-pulse': {
+          PreToolUse: [
+            {
+              matcher: HOOK_MATCHER,
+              hooks: [{ type: 'command', command: 'node /opt/cli.js hook pre-tool' }],
+            },
+            {
+              matcher: AGY_CODE_RULE_PRE_TOOL_MATCHER,
+              hooks: [{ type: 'command', command: 'node /opt/cli.js hook pre-tool' }],
+            },
+          ],
+          PostToolUse: [
+            {
+              matcher: AGY_FILE_HINT_POST_TOOL_MATCHER,
+              hooks: [{ type: 'command', command: 'node /opt/cli.js hook agy-post-tool' }],
+            },
+          ],
+          PreInvocation: [{ type: 'command', command: 'node /opt/cli.js hook agy-pre-invocation' }],
+        },
+      }),
+      'utf8',
+    );
+    expect(isAgyHookInstalled({ hooksJsonPath: modernBarePath })).toBe(true);
 
     const absPath = path.join(dir, 'abs-hooks.json');
     await writeFile(
       absPath,
-      `{\n  // jsonc comment\n  "agent-pulse": {\n    "PreToolUse": [\n      { "hooks": [{ "type": "command", "command": "/opt/homebrew/bin/node \\"/Users/me/My Repo/cli.js\\" hook pre-tool" }] }\n    ]\n  },\n}\n`,
+      JSON.stringify({
+        'agent-pulse': {
+          PreToolUse: [
+            {
+              matcher: HOOK_MATCHER,
+              hooks: [
+                {
+                  type: 'command',
+                  command: '/opt/homebrew/bin/node "/Users/me/My Repo/cli.js" hook pre-tool',
+                },
+              ],
+            },
+            {
+              matcher: AGY_CODE_RULE_PRE_TOOL_MATCHER,
+              hooks: [
+                {
+                  type: 'command',
+                  command: '/opt/homebrew/bin/node "/Users/me/My Repo/cli.js" hook pre-tool',
+                },
+              ],
+            },
+          ],
+          PostToolUse: [
+            {
+              matcher: AGY_FILE_HINT_POST_TOOL_MATCHER,
+              hooks: [
+                {
+                  type: 'command',
+                  command: '/opt/homebrew/bin/node "/Users/me/My Repo/cli.js" hook agy-post-tool',
+                },
+              ],
+            },
+          ],
+          PreInvocation: [
+            {
+              type: 'command',
+              command:
+                '/opt/homebrew/bin/node "/Users/me/My Repo/cli.js" hook agy-pre-invocation',
+            },
+          ],
+        },
+      }),
       'utf8',
     );
     expect(isAgyHookInstalled({ hooksJsonPath: absPath })).toBe(true);
@@ -1313,6 +1445,305 @@ describe('handleAgyPreToolUse BypassSandbox 去重', () => {
     );
 
     expect(decision).toEqual({ decision: 'ask' });
+    expect(called).toBe(0);
+  });
+});
+
+// ============================================================================
+// 10. handleAgyPreToolUse：Antigravity 写文件工具 codeRules 硬拦截
+// ============================================================================
+
+describe('handleAgyPreToolUse 写文件工具 codeRules 硬拦截', () => {
+  const JAVA_CATCH_LOG_WARN_POLICY: AgentPulsePolicy = {
+    version: 1,
+    commandGuards: [],
+    deliveryContracts: [],
+    codeRules: [
+      {
+        id: 'java-catch-no-log-warn',
+        files: ['**/*.java'],
+        forbidPattern: 'catch\\s*\\([^)]*\\)[^{]*\\{[^}]*\\blog\\.warn\\s*\\(',
+        severity: 'red',
+        reason: 'Java catch 块禁止使用 log.warn 吞掉或降级异常',
+        fixHint: '请改用 log.error("...", e) 完整记录异常堆栈。',
+      },
+    ],
+  };
+
+  it('AGY_CODE_RULE_PRE_TOOL_MATCHER 覆盖 edit_file / write_file / replace_file_content / write_to_file / mcp_agy-fast_fast_apply_edits', () => {
+    const regex = new RegExp(`^(?:${AGY_CODE_RULE_PRE_TOOL_MATCHER})$`);
+    for (const tool of [
+      'edit_file',
+      'write_file',
+      'replace_file_content',
+      'write_to_file',
+      'multi_replace_file_content',
+      'mcp_agy-fast_fast_apply_edits',
+    ]) {
+      expect(regex.test(tool), tool).toBe(true);
+    }
+    expect(regex.test('read_file')).toBe(false);
+  });
+
+  it('replace_file_content（TargetFile + ReplacementContent）与 write_to_file（TargetFile + CodeContent）命中 red codeRule 时直接 deny', async () => {
+    const replaceDecision = await handleAgyPreToolUse(
+      {
+        workspacePaths: ['/repo'],
+        toolCall: {
+          name: 'replace_file_content',
+          args: {
+            TargetFile: '/repo/src/main/java/ReplaceService.java',
+            TargetContent: 'catch (Exception e) { log.error("err", e); }',
+            ReplacementContent: 'catch (Exception e) { log.warn("err"); }',
+          },
+        },
+      },
+      { policy: JAVA_CATCH_LOG_WARN_POLICY },
+    );
+    expect(replaceDecision.decision).toBe('deny');
+    if (replaceDecision.decision !== 'deny') throw new Error('unreachable');
+    expect(replaceDecision.reason).toContain('ReplaceService.java');
+
+    const writeToDecision = await handleAgyPreToolUse(
+      {
+        workspacePaths: ['/repo'],
+        toolCall: {
+          name: 'write_to_file',
+          args: {
+            TargetFile: '/repo/src/main/java/WriteToService.java',
+            CodeContent: 'try { work(); } catch (Exception e) { log.warn("err"); }',
+          },
+        },
+      },
+      { policy: JAVA_CATCH_LOG_WARN_POLICY },
+    );
+    expect(writeToDecision.decision).toBe('deny');
+    if (writeToDecision.decision !== 'deny') throw new Error('unreachable');
+    expect(writeToDecision.reason).toContain('WriteToService.java');
+  });
+
+  it('edit_file（Path + Replacement）命中 red codeRule 时直接 deny（含安全规则拦截与 fixHint，绝不阻塞灵动岛）', async () => {
+    let called = 0;
+    const decision = await handleAgyPreToolUse(
+      {
+        workspacePaths: ['/repo'],
+        toolCall: {
+          name: 'edit_file',
+          args: {
+            Path: '/repo/src/main/java/DemoService.java',
+            Target: 'catch (Exception e) { log.error("err", e); }',
+            Replacement: 'catch (Exception e) { log.warn("err"); }',
+          },
+        },
+      },
+      {
+        policy: JAVA_CATCH_LOG_WARN_POLICY,
+        requestInteraction: async () => {
+          called += 1;
+          return { requestId: 'x', action: 'allow' };
+        },
+      },
+    );
+
+    expect(decision.decision).toBe('deny');
+    if (decision.decision !== 'deny') throw new Error('unreachable');
+    expect(decision.reason).toContain('安全规则拦截：');
+    expect(decision.reason).toContain('Java catch 块禁止使用 log.warn 吞掉或降级异常');
+    expect(decision.reason).toContain('请改用 log.error("...", e) 完整记录异常堆栈。');
+    expect(called).toBe(0);
+  });
+
+  it('edit_file 多段 Edits、write_file（Path + Content）、mcp_agy-fast_fast_apply_edits（hunks/create）命中 codeRule 均直接 deny', async () => {
+    let called = 0;
+    const deps = {
+      cwd: '/repo',
+      policy: JAVA_CATCH_LOG_WARN_POLICY,
+      requestInteraction: async () => {
+        called += 1;
+        return { requestId: 'x', action: 'allow' as const };
+      },
+    };
+
+    const multiEditDecision = await handleAgyPreToolUse(
+      {
+        toolCall: {
+          name: 'edit_file',
+          args: {
+            Path: '/repo/src/main/java/MultiService.java',
+            Edits: [
+              { Target: 'int a = 1;', Replacement: 'int a = 2;' },
+              {
+                Target: 'catch (Exception e) { log.error("err", e); }',
+                Replacement: 'catch (Exception e) { log.warn("err"); }',
+              },
+            ],
+          },
+        },
+      },
+      deps,
+    );
+    expect(multiEditDecision.decision).toBe('deny');
+    if (multiEditDecision.decision !== 'deny') throw new Error('unreachable');
+    expect(multiEditDecision.reason).toContain('安全规则拦截：');
+    expect(multiEditDecision.reason).toContain('MultiService.java');
+
+    const writeDecision = await handleAgyPreToolUse(
+      {
+        toolCall: {
+          name: 'write_file',
+          args: {
+            Path: '/repo/src/main/java/NewService.java',
+            Content: [
+              'public class NewService {',
+              '  public void run() {',
+              '    try { work(); } catch (Exception e) { log.warn("err"); }',
+              '  }',
+              '}',
+            ].join('\n'),
+          },
+        },
+      },
+      deps,
+    );
+    expect(writeDecision.decision).toBe('deny');
+    if (writeDecision.decision !== 'deny') throw new Error('unreachable');
+    expect(writeDecision.reason).toContain('安全规则拦截：');
+    expect(writeDecision.reason).toContain('NewService.java');
+
+    const mcpHunkDecision = await handleAgyPreToolUse(
+      {
+        toolCall: {
+          name: 'mcp_agy-fast_fast_apply_edits',
+          args: {
+            cwd: '/repo',
+            edits: [
+              {
+                path: 'src/main/java/FastHunkService.java',
+                hunks: [
+                  {
+                    target: 'catch (Exception e) { log.error("err", e); }',
+                    replacement: 'catch (Exception e) { log.warn("err"); }',
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      deps,
+    );
+    expect(mcpHunkDecision.decision).toBe('deny');
+    if (mcpHunkDecision.decision !== 'deny') throw new Error('unreachable');
+    expect(mcpHunkDecision.reason).toContain('安全规则拦截：');
+    expect(mcpHunkDecision.reason).toContain('FastHunkService.java');
+
+    const mcpCreateDecision = await handleAgyPreToolUse(
+      {
+        toolCall: {
+          name: 'mcp_agy-fast_fast_apply_edits',
+          args: {
+            cwd: '/repo',
+            edits: [
+              {
+                path: 'src/main/java/FastCreateService.java',
+                create: 'try { work(); } catch (Exception e) { log.warn("err"); }',
+              },
+            ],
+          },
+        },
+      },
+      deps,
+    );
+    expect(mcpCreateDecision.decision).toBe('deny');
+    if (mcpCreateDecision.decision !== 'deny') throw new Error('unreachable');
+    expect(mcpCreateDecision.reason).toContain('安全规则拦截：');
+    expect(mcpCreateDecision.reason).toContain('FastCreateService.java');
+
+    expect(called).toBe(0);
+  });
+
+  it('改为 catch (Exception e) { log.error("err", e); } 后正常返回 ask 放行', async () => {
+    let called = 0;
+    const deps = {
+      cwd: '/repo',
+      policy: JAVA_CATCH_LOG_WARN_POLICY,
+      requestInteraction: async () => {
+        called += 1;
+        return { requestId: 'x', action: 'allow' as const };
+      },
+    };
+
+    const editPass = await handleAgyPreToolUse(
+      {
+        toolCall: {
+          name: 'edit_file',
+          args: {
+            Path: '/repo/src/main/java/DemoService.java',
+            Target: 'catch (Exception e) { log.warn("err"); }',
+            Replacement: 'catch (Exception e) { log.error("err", e); }',
+          },
+        },
+      },
+      deps,
+    );
+    expect(editPass).toEqual({ decision: 'ask' });
+
+    const multiEditPass = await handleAgyPreToolUse(
+      {
+        toolCall: {
+          name: 'edit_file',
+          args: {
+            Path: '/repo/src/main/java/MultiService.java',
+            Edits: [
+              {
+                Target: 'catch (Exception e) { log.warn("err"); }',
+                Replacement: 'catch (Exception e) { log.error("err", e); }',
+              },
+            ],
+          },
+        },
+      },
+      deps,
+    );
+    expect(multiEditPass).toEqual({ decision: 'ask' });
+
+    const writePass = await handleAgyPreToolUse(
+      {
+        toolCall: {
+          name: 'write_file',
+          args: {
+            Path: '/repo/src/main/java/NewService.java',
+            Content: 'try { work(); } catch (Exception e) { log.error("err", e); }',
+          },
+        },
+      },
+      deps,
+    );
+    expect(writePass).toEqual({ decision: 'ask' });
+
+    const mcpPass = await handleAgyPreToolUse(
+      {
+        toolCall: {
+          name: 'mcp_agy-fast_fast_apply_edits',
+          args: {
+            cwd: '/repo',
+            edits: [
+              {
+                path: 'src/main/java/FastHunkService.java',
+                hunks: [
+                  {
+                    target: 'catch (Exception e) { log.warn("err"); }',
+                    replacement: 'catch (Exception e) { log.error("err", e); }',
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      deps,
+    );
+    expect(mcpPass).toEqual({ decision: 'ask' });
     expect(called).toBe(0);
   });
 });

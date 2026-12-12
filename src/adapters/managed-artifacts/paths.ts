@@ -7,9 +7,9 @@
 // ============================================================================
 
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdirSync, realpathSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 
 export interface VigilPathOptions {
   readonly homeDir?: string;
@@ -112,17 +112,41 @@ export function vigilManagedSkillScriptPath(slug: string, options?: VigilPathOpt
 }
 
 /**
- * Computes a stable, filesystem-safe `<base>-<hash8>` slug for a repository path.
- * Normalizes symlinks via `realpathSync` (falling back to `resolve`) before hashing.
+ * Synchronously resolves the canonical Git repository root for `cwd` (<1ms, pure fs stat).
+ * Normalizes symlinks via `realpathSync` (falling back to `resolve`) and strips trailing slashes,
+ * then walks upward checking `existsSync(join(dir, '.git'))` (supports both `.git` directories
+ * and worktree/submodule `.git` files). Falls back to the normalized `cwd` if no `.git` is found.
  */
-export function computeVigilProjectSlug(repoRoot: string): string {
+export function resolveCanonicalProjectRootSync(cwd: string): string {
+  const trimmed = cwd.trim();
+  const target = trimmed.length > 0 ? trimmed : cwd;
   let canonical: string;
   try {
-    canonical = realpathSync(repoRoot);
+    canonical = realpathSync(target);
   } catch {
-    canonical = resolve(repoRoot);
+    canonical = resolve(target);
   }
   canonical = canonical.replace(/[\\/]+$/u, '') || canonical;
+
+  let dir = canonical;
+  while (true) {
+    if (existsSync(join(dir, '.git'))) {
+      return dir;
+    }
+    const parent = dirname(dir);
+    if (parent === dir) {
+      return canonical;
+    }
+    dir = parent;
+  }
+}
+
+/**
+ * Computes a stable, filesystem-safe `<base>-<hash8>` slug for a repository path.
+ * Resolves the canonical Git root via `resolveCanonicalProjectRootSync` before hashing.
+ */
+export function computeVigilProjectSlug(repoRoot: string): string {
+  const canonical = resolveCanonicalProjectRootSync(repoRoot);
 
   const cleaned = basename(canonical)
     .toLowerCase()
@@ -146,6 +170,10 @@ export function vigilProjectMetaPath(repoRoot: string, options?: VigilPathOption
 
 export function vigilProjectPolicyPath(repoRoot: string, options?: VigilPathOptions): string {
   return join(vigilProjectDir(repoRoot, options), 'rules.json');
+}
+
+export function vigilProjectFileHintsPath(repoRoot: string, options?: VigilPathOptions): string {
+  return join(vigilProjectDir(repoRoot, options), 'file-hints.json');
 }
 
 export function vigilProjectHandbookPath(repoRoot: string, options?: VigilPathOptions): string {

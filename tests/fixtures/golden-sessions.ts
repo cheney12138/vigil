@@ -22,7 +22,7 @@ export const HEALTHY_GROUNDED_FEATURE: GoldenCase = HEALTHY_GROUNDED_FEATURE_CAS
 /** 2) 纯静态读后连改 8 次不验证收尾：health=watch，含 unverified_mutation_streak。 */
 export const SPECULATIVE_UNVERIFIED_EDIT: GoldenCase = SPECULATIVE_UNVERIFIED_EDIT_CASE;
 
-/** 3) edit -> verify 同错连续 3 次（中间夹 read/edit）：health=alert，含 error_loop。 */
+/** 3) edit -> verify 同错连续 4 次（中间夹 read/edit）：health=alert，含 error_loop。 */
 export const COMPILE_ERROR_LOOP: GoldenCase = COMPILE_ERROR_LOOP_CASE;
 
 /** 4) 只读 src/core 后往 3 个未探索业务目录写入：health=watch，含 scope_drift。 */

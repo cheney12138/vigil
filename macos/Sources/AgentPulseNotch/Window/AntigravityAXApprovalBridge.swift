@@ -295,11 +295,15 @@ final class AntigravityAXApprovalBridge {
     /// 严格以真实 AX 物理审批卡片为唯一真源，宁可不瞎猜、绝不弹假卡。
     nonisolated static let enableExplicitApprovalUnmountedReminder = false
 
-    /// 取消前台免打扰退让：无论 Antigravity 是否在前台，只要宿主挂载了原生审批卡，
-    /// 均在灵动岛镜像展示以便用户随时通过卡片或全局快捷键静默放行/拒绝。
-    nonisolated static func shouldPresentMountedHostCard(isAntigravityFrontmost: Bool) -> Bool {
-        _ = isAntigravityFrontmost
-        return true
+    /// 遵循用户「前台宿主交互退让」策略：
+    /// - `.all` / `.guiOnly` 且 Antigravity 在前台时，原生审批卡已在用户眼前可见 DOM 中，0ms 退让不推灵动岛卡、不自动展开；
+    /// - `.off`（始终灵动岛）或用户切去其他 App 时，由灵动岛接管镜像展示并支持静默放行/拒绝。
+    nonisolated static func shouldPresentMountedHostCard(
+        isAntigravityFrontmost: Bool,
+        deferralMode: ForegroundDeferralMode = .guiOnly
+    ) -> Bool {
+        guard isAntigravityFrontmost else { return true }
+        return deferralMode == .off
     }
 
     /// 双模式呈现策略：已挂载物理 AX 卡使用 `.hostPermission`（支持后台静默 AXPress + 200ms 校验 + 失败自动回退），
@@ -439,7 +443,10 @@ final class AntigravityAXApprovalBridge {
             // 方式 A（前台免打扰）：Antigravity 在前台且审批卡已挂载于当前可见窗口 DOM 中时，
             // 用户就在眼前直接点击，灵动岛不再弹出冗余审批大卡；
             // 上方 coveredSessionIds 已标记该会话，避免回落成后台合成假卡。
-            guard Self.shouldPresentMountedHostCard(isAntigravityFrontmost: antigravityFrontmost) else {
+            guard Self.shouldPresentMountedHostCard(
+                isAntigravityFrontmost: antigravityFrontmost,
+                deferralMode: store.foregroundDeferralMode
+            ) else {
                 continue
             }
 
@@ -686,8 +693,10 @@ final class AntigravityAXApprovalBridge {
         )
         store.syncNativeAxInteractions(
             activeRequests,
-            suppressedByForeground: !Self.shouldPresentMountedHostCard(isAntigravityFrontmost: antigravityFrontmost)
-                && activeRequests.isEmpty
+            suppressedByForeground: !Self.shouldPresentMountedHostCard(
+                isAntigravityFrontmost: antigravityFrontmost,
+                deferralMode: store.foregroundDeferralMode
+            ) && activeRequests.isEmpty
         )
 
         await processAutoRetries(

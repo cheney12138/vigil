@@ -60,20 +60,129 @@ struct VigilBrandIconArtwork: View {
     }
 }
 
-// MARK: - 左侧栏品牌铭牌
+// MARK: - 左侧栏品牌铭牌（纯大字标建筑感 · Avenir Next Bold + 翠绿生命点 + 精密微心电基线）
 
 struct VigilSidebarBrandHeader: View {
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text("Vigil")
-                .font(VigilSettingsTypography.cardTitle)
-                .tracking(-0.2)
-                .foregroundStyle(VigilSettingsTheme.pageTitle)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .lastTextBaseline, spacing: 5) {
+                Text("VIGIL")
+                    .font(.custom("AvenirNext-Bold", size: 24))
+                    .tracking(3.8)
+                    .foregroundStyle(Color.white.opacity(0.96))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                Circle()
+                    .fill(PulsePalette.emerald)
+                    .frame(width: 5.5, height: 5.5)
+                    .background {
+                        Circle()
+                            .fill(
+                                RadialGradient(
+                                    colors: [
+                                        PulsePalette.emerald.opacity(0.42),
+                                        PulsePalette.emerald.opacity(0.12),
+                                        Color.clear
+                                    ],
+                                    center: .center,
+                                    startRadius: 1.5,
+                                    endRadius: 9.0
+                                )
+                            )
+                            .frame(width: 18, height: 18)
+                    }
+                    .offset(y: -1.5)
+            }
+
             Text("Agent 心电监护仪")
-                .font(VigilSettingsTypography.captionMedium)
-                .foregroundStyle(VigilSettingsTheme.metaText)
+                .font(.system(size: 11, weight: .medium))
+                .tracking(0.9)
+                .foregroundStyle(Color.white.opacity(0.46))
+                .lineLimit(1)
+                .padding(.top, 3)
+
+            VigilSidebarEcgBaseline()
+                .frame(maxWidth: .infinity)
+                .frame(height: 18)
+                .padding(.top, 10)
+                .allowsHitTesting(false)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// 侧栏品牌区底部精密微心电基线（纯 Canvas 静态几何绘制，零 `.blur` / 零 `.compositingGroup()` / 零空闲 CPU）。
+private struct VigilSidebarEcgBaseline: View {
+    var body: some View {
+        Canvas(opaque: false, colorMode: .nonLinear, rendersAsynchronously: false) { context, size in
+            let w = max(60, size.width)
+            let h = max(14, size.height)
+            let baseY = h * 0.70
+
+            // R 波峰处极克制翠绿微晕（纯径向渐变，零 .blur）
+            let peakX = w * 0.215
+            let peakY = baseY - 6.5
+            context.drawLayer { layer in
+                layer.translateBy(x: peakX, y: peakY)
+                layer.scaleBy(x: 1.0, y: 0.42)
+                let radius: CGFloat = 24
+                layer.fill(
+                    Path(ellipseIn: CGRect(x: -radius, y: -radius, width: radius * 2, height: radius * 2)),
+                    with: .radialGradient(
+                        Gradient(stops: [
+                            .init(color: PulsePalette.emerald.opacity(0.16), location: 0.0),
+                            .init(color: PulsePalette.emerald.opacity(0.05), location: 0.45),
+                            .init(color: Color.clear, location: 1.0)
+                        ]),
+                        center: .zero,
+                        startRadius: 0,
+                        endRadius: radius
+                    )
+                )
+            }
+
+            // 单周期高精度 P-QRS-T 波形 + 向右渐隐基线
+            var path = Path()
+            path.move(to: CGPoint(x: 0, y: baseY))
+            path.addLine(to: CGPoint(x: w * 0.10, y: baseY))
+            // P 波柔弧
+            path.addQuadCurve(
+                to: CGPoint(x: w * 0.155, y: baseY),
+                control: CGPoint(x: w * 0.128, y: baseY - 2.6)
+            )
+            path.addLine(to: CGPoint(x: w * 0.175, y: baseY))
+            // Q-R-S 锐利主波
+            path.addLine(to: CGPoint(x: w * 0.190, y: baseY + 2.0))
+            path.addLine(to: CGPoint(x: peakX, y: max(2.0, baseY - 10.2)))
+            path.addLine(to: CGPoint(x: w * 0.242, y: min(h - 1.2, baseY + 3.4)))
+            path.addLine(to: CGPoint(x: w * 0.264, y: baseY))
+            // T 波缓回落
+            path.addQuadCurve(
+                to: CGPoint(x: w * 0.340, y: baseY),
+                control: CGPoint(x: w * 0.302, y: baseY - 3.8)
+            )
+            path.addLine(to: CGPoint(x: w, y: baseY))
+
+            let strokeShading = GraphicsContext.Shading.linearGradient(
+                Gradient(stops: [
+                    .init(color: Color.white.opacity(0.14), location: 0.00),
+                    .init(color: PulsePalette.emerald.opacity(0.62), location: 0.14),
+                    .init(color: PulsePalette.emerald.opacity(0.95), location: 0.22),
+                    .init(color: PulsePalette.emerald.opacity(0.42), location: 0.34),
+                    .init(color: Color.white.opacity(0.12), location: 0.58),
+                    .init(color: Color.white.opacity(0.0), location: 1.00)
+                ]),
+                startPoint: CGPoint(x: 0, y: baseY),
+                endPoint: CGPoint(x: w, y: baseY)
+            )
+
+            context.stroke(
+                path,
+                with: strokeShading,
+                style: StrokeStyle(lineWidth: 1.25, lineCap: .round, lineJoin: .round)
+            )
+        }
     }
 }
 
@@ -705,7 +814,7 @@ struct TelemetryTopologySchematicBanner: View {
 
                     topologyNode(
                         icon: "terminal",
-                        label: "Coding Agent",
+                        label: "AI 工具",
                         active: isConnected,
                         tint: PulsePalette.sky,
                         x: xs[0],
@@ -714,7 +823,7 @@ struct TelemetryTopologySchematicBanner: View {
 
                     topologyNode(
                         icon: "cable.connector",
-                        label: "Unix Socket",
+                        label: "本地服务 (Socket)",
                         active: isConnected,
                         tint: PulsePalette.emerald,
                         x: xs[1],
@@ -723,7 +832,7 @@ struct TelemetryTopologySchematicBanner: View {
 
                     topologyNode(
                         icon: "waveform.path.ecg",
-                        label: "Vigil 内核",
+                        label: "Vigil 灵动岛",
                         active: isConnected,
                         tint: PulsePalette.emerald,
                         x: xs[2],
@@ -731,8 +840,8 @@ struct TelemetryTopologySchematicBanner: View {
                     )
 
                     topologyNode(
-                        icon: isAccessibilityTrusted ? "hand.raised.app.fill" : "hand.raised.app",
-                        label: "辅助功能 AX",
+                        icon: isAccessibilityTrusted ? "macwindow.on.rectangle" : "hand.raised.app",
+                        label: "窗口联动 (AX)",
                         active: isAccessibilityTrusted,
                         tint: isAccessibilityTrusted ? PulsePalette.emerald : PulsePalette.amber,
                         warningRing: !isAccessibilityTrusted,
@@ -763,8 +872,8 @@ struct TelemetryTopologySchematicBanner: View {
     }
 
     private var topologyStatusCaption: String {
-        let socketText = isConnected ? "Socket 已连通（\(activeSessionCount) 个活跃会话）" : "Socket 重连中"
-        let axText = isAccessibilityTrusted ? "AX 已授权" : "AX 待系统授权"
+        let socketText = isConnected ? "本地服务已连通（\(activeSessionCount) 个活跃会话）" : "本地服务重连中"
+        let axText = isAccessibilityTrusted ? "窗口联动已授权" : "窗口联动未授权（仅影响精准跳窗与台前退让）"
         return "\(socketText)  ·  \(axText)"
     }
 

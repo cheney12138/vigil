@@ -38,5 +38,11 @@
 
 ## 待办清单（Backlog / TODO）
 
+- [ ] **（重点演进方向 · P1）数据驱动的跨 Harness Good Case 自动挖掘与反哺（让 Harness 互相学习）**：
+  - **核心背景**：当前「能效工坊」里的跨宿主最佳实践 Playbook（如清单锚定、子代理文件互斥、小活直改等）仍为人工静态沉淀。实际上 Vigil 已持续采集全宿主统一行为轨迹与结果指标（并行度、返工/回滚率、构建测试一次通过率、缓存命中率、卡死率、任务阶段可见性等）——此前将 Antigravity GUI 的「任务步骤清单」范式迁移到 Pi 后，已直观验证了跨宿主能力迁移的价值。
+  - **目标方案（三层闭环）**：
+    1. **行为链路分阶段切片**：将跨 Harness 的真实执行轨迹按环节拆解（如「任务拆解与阶段锚定 → 上下文检索与读码 → 并行/串行修改 → 构建与测试回归 → 失败归因与回滚」）；
+    2. **Good Case 环节自动识别**：横向对比同类任务在不同 Harness 下的行为路径与结果指标，自动标出某家 Harness 在哪个具体环节呈现显著 Good Case（高通过率 / 低返工 / 高并行 / 清晰步骤推进），提炼出可解释的“为什么好”的动作结构与数据背书；
+    3. **跨宿主迁移与前后观测**：将提炼出的 Good Case 范式抽象成与宿主解耦的可安装 Playbook / 行为规则，一键迁移给弱势 Harness，并复用「已启用与审计 / 能效对比」持续观测迁移前后的返工率、并行度与通过率变化。
 - [ ] **（低优先级）权限拖拽浮窗精准跳转辅助功能 TCC 列表**：新用户通过「隐私与安全性 → 仍要打开 Vigil」放行后，macOS 13+ 已打开的 `System Settings` 单窗口会吞掉 `?Privacy_Accessibility` 深链参数导致停在原页。后续统一封装 `openAccessibilityPrivacyPane()`（升级至 `com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility`，仅在用户主动点击时 `settingsApp.terminate()` 优雅退出后重开，并延长 `PermissionDragOverlay` 窗口消失宽限期），同时在 `PermissionDragPanelContentView` 补一个「直达列表 ↗」小按钮；启动首次贴窗时先温和 `open` 一次深链（不关闭用户已有窗口）。
 

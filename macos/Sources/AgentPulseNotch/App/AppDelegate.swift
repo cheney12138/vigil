@@ -26,16 +26,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private var statusItem: NSStatusItem?
-    private var statusMenu: NSMenu?
+    private var statusBarPopoverController: StatusBarPopoverController?
     private var openExperienceWorkshopObserver: NSObjectProtocol?
     private var openSettingsTourObserver: NSObjectProtocol?
     private var sigtermSource: DispatchSourceSignal?
     private var isHandlingSigterm = false
-    /// 菜单项引用，用于每次打开菜单时按实时状态刷新文案。
-    private var statusHealthItem: NSMenuItem?
-    private var clearCompletedItem: NSMenuItem?
-    private var autoRetryItem: NSMenuItem?
-    private var daemonActionItem: NSMenuItem?
 
     // MARK: Init
 
@@ -109,6 +104,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AppTraceRecorder.shared.record("app_terminate")
         VigilSoundManager.shared.stopMonitoring()
         store.stop()
+        statusBarPopoverController?.close()
         loadedSettingsWindowController?.closeSilently()
         panelController.hide()
     }
@@ -227,166 +223,111 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 button.title = "🫀"
             }
             button.toolTip = "Vigil · Agent 心电监护仪"
+            button.target = self
+            button.action = #selector(statusBarButtonAction(_:))
+            button.sendAction(on: [.leftMouseDown, .rightMouseDown])
         }
 
-        let menu = NSMenu()
-        menu.delegate = self
-        menu.autoenablesItems = false
-
-        // 1) 顶部实时状态摘要（矢量状态点 + 与灵动岛完全一致的工作区口径，零 emoji）
-        let healthItem = NSMenuItem(title: "Vigil 就绪", action: nil, keyEquivalent: "")
-        healthItem.isEnabled = false
-        healthItem.image = Self.makeStatusDotImage(color: NSColor.secondaryLabelColor)
-        menu.addItem(healthItem)
-        menu.addItem(.separator())
-
-        // 2) 高频灵动岛操作
-        let clearItem = NSMenuItem(
-            title: "清空已结束任务",
-            action: #selector(clearCompletedWorkspacesAction(_:)),
-            keyEquivalent: ""
-        )
-        clearItem.target = self
-        clearItem.image = Self.makeMenuSymbol("eraser")
-        menu.addItem(clearItem)
-
-        menu.addItem(.separator())
-
-        // 3) 核心功能直达
-        let costAuditItem = NSMenuItem(
-            title: "Token 用量与费用…",
-            action: #selector(openCostAuditAction(_:)),
-            keyEquivalent: ""
-        )
-        costAuditItem.target = self
-        costAuditItem.image = Self.makeMenuSymbol("flame")
-        menu.addItem(costAuditItem)
-
-        let sourcesItem = NSMenuItem(
-            title: "AI 工具接入…",
-            action: #selector(openDataSourcesAction(_:)),
-            keyEquivalent: ""
-        )
-        sourcesItem.target = self
-        sourcesItem.image = Self.makeMenuSymbol("cable.connector")
-        menu.addItem(sourcesItem)
-
-        let settingsItem = NSMenuItem(
-            title: "偏好设置…",
-            action: #selector(openPreferencesAction(_:)),
-            keyEquivalent: ","
-        )
-        settingsItem.target = self
-        settingsItem.image = Self.makeMenuSymbol("gearshape")
-        menu.addItem(settingsItem)
-
-        menu.addItem(.separator())
-
-        let checkForUpdatesItem = NSMenuItem(
-            title: "检查更新…",
-            action: #selector(checkForUpdatesAction(_:)),
-            keyEquivalent: ""
-        )
-        checkForUpdatesItem.target = self
-        checkForUpdatesItem.image = Self.makeMenuSymbol("arrow.down.circle")
-        menu.addItem(checkForUpdatesItem)
-
-        menu.addItem(.separator())
-
-        // 4) 低频维护与排障统一收进二级子菜单，保持一级菜单清爽克制
-        let maintenanceItem = NSMenuItem(title: "维护与诊断", action: nil, keyEquivalent: "")
-        maintenanceItem.image = Self.makeMenuSymbol("wrench.and.screwdriver")
-        let maintenanceMenu = NSMenu(title: "维护与诊断")
-        maintenanceMenu.autoenablesItems = false
-
-        let daemonItem = NSMenuItem(
-            title: "启动后台监听服务",
-            action: #selector(daemonLifecycleAction(_:)),
-            keyEquivalent: ""
-        )
-        daemonItem.target = self
-        daemonItem.image = Self.makeMenuSymbol("play.circle")
-        maintenanceMenu.addItem(daemonItem)
-        maintenanceMenu.addItem(.separator())
-
-        let refreshItem = NSMenuItem(
-            title: "立即刷新状态",
-            action: #selector(refreshAction(_:)),
-            keyEquivalent: ""
-        )
-        refreshItem.target = self
-        refreshItem.image = Self.makeMenuSymbol("arrow.clockwise")
-        maintenanceMenu.addItem(refreshItem)
-
-        let repositionItem = NSMenuItem(
-            title: "重新定位到当前屏幕",
-            action: #selector(repositionAction(_:)),
-            keyEquivalent: ""
-        )
-        repositionItem.target = self
-        repositionItem.image = Self.makeMenuSymbol("display")
-        maintenanceMenu.addItem(repositionItem)
-
-        let replayGuideItem = NSMenuItem(
-            title: "灵动岛气泡引导（3 步）",
-            action: #selector(replayOnboardingAction(_:)),
-            keyEquivalent: ""
-        )
-        replayGuideItem.target = self
-        replayGuideItem.image = Self.makeMenuSymbol("questionmark.bubble")
-        maintenanceMenu.addItem(replayGuideItem)
-
-        let settingsTourItem = NSMenuItem(
-            title: "设置面板功能导览…",
-            action: #selector(openSettingsTourAction(_:)),
-            keyEquivalent: ""
-        )
-        settingsTourItem.target = self
-        settingsTourItem.image = Self.makeMenuSymbol("map")
-        maintenanceMenu.addItem(settingsTourItem)
-
-        maintenanceMenu.addItem(.separator())
-
-        let retryItem = NSMenuItem(
-            title: "AI 断网报错时自动重试",
-            action: #selector(toggleAutoRetryAction(_:)),
-            keyEquivalent: ""
-        )
-        retryItem.target = self
-        retryItem.image = Self.makeMenuSymbol("wifi.exclamationmark")
-        maintenanceMenu.addItem(retryItem)
-
-        let openLogsItem = NSMenuItem(
-            title: "打开运行日志文件夹…",
-            action: #selector(openLogsDirectoryAction(_:)),
-            keyEquivalent: ""
-        )
-        openLogsItem.target = self
-        openLogsItem.image = Self.makeMenuSymbol("folder")
-        maintenanceMenu.addItem(openLogsItem)
-
-        maintenanceItem.submenu = maintenanceMenu
-        menu.addItem(maintenanceItem)
-
-        menu.addItem(.separator())
-
-        let quitItem = NSMenuItem(
-            title: "退出 Vigil",
-            action: #selector(quitAction(_:)),
-            keyEquivalent: "q"
-        )
-        quitItem.target = self
-        quitItem.image = Self.makeMenuSymbol("power")
-        menu.addItem(quitItem)
-
-        item.menu = menu
-
         statusItem = item
-        statusMenu = menu
-        statusHealthItem = healthItem
-        clearCompletedItem = clearItem
-        autoRetryItem = retryItem
-        daemonActionItem = daemonItem
+        statusBarPopoverController = StatusBarPopoverController(
+            store: store,
+            actions: makeStatusBarPopoverActions()
+        )
+    }
+
+    private func makeStatusBarPopoverActions() -> StatusBarPopoverActions {
+        StatusBarPopoverActions(
+            onToggleNotch: { [weak self] in
+                guard let self else { return }
+                self.statusBarPopoverController?.close()
+                self.store.toggleExpanded()
+            },
+            onOpenExperience: { [weak self] in
+                guard let self else { return }
+                self.statusBarPopoverController?.close()
+                self.settingsWindowController.show(tab: .assets, workshopSubtab: .experience)
+            },
+            onOpenLegacyAudit: { [weak self] in
+                guard let self else { return }
+                self.statusBarPopoverController?.close()
+                self.settingsWindowController.showWindow(tab: .about)
+            },
+            onOpenRulesAndAudit: { [weak self] in
+                guard let self else { return }
+                self.statusBarPopoverController?.close()
+                self.settingsWindowController.showWindow(tab: .rulesAndAudit)
+            },
+            onOpenCostAudit: { [weak self] in
+                guard let self else { return }
+                self.statusBarPopoverController?.close()
+                self.settingsWindowController.showWindow(tab: .costAudit)
+            },
+            onOpenDataSources: { [weak self] in
+                guard let self else { return }
+                self.statusBarPopoverController?.close()
+                self.settingsWindowController.showWindow(tab: .dataSources)
+            },
+            onOpenPreferences: { [weak self] in
+                guard let self else { return }
+                self.statusBarPopoverController?.close()
+                self.settingsWindowController.showWindow(tab: .islandScreen)
+            },
+            onCheckForUpdates: { [weak self] in
+                self?.statusBarPopoverController?.close()
+                VigilUpdater.shared.checkForUpdates()
+            },
+            onClearCompleted: { [weak self] in
+                self?.store.clearCompletedWorkspaces()
+            },
+            onDaemonLifecycle: { [weak self] in
+                guard let self else { return }
+                if self.store.isConnected {
+                    self.store.restartLocalDaemon()
+                } else {
+                    self.store.startLocalDaemon()
+                }
+            },
+            onRefresh: { [weak self] in
+                self?.store.refreshSnapshot()
+            },
+            onRepositionNotch: { [weak self] in
+                guard let self else { return }
+                self.statusBarPopoverController?.close()
+                self.panelController.reposition()
+            },
+            onToggleAutoRetry: { [weak self] in
+                self?.store.toggleAutoRetryEnabled()
+            },
+            onOpenLogsDirectory: { [weak self] in
+                self?.statusBarPopoverController?.close()
+                SettingsWindowController.openLogsDirectory()
+            },
+            onReplayOnboarding: { [weak self] in
+                guard let self else { return }
+                self.statusBarPopoverController?.close()
+                self.store.replayOnboardingGuide()
+            },
+            onOpenSettingsTour: { [weak self] in
+                guard let self else { return }
+                self.statusBarPopoverController?.close()
+                self.settingsWindowController.startTour(resetCompletion: true)
+            },
+            onQuit: { [weak self] in
+                guard let self else { return }
+                self.statusBarPopoverController?.close()
+                self.quitAction(nil)
+            }
+        )
+    }
+
+    @objc private func statusBarButtonAction(_ sender: Any?) {
+        guard let button = statusItem?.button else { return }
+        statusBarPopoverController?.toggle(relativeTo: button)
+        if statusBarPopoverController?.isShown == true {
+            DispatchQueue.main.async { [weak self] in
+                self?.settingsWindowController.preloadWindowIfNeeded()
+            }
+        }
     }
 
     /// 加载应用原生图标（优先读取 `Resources/AppIcon.icns`，兜底 `app_icon_ui.png`），供 Dock / 系统弹窗 / 关于面板展示。
@@ -468,139 +409,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return fallback
     }
 
-    private static func makeMenuSymbol(_ symbolName: String) -> NSImage? {
-        let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
-        let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
-            .withSymbolConfiguration(config)
-        image?.isTemplate = true
-        return image
-    }
-
-    private static func makeStatusDotImage(color: NSColor) -> NSImage {
-        let size = NSSize(width: 14, height: 14)
-        let image = NSImage(size: size, flipped: false) { _ in
-            // 外圈淡色微光 + 内核 7.5pt 锐利实心点（彻底替代系统大圆球 emoji）
-            color.withAlphaComponent(0.22).setFill()
-            NSBezierPath(ovalIn: NSRect(x: 1.5, y: 1.5, width: 11, height: 11)).fill()
-
-            color.setFill()
-            NSBezierPath(ovalIn: NSRect(x: 3.25, y: 3.25, width: 7.5, height: 7.5)).fill()
-            return true
-        }
-        image.isTemplate = false
-        return image
-    }
-
-    /// 按实时状态刷新菜单文案（每次打开菜单时调用，与灵动岛 `workspaces` 口径 100% 同步）。
-    private func refreshMenuState() {
-        let (summaryText, dotColor) = buildStatusSummary()
-        statusHealthItem?.title = summaryText
-        statusHealthItem?.image = Self.makeStatusDotImage(color: dotColor)
-
-        let completedCount = store.workspaces.filter { !$0.isBusy }.count
-        clearCompletedItem?.isEnabled = completedCount > 0
-        clearCompletedItem?.title = completedCount > 0
-            ? "清空已结束任务（\(completedCount)）"
-            : "暂无已结束任务"
-
-        autoRetryItem?.state = store.autoRetryEnabled ? .on : .off
-
-        if let daemonActionItem {
-            daemonActionItem.title = store.isConnected ? "重启后台监听服务" : "启动后台监听服务"
-            daemonActionItem.image = Self.makeMenuSymbol(
-                store.isConnected ? "arrow.triangle.2.circlepath" : "play.circle"
-            )
-            daemonActionItem.isEnabled = !store.isDaemonActionInFlight
-        }
-    }
-
-    private func buildStatusSummary() -> (title: String, color: NSColor) {
-        guard store.isConnected else {
-            return ("未连接后台服务", NSColor.systemGray)
-        }
-        let activePendingCount = store.pendingInteractions.filter { !$0.isExpired() }.count
-        if activePendingCount > 0 {
-            return (
-                "待确认 · \(activePendingCount) 条交互请求",
-                NSColor(srgbRed: 0.96, green: 0.65, blue: 0.14, alpha: 1.0)
-            )
-        }
-        let busyWorkspaces = store.workspaces.filter { $0.isBusy || $0.waves.contains(where: \.isRunning) }
-        let redWorkspaces = busyWorkspaces.filter(\.hasVisibleRedAlert)
-        if !redWorkspaces.isEmpty {
-            return (
-                "需关注 · \(redWorkspaces.count) 个项目异常",
-                NSColor(srgbRed: 0.96, green: 0.36, blue: 0.38, alpha: 1.0)
-            )
-        }
-        if !busyWorkspaces.isEmpty {
-            return (
-                "运行中 · \(busyWorkspaces.count) 个项目",
-                NSColor(srgbRed: 0.22, green: 0.78, blue: 0.48, alpha: 1.0)
-            )
-        }
-        let readySources = store.agentSources.filter { $0.monitoringEnabled && ($0.detectedOnDisk || $0.activeSessionCount > 0) }.count
-        if readySources > 0 {
-            return ("就绪 · 监听 \(readySources) 个数据源", NSColor.secondaryLabelColor)
-        }
-        return ("Vigil 就绪 · 等待任务", NSColor.secondaryLabelColor)
-    }
-
     // MARK: Actions
 
-    @objc private func clearCompletedWorkspacesAction(_ sender: Any?) {
-        store.clearCompletedWorkspaces()
-    }
-
-    @objc private func toggleAutoRetryAction(_ sender: Any?) {
-        store.toggleAutoRetryEnabled()
-    }
-
-    @objc private func repositionAction(_ sender: Any?) {
-        panelController.reposition()
-    }
-
-    @objc private func refreshAction(_ sender: Any?) {
-        store.refreshSnapshot()
-    }
-
-    @objc private func daemonLifecycleAction(_ sender: Any?) {
-        if store.isConnected {
-            store.restartLocalDaemon()
-        } else {
-            store.startLocalDaemon()
-        }
-    }
-
-    @objc private func replayOnboardingAction(_ sender: Any?) {
-        store.replayOnboardingGuide()
-    }
-
-    @objc private func openSettingsTourAction(_ sender: Any?) {
-        settingsWindowController.startTour(resetCompletion: true)
-    }
-
-    @objc private func openLogsDirectoryAction(_ sender: Any?) {
-        SettingsWindowController.openLogsDirectory()
-    }
-
-    @objc private func openCostAuditAction(_ sender: Any?) {
-        settingsWindowController.showWindow(tab: .costAudit)
-    }
-
-    @objc private func openDataSourcesAction(_ sender: Any?) {
-        settingsWindowController.showWindow(tab: .dataSources)
-    }
-
-    @objc private func openPreferencesAction(_ sender: Any?) {
-        settingsWindowController.showWindow(tab: .islandScreen)
-    }
-
     @objc private func openSettingsAction(_ sender: Any?) {
+        statusBarPopoverController?.close()
         settingsWindowController.showWindow()
     }
 
     @objc private func checkForUpdatesAction(_ sender: Any?) {
+        statusBarPopoverController?.close()
         VigilUpdater.shared.checkForUpdates()
     }
 
@@ -609,6 +426,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func quitAction(_ sender: Any?) {
+        statusBarPopoverController?.close()
         store.pruneExpiredInteractions()
         let activeCount = store.activeSessionCount
         let pendingCount = store.pendingInteractions.count
@@ -643,17 +461,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         if alert.runModal() == .alertSecondButtonReturn {
             NSApp.terminate(nil)
-        }
-    }
-}
-
-// MARK: - NSMenuDelegate
-
-extension AppDelegate: NSMenuDelegate {
-    /// AppKit 保证在主线程回调，`assumeIsolated` 安全。
-    nonisolated func menuWillOpen(_ menu: NSMenu) {
-        MainActor.assumeIsolated {
-            self.refreshMenuState()
         }
     }
 }

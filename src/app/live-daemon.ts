@@ -23,6 +23,7 @@ import {
   readCodexDesktopThreads,
   type CodexDesktopThreadRecord,
 } from '../adapters/codex/index.js';
+import type { ProjectRetrospectiveSnapshot } from '../domain/distillation/retrospective-types.js';
 import type {
   ActivePeerMutation,
   ApprovalAuditRecord,
@@ -31,9 +32,9 @@ import type {
   ArtifactUninstallResult,
   AssetAiReview,
   AssetCandidate,
-  AssetDecisionRequest,
   AssetDecisionResult,
   AssetExportKind,
+  AssetWorkbenchSnapshot,
   CommandBaselineStats,
   FactEvent,
   HarnessPlaybookId,
@@ -88,10 +89,8 @@ import { GitWaveDiffFetcher } from '../adapters/git-ground-truth/wave-diff-fetch
 import { GitWorktreeManager } from '../adapters/git-ground-truth/worktree-manager.js';
 import type { FsPolicyEvaluator } from '../adapters/policy/fs-policy-loader.js';
 import {
-  deleteCommandGuardRuleSync,
   listPersistedPolicyRulesSync,
   persistDenyCommandRuleSync,
-  upsertCommandGuardRuleSync,
 } from '../adapters/policy/fs-policy-writer.js';
 import {
   readPolicyHitCountsBestEffort,
@@ -103,6 +102,10 @@ import { FsHandbookStore } from '../adapters/managed-artifacts/fs-handbook-store
 import { ensurePrivateVigilDir, resolveVigilRoot } from '../adapters/managed-artifacts/paths.js';
 import type { TrapMemoryPort } from '../adapters/smartflow/trap-memory.js';
 import type { CostWorkshopService } from '../adapters/smartflow/cost-workshop.js';
+import type {
+  ProjectRetrospectiveService,
+  SnapshotChangeMeta,
+} from '../adapters/smartflow/project-retrospective-service.js';
 import { createArtifactEffectivenessEnricher } from '../adapters/smartflow/artifact-effectiveness-evaluator.js';
 import {
   clearHeadlessSteeringSync,
@@ -118,7 +121,6 @@ import { MulticaOrchestratorBridge } from '../adapters/orchestrator/multica-brid
 import type {
   AgentSourceStatus,
   AgentSourceUsage,
-  AssetReviewContext,
   AssetReviewerPort,
   AssetWorkbenchPort,
   BeaconEvent,
@@ -140,14 +142,17 @@ import type {
   LlmConfigSnapshot,
   LlmConfigTestRequest,
   LlmConnectivityTestResult,
+  LlmUsageAuditSnapshot,
   LlmUsageSummary,
   ManagedAgentSourceId,
   ManagedArtifactRegistryPort,
   MulticaIssueResolverPort,
   OrchestratorBridgePort,
   ProcessProbePort,
+  ProjectRetrospectiveSynthesizerPort,
   RuntimeGuardrailHint,
   SemanticDiagnoserPort,
+  SemanticJudgePort,
   SessionEnginePort,
   SessionFootprintProbePort,
   SourceControlAction,
@@ -159,6 +164,8 @@ import type {
   WaveDiffFetcherPort,
 } from '../ports/index.js';
 import { installAgyHook, isDangerousCommand } from './agy-hook.js';
+import { evaluateFileHintPreToolGuard } from './file-hint-runtime-guard.js';
+import { isFileMutationToolName } from './policy-pretool-guard.js';
 import { installClaudeHook } from './claude-hook.js';
 import { installCodexHook } from './codex-hook.js';
 import { installDshHook } from './dsh-hook.js';
@@ -194,6 +201,21 @@ import {
   type SourceRegistry,
 } from './daemon/source-registry.js';
 import { TrapLookupTracker } from './daemon/trap-tracker.js';
+import {
+  createDistillIpcHandlers,
+  type AssetWorkbenchSyncExtension,
+  type DistillIpcHandlers,
+} from './daemon/distill-ipc-handlers.js';
+import {
+  createLlmIpcHandlers,
+  type LlmIpcHandlersController,
+} from './daemon/llm-ipc-handlers.js';
+import { createPolicyIpcHandlers } from './daemon/policy-ipc-handlers.js';
+import {
+  broadcastProjectRetrospectiveSnapshot as broadcastRetrospectiveSnapshotHelper,
+  createRetrospectiveIpcHandlers,
+  syncDisabledAssetsToRetrospectiveReports,
+} from './daemon/retrospective-ipc-handlers.js';
 import {
   activeToolCallKey,
   clearStaleProbeState,
@@ -234,6 +256,11 @@ const COMMAND_TOOL_NAMES: ReadonlySet<string> = new Set([
   'run_command',
   'run_shell_command',
   'shell',
+  'exec_command',
+  'shell_command',
+  'execute_command',
+  'execute_bash',
+  'terminal',
   'mcp_agy-fast_fast_run_checks',
   'mcp_agy_fast_fast_run_checks',
 ]);
@@ -419,17 +446,6 @@ function clipSingleLineHint(text: string, maxChars = MAX_RUNTIME_HINT_CHARS): st
     return singleLine;
   }
   return `${singleLine.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
-}
-
-function sanitizeAssetReviewError(error: unknown): string {
-  const raw = collapse(errorMessage(error));
-  if (raw.length === 0) {
-    return 'AI 复核失败（未知错误）';
-  }
-  const redacted = raw
-    .replace(/Bearer\s+[A-Za-z0-9._-]+/giu, 'Bearer [REDACTED]')
-    .replace(/sk-[A-Za-z0-9_-]{8,}/gu, 'sk-[REDACTED]');
-  return redacted.length > 200 ? `${redacted.slice(0, 199)}…` : redacted;
 }
 
 function normalizeManagedSourceId(agentType: string): ManagedAgentSourceId | undefined {
@@ -676,6 +692,12 @@ export interface LiveDaemonOptions {
   readonly assetWorkbench?: AssetWorkbenchPort;
   /** Optional on-demand Layer 3 AI reviewer & refiner for asset candidates. */
   readonly assetReviewer?: AssetReviewerPort;
+  /** Optional callback invoked right before manual distill scan (e.g. sync SmartFlow trace.db). */
+  readonly onBeforeDistillScan?: () => Promise<void>;
+  /** Optional idle lightweight semantic judge for ambiguous correction atoms. */
+  readonly semanticJudge?: SemanticJudgePort;
+  /** Delay before one-time v1->v2 migration scan on startup (default 2000ms). */
+  readonly v2MigrationDelayMs?: number;
   /** Optional read-only Multica Issue & hierarchy resolver. */
   readonly multicaResolver?: MulticaIssueResolverPort;
   /**
@@ -719,6 +741,7 @@ export interface LiveDaemonOptions {
   readonly getHarnessWorkshop?: () => HarnessWorkshopSnapshot | undefined;
   readonly onHarnessWorkshopRefresh?: (options?: { readonly days?: number }) => Promise<void> | void;
   readonly costWorkshop?: CostWorkshopService;
+  readonly projectRetrospective?: ProjectRetrospectiveService;
   readonly onSessionSettled?: (sessionKey: string) => void;
   readonly runtimeGuardrailHintsEnabled?: boolean;
   readonly coldCacheAlertEnabled?: boolean;
@@ -1115,7 +1138,15 @@ export class LiveDaemon {
   private codexBridge: CodexAppServerBridge | undefined;
   private commandBaselines: ReadonlyMap<string, CommandBaselineStats> | undefined;
   private assetCandidatesCache: readonly AssetCandidate[] = [];
-  private readonly inFlightAssetReviews = new Set<string>();
+  private assetWorkbenchSnapshotCache: AssetWorkbenchSnapshot | undefined;
+  private activeSemanticJudge: SemanticJudgePort | undefined;
+  private v2MigrationTimer: ReturnType<typeof setTimeout> | undefined;
+  private liveSemanticJudgeTimer: ReturnType<typeof setTimeout> | undefined;
+  private semanticJudgeInFlight = false;
+  private pendingLiveSemanticRetry = false;
+  private reconcilingDiskTruth = false;
+  private readonly llmIpc: LlmIpcHandlersController;
+  private readonly distillIpc: DistillIpcHandlers;
   private clientFocusState: ClientFocusState | undefined;
   private readonly paneFocusProber: PaneFocusProber;
   private stallTimer: ReturnType<typeof setInterval> | undefined;
@@ -1329,6 +1360,7 @@ export class LiveDaemon {
 
     this.activeDiagnoser = options.diagnoser;
     this.activeAssetReviewer = options.assetReviewer;
+    this.activeSemanticJudge = options.semanticJudge;
     const daemonSelf = this;
     const dynamicDiagnoser: SemanticDiagnoserPort & {
       getUsageSummary?: () => LlmUsageSummary | undefined;
@@ -1347,6 +1379,54 @@ export class LiveDaemon {
       },
     };
 
+    this.llmIpc = createLlmIpcHandlers({
+      ipc: options.ipc,
+      getUsageLedger: () => this.options.usageLedger,
+      getUsageSummary: () => this.getUsageSummary(),
+      ...(options.getLlmConfig === undefined ? {} : { getLlmConfig: options.getLlmConfig }),
+      ...(options.onLlmConfigRefresh === undefined
+        ? {}
+        : { onLlmConfigRefresh: options.onLlmConfigRefresh }),
+      ...(options.onLlmConfigSave === undefined
+        ? {}
+        : { onLlmConfigSave: options.onLlmConfigSave }),
+      ...(options.onLlmConfigTest === undefined
+        ? {}
+        : { onLlmConfigTest: options.onLlmConfigTest }),
+      now: () => this.now(),
+      log: (message) => this.log(message),
+    });
+
+    this.distillIpc = createDistillIpcHandlers({
+      getAssetWorkbench: () => this.options.assetWorkbench,
+      getActiveAssetReviewer: () => this.activeAssetReviewer,
+      hasActiveSemanticJudge: () => this.activeSemanticJudge !== undefined,
+      getAssetCandidatesCache: () => this.assetCandidatesCache,
+      getAssetWorkbenchSnapshotCache: () => this.assetWorkbenchSnapshotCache,
+      refreshAssetCandidates: () => this.refreshAssetCandidates(),
+      refreshAssetWorkbenchSnapshotCache: () => this.refreshAssetWorkbenchSnapshotCache(),
+      refreshAssetWorkbenchSnapshotIncremental: (mutation) =>
+        this.refreshAssetWorkbenchSnapshotIncremental(mutation),
+      broadcastAssetCandidatesUpdate: (lastDecision) =>
+        this.broadcastAssetCandidatesUpdate(lastDecision),
+      broadcastIpc: (message) => this.options.ipc.broadcast(message),
+      broadcastLlmUsageAuditUpdate: () => this.broadcastLlmUsageAuditUpdate(),
+      broadcastProjectRetrospectiveSnapshot: () => this.broadcastProjectRetrospectiveSnapshot(),
+      markAssetDisabledInRetrospectiveReports: (assetId) =>
+        this.options.projectRetrospective?.markAssetDisabledInReports(assetId) ?? false,
+      buildApprovalAuditSnapshot: () => this.buildApprovalAuditSnapshot(),
+      refreshManagedArtifacts: () => this.refreshManagedArtifacts(),
+      recomputeAllWorkspacePolicies: () => this.recomputeAllWorkspacePolicies(),
+      ...(options.onBeforeDistillScan === undefined
+        ? {}
+        : { onBeforeDistillScan: options.onBeforeDistillScan }),
+      executeSemanticJudgePass: (judgeOpts) => this.executeSemanticJudgePass(judgeOpts),
+      trace: (event, data) => this.trace(event, data),
+      log: (message) => this.log(message),
+      now: () => this.now(),
+      isStarted: () => this.started,
+    });
+
     this.l2 = new L2Coordinator({
       diagnoser: dynamicDiagnoser,
       usageLedger: options.usageLedger,
@@ -1354,7 +1434,11 @@ export class LiveDaemon {
       l2AutoMode: options.l2AutoMode ?? 'manual_only',
       maxL2PerSession,
       maxTurnsAutoDiagnose,
-      onSessionUpdated: (record) => this.broadcastUpdate(record),
+      getDailyAutoDiagnoseLimit: () => this.llmIpc.getDailyAutoDiagnoseLimit(),
+      onSessionUpdated: (record) => {
+        this.broadcastUpdate(record);
+        this.broadcastLlmUsageAuditUpdate();
+      },
       log: (message) => this.log(message),
     });
 
@@ -1374,6 +1458,51 @@ export class LiveDaemon {
         : new PolicyWorkspaceTracker({
             evaluator: options.policyEvaluator,
             onUpdated: (cwdKey) => this.handlePolicyUpdated(cwdKey),
+            onEvaluationRecorded: (cwd, evaluation) => {
+              const traceDbPath = this.resolveSmartFlowTraceDbPath();
+              const cwdKey = normalizeCwdKey(cwd);
+              const best = cwdKey.length > 0 ? this.findBestRecordForCwd(cwdKey) : undefined;
+              const agent = best?.agentType ?? 'unknown';
+              const ts = this.now();
+              for (const item of evaluation.codeViolations) {
+                recordPolicyHitBestEffort(
+                  {
+                    hitId: `wave:${evaluation.waveId}:code:${item.ruleId}`,
+                    timestamp: ts,
+                    agent,
+                    projectKey: cwd,
+                    ruleId: item.ruleId,
+                    ruleKind: 'code_rule',
+                    decision: item.severity === 'red' ? 'deny' : 'warn',
+                    toolName: 'workspace_policy',
+                    ...(item.filePath === undefined ? {} : { target: item.filePath }),
+                    ...(item.assetId === undefined ? {} : { assetId: item.assetId }),
+                  },
+                  traceDbPath,
+                );
+              }
+              for (const item of evaluation.contractGaps) {
+                const targetText =
+                  item.missingPatterns.length > 0
+                    ? item.missingPatterns.join(', ')
+                    : item.label;
+                recordPolicyHitBestEffort(
+                  {
+                    hitId: `wave:${evaluation.waveId}:contract:${item.contractId}`,
+                    timestamp: ts,
+                    agent,
+                    projectKey: cwd,
+                    ruleId: item.contractId,
+                    ruleKind: 'delivery_contract',
+                    decision: 'warn',
+                    toolName: 'workspace_policy',
+                    ...(targetText.length > 0 ? { target: targetText } : {}),
+                    ...(item.assetId === undefined ? {} : { assetId: item.assetId }),
+                  },
+                  traceDbPath,
+                );
+              }
+            },
             now: () => this.now(),
             onLog: (message) => this.log(message),
           });
@@ -1511,7 +1640,7 @@ export class LiveDaemon {
     }
     this.restoreRuntimeState();
     this.prewarmCodexDesktopThreads();
-    this.assetCandidatesCache = this.loadAssetCandidatesSafe();
+    this.refreshAssetWorkbenchSnapshotCache();
     if (
       this.options.costWorkshop !== undefined &&
       !this.options.costWorkshop.hasSnapshotChangeCallback &&
@@ -1521,6 +1650,52 @@ export class LiveDaemon {
         this.broadcastCostAuditSnapshot(snapshot);
       });
     }
+    const retrospectiveIpc = createRetrospectiveIpcHandlers({
+      getProjectRetrospective: () => this.options.projectRetrospective,
+      ...(this.options.onBeforeDistillScan === undefined
+        ? {}
+        : { onBeforeDistillScan: this.options.onBeforeDistillScan }),
+      broadcastLlmUsageAuditUpdate: () => this.broadcastLlmUsageAuditUpdate(),
+      refreshAssetWorkbenchSnapshotIncremental: (mutation) =>
+        this.refreshAssetWorkbenchSnapshotIncremental(mutation),
+      broadcastAssetCandidatesUpdate: () => this.broadcastAssetCandidatesUpdate(),
+      recomputeAllWorkspacePolicies: () => this.recomputeAllWorkspacePolicies(),
+      refreshManagedArtifacts: () => this.refreshManagedArtifacts(),
+      getAssetWorkbenchWithSync: () => this.getAssetWorkbenchWithSync(),
+      log: (message) => this.log(message),
+    });
+    const policyIpc = createPolicyIpcHandlers({
+      ...(this.options.homeDir === undefined ? {} : { homeDir: this.options.homeDir }),
+      ...(this.options.vigilRoot === undefined ? {} : { vigilRoot: this.options.vigilRoot }),
+      resolveSmartFlowTraceDbPath: () => this.resolveSmartFlowTraceDbPath(),
+      log: (message) => this.log(message),
+      observePolicyForCwd: (targetCwd) => {
+        const cwdKey = normalizeCwdKey(targetCwd);
+        const best = cwdKey.length > 0 ? this.findBestRecordForCwd(cwdKey) : undefined;
+        if (best !== undefined) {
+          this.observePolicyForRecord(best, false, true);
+        }
+      },
+      getAssetWorkbenchWithSync: () => this.getAssetWorkbenchWithSync(),
+      getProjectRetrospective: () => this.options.projectRetrospective,
+      refreshAssetWorkbenchSnapshotIncremental: (mutation) =>
+        this.refreshAssetWorkbenchSnapshotIncremental(mutation),
+      broadcastAssetCandidatesUpdate: () => this.broadcastAssetCandidatesUpdate(),
+      broadcastProjectRetrospectiveSnapshot: () => this.broadcastProjectRetrospectiveSnapshot(),
+      recomputeAllWorkspacePolicies: () => this.recomputeAllWorkspacePolicies(),
+      buildApprovalAuditSnapshot: () => this.buildApprovalAuditSnapshot(),
+      getCostAuditSnapshot: () => this.options.costWorkshop?.getSnapshot(),
+      refreshCostAudit: (days, sync) => {
+        void this.options.costWorkshop?.refresh({ days, sync });
+      },
+      scheduleAsyncAssetCandidatesRefresh: () => this.scheduleAsyncAssetCandidatesRefresh(),
+      scheduleDebouncedLiveSemanticJudge: () => this.scheduleDebouncedLiveSemanticJudge(),
+      setRuntimeGuardrailHintsEnabled: (enabled) => this.setRuntimeGuardrailHintsEnabled(enabled),
+      setHeadlessGitGuardEnabled: (enabled) => this.setHeadlessGitGuardEnabled(enabled),
+      setEfficiencyGuardConfig: (patch) => this.setEfficiencyGuardConfig(patch),
+      setDangerousCommandGuardEnabled: (enabled) => this.setDangerousCommandGuardEnabled(enabled),
+    });
+
     await this.options.ipc.start({
       getSnapshot: () => this.getSnapshots().map((snapshot) => this.compactSnapshotForWire(snapshot)),
       getWorkspaces: () => this.getWorkspaces(),
@@ -1528,6 +1703,7 @@ export class LiveDaemon {
       getUsageSummary: () => this.getUsageSummary(),
       getPendingInteractions: () => this.getPendingInteractions(),
       getAssetCandidates: () => this.assetCandidatesCache,
+      getAssetWorkbenchSnapshot: () => this.assetWorkbenchSnapshotCache,
       ...(this.options.getAgentSources === undefined
         ? {}
         : { getAgentSources: this.options.getAgentSources }),
@@ -1552,34 +1728,42 @@ export class LiveDaemon {
             },
           }),
       getManagedArtifacts: () => this.latestManagedArtifacts,
-      ...(this.options.getLlmConfig === undefined ? {} : { getLlmConfig: this.options.getLlmConfig }),
-      ...(this.options.onLlmConfigRefresh === undefined
-        ? {}
-        : { onLlmConfigRefresh: this.options.onLlmConfigRefresh }),
-      ...(this.options.onLlmConfigSave === undefined
-        ? {}
-        : { onLlmConfigSave: this.options.onLlmConfigSave }),
-      ...(this.options.onLlmConfigTest === undefined
-        ? {}
-        : { onLlmConfigTest: this.options.onLlmConfigTest }),
       onBeacon: (event) => this.handleBeacon(event),
       onRequestDiagnose: (sessionId, episodeId, turnId) =>
         this.requestDiagnose(sessionId, episodeId, turnId),
-      onAssetDecision: (decision) => this.handleAssetDecision(decision),
-      onAssetAiReview: (req) => this.handleAssetAiReview(req),
-      onAssetAiRefine: (req) => this.handleAssetAiRefine(req),
+      ...this.llmIpc.handlers,
+      ...retrospectiveIpc,
+      ...this.distillIpc,
+      ...policyIpc,
       ...(this.options.onSourceControl === undefined
         ? {}
         : { onSourceControl: this.options.onSourceControl }),
       onClientFocusState: (state) => {
         const hasUpdatedAt =
           typeof state.updatedAt === 'number' && Number.isFinite(state.updatedAt);
-        this.clientFocusState = hasUpdatedAt
+        const nextState = hasUpdatedAt
           ? state
           : {
               ...state,
               updatedAt: this.now(),
             };
+        const prev = this.clientFocusState;
+        const mountedNext = (nextState.mountedAntigravitySessionIds ?? []).join(',');
+        const mountedPrev = (prev?.mountedAntigravitySessionIds ?? []).join(',');
+        const sigChanged =
+          prev === undefined ||
+          prev.frontmostBundleId !== nextState.frontmostBundleId ||
+          prev.frontmostAppName !== nextState.frontmostAppName ||
+          prev.deferralMode !== nextState.deferralMode ||
+          prev.presenceState !== nextState.presenceState ||
+          mountedPrev !== mountedNext;
+        this.clientFocusState = nextState;
+        if (sigChanged) {
+          this.log(
+            `前台焦点状态更新：frontmost=${nextState.frontmostBundleId ?? nextState.frontmostAppName ?? 'unknown'} mode=${nextState.deferralMode ?? 'default'} presence=${nextState.presenceState ?? 'unknown'} mountedAGY=[${mountedNext}]`,
+          );
+          void this.interactions.recheckPendingForegroundDeferrals();
+        }
       },
       onFocusFilterUpdate: (filter) => {
         this.updateFocusFilter(filter);
@@ -1590,34 +1774,6 @@ export class LiveDaemon {
       onWorkspaceDisplayConfig: (config) => this.updateWorkspaceDisplayConfig(config),
       onClearCompletedWorkspaces: () => {
         this.clearCompletedWorkspaces();
-      },
-      onRuntimeGuardrailConfig: (enabled, extra) => {
-        if (extra?.skipRuntimeHintsUpdate !== true) {
-          this.setRuntimeGuardrailHintsEnabled(enabled);
-        }
-        if (extra?.headlessGitGuardEnabled !== undefined) {
-          this.setHeadlessGitGuardEnabled(extra.headlessGitGuardEnabled);
-        }
-        if (
-          extra?.preventRepeatLargeReadEnabled !== undefined ||
-          extra?.preventRunawayCommandEnabled !== undefined ||
-          extra?.coldCacheAlertEnabled !== undefined
-        ) {
-          this.setEfficiencyGuardConfig({
-            ...(extra.preventRepeatLargeReadEnabled === undefined
-              ? {}
-              : { preventRepeatLargeReadEnabled: extra.preventRepeatLargeReadEnabled }),
-            ...(extra.preventRunawayCommandEnabled === undefined
-              ? {}
-              : { preventRunawayCommandEnabled: extra.preventRunawayCommandEnabled }),
-            ...(extra.coldCacheAlertEnabled === undefined
-              ? {}
-              : { coldCacheAlertEnabled: extra.coldCacheAlertEnabled }),
-          });
-        }
-      },
-      onDangerousCommandGuardConfig: (enabled) => {
-        this.setDangerousCommandGuardEnabled(enabled);
       },
       onManagedArtifactsRefresh: () => this.refreshManagedArtifacts().then(() => undefined),
       onManagedArtifactsUninstall: (req) => this.handleManagedArtifactsUninstall(req),
@@ -1639,19 +1795,30 @@ export class LiveDaemon {
             error: 'NOT_ENABLED',
           };
         }
+        const rollbackContext = this.extractWaveRollbackContext(req.cwd, req.waveId, req.reason);
         const result = await this.checkpointTracker.rollbackWave(req);
         if (result.ok) {
           this.refreshAfterCheckpointMutation(req.cwd);
           const cwdKey = normalizeCwdKey(req.cwd);
           const best = cwdKey.length > 0 ? this.findBestRecordForCwd(cwdKey) : undefined;
+          const hasContext = rollbackContext !== undefined;
+          const detailParts = hasContext ? [...rollbackContext.riskParts] : [];
+          if (hasContext && result.restoredFiles.length > 0) {
+            detailParts.push(`恢复文件: ${result.restoredFiles.slice(0, 5).join(', ')}`);
+          }
+          const detail =
+            hasContext && detailParts.length > 0
+              ? `${result.summary}（${detailParts.join('；')}）`
+              : result.summary;
           recordLiveCorrectionBestEffort(
             {
               kind: 'wave_rollback',
               agent: best?.agentType ?? 'unknown',
               cwd: req.cwd,
               projectName: projectNameOf(req.cwd),
-              title: '波次变更回退',
-              detail: result.summary,
+              title: hasContext ? rollbackContext.title : '波次变更回退',
+              ...(hasContext ? { reason: rollbackContext.reason } : {}),
+              detail,
               ...(best?.sessionId === undefined ? {} : { sessionId: best.sessionId }),
             },
             this.resolveSmartFlowTraceDbPath(),
@@ -1685,72 +1852,6 @@ export class LiveDaemon {
           removedCount: result.removedNewFiles.length,
           ...(result.error === undefined ? {} : { error: result.error }),
         };
-      },
-      onPolicyRuleUpsert: (payload) => {
-        const result = upsertCommandGuardRuleSync({
-          ...payload,
-          ...(this.options.homeDir === undefined ? {} : { homeDir: this.options.homeDir }),
-          ...(this.options.vigilRoot === undefined ? {} : { vigilRoot: this.options.vigilRoot }),
-        });
-        if (!result.ok) {
-          return { ok: false, error: result.error ?? result.notice };
-        }
-        this.log(`命令策略规则已保存（${result.ruleId}）：${result.filePath}`);
-        const targetCwd = nonEmpty(payload.cwd);
-        if (targetCwd !== undefined) {
-          const cwdKey = normalizeCwdKey(targetCwd);
-          const best = cwdKey.length > 0 ? this.findBestRecordForCwd(cwdKey) : undefined;
-          if (best !== undefined) {
-            this.observePolicyForRecord(best, false, true);
-          }
-        }
-        return {
-          ok: true,
-          audit: this.buildApprovalAuditSnapshot(),
-          notice: result.notice,
-        };
-      },
-      onPolicyRuleDelete: (payload) => {
-        const result = deleteCommandGuardRuleSync({
-          ...payload,
-          ...(this.options.homeDir === undefined ? {} : { homeDir: this.options.homeDir }),
-          ...(this.options.vigilRoot === undefined ? {} : { vigilRoot: this.options.vigilRoot }),
-        });
-        if (!result.ok) {
-          return { ok: false, error: result.error ?? result.notice };
-        }
-        this.log(`命令策略规则已删除（${payload.ruleId}）：${result.filePath}`);
-        return {
-          ok: true,
-          audit: this.buildApprovalAuditSnapshot(),
-          notice: result.notice,
-        };
-      },
-      onRecordLiveCorrection: (payload) => {
-        const traceDbPath = this.resolveSmartFlowTraceDbPath();
-        recordLiveCorrectionBestEffort(payload, traceDbPath);
-        if (payload.kind === 'cold_cache_handoff') {
-          const projectKey =
-            nonEmpty(payload.projectName) ??
-            (nonEmpty(payload.cwd) !== undefined ? projectNameOf(payload.cwd!) : undefined);
-          recordPolicyHitBestEffort(
-            {
-              agent: payload.agent,
-              ...(projectKey === undefined ? {} : { projectKey }),
-              ruleId: 'efficiency_cold_cache_handoff',
-              ruleKind: 'efficiency_guard',
-              decision: 'allow',
-              toolName: 'notch_handoff',
-              ...(nonEmpty(payload.detail) === undefined ? {} : { target: nonEmpty(payload.detail)! }),
-            },
-            traceDbPath,
-          );
-          const currentAudit = this.options.costWorkshop?.getSnapshot();
-          if (currentAudit?.status === 'ready') {
-            void this.options.costWorkshop?.refresh({ days: currentAudit.days, sync: false });
-          }
-        }
-        this.scheduleAsyncAssetCandidatesRefresh();
       },
       onHeadlessSteerEnqueue: (req) => {
         this.applyHeadlessSteeringDirective(req);
@@ -1859,6 +1960,7 @@ export class LiveDaemon {
     void this.refreshManagedArtifacts().catch((error: unknown) => {
       this.log(`initial managedArtifacts scan failed: ${errorMessage(error)}`);
     });
+    this.scheduleV2MigrationScanIfNeeded();
   }
 
   getManagedArtifacts(): ManagedArtifactsSnapshot | undefined {
@@ -1980,23 +2082,41 @@ export class LiveDaemon {
     });
   }
 
+  broadcastProjectRetrospectiveSnapshot(
+    snapshot?: ProjectRetrospectiveSnapshot,
+    meta?: SnapshotChangeMeta,
+  ): void {
+    broadcastRetrospectiveSnapshotHelper({
+      ipc: this.options.ipc,
+      now: () => this.now(),
+      projectRetrospective: this.options.projectRetrospective,
+      ...(snapshot === undefined ? {} : { snapshot }),
+      ...(meta === undefined ? {} : { meta }),
+    });
+  }
+
   updateLlmAdapters(next: {
     readonly diagnoser: SemanticDiagnoserPort;
     readonly assetReviewer?: AssetReviewerPort;
+    readonly semanticJudge?: SemanticJudgePort;
+    readonly projectRetrospectiveSynthesizer?: ProjectRetrospectiveSynthesizerPort;
   }): void {
     this.activeDiagnoser = next.diagnoser;
     this.activeAssetReviewer = next.assetReviewer;
+    this.activeSemanticJudge = next.semanticJudge;
+    this.options.projectRetrospective?.setSynthesizer(next.projectRetrospectiveSynthesizer);
+    this.refreshAssetWorkbenchSnapshotCache();
     this.log(
-      `LLM 适配器已热重载：diagnoser=${next.diagnoser.name}, assetReviewer=${next.assetReviewer?.modelId ?? 'none'}`,
+      `LLM 适配器已热重载：diagnoser=${next.diagnoser.name}, assetReviewer=${next.assetReviewer?.modelId ?? 'none'}, semanticJudge=${next.semanticJudge?.modelId ?? 'none'}, retrospective=${next.projectRetrospectiveSynthesizer?.modelId ?? 'none'}`,
     );
   }
 
   broadcastLlmConfigSnapshot(snapshot: LlmConfigSnapshot): void {
-    this.options.ipc.broadcast({
-      type: 'llm_config_snapshot',
-      snapshot,
-      ts: this.now(),
-    });
+    this.llmIpc.broadcastLlmConfigSnapshot(snapshot);
+  }
+
+  private broadcastLlmUsageAuditUpdate(): void {
+    this.llmIpc.broadcastLlmUsageAuditUpdate();
   }
 
   private collectActiveSessionRefsForDeferral(): readonly ActiveSessionRef[] {
@@ -2033,6 +2153,14 @@ export class LiveDaemon {
     if (this.hookVerifyTimer !== undefined) {
       clearInterval(this.hookVerifyTimer);
       this.hookVerifyTimer = undefined;
+    }
+    if (this.v2MigrationTimer !== undefined) {
+      clearTimeout(this.v2MigrationTimer);
+      this.v2MigrationTimer = undefined;
+    }
+    if (this.liveSemanticJudgeTimer !== undefined) {
+      clearTimeout(this.liveSemanticJudgeTimer);
+      this.liveSemanticJudgeTimer = undefined;
     }
     this.clientFocusState = undefined;
     for (const timer of this.bypassProbeTimers.values()) {
@@ -2073,12 +2201,417 @@ export class LiveDaemon {
   }
 
   refreshAssetCandidates(): void {
-    this.assetCandidatesCache = this.loadAssetCandidatesSafe();
+    this.refreshAssetWorkbenchSnapshotCache();
+    this.broadcastAssetCandidatesUpdate();
+  }
+
+  private hasAnyBusySession(): boolean {
+    for (const record of this.records.values()) {
+      if (!record.isActive || record.draining) {
+        continue;
+      }
+      if (isBusyState(record.liveState)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private extractWaveRollbackContext(
+    cwd: string,
+    waveId: string,
+    rawReason?: string,
+  ):
+    | {
+        readonly title: string;
+        readonly reason: string;
+        readonly riskParts: readonly string[];
+      }
+    | undefined {
+    const explicitReason = nonEmpty(rawReason);
+    const cwdKey = normalizeCwdKey(cwd);
+    const riskParts: string[] = [];
+
+    try {
+      const workspaces = this.buildVisibleWorkspaces(false);
+      const matchedWs =
+        workspaces.find((ws) => normalizeCwdKey(ws.cwd) === cwdKey) ??
+        workspaces.find((ws) => ws.waves.some((w) => w.id === waveId));
+      const targetWave =
+        matchedWs?.waves.find((w) => w.id === waveId) ?? matchedWs?.waves[0];
+
+      if (targetWave !== undefined) {
+        if (
+          targetWave.deliveryReceipt?.verdict === 'failing_exit' ||
+          targetWave.verifyFailCount > 0
+        ) {
+          riskParts.push(
+            targetWave.deliveryReceipt?.summary ??
+              `校验失败（${targetWave.verifyFailCount} 次）`,
+          );
+        }
+        if (
+          targetWave.silentRisk !== undefined &&
+          (targetWave.silentRisk.highCount > 0 ||
+            targetWave.silentRisk.mediumCount > 0 ||
+            targetWave.silentRisk.findings.length > 0)
+        ) {
+          const silentSummary =
+            nonEmpty(targetWave.silentRisk.summary) ??
+            targetWave.silentRisk.findings
+              .slice(0, 2)
+              .map((f) => f.label || f.detail)
+              .join('；');
+          if (silentSummary !== undefined) {
+            riskParts.push(silentSummary);
+          }
+        }
+        if (
+          targetWave.policyViolations !== undefined &&
+          targetWave.policyViolations.length > 0
+        ) {
+          riskParts.push(
+            `规则违规：${targetWave.policyViolations
+              .slice(0, 2)
+              .map((v) => v.reason || v.ruleId)
+              .join('；')}`,
+          );
+        }
+        if (
+          targetWave.fileConflicts !== undefined &&
+          targetWave.fileConflicts.length > 0
+        ) {
+          riskParts.push(
+            `文件冲突：${targetWave.fileConflicts
+              .slice(0, 3)
+              .map((c) => c.filePath)
+              .join(', ')}`,
+          );
+        }
+        const alertBanner =
+          nonEmpty(targetWave.activeAlertBanner) ?? nonEmpty(matchedWs?.activeAlertBanner);
+        if (alertBanner !== undefined) {
+          riskParts.push(alertBanner);
+        }
+        if (targetWave.stopAttribution !== undefined) {
+          const stopSummary =
+            nonEmpty(targetWave.stopAttribution.reason) ??
+            nonEmpty(targetWave.stopAttribution.label);
+          if (stopSummary !== undefined) {
+            riskParts.push(stopSummary);
+          }
+        }
+      }
+    } catch {
+      // Fail-open when reading live wave context
+    }
+
+    if (explicitReason === undefined && riskParts.length === 0) {
+      return undefined;
+    }
+
+    const primary = explicitReason ?? riskParts[0]!;
+    const clipped = primary.length > 48 ? `${primary.slice(0, 47)}…` : primary;
+    return {
+      title: `回退波次：${clipped}`,
+      reason: explicitReason ?? riskParts.join('；'),
+      riskParts,
+    };
+  }
+
+  private scheduleDebouncedLiveSemanticJudge(): void {
+    // Phase 2: 彻底静默退场后台自动/防抖 semanticJudge 零散推荐双轨，不再自动启动定时器消耗 Token。
+    if (this.liveSemanticJudgeTimer !== undefined) {
+      clearTimeout(this.liveSemanticJudgeTimer);
+      this.liveSemanticJudgeTimer = undefined;
+    }
+    this.pendingLiveSemanticRetry = false;
+  }
+
+  async runIdleSemanticJudgePass(options?: {
+    readonly force?: boolean;
+    readonly manual?: boolean;
+    readonly liveTrigger?: boolean;
+    readonly maxItems?: number;
+  }): Promise<AssetWorkbenchSnapshot | undefined> {
+    const result = await this.executeSemanticJudgePass(options);
+    return result.snapshot;
+  }
+
+  private async executeSemanticJudgePass(options?: {
+    readonly force?: boolean;
+    readonly manual?: boolean;
+    readonly liveTrigger?: boolean;
+    readonly maxItems?: number;
+  }): Promise<{
+    readonly snapshot: AssetWorkbenchSnapshot | undefined;
+    readonly judgedCount: number;
+    readonly newCandidateCount: number;
+    readonly pendingCount: number;
+    readonly remainingPendingCount: number;
+    readonly modelId?: string;
+  }> {
+    if (options?.manual !== true) {
+      return {
+        snapshot: this.assetWorkbenchSnapshotCache,
+        judgedCount: 0,
+        newCandidateCount: 0,
+        pendingCount: 0,
+        remainingPendingCount:
+          this.assetWorkbenchSnapshotCache?.idleBudgetStatus?.pendingSemanticCount ?? 0,
+      };
+    }
+    if (this.semanticJudgeInFlight) {
+      return {
+        snapshot: this.assetWorkbenchSnapshotCache,
+        judgedCount: 0,
+        newCandidateCount: 0,
+        pendingCount: 0,
+        remainingPendingCount:
+          this.assetWorkbenchSnapshotCache?.idleBudgetStatus?.pendingSemanticCount ?? 0,
+      };
+    }
+    const judge = this.activeSemanticJudge;
+    const workbench = this.options.assetWorkbench;
+    if (judge === undefined || workbench?.getPendingSemanticBatch === undefined) {
+      return {
+        snapshot: this.assetWorkbenchSnapshotCache,
+        judgedCount: 0,
+        newCandidateCount: 0,
+        pendingCount: 0,
+        remainingPendingCount:
+          this.assetWorkbenchSnapshotCache?.idleBudgetStatus?.pendingSemanticCount ?? 0,
+      };
+    }
+
+    this.semanticJudgeInFlight = true;
+    let judgeBatchInvoked = false;
+    try {
+      this.refreshAssetWorkbenchSnapshotCache();
+      const pending = workbench.getPendingSemanticBatch();
+      if (pending.length === 0) {
+        return {
+          snapshot: this.assetWorkbenchSnapshotCache,
+          judgedCount: 0,
+          newCandidateCount: 0,
+          pendingCount: 0,
+          remainingPendingCount: 0,
+          modelId: judge.modelId,
+        };
+      }
+
+      const maxItems =
+        options?.maxItems !== undefined &&
+        Number.isFinite(options.maxItems) &&
+        options.maxItems > 0
+          ? Math.floor(options.maxItems)
+          : 20;
+
+      const beforeIds = new Set(
+        (this.assetWorkbenchSnapshotCache?.candidates ?? []).map((c) => c.id),
+      );
+      judgeBatchInvoked = true;
+      const verdicts = await judge.judgeBatch(pending, { maxItems, manual: true });
+      let newCandidateCount = 0;
+      if (verdicts.size > 0) {
+        for (const [fingerprint, verdict] of verdicts) {
+          workbench.applySemanticVerdict?.(fingerprint, verdict);
+        }
+        this.refreshAssetCandidates();
+        const afterCandidates = this.assetWorkbenchSnapshotCache?.candidates ?? [];
+        newCandidateCount = afterCandidates.filter((c) => !beforeIds.has(c.id)).length;
+      }
+      const remainingPendingCount =
+        this.assetWorkbenchSnapshotCache?.idleBudgetStatus?.pendingSemanticCount ?? 0;
+      return {
+        snapshot: this.assetWorkbenchSnapshotCache,
+        judgedCount: verdicts.size,
+        newCandidateCount,
+        pendingCount: pending.length,
+        remainingPendingCount,
+        modelId: judge.modelId,
+      };
+    } catch (error) {
+      this.log(`runIdleSemanticJudgePass failed: ${errorMessage(error)}`);
+      return {
+        snapshot: this.assetWorkbenchSnapshotCache,
+        judgedCount: 0,
+        newCandidateCount: 0,
+        pendingCount: 0,
+        remainingPendingCount:
+          this.assetWorkbenchSnapshotCache?.idleBudgetStatus?.pendingSemanticCount ?? 0,
+        modelId: judge.modelId,
+      };
+    } finally {
+      this.semanticJudgeInFlight = false;
+      this.pendingLiveSemanticRetry = false;
+      if (judgeBatchInvoked) {
+        this.broadcastLlmUsageAuditUpdate();
+      }
+    }
+  }
+
+  private scheduleV2MigrationScanIfNeeded(): void {
+    const workbench = this.options.assetWorkbench;
+    if (workbench?.needsV2MigrationScan?.() !== true) {
+      return;
+    }
+    if (this.v2MigrationTimer !== undefined) {
+      clearTimeout(this.v2MigrationTimer);
+    }
+    const delayMs =
+      this.options.v2MigrationDelayMs !== undefined &&
+      Number.isFinite(this.options.v2MigrationDelayMs)
+        ? Math.max(0, this.options.v2MigrationDelayMs)
+        : 2_000;
+    this.v2MigrationTimer = setTimeout(() => {
+      this.v2MigrationTimer = undefined;
+      if (!this.started) {
+        return;
+      }
+      try {
+        if (workbench.runV2MigrationScanIfNeeded !== undefined) {
+          const snap = workbench.runV2MigrationScanIfNeeded();
+          if (snap !== undefined) {
+            this.assetWorkbenchSnapshotCache = snap;
+            this.assetCandidatesCache = snap.candidates;
+            this.broadcastAssetCandidatesUpdate();
+          }
+        } else {
+          const snap = this.loadAssetWorkbenchSnapshotSafe();
+          const filteredCount =
+            snap?.rejectedCandidates.filter((r) => r.migratedFromLegacy !== false).length ?? 0;
+          workbench.markV2MigrationCompleted?.({
+            filteredCount,
+            preservedActiveCount: 0,
+          });
+          this.refreshAssetCandidates();
+        }
+      } catch (error) {
+        this.log(`v2 migration scan failed: ${errorMessage(error)}`);
+      }
+    }, delayMs);
+    if (typeof this.v2MigrationTimer.unref === 'function') {
+      this.v2MigrationTimer.unref();
+    }
+  }
+
+  private broadcastAssetCandidatesUpdate(lastDecision?: AssetDecisionResult): void {
+    const snap = this.assetWorkbenchSnapshotCache;
     this.options.ipc.broadcast({
       type: 'asset_candidates_update',
       assetCandidates: this.assetCandidatesCache,
+      ...(lastDecision === undefined ? {} : { lastDecision }),
+      ...(snap === undefined
+        ? {}
+        : {
+            rejectedCandidates: snap.rejectedCandidates,
+            distillPolicy: snap.distillPolicy,
+            ...(snap.migrationNotice === undefined
+              ? {}
+              : { migrationNotice: snap.migrationNotice }),
+            legacyAuditFindings: snap.legacyAuditFindings,
+            idleBudgetStatus: snap.idleBudgetStatus,
+            liveDistillPrompts: snap.livePrompts,
+            unreadCandidateCount: snap.unreadCandidateCount,
+            ...(snap.observability === undefined
+              ? {}
+              : { distilledObservability: snap.observability }),
+          }),
       ts: this.now(),
     });
+  }
+
+  private isSemanticJudgeConfigured(): boolean {
+    return this.activeSemanticJudge !== undefined || this.activeAssetReviewer !== undefined;
+  }
+
+  private getAssetWorkbenchWithSync():
+    | (AssetWorkbenchPort & AssetWorkbenchSyncExtension)
+    | undefined {
+    return this.options.assetWorkbench as
+      | (AssetWorkbenchPort & AssetWorkbenchSyncExtension)
+      | undefined;
+  }
+
+  private reconcileWorkbenchDiskTruth(): void {
+    if (this.reconcilingDiskTruth) {
+      return;
+    }
+    const wb = this.getAssetWorkbenchWithSync();
+    if (wb?.reconcileDiskTruth === undefined) {
+      return;
+    }
+    this.reconcilingDiskTruth = true;
+    try {
+      const res = wb.reconcileDiskTruth();
+      const archivedIds = res?.archivedAssetIds ?? [];
+      const reportChanged = syncDisabledAssetsToRetrospectiveReports(
+        this.options.projectRetrospective,
+        archivedIds,
+      );
+      if (reportChanged && this.started) {
+        this.broadcastProjectRetrospectiveSnapshot();
+      }
+    } catch (error) {
+      this.log(`assetWorkbench.reconcileDiskTruth failed: ${errorMessage(error)}`);
+    } finally {
+      this.reconcilingDiskTruth = false;
+    }
+  }
+
+  private refreshAssetWorkbenchSnapshotCache(): void {
+    this.reconcileWorkbenchDiskTruth();
+    const snap = this.loadAssetWorkbenchSnapshotSafe();
+    if (snap !== undefined) {
+      this.assetWorkbenchSnapshotCache = snap;
+      this.assetCandidatesCache = snap.candidates;
+    } else {
+      this.assetWorkbenchSnapshotCache = undefined;
+      this.assetCandidatesCache = this.loadAssetCandidatesSafe();
+    }
+  }
+
+  private refreshAssetWorkbenchSnapshotIncremental(mutation?: {
+    readonly removedCandidateId?: string;
+    readonly restoredAssetId?: string;
+    readonly pruneCoveredSkills?: boolean;
+    readonly refreshObservability?: boolean;
+  }): void {
+    this.reconcileWorkbenchDiskTruth();
+    const workbench = this.options.assetWorkbench;
+    if (workbench?.refreshSnapshotAfterMutation === undefined) {
+      this.refreshAssetWorkbenchSnapshotCache();
+      return;
+    }
+    try {
+      const snap = workbench.refreshSnapshotAfterMutation({
+        hasLlmConfigured: this.isSemanticJudgeConfigured(),
+        nowMs: this.now(),
+        ...(mutation ?? {}),
+      });
+      this.assetWorkbenchSnapshotCache = snap;
+      this.assetCandidatesCache = snap.candidates;
+    } catch (error) {
+      this.log(`assetWorkbench.refreshSnapshotAfterMutation failed: ${errorMessage(error)}`);
+      this.refreshAssetWorkbenchSnapshotCache();
+    }
+  }
+
+  private loadAssetWorkbenchSnapshotSafe(): AssetWorkbenchSnapshot | undefined {
+    const workbench = this.options.assetWorkbench;
+    if (workbench?.getWorkbenchSnapshot === undefined) {
+      return undefined;
+    }
+    try {
+      return workbench.getWorkbenchSnapshot({
+        hasLlmConfigured: this.isSemanticJudgeConfigured(),
+        nowMs: this.now(),
+      });
+    } catch (error) {
+      this.log(`assetWorkbench.getWorkbenchSnapshot failed: ${errorMessage(error)}`);
+      return undefined;
+    }
   }
 
   private resolveSmartFlowTraceDbPath(): string | undefined {
@@ -2112,74 +2645,11 @@ export class LiveDaemon {
     }
   }
 
-  private handleAssetDecision(decision: AssetDecisionRequest): AssetDecisionResult {
-    if (this.options.assetWorkbench === undefined) {
-      return {
-        candidateId: decision.candidateId,
-        action: decision.action,
-        ok: false,
-        message: '资产工作台未配置',
-      };
-    }
-    let result: AssetDecisionResult;
-    try {
-      result = this.options.assetWorkbench.applyDecision(decision);
-    } catch (error) {
-      result = {
-        candidateId: decision.candidateId,
-        action: decision.action,
-        ok: false,
-        message: errorMessage(error),
-      };
-    }
-    this.assetCandidatesCache = this.loadAssetCandidatesSafe();
-    this.trace('asset_decision', {
-      candidateId: decision.candidateId,
-      action: decision.action,
-      ok: result.ok,
-      ...(result.targetPath === undefined ? {} : { targetPath: result.targetPath }),
-      message: result.message,
-    });
-    if (result.ok) {
-      void this.refreshManagedArtifacts().catch((error: unknown) => {
-        this.log(`refreshManagedArtifacts after assetDecision failed: ${errorMessage(error)}`);
-      });
-    }
-    return result;
-  }
-
   async handleAssetAiReview(req: {
     readonly candidateId: string;
     readonly force?: boolean;
   }): Promise<{ readonly ok: boolean; readonly review?: AssetAiReview; readonly error?: string }> {
-    const resolved = this.resolveAssetReviewContext(req.candidateId);
-    if (!resolved.ok) {
-      return resolved;
-    }
-    const { context } = resolved;
-
-    const cachedReview = context.candidate.aiReview;
-    if (
-      req.force !== true &&
-      cachedReview !== undefined &&
-      cachedReview.sourceDigest === context.sourceDigest
-    ) {
-      this.options.ipc.broadcast({
-        type: 'asset_ai_review_result',
-        candidateId: req.candidateId,
-        ok: true,
-        review: cachedReview,
-        ts: this.now(),
-      });
-      return { ok: true, review: cachedReview };
-    }
-
-    return this.executeAssetReviewerCall(
-      req.candidateId,
-      'asset_ai_review',
-      (reviewer) => reviewer.reviewCandidate({ context }),
-      { force: req.force === true },
-    );
+    return this.distillIpc.onAssetAiReview(req);
   }
 
   async handleAssetAiRefine(req: {
@@ -2189,128 +2659,7 @@ export class LiveDaemon {
     readonly currentDraft?: string;
     readonly currentExportKind?: AssetExportKind;
   }): Promise<{ readonly ok: boolean; readonly review?: AssetAiReview; readonly error?: string }> {
-    const resolved = this.resolveAssetReviewContext(req.candidateId);
-    if (!resolved.ok) {
-      return resolved;
-    }
-    const { context } = resolved;
-
-    return this.executeAssetReviewerCall(req.candidateId, 'asset_ai_refine', (reviewer) =>
-      reviewer.refineCandidate({
-        context,
-        instruction: req.instruction,
-        ...(req.currentTitle === undefined ? {} : { currentTitle: req.currentTitle }),
-        ...(req.currentDraft === undefined ? {} : { currentDraft: req.currentDraft }),
-        ...(req.currentExportKind === undefined
-          ? {}
-          : { currentExportKind: req.currentExportKind }),
-        ...(context.candidate.aiReview === undefined
-          ? {}
-          : { previousReview: context.candidate.aiReview }),
-      }),
-    );
-  }
-
-  private resolveAssetReviewContext(
-    candidateId: string,
-  ):
-    | { readonly ok: true; readonly context: AssetReviewContext }
-    | { readonly ok: false; readonly error: string } {
-    if (this.options.assetWorkbench?.buildReviewContext === undefined) {
-      const error = '当前未启用资产工作台';
-      this.options.ipc.broadcast({
-        type: 'asset_ai_review_result',
-        candidateId,
-        ok: false,
-        error,
-        ts: this.now(),
-      });
-      return { ok: false, error };
-    }
-    const context = this.options.assetWorkbench.buildReviewContext(candidateId);
-    if (context === undefined) {
-      const error = '未找到对应候选（可能已处理）';
-      this.options.ipc.broadcast({
-        type: 'asset_ai_review_result',
-        candidateId,
-        ok: false,
-        error,
-        ts: this.now(),
-      });
-      return { ok: false, error };
-    }
-    return { ok: true, context };
-  }
-
-  private async executeAssetReviewerCall(
-    candidateId: string,
-    traceEvent: 'asset_ai_review' | 'asset_ai_refine',
-    invoke: (reviewer: AssetReviewerPort) => Promise<AssetAiReview>,
-    extraTrace?: Readonly<Record<string, unknown>>,
-  ): Promise<{ readonly ok: boolean; readonly review?: AssetAiReview; readonly error?: string }> {
-    const reviewer = this.activeAssetReviewer;
-    if (reviewer === undefined) {
-      const error = '当前未配置可用 AI 模型，请前往设置「模型接入」完成配置后重试';
-      this.options.ipc.broadcast({
-        type: 'asset_ai_review_result',
-        candidateId,
-        ok: false,
-        error,
-        ts: this.now(),
-      });
-      return { ok: false, error };
-    }
-
-    if (this.inFlightAssetReviews.has(candidateId)) {
-      return { ok: false, error: '该条目正在 AI 复核中，请稍候' };
-    }
-
-    this.inFlightAssetReviews.add(candidateId);
-    try {
-      const review = await invoke(reviewer);
-      this.options.assetWorkbench?.saveAiReview?.(candidateId, review);
-      this.assetCandidatesCache = this.loadAssetCandidatesSafe();
-      const ts = this.now();
-      this.options.ipc.broadcast({
-        type: 'asset_ai_review_result',
-        candidateId,
-        ok: true,
-        review,
-        ts,
-      });
-      this.options.ipc.broadcast({
-        type: 'asset_candidates_update',
-        assetCandidates: this.assetCandidatesCache,
-        ts,
-      });
-      this.trace(traceEvent, {
-        candidateId,
-        modelId: review.modelId,
-        verdict: review.verdict,
-        ...(extraTrace ?? {}),
-        ok: true,
-      });
-      return { ok: true, review };
-    } catch (error) {
-      const sanitized = sanitizeAssetReviewError(error);
-      this.log(`${traceEvent} failed (${candidateId}): ${sanitized}`);
-      this.trace(traceEvent, {
-        candidateId,
-        ...(extraTrace ?? {}),
-        ok: false,
-        error: sanitized,
-      });
-      this.options.ipc.broadcast({
-        type: 'asset_ai_review_result',
-        candidateId,
-        ok: false,
-        error: sanitized,
-        ts: this.now(),
-      });
-      return { ok: false, error: sanitized };
-    } finally {
-      this.inFlightAssetReviews.delete(candidateId);
-    }
+    return this.distillIpc.onAssetAiRefine(req);
   }
 
   // --- read side -----------------------------------------------------------
@@ -2691,7 +3040,6 @@ export class LiveDaemon {
   }
 
   buildApprovalAuditSnapshot(): ApprovalAuditSnapshot {
-    const base = this.interactions.getApprovalAuditSnapshot(this.readRecentPolicyHitAuditRecords());
     const workspaces = this.collectKnownProjectDirs().map((cwd) => ({
       cwd,
       projectName: projectNameOf(cwd),
@@ -2702,6 +3050,16 @@ export class LiveDaemon {
       ...(this.options.vigilRoot === undefined ? {} : { vigilRoot: this.options.vigilRoot }),
       hitCountByRuleId,
     });
+    const reasonByRuleId = new Map<string, string>();
+    for (const rule of persisted.rules) {
+      const reason = nonEmpty(rule.reason);
+      if (reason !== undefined) {
+        reasonByRuleId.set(rule.id, reason);
+      }
+    }
+    const base = this.interactions.getApprovalAuditSnapshot(
+      this.readRecentPolicyHitAuditRecords(reasonByRuleId),
+    );
     return {
       ...base,
       persistedRules: persisted.rules,
@@ -2709,7 +3067,9 @@ export class LiveDaemon {
     };
   }
 
-  private readRecentPolicyHitAuditRecords(): readonly ApprovalAuditRecord[] {
+  private readRecentPolicyHitAuditRecords(
+    reasonByRuleId?: ReadonlyMap<string, string>,
+  ): readonly ApprovalAuditRecord[] {
     if (
       this.options.homeDir === undefined &&
       (process.env['VITEST'] === 'true' || process.env['NODE_ENV'] === 'test')
@@ -2732,9 +3092,9 @@ export class LiveDaemon {
       }
       const rows = db
         .prepare(
-          `SELECT hit_id, timestamp, agent, project_key, rule_id, decision, tool_name, target
+          `SELECT hit_id, timestamp, agent, project_key, rule_id, rule_kind, decision, tool_name, target, asset_id
            FROM policy_hits
-           WHERE decision IN ('deny', 'confirm')
+           WHERE decision IN ('deny', 'confirm', 'warn')
            ORDER BY timestamp DESC
            LIMIT 50`,
         )
@@ -2744,10 +3104,32 @@ export class LiveDaemon {
         readonly agent?: unknown;
         readonly project_key?: unknown;
         readonly rule_id?: unknown;
+        readonly rule_kind?: unknown;
         readonly decision?: unknown;
         readonly tool_name?: unknown;
         readonly target?: unknown;
+        readonly asset_id?: unknown;
       }>;
+      const assetTitleById = new Map<string, string>();
+      try {
+        const hasAssets = db
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'assets' LIMIT 1")
+          .get() as { readonly name?: unknown } | undefined;
+        if (hasAssets?.name === 'assets') {
+          const assetRows = db
+            .prepare('SELECT asset_id, title FROM assets WHERE title IS NOT NULL')
+            .all() as Array<{ readonly asset_id?: unknown; readonly title?: unknown }>;
+          for (const ar of assetRows) {
+            const aid = typeof ar.asset_id === 'string' ? ar.asset_id.trim() : '';
+            const title = typeof ar.title === 'string' ? ar.title.trim() : '';
+            if (aid && title) {
+              assetTitleById.set(aid, title);
+            }
+          }
+        }
+      } catch {
+        // Fail-open
+      }
       const out: ApprovalAuditRecord[] = [];
       for (const row of rows) {
         const hitId = typeof row.hit_id === 'string' ? row.hit_id.trim() : '';
@@ -2755,15 +3137,27 @@ export class LiveDaemon {
           typeof row.timestamp === 'number' && Number.isFinite(row.timestamp) ? row.timestamp : 0;
         const ruleId = typeof row.rule_id === 'string' ? row.rule_id.trim() : '';
         if (!hitId || ts <= 0 || !ruleId) continue;
-        const decision = row.decision === 'deny' ? 'deny' : 'confirm';
+        const ruleKind =
+          typeof row.rule_kind === 'string' ? row.rule_kind.trim() : '';
+        const decision =
+          row.decision === 'deny' ? 'deny' : row.decision === 'warn' ? 'warn' : 'confirm';
         const agentType =
           typeof row.agent === 'string' && row.agent.trim() ? row.agent.trim() : 'unknown';
         const cwd = typeof row.project_key === 'string' ? row.project_key.trim() : '';
         const projectName = cwd ? basename(cwd) || cwd : '全局';
         const toolName =
           typeof row.tool_name === 'string' && row.tool_name.trim() ? row.tool_name.trim() : 'Bash';
-        const command =
+        const rawTarget =
           typeof row.target === 'string' && row.target.trim() ? row.target.trim() : undefined;
+        const assetId =
+          typeof row.asset_id === 'string' && row.asset_id.trim() ? row.asset_id.trim() : undefined;
+        const described = describePolicyHitForAudit({
+          ruleId,
+          ruleKind,
+          decision,
+          rawTarget,
+          ruleReason: reasonByRuleId?.get(ruleId) ?? (assetId ? assetTitleById.get(assetId) : undefined),
+        });
         out.push({
           id: `policy-hit:${hitId}`,
           ts,
@@ -2771,9 +3165,9 @@ export class LiveDaemon {
           projectName,
           cwd,
           toolName,
-          ...(command === undefined ? {} : { command }),
-          headline: decision === 'deny' ? `策略拦截：${ruleId}` : `策略触发确认：${ruleId}`,
-          riskLevel: decision === 'deny' ? 'high' : 'medium',
+          ...(described.command === undefined ? {} : { command: described.command }),
+          headline: described.headline,
+          riskLevel: described.riskLevel,
           outcome: decision === 'deny' ? 'policy_block' : 'policy_confirm',
           ruleId,
         });
@@ -3430,6 +3824,9 @@ export class LiveDaemon {
       this.resolveSmartFlowTraceDbPath(),
     );
     this.scheduleAsyncAssetCandidatesRefresh();
+    if (nonEmpty(req.message) !== undefined) {
+      this.scheduleDebouncedLiveSemanticJudge();
+    }
     this.broadcastSnapshot();
   }
 
@@ -3504,6 +3901,9 @@ export class LiveDaemon {
         this.resolveSmartFlowTraceDbPath(),
       );
       this.scheduleAsyncAssetCandidatesRefresh();
+      if (nonEmpty(req.content) !== undefined) {
+        this.scheduleDebouncedLiveSemanticJudge();
+      }
     }
     return {
       ok: result.ok,
@@ -4070,14 +4470,16 @@ export class LiveDaemon {
     event: BeaconEvent,
   ): RuntimeGuardrailHint | undefined {
     const now = Number.isFinite(event.ts) && event.ts > 0 ? event.ts : this.now();
-    let normTargetPath: string | undefined;
+    const effectiveCwd = nonEmpty(event.cwd) ?? record.cwd;
+    const isMutating =
+      event.kind === 'tool_start' && isFileMutationToolName(event.toolName ?? '');
+    const normTargetPath =
+      event.kind === 'tool_start'
+        ? normalizePathKey(effectiveCwd, event.targetPath)
+        : undefined;
 
-    if (event.kind === 'tool_start' && isMutatingFileTool(event.toolName)) {
-      const effectiveCwd = nonEmpty(event.cwd) ?? record.cwd;
-      normTargetPath = normalizePathKey(effectiveCwd, event.targetPath);
-      if (normTargetPath !== undefined) {
-        this.recordFileTouch(normTargetPath, event.sessionId, event.agentType, now);
-      }
+    if (isMutating && normTargetPath !== undefined) {
+      this.recordFileTouch(normTargetPath, event.sessionId, event.agentType, now);
     }
 
     if (event.kind === 'tool_end') {
@@ -4096,29 +4498,56 @@ export class LiveDaemon {
     }
 
     // Gate 1: file_conflict on mutating PreToolUse (tool_start) with non-empty targetPath
-    if (event.kind === 'tool_start' && normTargetPath !== undefined) {
+    if (isMutating && normTargetPath !== undefined) {
       const conflicting = this.findConflictingBusySession(
         record,
         event.sessionId,
         normTargetPath,
         now,
       );
-      if (conflicting === undefined) {
-        return undefined;
+      if (conflicting !== undefined) {
+        const cooldownKey = `file_conflict::${event.sessionId}::${normTargetPath}`;
+        const lastHintTs = this.hintCooldowns.get(cooldownKey);
+        if (lastHintTs === undefined || now - lastHintTs >= FILE_CONFLICT_WINDOW_MS) {
+          this.setHintCooldown(cooldownKey, now);
+          const fileBase = basename(normTargetPath) || normTargetPath;
+          return {
+            kind: 'file_conflict',
+            message: clipSingleLineHint(
+              `[Vigil 并发协同提醒] 另一个活跃会话（${conflicting.agentType}）正在修改 ${fileBase}，请先确认修改边界避免覆盖。`,
+            ),
+          };
+        }
       }
-      const cooldownKey = `file_conflict::${event.sessionId}::${normTargetPath}`;
-      const lastHintTs = this.hintCooldowns.get(cooldownKey);
-      if (lastHintTs !== undefined && now - lastHintTs < FILE_CONFLICT_WINDOW_MS) {
-        return undefined;
+    }
+
+    // Gate 1.5: file_hint on read/mutate tool_start with non-empty targetPath
+    // 仅在依赖 Daemon IPC 递纸条的宿主（Pi）启用，避免与 Claude/WorkBuddy/Codex/AGY/Copilot 本地同步 Hook 双重消费配额
+    const gate15Source = normalizeManagedSourceId(record.agentType);
+    if (event.kind === 'tool_start' && normTargetPath !== undefined && gate15Source === 'pi') {
+      const homeDir = nonEmpty(this.options.homeDir);
+      const vigilRoot = nonEmpty(this.options.vigilRoot);
+      const guardConfigPath = nonEmpty(this.options.guardConfigPath);
+      const policyDbPath = this.resolveSmartFlowTraceDbPath();
+      const fileHintRes = evaluateFileHintPreToolGuard({
+        agent: record.agentType,
+        sessionId: event.sessionId,
+        cwd: effectiveCwd,
+        toolName: event.toolName ?? 'read',
+        targetPathsOverride: [normTargetPath],
+        nowMs: now,
+        enabledOverride: this.runtimeGuardrailHintsEnabled,
+        ...(homeDir === undefined ? {} : { homeDir }),
+        ...(vigilRoot === undefined ? {} : { vigilRoot }),
+        ...(guardConfigPath === undefined ? {} : { guardConfigPath }),
+        ...(policyDbPath === undefined ? {} : { policyDbPath }),
+      });
+      if (fileHintRes.matched && fileHintRes.additionalContext !== undefined) {
+        return {
+          kind: 'file_hint',
+          message: fileHintRes.additionalContext,
+        };
       }
-      this.setHintCooldown(cooldownKey, now);
-      const fileBase = basename(normTargetPath) || normTargetPath;
-      return {
-        kind: 'file_conflict',
-        message: clipSingleLineHint(
-          `[Vigil 并发协同提醒] 另一个活跃会话（${conflicting.agentType}）正在修改 ${fileBase}，请先确认修改边界避免覆盖。`,
-        ),
-      };
     }
 
     // Gate 2: trap_recall on repeated error tool_end (isError === true)
@@ -4710,10 +5139,14 @@ export class LiveDaemon {
       }
     }
 
+    const isSubagent = nonEmpty(record.parentSessionId) !== undefined;
     record.stalledDiagnosis = buildStalledCommandDiagnosis({
       command,
       evaluation: slo,
       elapsedMs,
+      toolName: activeTool.toolName,
+      agentType: record.agentType,
+      isSubagent,
       ...(probe === undefined ? {} : { probe }),
     });
     record.nativeConfirmProbeCallId = undefined;
@@ -4728,6 +5161,9 @@ export class LiveDaemon {
       elapsedMs: record.stalledDiagnosis.elapsedMs,
       effectiveTimeoutMs: record.stalledDiagnosis.effectiveTimeoutMs,
       antiPatterns: record.stalledDiagnosis.antiPatterns,
+      ...(record.stalledDiagnosis.actionability === undefined
+        ? {}
+        : { actionability: record.stalledDiagnosis.actionability }),
       ...(record.stalledDiagnosis.probeVerdict === undefined
         ? {}
         : { probeVerdict: record.stalledDiagnosis.probeVerdict }),
@@ -4736,7 +5172,9 @@ export class LiveDaemon {
         : { probeDetail: record.stalledDiagnosis.probeDetail }),
       diagnosisHeadline: record.stalledDiagnosis.diagnosisHeadline,
     });
-    this.notifySessionStalled(record, record.stalledDiagnosis.diagnosisHeadline);
+    if (record.stalledDiagnosis.actionability !== 'wait_for_timeout') {
+      this.notifySessionStalled(record, record.stalledDiagnosis.diagnosisHeadline);
+    }
     this.broadcastUpdate(record);
   }
 
@@ -5427,6 +5865,10 @@ export class LiveDaemon {
     return this.l2.getUsageSummary();
   }
 
+  getUsageAuditSnapshot(limit?: number): LlmUsageAuditSnapshot | undefined {
+    return this.llmIpc.getUsageAuditSnapshot(limit);
+  }
+
   // --- record bookkeeping --------------------------------------------------
 
   private ensureRecordForBatch(batch: LiveFactsBatch): SessionRecord {
@@ -5686,6 +6128,25 @@ export class LiveDaemon {
     const isBusy = isBusyState(record.liveState);
     const forceRefresh = force || (wasBusy && !isBusy);
     this.policyTracker.observeWorkspaceWave(resolved.workspace.cwd, resolved.latestWave, forceRefresh);
+  }
+
+  private recomputeAllWorkspacePolicies(): void {
+    if (this.policyTracker === undefined) {
+      return;
+    }
+    const seenCwdKeys = new Set<string>();
+    const precomputedWorkspaces = this.buildVisibleWorkspaces(false);
+    for (const record of this.records.values()) {
+      const cwdKey = normalizeCwdKey(record.cwd);
+      if (cwdKey.length === 0 || seenCwdKeys.has(cwdKey)) {
+        continue;
+      }
+      seenCwdKeys.add(cwdKey);
+      const best = this.findBestRecordForCwd(cwdKey);
+      if (best !== undefined) {
+        this.observePolicyForRecord(best, false, true, precomputedWorkspaces);
+      }
+    }
   }
 
   private observeCheckpointForRecord(
@@ -5969,7 +6430,8 @@ export class LiveDaemon {
     const llmUsage = this.getUsageSummary();
     const pendingInteractions = this.getPendingInteractions();
     const harnessWorkshop = this.options.getHarnessWorkshop?.();
-    const llmConfig = this.options.getLlmConfig?.();
+    const llmConfig = this.llmIpc.handlers.getLlmConfig?.();
+    const projectRetrospective = this.options.projectRetrospective?.getSnapshot();
     this.options.ipc.broadcast({
       type: 'snapshot',
       sessions: this.getSnapshots().map((snapshot) => this.compactSnapshotForWire(snapshot)),
@@ -5980,6 +6442,9 @@ export class LiveDaemon {
       ...(this.assetCandidatesCache.length === 0
         ? {}
         : { assetCandidates: this.assetCandidatesCache }),
+      ...(this.assetWorkbenchSnapshotCache?.observability === undefined
+        ? {}
+        : { distilledObservability: this.assetWorkbenchSnapshotCache.observability }),
       ...(this.options.getAgentSources === undefined
         ? {}
         : { agentSources: this.options.getAgentSources() }),
@@ -5988,6 +6453,7 @@ export class LiveDaemon {
         ? {}
         : { managedArtifacts: this.latestManagedArtifacts }),
       ...(llmConfig === undefined ? {} : { llmConfig }),
+      ...(projectRetrospective === undefined ? {} : { projectRetrospective }),
       approvalAudit: this.buildApprovalAuditSnapshot(),
       ts: this.now(),
     });
@@ -6101,6 +6567,9 @@ export class LiveDaemon {
       Number.isFinite(focus.updatedAt) &&
       this.now() - focus.updatedAt > CLIENT_FOCUS_MAX_AGE_MS
     ) {
+      this.log(
+        `前台焦点状态已过期失效（age=${Math.round((this.now() - focus.updatedAt) / 1000)}s > ${Math.round(CLIENT_FOCUS_MAX_AGE_MS / 1000)}s），已清空`,
+      );
       this.clientFocusState = undefined;
       return undefined;
     }
@@ -6498,4 +6967,88 @@ export class LiveDaemon {
       }
     }
   }
+}
+
+export function describePolicyHitForAudit(input: {
+  readonly ruleId: string;
+  readonly ruleKind: string;
+  readonly decision: 'deny' | 'confirm' | 'warn';
+  readonly rawTarget?: string;
+  readonly ruleReason?: string;
+}): {
+  readonly headline: string;
+  readonly command?: string;
+  readonly riskLevel: 'low' | 'medium' | 'high';
+} {
+  const { ruleId, ruleKind, decision, rawTarget, ruleReason } = input;
+  const trimmedTarget = rawTarget?.trim();
+
+  if (ruleKind === 'efficiency_guard' || ruleId.startsWith('efficiency_')) {
+    if (ruleId === 'efficiency_runaway_search') {
+      if (trimmedTarget?.startsWith('grep|')) {
+        return {
+          headline: '递归 grep 未排除大目录（建议改用 rg）',
+          command: trimmedTarget.slice('grep|'.length).trim() || trimmedTarget,
+          riskLevel: 'low',
+        };
+      }
+      if (trimmedTarget?.startsWith('find|')) {
+        return {
+          headline: '全目录 find 未限制深度（易扫进大目录）',
+          command: trimmedTarget.slice('find|'.length).trim() || trimmedTarget,
+          riskLevel: 'low',
+        };
+      }
+      if (trimmedTarget?.startsWith('cat|')) {
+        const parts = trimmedTarget.split('|');
+        const filePath = parts[1]?.trim() || trimmedTarget;
+        const bytes = Number(parts[2]);
+        const kbLabel = Number.isFinite(bytes) && bytes > 0 ? `（约 ${Math.round(bytes / 1024)} KB）` : '';
+        return {
+          headline: `整份读取大文件${kbLabel}，建议分段查看`,
+          command: filePath,
+          riskLevel: 'low',
+        };
+      }
+      return {
+        headline: '全量搜索未限制范围，已拦停防卡顿与刷爆上下文',
+        ...(trimmedTarget === undefined ? {} : { command: trimmedTarget }),
+        riskLevel: 'low',
+      };
+    }
+    if (ruleId === 'efficiency_repeat_large_read') {
+      return {
+        headline: '短时间重复整份读取同一大文件',
+        ...(trimmedTarget === undefined ? {} : { command: trimmedTarget }),
+        riskLevel: 'low',
+      };
+    }
+    if (ruleId === 'efficiency_error_loop_brake') {
+      return {
+        headline: '同一报错连续重试失败，自动急停防死循环',
+        ...(trimmedTarget === undefined ? {} : { command: trimmedTarget }),
+        riskLevel: 'medium',
+      };
+    }
+    if (ruleId === 'efficiency_cold_cache_handoff') {
+      return {
+        headline: '缓存已失效，引导换新会话省 Token',
+        ...(trimmedTarget === undefined ? {} : { command: trimmedTarget }),
+        riskLevel: 'low',
+      };
+    }
+  }
+
+  const label = ruleReason?.trim() || ruleId;
+  const headline =
+    decision === 'deny'
+      ? `策略拦截：${label}`
+      : decision === 'warn'
+        ? `策略告警：${label}`
+        : `策略触发确认：${label}`;
+  return {
+    headline,
+    ...(trimmedTarget === undefined ? {} : { command: trimmedTarget }),
+    riskLevel: decision === 'deny' ? 'high' : 'medium',
+  };
 }

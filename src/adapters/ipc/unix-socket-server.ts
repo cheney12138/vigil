@@ -14,11 +14,18 @@ import type { Server, Socket } from 'node:net';
 
 import type {
   ArtifactUninstallMode,
+  AssetCandidate,
   AssetDecisionAction,
   AssetDecisionRequest,
+  AssetDecisionResult,
   AssetDismissReason,
   AssetExportKind,
   AssetOverrideDraft,
+  AssetWorkbenchSnapshot,
+  AtomDetectorId,
+  DistillPolicyConfig,
+  DistillStrictness,
+  LegacyAssetAuditCode,
   ManagedArtifactCategory,
   PlanStepItem,
   PlanStepStatus,
@@ -40,8 +47,10 @@ import type {
   LiveCorrectionKind,
   LlmConfigSaveRequest,
   LlmConfigTestRequest,
+  LlmUsageAuditSnapshot,
   ManagedAgentSourceId,
   RemoteNotifyConfig,
+  RetrospectiveItemDecisionAction,
   SourceControlAction,
   SourceControlOp,
   TerminalRoutingHint,
@@ -80,6 +89,13 @@ const ASSET_DISMISS_REASONS: ReadonlySet<string> = new Set([
   'low_value',
   'covered',
   'other',
+]);
+const LEGACY_AUDIT_CODES: ReadonlySet<string> = new Set<LegacyAssetAuditCode>([
+  'overbroad_regex',
+  'high_false_positive',
+  'hardcoded_l2_script',
+  'dormant_rule',
+  'vague_rule',
 ]);
 const ASSET_EXPORT_KINDS: ReadonlySet<string> = new Set([
   'l1_rule',
@@ -130,6 +146,7 @@ const SOURCE_CONTROL_OPS: ReadonlySet<string> = new Set([
   'install_harness_pack',
   'uninstall_harness_pack',
   'set_harness_playbook',
+  'promote_harness_pack_top',
 ]);
 const HARNESS_PLAYBOOK_IDS: ReadonlySet<string> = new Set([
   'checklist-anchoring',
@@ -737,6 +754,14 @@ export class UnixSocketServer implements IpcServerPort {
     }
   }
 
+  broadcastLlmUsageAudit(audit: LlmUsageAuditSnapshot): void {
+    this.broadcast({
+      type: 'llm_usage_audit_update',
+      audit,
+      ts: Date.now(),
+    });
+  }
+
   async stop(): Promise<void> {
     this.stopping = true;
     // 交互请求的 Promise 链要多跳微任务才落定（daemon resolve -> handler promise -> settle 写回），
@@ -1049,6 +1074,9 @@ export class UnixSocketServer implements IpcServerPort {
       case 'llm_config_test':
         this.handleLlmConfigTest(state, message);
         return;
+      case 'llm_usage_audit_get':
+        this.handleLlmUsageAuditGet(state, message);
+        return;
       case 'approval_audit_refresh':
         this.handleApprovalAuditRefresh(state);
         return;
@@ -1100,6 +1128,48 @@ export class UnixSocketServer implements IpcServerPort {
       case 'worktree_remove':
         this.handleWorktreeRemove(state, message);
         return;
+      case 'distill_policy_update':
+        this.handleDistillPolicyUpdate(state, message);
+        return;
+      case 'distill_scan_now':
+        this.handleDistillScanNow(state, message);
+        return;
+      case 'distill_rescue_rejected':
+        this.handleDistillRescueRejected(state, message);
+        return;
+      case 'dismiss_migration_notice':
+        this.handleDismissMigrationNotice(state);
+        return;
+      case 'live_distill_action':
+        this.handleLiveDistillAction(state, message);
+        return;
+      case 'distill_mark_seen':
+        this.handleDistillMarkSeen(state, message);
+        return;
+      case 'legacy_audit_action':
+        this.handleLegacyAuditAction(state, message);
+        return;
+      case 'distill_disable_asset':
+        this.handleDistillDisableAsset(state, message);
+        return;
+      case 'distill_evolve_skill':
+        this.handleDistillEvolveSkill(state, message);
+        return;
+      case 'distill_promote_asset_global':
+        this.handleDistillPromoteAssetGlobal(state, message);
+        return;
+      case 'distill_demote_asset_project':
+        this.handleDistillDemoteAssetProject(state, message);
+        return;
+      case 'retrospective_list':
+        this.handleRetrospectiveList(state);
+        return;
+      case 'retrospective_run':
+        this.handleRetrospectiveRun(state, message);
+        return;
+      case 'retrospective_decide_item':
+        this.handleRetrospectiveDecideItem(state, message);
+        return;
       default:
         this.write(state, {
           type: 'error',
@@ -1120,12 +1190,14 @@ export class UnixSocketServer implements IpcServerPort {
     const llmUsage = this.handlers?.getUsageSummary?.();
     const pendingInteractions = this.handlers?.getPendingInteractions?.() ?? [];
     const assetCandidates = this.handlers?.getAssetCandidates?.();
+    const assetWorkbenchSnap = this.handlers?.getAssetWorkbenchSnapshot?.();
     const agentSources = this.handlers?.getAgentSources?.();
     const harnessWorkshop = this.handlers?.getHarnessWorkshop?.();
     const costAuditSnapshot = this.handlers?.getCostAuditSnapshot?.();
     const managedArtifacts = this.handlers?.getManagedArtifacts?.();
     const llmConfig = this.handlers?.getLlmConfig?.();
     const approvalAudit = this.handlers?.getApprovalAudit?.();
+    const projectRetrospective = this.handlers?.getProjectRetrospective?.();
     this.write(state, {
       type: 'snapshot',
       sessions,
@@ -1137,19 +1209,19 @@ export class UnixSocketServer implements IpcServerPort {
       ...(assetCandidates === undefined || assetCandidates.length === 0
         ? {}
         : { assetCandidates }),
+      ...(assetWorkbenchSnap?.observability === undefined
+        ? {}
+        : { distilledObservability: assetWorkbenchSnap.observability }),
       ...(agentSources === undefined ? {} : { agentSources }),
       ...(harnessWorkshop === undefined ? {} : { harnessWorkshop }),
       ...(managedArtifacts === undefined ? {} : { managedArtifacts }),
       ...(llmConfig === undefined ? {} : { llmConfig }),
       ...(approvalAudit === undefined ? {} : { approvalAudit }),
+      ...(projectRetrospective === undefined ? {} : { projectRetrospective }),
       ts: Date.now(),
     });
-    if (assetCandidates !== undefined) {
-      this.write(state, {
-        type: 'asset_candidates_update',
-        assetCandidates,
-        ts: Date.now(),
-      });
+    if (assetCandidates !== undefined || this.handlers?.getAssetWorkbenchSnapshot !== undefined) {
+      this.write(state, this.buildAssetCandidatesUpdateMessage());
     }
     if (costAuditSnapshot !== undefined) {
       this.write(state, {
@@ -1469,12 +1541,7 @@ export class UnixSocketServer implements IpcServerPort {
           detail: result.message,
           ts: Date.now(),
         });
-        this.broadcast({
-          type: 'asset_candidates_update',
-          assetCandidates: this.handlers?.getAssetCandidates?.() ?? [],
-          lastDecision: result,
-          ts: Date.now(),
-        });
+        this.broadcast(this.buildAssetCandidatesUpdateMessage(result));
       })
       .catch((error: unknown) => {
         this.write(state, {
@@ -1482,6 +1549,889 @@ export class UnixSocketServer implements IpcServerPort {
           requestType: 'asset_decision',
           ok: false,
           detail: (error as Error).message,
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private buildAssetCandidatesUpdateMessage(
+    lastDecision?: AssetDecisionResult,
+    overrideCandidates?: readonly AssetCandidate[],
+    overrideSnapshot?: AssetWorkbenchSnapshot,
+  ): Extract<IpcServerMessage, { type: 'asset_candidates_update' }> {
+    const snap = overrideSnapshot ?? this.handlers?.getAssetWorkbenchSnapshot?.();
+    const assetCandidates =
+      overrideCandidates ?? snap?.candidates ?? this.handlers?.getAssetCandidates?.() ?? [];
+    return {
+      type: 'asset_candidates_update',
+      assetCandidates,
+      ...(lastDecision === undefined ? {} : { lastDecision }),
+      ...(snap === undefined
+        ? {}
+        : {
+            rejectedCandidates: snap.rejectedCandidates,
+            distillPolicy: snap.distillPolicy,
+            ...(snap.migrationNotice === undefined
+              ? {}
+              : { migrationNotice: snap.migrationNotice }),
+            legacyAuditFindings: snap.legacyAuditFindings,
+            idleBudgetStatus: snap.idleBudgetStatus,
+            liveDistillPrompts: snap.livePrompts,
+            unreadCandidateCount: snap.unreadCandidateCount,
+            ...(snap.observability === undefined
+              ? {}
+              : { distilledObservability: snap.observability }),
+          }),
+      ts: Date.now(),
+    };
+  }
+
+  private handleDistillPolicyUpdate(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'distill_policy_update' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const rawPatch = isPlainObject(raw.patch) ? raw.patch : undefined;
+    if (rawPatch === undefined) {
+      this.write(state, {
+        type: 'error',
+        message: 'distill_policy_update 缺少合法的 patch 对象',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const patch: Record<string, unknown> = {};
+    if (rawPatch.strictness === 'strict' || rawPatch.strictness === 'standard') {
+      patch.strictness = rawPatch.strictness as DistillStrictness;
+    }
+    if (typeof rawPatch.liveStripEnabled === 'boolean') {
+      patch.liveStripEnabled = rawPatch.liveStripEnabled;
+    }
+    if (typeof rawPatch.autoDeliveryContractsEnabled === 'boolean') {
+      patch.autoDeliveryContractsEnabled = rawPatch.autoDeliveryContractsEnabled;
+    }
+    if (typeof rawPatch.autoL2ScriptsEnabled === 'boolean') {
+      patch.autoL2ScriptsEnabled = rawPatch.autoL2ScriptsEnabled;
+    }
+    if (
+      typeof rawPatch.idleSemanticBudgetPerDay === 'number' &&
+      Number.isFinite(rawPatch.idleSemanticBudgetPerDay)
+    ) {
+      patch.idleSemanticBudgetPerDay = Math.max(0, Math.floor(rawPatch.idleSemanticBudgetPerDay));
+    }
+    if (isPlainObject(rawPatch.enabledDetectors)) {
+      const validDetectors: Partial<Record<AtomDetectorId, boolean>> = {};
+      const allowed: readonly AtomDetectorId[] = [
+        'approval_reject_exact',
+        'wave_rollback_context',
+        'real_env_trap',
+        'l1_violation_upgrade',
+        'semantic_correction',
+        'workflow_skill',
+      ];
+      for (const detId of allowed) {
+        if (typeof rawPatch.enabledDetectors[detId] === 'boolean') {
+          validDetectors[detId] = rawPatch.enabledDetectors[detId] as boolean;
+        }
+      }
+      patch.enabledDetectors = validDetectors;
+    }
+
+    const handler = this.handlers?.onDistillPolicyUpdate;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'distill_policy_update',
+        ok: false,
+        detail: '沉淀策略处理器未注册',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler(patch as Partial<DistillPolicyConfig>))
+      .then(() => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'distill_policy_update',
+          ok: true,
+          detail: '沉淀策略已更新',
+          ts: Date.now(),
+        });
+        this.broadcast(this.buildAssetCandidatesUpdateMessage());
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'distill_policy_update',
+          ok: false,
+          detail: (error as Error).message,
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleDistillScanNow(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'distill_scan_now' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const includeSemanticJudge =
+      typeof raw.includeSemanticJudge === 'boolean' ? raw.includeSemanticJudge : undefined;
+
+    const handler = this.handlers?.onDistillScanNow;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'distill_scan_now',
+        ok: false,
+        detail: '立即扫描处理器未注册',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() =>
+        handler({
+          ...(includeSemanticJudge === undefined ? {} : { includeSemanticJudge }),
+        }),
+      )
+      .then((res) => {
+        const resObj =
+          res !== undefined && res !== null && typeof res === 'object'
+            ? (res as { readonly ok?: unknown; readonly message?: unknown })
+            : undefined;
+        const ok = typeof resObj?.ok === 'boolean' ? resObj.ok : true;
+        const msg = nonEmptyString(resObj?.message);
+        const detail = msg ?? '已完成规则沉淀扫描';
+        this.write(state, {
+          type: 'ack',
+          requestType: 'distill_scan_now',
+          ok,
+          detail,
+          ...(msg === undefined ? {} : { message: msg }),
+          ts: Date.now(),
+        });
+        this.broadcast(this.buildAssetCandidatesUpdateMessage());
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'distill_scan_now',
+          ok: false,
+          detail: (error as Error).message,
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleDistillRescueRejected(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'distill_rescue_rejected' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const fingerprint = nonEmptyString(raw.fingerprint);
+    if (fingerprint === undefined) {
+      this.write(state, {
+        type: 'error',
+        message: 'distill_rescue_rejected 缺少必要字段 fingerprint',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const handler = this.handlers?.onDistillRescueRejected;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'distill_rescue_rejected',
+        ok: false,
+        detail: '捞回处理器未注册',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler(fingerprint))
+      .then((res) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'distill_rescue_rejected',
+          ok: res.ok,
+          ...(res.message === undefined ? {} : { detail: res.message }),
+          ts: Date.now(),
+        });
+        this.broadcast(this.buildAssetCandidatesUpdateMessage());
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'distill_rescue_rejected',
+          ok: false,
+          detail: (error as Error).message,
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleDismissMigrationNotice(state: ClientState): void {
+    const handler = this.handlers?.onDismissMigrationNotice;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'dismiss_migration_notice',
+        ok: false,
+        detail: '迁移横幅处理器未注册',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler())
+      .then(() => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'dismiss_migration_notice',
+          ok: true,
+          detail: '已关闭升级迁移提示',
+          ts: Date.now(),
+        });
+        this.broadcast(this.buildAssetCandidatesUpdateMessage());
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'dismiss_migration_notice',
+          ok: false,
+          detail: (error as Error).message,
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleLiveDistillAction(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'live_distill_action' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const promptId = nonEmptyString(raw.promptId);
+    const action = raw.action;
+    const dismissReason = raw.dismissReason;
+    if (
+      promptId === undefined ||
+      (action !== 'promote' && action !== 'dismiss') ||
+      (dismissReason !== undefined &&
+        (typeof dismissReason !== 'string' || !ASSET_DISMISS_REASONS.has(dismissReason)))
+    ) {
+      this.write(state, {
+        type: 'error',
+        message: 'live_distill_action 缺少必要字段或参数非法（promptId / action）',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const handler = this.handlers?.onLiveDistillAction;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'live_distill_action',
+        ok: false,
+        detail: '实时提示处理器未注册',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() =>
+        handler({
+          promptId,
+          action,
+          ...(dismissReason === undefined
+            ? {}
+            : { dismissReason: dismissReason as AssetDismissReason }),
+        }),
+      )
+      .then((result) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'live_distill_action',
+          ok: result.ok,
+          detail: result.message,
+          ts: Date.now(),
+        });
+        this.broadcast(this.buildAssetCandidatesUpdateMessage(result));
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'live_distill_action',
+          ok: false,
+          detail: (error as Error).message,
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleDistillMarkSeen(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'distill_mark_seen' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const candidateIds = Array.isArray(raw.candidateIds)
+      ? raw.candidateIds
+          .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+          .map((item) => item.trim())
+      : undefined;
+
+    const handler = this.handlers?.onDistillMarkSeen;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'distill_mark_seen',
+        ok: false,
+        detail: '未读标记处理器未注册',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() =>
+        handler({
+          ...(candidateIds === undefined ? {} : { candidateIds }),
+        }),
+      )
+      .then(() => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'distill_mark_seen',
+          ok: true,
+          detail: '已标记候选为已读',
+          ts: Date.now(),
+        });
+        this.broadcast(this.buildAssetCandidatesUpdateMessage());
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'distill_mark_seen',
+          ok: false,
+          detail: (error as Error).message,
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleLegacyAuditAction(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'legacy_audit_action' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const assetId = nonEmptyString(raw.assetId);
+    const code = nonEmptyString(raw.code);
+    const action = raw.action;
+    const narrowPattern = nonEmptyString(raw.narrowPattern);
+
+    if (
+      assetId === undefined ||
+      code === undefined ||
+      !LEGACY_AUDIT_CODES.has(code) ||
+      (action !== 'keep' && action !== 'narrow')
+    ) {
+      this.write(state, {
+        type: 'error',
+        message: 'legacy_audit_action 缺少必要字段或参数非法（assetId / code / action）',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const handler = this.handlers?.onLegacyAuditAction;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'legacy_audit_action',
+        ok: false,
+        detail: '存量规则审计处理器未注册',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() =>
+        handler({
+          assetId,
+          code: code as LegacyAssetAuditCode,
+          action,
+          ...(narrowPattern === undefined ? {} : { narrowPattern }),
+        }),
+      )
+      .then((res) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'legacy_audit_action',
+          ok: res.ok,
+          detail: res.message,
+          ts: Date.now(),
+        });
+        this.broadcast(this.buildAssetCandidatesUpdateMessage());
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'legacy_audit_action',
+          ok: false,
+          detail: (error as Error).message,
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleDistillDisableAsset(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'distill_disable_asset' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const assetId = nonEmptyString(raw.assetId);
+    if (assetId === undefined) {
+      this.write(state, {
+        type: 'error',
+        message: 'distill_disable_asset 缺少必要字段（assetId）',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const handler = this.handlers?.onDistillDisableAsset;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'distill_disable_asset',
+        ok: false,
+        detail: '停用规则处理器未注册',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler({ assetId }))
+      .then((res) => {
+        const msg = nonEmptyString(res.message);
+        const detail = msg ?? (res.ok ? '已停用并移除规则' : '停用规则失败');
+        this.write(state, {
+          type: 'ack',
+          requestType: 'distill_disable_asset',
+          ok: res.ok,
+          detail,
+          ...(msg === undefined ? {} : { message: msg }),
+          ts: Date.now(),
+        });
+        this.broadcast(this.buildAssetCandidatesUpdateMessage());
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'distill_disable_asset',
+          ok: false,
+          detail: (error as Error).message,
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleDistillEvolveSkill(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'distill_evolve_skill' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const assetId = nonEmptyString(raw.assetId);
+    const action = raw.action;
+    if (action === 'downgrade_l1_rule') {
+      const msg = '已下线不可逆的技能降级操作，请直接停用技能或在项目深度复盘中管理规矩';
+      this.write(state, {
+        type: 'ack',
+        requestType: 'distill_evolve_skill',
+        ok: false,
+        detail: msg,
+        message: msg,
+        ts: Date.now(),
+      });
+      return;
+    }
+    if (
+      assetId === undefined ||
+      (action !== 'escalate_l3_gate' && action !== 'revoke_l3_gate')
+    ) {
+      this.write(state, {
+        type: 'error',
+        message: 'distill_evolve_skill 缺少或包含非法字段（assetId / action）',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const handler = this.handlers?.onDistillEvolveSkill;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'distill_evolve_skill',
+        ok: false,
+        detail: '技能演化处理器未注册',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler({ assetId, action }))
+      .then((res) => {
+        const msg = nonEmptyString(res.message);
+        const detail = msg ?? (res.ok ? '技能演化已完成' : '技能演化失败');
+        this.write(state, {
+          type: 'ack',
+          requestType: 'distill_evolve_skill',
+          ok: res.ok,
+          detail,
+          ...(msg === undefined ? {} : { message: msg }),
+          ts: Date.now(),
+        });
+        this.broadcast(this.buildAssetCandidatesUpdateMessage());
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'distill_evolve_skill',
+          ok: false,
+          detail: (error as Error).message,
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleDistillPromoteAssetGlobal(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'distill_promote_asset_global' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const assetId = nonEmptyString(raw.assetId);
+    if (assetId === undefined) {
+      this.write(state, {
+        type: 'error',
+        message: 'distill_promote_asset_global 缺少必要字段（assetId）',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const handler = this.handlers?.onDistillPromoteAssetGlobal;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'distill_promote_asset_global',
+        ok: false,
+        detail: '升级为全局规则处理器未注册',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler({ assetId }))
+      .then((res) => {
+        const msg = nonEmptyString(res.message);
+        const detail = msg ?? (res.ok ? '已升级为全局规则' : '升级为全局规则失败');
+        this.write(state, {
+          type: 'ack',
+          requestType: 'distill_promote_asset_global',
+          ok: res.ok,
+          detail,
+          ...(msg === undefined ? {} : { message: msg }),
+          ts: Date.now(),
+        });
+        this.broadcast(
+          this.buildAssetCandidatesUpdateMessage(undefined, undefined, res.snapshot),
+        );
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'distill_promote_asset_global',
+          ok: false,
+          detail: (error as Error).message,
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleDistillDemoteAssetProject(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'distill_demote_asset_project' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const assetId = nonEmptyString(raw.assetId);
+    if (assetId === undefined) {
+      this.write(state, {
+        type: 'error',
+        message: 'distill_demote_asset_project 缺少必要字段（assetId）',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const handler = this.handlers?.onDistillDemoteAssetProject;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'distill_demote_asset_project',
+        ok: false,
+        detail: '退回原项目处理器未注册',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler({ assetId }))
+      .then((res) => {
+        const msg = nonEmptyString(res.message);
+        const detail = msg ?? (res.ok ? '已退回原项目生效' : '退回原项目失败');
+        this.write(state, {
+          type: 'ack',
+          requestType: 'distill_demote_asset_project',
+          ok: res.ok,
+          detail,
+          ...(msg === undefined ? {} : { message: msg }),
+          ts: Date.now(),
+        });
+        this.broadcast(
+          this.buildAssetCandidatesUpdateMessage(undefined, undefined, res.snapshot),
+        );
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'distill_demote_asset_project',
+          ok: false,
+          detail: (error as Error).message,
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleRetrospectiveList(state: ClientState): void {
+    const handler = this.handlers?.onRetrospectiveList;
+    if (handler === undefined) {
+      const msg = '项目深度复盘处理器未注册';
+      this.write(state, {
+        type: 'ack',
+        requestType: 'retrospective_list',
+        ok: false,
+        detail: msg,
+        message: msg,
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler())
+      .then((snapshot) => {
+        const ts = Date.now();
+        this.write(state, {
+          type: 'retrospective_snapshot',
+          snapshot,
+          ts,
+        });
+        this.write(state, {
+          type: 'ack',
+          requestType: 'retrospective_list',
+          ok: true,
+          ts,
+        });
+      })
+      .catch((error: unknown) => {
+        const detail = error instanceof Error ? error.message : String(error);
+        this.write(state, {
+          type: 'ack',
+          requestType: 'retrospective_list',
+          ok: false,
+          detail,
+          message: detail,
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleRetrospectiveRun(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'retrospective_run' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const projectKey = nonEmptyString(raw.projectKey);
+    if (projectKey === undefined) {
+      const msg = 'retrospective_run 缺少必要字段（projectKey）';
+      this.write(state, {
+        type: 'ack',
+        requestType: 'retrospective_run',
+        ok: false,
+        detail: msg,
+        message: msg,
+        ts: Date.now(),
+      });
+      return;
+    }
+    if (raw.force !== undefined && typeof raw.force !== 'boolean') {
+      const msg = 'retrospective_run 参数 force 非法（必须为布尔值）';
+      this.write(state, {
+        type: 'ack',
+        requestType: 'retrospective_run',
+        ok: false,
+        detail: msg,
+        message: msg,
+        ts: Date.now(),
+      });
+      return;
+    }
+    const force = raw.force;
+
+    const handler = this.handlers?.onRetrospectiveRun;
+    if (handler === undefined) {
+      const msg = '项目深度复盘处理器未注册';
+      this.write(state, {
+        type: 'ack',
+        requestType: 'retrospective_run',
+        ok: false,
+        detail: msg,
+        message: msg,
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() =>
+        handler({
+          projectKey,
+          ...(force === undefined ? {} : { force }),
+        }),
+      )
+      .then((res) => {
+        const msg = nonEmptyString(res.message);
+        const ts = Date.now();
+        if (!res.ok && res.snapshot !== undefined) {
+          this.write(state, {
+            type: 'retrospective_snapshot',
+            snapshot: res.snapshot,
+            ...(msg === undefined ? {} : { lastActionMessage: msg }),
+            lastActionOk: false,
+            ts,
+          });
+        }
+        this.write(state, {
+          type: 'ack',
+          requestType: 'retrospective_run',
+          ok: res.ok,
+          ...(msg === undefined ? {} : { detail: msg, message: msg }),
+          ts,
+        });
+      })
+      .catch((error: unknown) => {
+        const detail = error instanceof Error ? error.message : String(error);
+        this.write(state, {
+          type: 'ack',
+          requestType: 'retrospective_run',
+          ok: false,
+          detail,
+          message: detail,
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleRetrospectiveDecideItem(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'retrospective_decide_item' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const projectKey = nonEmptyString(raw.projectKey);
+    const itemId = nonEmptyString(raw.itemId);
+    const action = raw.action;
+    if (
+      projectKey === undefined ||
+      itemId === undefined ||
+      (action !== 'adopt' && action !== 'dismiss')
+    ) {
+      const msg = 'retrospective_decide_item 缺少必要字段或参数非法（projectKey / itemId / action）';
+      this.write(state, {
+        type: 'ack',
+        requestType: 'retrospective_decide_item',
+        ok: false,
+        detail: msg,
+        message: msg,
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const handler = this.handlers?.onRetrospectiveDecideItem;
+    if (handler === undefined) {
+      const msg = '复盘建议决策处理器未注册';
+      this.write(state, {
+        type: 'ack',
+        requestType: 'retrospective_decide_item',
+        ok: false,
+        detail: msg,
+        message: msg,
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() =>
+        handler({
+          projectKey,
+          itemId,
+          action: action as RetrospectiveItemDecisionAction,
+        }),
+      )
+      .then((res) => {
+        const msg = nonEmptyString(res.message);
+        const ts = Date.now();
+        if (!res.ok && res.snapshot !== undefined) {
+          this.write(state, {
+            type: 'retrospective_snapshot',
+            snapshot: res.snapshot,
+            ...(msg === undefined ? {} : { lastActionMessage: msg }),
+            lastActionOk: false,
+            ts,
+          });
+        }
+        this.write(state, {
+          type: 'ack',
+          requestType: 'retrospective_decide_item',
+          ok: res.ok,
+          ...(msg === undefined ? {} : { detail: msg, message: msg }),
+          ts,
+        });
+      })
+      .catch((error: unknown) => {
+        const detail = error instanceof Error ? error.message : String(error);
+        this.write(state, {
+          type: 'ack',
+          requestType: 'retrospective_decide_item',
+          ok: false,
+          detail,
+          message: detail,
           ts: Date.now(),
         });
       });
@@ -2263,7 +3213,21 @@ export class UnixSocketServer implements IpcServerPort {
       return;
     }
 
-    const config = raw.config as unknown as LlmConfigSaveRequest;
+    const rawConfig = raw.config as Record<string, unknown>;
+    let config: LlmConfigSaveRequest = raw.config as unknown as LlmConfigSaveRequest;
+    if ('dailyAutoDiagnoseLimit' in rawConfig) {
+      const rawLimit = rawConfig['dailyAutoDiagnoseLimit'];
+      if (typeof rawLimit === 'number' && Number.isFinite(rawLimit)) {
+        config = {
+          ...config,
+          dailyAutoDiagnoseLimit: rawLimit,
+        };
+      } else {
+        const sanitized = { ...rawConfig };
+        delete sanitized['dailyAutoDiagnoseLimit'];
+        config = sanitized as unknown as LlmConfigSaveRequest;
+      }
+    }
     void Promise.resolve()
       .then(() => handler(config))
       .then((result) => {
@@ -2359,6 +3323,71 @@ export class UnixSocketServer implements IpcServerPort {
             latencyMs: Math.max(0, Date.now() - startedAt),
             errorMessage: error instanceof Error ? error.message : String(error),
           },
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleLlmUsageAuditGet(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'llm_usage_audit_get' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    let limit: number | undefined;
+    if (raw.limit !== undefined) {
+      if (typeof raw.limit !== 'number' || !Number.isFinite(raw.limit) || raw.limit <= 0) {
+        const msg = 'llm_usage_audit_get 参数 limit 非法（必须为正数）';
+        this.write(state, {
+          type: 'ack',
+          requestType: 'llm_usage_audit_get',
+          ok: false,
+          detail: msg,
+          message: msg,
+          ts: Date.now(),
+        });
+        return;
+      }
+      limit = Math.floor(raw.limit);
+    }
+
+    const handler = this.handlers?.onLlmUsageAuditGet;
+    if (handler === undefined) {
+      const msg = 'LLM 用量审计处理器未注册';
+      this.write(state, {
+        type: 'ack',
+        requestType: 'llm_usage_audit_get',
+        ok: false,
+        detail: msg,
+        message: msg,
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler(limit !== undefined ? { limit } : undefined))
+      .then((audit) => {
+        const ts = Date.now();
+        this.write(state, {
+          type: 'llm_usage_audit_update',
+          audit,
+          ts,
+        });
+        this.write(state, {
+          type: 'ack',
+          requestType: 'llm_usage_audit_get',
+          ok: true,
+          ts,
+        });
+      })
+      .catch((error: unknown) => {
+        const detail = error instanceof Error ? error.message : String(error);
+        this.write(state, {
+          type: 'ack',
+          requestType: 'llm_usage_audit_get',
+          ok: false,
+          detail,
+          message: detail,
           ts: Date.now(),
         });
       });
@@ -2503,6 +3532,7 @@ export class UnixSocketServer implements IpcServerPort {
     const filePaths = Array.isArray(raw.filePaths)
       ? raw.filePaths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
       : undefined;
+    const reason = nonEmptyString(raw.reason);
 
     void Promise.resolve()
       .then(() =>
@@ -2512,6 +3542,7 @@ export class UnixSocketServer implements IpcServerPort {
           waveId,
           ...(checkpointId === undefined ? {} : { checkpointId }),
           ...(filePaths === undefined ? {} : { filePaths }),
+          ...(reason === undefined ? {} : { reason }),
         }),
       )
       .then((result) => {

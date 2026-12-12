@@ -36,7 +36,7 @@ export interface AnomalyThresholds {
 export const DEFAULT_ANOMALY_THRESHOLDS: AnomalyThresholds = Object.freeze({
   unverifiedMutationWatch: 6,
   unverifiedMutationAlert: 12,
-  errorLoopAlert: 3,
+  errorLoopAlert: 4,
   fileChurnWatch: 6,
   fileChurnAlert: 10,
   scopeDriftWatchDirs: 3,
@@ -304,6 +304,13 @@ export function isBenignPluginPreToolHookBlock(
   if (!hasPreToolHookDenial) {
     return false;
   }
+  if (
+    /(?:用户已在\s*Vigil\s*灵动岛直接回答|已在\s*Vigil\s*灵动岛(?:直接)?(?:回答|确认|回复)|无需再次调用\s*ask_question)/iu.test(
+      text,
+    )
+  ) {
+    return true;
+  }
   if (HARD_SECURITY_DENIAL_PATTERN.test(text)) {
     return false;
   }
@@ -390,6 +397,15 @@ function isDirExplored(targetDir: string, explored: ReadonlySet<string>): boolea
     }
   }
   return false;
+}
+
+function isGenericErrorFingerprint(fingerprint: string): boolean {
+  return (
+    fingerprint.length === 0 ||
+    fingerprint === 'unknown' ||
+    /^(?:command )?exited with code <n>$/.test(fingerprint) ||
+    /^exit code <n>$/.test(fingerprint)
+  );
 }
 
 /**
@@ -778,14 +794,22 @@ export class AnomalyEngine {
           ? fact.errorFingerprint
           : normalizeErrorFingerprint(fact.errorSummary ?? '');
       const baseFingerprint = rawFingerprint.length > 0 ? rawFingerprint : 'unknown';
-      const isGenericFingerprint =
-        baseFingerprint === 'unknown' ||
-        /^(?:command )?exited with code <n>$/.test(baseFingerprint) ||
-        /^exit code <n>$/.test(baseFingerprint);
-      const fingerprint =
-        isGenericFingerprint && info?.command !== undefined && info.command.trim().length > 0
-          ? `${baseFingerprint}::${info.tool}::${info.command.trim().slice(0, 80)}`
+      const outputFingerprint =
+        isGenericErrorFingerprint(baseFingerprint) &&
+        fact.outputSummary !== undefined &&
+        fact.outputSummary.trim().length > 0
+          ? normalizeErrorFingerprint(fact.outputSummary)
+          : '';
+      const effectiveBaseFingerprint =
+        outputFingerprint.length > 0 && !isGenericErrorFingerprint(outputFingerprint)
+          ? outputFingerprint
           : baseFingerprint;
+      const fingerprint =
+        isGenericErrorFingerprint(effectiveBaseFingerprint) &&
+        info?.command !== undefined &&
+        info.command.trim().length > 0
+          ? `${effectiveBaseFingerprint}::${info.tool}::${info.command.trim().slice(0, 80)}`
+          : effectiveBaseFingerprint;
       const errorIsShellOrVerify = isShellExecToolName(fact.tool) || info?.category === 'verify';
       if (fingerprint !== lastFingerprint) {
         activePeakEpisodes.clear();

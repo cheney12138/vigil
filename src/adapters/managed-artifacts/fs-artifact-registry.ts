@@ -2113,6 +2113,12 @@ export class FsArtifactRegistry implements ManagedArtifactRegistryPort {
       this.projectsDir,
       this.agentsDir,
       this.manifestPath,
+      join(this.vigilRoot, 'retrospectives'),
+      join(this.vigilRoot, 'distill-policy.json'),
+      join(this.vigilRoot, 'guard-state'),
+      join(this.agentPulseDir, 'retrospectives'),
+      join(this.agentPulseDir, 'distill-policy.json'),
+      join(this.agentPulseDir, 'guard-state'),
     ];
     for (const target of safeTargetsInVigilRoot) {
       if (isPathInside(target, this.vigilRoot) || isPathInside(target, this.homeDir)) {
@@ -2124,6 +2130,7 @@ export class FsArtifactRegistry implements ManagedArtifactRegistryPort {
       join(this.agentPulseDir, 'rules.json'),
       join(this.agentPulseDir, 'runtime-sessions.json'),
       join(this.agentPulseDir, 'l2-cache.json'),
+      join(this.agentPulseDir, 'usage-ledger.jsonl'),
       join(this.smartflowDir, 'trace.db'),
       join(this.smartflowDir, 'trace.db-wal'),
       join(this.smartflowDir, 'trace.db-shm'),

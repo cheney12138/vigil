@@ -404,7 +404,7 @@ final class Phase4RulesAndAuditTests: XCTestCase {
                 outcomeFilter: .denyOrBlock,
                 sourceFilter: .vigilPolicy
             ).map(\.id),
-            ["vigil-policy-block", "vigil-deny-and-rule"]
+            ["vigil-policy-block", "vigil-policy-confirm", "vigil-deny-and-rule"]
         )
     }
 

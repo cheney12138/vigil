@@ -752,8 +752,8 @@ describe('L3 Hook Manual Override (decision: allow) Backflow', () => {
     );
     expect(agyDecision).toEqual({ decision: 'allow' });
 
-    // 4) Copilot PreToolUse confirm guardHit -> static allow records allow; non-guard does not
-    await handleCopilotHook(
+    // 4) Copilot PreToolUse confirm guardHit -> 无交互弹窗时安全阻断返回 deny 并记录 deny；non-guard 不记录
+    const copilotConfirm = await handleCopilotHook(
       {
         event: 'preToolUse',
         sessionId: 's-cp1',
@@ -767,6 +767,7 @@ describe('L3 Hook Manual Override (decision: allow) Backflow', () => {
         sendBeacon: async () => true,
       },
     );
+    expect(copilotConfirm.stdoutJson).toMatchObject({ permissionDecision: 'deny' });
     await handleCopilotHook(
       {
         event: 'preToolUse',
@@ -795,7 +796,8 @@ describe('L3 Hook Manual Override (decision: allow) Backflow', () => {
     db.close();
 
     expect(rows).toHaveLength(6);
-    expect(rows.every((r) => r.decision === 'allow')).toBe(true);
+    expect(rows.filter((r) => r.agent !== 'copilot').every((r) => r.decision === 'allow')).toBe(true);
+    expect(rows.filter((r) => r.agent === 'copilot').every((r) => r.decision === 'deny')).toBe(true);
     expect(rows.every((r) => r.rule_id === 'guard-confirm-push')).toBe(true);
     expect(rows.every((r) => r.asset_id === 'asset-guard-push')).toBe(true);
     expect(rows.every((r) => r.project_key === 'my-repo')).toBe(true);

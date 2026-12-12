@@ -97,8 +97,22 @@ export interface LlmActiveRoleView {
   readonly inheritsDiagnosis?: boolean;
 }
 
+export const DEFAULT_DAILY_AUTO_DIAGNOSE_LIMIT = 40;
+export const MAX_DAILY_AUTO_DIAGNOSE_LIMIT = 500;
+
+export function clampDailyAutoDiagnoseLimit(
+  value: unknown,
+  fallback = DEFAULT_DAILY_AUTO_DIAGNOSE_LIMIT,
+): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return fallback;
+  }
+  return Math.min(MAX_DAILY_AUTO_DIAGNOSE_LIMIT, Math.max(0, Math.floor(value)));
+}
+
 export interface LlmConfigSnapshot {
   readonly enabled: boolean;
+  readonly dailyAutoDiagnoseLimit?: number;
   readonly diagnosis?: LlmRoleBinding;
   readonly assetReview?: LlmRoleBinding;
   readonly activeDiagnosis?: LlmActiveRoleView;
@@ -128,6 +142,7 @@ export interface LlmProfileUpsertInput {
 
 export interface LlmConfigSaveRequest {
   readonly enabled?: boolean;
+  readonly dailyAutoDiagnoseLimit?: number;
   /** 传 null 表示清空显式绑定、恢复自动选择 */
   readonly diagnosis?: LlmRoleBinding | null;
   /** 传 null 表示复用 diagnosis 模型 */
@@ -166,6 +181,12 @@ export interface LlmConnectivityTestResult {
   readonly httpStatus?: number;
   readonly replyPreview?: string;
   readonly errorMessage?: string;
+  readonly usage?: {
+    readonly promptTokens: number;
+    readonly completionTokens: number;
+    readonly totalTokens: number;
+    readonly promptCacheHitTokens: number;
+  };
 }
 
 export const LLM_PROVIDER_PRESETS: readonly LlmProviderPresetSpec[] = [

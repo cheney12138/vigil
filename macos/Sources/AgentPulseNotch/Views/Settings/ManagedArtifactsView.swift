@@ -27,6 +27,7 @@ struct ManagedArtifactsView: View {
     @State private var expandedItemIds: Set<String> = []
     @State private var confirmingUninstallItemId: String?
     @State private var showAdvancedPurge: Bool = false
+    @State private var dismissedLegacyAuditIds: Set<String> = []
 
     private var expandCollapseAnimation: Animation {
         reduceMotion
@@ -521,6 +522,11 @@ struct ManagedArtifactsView: View {
                 }
             }
 
+            if let finding = store.legacyAuditFinding(forArtifact: item),
+               !dismissedLegacyAuditIds.contains(finding.id) {
+                legacyAuditFindingBanner(finding, item: item)
+            }
+
             if item.removable && confirmingUninstallItemId == item.id {
                 singleItemUninstallConfirmBanner(item, actionLabel: resolvedActionLabel)
             }
@@ -532,6 +538,148 @@ struct ManagedArtifactsView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 13)
         .background(item.category == .legacyRule ? PulsePalette.amber.opacity(0.035) : Color.clear)
+    }
+
+    private func legacyAuditFindingBanner(
+        _ finding: LegacyAssetAuditFinding,
+        item: ManagedArtifactItem
+    ) -> some View {
+        let isWarn = finding.severity.lowercased() == "warn"
+        let accent: Color = isWarn ? PulsePalette.amber : PulsePalette.sky
+        let fillTint: Color = accent.opacity(0.08)
+        let strokeTint: Color = accent.opacity(0.24)
+        let reasonText = nonEmpty(finding.reason) ?? "该存量规则已纳入 v2 复检关注清单"
+        let narrowPattern = nonEmpty(finding.suggestedNarrowPattern)
+        let isAuditInFlight = store.inFlightLegacyAuditIds.contains(finding.id)
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: isWarn ? "exclamationmark.triangle.fill" : "info.circle.fill")
+                    .font(VigilSettingsTypography.controlStrong)
+                    .foregroundStyle(accent)
+                    .padding(.top, 1)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text("版本复检提醒")
+                            .font(VigilSettingsTypography.captionStrong)
+                            .foregroundStyle(accent)
+
+                        Text("该规则当前保持原样生效，由您决定是否调整")
+                            .font(VigilSettingsTypography.caption)
+                            .foregroundStyle(VigilSettingsTheme.metaText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Text(reasonText)
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if let narrowPattern {
+                        Text("建议收窄参考：\(narrowPattern)")
+                            .font(VigilSettingsTypography.code)
+                            .foregroundStyle(VigilSettingsTheme.metaText)
+                            .lineLimit(2)
+                            .truncationMode(.middle)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
+
+                VigilActionButton(
+                    title: "保留不动",
+                    tone: .neutral,
+                    compact: true
+                ) {
+                    withAnimation(expandCollapseAnimation) {
+                        _ = dismissedLegacyAuditIds.insert(finding.id)
+                    }
+                    store.keepLegacyAuditFinding(finding)
+                }
+                .disabled(isAuditInFlight)
+                .opacity(isAuditInFlight ? 0.6 : 1.0)
+
+                if finding.suggestedAction == "narrow" {
+                    if let narrowPattern {
+                        VigilActionButton(
+                            title: isAuditInFlight ? "收窄中…" : "一键收窄",
+                            icon: isAuditInFlight ? "hourglass" : "scope",
+                            tone: .accent,
+                            compact: true
+                        ) {
+                            store.narrowLegacyAuditFinding(finding, narrowPattern: narrowPattern)
+                        }
+                        .disabled(isBusy || isAuditInFlight)
+                        .opacity((isBusy || isAuditInFlight) ? 0.6 : 1.0)
+
+                        VigilGhostLinkButton(
+                            title: "编辑",
+                            icon: "pencil"
+                        ) {
+                            routeToNarrow(for: item)
+                        }
+                        .disabled(isBusy || isAuditInFlight)
+                        .opacity((isBusy || isAuditInFlight) ? 0.55 : 1.0)
+                    } else {
+                        VigilActionButton(
+                            title: "去收窄",
+                            icon: "scope",
+                            tone: .accent,
+                            compact: true
+                        ) {
+                            routeToNarrow(for: item)
+                        }
+                        .disabled(isBusy || isAuditInFlight)
+                        .opacity((isBusy || isAuditInFlight) ? 0.6 : 1.0)
+                    }
+                }
+
+                VigilActionButton(
+                    title: "确认卸载",
+                    icon: "trash",
+                    tone: .destructive,
+                    compact: true
+                ) {
+                    guard item.removable else { return }
+                    withAnimation(expandCollapseAnimation) {
+                        confirmingUninstallItemId = item.id
+                    }
+                }
+                .disabled(isBusy || isAuditInFlight || !item.removable)
+                .opacity((isBusy || isAuditInFlight || !item.removable) ? 0.55 : 1.0)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(
+            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                .fill(fillTint)
+                .overlay(
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                        .stroke(strokeTint, lineWidth: 1)
+                )
+        )
+    }
+
+    private func routeToNarrow(for item: ManagedArtifactItem) {
+        let route = Self.narrowActionRoute(
+            for: item,
+            persistedRules: store.approvalAudit.persistedRules
+        )
+        switch route {
+        case .rulesWorkbench:
+            onNarrowPolicyGuard?(item)
+        case .openFile(let fileURL):
+            AgentInstructionFileResolver.openFileURL(fileURL)
+        case .togglePreview:
+            withAnimation(expandCollapseAnimation) {
+                togglePreview(item.id)
+            }
+        }
     }
 
     private func artifactPreviewBlock(_ item: ManagedArtifactItem, shownPath: String) -> some View {
@@ -706,20 +854,7 @@ struct ManagedArtifactsView: View {
                 onUpgradeToL3?(draft)
             }
         case .narrowOrRemove:
-            let route = Self.narrowActionRoute(
-                for: item,
-                persistedRules: store.approvalAudit.persistedRules
-            )
-            switch route {
-            case .rulesWorkbench:
-                onNarrowPolicyGuard?(item)
-            case .openFile(let fileURL):
-                AgentInstructionFileResolver.openFileURL(fileURL)
-            case .togglePreview:
-                withAnimation(expandCollapseAnimation) {
-                    togglePreview(item.id)
-                }
-            }
+            routeToNarrow(for: item)
         case .uninstallDormant:
             guard item.removable else { return }
             withAnimation(expandCollapseAnimation) {

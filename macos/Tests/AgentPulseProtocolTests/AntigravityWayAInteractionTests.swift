@@ -88,8 +88,30 @@ final class AntigravityWayAInteractionTests: XCTestCase {
 
     func testStaticWayAPolicyHelpers() {
         XCTAssertFalse(AntigravityAXApprovalBridge.enableHeuristicBackgroundSynthesis)
-        XCTAssertTrue(AntigravityAXApprovalBridge.shouldPresentMountedHostCard(isAntigravityFrontmost: true))
-        XCTAssertTrue(AntigravityAXApprovalBridge.shouldPresentMountedHostCard(isAntigravityFrontmost: false))
+        XCTAssertFalse(
+            AntigravityAXApprovalBridge.shouldPresentMountedHostCard(
+                isAntigravityFrontmost: true,
+                deferralMode: .guiOnly
+            )
+        )
+        XCTAssertFalse(
+            AntigravityAXApprovalBridge.shouldPresentMountedHostCard(
+                isAntigravityFrontmost: true,
+                deferralMode: .all
+            )
+        )
+        XCTAssertTrue(
+            AntigravityAXApprovalBridge.shouldPresentMountedHostCard(
+                isAntigravityFrontmost: true,
+                deferralMode: .off
+            )
+        )
+        XCTAssertTrue(
+            AntigravityAXApprovalBridge.shouldPresentMountedHostCard(
+                isAntigravityFrontmost: false,
+                deferralMode: .guiOnly
+            )
+        )
         XCTAssertEqual(AntigravityAXApprovalBridge.resolvedNativePresentationMode(), .hostPermission)
         XCTAssertEqual(AntigravityAXApprovalBridge.resolvedNativePresentationMode(hasMountedAxCard: true), .hostPermission)
         XCTAssertEqual(AntigravityAXApprovalBridge.resolvedNativePresentationMode(hasMountedAxCard: false), .openHostOnly)
@@ -282,17 +304,16 @@ final class AntigravityWayAInteractionTests: XCTestCase {
         }
         """
         let workspace = try JSONDecoder().decode(WorkspaceSummary.self, from: Data(workspaceJson.utf8))
+        store.setForegroundDeferralMode(.guiOnly)
         store.applySnapshot(sessions: [session], workspaces: [workspace])
 
         await bridge.performSingleScanForTesting()
 
-        let card = try XCTUnwrap(
-            store.pendingInteractions.first(where: { $0.sessionId == "agy-fg-1" }),
-            "取消前台退让后，AGY 在前台挂载原生审批卡时也应呈现 .hostPermission 卡片，不回落成后台合成卡"
+        XCTAssertTrue(
+            store.pendingInteractions.isEmpty,
+            "开启仅桌面端退让且 AGY 在前台挂载原生审批卡时，应静默退让不推灵动岛卡"
         )
-        XCTAssertEqual(card.origin, .hostNativePrompt)
-        XCTAssertEqual(card.transport, .axMirror)
-        XCTAssertEqual(card.presentationMode, .hostPermission)
+        XCTAssertFalse(store.isExpanded, "前台退让时不得自动展开灵动岛")
         XCTAssertEqual(
             store.sessions.first(where: { $0.sessionId == "agy-fg-1" })?.liveState,
             .waitingUser,
@@ -301,6 +322,17 @@ final class AntigravityWayAInteractionTests: XCTestCase {
         let displayedWave = try XCTUnwrap(store.workspaces.first?.waves.first)
         XCTAssertEqual(displayedWave.workers.first?.liveState, .waitingUser)
         XCTAssertTrue(displayedWave.hasWaitingUser, "波次状态芯片应真实显示等待确认，不能误覆写为执行工具")
+
+        // 切换到「始终灵动岛（.off）」后，即使在前台也应接管展示 .hostPermission 卡片
+        store.setForegroundDeferralMode(.off)
+        await bridge.performSingleScanForTesting()
+        let card = try XCTUnwrap(
+            store.pendingInteractions.first(where: { $0.sessionId == "agy-fg-1" }),
+            "关闭前台退让（始终灵动岛）后，AGY 在前台挂载原生审批卡也应呈现 .hostPermission 卡片"
+        )
+        XCTAssertEqual(card.origin, .hostNativePrompt)
+        XCTAssertEqual(card.transport, .axMirror)
+        XCTAssertEqual(card.presentationMode, .hostPermission)
 
         // 物理 AX 卡消失（宿主已处理/放行）但面板仍挂载 -> 立即清理卡片并降噪回 executingTool
         bridge.mockApprovalCardsForTesting = []
@@ -316,6 +348,7 @@ final class AntigravityWayAInteractionTests: XCTestCase {
     func testSwitchingBetweenForegroundAndBackgroundKeepsHostPermissionCardWithoutBounce() async throws {
         let store = makeStore()
         store.autoRetryEnabled = false
+        store.setForegroundDeferralMode(.guiOnly)
         let bridge = AntigravityAXApprovalBridge(store: store)
         bridge.skipLiveAXTreeScanForTesting = true
         bridge.mockAccessibilityTrustedForTesting = true
@@ -333,46 +366,131 @@ final class AntigravityWayAInteractionTests: XCTestCase {
         let session = try makeAntigravityWaitingSession(sessionId: "agy-switch-1")
         store.applySnapshot(sessions: [session], workspaces: [])
 
-        // 1) AGY 在前台：直接呈现 .hostPermission
+        // 1) AGY 在前台且模式为仅桌面端退让：静默退让，不推卡不展开
         bridge.mockAntigravityFrontmostForTesting = true
         await bridge.performSingleScanForTesting()
-        let fgCard = try XCTUnwrap(
-            store.pendingInteractions.first(where: { $0.sessionId == "agy-switch-1" }),
-            "前台挂载审批卡应直接呈现"
-        )
-        XCTAssertEqual(fgCard.origin, .hostNativePrompt)
-        XCTAssertEqual(fgCard.transport, .axMirror)
-        XCTAssertEqual(fgCard.presentationMode, .hostPermission)
+        XCTAssertTrue(store.pendingInteractions.isEmpty, "AGY 在前台且开启退让时不应推送冗余卡片")
+        XCTAssertFalse(store.isExpanded)
+
+        // 2) 切去 Chrome 等其他 App：立即由灵动岛接管呈现 .hostPermission
+        bridge.mockAntigravityFrontmostForTesting = false
+        await bridge.performSingleScanForTesting()
+        let bgCard = try XCTUnwrap(store.pendingInteractions.first(where: { $0.sessionId == "agy-switch-1" }))
+        XCTAssertEqual(bgCard.origin, .hostNativePrompt)
+        XCTAssertEqual(bgCard.transport, .axMirror)
+        XCTAssertEqual(bgCard.presentationMode, .hostPermission)
         XCTAssertEqual(
-            fgCard.resolvedPipeline,
+            bgCard.resolvedPipeline,
             InteractionRequest.ResolvedApprovalPipeline(
                 origin: .hostNativePrompt,
                 transport: .axMirror,
                 mode: .hostPermission
             )
         )
-
-        // 2) 切去 Chrome 等其他 App：卡片保持 .hostPermission，不重复响铃或弹外部完成 Toast
-        bridge.mockAntigravityFrontmostForTesting = false
-        await bridge.performSingleScanForTesting()
-        let bgCard = try XCTUnwrap(store.pendingInteractions.first(where: { $0.sessionId == "agy-switch-1" }))
-        XCTAssertEqual(bgCard.requestId, fgCard.requestId)
-        XCTAssertEqual(bgCard.presentationMode, .hostPermission)
         XCTAssertNil(store.toastMessage)
 
-        // 3) 再次切回 AGY 前台：卡片继续保留为 .hostPermission，不得误消退或弹外部完成 Toast
+        // 3) 再次切回 AGY 前台：平滑退让隐藏卡片，不得误弹外部完成 Toast，并保留 seen 状态防回弹
         bridge.mockAntigravityFrontmostForTesting = true
         await bridge.performSingleScanForTesting()
-        XCTAssertEqual(store.pendingInteractions.count, 1)
-        XCTAssertEqual(store.pendingInteractions.first?.presentationMode, .hostPermission)
+        XCTAssertTrue(store.pendingInteractions.isEmpty)
         XCTAssertNil(store.toastMessage)
-        XCTAssertTrue(store.isInteractionSeenForTesting(fgCard.requestId))
+        XCTAssertTrue(store.isInteractionSeenForTesting(bgCard.requestId))
 
-        // 4) 宿主内自行点完批准后：卡片清理且 seenInteractionIds 清理
+        // 4) 切去其他 App 且宿主内已点完批准后：卡片清理且 seenInteractionIds 清理
+        bridge.mockAntigravityFrontmostForTesting = false
         bridge.mockApprovalCardsForTesting = []
         await bridge.performSingleScanForTesting()
         XCTAssertTrue(store.pendingInteractions.isEmpty)
-        XCTAssertFalse(store.isInteractionSeenForTesting(fgCard.requestId))
+        XCTAssertFalse(store.isInteractionSeenForTesting(bgCard.requestId))
+    }
+
+    func testWaitingUserAutoExpandDefersWhenDesktopHostIsFrontmost() throws {
+        let store = makeStore()
+        store.autoExpandOnApproval = true
+        store.setForegroundDeferralMode(.guiOnly)
+        store.frontmostAppOverrideForTesting = (bundleId: "com.google.antigravity", appName: "Antigravity")
+        store.updateAntigravityMountObservation(
+            mountedCleanSessionIds: ["agy-wait-1"],
+            allMountedSessionIds: ["agy-wait-1"],
+            mountedApprovalSessionIds: [],
+            isTurboMode: false
+        )
+
+        let sessionJson = """
+        {
+          "sessionId": "agy-wait-1",
+          "agentType": "antigravity",
+          "projectName": "agentBuild",
+          "cwd": "/Users/dev/agentBuild",
+          "isActive": true,
+          "liveState": "waiting_user",
+          "waitingPrompt": "等待你回答问题",
+          "activeTool": {
+            "toolName": "ask_question",
+            "toolUseId": "call-ask-1",
+            "startedAt": 1759260120000
+          },
+          "lastActivityAt": 1759260120000
+        }
+        """
+        let session = try JSONDecoder().decode(LiveSessionSnapshot.self, from: Data(sessionJson.utf8))
+        let workspaceJson = """
+        {
+          "id": "ws-wait-1",
+          "projectName": "agentBuild",
+          "cwd": "/Users/dev/agentBuild",
+          "agentTypes": ["antigravity"],
+          "primarySessionId": "agy-wait-1",
+          "isBusy": true,
+          "activeWorkerCount": 1,
+          "totalSessionCount": 1,
+          "health": "healthy",
+          "lastActivityAt": 1759260120000,
+          "headline": "等待回答",
+          "waves": [
+            {
+              "id": "wave-wait-1",
+              "primarySessionId": "agy-wait-1",
+              "agentTypes": ["antigravity"],
+              "isRunning": true,
+              "startedAt": 1759260100000,
+              "workers": [
+                {
+                  "sessionId": "agy-wait-1",
+                  "agentType": "antigravity",
+                  "role": "worker",
+                  "roleTitle": "Agent",
+                  "promptSnippet": "ask question",
+                  "liveState": "waiting_user",
+                  "isRunning": true,
+                  "health": "healthy",
+                  "evidenceLevel": "static_only",
+                  "startedAt": 1759260100000
+                }
+              ]
+            }
+          ]
+        }
+        """
+        let workspace = try JSONDecoder().decode(WorkspaceSummary.self, from: Data(workspaceJson.utf8))
+
+        // 1) Antigravity 在前台且当前面板已挂载：waiting_user 退让，绝不自动展开灵动岛
+        store.applySnapshot(sessions: [session], workspaces: [workspace])
+        XCTAssertFalse(store.isExpanded, "前台宿主已退让时，waiting_user 不得自动展开灵动岛")
+
+        // 2) 切去 Chrome 等其他 App：立即自动展开提醒用户
+        store.frontmostAppOverrideForTesting = (bundleId: "com.google.Chrome", appName: "Google Chrome")
+        store.reevaluateWaitingUserAutoExpandForTesting()
+        XCTAssertTrue(store.isExpanded, "切去后台后，仍在等待用户的任务应自动展开灵动岛提醒")
+
+        // 3) 切回 Antigravity 前台：自动收起灵动岛避免遮挡
+        store.frontmostAppOverrideForTesting = (bundleId: "com.google.antigravity", appName: "Antigravity")
+        store.reevaluateWaitingUserAutoExpandForTesting()
+        XCTAssertFalse(store.isExpanded, "切回前台宿主后，因 waiting_user 自动展开的灵动岛应自动收起")
+
+        // 4) 改为「始终灵动岛（.off）」后，即使在前台也自动展开
+        store.setForegroundDeferralMode(.off)
+        XCTAssertTrue(store.isExpanded, "关闭前台退让（始终灵动岛）后应自动展开")
     }
 
     func testOpenPanelRecordsInFlightCooldownSoNextPollDoesNotBounceCardBack() async throws {
@@ -437,11 +555,10 @@ final class AntigravityWayAInteractionTests: XCTestCase {
         let card = try XCTUnwrap(store.pendingInteractions.first)
         XCTAssertTrue(store.isInteractionSeenForTesting(card.requestId))
 
-        // 2) ⌘Tab 切入 Antigravity 前台：卡片继续保留为 .hostPermission，不弹外部消失 Toast
+        // 2) ⌘Tab 切入 Antigravity 前台：触发前台退让隐藏灵动岛卡片，不弹虚假外部消失 Toast
         bridge.mockAntigravityFrontmostForTesting = true
         await bridge.performSingleScanForTesting()
-        XCTAssertEqual(store.pendingInteractions.count, 1)
-        XCTAssertEqual(store.pendingInteractions.first?.presentationMode, .hostPermission)
+        XCTAssertTrue(store.pendingInteractions.isEmpty)
         XCTAssertNil(store.toastMessage)
 
         // 3) 用户在 Antigravity 内点完批准后切回其他 App：未展开状态不该补弹虚假的外部完成 Toast

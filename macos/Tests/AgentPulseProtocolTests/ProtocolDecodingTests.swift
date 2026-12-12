@@ -21,7 +21,7 @@ final class ProtocolDecodingTests: XCTestCase {
     func testDecodesSnapshotFrame() throws {
         let message = try decode(Fixtures.snapshot)
 
-        guard case let .snapshot(sessions, workspaces, llmUsage, pendingInteractions, notch, agentSources, harnessWorkshop, managedArtifacts, _, ts) = message else {
+        guard case let .snapshot(sessions, workspaces, llmUsage, pendingInteractions, notch, agentSources, harnessWorkshop, managedArtifacts, _, _, _, ts) = message else {
             return XCTFail("expected .snapshot, got \(message)")
         }
         XCTAssertNil(pendingInteractions, "旧版快照没有 pendingInteractions，必须回落 nil")
@@ -104,7 +104,7 @@ final class ProtocolDecodingTests: XCTestCase {
     func testDecodesEmptySnapshotFrame() throws {
         let message = try decode(#"{"type":"snapshot","sessions":[],"ts":1}"#)
 
-        guard case let .snapshot(sessions, workspaces, _, _, notch, _, _, _, _, ts) = message else {
+        guard case let .snapshot(sessions, workspaces, _, _, notch, _, _, _, _, _, _, ts) = message else {
             return XCTFail("expected .snapshot, got \(message)")
         }
         XCTAssertTrue(sessions.isEmpty)
@@ -211,7 +211,7 @@ final class ProtocolDecodingTests: XCTestCase {
     func testDecodesSnapshotWithTurnsSteeringAndLlmUsage() throws {
         let message = try decode(Fixtures.v2Snapshot)
 
-        guard case let .snapshot(sessions, workspaces, llmUsage, pendingInteractions, notch, _, _, _, _, ts) = message else {
+        guard case let .snapshot(sessions, workspaces, llmUsage, pendingInteractions, notch, _, _, _, _, _, _, ts) = message else {
             return XCTFail("expected .snapshot, got \(message)")
         }
         XCTAssertNil(pendingInteractions, "旧版快照没有 pendingInteractions，必须回落 nil")
@@ -331,7 +331,7 @@ final class ProtocolDecodingTests: XCTestCase {
     func testDecodesV5SnapshotWithWorkspacesAndParallelWave() throws {
         let message = try decode(Fixtures.v5Snapshot)
 
-        guard case let .snapshot(sessions, workspaces, llmUsage, pendingInteractions, notch, _, _, _, _, ts) = message else {
+        guard case let .snapshot(sessions, workspaces, llmUsage, pendingInteractions, notch, _, _, _, _, _, _, ts) = message else {
             return XCTFail("expected .snapshot, got \(message)")
         }
         XCTAssertNil(pendingInteractions, "旧版快照没有 pendingInteractions，必须回落 nil")
@@ -401,7 +401,7 @@ final class ProtocolDecodingTests: XCTestCase {
     func testV5LegacyAndPartialWorkspacesStillDecode() throws {
         // 1) 旧版 snapshot 完全没有 workspaces：回落 nil，不报错。
         let legacy = try decode(#"{"type":"snapshot","sessions":[],"ts":1}"#)
-        guard case let .snapshot(_, legacyWorkspaces, _, _, _, _, _, _, _, _) = legacy else {
+        guard case let .snapshot(_, legacyWorkspaces, _, _, _, _, _, _, _, _, _, _) = legacy else {
             return XCTFail("expected .snapshot")
         }
         XCTAssertNil(legacyWorkspaces)
@@ -488,7 +488,7 @@ final class ProtocolDecodingTests: XCTestCase {
 
     func testLegacyWaveWithoutOrchestratorFieldsStillDecodes() throws {
         // v0.5 快照里两个新字段都没发：必须 100% 兼容，全部回落为纯 Pi 波次语义。
-        guard case let .snapshot(_, workspaces, _, _, _, _, _, _, _, _) = try decode(Fixtures.v5Snapshot) else {
+        guard case let .snapshot(_, workspaces, _, _, _, _, _, _, _, _, _, _) = try decode(Fixtures.v5Snapshot) else {
             return XCTFail("expected .snapshot")
         }
         let workspace = try XCTUnwrap(workspaces?.first { $0.id == "agentBuild" })
@@ -530,7 +530,7 @@ final class ProtocolDecodingTests: XCTestCase {
         XCTAssertFalse(legacy.hasRealAiNarrative, "旧版 daemon 不发该字段，不能靠 title 非空冒充已解读")
 
         // 4) v0.5 完整快照里的波次也没这个字段：全量兼容。
-        guard case let .snapshot(_, workspaces, _, _, _, _, _, _, _, _) = try decode(Fixtures.v5Snapshot) else {
+        guard case let .snapshot(_, workspaces, _, _, _, _, _, _, _, _, _, _) = try decode(Fixtures.v5Snapshot) else {
             return XCTFail("expected .snapshot")
         }
         let waves = workspaces?.flatMap(\.waves) ?? []
@@ -915,7 +915,7 @@ final class ProtocolDecodingTests: XCTestCase {
 
     func testV5WavesHaveNoV7Fields() throws {
         // v0.5 快照里的波次一个新字段都没发：全量向后兼容。
-        guard case let .snapshot(_, workspaces, _, _, _, _, _, _, _, _) = try decode(Fixtures.v5Snapshot) else {
+        guard case let .snapshot(_, workspaces, _, _, _, _, _, _, _, _, _, _) = try decode(Fixtures.v5Snapshot) else {
             return XCTFail("expected .snapshot")
         }
         let all = try XCTUnwrap(workspaces)
@@ -1303,7 +1303,7 @@ final class ProtocolDecodingTests: XCTestCase {
     func testDecodesSnapshotWithPendingInteractions() throws {
         let message = try decode(Fixtures.snapshotWithPendingInteractions)
 
-        guard case let .snapshot(sessions, workspaces, _, pending, _, _, _, _, _, ts) = message else {
+        guard case let .snapshot(sessions, workspaces, _, pending, _, _, _, _, _, _, _, ts) = message else {
             return XCTFail("expected .snapshot, got \(message)")
         }
 
@@ -1591,7 +1591,7 @@ final class ProtocolDecodingTests: XCTestCase {
         XCTAssertNil(legacyWave.liveProgressNote)
         XCTAssertNil(legacyWave.planSteps)
 
-        guard case let .snapshot(_, workspaces, _, _, _, _, _, _, _, _) = try decode(Fixtures.v5Snapshot) else {
+        guard case let .snapshot(_, workspaces, _, _, _, _, _, _, _, _, _, _) = try decode(Fixtures.v5Snapshot) else {
             return XCTFail("expected .snapshot")
         }
         let waves = workspaces?.flatMap(\.waves) ?? []
@@ -1621,7 +1621,7 @@ final class ProtocolDecodingTests: XCTestCase {
         """
 
         let message = try decode(json)
-        guard case let .snapshot(_, workspaces, _, _, notch, _, _, _, _, ts) = message else {
+        guard case let .snapshot(_, workspaces, _, _, notch, _, _, _, _, _, _, ts) = message else {
             return XCTFail("expected .snapshot, got \(message)")
         }
         XCTAssertEqual(ts, 1_759_260_500_000)
@@ -1653,7 +1653,7 @@ final class ProtocolDecodingTests: XCTestCase {
         """
 
         let message = try decode(json)
-        guard case let .snapshot(_, _, _, _, notch, _, _, _, _, _) = message else {
+        guard case let .snapshot(_, _, _, _, notch, _, _, _, _, _, _, _) = message else {
             return XCTFail("expected .snapshot, got \(message)")
         }
         let pill = try XCTUnwrap(notch)
@@ -2052,7 +2052,7 @@ final class ProtocolDecodingTests: XCTestCase {
         """
 
         let message = try decode(json)
-        guard case let .snapshot(_, _, _, _, _, agentSources, _, _, _, ts) = message else {
+        guard case let .snapshot(_, _, _, _, _, agentSources, _, _, _, _, _, ts) = message else {
             return XCTFail("expected .snapshot, got \(message)")
         }
         XCTAssertEqual(ts, 1_759_260_600_000)
@@ -2518,7 +2518,7 @@ final class ProtocolDecodingTests: XCTestCase {
         """
 
         let message = try decode(json)
-        guard case let .snapshot(_, _, _, _, _, _, harnessWorkshop, _, _, ts) = message else {
+        guard case let .snapshot(_, _, _, _, _, _, harnessWorkshop, _, _, _, _, ts) = message else {
             return XCTFail("expected .snapshot, got \(message)")
         }
         XCTAssertEqual(ts, 1_759_260_800_000)
@@ -2753,6 +2753,21 @@ final class ProtocolDecodingTests: XCTestCase {
         XCTAssertEqual(playbookControl["enabled"] as? Bool, true)
         XCTAssertEqual(playbookControl["playbookId"] as? String, "checklist-anchoring")
 
+        let promoteObj = try jsonObject(
+            .sourceControl(
+                SourceControlAction(
+                    sourceId: "claude-code",
+                    op: .promoteHarnessPackTop,
+                    playbookId: "disjoint-parallel-subagents"
+                )
+            )
+        )
+        XCTAssertEqual(promoteObj["type"] as? String, "source_control")
+        let promoteControl = try XCTUnwrap(promoteObj["control"] as? [String: Any])
+        XCTAssertEqual(promoteControl["sourceId"] as? String, "claude-code")
+        XCTAssertEqual(promoteControl["op"] as? String, "promote_harness_pack_top")
+        XCTAssertEqual(promoteControl["playbookId"] as? String, "disjoint-parallel-subagents")
+
         let focusObj = try jsonObject(
             .clientFocusState(
                 ClientFocusState(
@@ -2958,7 +2973,8 @@ final class ProtocolDecodingTests: XCTestCase {
           "abStatus": "evaluated",
           "abVerdict": "effective",
           "abBeforeComplianceRate": 0.15,
-          "abComplianceRate": 0.85
+          "abComplianceRate": 0.85,
+          "rulePinnedToTop": true
         }
         """
         let decodedWithRate = try JSONDecoder().decode(
@@ -2967,6 +2983,7 @@ final class ProtocolDecodingTests: XCTestCase {
         )
         XCTAssertEqual(decodedWithRate.abBeforeComplianceRate ?? -1, 0.15, accuracy: 0.0001)
         XCTAssertEqual(decodedWithRate.abComplianceRate ?? -1, 0.85, accuracy: 0.0001)
+        XCTAssertEqual(decodedWithRate.rulePinnedToTop, true)
 
         let withoutRateJson = """
         {
@@ -2985,6 +3002,7 @@ final class ProtocolDecodingTests: XCTestCase {
         )
         XCTAssertNil(decodedWithoutRate.abBeforeComplianceRate)
         XCTAssertEqual(decodedWithoutRate.abComplianceRate ?? -1, 0.72, accuracy: 0.0001)
+        XCTAssertNil(decodedWithoutRate.rulePinnedToTop)
     }
 
     func testDecodesSnapshotManagedArtifactsAndTolerantFallbacks() throws {
@@ -3056,7 +3074,7 @@ final class ProtocolDecodingTests: XCTestCase {
         """
 
         let message = try decode(json)
-        guard case let .snapshot(_, _, _, _, _, _, _, managedArtifacts, _, ts) = message else {
+        guard case let .snapshot(_, _, _, _, _, _, _, managedArtifacts, _, _, _, ts) = message else {
             return XCTFail("expected .snapshot, got \(message)")
         }
         XCTAssertEqual(ts, 1_759_261_000_000)

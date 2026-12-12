@@ -274,12 +274,22 @@ describe('0-token behavior compiler (Policy 4-piece + workflow executable skills
       expect(killEnv.rule.action).toBe('deny');
     }
 
-    // 6. deliveryContract from Verdict
-    const contractEnv = compilePolicyDraftForCandidate({
-      id: 'sf_cluster_dc1',
-      title: '修改 Swift 源码后必须跑 swift test',
-      body: '改完 macos 代码提交前必须执行 swift test 校验通过',
-    });
+    // 6. deliveryContract from Verdict (default false, enabled only with allowAutoDeliveryContracts: true)
+    expect(
+      compilePolicyDraftForCandidate({
+        id: 'sf_cluster_dc1',
+        title: '修改 Swift 源码后必须跑 swift test',
+        body: '改完 macos 代码提交前必须执行 swift test 校验通过',
+      }),
+    ).toBeUndefined();
+    const contractEnv = compilePolicyDraftForCandidate(
+      {
+        id: 'sf_cluster_dc1',
+        title: '修改 Swift 源码后必须跑 swift test',
+        body: '改完 macos 代码提交前必须执行 swift test 校验通过',
+      },
+      { allowAutoDeliveryContracts: true },
+    );
     expect(contractEnv?.kind).toBe('deliveryContract');
     if (contractEnv?.kind === 'deliveryContract') {
       const policy = parsePolicyJson(
@@ -310,7 +320,8 @@ describe('0-token behavior compiler (Policy 4-piece + workflow executable skills
   it('compiles Verdicts + tool_invocations DeliveryContract + high-threshold workflow L2 skills end-to-end and ranks l3_hook/l2_skill before l1_rule', async () => {
     const home = await makeTempDir('vigil-home-');
     const repoDir = path.join(home, 'work', 'train-service');
-    await mkdir(path.join(repoDir, '.git'), { recursive: true });
+    await mkdir(repoDir, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: repoDir });
     await mkdir(path.join(home, '.smartflow'), { recursive: true });
     await mkdir(path.join(home, '.agents', 'skills'), { recursive: true });
     await mkdir(path.join(home, '.claude', 'skills'), { recursive: true });
@@ -527,6 +538,10 @@ describe('0-token behavior compiler (Policy 4-piece + workflow executable skills
     db.close();
 
     const workbench = new SqliteAssetWorkbenchAdapter({ dbPath, homeDir: home });
+    workbench.updateDistillPolicy({
+      autoDeliveryContractsEnabled: true,
+      autoL2ScriptsEnabled: true,
+    });
     const candidates = workbench.listCandidates();
 
     // Expected 4 candidates: Thrift l3_hook, Auto DeliveryContract l3_hook, Workflow l2_skill, Aesthetic l1_rule
@@ -561,23 +576,26 @@ describe('0-token behavior compiler (Policy 4-piece + workflow executable skills
     // Adjacent duplicate `npm run typecheck` washed from 3 steps -> 2 steps
     expect(skillCandidate.title).toContain('2 步');
 
-    // Promote Thrift rule + Auto DeliveryContract -> rules.json passes parsePolicyJson
+    // Promote Thrift rule -> rules.json passes parsePolicyJson; Auto DeliveryContract is rejected without writing dangling deliveryContracts
     expect(
       workbench.applyDecision({ candidateId: thriftCandidate.id, action: 'promote' }).ok,
     ).toBe(true);
-    expect(
-      workbench.applyDecision({ candidateId: autoContractCandidate.id, action: 'promote' }).ok,
-    ).toBe(true);
+    const contractPromoteRes = workbench.applyDecision({
+      candidateId: autoContractCandidate.id,
+      action: 'promote',
+    });
+    expect(contractPromoteRes.ok).toBe(false);
+    expect(contractPromoteRes.message).toContain('已停用悬空交付契约写入');
 
     const policyFile = vigilProjectPolicyPath(repoDir, { homeDir: home });
     const rawPolicy = await readFile(policyFile, 'utf8');
     const parsedPolicy = parsePolicyJson(rawPolicy);
     expect(parsedPolicy.codeRules).toHaveLength(1);
-    expect(parsedPolicy.deliveryContracts).toHaveLength(1);
+    expect(parsedPolicy.deliveryContracts).toHaveLength(0);
 
     const merged = loadMergedPolicySync(repoDir, undefined, { homeDir: home });
     expect(merged.codeRules).toHaveLength(1);
-    expect(merged.deliveryContracts).toHaveLength(1);
+    expect(merged.deliveryContracts).toHaveLength(0);
 
     // Promote l2_skill -> creates SKILL.md + executable scripts/run.sh + host symlinks
     const skillRes = workbench.applyDecision({
@@ -590,21 +608,41 @@ describe('0-token behavior compiler (Policy 4-piece + workflow executable skills
     expect(listedSkills).toHaveLength(1);
     const skill = listedSkills[0]!;
     expect(skill.assetId).toBe(skillCandidate.id);
+    expect(skill.scope).toBe('project');
+    expect(skill.frontmatter).toContain('scope: project');
     expect(existsSync(skill.skillMdPath)).toBe(true);
     expect(existsSync(skill.scriptPath)).toBe(true);
     expect(statSync(skill.scriptPath).mode & 0o111).toBeGreaterThan(0);
 
-    // Symlinks created in existing host dirs only (not .workbuddy since it wasn't created)
+    // Project-scoped skill: links into <repoDir>/.agents/skills/ and detected installed project hosts (.claude, .pi)
+    // and excludes via .git/info/exclude without polluting global host skill roots
     expect(
-      lstatSync(path.join(home, '.agents', 'skills', skill.skillName)).isSymbolicLink(),
+      lstatSync(path.join(repoDir, '.agents', 'skills', skill.skillName)).isSymbolicLink(),
     ).toBe(true);
     expect(
-      lstatSync(path.join(home, '.claude', 'skills', skill.skillName)).isSymbolicLink(),
+      lstatSync(path.join(repoDir, '.claude', 'skills', skill.skillName)).isSymbolicLink(),
     ).toBe(true);
     expect(
-      lstatSync(path.join(home, '.pi', 'agent', 'skills', skill.skillName)).isSymbolicLink(),
+      lstatSync(path.join(repoDir, '.pi', 'skills', skill.skillName)).isSymbolicLink(),
     ).toBe(true);
+    expect(existsSync(path.join(home, '.agents', 'skills', skill.skillName))).toBe(false);
+    expect(existsSync(path.join(home, '.claude', 'skills', skill.skillName))).toBe(false);
+    expect(existsSync(path.join(home, '.pi', 'agent', 'skills', skill.skillName))).toBe(false);
     expect(existsSync(path.join(home, '.workbuddy'))).toBe(false);
+    expect(existsSync(path.join(repoDir, '.workbuddy'))).toBe(false);
+
+    const gitExcludeContent = await readFile(path.join(repoDir, '.git', 'info', 'exclude'), 'utf8');
+    expect(gitExcludeContent).toContain('# vigil-managed-skills:start');
+    expect(gitExcludeContent).toContain('.agents/skills/vigil-*');
+    expect(gitExcludeContent).toContain('.claude/skills/vigil-*');
+    expect(gitExcludeContent).toContain('.pi/skills/vigil-*');
+    expect(gitExcludeContent).toContain('# vigil-managed-skills:end');
+
+    const gitStatus = execFileSync('git', ['status', '--porcelain'], {
+      cwd: repoDir,
+      encoding: 'utf8',
+    });
+    expect(gitStatus).toBe('');
 
     // Execute scripts/run.sh --dry-run (exit code 0, prints steps without running them)
     const dryRunOut = execFileSync('bash', [skill.scriptPath, '--dry-run'], {
@@ -613,9 +651,10 @@ describe('0-token behavior compiler (Policy 4-piece + workflow executable skills
     expect(dryRunOut).toContain('[dry-run] step 1: npm run typecheck');
     expect(dryRunOut).toContain('[dry-run] step 2: npx vitest run');
 
-    // Re-listing candidates skips already-installed skill & already-covered deliveryContract
+    // Re-listing candidates skips already-installed skill & promoted codeRule; rejected autoContract stays unpromoted before l1_rule
     const remaining = workbench.listCandidates();
     expect(remaining.map((c) => c.id)).toEqual([
+      autoContractCandidate.id,
       candidates.find((c) => c.title.includes('非黑即白'))!.id,
     ]);
   });
