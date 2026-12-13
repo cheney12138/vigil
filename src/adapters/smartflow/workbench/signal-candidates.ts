@@ -130,9 +130,12 @@ export interface SignalCandidateContext extends Pick<WorkbenchPathContext, 'home
   readonly mergedCandidateFingerprints: Map<string, readonly string[]>;
 }
 
-function loadSessionMutatedPaths(db: DatabaseSync): Map<string, string[]> {
+function loadSessionMutatedPaths(
+  db: DatabaseSync,
+  targetSessionIds: ReadonlySet<string>,
+): Map<string, string[]> {
   const bySession = new Map<string, string[]>();
-  if (!tableExists(db, 'tool_invocations')) {
+  if (targetSessionIds.size === 0 || !tableExists(db, 'tool_invocations')) {
     return bySession;
   }
   try {
@@ -140,54 +143,86 @@ function loadSessionMutatedPaths(db: DatabaseSync): Map<string, string[]> {
     if (!cols.has('session_id') || !cols.has('action_kind')) {
       return bySession;
     }
-    const pathCandidates = ['primary_target', 'target_path', 'file_path', 'args_json', 'raw_command']
-      .filter((c) => cols.has(c));
-    if (pathCandidates.length === 0) {
+    const nullChecks: string[] = [];
+    if (cols.has('primary_target')) nullChecks.push("NULLIF(primary_target, '') IS NULL");
+    if (cols.has('target_path')) nullChecks.push("NULLIF(target_path, '') IS NULL");
+    if (cols.has('file_path')) nullChecks.push("NULLIF(file_path, '') IS NULL");
+    const argsProjection =
+      nullChecks.length > 0
+        ? `CASE WHEN ${nullChecks.join(' AND ')} THEN SUBSTR(args_json, 1, 512) ELSE NULL END AS args_json`
+        : 'SUBSTR(args_json, 1, 512) AS args_json';
+
+    const selectCols = [
+      ...(cols.has('primary_target') ? ['primary_target'] : []),
+      ...(cols.has('target_path') ? ['target_path'] : []),
+      ...(cols.has('file_path') ? ['file_path'] : []),
+      ...(cols.has('args_json') ? [argsProjection] : []),
+      ...(cols.has('raw_command') ? ['SUBSTR(raw_command, 1, 512) AS raw_command'] : []),
+    ];
+    if (selectCols.length === 0) {
       return bySession;
     }
-    const rows = db
-      .prepare(
-        `SELECT session_id, ${pathCandidates.join(', ')}
-         FROM tool_invocations
-         WHERE action_kind = 'file_mutate'
-         LIMIT 20000`,
-      )
-      .all() as readonly Record<string, unknown>[];
 
-    for (const row of rows) {
-      const sid = asNonEmptyString(row.session_id);
-      if (sid === undefined) continue;
-      let filePath =
-        asNonEmptyString(row.primary_target) ??
-        asNonEmptyString(row.target_path) ??
-        asNonEmptyString(row.file_path);
+    const sessionIdList = [...targetSessionIds];
+    const CHUNK_SIZE = 400;
+    let remaining = 5000;
+    const orderClause = cols.has('timestamp') ? 'ORDER BY timestamp DESC ' : '';
 
-      if (filePath === undefined && typeof row.args_json === 'string') {
-        try {
-          const parsed = JSON.parse(row.args_json) as Record<string, unknown>;
-          filePath =
-            asNonEmptyString(parsed.file_path) ??
-            asNonEmptyString(parsed.target_path) ??
-            asNonEmptyString(parsed.path) ??
-            asNonEmptyString(parsed.file);
-        } catch {
-          // Ignore malformed args_json
+    for (let i = 0; i < sessionIdList.length && remaining > 0; i += CHUNK_SIZE) {
+      const chunk = sessionIdList.slice(i, i + CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = db
+        .prepare(
+          `SELECT session_id, ${selectCols.join(', ')}
+           FROM tool_invocations
+           WHERE action_kind = 'file_mutate'
+             AND session_id IN (${placeholders})
+           ${orderClause}LIMIT ?`,
+        )
+        .all(...chunk, remaining) as readonly Record<string, unknown>[];
+      remaining -= rows.length;
+
+      for (const row of rows) {
+        const sid = asNonEmptyString(row.session_id);
+        if (sid === undefined) continue;
+        let filePath =
+          asNonEmptyString(row.primary_target) ??
+          asNonEmptyString(row.target_path) ??
+          asNonEmptyString(row.file_path);
+
+        if (filePath === undefined && typeof row.args_json === 'string') {
+          try {
+            const parsed = JSON.parse(row.args_json) as Record<string, unknown>;
+            filePath =
+              asNonEmptyString(parsed.file_path) ??
+              asNonEmptyString(parsed.target_path) ??
+              asNonEmptyString(parsed.path) ??
+              asNonEmptyString(parsed.file);
+          } catch {
+            // Fallback for args_json truncated at 512 chars
+            const m = /"(?:file_path|target_path|path|file)"\s*:\s*"([^"\\]+)"/u.exec(
+              row.args_json,
+            );
+            if (m?.[1] !== undefined) {
+              filePath = asNonEmptyString(m[1]);
+            }
+          }
         }
-      }
-      if (filePath === undefined) {
-        const rawCmd = asNonEmptyString(row.raw_command);
-        if (rawCmd !== undefined && !/[\r\n]/u.test(rawCmd)) {
-          filePath = rawCmd;
+        if (filePath === undefined) {
+          const rawCmd = asNonEmptyString(row.raw_command);
+          if (rawCmd !== undefined && !/[\r\n]/u.test(rawCmd)) {
+            filePath = rawCmd;
+          }
         }
-      }
-      if (filePath === undefined) continue;
+        if (filePath === undefined) continue;
 
-      let list = bySession.get(sid);
-      if (list === undefined) {
-        list = [];
-        bySession.set(sid, list);
+        let list = bySession.get(sid);
+        if (list === undefined) {
+          list = [];
+          bySession.set(sid, list);
+        }
+        list.push(filePath);
       }
-      list.push(filePath);
     }
   } catch {
     // Fail-open
@@ -1371,7 +1406,8 @@ export function buildSignalCandidates(
       `SELECT signal_id, signal_type, project_key, fingerprint, session_id, detected_at, confidence, payload_json, llm_verdict_json
        FROM signals
        WHERE status = 'raw' AND signal_type IN ('trap', 'workflow', 'correction')
-       ORDER BY detected_at DESC`,
+       ORDER BY detected_at DESC
+       LIMIT 2000`,
     )
     .all() as ReadonlyArray<RawSignalRow & { readonly llm_verdict_json?: unknown }>;
 
@@ -1458,11 +1494,24 @@ export function buildSignalCandidates(
   }
 
   const qualifiedWorkflowInputs: Array<WorkflowMergeCandidateInput<QualifiedWorkflowGroupMeta>> = [];
-  const hasWorkflowGroups =
-    workflowSkillEnabled &&
-    [...groups.values()].some((g) => g.signalType === 'workflow');
+  const workflowSessionIds = new Set<string>();
+  if (workflowSkillEnabled) {
+    for (const g of groups.values()) {
+      if (g.signalType !== 'workflow') continue;
+      if (IGNORED_SIGNAL_PROJECTS.has(g.resolved.projectName)) continue;
+      if (g.rows.some((r) => r.sessionId.startsWith('multica:'))) continue;
+      const fingerprint = `signal:workflow:${g.resolved.projectName}:${g.rawFingerprint}`;
+      if (handledFingerprints.has(fingerprint) || handledFingerprints.has(g.rawFingerprint)) {
+        continue;
+      }
+      for (const r of g.rows) {
+        workflowSessionIds.add(r.sessionId);
+      }
+    }
+  }
+  const hasWorkflowGroups = workflowSessionIds.size > 0;
   const sessionMutatedPaths = hasWorkflowGroups
-    ? loadSessionMutatedPaths(db)
+    ? loadSessionMutatedPaths(db, workflowSessionIds)
     : new Map<string, string[]>();
   const projectTrapsMap = hasWorkflowGroups
     ? loadHistoricalProjectTraps(db, projectMap)
@@ -1690,41 +1739,55 @@ export function buildAutoDeliveryContractCandidates(
   handledFingerprints: ReadonlySet<string>,
   verdictCandidates: readonly AssetCandidate[],
   fileCache: Map<string, string | null>,
+  nowMs: number = Date.now(),
 ): AssetCandidate[] {
   if (!tableExists(db, 'tool_invocations') || !tableExists(db, 'sessions')) {
     return [];
   }
 
+  const ninetyDaysAgoMs = nowMs - 90 * 86_400_000;
+  const ninetyDaysAgoSec = Math.floor(ninetyDaysAgoMs / 1000);
   const rows = db
     .prepare(
       `SELECT
          s.project_key AS project_key,
-         COALESCE(NULLIF(TRIM(ti.cmd_skeleton), ''), TRIM(ti.raw_command)) AS cmd_key,
-         MIN(COALESCE(NULLIF(TRIM(ti.raw_command), ''), TRIM(ti.cmd_skeleton))) AS sample_raw_cmd,
+         COALESCE(NULLIF(TRIM(ri.cmd_skeleton), ''), TRIM(ri.raw_command)) AS cmd_key,
+         MIN(COALESCE(NULLIF(TRIM(ri.raw_command), ''), TRIM(ri.cmd_skeleton))) AS sample_raw_cmd,
          COUNT(*) AS total_count,
-         SUM(CASE WHEN COALESCE(ti.is_error, 0) = 0 AND (ti.exit_code IS NULL OR ti.exit_code = 0) THEN 1 ELSE 0 END) AS pass_count,
+         SUM(CASE WHEN COALESCE(ri.is_error, 0) = 0 AND (ri.exit_code IS NULL OR ri.exit_code = 0) THEN 1 ELSE 0 END) AS pass_count,
          GROUP_CONCAT(DISTINCT s.session_id) AS session_ids_csv,
-         MAX(ti.timestamp) AS latest_at
-       FROM tool_invocations ti
-       JOIN sessions s ON s.session_id = ti.session_id
+         MAX(ri.timestamp) AS latest_at
+       FROM (
+         SELECT ti.session_id,
+                SUBSTR(ti.cmd_skeleton, 1, 256) AS cmd_skeleton,
+                SUBSTR(ti.raw_command, 1, 512) AS raw_command,
+                ti.is_error,
+                ti.exit_code,
+                ti.timestamp
+         FROM tool_invocations ti
+         WHERE (ti.timestamp >= ? OR (ti.timestamp < 100000000000 AND ti.timestamp >= ?))
+           AND (ti.raw_command IS NOT NULL OR ti.cmd_skeleton IS NOT NULL)
+           AND (
+             LOWER(COALESCE(ti.cmd_skeleton, '') || ' ' || COALESCE(ti.raw_command, '')) LIKE '%typecheck%'
+             OR LOWER(COALESCE(ti.cmd_skeleton, '') || ' ' || COALESCE(ti.raw_command, '')) LIKE '%tsc%'
+             OR LOWER(COALESCE(ti.cmd_skeleton, '') || ' ' || COALESCE(ti.raw_command, '')) LIKE '%vitest%'
+             OR LOWER(COALESCE(ti.cmd_skeleton, '') || ' ' || COALESCE(ti.raw_command, '')) LIKE '%test%'
+             OR LOWER(COALESCE(ti.cmd_skeleton, '') || ' ' || COALESCE(ti.raw_command, '')) LIKE '%check:purity%'
+             OR LOWER(COALESCE(ti.cmd_skeleton, '') || ' ' || COALESCE(ti.raw_command, '')) LIKE '%check-architecture%'
+             OR LOWER(COALESCE(ti.cmd_skeleton, '') || ' ' || COALESCE(ti.raw_command, '')) LIKE '%xcodebuild%'
+             OR LOWER(COALESCE(ti.cmd_skeleton, '') || ' ' || COALESCE(ti.raw_command, '')) LIKE '%mcak%'
+             OR LOWER(COALESCE(ti.cmd_skeleton, '') || ' ' || COALESCE(ti.raw_command, '')) LIKE '%mvn%'
+           )
+         ORDER BY ti.timestamp DESC
+         LIMIT 15000
+       ) ri
+       JOIN sessions s ON s.session_id = ri.session_id
        WHERE s.agent != 'multica'
          AND s.session_id NOT LIKE 'multica:%'
          AND s.project_key IS NOT NULL
-         AND (ti.raw_command IS NOT NULL OR ti.cmd_skeleton IS NOT NULL)
-         AND (
-           LOWER(COALESCE(ti.cmd_skeleton, '') || ' ' || COALESCE(ti.raw_command, '')) LIKE '%typecheck%'
-           OR LOWER(COALESCE(ti.cmd_skeleton, '') || ' ' || COALESCE(ti.raw_command, '')) LIKE '%tsc%'
-           OR LOWER(COALESCE(ti.cmd_skeleton, '') || ' ' || COALESCE(ti.raw_command, '')) LIKE '%vitest%'
-           OR LOWER(COALESCE(ti.cmd_skeleton, '') || ' ' || COALESCE(ti.raw_command, '')) LIKE '%test%'
-           OR LOWER(COALESCE(ti.cmd_skeleton, '') || ' ' || COALESCE(ti.raw_command, '')) LIKE '%check:purity%'
-           OR LOWER(COALESCE(ti.cmd_skeleton, '') || ' ' || COALESCE(ti.raw_command, '')) LIKE '%check-architecture%'
-           OR LOWER(COALESCE(ti.cmd_skeleton, '') || ' ' || COALESCE(ti.raw_command, '')) LIKE '%xcodebuild%'
-           OR LOWER(COALESCE(ti.cmd_skeleton, '') || ' ' || COALESCE(ti.raw_command, '')) LIKE '%mcak%'
-           OR LOWER(COALESCE(ti.cmd_skeleton, '') || ' ' || COALESCE(ti.raw_command, '')) LIKE '%mvn%'
-         )
-       GROUP BY s.project_key, COALESCE(NULLIF(TRIM(ti.cmd_skeleton), ''), TRIM(ti.raw_command))`,
+       GROUP BY s.project_key, COALESCE(NULLIF(TRIM(ri.cmd_skeleton), ''), TRIM(ri.raw_command))`,
     )
-    .all() as readonly RawToolInvocationAggRow[];
+    .all(ninetyDaysAgoMs, ninetyDaysAgoSec) as readonly RawToolInvocationAggRow[];
 
   interface FamilyAgg {
     readonly spec: VerifyFamilySpec;

@@ -13,6 +13,8 @@ enum VigilSettingsTheme {
     static let sidebarBackground = Color(agentPulseHex: 0x0A0D12)
     static let contentBackground = Color(agentPulseHex: 0x10141C)
     static let groupBackground = Color(agentPulseHex: 0x161B25)
+    /// 浮层弹窗（Popover）抬升底色，与卡片 `#161B25` 拉开明确层次避免融底。
+    static let popoverBackground = Color(agentPulseHex: 0x1E2534)
     static let schematicBackground = Color(agentPulseHex: 0x0D1119)
     /// 无边框内嵌色块底板，用于替代多层 `1px` 嵌套描边。
     static let insetSurface = Color.white.opacity(0.032)
@@ -37,12 +39,80 @@ enum VigilSettingsTheme {
     /// 卡片核心副标题/痛点句（克制高于普通描述，严禁 >0.75 反超标题/分组头）。
     static let bodyEmphasis = Color.white.opacity(0.72)
     static let rowDescription = Color.white.opacity(0.60)
-    static let metaText = Color.white.opacity(0.48)
+    static let metaText = Color.white.opacity(0.54)
     /// 规则列表行内正则的退后亮度（保留可核对性，但不与人话标题/标签抢焦点）。
-    static let regexText = Color.white.opacity(0.38)
+    static let regexText = Color.white.opacity(0.48)
 
+    static let sidebarWidth: CGFloat = 228
     static let contentMaxWidth: CGFloat = 780
     static let proseMaxWidth: CGFloat = 540
+}
+
+/// 全设置窗口统一动效 Token（取代 14 套散落 spring / easeOut 参数）。
+enum VigilSettingsMotion {
+    static let hover: Animation = .easeOut(duration: 0.14)
+    static let press: Animation = .spring(response: 0.18, dampingFraction: 0.84)
+    static let toggle: Animation = .spring(response: 0.22, dampingFraction: 0.82)
+    static let stateChange: Animation = .spring(response: 0.24, dampingFraction: 0.86)
+}
+
+/// 全设置窗口统一数值与时间格式器（归一 4 套并行 Token / 时间格式）。
+enum VigilSettingsFormat {
+    static func tokens(_ value: Int, approximate: Bool = false) -> String {
+        let count = max(0, value)
+        let prefix = approximate ? "~" : ""
+        if count >= 1_000_000 {
+            return String(format: "%@%.2fM tok", prefix, Double(count) / 1_000_000.0)
+        }
+        if count >= 1_000 {
+            return String(format: "%@%.1fk tok", prefix, Double(count) / 1_000.0)
+        }
+        return "\(prefix)\(count) tok"
+    }
+
+    static func shortDateTime(_ epochMs: Int64) -> String {
+        guard epochMs > 0 else { return "--" }
+        return shortDateTime(Date(timeIntervalSince1970: TimeInterval(epochMs) / 1000.0))
+    }
+
+    static func shortDateTime(_ date: Date) -> String {
+        let components = Calendar.current.dateComponents([.month, .day, .hour, .minute], from: date)
+        guard let month = components.month,
+              let day = components.day,
+              let hour = components.hour,
+              let minute = components.minute else {
+            return "--"
+        }
+        return String(format: "%02d-%02d %02d:%02d", month, day, hour, minute)
+    }
+}
+
+private struct VigilInputSurfaceModifier: ViewModifier {
+    let isFocused: Bool
+    let cornerRadius: CGFloat
+
+    func body(content: Content) -> some View {
+        content
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(Color.black.opacity(0.28))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                            .stroke(Color.white.opacity(isFocused ? 0.26 : 0.10), lineWidth: 1)
+                    )
+            )
+    }
+}
+
+extension View {
+    func vigilInputSurface(
+        isFocused: Bool = false,
+        cornerRadius: CGFloat = VigilSettingsRadius.control
+    ) -> some View {
+        modifier(VigilInputSurfaceModifier(isFocused: isFocused, cornerRadius: cornerRadius))
+    }
 }
 
 /// 统一整数 pt 字阶（四维拉开：字号 × 字重 × 亮度 × 留白；零 0.5pt 碎片，可读文案硬底线 11pt）。
@@ -76,7 +146,80 @@ enum VigilSettingsRadius {
     static let inset: CGFloat = 6
 }
 
-// MARK: - 布局容器原语
+// MARK: - 页面头部模板与布局容器原语
+
+struct SettingsPageHeader<Banner: View>: View {
+    let title: String
+    let subtitle: String?
+    private let hasBanner: Bool
+    @ViewBuilder let banner: () -> Banner
+
+    init(
+        title: String,
+        subtitle: String? = nil,
+        @ViewBuilder banner: @escaping () -> Banner
+    ) {
+        self.title = title
+        self.subtitle = subtitle
+        self.hasBanner = true
+        self.banner = banner
+    }
+
+    fileprivate init(
+        title: String,
+        subtitle: String?,
+        hasBanner: Bool,
+        @ViewBuilder banner: @escaping () -> Banner
+    ) {
+        self.title = title
+        self.subtitle = subtitle
+        self.hasBanner = hasBanner
+        self.banner = banner
+    }
+
+    private var trimmedSubtitle: String? {
+        guard let subtitle else { return nil }
+        let trimmed = subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let trimmedSubtitle {
+                Text(title)
+                    .font(VigilSettingsTypography.pageTitle)
+                    .foregroundStyle(VigilSettingsTheme.pageTitle)
+
+                Text(trimmedSubtitle)
+                    .font(VigilSettingsTypography.pageSubtitle)
+                    .foregroundStyle(VigilSettingsTheme.pageSubtitle)
+                    .lineSpacing(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: VigilSettingsTheme.proseMaxWidth, alignment: .leading)
+                    .padding(.top, 6)
+                    .padding(.bottom, hasBanner ? 18 : 8)
+            } else {
+                Text(title)
+                    .font(VigilSettingsTypography.pageTitle)
+                    .foregroundStyle(VigilSettingsTheme.pageTitle)
+                    .padding(.bottom, hasBanner ? 14 : 6)
+            }
+
+            if hasBanner {
+                banner()
+                    .padding(.bottom, 4)
+            }
+        }
+    }
+}
+
+extension SettingsPageHeader where Banner == EmptyView {
+    init(title: String, subtitle: String? = nil) {
+        self.init(title: title, subtitle: subtitle, hasBanner: false) {
+            EmptyView()
+        }
+    }
+}
 
 struct VigilSettingsSection<Content: View>: View {
     let title: String
@@ -93,7 +236,6 @@ struct VigilSettingsSection<Content: View>: View {
         VStack(alignment: .leading, spacing: 0) {
             Text(title)
                 .font(VigilSettingsTypography.sectionTitle)
-                .tracking(0.2)
                 .foregroundStyle(VigilSettingsTheme.sectionTitle)
                 .padding(.top, isFirst ? 16 : 28)
                 .padding(.bottom, 8)
@@ -113,6 +255,156 @@ struct VigilSettingsSection<Content: View>: View {
                     .stroke(VigilSettingsTheme.groupBorder, lineWidth: 1)
             )
         }
+    }
+}
+
+/// 统一渐进式默认折叠收纳区块（零外层高度弹簧、仅局部箭头旋转与悬停动效）。
+struct VigilCollapsibleSection<Content: View>: View {
+    let title: String
+    let summary: String?
+    let badge: String?
+    let badgeTint: Color
+    let isFirst: Bool
+    let topPadding: CGFloat?
+    private let externalExpanded: Binding<Bool>?
+    @ViewBuilder let content: () -> Content
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var internalExpanded: Bool
+    @State private var isHovered: Bool = false
+
+    init(
+        _ title: String,
+        summary: String? = nil,
+        badge: String? = nil,
+        badgeTint: Color = Color.white.opacity(0.76),
+        isFirst: Bool = false,
+        topPadding: CGFloat? = nil,
+        defaultExpanded: Bool = false,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.title = title
+        self.summary = summary
+        self.badge = badge
+        self.badgeTint = badgeTint
+        self.isFirst = isFirst
+        self.topPadding = topPadding
+        self.externalExpanded = nil
+        self._internalExpanded = State(initialValue: defaultExpanded)
+        self.content = content
+    }
+
+    init(
+        _ title: String,
+        summary: String? = nil,
+        badge: String? = nil,
+        badgeTint: Color = Color.white.opacity(0.76),
+        isFirst: Bool = false,
+        topPadding: CGFloat? = nil,
+        isExpanded: Binding<Bool>,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.title = title
+        self.summary = summary
+        self.badge = badge
+        self.badgeTint = badgeTint
+        self.isFirst = isFirst
+        self.topPadding = topPadding
+        self.externalExpanded = isExpanded
+        self._internalExpanded = State(initialValue: isExpanded.wrappedValue)
+        self.content = content
+    }
+
+    private var effectiveExpanded: Bool {
+        externalExpanded?.wrappedValue ?? internalExpanded
+    }
+
+    private var trimmedSummary: String? {
+        guard let summary else { return nil }
+        let trimmed = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private var trimmedBadge: String? {
+        guard let badge else { return nil }
+        let trimmed = badge.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private func toggleExpanded() {
+        if let externalExpanded {
+            externalExpanded.wrappedValue.toggle()
+        } else {
+            internalExpanded.toggle()
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(spacing: 0) {
+                Button(action: toggleExpanded) {
+                    HStack(alignment: .center, spacing: 8) {
+                        Image(systemName: "chevron.right")
+                            .font(VigilSettingsTypography.captionStrong)
+                            .foregroundStyle(Color.white.opacity(isHovered || effectiveExpanded ? 0.78 : 0.46))
+                            .frame(width: 12, height: 12)
+                            .rotationEffect(.degrees(effectiveExpanded ? 90 : 0))
+                            .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: effectiveExpanded)
+
+                        Text(title)
+                            .font(VigilSettingsTypography.rowTitle)
+                            .foregroundStyle(effectiveExpanded ? VigilSettingsTheme.rowTitle : VigilSettingsTheme.rowTitleMuted)
+                            .lineLimit(1)
+
+                        Spacer(minLength: 8)
+
+                        if let trimmedSummary {
+                            Text(trimmedSummary)
+                                .font(VigilSettingsTypography.caption)
+                                .foregroundStyle(VigilSettingsTheme.metaText)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+
+                        if let trimmedBadge {
+                            VigilSoftTag(title: trimmedBadge, tint: badgeTint)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
+                    .background(Color.white.opacity(isHovered ? 0.035 : 0.0))
+                    .contentShape(Rectangle())
+                    .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isHovered)
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .focusEffectDisabled()
+                .onHover { isHovered = $0 }
+                .accessibilityElement(children: .combine)
+                .accessibilityValue(effectiveExpanded ? "已展开" : "已收起")
+                .accessibilityAddTraits(.isButton)
+
+                if effectiveExpanded {
+                    VigilSettingsDivider()
+                    VStack(spacing: 0) {
+                        content()
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.card, style: .continuous)
+                    .fill(VigilSettingsTheme.groupBackground)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: VigilSettingsRadius.card, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.card, style: .continuous)
+                    .stroke(VigilSettingsTheme.groupBorder, lineWidth: 1)
+            )
+        }
+        .padding(.top, topPadding ?? (isFirst ? 14 : 18))
     }
 }
 
@@ -140,7 +432,8 @@ struct VigilSettingsDivider: View {
 
 struct VigilSettingsRow<Control: View, Footer: View>: View {
     let title: String
-    let description: String
+    let description: String?
+    let tooltip: String?
     @ViewBuilder let control: () -> Control
     @ViewBuilder let footer: () -> Footer
 
@@ -148,32 +441,73 @@ struct VigilSettingsRow<Control: View, Footer: View>: View {
 
     init(
         title: String,
-        description: String,
+        description: String? = nil,
+        tooltip: String? = nil,
         @ViewBuilder control: @escaping () -> Control,
         @ViewBuilder footer: @escaping () -> Footer = { EmptyView() }
     ) {
         self.title = title
         self.description = description
+        self.tooltip = tooltip
         self.control = control
         self.footer = footer
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .center, spacing: 18) {
-                VStack(alignment: .leading, spacing: 4) {
+    private var trimmedDescription: String? {
+        guard let description else { return nil }
+        let trimmed = description.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private var trimmedTooltip: String? {
+        guard let tooltip else { return nil }
+        let trimmed = tooltip.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    @ViewBuilder
+    private var labelColumn: some View {
+        let stack = VStack(alignment: .leading, spacing: 4) {
+            if trimmedTooltip != nil {
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
                     Text(title)
                         .font(isSubRow ? VigilSettingsTypography.control : VigilSettingsTypography.rowTitle)
                         .foregroundStyle(isSubRow ? VigilSettingsTheme.rowTitleMuted : VigilSettingsTheme.rowTitle)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text(description)
-                        .font(VigilSettingsTypography.body)
-                        .foregroundStyle(VigilSettingsTheme.rowDescription)
-                        .lineSpacing(3)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: VigilSettingsTheme.proseMaxWidth, alignment: .leading)
+                    Image(systemName: "info.circle")
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(Color.white.opacity(0.38))
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                Text(title)
+                    .font(isSubRow ? VigilSettingsTypography.control : VigilSettingsTypography.rowTitle)
+                    .foregroundStyle(isSubRow ? VigilSettingsTheme.rowTitleMuted : VigilSettingsTheme.rowTitle)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let trimmedDescription {
+                Text(trimmedDescription)
+                    .font(VigilSettingsTypography.body)
+                    .foregroundStyle(VigilSettingsTheme.rowDescription)
+                    .lineSpacing(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: VigilSettingsTheme.proseMaxWidth, alignment: .leading)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+
+        if let trimmedTooltip {
+            stack.help(trimmedTooltip)
+        } else {
+            stack
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 16) {
+                labelColumn
 
                 control()
                     .layoutPriority(1)
@@ -183,13 +517,14 @@ struct VigilSettingsRow<Control: View, Footer: View>: View {
         }
         .padding(.leading, isSubRow ? 28 : 16)
         .padding(.trailing, 16)
-        .padding(.vertical, 13)
+        .padding(.vertical, trimmedDescription == nil ? 10 : 12)
     }
 }
 
 struct VigilSettingsStackedRow<TrailingHeader: View, Control: View, Footer: View>: View {
     let title: String
-    let description: String
+    let description: String?
+    let tooltip: String?
     @ViewBuilder let trailingHeader: () -> TrailingHeader
     @ViewBuilder let control: () -> Control
     @ViewBuilder let footer: () -> Footer
@@ -198,34 +533,68 @@ struct VigilSettingsStackedRow<TrailingHeader: View, Control: View, Footer: View
 
     init(
         title: String,
-        description: String,
+        description: String? = nil,
+        tooltip: String? = nil,
         @ViewBuilder trailingHeader: @escaping () -> TrailingHeader = { EmptyView() },
         @ViewBuilder control: @escaping () -> Control,
         @ViewBuilder footer: @escaping () -> Footer = { EmptyView() }
     ) {
         self.title = title
         self.description = description
+        self.tooltip = tooltip
         self.trailingHeader = trailingHeader
         self.control = control
         self.footer = footer
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 12) {
+    private var trimmedDescription: String? {
+        guard let description else { return nil }
+        let trimmed = description.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private var trimmedTooltip: String? {
+        guard let tooltip else { return nil }
+        let trimmed = tooltip.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    @ViewBuilder
+    private var titleLabel: some View {
+        if let trimmedTooltip {
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
                 Text(title)
                     .font(isSubRow ? VigilSettingsTypography.control : VigilSettingsTypography.rowTitle)
                     .foregroundStyle(isSubRow ? VigilSettingsTheme.rowTitleMuted : VigilSettingsTheme.rowTitle)
+                Image(systemName: "info.circle")
+                    .font(VigilSettingsTypography.caption)
+                    .foregroundStyle(Color.white.opacity(0.38))
+            }
+            .contentShape(Rectangle())
+            .help(trimmedTooltip)
+        } else {
+            Text(title)
+                .font(isSubRow ? VigilSettingsTypography.control : VigilSettingsTypography.rowTitle)
+                .foregroundStyle(isSubRow ? VigilSettingsTheme.rowTitleMuted : VigilSettingsTheme.rowTitle)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: trimmedDescription == nil ? 10 : 12) {
+            HStack(alignment: .center, spacing: 12) {
+                titleLabel
                 Spacer(minLength: 0)
                 trailingHeader()
             }
 
-            Text(description)
-                .font(VigilSettingsTypography.body)
-                .foregroundStyle(VigilSettingsTheme.rowDescription)
-                .lineSpacing(3)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: VigilSettingsTheme.proseMaxWidth, alignment: .leading)
+            if let trimmedDescription {
+                Text(trimmedDescription)
+                    .font(VigilSettingsTypography.body)
+                    .foregroundStyle(VigilSettingsTheme.rowDescription)
+                    .lineSpacing(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: VigilSettingsTheme.proseMaxWidth, alignment: .leading)
+            }
 
             control()
 
@@ -233,7 +602,7 @@ struct VigilSettingsStackedRow<TrailingHeader: View, Control: View, Footer: View
         }
         .padding(.leading, isSubRow ? 28 : 16)
         .padding(.trailing, 16)
-        .padding(.vertical, 13)
+        .padding(.vertical, 12)
     }
 }
 
@@ -338,16 +707,16 @@ private struct VigilToggleButtonStyle: ButtonStyle {
         .animation(
             reduceMotion
                 ? .easeOut(duration: 0.12)
-                : .spring(response: 0.24, dampingFraction: 0.74),
+                : VigilSettingsMotion.toggle,
             value: isOn
         )
         .animation(
             reduceMotion
                 ? .easeOut(duration: 0.10)
-                : .spring(response: 0.20, dampingFraction: 0.78),
+                : VigilSettingsMotion.press,
             value: configuration.isPressed
         )
-        .animation(.easeOut(duration: 0.14), value: isHovered)
+        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isHovered)
     }
 }
 
@@ -386,11 +755,11 @@ struct VigilSegmentedPicker<Option: Hashable>: View {
 
                         if let badge, !badge.isEmpty {
                             Text(badge)
-                                .font(.system(size: 10, weight: .semibold))
+                                .font(VigilSettingsTypography.captionStrong)
                                 .monospacedDigit()
                                 .foregroundStyle(isSelected ? PulsePalette.primaryText : badgeTint)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
                                 .background(
                                     Capsule(style: .continuous)
                                         .fill(badgeTint.opacity(isSelected ? 0.30 : 0.16))
@@ -402,22 +771,19 @@ struct VigilSegmentedPicker<Option: Hashable>: View {
                                 .fixedSize()
                         }
                     }
-                    .padding(.horizontal, 11)
+                    .padding(.horizontal, 12)
                     .padding(.vertical, 6)
                     .frame(maxWidth: expands ? .infinity : nil)
                     .background {
-                        if isSelected {
-                            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                                .fill(Color.white.opacity(0.14))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                                        .stroke(Color.white.opacity(0.20), lineWidth: 1)
-                                )
-                        } else if isHovered {
-                            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                                .fill(Color.white.opacity(0.05))
-                        }
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                            .fill(Color.white.opacity(isSelected ? 0.14 : (isHovered ? 0.05 : 0.0)))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                    .stroke(Color.white.opacity(isSelected ? 0.20 : 0.0), lineWidth: 1)
+                            )
                     }
+                    .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isHovered)
+                    .animation(reduceMotion ? nil : VigilSettingsMotion.stateChange, value: isSelected)
                 }
                 .buttonStyle(VigilSegmentPressStyle(reduceMotion: reduceMotion))
                 .focusable(false)
@@ -428,7 +794,7 @@ struct VigilSegmentedPicker<Option: Hashable>: View {
                 .accessibilityValue(isSelected ? "已选中" : "")
             }
         }
-        .padding(3)
+        .padding(2)
         .background(
             RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
                 .fill(Color.black.opacity(0.30))
@@ -447,7 +813,24 @@ private struct VigilSegmentPressStyle: ButtonStyle {
         configuration.label
             .scaleEffect(configuration.isPressed && !reduceMotion ? 0.97 : 1.0)
             .animation(
-                reduceMotion ? .none : .spring(response: 0.18, dampingFraction: 0.82),
+                reduceMotion ? nil : .spring(response: 0.18, dampingFraction: 0.82),
+                value: configuration.isPressed
+            )
+    }
+}
+
+struct VigilSubtlePressButtonStyle: ButtonStyle {
+    let reduceMotion: Bool
+
+    init(reduceMotion: Bool = false) {
+        self.reduceMotion = reduceMotion
+    }
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.98 : 1.0)
+            .animation(
+                reduceMotion ? nil : VigilSettingsMotion.press,
                 value: configuration.isPressed
             )
     }
@@ -476,10 +859,10 @@ struct VigilActionButton: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: compact ? 5 : 6) {
+            HStack(spacing: compact ? 4 : 6) {
                 if let icon {
                     Image(systemName: icon)
-                        .font(compact ? VigilSettingsTypography.captionStrong : VigilSettingsTypography.captionStrong)
+                        .font(VigilSettingsTypography.captionStrong)
                         .rotationEffect(.degrees(iconRotationDegrees))
                 }
                 Text(title)
@@ -487,8 +870,8 @@ struct VigilActionButton: View {
                     .lineLimit(1)
             }
             .foregroundStyle(foregroundColor)
-            .padding(.horizontal, compact ? 9 : 12)
-            .padding(.vertical, compact ? 5 : 7)
+            .padding(.horizontal, compact ? 8 : 12)
+            .padding(.vertical, compact ? 4 : 8)
             .background(
                 RoundedRectangle(cornerRadius: compact ? VigilSettingsRadius.inset : VigilSettingsRadius.control, style: .continuous)
                     .fill(backgroundColor)
@@ -505,13 +888,13 @@ struct VigilActionButton: View {
         .onHover { hovering in
             isHovered = hovering
         }
-        .animation(.easeOut(duration: 0.14), value: isHovered)
+        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isHovered)
     }
 
     private var foregroundColor: Color {
         switch tone {
         case .primary:
-            return Color(agentPulseHex: 0x071018)
+            return Color(agentPulseHex: 0x0B0D12)
         case .neutral:
             return Color.white.opacity(isHovered ? 0.96 : 0.88)
         case .accent:
@@ -526,7 +909,7 @@ struct VigilActionButton: View {
     private var backgroundColor: Color {
         switch tone {
         case .primary:
-            return PulsePalette.sky.opacity(isHovered ? 1.0 : 0.92)
+            return Color.white.opacity(isHovered ? 1.0 : 0.92)
         case .neutral:
             return Color.white.opacity(isHovered ? 0.12 : 0.07)
         case .accent:
@@ -541,7 +924,7 @@ struct VigilActionButton: View {
     private var borderColor: Color {
         switch tone {
         case .primary:
-            return Color.white.opacity(isHovered ? 0.30 : 0.16)
+            return Color.white.opacity(isHovered ? 0.28 : 0.16)
         case .neutral:
             return Color.white.opacity(isHovered ? 0.20 : 0.12)
         case .accent:
@@ -679,18 +1062,18 @@ struct VigilStatusBadge: View {
     let tint: Color
 
     var body: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 6) {
             Circle()
                 .fill(tint)
-                .frame(width: 5.5, height: 5.5)
+                .frame(width: 6, height: 6)
             Text(title)
                 .font(VigilSettingsTypography.captionMedium)
                 .foregroundStyle(tint)
                 .lineLimit(1)
         }
         .padding(.horizontal, 8)
-        .padding(.vertical, 3)
-        .frame(minHeight: 21)
+        .padding(.vertical, 2)
+        .frame(minHeight: 20)
         .background(
             Capsule(style: .continuous)
                 .fill(tint.opacity(0.14))
@@ -717,8 +1100,8 @@ struct VigilSoftTag: View {
                 .lineLimit(1)
         }
         .foregroundStyle(tint)
-        .padding(.horizontal, 7)
-        .padding(.vertical, 3)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 2)
         .frame(minHeight: 20)
         .background(
             Capsule(style: .continuous)
@@ -779,7 +1162,7 @@ struct VigilFilterPill: View {
         .focusable(false)
         .focusEffectDisabled()
         .onHover { isHovered = $0 }
-        .animation(.easeOut(duration: 0.12), value: isHovered)
+        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isHovered)
     }
 }
 
@@ -790,6 +1173,7 @@ struct VigilGhostLinkButton: View {
     var tint: Color? = nil
     let action: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
 
     var body: some View {
@@ -807,7 +1191,7 @@ struct VigilGhostLinkButton: View {
                 tint?.opacity(isHovered ? 1.0 : 0.82)
                     ?? Color.white.opacity(isHovered ? 0.94 : 0.56)
             )
-            .padding(.horizontal, 7)
+            .padding(.horizontal, 8)
             .padding(.vertical, 4)
             .background(
                 RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
@@ -819,7 +1203,7 @@ struct VigilGhostLinkButton: View {
         .focusable(false)
         .focusEffectDisabled()
         .onHover { isHovered = $0 }
-        .animation(.easeOut(duration: 0.12), value: isHovered)
+        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isHovered)
     }
 }
 
@@ -829,6 +1213,7 @@ struct VigilDisclosureLink: View {
     let isExpanded: Bool
     let action: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
 
     var body: some View {
@@ -851,7 +1236,7 @@ struct VigilDisclosureLink: View {
         .focusable(false)
         .focusEffectDisabled()
         .onHover { isHovered = $0 }
-        .animation(.easeOut(duration: 0.14), value: isExpanded)
-        .animation(.easeOut(duration: 0.12), value: isHovered)
+        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isExpanded)
+        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isHovered)
     }
 }

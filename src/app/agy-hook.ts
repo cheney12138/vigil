@@ -6,8 +6,12 @@
 //    显式 commandGuards 的 run_command 才会拦截或连 Unix Socket；未命中红线
 //    的 run_command 及其他未拦截工具 0ms 返回 `ask`，交回 AGY 原生权限引擎
 //    决定是否弹窗（避免返回 `allow` 在未来上游尊从 allow 时静默绕过原生确认）。
-// 2. 零死锁：socket 不存在 / 连接失败 / 超时 / 无 UI 订阅者 / 任何异常，
-//    一律优雅退回 AGY 原生流程（返回 `ask`，交回宿主弹窗）。
+// 2. 零死锁：socket 不存在 / 连接失败 / 超时 / 无 UI 订阅者 / 前台退让 / 任何异常，
+//    一律优雅退回 AGY 原生流程：
+//    - 命令工具（run_command）返回 `ask`，交回宿主原生权限确认框；
+//    - 提问工具（ask_question）返回 `allow`，放行工具本身弹出 AGY 原生问答弹窗
+//      （严禁对 ask_question 返回 `ask`，否则 AGY 宿主会把该步挂进 permission check
+//      状态机并在用户提交问答后抛 `unexpected user interaction type: not permission`）。
 // 3. 不越权写盘：安装 hook 只通过 JSONC 局部编辑读写 ~/.gemini/config/hooks.json
 //    里的 "agent-pulse" 独立键，保留注释/尾逗号/其它工具配置，并穿透软链接原子写回。
 // ============================================================================
@@ -33,6 +37,7 @@ import type { AgentPulsePolicy } from '@agentpulse/policy';
 
 import {
   consumeHeadlessSteeringSync,
+  isAgyIslandQuestionReplyEnabledSync,
   normalizeSessionId,
 } from '../adapters/headless-steering/fs-steering-store.js';
 import { defaultSocketPath } from '../adapters/ipc/index.js';
@@ -573,6 +578,8 @@ export interface AgyHookDeps {
   readonly dangerousCommandGuardEnabled?: boolean;
   /** 可选：显式覆盖防浪费慢命令/大 cat 拦截开关（测试隔离用）。 */
   readonly preventRunawayCommandEnabled?: boolean;
+  /** 可选：显式覆盖 AGY 灵动岛接管 ask_question 开关（默认读取 guard-config.json，缺省为 true）。 */
+  readonly agyIslandQuestionReplyEnabled?: boolean;
   /** 可选：覆盖 guard-config.json 路径（测试隔离用）。 */
   readonly guardConfigPath?: string;
   readonly guardStateDir?: string;
@@ -1043,10 +1050,17 @@ async function handleAskQuestion(
   parsed: ParsedToolCall,
   deps: AgyHookDeps,
 ): Promise<AgyHookDecision> {
+  const islandReplyEnabled =
+    deps.agyIslandQuestionReplyEnabled ??
+    isAgyIslandQuestionReplyEnabledSync(deps.homeDir, deps.guardConfigPath);
+  if (!islandReplyEnabled) {
+    return { decision: 'allow' };
+  }
+
   const questions = extractQuestions(parsed.args);
   if (questions.length === 0) {
-    // 解析不出结构化问题：交回 AGY 原生弹窗，别浪费一次阻塞往返。
-    return { decision: 'ask' };
+    // 解析不出结构化问题：放行交回 AGY 原生问答弹窗，别浪费阻塞往返，也绝不能返回 ask 触发 permission check 冲突。
+    return { decision: 'allow' };
   }
 
   const request = resolveRequestor(deps);
@@ -1079,8 +1093,10 @@ async function handleAskQuestion(
           : '用户在 Vigil 灵动岛拒绝了该提问',
     };
   }
-  // fallback_native / 空答案 / 超时 / 离线：无缝退回 AGY 原生问答弹窗。
-  return { decision: 'ask' };
+  // fallback_native / 空答案 / 超时 / 离线 / 前台退让：放行工具本身执行，由 AGY 弹出原生问答卡片。
+  // 不能返回 `ask`：AGY 宿主会把 `ask` 解释为对该工具做 permission check，
+  // 用户在原生问答卡提交后会因交互类型不匹配而报错 `unexpected user interaction type: not permission`。
+  return { decision: 'allow' };
 }
 
 async function handleDangerousCommand(
@@ -1213,8 +1229,8 @@ export async function handleAgyPreToolUse(
     try {
       return await handleAskQuestion(payload, parsed, deps);
     } catch {
-      // 任何意外都退让：问答退回原生弹窗。
-      return { decision: 'ask' };
+      // 任何意外都退让：放行交回 AGY 原生问答弹窗（绝不返回 ask 触发 permission check 冲突）。
+      return { decision: 'allow' };
     }
   }
 

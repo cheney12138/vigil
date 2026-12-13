@@ -126,10 +126,49 @@ export interface PersistedCommandGuardSummary {
   readonly hitCount: number;
 }
 
+export interface PersistedCodeRuleSummary {
+  readonly id: string;
+  readonly scope: PolicyRuleScope;
+  readonly filePath: string;
+  readonly projectName?: string;
+  readonly cwd?: string;
+  readonly files: readonly string[];
+  readonly exclude?: readonly string[];
+  readonly forbidPattern?: string;
+  readonly protectPath: boolean;
+  readonly ignoreCommentLines: boolean;
+  readonly severity: 'red' | 'amber';
+  readonly reason: string;
+  readonly fixHint?: string;
+  readonly enabled: boolean;
+  readonly source?: 'manual' | 'smartflow';
+  readonly assetId?: string;
+  readonly hitCount: number;
+}
+
+export interface PersistedDeliveryContractSummary {
+  readonly id: string;
+  readonly scope: PolicyRuleScope;
+  readonly filePath: string;
+  readonly projectName?: string;
+  readonly cwd?: string;
+  readonly whenModified: readonly string[];
+  readonly exclude?: readonly string[];
+  readonly requireVerify: readonly string[];
+  readonly label: string;
+  readonly verifyHint: string;
+  readonly enabled: boolean;
+  readonly source?: 'manual' | 'smartflow';
+  readonly assetId?: string;
+  readonly hitCount: number;
+}
+
 export interface ApprovalAuditSnapshot {
   readonly records: readonly ApprovalAuditRecord[];
   readonly activeRules: readonly SessionAlwaysAllowRuleSummary[];
   readonly persistedRules?: readonly PersistedCommandGuardSummary[];
+  readonly persistedCodeRules?: readonly PersistedCodeRuleSummary[];
+  readonly persistedDeliveryContracts?: readonly PersistedDeliveryContractSummary[];
   readonly globalPolicyPath?: string;
   readonly ts: number;
 }

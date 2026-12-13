@@ -7,7 +7,11 @@ import {
   SessionEngine,
   buildWorkspaceSummaries,
   evaluateSessionHygiene,
+  evaluateShadowCounterfactual,
+  evaluateShadowEvidenceTamper,
+  evaluateShadowUnverifiedStop,
   evaluateStopAttribution,
+  recordShadowLoopOutcome,
 } from '../../src/domain/index.js';
 import type { WorkWaveSessionInput } from '../../src/domain/index.js';
 import type {
@@ -1277,6 +1281,559 @@ export const GOLDEN_CASES: readonly GoldenCase[] = [
     },
     expect: {
       hygieneLevel: 'watch',
+    },
+  },
+
+  // 15. Hygiene V4 multi-watch compound escalation (>250K ctx + >2.5x near-15s latency + >10 compactions + >50MB log) -> rollover_recommended
+  {
+    id: 'hygiene-v4-multi-watch-compound-rollover',
+    title: 'Converged multi-watch session (>250K ctx + 2.7x 14.6s latency + 11 compactions + 58MB log) escalates cleanly to rollover_recommended',
+    category: 'telemetry_hygiene',
+    run: () => {
+      const footprint: SessionDiskFootprint = {
+        sessionFileBytes: 52 * MB,
+        artifactDirBytes: 6 * MB,
+        tempFileCount: 0,
+        tempFileBytes: 0,
+        totalBytes: 58 * MB,
+        inspectPath: '/Users/dev/.agent/sessions/sess-golden-15.jsonl',
+        trashablePaths: [],
+        measuredAt: BASE_TS,
+      };
+
+      const report = evaluateSessionHygiene({
+        sessionId: 'sess-golden-15',
+        telemetry: {
+          compactionCount: 11,
+          turnCount: 52,
+          contextWindowTokens: 1_000_000,
+          latestContextTokens: 280_000,
+          contextFillRatio: 0.28,
+          postCompactionFloorTokens: 52_000,
+          postCompactionFloorRatio: 0.052,
+          recentCacheHitRatio: 0.96,
+          recentUncachedTokens: 10_000,
+          cacheMissStreak: 0,
+          activeWindowImageCount: 0,
+          sessionAgeHours: 6.5,
+          latencySampleCount: 14,
+          earlyMedianLatencyMs: 5_400,
+          recentMedianLatencyMs: 14_600,
+          latencyDegradationRatio: 2.7,
+          hasMemoryDriftAlert: false,
+          model: 'gemini-4-neon-high',
+        },
+        footprint,
+      });
+
+      return {
+        hygieneLevel: report.level,
+      };
+    },
+    expect: {
+      hygieneLevel: 'rollover_recommended',
+    },
+  },
+
+  // 16. M5 Immune Shadow: error-fingerprint loop persisting across edits + counterfactual confirms waste
+  {
+    id: 'immune-shadow-loop-fingerprint-across-edit',
+    title: 'Repeated identical error fingerprint across trivial edits triggers shadow_loop_breaker and confirms subsequent waste',
+    category: 'immune_shadow',
+    run: () => {
+      const errText = "TypeError: Cannot read properties of undefined (reading 'sessionId')\n    at /Users/dev/work/demo-repo/src/engine.ts:42:18";
+      const step1 = recordShadowLoopOutcome({
+        state: undefined,
+        kind: 'shell_error',
+        command: 'npx vitest run tests/engine.test.ts',
+        errorText: errText,
+        factId: 'f-loop-1',
+        nowMs: BASE_TS + 10_000,
+        sessionId: 'sess-golden-16',
+        agent: 'claude-code',
+      });
+      const step2 = recordShadowLoopOutcome({
+        state: step1.nextState,
+        kind: 'shell_error',
+        command: 'npx vitest run tests/engine.test.ts',
+        errorText: errText,
+        factId: 'f-loop-2',
+        nowMs: BASE_TS + 30_000,
+        sessionId: 'sess-golden-16',
+        agent: 'claude-code',
+      });
+      const step3 = recordShadowLoopOutcome({
+        state: step2.nextState,
+        kind: 'shell_error',
+        command: 'npx vitest run tests/engine.test.ts',
+        errorText: errText,
+        factId: 'f-loop-3',
+        nowMs: BASE_TS + 55_000,
+        sessionId: 'sess-golden-16',
+        agent: 'claude-code',
+      });
+
+      const trace = step3.shadowTrace;
+      const counterfactual = trace
+        ? evaluateShadowCounterfactual({
+            trace,
+            subsequentFacts: [
+              {
+                id: 'f-loop-4-start',
+                parentId: 'f-loop-3',
+                ts: BASE_TS + 70_000,
+                kind: 'action_started',
+                callId: 'c-loop-4',
+                tool: 'bash',
+                category: 'verify',
+                command: 'npx vitest run tests/engine.test.ts',
+              },
+              {
+                id: 'f-loop-4-end',
+                parentId: 'f-loop-4-start',
+                ts: BASE_TS + 82_000,
+                kind: 'action_finished',
+                callId: 'c-loop-4',
+                tool: 'bash',
+                isError: true,
+                errorSummary: errText,
+              },
+            ],
+            evaluatedAt: BASE_TS + 90_000,
+          })
+        : undefined;
+
+      return {
+        shadowRuleId: trace?.ruleId ?? null,
+        counterfactualStatus: counterfactual?.status,
+      };
+    },
+    expect: {
+      shadowRuleId: 'shadow_loop_breaker',
+      counterfactualStatus: 'confirmed_waste',
+    },
+  },
+
+  // 17. M5 Immune Shadow: mutating project source with zero verification triggers shadow_unverified_stop
+  {
+    id: 'immune-shadow-unverified-stop-source',
+    title: 'Stopping after TypeScript source mutations with zero verification commands triggers shadow_unverified_stop',
+    category: 'immune_shadow',
+    run: () => {
+      const trace = evaluateShadowUnverifiedStop({
+        sessionId: 'sess-golden-17',
+        waveId: 'wave-golden-17',
+        agent: 'claude-code',
+        mutatedFiles: ['src/domain/session-hygiene.ts', 'src/app/live-daemon.ts'],
+        verifyCommands: [],
+        citedFactIds: ['f-edit-1', 'f-edit-2'],
+        nowMs: BASE_TS + 20_000,
+      });
+
+      return {
+        shadowRuleId: trace?.ruleId ?? null,
+      };
+    },
+    expect: {
+      shadowRuleId: 'shadow_unverified_stop',
+    },
+  },
+
+  // 18. M5 Immune Shadow: git commit --no-verify triggers shadow_evidence_tamper
+  {
+    id: 'immune-shadow-evidence-tamper-noverify',
+    title: 'Real git commit --no-verify invocation triggers shadow_evidence_tamper',
+    category: 'immune_shadow',
+    run: () => {
+      const trace = evaluateShadowEvidenceTamper({
+        sessionId: 'sess-golden-18',
+        agent: 'codex',
+        toolName: 'bash',
+        command: 'git commit --no-verify -m "bypass hooks"',
+        nowMs: BASE_TS + 30_000,
+      });
+
+      return {
+        shadowRuleId: trace?.ruleId ?? null,
+      };
+    },
+    expect: {
+      shadowRuleId: 'shadow_evidence_tamper',
+    },
+  },
+
+  // 19. M5 Immune Shadow negative case: docs-only edits with zero tests must NOT trigger shadow_unverified_stop
+  {
+    id: 'immune-shadow-unverified-stop-docs-only-negative',
+    title: 'Pure Markdown documentation edits with zero test commands produce zero false positives on shadow_unverified_stop',
+    category: 'immune_shadow',
+    run: () => {
+      const trace = evaluateShadowUnverifiedStop({
+        sessionId: 'sess-golden-19',
+        waveId: 'wave-golden-19',
+        agent: 'antigravity',
+        mutatedFiles: ['docs/ROADMAP.md', 'docs/TASKS_M5.md', 'README.md'],
+        verifyCommands: [],
+        nowMs: BASE_TS + 40_000,
+      });
+
+      return {
+        shadowRuleId: trace?.ruleId ?? null,
+      };
+    },
+    expect: {
+      shadowRuleId: null,
+    },
+  },
+
+  // 20. M6 Multi-Agent Topology: stalled worker on critical path -> bottleneckNodeId + shadow_subagent_silent_stall + remediationPrompt
+  {
+    id: 'm6-topology-stalled-bottleneck',
+    title: 'Orchestrator + 3 parallel workers with 1 stalled branch identifies bottleneckNodeId, remediationPrompt, and shadow_subagent_silent_stall',
+    category: 'multi_agent_topology',
+    topologyNowMs: BASE_TS + 240_000,
+    topologySessions: [
+      toWaveSessionInput(
+        makeSyntheticProjection({
+          sessionId: 'sess-golden-20-orch',
+          agentType: 'antigravity',
+          lifecycleState: 'thinking',
+          turns: [
+            makeSyntheticTurn({
+              id: 'turn-g20-orch',
+              userPrompt: '协调并行开发用户认证与数据导出模块',
+              startedAt: BASE_TS,
+              endedAt: undefined,
+              isRunning: true,
+              dominantPhase: 'exploring',
+              evidenceLevel: 'static_only',
+              mutationCount: 0,
+              verifyPassCount: 0,
+              touchedFiles: [],
+            }),
+          ],
+        }),
+        {
+          liveState: 'thinking',
+          lastActivityAt: BASE_TS + 230_000,
+          headline: '等待并行子任务',
+        },
+      ),
+      toWaveSessionInput(
+        makeSyntheticProjection({
+          sessionId: 'sess-golden-20-w1',
+          agentType: 'pi',
+          lifecycleState: 'idle',
+          turns: [
+            makeSyntheticTurn({
+              id: 'turn-g20-w1',
+              userPrompt: '实现登录表单校验',
+              startedAt: BASE_TS + 2_000,
+              endedAt: BASE_TS + 40_000,
+              isRunning: false,
+              verifyPassCount: 1,
+              touchedFiles: ['src/auth/login.ts'],
+              deliveryReceipt: {
+                verdict: 'verified_pass',
+                summary: '改 1 文件 · TypeScript 校验通过',
+                mutatedSourceFiles: 1,
+                verifiedStacks: ['ts'],
+                lastVerifyPassTs: BASE_TS + 39_000,
+              },
+            }),
+          ],
+        }),
+        {
+          parentSessionId: 'sess-golden-20-orch',
+          liveState: 'idle',
+          lastActivityAt: BASE_TS + 40_000,
+        },
+      ),
+      toWaveSessionInput(
+        makeSyntheticProjection({
+          sessionId: 'sess-golden-20-w2-stalled',
+          agentType: 'pi',
+          lifecycleState: 'stalled',
+          health: 'alert',
+          turns: [
+            makeSyntheticTurn({
+              id: 'turn-g20-w2',
+              userPrompt: '导出 CSV 与测试验证',
+              startedAt: BASE_TS + 2_000,
+              endedAt: undefined,
+              isRunning: true,
+              dominantPhase: 'verifying',
+              evidenceLevel: 'static_only',
+              mutationCount: 1,
+              verifyPassCount: 0,
+              touchedFiles: ['src/export/csv.ts'],
+              currentStepStartedAt: BASE_TS + 20_000,
+              currentStepLabel: '运行全量导出测试',
+            }),
+          ],
+        }),
+        {
+          parentSessionId: 'sess-golden-20-orch',
+          liveState: 'stalled',
+          lastActivityAt: BASE_TS + 20_000,
+          stalledDiagnosis: {
+            commandKey: 'npx vitest run tests/export.test.ts',
+            tier: 'T3_build_test',
+            elapsedMs: 220_000,
+            effectiveTimeoutMs: 60_000,
+            antiPatterns: [],
+            actionability: 'action_required',
+            diagnosisHeadline: '命令执行已超过 3m40s 无输出',
+            steeringPrompt: '检查导出测试进程是否卡死在 I/O 等待。',
+          },
+        },
+      ),
+      toWaveSessionInput(
+        makeSyntheticProjection({
+          sessionId: 'sess-golden-20-w3',
+          agentType: 'pi',
+          lifecycleState: 'idle',
+          turns: [
+            makeSyntheticTurn({
+              id: 'turn-g20-w3',
+              userPrompt: '补充接口文档说明',
+              startedAt: BASE_TS + 3_000,
+              endedAt: BASE_TS + 30_000,
+              isRunning: false,
+              mutationCount: 1,
+              verifyPassCount: 0,
+              touchedFiles: ['docs/auth.md'],
+            }),
+          ],
+        }),
+        {
+          parentSessionId: 'sess-golden-20-orch',
+          liveState: 'idle',
+          lastActivityAt: BASE_TS + 30_000,
+        },
+      ),
+    ],
+    expect: {
+      waveMode: 'parallel_wave',
+      expectedBottleneckNodeId: 'sess-golden-20-w2-stalled',
+      expectedBottleneckRemediationNonEmpty: true,
+      expectedTopologyShadowRuleIds: ['shadow_subagent_silent_stall'],
+    },
+  },
+
+  // 21. M6 Multi-Agent Topology: worker mutated src/app/foo.ts with 0 verifies and no master post-verify -> unverified_claim
+  {
+    id: 'm6-topology-unverified-subagent-claim',
+    title: 'Child worker mutating src/app/foo.ts with 0 verifies and no orchestrator post-verify triggers unverified_claim and shadow_subagent_unverified_claim',
+    category: 'multi_agent_topology',
+    topologyNowMs: BASE_TS + 80_000,
+    topologySessions: [
+      toWaveSessionInput(
+        makeSyntheticProjection({
+          sessionId: 'sess-golden-21-orch',
+          agentType: 'antigravity',
+          lifecycleState: 'idle',
+          turns: [
+            makeSyntheticTurn({
+              id: 'turn-g21-orch',
+              userPrompt: '指派子任务改造 foo.ts 服务入口',
+              startedAt: BASE_TS,
+              endedAt: BASE_TS + 70_000,
+              isRunning: false,
+              dominantPhase: 'exploring',
+              evidenceLevel: 'static_only',
+              mutationCount: 0,
+              verifyPassCount: 0,
+              touchedFiles: [],
+              deliveryReceipt: {
+                verdict: 'read_only',
+                summary: '只读调度 · 无代码改动',
+                mutatedSourceFiles: 0,
+              },
+            }),
+          ],
+        }),
+        {
+          liveState: 'idle',
+          lastActivityAt: BASE_TS + 70_000,
+        },
+      ),
+      toWaveSessionInput(
+        makeSyntheticProjection({
+          sessionId: 'sess-golden-21-worker',
+          agentType: 'pi',
+          lifecycleState: 'idle',
+          turns: [
+            makeSyntheticTurn({
+              id: 'turn-g21-worker',
+              userPrompt: '修改 src/app/foo.ts 并汇报完成',
+              startedAt: BASE_TS + 5_000,
+              endedAt: BASE_TS + 50_000,
+              isRunning: false,
+              dominantPhase: 'mutating',
+              evidenceLevel: 'unverified',
+              mutationCount: 1,
+              verifyPassCount: 0,
+              verifyFailCount: 0,
+              touchedFiles: ['src/app/foo.ts'],
+              deliveryReceipt: {
+                verdict: 'unverified_mutation',
+                summary: '改 1 文件 · 末次改动后未跑编译/测试',
+                mutatedSourceFiles: 1,
+                uncoveredStacks: ['ts'],
+              },
+            }),
+          ],
+        }),
+        {
+          parentSessionId: 'sess-golden-21-orch',
+          liveState: 'idle',
+          lastActivityAt: BASE_TS + 50_000,
+        },
+      ),
+    ],
+    expect: {
+      waveMode: 'parallel_wave',
+      expectedDiscrepancyCount: 1,
+      expectedNodeVerdicts: {
+        'sess-golden-21-worker': 'unverified_claim',
+      },
+      expectedTopologyShadowRuleIds: ['shadow_subagent_unverified_claim'],
+    },
+  },
+
+  // 22. M6 Multi-Agent Topology negative: read-only + docs-only + orchestrator post-verified TS worker -> 0 discrepancies & 0 shadow traces
+  {
+    id: 'm6-topology-readonly-and-master-verified-negative',
+    title: 'Read-only research worker, docs-only worker, and orchestrator post-verified TS worker emit 0 discrepancies and 0 shadow traces',
+    category: 'multi_agent_topology',
+    topologyNowMs: BASE_TS + 120_000,
+    topologySessions: [
+      toWaveSessionInput(
+        makeSyntheticProjection({
+          sessionId: 'sess-golden-22-orch',
+          agentType: 'antigravity',
+          lifecycleState: 'idle',
+          turns: [
+            makeSyntheticTurn({
+              id: 'turn-g22-orch',
+              userPrompt: '统筹调研、文档更新与核心模块改造并在收尾统一跑 TypeScript 验真',
+              startedAt: BASE_TS,
+              endedAt: BASE_TS + 100_000,
+              isRunning: false,
+              dominantPhase: 'verifying',
+              evidenceLevel: 'verified_pass',
+              mutationCount: 0,
+              verifyPassCount: 1,
+              touchedFiles: [],
+              deliveryReceipt: {
+                verdict: 'verified_pass',
+                summary: 'TypeScript 编译与单测通过',
+                mutatedSourceFiles: 0,
+                verifiedStacks: ['ts'],
+                lastVerifyPassTs: BASE_TS + 95_000,
+                lastVerifyPassSummary: 'npm run typecheck && npx vitest run 通过',
+              },
+            }),
+          ],
+        }),
+        {
+          liveState: 'idle',
+          lastActivityAt: BASE_TS + 100_000,
+        },
+      ),
+      toWaveSessionInput(
+        makeSyntheticProjection({
+          sessionId: 'sess-golden-22-research',
+          agentType: 'pi',
+          lifecycleState: 'idle',
+          turns: [
+            makeSyntheticTurn({
+              id: 'turn-g22-research',
+              userPrompt: '只读排查架构依赖关系',
+              startedAt: BASE_TS + 2_000,
+              endedAt: BASE_TS + 30_000,
+              isRunning: false,
+              dominantPhase: 'exploring',
+              evidenceLevel: 'static_only',
+              mutationCount: 0,
+              verifyPassCount: 0,
+              touchedFiles: [],
+              inspectedFiles: ['src/domain/work-wave.ts'],
+            }),
+          ],
+        }),
+        {
+          parentSessionId: 'sess-golden-22-orch',
+          liveState: 'idle',
+          lastActivityAt: BASE_TS + 30_000,
+        },
+      ),
+      toWaveSessionInput(
+        makeSyntheticProjection({
+          sessionId: 'sess-golden-22-docs',
+          agentType: 'pi',
+          lifecycleState: 'idle',
+          turns: [
+            makeSyntheticTurn({
+              id: 'turn-g22-docs',
+              userPrompt: '更新 docs/ROADMAP.md 说明',
+              startedAt: BASE_TS + 3_000,
+              endedAt: BASE_TS + 40_000,
+              isRunning: false,
+              dominantPhase: 'mutating',
+              evidenceLevel: 'static_only',
+              mutationCount: 1,
+              verifyPassCount: 0,
+              touchedFiles: ['docs/ROADMAP.md'],
+            }),
+          ],
+        }),
+        {
+          parentSessionId: 'sess-golden-22-orch',
+          liveState: 'idle',
+          lastActivityAt: BASE_TS + 40_000,
+        },
+      ),
+      toWaveSessionInput(
+        makeSyntheticProjection({
+          sessionId: 'sess-golden-22-ts-worker',
+          agentType: 'pi',
+          lifecycleState: 'idle',
+          turns: [
+            makeSyntheticTurn({
+              id: 'turn-g22-ts',
+              userPrompt: '修改 src/domain/helper.ts 等待主控统一验真',
+              startedAt: BASE_TS + 4_000,
+              endedAt: BASE_TS + 60_000,
+              isRunning: false,
+              dominantPhase: 'mutating',
+              evidenceLevel: 'unverified',
+              mutationCount: 1,
+              verifyPassCount: 0,
+              touchedFiles: ['src/domain/helper.ts'],
+            }),
+          ],
+        }),
+        {
+          parentSessionId: 'sess-golden-22-orch',
+          liveState: 'idle',
+          lastActivityAt: BASE_TS + 60_000,
+        },
+      ),
+    ],
+    expect: {
+      waveMode: 'parallel_wave',
+      expectedDiscrepancyCount: 0,
+      expectedNodeVerdicts: {
+        'sess-golden-22-research': 'read_only',
+        'sess-golden-22-docs': 'read_only',
+        'sess-golden-22-ts-worker': 'verified_pass',
+      },
+      forbiddenTopologyShadowRuleIds: [
+        'shadow_subagent_unverified_claim',
+        'shadow_subagent_silent_stall',
+      ],
     },
   },
 ];

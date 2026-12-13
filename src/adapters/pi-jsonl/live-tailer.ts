@@ -21,6 +21,7 @@ import path from 'node:path';
 
 import type { ActionCategory, FactEvent } from '../../domain/types.js';
 import type { LiveFactsBatch, LiveIngestionPort } from '../../ports/live.js';
+import { readFileLinesChunked } from '../shared/chunked-file-reader.js';
 import { parsePiSessionJsonl } from './parser.js';
 import type { PiParserOptions } from './parser.js';
 
@@ -200,28 +201,6 @@ function updateCallIndex(index: Map<string, string>, facts: readonly FactEvent[]
     if (fact.kind === 'action_started') index.set(fact.callId, fact.tool);
     else if (fact.kind === 'action_finished') index.delete(fact.callId);
   }
-}
-
-/** 单遍扫描已完整成行的内容，取出全部 entry id 与物理最后一条 entry id。 */
-function scanEntryIndex(content: string): {
-  seenIds: Set<string>;
-  lastEntryId: string | null;
-} {
-  const seenIds = new Set<string>();
-  let lastEntryId: string | null = null;
-  for (const rawLine of content.split('\n')) {
-    const line = rawLine.trim();
-    if (line.length === 0) continue;
-    const obj = tryParseObject(line);
-    if (!obj) continue;
-    const type = asString(obj['type']);
-    if (type === undefined || type === 'session') continue;
-    const id = asString(obj['id']);
-    if (id === undefined || id.length === 0) continue;
-    seenIds.add(id);
-    lastEntryId = id;
-  }
-  return { seenIds, lastEntryId };
 }
 
 /**
@@ -543,36 +522,49 @@ export class PiLiveTailer implements LiveIngestionPort {
   // --------------------------------------------------------------------------
 
   private async replayFull(cursor: FileCursor): Promise<void> {
-    let buffer: Buffer;
+    const lines: string[] = [];
+    const seenIds = new Set<string>();
+    let lastEntryId: string | null = null;
+
+    let readResult;
     try {
-      buffer = await readFile(cursor.filePath);
+      readResult = await readFileLinesChunked(cursor.filePath, (line) => {
+        lines.push(line);
+        const trimmed = line.trim();
+        if (trimmed.length === 0) return;
+        const obj = tryParseObject(trimmed);
+        if (!obj) return;
+        const type = asString(obj['type']);
+        if (type === undefined || type === 'session') return;
+        const id = asString(obj['id']);
+        if (id === undefined || id.length === 0) return;
+        seenIds.add(id);
+        lastEntryId = id;
+      });
     } catch {
       this.tracked.delete(cursor.filePath);
       return;
     }
 
-    const lastNewline = buffer.lastIndexOf(NEWLINE);
-    const completeEnd = lastNewline >= 0 ? lastNewline + 1 : 0;
-    const completeText = completeEnd > 0 ? buffer.subarray(0, completeEnd).toString('utf8') : '';
-    const tail = completeEnd > 0 ? buffer.subarray(completeEnd) : buffer;
+    cursor.byteOffset = readResult.nextOffset;
+    cursor.remainder = readResult.remainderBytes;
 
-    cursor.byteOffset = completeEnd;
-    // 复制一份，避免长期持有整个文件 buffer。
-    cursor.remainder = Buffer.from(tail);
-
-    if (completeEnd === 0) {
+    if (readResult.nextOffset === 0) {
       // 还没有任何完整行（刚创建 / 首行仍在写入）：等下一次追加。
+      cursor.ready = false;
       return;
     }
+
+    const completeText = lines.join('\n');
+    lines.length = 0;
 
     const parsed = parsePiSessionJsonl(completeText, cursor.filePath, this.parserOptions);
     cursor.sessionId = parsed.sessionId;
     cursor.cwd = parsed.cwd;
     cursor.ready = true;
 
-    const index = scanEntryIndex(completeText);
-    cursor.seenEntryIds = index.seenIds;
-    cursor.lastEntryId = index.lastEntryId;
+    cursor.seenEntryIds = seenIds;
+    cursor.lastEntryId = lastEntryId;
 
     cursor.callIndex.clear();
     updateCallIndex(cursor.callIndex, parsed.events);

@@ -503,7 +503,7 @@ final class Phase6SteeringUITests: XCTestCase {
             store.applySnapshot(sessions: [], workspaces: [ws])
         }
 
-        // 1) Soft-inject pending disappears while still running -> "纠偏已送达"
+        // 1) Soft-inject pending disappears while still running -> "指令已送达"
         applyWaveSnapshot(
             pending: PendingHeadlessSteeringSummary(
                 id: "steer-soft-1",
@@ -516,7 +516,7 @@ final class Phase6SteeringUITests: XCTestCase {
         XCTAssertNil(store.toastMessage)
 
         applyWaveSnapshot(pending: nil, isRunning: true)
-        XCTAssertEqual(store.toastMessage, "纠偏已送达")
+        XCTAssertEqual(store.toastMessage, "指令已送达")
 
         // 2) Hard-brake pending disappears while still running -> "急停指令已触发"
         applyWaveSnapshot(
@@ -531,7 +531,7 @@ final class Phase6SteeringUITests: XCTestCase {
         applyWaveSnapshot(pending: nil, isRunning: true)
         XCTAssertEqual(store.toastMessage, "急停指令已触发")
 
-        // 3) User explicitly clicks clear -> should NOT emit "纠偏已送达" when pending disappears
+        // 3) User explicitly clicks clear -> should NOT emit "指令已送达" when pending disappears
         applyWaveSnapshot(
             pending: PendingHeadlessSteeringSummary(
                 id: "steer-clear-1",

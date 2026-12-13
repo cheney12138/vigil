@@ -69,27 +69,27 @@ final class DistilledObservabilityViewTests: XCTestCase {
             pendingCount: 12,
             hasMoreAfterLastRun: true
         )
-        XCTAssertEqual(running.title, "提炼中…")
+        XCTAssertEqual(running.title, "提取中…")
         XCTAssertFalse(running.highlighted)
-        XCTAssertEqual(running.tooltip, "正在分析近 14 天内的新对话纠偏…")
+        XCTAssertEqual(running.tooltip, "正在分析近 14 天内的新对话纠正记录…")
 
         let continuePending = ExperienceDistillView.resolveAiDistillButtonState(
             isRunning: false,
             pendingCount: 8,
             hasMoreAfterLastRun: true
         )
-        XCTAssertEqual(continuePending.title, "继续提炼")
+        XCTAssertEqual(continuePending.title, "继续提取")
         XCTAssertTrue(continuePending.highlighted)
-        XCTAssertEqual(continuePending.tooltip, "近 14 天内还有 8 条新纠偏待分析")
+        XCTAssertEqual(continuePending.tooltip, "近 14 天内还有 8 条新纠正记录待分析")
 
         let initialPending = ExperienceDistillView.resolveAiDistillButtonState(
             isRunning: false,
             pendingCount: 5,
             hasMoreAfterLastRun: false
         )
-        XCTAssertEqual(initialPending.title, "AI 提炼")
+        XCTAssertEqual(initialPending.title, "AI 提取")
         XCTAssertTrue(initialPending.highlighted)
-        XCTAssertEqual(initialPending.tooltip, "分析近 14 天内 5 条尚未提炼的新对话纠偏")
+        XCTAssertEqual(initialPending.tooltip, "分析近 14 天内 5 条尚未提取的新对话纠正记录")
 
         let upToDate = ExperienceDistillView.resolveAiDistillButtonState(
             isRunning: false,
@@ -98,7 +98,7 @@ final class DistilledObservabilityViewTests: XCTestCase {
         )
         XCTAssertEqual(upToDate.title, "已是最新")
         XCTAssertFalse(upToDate.highlighted)
-        XCTAssertEqual(upToDate.tooltip, "近 14 天对话纠偏已全部提炼，点击检查最新对话")
+        XCTAssertEqual(upToDate.tooltip, "近 14 天对话记录已全部提取，点击检查最新对话")
     }
 
     func testFilterRulesByKindAndAttention() {
@@ -106,10 +106,10 @@ final class DistilledObservabilityViewTests: XCTestCase {
             DistilledObservabilityPresentation.RuleKindFilter.allCases,
             [.all, .hardGuard, .script, .softRule]
         )
-        XCTAssertEqual(DistilledObservabilityPresentation.RuleKindFilter.script.title, "技能")
+        XCTAssertEqual(DistilledObservabilityPresentation.RuleKindFilter.script.title, "快捷脚本")
 
         let scriptBadge = DistilledObservabilityView.kindBadgeMeta(for: .script)
-        XCTAssertEqual(scriptBadge.title, "技能")
+        XCTAssertEqual(scriptBadge.title, "快捷脚本")
         XCTAssertEqual(scriptBadge.color, PulsePalette.sky)
 
         let rules: [DistilledActiveRuleItem] = [
@@ -236,7 +236,7 @@ final class DistilledObservabilityViewTests: XCTestCase {
         )
         XCTAssertEqual(
             DistilledObservabilityPresentation.hitSummaryText(for: mixedHard),
-            "拦停 4 · 确认 3 · 告警 1 · 放行 1"
+            "拦截 4 · 确认 3 · 告警 1 · 放行 1"
         )
 
         let violatedSoft = DistilledActiveRuleItem(
@@ -284,7 +284,7 @@ final class DistilledObservabilityViewTests: XCTestCase {
     }
 
     func testOutcomeDisplayAndStatusColor() {
-        XCTAssertEqual(DistilledObservabilityPresentation.outcomeDisplay(for: .blocked).label, "已拦停")
+        XCTAssertEqual(DistilledObservabilityPresentation.outcomeDisplay(for: .blocked).label, "已拦截")
         XCTAssertEqual(DistilledObservabilityPresentation.outcomeDisplay(for: .blocked).color, PulsePalette.coral)
 
         XCTAssertEqual(DistilledObservabilityPresentation.outcomeDisplay(for: .confirmed).label, "弹出确认")
@@ -299,7 +299,7 @@ final class DistilledObservabilityViewTests: XCTestCase {
         XCTAssertEqual(DistilledObservabilityPresentation.outcomeDisplay(for: .ruleRead).label, "已查阅生效")
         XCTAssertEqual(DistilledObservabilityPresentation.outcomeDisplay(for: .ruleRead).color, PulsePalette.emerald)
 
-        XCTAssertEqual(DistilledObservabilityPresentation.outcomeDisplay(for: .ruleViolated).label, "未遵守规矩")
+        XCTAssertEqual(DistilledObservabilityPresentation.outcomeDisplay(for: .ruleViolated).label, "未遵守提示")
         XCTAssertEqual(DistilledObservabilityPresentation.outcomeDisplay(for: .ruleViolated).color, PulsePalette.coral)
 
         XCTAssertEqual(DistilledObservabilityPresentation.statusColor(for: .effective), PulsePalette.emerald)
@@ -310,8 +310,9 @@ final class DistilledObservabilityViewTests: XCTestCase {
     }
 
     func testWorkshopSubtabIncludesActiveRulesAndRendersOffscreen() {
-        XCTAssertEqual(HarnessWorkshopSubtab.allCases, [.strategies, .experience, .activeRules])
-        XCTAssertEqual(HarnessWorkshopSubtab.activeRules.title, "已启用与审计")
+        XCTAssertEqual(HarnessWorkshopSubtab.allCases, [.strategies, .experience, .activeRules, .contextAblation])
+        XCTAssertEqual(HarnessWorkshopSubtab.activeRules.title, "已启用规则")
+        XCTAssertEqual(HarnessWorkshopSubtab.contextAblation.title, "冗余清理")
 
         let store = makeIsolatedStore()
         let emptyView = DistilledObservabilityView(store: store, onJumpToExperience: {})
@@ -687,7 +688,7 @@ final class DistilledObservabilityViewTests: XCTestCase {
     }
 
     func testSkillPresentationHelpersAndBypassAuditFilter() {
-        XCTAssertEqual(DistilledObservabilityPresentation.outcomeLabel(for: .skillBypass), "绕过技能")
+        XCTAssertEqual(DistilledObservabilityPresentation.outcomeLabel(for: .skillBypass), "未使用快捷脚本")
         XCTAssertEqual(DistilledObservabilityPresentation.outcomeTint(for: .skillBypass), PulsePalette.amber)
 
         let gatedSkill = DistilledActiveRuleItem(
@@ -701,7 +702,7 @@ final class DistilledObservabilityViewTests: XCTestCase {
         )
         XCTAssertEqual(
             DistilledObservabilityPresentation.hitSummaryText(for: gatedSkill),
-            "提交前必检 · 已调用 4 次 · 拦停 2 次"
+            "提交前必检 · 已调用 4 次 · 拦截 2 次"
         )
         XCTAssertEqual(
             DistilledObservabilityPresentation.fileScopesSummaryText(for: gatedSkill),
@@ -709,11 +710,11 @@ final class DistilledObservabilityViewTests: XCTestCase {
         )
         XCTAssertEqual(
             DistilledObservabilityPresentation.evolutionPrimaryButtonTitle(for: gatedSkill),
-            "取消提交前验收"
+            "取消提交前检查"
         )
         XCTAssertEqual(
             DistilledObservabilityPresentation.evolutionPrimaryButtonTooltip(for: gatedSkill),
-            "取消提交前必跑验收，恢复为按需调用的普通技能脚本"
+            "取消提交前检查，恢复为按需调用的普通快捷脚本"
         )
         XCTAssertEqual(
             DistilledObservabilityPresentation.evolutionPrimaryAction(for: gatedSkill),
@@ -721,7 +722,7 @@ final class DistilledObservabilityViewTests: XCTestCase {
         )
         XCTAssertEqual(
             DistilledObservabilityPresentation.skillGateDescriptionText(for: gatedSkill),
-            "已加入提交前验收清单：改过相关代码若漏跑其中步骤就想 git commit / push，会先弹确认防漏测（AI 自己手敲跑完所有步骤同样直接放行）"
+            "已加入提交前检查清单：改过相关代码若漏跑其中步骤就想 git commit / push，会先弹确认防漏测（AI 自己手敲跑完所有步骤同样直接放行）"
         )
         XCTAssertTrue(
             DistilledObservabilityPresentation.skillGateDescriptionText(for: gatedSkill)
@@ -737,16 +738,16 @@ final class DistilledObservabilityViewTests: XCTestCase {
         )
         XCTAssertEqual(
             DistilledObservabilityPresentation.hitSummaryText(for: bypassedSkill),
-            "已调用 1 次 · 被绕过 3 次"
+            "已调用 1 次 · 未使用 3 次"
         )
         XCTAssertNil(DistilledObservabilityPresentation.fileScopesSummaryText(for: bypassedSkill))
         XCTAssertEqual(
             DistilledObservabilityPresentation.evolutionPrimaryButtonTitle(for: bypassedSkill),
-            "设为提交前必跑验收"
+            "设为提交前检查"
         )
         XCTAssertEqual(
             DistilledObservabilityPresentation.evolutionPrimaryButtonTooltip(for: bypassedSkill),
-            "把这组验证步骤设为提交前验收清单；AI 自己手敲跑完所有步骤同样放行，只有漏跑步骤时才在提交前弹确认"
+            "把这组验证步骤设为提交前检查清单；AI 自己手敲跑完所有步骤同样放行，只有漏跑步骤时才在提交前弹确认"
         )
         XCTAssertEqual(
             DistilledObservabilityPresentation.evolutionPrimaryAction(for: bypassedSkill),
@@ -754,7 +755,7 @@ final class DistilledObservabilityViewTests: XCTestCase {
         )
         XCTAssertEqual(
             DistilledObservabilityPresentation.skillGateDescriptionText(for: bypassedSkill),
-            "把这组步骤作为提交前验收清单：改过相关代码若漏跑其中步骤就想 git commit / push，会先弹确认防漏测（AI 自己手敲跑完所有步骤同样直接放行，不强求必须调用脚本）"
+            "把这组步骤作为提交前检查清单：改过相关代码若漏跑其中步骤就想 git commit / push，会先弹确认防漏测（AI 自己手敲跑完所有步骤同样直接放行，不强求必须调用脚本）"
         )
         XCTAssertTrue(
             DistilledObservabilityPresentation.skillGateDescriptionText(for: bypassedSkill)
@@ -988,7 +989,7 @@ final class DistilledObservabilityViewTests: XCTestCase {
         XCTAssertEqual(store.distillObservabilityNotice?.ok, true)
         XCTAssertEqual(
             store.distillObservabilityNotice?.message,
-            "已停用并退回「经验沉淀」待审列表，可随时重新启用"
+            "已停用并移回「经验提取」待审列表，可随时重新启用"
         )
         XCTAssertEqual(store.distillObservabilityNotice?.showJumpToExperience, true)
 
@@ -1193,28 +1194,28 @@ final class DistilledObservabilityViewTests: XCTestCase {
                 for: projectHardGuard,
                 scopeLabel: "agentBuild"
             ),
-            "将把这条硬拦截从「agentBuild」迁移至全局规则（~/.agentpulse/rules.json），之后对本机所有项目生效。"
+            "将把这条拦截规则从「agentBuild」迁移至全局规则（~/.agentpulse/rules.json），之后对本机所有项目生效。"
         )
         XCTAssertEqual(
             DistilledObservabilityPresentation.promoteToGlobalConfirmMessage(
                 for: projectHardGuard,
                 scopeLabel: ""
             ),
-            "将把这条硬拦截从当前项目迁移至全局规则（~/.agentpulse/rules.json），之后对本机所有项目生效。"
+            "将把这条拦截规则从当前项目迁移至全局规则（~/.agentpulse/rules.json），之后对本机所有项目生效。"
         )
         XCTAssertEqual(
             DistilledObservabilityPresentation.promoteToGlobalConfirmMessage(
                 for: projectSoftRule,
                 scopeLabel: "agentBuild"
             ),
-            "将把这条规矩从「agentBuild」迁移至全局规则手册，之后对所有 AI 工具与项目生效。"
+            "将把这条文本提示从「agentBuild」迁移至全局规范，之后对所有 AI 工具与项目生效。"
         )
         XCTAssertEqual(
             DistilledObservabilityPresentation.promoteToGlobalConfirmMessage(
                 for: projectSoftRule,
                 scopeLabel: ""
             ),
-            "将把这条规矩从当前项目迁移至全局规则手册，之后对所有 AI 工具与项目生效。"
+            "将把这条文本提示从当前项目迁移至全局规范，之后对所有 AI 工具与项目生效。"
         )
     }
 
@@ -1385,14 +1386,14 @@ final class DistilledObservabilityViewTests: XCTestCase {
                 for: globalHardGuardWithOrigin,
                 originProject: "honour"
             ),
-            "将把这条硬拦截从全局规则移回「honour」单独生效，不再影响其他项目。"
+            "将把这条拦截规则从全局规则移回「honour」单独生效，不再影响其他项目。"
         )
         XCTAssertEqual(
             DistilledObservabilityPresentation.demoteToProjectConfirmMessage(
                 for: globalSoftRuleWithPathOrigin,
                 originProject: "honour"
             ),
-            "将把这条规矩从全局规则手册移回「honour」单独生效，不再影响其他项目。"
+            "将把这条文本提示从全局规范移回「honour」单独生效，不再影响其他项目。"
         )
     }
 

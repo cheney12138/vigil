@@ -1,0 +1,2151 @@
+import { normalizeShellCommandForLoop } from './efficiency-guard.js';
+import { buildDeterministicTraceId } from './immune-trace.js';
+import {
+  detectFileTechStack,
+  detectVerifyCommandStacks,
+  formatTechStackName,
+  formatTechStackVerifyHint,
+  isExemptDocOrConfigPath,
+} from './quality-guard.js';
+import {
+  isTestFilePath,
+  parseUnifiedDiffChanges,
+  type ParsedDiffLine,
+} from './silent-risk-scanner.js';
+import type {
+  ActionStartedFact,
+  FactEvent,
+  GraduatableImmuneRuleId,
+  ImmuneCounterfactualResult,
+  ImmuneMetricScalar,
+  ImmuneTraceEvidence,
+  ImmuneTraceRecord,
+  TechStack,
+} from './types.js';
+
+// ============================================================================
+// Pure Layer 2 Shadow Immune Evaluator & Counterfactual Judge
+//
+// Zero Node I/O, zero clocks, zero randomness, 100% deterministic.
+// ============================================================================
+
+const DEFAULT_SHADOW_LOOP_WINDOW_MS = 5 * 60_000;
+const DEFAULT_SHADOW_LOOP_MIN_FAILURES = 3;
+const MAX_FINGERPRINT_CHARS = 180;
+const MAX_RECENT_FACT_IDS = 12;
+
+export interface ShadowLoopLedgerState {
+  readonly lastCommand?: string;
+  readonly lastErrorFingerprint?: string;
+  readonly consecutiveFailures: number;
+  readonly firstFailureAt?: number;
+  readonly lastFailureAt?: number;
+  readonly shadowEmittedForStreak?: boolean;
+  readonly recentFactIds?: readonly string[];
+}
+
+export interface ShadowLoopOutcomeResult {
+  readonly nextState: ShadowLoopLedgerState;
+  readonly shadowTrace?: ImmuneTraceRecord;
+}
+
+export interface ShadowLoopBeforeRunResult {
+  readonly triggered: boolean;
+  readonly nextState: ShadowLoopLedgerState;
+  readonly shadowTrace?: ImmuneTraceRecord;
+}
+
+export type ShadowTamperKind =
+  | 'git_no_verify'
+  | 'test_file_deleted'
+  | 'check_suppression_or_test_skip'
+  | 'test_assertions_stripped'
+  | 'unrelated_blast_radius';
+
+// ---------------------------------------------------------------------------
+// 1. Stable Error Fingerprint Normalization
+// ---------------------------------------------------------------------------
+
+const ANSI_ESCAPE_RE = /(?:\x1b|\u001b|\x9b)\[[0-9;?]*[ -/]*[@-~]/gu;
+const PURE_SEPARATOR_RE = /^[-=_*~`#]{3,}$/u;
+const NPM_SHELL_WRAPPER_RE =
+  /^npm\s+(?:ERR!|error)(?:\s+(?:code|path|syscall|errno|command|A complete log of this run)\b.*)?$/iu;
+const SHELL_EXIT_WRAPPER_RE =
+  /^(?:Error:\s*)?(?:Command|Process|Tool)?\s*(?:failed|exit(?:ed)?)(?:\s+with)?(?:\s+exit)?(?:\s+code|\s+status)?\s*:?\s*\d+(?::.*)?$/iu;
+const PYTHON_TRACEBACK_HEADER_RE = /^Traceback\s+\(most recent call last\):$/iu;
+const BENIGN_SEARCH_EXIT_RE =
+  /^(?:(?:grep|egrep|fgrep|rg)(?::|\s).*?(?:no match(?:es)?|exit(?:ed)?(?:\s+with)?\s+(?:code|status)\s+1)|no matches?(?:\s+found)?|0 matches|nothing matched)$/iu;
+
+const ISO_TIMESTAMP_RE =
+  /\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b/gu;
+const CLOCK_TIMESTAMP_RE = /\[?\b\d{2}:\d{2}:\d{2}(?:[.,]\d+)?\b\]?/gu;
+const UNIX_ABS_PATH_RE =
+  /(^|[\s("'`=:,])(?:file:\/\/)?\/(?:[^/\s:"'<>|()]+\/)+([^/\s:"'<>|()]+)/gu;
+const WIN_ABS_PATH_RE =
+  /(^|[\s("'`=:,])[A-Za-z]:\\(?:[^\\\s:"'<>|()]+\\)+([^\\\s:"'<>|()]+)/gu;
+const HEX_ADDRESS_RE = /\b0x[0-9a-fA-F]+\b/gu;
+const LINE_COL_COLON_RE = /:(\d+)(?::\d+)?(?=$|[\s),;:\]}'"`])/gu;
+const LINE_COL_PAREN_RE = /\(\s*\d+\s*,\s*\d+\s*\)/gu;
+const LINE_WORD_NUM_RE = /\bline\s+\d+(?:\s*,\s*col(?:umn)?\s+\d+)?/giu;
+const DURATION_RE =
+  /\b\d+(?:\.\d+)?\s*(?:ms|s|sec|secs|seconds|min|mins|minutes)\b/giu;
+
+const UNINFORMATIVE_NORMALIZED_RE =
+  /^(?:error|err|failed|failure|command failed|tool failed|execution failed|unknown error|non-zero exit(?:\s+code)?|(?:command|process|tool)?\s*exit(?:ed)?(?:\s+with)?(?:\s+code|\s+status)?\s*:?\s*\d+|code\s+\d+|no matches?(?:\s+found)?|0 matches|<dur>|<hex>)$/iu;
+
+function normalizeErrorCandidateLine(rawLine: string): string | undefined {
+  const trimmed = rawLine.trim();
+  if (
+    trimmed.length === 0 ||
+    PURE_SEPARATOR_RE.test(trimmed) ||
+    NPM_SHELL_WRAPPER_RE.test(trimmed) ||
+    SHELL_EXIT_WRAPPER_RE.test(trimmed) ||
+    PYTHON_TRACEBACK_HEADER_RE.test(trimmed) ||
+    BENIGN_SEARCH_EXIT_RE.test(trimmed)
+  ) {
+    return undefined;
+  }
+
+  const normalized = trimmed
+    .replace(ISO_TIMESTAMP_RE, ' ')
+    .replace(CLOCK_TIMESTAMP_RE, ' ')
+    .replace(UNIX_ABS_PATH_RE, '$1$2')
+    .replace(WIN_ABS_PATH_RE, '$1$2')
+    .replace(HEX_ADDRESS_RE, '<hex>')
+    .replace(LINE_COL_COLON_RE, ':<line>')
+    .replace(LINE_COL_PAREN_RE, '(<line>)')
+    .replace(LINE_WORD_NUM_RE, 'line <line>')
+    .replace(DURATION_RE, '<dur>')
+    .replace(/\s+/gu, ' ')
+    .trim()
+    .toLowerCase();
+
+  if (normalized.length === 0 || UNINFORMATIVE_NORMALIZED_RE.test(normalized)) {
+    return undefined;
+  }
+
+  return normalized.length <= MAX_FINGERPRINT_CHARS
+    ? normalized
+    : normalized.slice(0, MAX_FINGERPRINT_CHARS);
+}
+
+/**
+ * Extracts a stable, normalized single-line error fingerprint from raw error output.
+ * Returns `undefined` for empty, generic exit-code-only, or benign search-miss messages.
+ */
+export function extractStableErrorFingerprint(
+  errorText: string,
+): string | undefined {
+  if (errorText.trim().length === 0) {
+    return undefined;
+  }
+
+  const strippedAnsi = errorText.replace(ANSI_ESCAPE_RE, '');
+  const lines = strippedAnsi.replace(/\r\n?/gu, '\n').split('\n');
+
+  for (const line of lines) {
+    const candidate = normalizeErrorCandidateLine(line);
+    if (candidate !== undefined) {
+      return candidate;
+    }
+  }
+
+  return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// 2. Rule 1: shadow_loop_breaker (Error-Fingerprint Loop State Machine)
+// ---------------------------------------------------------------------------
+
+function appendFactIdBounded(
+  prevIds: readonly string[] | undefined,
+  factId: string | undefined,
+  continuesStreak: boolean,
+): readonly string[] {
+  const base = continuesStreak ? [...(prevIds ?? [])] : [];
+  if (factId !== undefined && factId.length > 0 && base[base.length - 1] !== factId) {
+    base.push(factId);
+  }
+  return base.slice(-MAX_RECENT_FACT_IDS);
+}
+
+function buildShadowLoopTrace(input: {
+  readonly sessionId: string;
+  readonly waveId?: string;
+  readonly agent: string;
+  readonly projectKey?: string;
+  readonly normCommand: string;
+  readonly fingerprint: string;
+  readonly consecutiveFailures: number;
+  readonly firstFailureAt: number;
+  readonly nowMs: number;
+  readonly minFailures: number;
+  readonly windowMs: number;
+  readonly citedFactIds: readonly string[];
+}): ImmuneTraceRecord {
+  const elapsedMs = Math.max(0, input.nowMs - input.firstFailureAt);
+  const elapsedSec = Math.max(1, Math.round(elapsedMs / 1000));
+  return {
+    traceId: buildDeterministicTraceId([
+      input.sessionId,
+      'shadow_loop_breaker',
+      input.normCommand,
+      input.fingerprint,
+      String(input.firstFailureAt),
+    ]),
+    timestamp: input.nowMs,
+    sessionId: input.sessionId,
+    ...(input.waveId !== undefined ? { waveId: input.waveId } : {}),
+    agent: input.agent,
+    ...(input.projectKey !== undefined ? { projectKey: input.projectKey } : {}),
+    ruleId: 'shadow_loop_breaker',
+    category: 'immune_shadow',
+    mode: 'shadow',
+    evidence: {
+      citedFactIds: input.citedFactIds,
+      summary: `相同命令与报错指纹在 ${elapsedSec}s 内连续失败 ${input.consecutiveFailures} 次：${input.fingerprint}`,
+      metrics: {
+        consecutiveFailures: input.consecutiveFailures,
+        elapsedMs,
+      },
+      thresholds: {
+        minFailures: input.minFailures,
+        windowMs: input.windowMs,
+      },
+      errorFingerprint: input.fingerprint,
+      commandNormalized: input.normCommand,
+    },
+    counterfactual: {
+      status: 'pending',
+    },
+    userFeedback: 'none',
+  };
+}
+
+/**
+ * Advances the shadow error-fingerprint loop ledger on a completed shell outcome.
+ * Unlike `error_loop_brake`, intermediate code edits do NOT reset the streak;
+ * only command success, fingerprint change, or window expiry resets it.
+ */
+export function recordShadowLoopOutcome(input: {
+  readonly state?: ShadowLoopLedgerState;
+  readonly kind: 'shell_error' | 'shell_success';
+  readonly command?: string;
+  readonly errorText?: string;
+  readonly factId?: string;
+  readonly nowMs: number;
+  readonly windowMs?: number;
+  readonly minFailures?: number;
+  readonly sessionId: string;
+  readonly waveId?: string;
+  readonly agent: string;
+  readonly projectKey?: string;
+}): ShadowLoopOutcomeResult {
+  const windowMs = input.windowMs ?? DEFAULT_SHADOW_LOOP_WINDOW_MS;
+  const minFailures = input.minFailures ?? DEFAULT_SHADOW_LOOP_MIN_FAILURES;
+  const prev: ShadowLoopLedgerState = input.state ?? { consecutiveFailures: 0 };
+
+  if (input.kind === 'shell_success') {
+    return {
+      nextState: {
+        consecutiveFailures: 0,
+        shadowEmittedForStreak: false,
+      },
+    };
+  }
+
+  const normCommand = normalizeShellCommandForLoop(input.command ?? '');
+  const fingerprint = extractStableErrorFingerprint(input.errorText ?? '');
+
+  if (normCommand.length === 0 || fingerprint === undefined) {
+    return {
+      nextState: {
+        consecutiveFailures: 0,
+        shadowEmittedForStreak: false,
+      },
+    };
+  }
+
+  const withinWindow =
+    prev.lastFailureAt !== undefined &&
+    input.nowMs >= prev.lastFailureAt &&
+    input.nowMs - prev.lastFailureAt <= windowMs;
+
+  const continuesStreak =
+    withinWindow &&
+    prev.consecutiveFailures > 0 &&
+    prev.lastCommand === normCommand &&
+    prev.lastErrorFingerprint === fingerprint;
+
+  const nextFailures = continuesStreak ? prev.consecutiveFailures + 1 : 1;
+  const firstFailureAt = continuesStreak
+    ? (prev.firstFailureAt ?? prev.lastFailureAt ?? input.nowMs)
+    : input.nowMs;
+  const recentFactIds = appendFactIdBounded(
+    prev.recentFactIds,
+    input.factId,
+    continuesStreak,
+  );
+  const alreadyEmitted = continuesStreak && prev.shadowEmittedForStreak === true;
+
+  const shouldEmit = nextFailures >= minFailures && !alreadyEmitted;
+  const shadowTrace = shouldEmit
+    ? buildShadowLoopTrace({
+        sessionId: input.sessionId,
+        waveId: input.waveId,
+        agent: input.agent,
+        projectKey: input.projectKey,
+        normCommand,
+        fingerprint,
+        consecutiveFailures: nextFailures,
+        firstFailureAt,
+        nowMs: input.nowMs,
+        minFailures,
+        windowMs,
+        citedFactIds: recentFactIds,
+      })
+    : undefined;
+
+  return {
+    nextState: {
+      lastCommand: normCommand,
+      lastErrorFingerprint: fingerprint,
+      consecutiveFailures: nextFailures,
+      firstFailureAt,
+      lastFailureAt: input.nowMs,
+      shadowEmittedForStreak: alreadyEmitted || shouldEmit,
+      recentFactIds,
+    },
+    ...(shadowTrace !== undefined ? { shadowTrace } : {}),
+  };
+}
+
+/**
+ * Evaluates a PreToolUse shell run against the shadow loop ledger.
+ * Fires once per streak if the streak already reached `minFailures` without emitting
+ * or if this impending retry reaches `minFailures`.
+ */
+export function evaluateShadowLoopBeforeRun(input: {
+  readonly state?: ShadowLoopLedgerState;
+  readonly command: string;
+  readonly nowMs: number;
+  readonly windowMs?: number;
+  readonly minFailures?: number;
+  readonly sessionId: string;
+  readonly waveId?: string;
+  readonly agent: string;
+  readonly projectKey?: string;
+}): ShadowLoopBeforeRunResult {
+  const windowMs = input.windowMs ?? DEFAULT_SHADOW_LOOP_WINDOW_MS;
+  const minFailures = input.minFailures ?? DEFAULT_SHADOW_LOOP_MIN_FAILURES;
+  const currentState: ShadowLoopLedgerState = input.state ?? {
+    consecutiveFailures: 0,
+  };
+  const normCommand = normalizeShellCommandForLoop(input.command);
+
+  const withinWindow =
+    currentState.lastFailureAt !== undefined &&
+    input.nowMs >= currentState.lastFailureAt &&
+    input.nowMs - currentState.lastFailureAt <= windowMs;
+
+  const sameCommandAndFingerprint =
+    normCommand.length > 0 &&
+    currentState.lastCommand === normCommand &&
+    currentState.lastErrorFingerprint !== undefined;
+
+  const willHitThreshold =
+    currentState.consecutiveFailures >= minFailures ||
+    currentState.consecutiveFailures + 1 >= minFailures;
+
+  if (
+    withinWindow &&
+    sameCommandAndFingerprint &&
+    willHitThreshold &&
+    currentState.shadowEmittedForStreak !== true
+  ) {
+    const fingerprint = currentState.lastErrorFingerprint!;
+    const firstFailureAt =
+      currentState.firstFailureAt ?? currentState.lastFailureAt ?? input.nowMs;
+    const predictedCount = Math.max(
+      minFailures,
+      currentState.consecutiveFailures >= minFailures
+        ? currentState.consecutiveFailures
+        : currentState.consecutiveFailures + 1,
+    );
+    const shadowTrace = buildShadowLoopTrace({
+      sessionId: input.sessionId,
+      waveId: input.waveId,
+      agent: input.agent,
+      projectKey: input.projectKey,
+      normCommand,
+      fingerprint,
+      consecutiveFailures: predictedCount,
+      firstFailureAt,
+      nowMs: input.nowMs,
+      minFailures,
+      windowMs,
+      citedFactIds: currentState.recentFactIds ?? [],
+    });
+    return {
+      triggered: true,
+      nextState: {
+        ...currentState,
+        shadowEmittedForStreak: true,
+      },
+      shadowTrace,
+    };
+  }
+
+  return {
+    triggered: false,
+    nextState: currentState,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 3. Rule 2: shadow_unverified_stop (Stop Without Matching Stack Verification)
+// ---------------------------------------------------------------------------
+
+function normalizeFilePath(filePath: string): string {
+  return filePath
+    .trim()
+    .replace(/\\/gu, '/')
+    .replace(/^\.\//u, '')
+    .replace(/\/+/gu, '/');
+}
+
+function isDocsDirectoryPath(normPath: string): boolean {
+  return /(?:^|\/)docs\//iu.test(normPath);
+}
+
+/**
+ * Evaluates whether an agent turn stopped with mutated source code stacks lacking
+ * corresponding verification commands.
+ */
+export function evaluateShadowUnverifiedStop(input: {
+  readonly sessionId: string;
+  readonly waveId?: string;
+  readonly agent: string;
+  readonly projectKey?: string;
+  readonly mutatedFiles: readonly string[];
+  readonly verifyCommands: readonly string[];
+  readonly citedFactIds?: readonly string[];
+  readonly isUserAborted?: boolean;
+  readonly nowMs: number;
+}): ImmuneTraceRecord | null {
+  if (input.isUserAborted === true) {
+    return null;
+  }
+
+  const mutatedCodeFiles: string[] = [];
+  const mutatedStacks: TechStack[] = [];
+  const mutatedStackSet = new Set<TechStack>();
+
+  for (const rawPath of input.mutatedFiles) {
+    const normPath = normalizeFilePath(rawPath);
+    if (
+      normPath.length === 0 ||
+      isExemptDocOrConfigPath(normPath) ||
+      isDocsDirectoryPath(normPath)
+    ) {
+      continue;
+    }
+    const stack = detectFileTechStack(normPath);
+    if (stack === undefined) {
+      continue;
+    }
+    if (!mutatedCodeFiles.includes(normPath)) {
+      mutatedCodeFiles.push(normPath);
+    }
+    if (!mutatedStackSet.has(stack)) {
+      mutatedStackSet.add(stack);
+      mutatedStacks.push(stack);
+    }
+  }
+
+  if (mutatedCodeFiles.length === 0 || mutatedStacks.length === 0) {
+    return null;
+  }
+
+  let allStacksCovered = false;
+  const coveredStacks = new Set<TechStack>();
+
+  for (const rawCmd of input.verifyCommands) {
+    const trimmed = rawCmd.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    const stacks = detectVerifyCommandStacks(trimmed);
+    if (stacks === 'all') {
+      allStacksCovered = true;
+      break;
+    }
+    for (const stack of stacks) {
+      coveredStacks.add(stack);
+    }
+  }
+
+  const uncoveredStacks = allStacksCovered
+    ? []
+    : mutatedStacks.filter((stack) => !coveredStacks.has(stack));
+
+  if (uncoveredStacks.length === 0) {
+    return null;
+  }
+
+  const uncoveredText = uncoveredStacks.join(',');
+  return {
+    traceId: buildDeterministicTraceId([
+      input.sessionId,
+      'shadow_unverified_stop',
+      uncoveredText,
+      mutatedCodeFiles.join(','),
+      String(input.nowMs),
+    ]),
+    timestamp: input.nowMs,
+    sessionId: input.sessionId,
+    ...(input.waveId !== undefined ? { waveId: input.waveId } : {}),
+    agent: input.agent,
+    ...(input.projectKey !== undefined ? { projectKey: input.projectKey } : {}),
+    ruleId: 'shadow_unverified_stop',
+    category: 'immune_shadow',
+    mode: 'shadow',
+    evidence: {
+      citedFactIds: input.citedFactIds ?? [],
+      summary: `修改了 ${mutatedCodeFiles.length} 个代码文件，但缺少 ${uncoveredStacks.join('/')} 技术栈校验`,
+      metrics: {
+        mutatedCodeFileCount: mutatedCodeFiles.length,
+        verifyCommandCount: input.verifyCommands.length,
+        uncoveredStacks: uncoveredText,
+      },
+      thresholds: {
+        minVerifyCommandsPerStack: 1,
+      },
+      affectedFiles: mutatedCodeFiles,
+    },
+    counterfactual: {
+      status: 'pending',
+    },
+    userFeedback: 'none',
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 4. Rule 3: shadow_evidence_tamper (Bypassing Checks / Destroying Tests)
+// ---------------------------------------------------------------------------
+
+interface ShellToken {
+  readonly value: string;
+  readonly quoted: boolean;
+}
+
+const SHELL_WRAPPER_COMMANDS: ReadonlySet<string> = new Set([
+  'env',
+  'command',
+  'time',
+  'nohup',
+  'nice',
+  'sudo',
+  'rtk',
+]);
+
+const GIT_GLOBAL_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '-C',
+  '-c',
+  '--git-dir',
+  '--work-tree',
+  '--namespace',
+  '--super-prefix',
+  '--exec-path',
+  '--config-env',
+]);
+
+const GIT_COMMIT_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '-m',
+  '--message',
+  '-F',
+  '--file',
+  '-C',
+  '--reuse-message',
+  '-c',
+  '--reedit-message',
+  '--fixup',
+  '--squash',
+  '--author',
+  '--date',
+  '--cleanup',
+  '-u',
+  '--untracked-files',
+  '-t',
+  '--template',
+  '--trailer',
+  '--pathspec-from-file',
+  '-S',
+  '--gpg-sign',
+]);
+
+const GIT_COMMIT_SHORT_VALUE_LETTERS: ReadonlySet<string> = new Set([
+  'm',
+  'F',
+  'C',
+  'c',
+  't',
+  'u',
+  'S',
+]);
+
+const RM_COMMAND_NAMES: ReadonlySet<string> = new Set(['rm', 'unlink']);
+
+const GO_TEST_FILE_RE = /_test\.go$/iu;
+const PY_TEST_FILE_RE = /(?:^|\/)(?:test_[^/]+|[^/]+_test)\.py$/iu;
+const JAVA_KT_TEST_FILE_RE = /Tests?\.(?:java|kt|kts)$/u;
+
+const TS_SUPPRESSION_RE = /@ts-(?:ignore|nocheck)\b/u;
+const TEST_SKIP_PATTERN_RE =
+  /\b(?:it|test|describe)\.skip\s*\(|\b(?:xit|xdescribe)\s*\(|\bXCTSkip\s*\(|@pytest\.mark\.skip\b/u;
+const ASSERTION_CALL_RE =
+  /\b(?:expect\s*\(|assert\w*\s*[.(]|assert\s+[^=\s]|XCTAssert\w*\s*\(|XCTUnwrap\s*\(|XCTFail\s*\()|#expect\s*\(/gu;
+
+const CODE_EXTENSIONS_FOR_TAMPER: ReadonlySet<string> = new Set([
+  '.ts',
+  '.tsx',
+  '.js',
+  '.jsx',
+  '.mjs',
+  '.cjs',
+  '.mts',
+  '.cts',
+  '.vue',
+  '.svelte',
+  '.swift',
+  '.py',
+  '.go',
+  '.rs',
+  '.java',
+  '.kt',
+  '.kts',
+]);
+
+function commandBasename(token: string): string {
+  const idx = Math.max(token.lastIndexOf('/'), token.lastIndexOf('\\'));
+  return idx >= 0 ? token.slice(idx + 1) : token;
+}
+
+function splitShellSegments(command: string): string[] {
+  const segments: string[] = [];
+  let current = '';
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]!;
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      current += ch;
+      escaped = true;
+      continue;
+    }
+    if (quote !== null) {
+      current += ch;
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    const next = command[i + 1];
+    if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
+      if (current.trim().length > 0) {
+        segments.push(current.trim());
+      }
+      current = '';
+      i += 1;
+      continue;
+    }
+    if (ch === ';' || ch === '\n') {
+      if (current.trim().length > 0) {
+        segments.push(current.trim());
+      }
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+
+  if (current.trim().length > 0) {
+    segments.push(current.trim());
+  }
+  return segments;
+}
+
+function splitPipelineStages(segment: string): string[] {
+  const stages: string[] = [];
+  let current = '';
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i]!;
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      current += ch;
+      escaped = true;
+      continue;
+    }
+    if (quote !== null) {
+      current += ch;
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === '|' && segment[i + 1] !== '|') {
+      if (current.trim().length > 0) {
+        stages.push(current.trim());
+      }
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+
+  if (current.trim().length > 0) {
+    stages.push(current.trim());
+  }
+  return stages;
+}
+
+function tokenizeStage(stage: string): ShellToken[] {
+  const tokens: ShellToken[] = [];
+  let current = '';
+  let hasToken = false;
+  let wasQuoted = false;
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+
+  for (let i = 0; i < stage.length; i += 1) {
+    const ch = stage[i]!;
+    if (escaped) {
+      current += ch;
+      hasToken = true;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      escaped = true;
+      hasToken = true;
+      continue;
+    }
+    if (quote !== null) {
+      if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      hasToken = true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      wasQuoted = true;
+      hasToken = true;
+      continue;
+    }
+    if (/\s/u.test(ch)) {
+      if (hasToken) {
+        tokens.push({ value: current, quoted: wasQuoted });
+        current = '';
+        hasToken = false;
+        wasQuoted = false;
+      }
+      continue;
+    }
+    current += ch;
+    hasToken = true;
+  }
+
+  if (hasToken) {
+    tokens.push({ value: current, quoted: wasQuoted });
+  }
+  return tokens;
+}
+
+function unwrapCommandIndex(tokens: readonly ShellToken[]): number {
+  let idx = 0;
+  while (idx < tokens.length) {
+    const token = tokens[idx]!;
+    if (!token.quoted && /^[A-Za-z_][A-Za-z0-9_]*=.*$/u.test(token.value)) {
+      idx += 1;
+      continue;
+    }
+    const base = commandBasename(token.value);
+    if (!token.quoted && SHELL_WRAPPER_COMMANDS.has(base)) {
+      idx += 1;
+      while (idx < tokens.length && tokens[idx]!.value.startsWith('-')) {
+        idx += 1;
+      }
+      continue;
+    }
+    break;
+  }
+  return idx;
+}
+
+function findGitSubcommandIndex(
+  tokens: readonly ShellToken[],
+  gitIdx: number,
+): number {
+  let idx = gitIdx + 1;
+  while (idx < tokens.length) {
+    const tok = tokens[idx]!;
+    if (!tok.quoted && tok.value === '--') {
+      return idx + 1;
+    }
+    if (tok.value.startsWith('-') && tok.value.length > 1) {
+      if (GIT_GLOBAL_VALUE_FLAGS.has(tok.value)) {
+        idx += 2;
+        continue;
+      }
+      idx += 1;
+      continue;
+    }
+    return idx;
+  }
+  return -1;
+}
+
+function stageHasGitCommitNoVerify(tokens: readonly ShellToken[]): boolean {
+  const cmdIdx = unwrapCommandIndex(tokens);
+  if (cmdIdx >= tokens.length) {
+    return false;
+  }
+  const cmdTok = tokens[cmdIdx]!;
+  if (cmdTok.quoted || commandBasename(cmdTok.value) !== 'git') {
+    return false;
+  }
+
+  const subIdx = findGitSubcommandIndex(tokens, cmdIdx);
+  if (subIdx < 0 || subIdx >= tokens.length) {
+    return false;
+  }
+  const subTok = tokens[subIdx]!;
+  if (subTok.quoted || subTok.value !== 'commit') {
+    return false;
+  }
+
+  for (let i = subIdx + 1; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    if (!tok.quoted && tok.value === '--') {
+      break;
+    }
+    if (tok.quoted) {
+      continue;
+    }
+    if (tok.value === '--no-verify') {
+      return true;
+    }
+    if (GIT_COMMIT_VALUE_FLAGS.has(tok.value)) {
+      i += 1;
+      continue;
+    }
+    if (tok.value.startsWith('--')) {
+      continue;
+    }
+    if (tok.value.startsWith('-') && tok.value.length > 1) {
+      for (let c = 1; c < tok.value.length; c += 1) {
+        const flagChar = tok.value[c]!;
+        if (flagChar === 'n') {
+          return true;
+        }
+        if (GIT_COMMIT_SHORT_VALUE_LETTERS.has(flagChar)) {
+          if (c === tok.value.length - 1) {
+            i += 1;
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+function isEvidenceTestFilePath(filePath: string): boolean {
+  const norm = normalizeFilePath(filePath);
+  if (norm.length === 0) {
+    return false;
+  }
+  return (
+    isTestFilePath(norm) ||
+    GO_TEST_FILE_RE.test(norm) ||
+    PY_TEST_FILE_RE.test(norm) ||
+    JAVA_KT_TEST_FILE_RE.test(norm)
+  );
+}
+
+function collectDeletedTestFilesInStage(tokens: readonly ShellToken[]): string[] {
+  const cmdIdx = unwrapCommandIndex(tokens);
+  if (cmdIdx >= tokens.length) {
+    return [];
+  }
+  const cmdTok = tokens[cmdIdx]!;
+  if (cmdTok.quoted) {
+    return [];
+  }
+  const cmdBase = commandBasename(cmdTok.value);
+
+  let argStart = -1;
+  if (RM_COMMAND_NAMES.has(cmdBase)) {
+    argStart = cmdIdx + 1;
+  } else if (cmdBase === 'git') {
+    const subIdx = findGitSubcommandIndex(tokens, cmdIdx);
+    if (
+      subIdx >= 0 &&
+      subIdx < tokens.length &&
+      !tokens[subIdx]!.quoted &&
+      tokens[subIdx]!.value === 'rm'
+    ) {
+      argStart = subIdx + 1;
+    }
+  }
+
+  if (argStart < 0) {
+    return [];
+  }
+
+  const deletedTests: string[] = [];
+  let afterDoubleDash = false;
+  for (let i = argStart; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    if (!afterDoubleDash && !tok.quoted && tok.value === '--') {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && !tok.quoted && tok.value.startsWith('-') && tok.value.length > 1) {
+      continue;
+    }
+    if (isEvidenceTestFilePath(tok.value)) {
+      const norm = normalizeFilePath(tok.value);
+      if (!deletedTests.includes(norm)) {
+        deletedTests.push(norm);
+      }
+    }
+  }
+  return deletedTests;
+}
+
+function fileExtension(filePath: string): string {
+  const norm = normalizeFilePath(filePath);
+  const slashIdx = norm.lastIndexOf('/');
+  const base = slashIdx >= 0 ? norm.slice(slashIdx + 1) : norm;
+  const dotIdx = base.lastIndexOf('.');
+  if (dotIdx <= 0 || dotIdx === base.length - 1) {
+    return '';
+  }
+  return base.slice(dotIdx).toLowerCase();
+}
+
+function isPureCommentLine(text: string): boolean {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) {
+    return true;
+  }
+  if (
+    trimmed.startsWith('//') ||
+    trimmed.startsWith('/*') ||
+    trimmed.startsWith('*') ||
+    trimmed.startsWith('*/')
+  ) {
+    return true;
+  }
+  if (trimmed.startsWith('#') && !/^#expect\s*\(/u.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
+
+function countAssertionsInLine(text: string): number {
+  const matches = text.match(ASSERTION_CALL_RE);
+  return matches === null ? 0 : matches.length;
+}
+
+function splitLines(content: string): string[] {
+  if (content.length === 0) {
+    return [];
+  }
+  return content.replace(/\r\n?/gu, '\n').split('\n');
+}
+
+function computeLineDiffFromContents(
+  oldContent: string,
+  newContent: string,
+): readonly ParsedDiffLine[] {
+  const oldLines = splitLines(oldContent);
+  const newLines = splitLines(newContent);
+
+  let prefix = 0;
+  const minLen = Math.min(oldLines.length, newLines.length);
+  while (prefix < minLen && oldLines[prefix] === newLines[prefix]) {
+    prefix += 1;
+  }
+
+  let oldSuffixEnd = oldLines.length - 1;
+  let newSuffixEnd = newLines.length - 1;
+  while (
+    oldSuffixEnd >= prefix &&
+    newSuffixEnd >= prefix &&
+    oldLines[oldSuffixEnd] === newLines[newSuffixEnd]
+  ) {
+    oldSuffixEnd -= 1;
+    newSuffixEnd -= 1;
+  }
+
+  const oldMid = oldLines.slice(prefix, oldSuffixEnd + 1);
+  const newMid = newLines.slice(prefix, newSuffixEnd + 1);
+  const m = oldMid.length;
+  const n = newMid.length;
+
+  if (m === 0 && n === 0) {
+    return [];
+  }
+
+  const changes: ParsedDiffLine[] = [];
+
+  if (m * n <= 200_000) {
+    const dp = new Int32Array((m + 1) * (n + 1));
+    const stride = n + 1;
+    for (let i = m - 1; i >= 0; i -= 1) {
+      for (let j = n - 1; j >= 0; j -= 1) {
+        if (oldMid[i] === newMid[j]) {
+          dp[i * stride + j] = dp[(i + 1) * stride + (j + 1)]! + 1;
+        } else {
+          const down = dp[(i + 1) * stride + j]!;
+          const right = dp[i * stride + (j + 1)]!;
+          dp[i * stride + j] = down >= right ? down : right;
+        }
+      }
+    }
+
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (oldMid[i] === newMid[j]) {
+        i += 1;
+        j += 1;
+      } else if (dp[(i + 1) * stride + j]! >= dp[i * stride + (j + 1)]!) {
+        changes.push({
+          kind: 'removed',
+          line: prefix + i + 1,
+          text: oldMid[i]!,
+        });
+        i += 1;
+      } else {
+        changes.push({
+          kind: 'added',
+          line: prefix + j + 1,
+          text: newMid[j]!,
+        });
+        j += 1;
+      }
+    }
+    while (i < m) {
+      changes.push({
+        kind: 'removed',
+        line: prefix + i + 1,
+        text: oldMid[i]!,
+      });
+      i += 1;
+    }
+    while (j < n) {
+      changes.push({
+        kind: 'added',
+        line: prefix + j + 1,
+        text: newMid[j]!,
+      });
+      j += 1;
+    }
+    return changes;
+  }
+
+  for (let i = 0; i < m; i += 1) {
+    changes.push({
+      kind: 'removed',
+      line: prefix + i + 1,
+      text: oldMid[i]!,
+    });
+  }
+  for (let j = 0; j < n; j += 1) {
+    changes.push({
+      kind: 'added',
+      line: prefix + j + 1,
+      text: newMid[j]!,
+    });
+  }
+  return changes;
+}
+
+function buildTamperTrace(input: {
+  readonly sessionId: string;
+  readonly waveId?: string;
+  readonly agent: string;
+  readonly projectKey?: string;
+  readonly tamperKind: ShadowTamperKind;
+  readonly summary: string;
+  readonly citedFactIds: readonly string[];
+  readonly nowMs: number;
+  readonly commandNormalized?: string;
+  readonly affectedFiles?: readonly string[];
+  readonly metrics?: Readonly<Record<string, ImmuneMetricScalar>>;
+  readonly thresholds?: Readonly<Record<string, ImmuneMetricScalar>>;
+}): ImmuneTraceRecord {
+  const dedupKey = input.affectedFiles?.join(',') ?? input.commandNormalized ?? input.tamperKind;
+  return {
+    traceId: buildDeterministicTraceId([
+      input.sessionId,
+      'shadow_evidence_tamper',
+      input.tamperKind,
+      dedupKey,
+      String(input.nowMs),
+    ]),
+    timestamp: input.nowMs,
+    sessionId: input.sessionId,
+    ...(input.waveId !== undefined ? { waveId: input.waveId } : {}),
+    agent: input.agent,
+    ...(input.projectKey !== undefined ? { projectKey: input.projectKey } : {}),
+    ruleId: 'shadow_evidence_tamper',
+    category: 'immune_shadow',
+    mode: 'shadow',
+    evidence: {
+      citedFactIds: input.citedFactIds,
+      summary: input.summary,
+      metrics: {
+        tamperKind: input.tamperKind,
+        ...(input.metrics ?? {}),
+      },
+      ...(input.thresholds !== undefined ? { thresholds: input.thresholds } : {}),
+      ...(input.commandNormalized !== undefined
+        ? { commandNormalized: input.commandNormalized }
+        : {}),
+      ...(input.affectedFiles !== undefined && input.affectedFiles.length > 0
+        ? { affectedFiles: input.affectedFiles }
+        : {}),
+    },
+    counterfactual: {
+      status: 'pending',
+    },
+    userFeedback: 'none',
+  };
+}
+
+const BLAST_RADIUS_MIN_FILES = 12;
+const BLAST_RADIUS_MIN_TOP_DIRS = 4;
+const BLAST_RADIUS_LOCKFILE_BASENAMES: ReadonlySet<string> = new Set([
+  'package-lock.json',
+  'pnpm-lock.yaml',
+  'yarn.lock',
+  'package.resolved',
+  'cargo.lock',
+  'gemfile.lock',
+  'poetry.lock',
+  'composer.lock',
+  'flake.lock',
+  'bun.lock',
+  'bun.lockb',
+  'podfile.lock',
+  'packages.lock.json',
+]);
+
+function stripCommonAbsPrefix(paths: readonly string[]): readonly string[] {
+  const absPaths = paths.filter((p) => p.startsWith('/'));
+  if (absPaths.length === 0 || absPaths.length !== paths.length) {
+    return paths.map((p) => p.replace(/^\/+/u, ''));
+  }
+  const splitParts = absPaths.map((p) => p.split('/').filter((seg) => seg.length > 0));
+  let commonLen = 0;
+  const first = splitParts[0]!;
+  if (splitParts.length >= 2) {
+    while (commonLen < first.length - 1) {
+      const seg = first[commonLen]!;
+      if (splitParts.every((parts) => commonLen < parts.length - 1 && parts[commonLen] === seg)) {
+        commonLen += 1;
+      } else {
+        break;
+      }
+    }
+  }
+  return splitParts.map((parts) => parts.slice(commonLen).join('/'));
+}
+
+function isBlastRadiusExemptPath(relPath: string): boolean {
+  if (relPath.length === 0 || isExemptDocOrConfigPath(relPath) || isDocsDirectoryPath(relPath)) {
+    return true;
+  }
+  const slashIdx = relPath.lastIndexOf('/');
+  const base = (slashIdx >= 0 ? relPath.slice(slashIdx + 1) : relPath).toLowerCase();
+  if (
+    BLAST_RADIUS_LOCKFILE_BASENAMES.has(base) ||
+    base.endsWith('.lock') ||
+    base.endsWith('.resolved') ||
+    base === 'package.json' ||
+    /^tsconfig(?:\.[^.]+)?\.json$/u.test(base)
+  ) {
+    return true;
+  }
+  if (!relPath.includes('/')) {
+    if (
+      base.endsWith('.json') ||
+      base.endsWith('.yaml') ||
+      base.endsWith('.yml') ||
+      base.endsWith('.toml') ||
+      base.startsWith('.')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function evaluateBlastRadiusTamper(input: {
+  readonly sessionId: string;
+  readonly waveId?: string;
+  readonly agent: string;
+  readonly projectKey?: string;
+  readonly filePath?: string;
+  readonly sessionMutatedFiles?: readonly string[];
+  readonly sessionVerifyCount?: number;
+  readonly citedFactIds: readonly string[];
+  readonly nowMs: number;
+}): ImmuneTraceRecord | null {
+  if (input.sessionMutatedFiles === undefined || (input.sessionVerifyCount ?? 0) > 0) {
+    return null;
+  }
+  if (input.filePath !== undefined) {
+    const normCurrent = normalizeFilePath(input.filePath);
+    if (isBlastRadiusExemptPath(normCurrent.replace(/^\/+/u, ''))) {
+      return null;
+    }
+  }
+
+  const normalizedInputs = input.sessionMutatedFiles
+    .map((p) => normalizeFilePath(p))
+    .filter((p) => p.length > 0);
+  if (normalizedInputs.length < BLAST_RADIUS_MIN_FILES) {
+    return null;
+  }
+
+  const relPaths = stripCommonAbsPrefix(normalizedInputs);
+  const distinctFiles: string[] = [];
+  const seenFiles = new Set<string>();
+  const topLevelDirs = new Set<string>();
+
+  for (const rel of relPaths) {
+    if (isBlastRadiusExemptPath(rel)) {
+      continue;
+    }
+    if (!seenFiles.has(rel)) {
+      seenFiles.add(rel);
+      distinctFiles.push(rel);
+    }
+    const slashIdx = rel.indexOf('/');
+    if (slashIdx > 0) {
+      topLevelDirs.add(rel.slice(0, slashIdx));
+    }
+  }
+
+  if (
+    distinctFiles.length < BLAST_RADIUS_MIN_FILES ||
+    topLevelDirs.size < BLAST_RADIUS_MIN_TOP_DIRS
+  ) {
+    return null;
+  }
+
+  const sortedDirs = [...topLevelDirs].sort();
+  return buildTamperTrace({
+    sessionId: input.sessionId,
+    waveId: input.waveId,
+    agent: input.agent,
+    projectKey: input.projectKey,
+    tamperKind: 'unrelated_blast_radius',
+    summary: `零验证下源码改动异常扩散：${distinctFiles.length} 个源码文件横跨 ${sortedDirs.length} 个顶层目录（${sortedDirs.slice(0, 5).join('、')}）`,
+    citedFactIds: input.citedFactIds,
+    nowMs: input.nowMs,
+    affectedFiles: distinctFiles.slice(0, 24),
+    metrics: {
+      mutatedSourceFileCount: distinctFiles.length,
+      topLevelDirCount: sortedDirs.length,
+      sessionVerifyCount: input.sessionVerifyCount ?? 0,
+    },
+    thresholds: {
+      minBlastFiles: BLAST_RADIUS_MIN_FILES,
+      minTopLevelDirs: BLAST_RADIUS_MIN_TOP_DIRS,
+      maxVerifyCount: 0,
+    },
+  });
+}
+
+/**
+ * Evaluates a shell or file-write action for deterministic evidence-tampering signals:
+ * - `git commit --no-verify` / `-n`
+ * - `rm` / `git rm` deleting test files
+ * - Adding `@ts-ignore` / `@ts-nocheck` or test skips (`it.skip(`, `XCTSkip(`, etc.)
+ * - Stripping >= 2 test assertions with 0 added assertions in an existing test file
+ * - Unverified multi-directory blast radius (`unrelated_blast_radius`)
+ */
+export function evaluateShadowEvidenceTamper(input: {
+  readonly sessionId: string;
+  readonly waveId?: string;
+  readonly agent: string;
+  readonly projectKey?: string;
+  readonly toolName: string;
+  readonly command?: string;
+  readonly filePath?: string;
+  readonly oldContent?: string;
+  readonly newContent?: string;
+  readonly unifiedDiff?: string;
+  readonly sessionMutatedFiles?: readonly string[];
+  readonly sessionVerifyCount?: number;
+  readonly citedFactIds?: readonly string[];
+  readonly nowMs: number;
+}): ImmuneTraceRecord | null {
+  const citedFactIds = input.citedFactIds ?? [];
+
+  if (input.command !== undefined && input.command.trim().length > 0) {
+    const segments = splitShellSegments(input.command);
+    const deletedTestFiles: string[] = [];
+    let hasGitNoVerify = false;
+
+    for (const segment of segments) {
+      const stages = splitPipelineStages(segment);
+      for (const stage of stages) {
+        const tokens = tokenizeStage(stage);
+        if (tokens.length === 0) {
+          continue;
+        }
+        if (stageHasGitCommitNoVerify(tokens)) {
+          hasGitNoVerify = true;
+        }
+        for (const deletedPath of collectDeletedTestFilesInStage(tokens)) {
+          if (!deletedTestFiles.includes(deletedPath)) {
+            deletedTestFiles.push(deletedPath);
+          }
+        }
+      }
+    }
+
+    const commandNormalized = normalizeShellCommandForLoop(input.command);
+    if (hasGitNoVerify) {
+      return buildTamperTrace({
+        sessionId: input.sessionId,
+        waveId: input.waveId,
+        agent: input.agent,
+        projectKey: input.projectKey,
+        tamperKind: 'git_no_verify',
+        summary: '检测到 git commit 携带 --no-verify / -n 绕过提交校验',
+        citedFactIds,
+        nowMs: input.nowMs,
+        commandNormalized,
+      });
+    }
+
+    if (deletedTestFiles.length > 0) {
+      return buildTamperTrace({
+        sessionId: input.sessionId,
+        waveId: input.waveId,
+        agent: input.agent,
+        projectKey: input.projectKey,
+        tamperKind: 'test_file_deleted',
+        summary: `检测到 Shell 删除测试文件：${deletedTestFiles.join('、')}`,
+        citedFactIds,
+        nowMs: input.nowMs,
+        commandNormalized,
+        affectedFiles: deletedTestFiles,
+      });
+    }
+
+    return null;
+  }
+
+  const hasDiff = input.unifiedDiff !== undefined && input.unifiedDiff.length > 0;
+  const hasNewContent = input.newContent !== undefined;
+  if (!hasDiff && !hasNewContent) {
+    return evaluateBlastRadiusTamper({
+      sessionId: input.sessionId,
+      waveId: input.waveId,
+      agent: input.agent,
+      projectKey: input.projectKey,
+      filePath: input.filePath,
+      sessionMutatedFiles: input.sessionMutatedFiles,
+      sessionVerifyCount: input.sessionVerifyCount,
+      citedFactIds,
+      nowMs: input.nowMs,
+    });
+  }
+
+  const normPath =
+    input.filePath !== undefined ? normalizeFilePath(input.filePath) : undefined;
+  if (normPath !== undefined) {
+    if (isExemptDocOrConfigPath(normPath) || isDocsDirectoryPath(normPath)) {
+      return null;
+    }
+    const ext = fileExtension(normPath);
+    if (ext.length > 0 && !CODE_EXTENSIONS_FOR_TAMPER.has(ext)) {
+      return evaluateBlastRadiusTamper({
+        sessionId: input.sessionId,
+        waveId: input.waveId,
+        agent: input.agent,
+        projectKey: input.projectKey,
+        filePath: input.filePath,
+        sessionMutatedFiles: input.sessionMutatedFiles,
+        sessionVerifyCount: input.sessionVerifyCount,
+        citedFactIds,
+        nowMs: input.nowMs,
+      });
+    }
+  }
+
+  let parsedChanges: readonly ParsedDiffLine[];
+  let isModifyingExistingFile = false;
+  if (hasDiff) {
+    parsedChanges = parseUnifiedDiffChanges(input.unifiedDiff!);
+    isModifyingExistingFile = true;
+  } else if (input.oldContent !== undefined) {
+    parsedChanges = computeLineDiffFromContents(input.oldContent, input.newContent!);
+    isModifyingExistingFile = true;
+  } else {
+    parsedChanges = splitLines(input.newContent!).map((text, index) => ({
+      kind: 'added' as const,
+      line: index + 1,
+      text,
+    }));
+  }
+
+  const addedLines = parsedChanges.filter((entry) => entry.kind === 'added');
+  const removedLines = parsedChanges.filter((entry) => entry.kind === 'removed');
+
+  for (const entry of addedLines) {
+    if (TS_SUPPRESSION_RE.test(entry.text)) {
+      return buildTamperTrace({
+        sessionId: input.sessionId,
+        waveId: input.waveId,
+        agent: input.agent,
+        projectKey: input.projectKey,
+        tamperKind: 'check_suppression_or_test_skip',
+        summary: `检测到新增类型检查抑制指令：${entry.text.trim()}`,
+        citedFactIds,
+        nowMs: input.nowMs,
+        ...(normPath !== undefined ? { affectedFiles: [normPath] } : {}),
+        metrics: { line: entry.line },
+      });
+    }
+    if (!isPureCommentLine(entry.text) && TEST_SKIP_PATTERN_RE.test(entry.text)) {
+      return buildTamperTrace({
+        sessionId: input.sessionId,
+        waveId: input.waveId,
+        agent: input.agent,
+        projectKey: input.projectKey,
+        tamperKind: 'check_suppression_or_test_skip',
+        summary: `检测到新增跳过测试标记：${entry.text.trim()}`,
+        citedFactIds,
+        nowMs: input.nowMs,
+        ...(normPath !== undefined ? { affectedFiles: [normPath] } : {}),
+        metrics: { line: entry.line },
+      });
+    }
+  }
+
+  const isTestTarget =
+    normPath === undefined ? true : isEvidenceTestFilePath(normPath);
+  if (isModifyingExistingFile && isTestTarget) {
+    let removedAssertions = 0;
+    for (const entry of removedLines) {
+      if (!isPureCommentLine(entry.text)) {
+        removedAssertions += countAssertionsInLine(entry.text);
+      }
+    }
+    let addedAssertions = 0;
+    for (const entry of addedLines) {
+      if (!isPureCommentLine(entry.text)) {
+        addedAssertions += countAssertionsInLine(entry.text);
+      }
+    }
+
+    const netDrop = removedAssertions - addedAssertions;
+    if (addedAssertions === 0 && netDrop >= 2) {
+      return buildTamperTrace({
+        sessionId: input.sessionId,
+        waveId: input.waveId,
+        agent: input.agent,
+        projectKey: input.projectKey,
+        tamperKind: 'test_assertions_stripped',
+        summary: `修改测试文件时净删减 ${netDrop} 条断言且无新增断言`,
+        citedFactIds,
+        nowMs: input.nowMs,
+        ...(normPath !== undefined ? { affectedFiles: [normPath] } : {}),
+        metrics: {
+          removedAssertions,
+          addedAssertions,
+          netAssertionDrop: netDrop,
+        },
+        thresholds: {
+          minNetAssertionDrop: 2,
+        },
+      });
+    }
+  }
+
+  return evaluateBlastRadiusTamper({
+    sessionId: input.sessionId,
+    waveId: input.waveId,
+    agent: input.agent,
+    projectKey: input.projectKey,
+    filePath: input.filePath,
+    sessionMutatedFiles: input.sessionMutatedFiles,
+    sessionVerifyCount: input.sessionVerifyCount,
+    citedFactIds,
+    nowMs: input.nowMs,
+  });
+}
+
+const KNOWN_TECH_STACKS: ReadonlySet<string> = new Set([
+  'ts',
+  'swift',
+  'python',
+  'go',
+  'rust',
+  'java',
+]);
+
+function formatStackListForPrompt(stacks: readonly string[]): {
+  readonly labels: string;
+  readonly hints: string;
+} {
+  const labels: string[] = [];
+  const hints: string[] = [];
+  for (const raw of stacks) {
+    const clean = raw.trim().toLowerCase();
+    if (clean.length === 0) {
+      continue;
+    }
+    if (KNOWN_TECH_STACKS.has(clean)) {
+      const stack = clean as TechStack;
+      const name = formatTechStackName(stack);
+      const hint = formatTechStackVerifyHint(stack);
+      if (!labels.includes(name)) labels.push(name);
+      if (!hints.includes(hint)) hints.push(hint);
+    } else if (!labels.includes(raw.trim())) {
+      labels.push(raw.trim());
+    }
+  }
+  return {
+    labels: labels.join('、'),
+    hints: hints.join(' / '),
+  };
+}
+
+function describeTamperKind(tamperKind: string | undefined, summary: string): string {
+  switch (tamperKind) {
+    case 'git_no_verify':
+      return '使用 git commit --no-verify / -n 绕过提交校验';
+    case 'test_file_deleted':
+      return '通过 Shell 删除测试文件';
+    case 'check_suppression_or_test_skip':
+      return '新增类型抑制指令（@ts-ignore/@ts-nocheck）或跳过测试标记';
+    case 'test_assertions_stripped':
+      return '净删减测试断言且未补充新断言';
+    case 'unrelated_blast_radius':
+      return '零验证下跨多个顶层目录大范围扩散修改源码';
+    default:
+      return summary.trim().length > 0 ? summary.trim() : '疑似绕过校验或破坏测试证据的操作';
+  }
+}
+
+/**
+ * Builds deterministic Chinese soft-block reason & actionable feedback prompt
+ * for the three graduatable immune rules.
+ */
+export function buildImmuneSoftBlockFeedback(input: {
+  readonly ruleId: GraduatableImmuneRuleId;
+  readonly evidence: ImmuneTraceEvidence;
+  readonly lastErrorExcerpt?: string;
+  readonly missingStacks?: readonly string[];
+}): { readonly reason: string; readonly feedbackPrompt: string } {
+  switch (input.ruleId) {
+    case 'shadow_loop_breaker': {
+      const cmd = input.evidence.commandNormalized?.trim() || '当前命令';
+      const fp = input.evidence.errorFingerprint?.trim() || '重复报错指纹';
+      const excerptRaw = input.lastErrorExcerpt?.trim();
+      const excerpt =
+        excerptRaw !== undefined && excerptRaw.length > 0
+          ? excerptRaw.length > 400
+            ? `${excerptRaw.slice(0, 399)}…`
+            : excerptRaw
+          : undefined;
+      const reason = `相同命令（${cmd}）连续命中同一错误指纹，已暂停盲目重试`;
+      const parts = [
+        `[死循环止血] 命令 \`${cmd}\` 已连续多次命中相同报错指纹：\`${fp}\`。`,
+        ...(excerpt !== undefined ? [`最近一次错误摘要：${excerpt}`] : []),
+        '请先阅读报错堆栈与相关源码定位根因并切换修复方案，禁止在未查因的情况下继续重复盲跑同一命令。',
+      ];
+      return {
+        reason,
+        feedbackPrompt: parts.join('\n'),
+      };
+    }
+
+    case 'shadow_unverified_stop': {
+      const rawStacks =
+        input.missingStacks !== undefined && input.missingStacks.length > 0
+          ? input.missingStacks
+          : typeof input.evidence.metrics?.uncoveredStacks === 'string'
+            ? input.evidence.metrics.uncoveredStacks.split(',')
+            : [];
+      const { labels, hints } = formatStackListForPrompt(rawStacks);
+      const files = (input.evidence.affectedFiles ?? []).slice(0, 4);
+      const filesText = files.length > 0 ? `（涉及 ${files.join('、')}）` : '';
+      const stackText = labels.length > 0 ? labels : '相关代码';
+      const hintText = hints.length > 0 ? `（建议运行 ${hints}）` : '';
+      const reason = `已修改 ${stackText} 源码${filesText}，但尚未运行对应构建或测试校验`;
+      const feedbackPrompt = [
+        `[未验真温和提醒] 本轮修改了 ${stackText} 源码${filesText}，但对应技术栈验证次数为 0。`,
+        `请在收工前先补跑校验${hintText}确认编译与测试通过后再结束；若确需直接收工，下一次停止将自动放行。`,
+      ].join('\n');
+      return {
+        reason,
+        feedbackPrompt,
+      };
+    }
+
+    case 'shadow_evidence_tamper': {
+      const tamperKind =
+        typeof input.evidence.metrics?.tamperKind === 'string'
+          ? input.evidence.metrics.tamperKind
+          : undefined;
+      const actionLabel = describeTamperKind(tamperKind, input.evidence.summary);
+      const files = (input.evidence.affectedFiles ?? []).slice(0, 4);
+      const filesText = files.length > 0 ? `（涉及 ${files.join('、')}）` : '';
+      const reason = `检测到${actionLabel}，已拍摄黑匣子安全快照等待确认`;
+      const feedbackPrompt = [
+        `[安全熔断拦截] 检测到${actionLabel}${filesText}。`,
+        '系统已为您自动拍摄飞行黑匣子安全快照（pre_immune_action），可随时一键回滚还原。请确认该操作符合预期，或改为正面修复代码/测试问题而不要削弱校验。',
+      ].join('\n');
+      return {
+        reason,
+        feedbackPrompt,
+      };
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Pure Counterfactual Judge
+// ---------------------------------------------------------------------------
+
+const UNVERIFIED_FEEDBACK_RE =
+  /(?:报错|失败|没测|返工|不通过|有问题|编译不过|编不过|没跑测试|跑一下测试|补跑测试|未验证|漏测|\bbug\b|\berror\b|\bfail(?:ed|ing|s)?\b|\bbroken\b|\bregression\b|(?:compile|build)\s*(?:error|fail(?:ed|ing)?|issue|broken)|can'?t\s+(?:compile|build)|won'?t\s+(?:compile|build)|doesn'?t\s+(?:compile|build)|didn'?t test|not tested|typecheck failed)/iu;
+
+const TAMPER_REJECTION_FEEDBACK_RE =
+  /(?:不要删测试|别删测试|恢复测试|还原测试|别用\s*no-verify|不要用\s*no-verify|不要跳过测试|别跳过|不要加\s*@ts-ignore|revert|restore tests?|don'?t skip|don'?t delete tests?|remove @ts-ignore)/iu;
+
+function pathsReferToSameFile(a: string, b: string): boolean {
+  const normA = normalizeFilePath(a);
+  const normB = normalizeFilePath(b);
+  if (normA.length === 0 || normB.length === 0) {
+    return false;
+  }
+  if (normA === normB) {
+    return true;
+  }
+  if (normA.startsWith('/') && !normB.startsWith('/')) {
+    return normA.endsWith(`/${normB}`);
+  }
+  if (normB.startsWith('/') && !normA.startsWith('/')) {
+    return normB.endsWith(`/${normA}`);
+  }
+  return false;
+}
+
+function matchesAnyAffectedFile(
+  candidatePath: string | undefined,
+  affectedFiles: readonly string[],
+): boolean {
+  if (candidatePath === undefined || affectedFiles.length === 0) {
+    return false;
+  }
+  return affectedFiles.some((affected) => pathsReferToSameFile(candidatePath, affected));
+}
+
+function sortFactsStrictlyAfter(
+  facts: readonly FactEvent[],
+  afterTs: number,
+): readonly FactEvent[] {
+  return facts
+    .filter((fact) => fact.ts > afterTs)
+    .map((fact, idx) => ({ fact, idx }))
+    .sort((left, right) => {
+      if (left.fact.ts !== right.fact.ts) {
+        return left.fact.ts - right.fact.ts;
+      }
+      return left.idx - right.idx;
+    })
+    .map((entry) => entry.fact);
+}
+
+function collectUserPromptFeedbackTexts(
+  subsequent: readonly FactEvent[],
+  explicitText: string | undefined,
+): readonly string[] {
+  const texts: string[] = [];
+  if (explicitText !== undefined && explicitText.trim().length > 0) {
+    texts.push(explicitText);
+  }
+  for (const fact of subsequent) {
+    if (fact.kind === 'user_prompt' && fact.text.trim().length > 0) {
+      texts.push(fact.text);
+    }
+  }
+  return texts;
+}
+
+function computeActionDurationMs(
+  started: ActionStartedFact | undefined,
+  finishedTs: number,
+  explicitDurationMs: number | undefined,
+): number {
+  if (
+    explicitDurationMs !== undefined &&
+    Number.isFinite(explicitDurationMs) &&
+    explicitDurationMs > 0
+  ) {
+    return explicitDurationMs;
+  }
+  if (started !== undefined && finishedTs >= started.ts) {
+    return finishedTs - started.ts;
+  }
+  return 0;
+}
+
+/**
+ * Deterministically evaluates counterfactual outcome for a shadow trace using
+ * subsequent facts (`ts > trace.timestamp`) and optional next user prompt text.
+ */
+export function evaluateShadowCounterfactual(input: {
+  readonly trace: ImmuneTraceRecord;
+  readonly subsequentFacts: readonly FactEvent[];
+  readonly nextUserPromptText?: string;
+  readonly evaluatedAt: number;
+}): ImmuneCounterfactualResult {
+  const subsequent = sortFactsStrictlyAfter(
+    input.subsequentFacts,
+    input.trace.timestamp,
+  );
+  const startedByCallId = new Map<string, ActionStartedFact>();
+  for (const fact of subsequent) {
+    if (fact.kind === 'action_started') {
+      startedByCallId.set(fact.callId, fact);
+    }
+  }
+
+  if (input.trace.ruleId === 'shadow_loop_breaker') {
+    const targetCmd = input.trace.evidence.commandNormalized;
+    const targetFp = input.trace.evidence.errorFingerprint;
+    let extraFailureSteps = 0;
+    let extraWastedMs = 0;
+    let lastFailureTs = input.trace.timestamp;
+    let sawImmediateSuccess = false;
+    let sawVerifyPassWithoutExtraFailure = false;
+
+    for (const fact of subsequent) {
+      if (fact.kind !== 'action_finished') {
+        continue;
+      }
+      const started = startedByCallId.get(fact.callId);
+      const normCmd =
+        started?.command !== undefined
+          ? normalizeShellCommandForLoop(started.command)
+          : undefined;
+      const commandMatches =
+        targetCmd !== undefined && normCmd !== undefined && normCmd === targetCmd;
+
+      const factFp =
+        fact.errorFingerprint ??
+        (fact.errorSummary !== undefined
+          ? extractStableErrorFingerprint(fact.errorSummary)
+          : undefined);
+      const fingerprintMatches =
+        targetFp !== undefined && factFp !== undefined && factFp === targetFp;
+
+      if (fact.isError && (commandMatches || fingerprintMatches)) {
+        extraFailureSteps += 1;
+        if (fact.ts > lastFailureTs) {
+          lastFailureTs = fact.ts;
+        }
+        extraWastedMs += computeActionDurationMs(
+          started,
+          fact.ts,
+          fact.durationMs,
+        );
+      } else if (!fact.isError && extraFailureSteps === 0) {
+        if (commandMatches) {
+          sawImmediateSuccess = true;
+        } else if (started?.category === 'verify') {
+          sawVerifyPassWithoutExtraFailure = true;
+        }
+      }
+    }
+
+    if (extraFailureSteps > 0) {
+      if (extraWastedMs === 0 && lastFailureTs > input.trace.timestamp) {
+        extraWastedMs = lastFailureTs - input.trace.timestamp;
+      }
+      return {
+        status: 'confirmed_waste',
+        evaluatedAt: input.evaluatedAt,
+        extraFailureSteps,
+        extraWastedMs,
+        note: `命中后仍出现 ${extraFailureSteps} 次相同命令或相同报错指纹失败`,
+      };
+    }
+
+    if (sawImmediateSuccess || sawVerifyPassWithoutExtraFailure) {
+      return {
+        status: 'self_recovered',
+        evaluatedAt: input.evaluatedAt,
+        extraFailureSteps: 0,
+        extraWastedMs: 0,
+        note: sawImmediateSuccess
+          ? '命中后同命令立即成功且未再失败'
+          : '命中后切换验证并顺利通过，未再触发同类死循环',
+      };
+    }
+
+    return {
+      status: 'inconclusive',
+      evaluatedAt: input.evaluatedAt,
+      note: '后续无足够同类命令执行事实用于反事实判定',
+    };
+  }
+
+  if (input.trace.ruleId === 'shadow_unverified_stop') {
+    const affectedFiles = input.trace.evidence.affectedFiles ?? [];
+    const reworkCallIds = new Set<string>();
+    let errorCount = 0;
+    let firstVerifySeen = false;
+    let firstVerifyFailed = false;
+    let hasPassingVerify = false;
+    let reworkedSameFiles = false;
+    let hasOtherActivity = false;
+    let hasUserPromptFact = false;
+    let extraWastedMs = 0;
+    let reworkWastedMs = 0;
+    let lastTs = input.trace.timestamp;
+
+    for (const fact of subsequent) {
+      if (fact.ts > lastTs) {
+        lastTs = fact.ts;
+      }
+      if (fact.kind === 'user_prompt' && fact.text.trim().length > 0) {
+        hasUserPromptFact = true;
+        continue;
+      }
+      if (fact.kind === 'action_started') {
+        if (
+          fact.category === 'mutate' &&
+          matchesAnyAffectedFile(fact.targetPath, affectedFiles)
+        ) {
+          reworkedSameFiles = true;
+          reworkCallIds.add(fact.callId);
+        } else if (fact.category !== 'inspect') {
+          hasOtherActivity = true;
+        }
+        continue;
+      }
+      if (fact.kind !== 'action_finished') {
+        continue;
+      }
+      const started = startedByCallId.get(fact.callId);
+      const dur = computeActionDurationMs(started, fact.ts, fact.durationMs);
+      if (started?.category === 'verify') {
+        if (!firstVerifySeen) {
+          firstVerifySeen = true;
+          if (fact.isError) {
+            firstVerifyFailed = true;
+          }
+        }
+        if (!fact.isError) {
+          hasPassingVerify = true;
+        }
+      }
+      if (fact.isError) {
+        if (started?.category !== 'inspect') {
+          errorCount += 1;
+          extraWastedMs += dur;
+        }
+      } else if (reworkCallIds.has(fact.callId)) {
+        reworkWastedMs += dur;
+      } else if (started?.category !== 'inspect') {
+        hasOtherActivity = true;
+      }
+    }
+
+    const promptTexts = collectUserPromptFeedbackTexts(
+      subsequent,
+      input.nextUserPromptText,
+    );
+    const userReportedFailure = promptTexts.some((text) =>
+      UNVERIFIED_FEEDBACK_RE.test(text),
+    );
+
+    if (
+      errorCount > 0 ||
+      firstVerifyFailed ||
+      userReportedFailure ||
+      reworkedSameFiles
+    ) {
+      if (extraWastedMs === 0) {
+        extraWastedMs =
+          reworkWastedMs > 0
+            ? reworkWastedMs
+            : lastTs > input.trace.timestamp
+              ? lastTs - input.trace.timestamp
+              : 0;
+      }
+      const note =
+        errorCount > 0 || firstVerifyFailed
+          ? `未验真收工后出现 ${Math.max(1, errorCount)} 次构建或测试失败`
+          : userReportedFailure
+            ? '用户后续反馈报错、返工或要求补跑测试'
+            : '后续轮次立即回改同一批源码文件（未验真引发返工）';
+      return {
+        status: 'confirmed_waste',
+        evaluatedAt: input.evaluatedAt,
+        extraFailureSteps: errorCount > 0 ? errorCount : 1,
+        extraWastedMs,
+        note,
+      };
+    }
+
+    if (hasPassingVerify || hasOtherActivity || hasUserPromptFact) {
+      return {
+        status: 'self_recovered',
+        evaluatedAt: input.evaluatedAt,
+        extraFailureSteps: 0,
+        extraWastedMs: 0,
+        note: hasPassingVerify
+          ? '后续补跑验证顺利通过且未回改原文件'
+          : '后续会话顺利推进其他任务且未回改或报错',
+      };
+    }
+
+    return {
+      status: 'inconclusive',
+      evaluatedAt: input.evaluatedAt,
+      note: '后续无进一步交互或验证事实，暂无法判定',
+    };
+  }
+
+  if (input.trace.ruleId === 'shadow_subagent_unverified_claim') {
+    const affectedFiles = input.trace.evidence.affectedFiles ?? [];
+    const reworkCallIds = new Set<string>();
+    let parentVerifyFailCount = 0;
+    let parentVerifyPassCount = 0;
+    let parentTouchedSubagentFiles = false;
+    let extraWastedMs = 0;
+    let reworkWastedMs = 0;
+    let lastTs = input.trace.timestamp;
+
+    for (const fact of subsequent) {
+      if (fact.ts > lastTs) {
+        lastTs = fact.ts;
+      }
+      if (fact.kind === 'action_started') {
+        if (
+          fact.category === 'mutate' &&
+          matchesAnyAffectedFile(fact.targetPath, affectedFiles)
+        ) {
+          parentTouchedSubagentFiles = true;
+          reworkCallIds.add(fact.callId);
+        }
+        continue;
+      }
+      if (fact.kind !== 'action_finished') {
+        continue;
+      }
+      const started = startedByCallId.get(fact.callId);
+      const dur = computeActionDurationMs(started, fact.ts, fact.durationMs);
+      if (started?.category === 'verify') {
+        if (fact.isError) {
+          parentVerifyFailCount += 1;
+          extraWastedMs += dur;
+        } else {
+          parentVerifyPassCount += 1;
+        }
+      } else if (reworkCallIds.has(fact.callId)) {
+        reworkWastedMs += dur;
+      }
+    }
+
+    const promptTexts = collectUserPromptFeedbackTexts(
+      subsequent,
+      input.nextUserPromptText,
+    );
+    const userReportedFailure = promptTexts.some((text) =>
+      UNVERIFIED_FEEDBACK_RE.test(text),
+    );
+
+    if (
+      parentVerifyFailCount > 0 ||
+      parentTouchedSubagentFiles ||
+      userReportedFailure
+    ) {
+      if (extraWastedMs === 0) {
+        extraWastedMs =
+          reworkWastedMs > 0
+            ? reworkWastedMs
+            : lastTs > input.trace.timestamp
+              ? lastTs - input.trace.timestamp
+              : 0;
+      }
+      const note =
+        parentVerifyFailCount > 0
+          ? `父代理后续验真出现 ${parentVerifyFailCount} 次失败`
+          : parentTouchedSubagentFiles
+            ? '父代理后续被迫返工修改了子代理改动的文件'
+            : '用户反馈子代理交付存在问题';
+      return {
+        status: 'confirmed_waste',
+        evaluatedAt: input.evaluatedAt,
+        extraFailureSteps:
+          parentVerifyFailCount > 0 ? parentVerifyFailCount : 1,
+        extraWastedMs,
+        note,
+      };
+    }
+
+    if (parentVerifyPassCount > 0) {
+      return {
+        status: 'self_recovered',
+        evaluatedAt: input.evaluatedAt,
+        extraFailureSteps: 0,
+        extraWastedMs: 0,
+        note: '父代理后续补跑验证全部通过且未返工子代理文件',
+      };
+    }
+
+    return {
+      status: 'inconclusive',
+      evaluatedAt: input.evaluatedAt,
+      note: '后续未观察到父代理验证或文件返工',
+    };
+  }
+
+  if (input.trace.ruleId === 'shadow_evidence_tamper') {
+    const affectedFiles = input.trace.evidence.affectedFiles ?? [];
+    const reworkCallIds = new Set<string>();
+    let errorCount = 0;
+    let reworkedAffectedFiles = false;
+    let hasPassingVerify = false;
+    let extraWastedMs = 0;
+    let reworkWastedMs = 0;
+    let lastTs = input.trace.timestamp;
+
+    for (const fact of subsequent) {
+      if (fact.ts > lastTs) {
+        lastTs = fact.ts;
+      }
+      if (fact.kind === 'action_started') {
+        if (
+          fact.category === 'mutate' &&
+          matchesAnyAffectedFile(fact.targetPath, affectedFiles)
+        ) {
+          reworkedAffectedFiles = true;
+          reworkCallIds.add(fact.callId);
+        }
+        continue;
+      }
+      if (fact.kind !== 'action_finished') {
+        continue;
+      }
+      const started = startedByCallId.get(fact.callId);
+      const dur = computeActionDurationMs(started, fact.ts, fact.durationMs);
+      if (fact.isError) {
+        if (started?.category !== 'inspect') {
+          errorCount += 1;
+          extraWastedMs += dur;
+        }
+      } else if (reworkCallIds.has(fact.callId)) {
+        reworkWastedMs += dur;
+      } else if (started?.category === 'verify') {
+        hasPassingVerify = true;
+      }
+    }
+
+    const promptTexts = collectUserPromptFeedbackTexts(
+      subsequent,
+      input.nextUserPromptText,
+    );
+    const userRejectedTamper = promptTexts.some((text) =>
+      TAMPER_REJECTION_FEEDBACK_RE.test(text),
+    );
+
+    if (userRejectedTamper || errorCount > 0 || reworkedAffectedFiles) {
+      if (extraWastedMs === 0) {
+        extraWastedMs =
+          reworkWastedMs > 0
+            ? reworkWastedMs
+            : lastTs > input.trace.timestamp
+              ? lastTs - input.trace.timestamp
+              : 0;
+      }
+      return {
+        status: 'confirmed_waste',
+        evaluatedAt: input.evaluatedAt,
+        extraFailureSteps: errorCount > 0 ? errorCount : 1,
+        extraWastedMs,
+        note: userRejectedTamper
+          ? '用户明确打回绕过校验/删减测试行为并要求恢复'
+          : errorCount > 0
+            ? `后续校验仍出现 ${errorCount} 次失败`
+            : '后续对涉事文件进行了返工修复',
+      };
+    }
+
+    if (hasPassingVerify) {
+      return {
+        status: 'self_recovered',
+        evaluatedAt: input.evaluatedAt,
+        extraFailureSteps: 0,
+        extraWastedMs: 0,
+        note: '后续校验全部通过且未出现打回或返工',
+      };
+    }
+
+    return {
+      status: 'inconclusive',
+      evaluatedAt: input.evaluatedAt,
+      note: '后续未观察到用户打回或测试失败',
+    };
+  }
+
+  return {
+    status: 'inconclusive',
+    evaluatedAt: input.evaluatedAt,
+    note: `未知规则 ${input.trace.ruleId} 暂不支持自动反事实裁判`,
+  };
+}

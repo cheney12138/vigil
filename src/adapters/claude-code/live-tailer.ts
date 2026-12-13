@@ -9,11 +9,12 @@
 // 4. 每文件维护 `ClaudeCodeSessionParser` 状态机，仅发射新增 `FactEvent[]`。
 // ============================================================================
 
-import { open, readdir, readFile, stat } from 'node:fs/promises';
+import { open, readdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 
 import type { FactEvent } from '../../domain/types.js';
 import type { LiveFactsBatch, LiveIngestionPort } from '../../ports/live.js';
+import { readFileLinesChunked } from '../shared/chunked-file-reader.js';
 import {
   CLAUDE_CODE_AGENT_TYPE,
   ClaudeCodeSessionParser,
@@ -247,28 +248,44 @@ export class ClaudeCodeLiveTailer implements LiveIngestionPort {
   }
 
   private async replayFull(cursor: FileCursor): Promise<void> {
-    let buffer: Buffer;
+    const parser = this.createParser(cursor.filePath);
+    const events: FactEvent[] = [];
+    const warnings: string[] = [];
+    let batchLines: string[] = [];
+    let batchChars = 0;
+    const flushBatch = (): void => {
+      if (batchLines.length === 0) return;
+      const res = parser.feed(batchLines.join('\n'));
+      for (const ev of res.events) events.push(ev);
+      for (const w of res.warnings) warnings.push(w);
+      batchLines = [];
+      batchChars = 0;
+    };
+
+    let readResult;
     try {
-      buffer = await readFile(cursor.filePath);
+      readResult = await readFileLinesChunked(cursor.filePath, (line) => {
+        batchLines.push(line);
+        batchChars += line.length;
+        if (batchChars >= 128 * 1024) {
+          flushBatch();
+        }
+      });
     } catch {
       this.tracked.delete(cursor.filePath);
       return;
     }
 
-    const lastNewline = buffer.lastIndexOf(NEWLINE);
-    const completeEnd = lastNewline >= 0 ? lastNewline + 1 : 0;
-    const completeText = completeEnd > 0 ? buffer.subarray(0, completeEnd).toString('utf8') : '';
-    const tail = completeEnd > 0 ? buffer.subarray(completeEnd) : buffer;
+    cursor.byteOffset = readResult.nextOffset;
+    cursor.remainder = readResult.remainderBytes;
+    cursor.parser = parser;
 
-    cursor.byteOffset = completeEnd;
-    cursor.remainder = Buffer.from(tail);
-    cursor.parser = this.createParser(cursor.filePath);
-
-    if (completeEnd === 0) {
+    if (readResult.nextOffset === 0) {
+      cursor.ready = false;
       return;
     }
 
-    const { events, warnings } = cursor.parser.feed(completeText);
+    flushBatch();
     cursor.ready = true;
 
     if (events.length > 0) {

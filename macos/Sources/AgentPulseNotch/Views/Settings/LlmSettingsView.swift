@@ -68,14 +68,14 @@ enum LlmUsageAuditWindow: String, CaseIterable, Identifiable {
 
 enum LlmUsageAuditHelper {
     static let knownReasonLabels: [String: String] = [
-        "project_retrospective": "项目深度复盘",
+        "project_retrospective": "项目复盘",
         "alert_review": "异常告警诊断",
-        "episode_closed": "片段复盘诊断",
+        "episode_closed": "任务总结",
         "manual_request": "灵动岛手动解读",
-        "distill_semantic_judge": "经验语义精判",
+        "distill_semantic_judge": "规则提取判断",
         "asset_review": "经验 AI 复核",
         "asset_refine": "经验追问改写",
-        "connectivity_test": "模型连通测试",
+        "connectivity_test": "连接测试",
     ]
 
     static func windowStats(
@@ -180,9 +180,9 @@ enum LlmUsageAuditHelper {
         let clampedLimit = min(500, max(0, limit))
         let clampedUsed = max(0, usedToday)
         if clampedLimit <= 0 {
-            return "今日已用 \(clampedUsed) 次 · 自动旁路诊断已暂停（不影响手动点击与项目深度复盘）"
+            return "今日已用 \(clampedUsed) 次 · 异常自动分析已暂停（不影响手动点击与项目复盘）"
         }
-        return "今日已用 \(clampedUsed) / \(clampedLimit) 次（不影响手动点击与项目深度复盘）"
+        return "今日已用 \(clampedUsed) / \(clampedLimit) 次（不影响手动点击与项目复盘）"
     }
 
     static func filteredRecords(
@@ -247,16 +247,11 @@ struct LlmSettingsView: View {
     @State private var lastSaveOrigin: LlmSaveOrigin = .assignment
 
     // Vigil AI 用量审计态
+    @State private var isAuditSectionExpanded: Bool = false
     @State private var selectedAuditWindow: LlmUsageAuditWindow = .allTime
     @State private var selectedAuditCategoryReason: String? = nil
     @State private var showAllAuditRecords: Bool = false
     @State private var isAuditSectionHighlighted: Bool = false
-
-    private var auditExpandAnimation: Animation {
-        reduceMotion
-            ? .easeOut(duration: 0.12)
-            : .spring(response: 0.24, dampingFraction: 0.84)
-    }
 
     private var snapshot: LlmConfigSnapshot? {
         store.llmConfig
@@ -282,10 +277,7 @@ struct LlmSettingsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if showPageHeader {
-                SettingsPageHeader(
-                    title: "外部模型配置",
-                    subtitle: "自动发现本机已登录模型渠道，为「项目深度复盘、单条经验解读与实时异常诊断」指定模型，或接入外部与本地模型。复盘与解读仅在手动点击时调用，不点不调用不花钱。"
-                )
+                SettingsPageHeader(title: "外部模型配置")
             }
 
             externalModelAndRoleSection
@@ -296,20 +288,21 @@ struct LlmSettingsView: View {
                 .overlay(
                     RoundedRectangle(cornerRadius: VigilSettingsRadius.card, style: .continuous)
                         .stroke(
-                            isAuditSectionHighlighted ? PulsePalette.sky.opacity(0.60) : Color.clear,
-                            lineWidth: 1.5
+                            isAuditSectionHighlighted ? PulsePalette.sky.opacity(0.32) : Color.clear,
+                            lineWidth: 1
                         )
-                        .padding(.top, 26)
+                        .padding(.top, 18)
                 )
                 .task(id: settingsNavigation?.highlightedAiUsageAuditNonce ?? 0) {
                     let nonce = settingsNavigation?.highlightedAiUsageAuditNonce ?? 0
                     guard nonce > 0 else { return }
-                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                    isAuditSectionExpanded = true
+                    withAnimation(reduceMotion ? nil : VigilSettingsMotion.hover) {
                         isAuditSectionHighlighted = true
                     }
                     try? await Task.sleep(nanoseconds: 2_400_000_000)
                     guard !Task.isCancelled, (settingsNavigation?.highlightedAiUsageAuditNonce ?? 0) == nonce else { return }
-                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.28)) {
+                    withAnimation(reduceMotion ? nil : VigilSettingsMotion.stateChange) {
                         isAuditSectionHighlighted = false
                     }
                 }
@@ -319,6 +312,9 @@ struct LlmSettingsView: View {
         .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
         .onAppear {
             syncDraftsFromSnapshot(force: true)
+            if (settingsNavigation?.highlightedAiUsageAuditNonce ?? 0) > 0 {
+                isAuditSectionExpanded = true
+            }
             if store.isConnected {
                 store.refreshLlmConfig()
                 store.refreshLlmUsageAudit()
@@ -359,14 +355,14 @@ struct LlmSettingsView: View {
             profile: assetProfile
         )
 
-        let masterTitle = "启用外部模型（复盘、经验解读与实时异常诊断）"
-        let masterDescription = "开启后按下方场景分配调用外部或本地模型；关闭时仅运行本地 0-Token 规则引擎。"
+        let masterTitle = "启用外部模型"
 
-        return VigilSettingsSection("外部模型与场景分配", isFirst: true) {
+        return VigilSettingsSection("AI 模型与用途设置", isFirst: true) {
             // Row 1：总控行（右侧仅保留开关）
             VigilSettingsRow(
                 title: masterTitle,
-                description: masterDescription
+                description: isEnabled ? nil : "已暂停 · 当前仅使用本地规则，不调用外部模型",
+                tooltip: "开启后按用途调用外部或本地模型，用于项目复盘、单条经验解读与异常自动分析（复盘与解读仅在手动点击时调用）。"
             ) {
                 VigilAnimatedToggle(
                     isOn: isEnabled,
@@ -376,32 +372,6 @@ struct LlmSettingsView: View {
                     lastSaveOrigin = .assignment
                     store.saveLlmConfig(["enabled": nextValue])
                 }
-            } footer: {
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(alignment: .top, spacing: 6) {
-                        Image(systemName: "info.circle")
-                            .font(VigilSettingsTypography.captionMedium)
-                            .foregroundStyle(PulsePalette.sky.opacity(0.88))
-                            .padding(.top, 1)
-                        Text("此模型配置统一用于项目深度复盘、单条经验解读与实时异常诊断（复盘与解读仅在手动点击时调用）")
-                            .font(VigilSettingsTypography.caption)
-                            .foregroundStyle(VigilSettingsTheme.rowDescription)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-
-                    if !isEnabled {
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(PulsePalette.amber)
-                                .frame(width: 5.5, height: 5.5)
-                            Text("已暂停 · 当前仅运行本地 0-Token 规则引擎")
-                                .font(VigilSettingsTypography.caption)
-                                .foregroundStyle(VigilSettingsTheme.rowDescription)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                }
-                .padding(.top, 2)
             }
 
             if snapshot == nil {
@@ -416,69 +386,71 @@ struct LlmSettingsView: View {
                 saveFeedbackBanner(ok: feedback.ok, message: feedback.message)
             }
 
-            VigilSettingsDivider()
-
-            // Row 2：灵动岛异常解读（行内分配 + 实时测试）
-            roleAssignmentBlock(
-                title: "灵动岛异常解读",
-                description: "点击灵动岛任务卡左侧 AI 图标时触发，不点不调用不花钱；用于生成卡死诊断、异常归因与高光叙事，建议选用低延迟模型。",
-                testTargetKey: "diagnosis",
-                profileId: $draftDiagnosisProfileId,
-                modelId: $draftDiagnosisModel,
-                apiFormat: $draftDiagnosisApiFormat,
-                resolvedFormat: diagnosisResolvedFormat,
-                selectedProfile: diagnosisProfile,
-                fallbackActive: snapshot?.activeDiagnosis
-            )
-
-            VigilSettingsDivider()
-
-            dailyAutoDiagnoseQuotaBlock
-
-            VigilSettingsDivider()
-
-            // Row 3：项目深度复盘与单条经验解读
-            VigilSettingsRow(
-                title: "项目深度复盘与单条经验解读",
-                description: shareAssetReviewWithDiagnosis
-                    ? "与实时异常诊断共用：当前沿用 \(sharedDiagnosisSummary(diagnosisProfile: diagnosisProfile))"
-                    : "独立指定用于项目深度复盘、单条经验解读与改写的推理模型"
-            ) {
-                VigilAnimatedToggle(
-                    isOn: shareAssetReviewWithDiagnosis,
-                    accessibilityTitle: "与实时异常诊断共用同一模型",
-                    isDisabled: !store.isConnected || store.isLlmConfigSaving
-                ) { nextValue in
-                    shareAssetReviewWithDiagnosis = nextValue
-                    if !nextValue && draftAssetReviewProfileId.isEmpty {
-                        if let first = profile(forId: draftDiagnosisProfileId) ?? profiles.first {
-                            draftAssetReviewProfileId = first.id
-                            draftAssetReviewModel = first.defaultModel
-                            draftAssetReviewApiFormat = first.apiFormat
-                        }
-                    }
-                    applyRoleAssignmentsIfValid()
-                }
-            }
-
-            if !shareAssetReviewWithDiagnosis {
+            if isEnabled || hasAssignmentChanges {
                 VigilSettingsDivider()
+
+                // Row 2：灵动岛异常解读（行内分配 + 实时测试）
                 roleAssignmentBlock(
-                    title: "独立指定复盘与解读模型",
-                    description: "用于项目深度复盘、单条经验解读与追问改写（仅在手动点击时调用），可独立切换为强推理模型。",
-                    testTargetKey: "asset_review",
-                    profileId: $draftAssetReviewProfileId,
-                    modelId: $draftAssetReviewModel,
-                    apiFormat: $draftAssetReviewApiFormat,
-                    resolvedFormat: assetResolvedFormat,
-                    selectedProfile: assetProfile,
-                    fallbackActive: snapshot?.activeAssetReview
+                    title: "灵动岛异常解读",
+                    description: "点击任务卡左侧 AI 图标触发，建议选用低延迟模型",
+                    testTargetKey: "diagnosis",
+                    profileId: $draftDiagnosisProfileId,
+                    modelId: $draftDiagnosisModel,
+                    apiFormat: $draftDiagnosisApiFormat,
+                    resolvedFormat: diagnosisResolvedFormat,
+                    selectedProfile: diagnosisProfile,
+                    fallbackActive: snapshot?.activeDiagnosis
                 )
-            }
 
-            if hasAssignmentChanges {
                 VigilSettingsDivider()
-                unsavedAssignmentBar
+
+                dailyAutoDiagnoseQuotaBlock
+
+                VigilSettingsDivider()
+
+                // Row 3：项目复盘与单条经验解读
+                VigilSettingsRow(
+                    title: "项目复盘与经验解读",
+                    description: shareAssetReviewWithDiagnosis
+                        ? "共用 \(sharedDiagnosisSummary(diagnosisProfile: diagnosisProfile))"
+                        : "独立指定推理模型（仅手动点击时调用）"
+                ) {
+                    VigilAnimatedToggle(
+                        isOn: shareAssetReviewWithDiagnosis,
+                        accessibilityTitle: "与实时异常诊断共用同一模型",
+                        isDisabled: !store.isConnected || store.isLlmConfigSaving
+                    ) { nextValue in
+                        shareAssetReviewWithDiagnosis = nextValue
+                        if !nextValue && draftAssetReviewProfileId.isEmpty {
+                            if let first = profile(forId: draftDiagnosisProfileId) ?? profiles.first {
+                                draftAssetReviewProfileId = first.id
+                                draftAssetReviewModel = first.defaultModel
+                                draftAssetReviewApiFormat = first.apiFormat
+                            }
+                        }
+                        applyRoleAssignmentsIfValid()
+                    }
+                }
+
+                if !shareAssetReviewWithDiagnosis {
+                    VigilSettingsDivider()
+                    roleAssignmentBlock(
+                        title: "独立复盘与解读模型",
+                        description: nil,
+                        testTargetKey: "asset_review",
+                        profileId: $draftAssetReviewProfileId,
+                        modelId: $draftAssetReviewModel,
+                        apiFormat: $draftAssetReviewApiFormat,
+                        resolvedFormat: assetResolvedFormat,
+                        selectedProfile: assetProfile,
+                        fallbackActive: snapshot?.activeAssetReview
+                    )
+                }
+
+                if hasAssignmentChanges {
+                    VigilSettingsDivider()
+                    unsavedAssignmentBar
+                }
             }
         }
     }
@@ -494,84 +466,63 @@ struct LlmSettingsView: View {
     private var dailyAutoDiagnoseQuotaBlock: some View {
         let currentLimit = snapshot?.resolvedDailyAutoDiagnoseLimit ?? 40
         let usedToday = LlmUsageAuditHelper.todayAutoDiagnoseUsedCount(in: store.llmUsageAudit)
-        let statusText = LlmUsageAuditHelper.dailyAutoDiagnoseStatusText(
-            usedToday: usedToday,
-            limit: currentLimit
-        )
         let isExhausted = currentLimit > 0 && usedToday >= currentLimit
         let isControlsDisabled = !store.isConnected || store.isLlmConfigSaving
+        let compactStatusText = currentLimit <= 0
+            ? "异常自动分析已暂停 · 今日已用 \(usedToday) 次"
+            : "今日已用 \(usedToday) / \(currentLimit) 次"
 
-        return VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("实时异常自动诊断每日上限")
-                    .font(VigilSettingsTypography.rowTitleStrong)
-                    .foregroundStyle(VigilSettingsTheme.rowTitle)
-                Text("仅约束异常告警与片段结束时的后台自动旁路调用；达上限后当天自动静默省流，次日自动恢复。")
-                    .font(VigilSettingsTypography.body)
-                    .foregroundStyle(VigilSettingsTheme.rowDescription)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 6) {
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    Text("异常自动分析每日上限")
+                        .font(VigilSettingsTypography.rowTitleStrong)
+                        .foregroundStyle(VigilSettingsTheme.rowTitle)
+                    Image(systemName: "info.circle")
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(Color.white.opacity(0.38))
+                }
+                .contentShape(Rectangle())
+                .help("仅限制后台自动异常分析的每日次数；达上限后当天自动暂停，次日恢复，不影响手动点击解读与项目复盘。")
 
-            HStack(spacing: 6) {
-                ForEach(Self.dailyAutoDiagnoseLimitOptions, id: \.value) { option in
-                    let isSelected = currentLimit == option.value
-                    Button {
-                        lastSaveOrigin = .assignment
-                        store.saveLlmConfig(["dailyAutoDiagnoseLimit": option.value])
-                    } label: {
-                        Text(option.label)
-                            .font(isSelected ? VigilSettingsTypography.captionStrong : VigilSettingsTypography.captionMedium)
-                            .monospacedDigit()
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .foregroundStyle(
-                                isSelected
-                                    ? VigilSettingsTheme.cardTitle
-                                    : VigilSettingsTheme.rowDescription
-                            )
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(isSelected ? PulsePalette.sky.opacity(0.22) : Color.white.opacity(0.05))
-                                    .overlay(
-                                        Capsule(style: .continuous)
-                                            .stroke(
-                                                isSelected ? PulsePalette.sky.opacity(0.55) : Color.white.opacity(0.08),
-                                                lineWidth: 1
-                                            )
-                                    )
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .focusable(false)
-                    .focusEffectDisabled()
-                    .disabled(isControlsDisabled)
-                    .opacity(isControlsDisabled ? 0.56 : 1.0)
+                Spacer(minLength: 8)
+
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(
+                            currentLimit <= 0
+                                ? PulsePalette.amber
+                                : (isExhausted ? PulsePalette.amber : PulsePalette.emerald)
+                        )
+                        .frame(width: 5.5, height: 5.5)
+                    Text(compactStatusText)
+                        .font(VigilSettingsTypography.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(
+                            (currentLimit <= 0 || isExhausted)
+                                ? PulsePalette.warn
+                                : VigilSettingsTheme.metaText
+                        )
                 }
             }
 
             HStack(spacing: 6) {
-                Circle()
-                    .fill(
-                        currentLimit <= 0
-                            ? PulsePalette.amber
-                            : (isExhausted ? PulsePalette.amber : PulsePalette.emerald)
-                    )
-                    .frame(width: 5.5, height: 5.5)
-                Text(statusText)
-                    .font(VigilSettingsTypography.caption)
-                    .monospacedDigit()
-                    .foregroundStyle(
-                        (currentLimit <= 0 || isExhausted)
-                            ? PulsePalette.warn
-                            : VigilSettingsTheme.rowDescription
-                    )
-                    .fixedSize(horizontal: false, vertical: true)
+                ForEach(Self.dailyAutoDiagnoseLimitOptions, id: \.value) { option in
+                    VigilFilterPill(
+                        title: option.label,
+                        isSelected: currentLimit == option.value
+                    ) {
+                        lastSaveOrigin = .assignment
+                        store.saveLlmConfig(["dailyAutoDiagnoseLimit": option.value])
+                    }
+                    .disabled(isControlsDisabled)
+                    .opacity(isControlsDisabled ? 0.56 : 1.0)
+                }
             }
+            .monospacedDigit()
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 13)
+        .padding(.vertical, 11)
     }
 
     @ViewBuilder
@@ -581,9 +532,10 @@ struct LlmSettingsView: View {
                 Image(systemName: "bolt.slash")
                     .font(VigilSettingsTypography.rowTitleStrong)
                     .foregroundStyle(PulsePalette.amber)
-                Text("尚未连接 Vigil 守护进程，连接后将自动读取本机发现的模型渠道与生效配置。")
+                Text("尚未连接 Vigil 后台服务，连接后将自动读取本机已登录的模型渠道与生效配置。")
                     .font(VigilSettingsTypography.body)
                     .foregroundStyle(VigilSettingsTheme.rowDescription)
+                    .lineSpacing(3)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.horizontal, 16)
@@ -595,6 +547,7 @@ struct LlmSettingsView: View {
                 Text("正在扫描本机已登录的模型渠道与本地配置…")
                     .font(VigilSettingsTypography.body)
                     .foregroundStyle(VigilSettingsTheme.rowDescription)
+                    .lineSpacing(3)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.horizontal, 16)
@@ -604,7 +557,7 @@ struct LlmSettingsView: View {
 
     private func roleAssignmentBlock(
         title: String,
-        description: String,
+        description: String?,
         testTargetKey: String,
         profileId: Binding<String>,
         modelId: Binding<String>,
@@ -625,16 +578,19 @@ struct LlmSettingsView: View {
             && !testProfileId.isEmpty
             && !testModel.isEmpty
 
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 10) {
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .center, spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(title)
                         .font(VigilSettingsTypography.rowTitleStrong)
                         .foregroundStyle(VigilSettingsTheme.rowTitle)
-                    Text(description)
-                        .font(VigilSettingsTypography.body)
-                        .foregroundStyle(VigilSettingsTheme.rowDescription)
-                        .fixedSize(horizontal: false, vertical: true)
+                    if let description, !description.isEmpty {
+                        Text(description)
+                            .font(VigilSettingsTypography.body)
+                            .foregroundStyle(VigilSettingsTheme.rowDescription)
+                            .lineSpacing(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
@@ -695,24 +651,21 @@ struct LlmSettingsView: View {
                             .font(VigilSettingsTypography.captionStrong)
                             .foregroundStyle(VigilSettingsTheme.rowDescription)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
                     .frame(minWidth: 0, maxWidth: .infinity)
-                    .background(inputFieldBackground)
+                    .vigilInputSurface()
                 }
                 .menuStyle(.borderlessButton)
                 .focusable(false)
                 .focusEffectDisabled()
+                .help(roleChannelHelpText(resolvedFormat: resolvedFormat, selectedProfile: selectedProfile, fallbackActive: fallbackActive))
 
                 HStack(spacing: 8) {
                     TextField("输入或选择模型 ID，如 deepseek-chat", text: modelId)
                         .textFieldStyle(.plain)
                         .font(VigilSettingsTypography.bodyCode)
                         .foregroundStyle(VigilSettingsTheme.rowTitle)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
                         .frame(minWidth: 0, maxWidth: .infinity)
-                        .background(inputFieldBackground)
+                        .vigilInputSurface()
                         .onChange(of: modelId.wrappedValue) { _, newModel in
                             if let match = selectedProfile?.models.first(where: { $0.id == newModel }) {
                                 apiFormat.wrappedValue = match.apiFormat ?? selectedProfile?.apiFormat
@@ -749,9 +702,7 @@ struct LlmSettingsView: View {
                                     .fixedSize(horizontal: true, vertical: false)
                             }
                             .foregroundStyle(VigilSettingsTheme.rowTitle)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(inputFieldBackground)
+                            .vigilInputSurface()
                         }
                         .menuStyle(.borderlessButton)
                         .fixedSize(horizontal: true, vertical: false)
@@ -762,7 +713,7 @@ struct LlmSettingsView: View {
             }
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
-            // 零胶囊单行状态元数据
+            // 仅在缺失渠道或缺失必需密钥时提示，避免与下方渠道列表重复打印 URL 与掩码密钥
             roleMetadataLine(
                 resolvedFormat: resolvedFormat,
                 selectedProfile: selectedProfile,
@@ -774,7 +725,25 @@ struct LlmSettingsView: View {
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 13)
+        .padding(.vertical, 11)
+    }
+
+    private func roleChannelHelpText(
+        resolvedFormat: String,
+        selectedProfile: LlmProviderProfileView?,
+        fallbackActive: LlmActiveRoleView?
+    ) -> String {
+        let baseUrl = selectedProfile?.baseUrl ?? fallbackActive?.baseUrl ?? ""
+        let rawSource = selectedProfile?.source ?? fallbackActive?.source ?? ""
+        let rawSourceDetail = selectedProfile?.sourceDetail ?? fallbackActive?.sourceDetail ?? ""
+        let friendlySource = sourceDisplayLabel(rawSource)
+        let sourceText = friendlySource.isEmpty ? rawSourceDetail : friendlySource
+        let parts = [
+            LlmApiFormat.shortBadge(for: resolvedFormat),
+            baseUrl,
+            sourceText,
+        ].filter { !$0.isEmpty }
+        return parts.isEmpty ? "选择模型渠道" : parts.joined(separator: " · ")
     }
 
     @ViewBuilder
@@ -785,42 +754,20 @@ struct LlmSettingsView: View {
     ) -> some View {
         let baseUrl = selectedProfile?.baseUrl ?? fallbackActive?.baseUrl ?? ""
         let rawSource = selectedProfile?.source ?? fallbackActive?.source ?? ""
-        let rawSourceDetail = selectedProfile?.sourceDetail ?? fallbackActive?.sourceDetail ?? ""
-        let friendlySource = sourceDisplayLabel(rawSource)
-        let sourceText = friendlySource.isEmpty ? rawSourceDetail : friendlySource
+        let authMode = selectedProfile?.authHeaderMode ?? fallbackActive?.authHeaderMode ?? LlmAuthHeaderMode.bearer.rawValue
         let hasApiKey = selectedProfile?.hasApiKey ?? fallbackActive?.hasApiKey ?? false
-        let maskedApiKey = selectedProfile?.maskedApiKey ?? fallbackActive?.maskedApiKey
 
-        if baseUrl.isEmpty && sourceText.isEmpty {
-            Text("尚未匹配到可用模型渠道，请刷新或添加外部模型")
+        if baseUrl.isEmpty && rawSource.isEmpty {
+            Text("尚未匹配到可用模型渠道，可在下方添加外部模型")
                 .font(VigilSettingsTypography.caption)
-                .foregroundStyle(VigilSettingsTheme.rowDescription)
+                .foregroundStyle(VigilSettingsTheme.metaText)
                 .lineLimit(1)
                 .truncationMode(.tail)
-        } else {
-            let prefixParts = [
-                LlmApiFormat.shortBadge(for: resolvedFormat),
-                baseUrl,
-                sourceText,
-            ].filter { !$0.isEmpty }
-
-            HStack(spacing: 4) {
-                Text(prefixParts.joined(separator: " · "))
-                    .font(VigilSettingsTypography.code)
-                    .foregroundStyle(VigilSettingsTheme.rowDescription)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .frame(minWidth: 0, alignment: .leading)
-                    .help(rawSourceDetail.isEmpty ? baseUrl : "配置来源：\(rawSourceDetail)")
-
-                Text("·")
-                    .font(VigilSettingsTypography.code)
-                    .foregroundStyle(VigilSettingsTheme.regexText)
-                    .fixedSize(horizontal: true, vertical: false)
-
-                keyInlineText(hasApiKey: hasApiKey, maskedApiKey: maskedApiKey)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
+        } else if !hasApiKey && authMode != LlmAuthHeaderMode.none.rawValue {
+            Text("当前渠道未配置 API Key")
+                .font(VigilSettingsTypography.caption)
+                .foregroundStyle(PulsePalette.amber)
+                .lineLimit(1)
         }
     }
 
@@ -850,6 +797,7 @@ struct LlmSettingsView: View {
                 Text("有未保存修改：点击「保存并生效」或按回车后才会应用")
                     .font(VigilSettingsTypography.control)
                     .foregroundStyle(PulsePalette.warn)
+                    .lineSpacing(3)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
@@ -892,6 +840,7 @@ struct LlmSettingsView: View {
 
             Text(displayMessage)
                 .font(VigilSettingsTypography.control)
+                .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
 
             Spacer(minLength: 0)
@@ -919,6 +868,17 @@ struct LlmSettingsView: View {
     private var aiUsageAuditSection: some View {
         let audit = store.llmUsageAudit
         let stats = LlmUsageAuditHelper.windowStats(in: audit, window: selectedAuditWindow)
+        let allTimeStats = LlmUsageAuditHelper.windowStats(in: audit, window: .allTime)
+        let allTimeCalls = LlmUsageAuditHelper.remoteCallSummary(for: allTimeStats)
+        let collapsedSummary: String = {
+            if audit == nil && store.isLoadingLlmUsageAudit {
+                return "正在读取…"
+            }
+            if allTimeStats.totalTokens == 0 && allTimeCalls.totalRemoteCalls == 0 {
+                return "0 Token 消耗"
+            }
+            return "累计 \(LlmUsageAuditHelper.formatTokenCount(allTimeStats.totalTokens)) Token · \(allTimeCalls.valueText)"
+        }()
         let filteredRecords = LlmUsageAuditHelper.filteredRecords(
             audit?.recentRecords ?? [],
             window: selectedAuditWindow,
@@ -926,7 +886,11 @@ struct LlmSettingsView: View {
         )
         let hasAnyUsageInWindow = stats.totalTokens > 0 || stats.totalEvents > 0
 
-        return VigilSettingsSection("Vigil AI 用量审计") {
+        return VigilCollapsibleSection(
+            "Vigil AI 调用统计",
+            summary: collapsedSummary,
+            isExpanded: $isAuditSectionExpanded
+        ) {
             auditHeaderBar(ledgerPath: audit?.ledgerPath)
 
             VigilSettingsDivider()
@@ -935,9 +899,10 @@ struct LlmSettingsView: View {
                 HStack(spacing: 10) {
                     ProgressView()
                         .controlSize(.small)
-                    Text("正在读取本地 AI 用量审计账本…")
+                    Text("正在读取本地 AI 调用记录…")
                         .font(VigilSettingsTypography.body)
                         .foregroundStyle(VigilSettingsTheme.rowDescription)
+                        .lineSpacing(3)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(.horizontal, 16)
@@ -956,6 +921,7 @@ struct LlmSettingsView: View {
                             .font(VigilSettingsTypography.body)
                             .monospacedDigit()
                             .foregroundStyle(VigilSettingsTheme.rowDescription)
+                            .lineSpacing(3)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -977,34 +943,17 @@ struct LlmSettingsView: View {
         let trimmedLedger = ledgerPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
         return HStack(alignment: .center, spacing: 8) {
-            HStack(spacing: 4) {
+            HStack(spacing: 6) {
                 ForEach(LlmUsageAuditWindow.allCases) { window in
-                    let isSelected = selectedAuditWindow == window
-                    Button {
-                        withAnimation(auditExpandAnimation) {
-                            selectedAuditWindow = window
-                            selectedAuditCategoryReason = nil
-                            showAllAuditRecords = false
-                        }
-                    } label: {
-                        Text(window.title)
-                            .font(isSelected ? VigilSettingsTypography.captionStrong : VigilSettingsTypography.captionMedium)
-                            .monospacedDigit()
-                            .foregroundStyle(isSelected ? VigilSettingsTheme.cardTitle : VigilSettingsTheme.rowDescription)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(isSelected ? Color.white.opacity(0.12) : Color.white.opacity(0.04))
-                                    .overlay(
-                                        Capsule(style: .continuous)
-                                            .stroke(isSelected ? Color.white.opacity(0.16) : Color.clear, lineWidth: 1)
-                                    )
-                            )
+                    VigilFilterPill(
+                        title: window.title,
+                        isSelected: selectedAuditWindow == window
+                    ) {
+                        selectedAuditWindow = window
+                        selectedAuditCategoryReason = nil
+                        showAllAuditRecords = false
                     }
-                    .buttonStyle(.plain)
-                    .focusable(false)
-                    .focusEffectDisabled()
+                    .monospacedDigit()
                 }
             }
 
@@ -1012,59 +961,25 @@ struct LlmSettingsView: View {
 
             HStack(spacing: 6) {
                 if !trimmedLedger.isEmpty {
-                    Button {
+                    VigilActionButton(
+                        title: "导出原始记录",
+                        icon: "doc.text.magnifyingglass",
+                        tone: .neutral,
+                        compact: true
+                    ) {
                         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: trimmedLedger)])
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "doc.text.magnifyingglass")
-                                .font(VigilSettingsTypography.captionStrong)
-                            Text("原始账本")
-                                .font(VigilSettingsTypography.captionStrong)
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(
-                            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                                .fill(Color.white.opacity(0.06))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                                        .stroke(Color.white.opacity(0.10), lineWidth: 1)
-                                )
-                        )
                     }
-                    .buttonStyle(.plain)
-                    .focusable(false)
-                    .focusEffectDisabled()
                     .help("在访达中定位本地 AI 调用原始记录文件")
                 }
 
-                Button {
+                VigilActionButton(
+                    title: store.isLoadingLlmUsageAudit ? "刷新中" : "刷新",
+                    icon: "arrow.clockwise",
+                    tone: .neutral,
+                    compact: true
+                ) {
                     store.refreshLlmUsageAudit()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.clockwise")
-                            .font(VigilSettingsTypography.captionStrong)
-                        Text(store.isLoadingLlmUsageAudit ? "刷新中" : "刷新")
-                            .font(VigilSettingsTypography.captionStrong)
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(VigilSettingsTheme.rowTitle)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(
-                        RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                            .fill(Color.white.opacity(0.07))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                                    .stroke(Color.white.opacity(0.10), lineWidth: 1)
-                            )
-                    )
                 }
-                .buttonStyle(.plain)
-                .focusable(false)
-                .focusEffectDisabled()
                 .disabled(!store.isConnected || store.isLoadingLlmUsageAudit)
                 .opacity((!store.isConnected || store.isLoadingLlmUsageAudit) ? 0.55 : 1.0)
             }
@@ -1112,7 +1027,7 @@ struct LlmSettingsView: View {
             auditVerticalDivider
 
             auditMetricColumn(
-                title: "缓存省流",
+                title: "缓存命中节省",
                 value: cacheValue,
                 valueTint: cacheActive ? PulsePalette.emerald : VigilSettingsTheme.metaText,
                 subtitle: cacheSubtitle,
@@ -1175,7 +1090,7 @@ struct LlmSettingsView: View {
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                Text("按功能拆解")
+                Text("按用途统计")
                     .font(VigilSettingsTypography.subsectionTitle)
                     .foregroundStyle(VigilSettingsTheme.subsectionTitle)
                 Spacer(minLength: 0)
@@ -1196,14 +1111,12 @@ struct LlmSettingsView: View {
                         : 0.0
 
                     Button {
-                        withAnimation(auditExpandAnimation) {
-                            if selectedAuditCategoryReason == item.reason {
-                                selectedAuditCategoryReason = nil
-                            } else {
-                                selectedAuditCategoryReason = item.reason
-                            }
-                            showAllAuditRecords = false
+                        if selectedAuditCategoryReason == item.reason {
+                            selectedAuditCategoryReason = nil
+                        } else {
+                            selectedAuditCategoryReason = item.reason
                         }
+                        showAllAuditRecords = false
                     } label: {
                         HStack(alignment: .center, spacing: 10) {
                             VStack(alignment: .leading, spacing: 2) {
@@ -1261,7 +1174,7 @@ struct LlmSettingsView: View {
                                 .fill(isSelected ? PulsePalette.sky.opacity(0.11) : VigilSettingsTheme.insetSurface)
                                 .overlay(
                                     RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                                        .stroke(isSelected ? PulsePalette.sky.opacity(0.45) : Color.clear, lineWidth: 1)
+                                        .stroke(isSelected ? PulsePalette.sky.opacity(0.32) : Color.clear, lineWidth: 1)
                                 )
                         )
                     }
@@ -1283,7 +1196,7 @@ struct LlmSettingsView: View {
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 8) {
-                Text("调用审计明细（\(records.count) 条）")
+                Text("调用明细（\(records.count) 条）")
                     .font(VigilSettingsTypography.subsectionTitle)
                     .monospacedDigit()
                     .foregroundStyle(VigilSettingsTheme.subsectionTitle)
@@ -1292,10 +1205,8 @@ struct LlmSettingsView: View {
 
                 if let activeReason = selectedAuditCategoryReason {
                     Button {
-                        withAnimation(auditExpandAnimation) {
-                            selectedAuditCategoryReason = nil
-                            showAllAuditRecords = false
-                        }
+                        selectedAuditCategoryReason = nil
+                        showAllAuditRecords = false
                     } label: {
                         HStack(spacing: 4) {
                             Text("全部场景（已筛选：\(LlmUsageAuditHelper.reasonLabel(for: activeReason))）")
@@ -1339,9 +1250,7 @@ struct LlmSettingsView: View {
 
                 if records.count > 6 {
                     Button {
-                        withAnimation(auditExpandAnimation) {
-                            showAllAuditRecords.toggle()
-                        }
+                        showAllAuditRecords.toggle()
                     } label: {
                         HStack(spacing: 5) {
                             Text(showAllAuditRecords ? "收起明细" : "展开其余 \(records.count - 6) 条")
@@ -1451,28 +1360,23 @@ struct LlmSettingsView: View {
 
     // MARK: - 3. 模型渠道 & 内嵌添加/编辑表单
 
+    @ViewBuilder
     private var providerManagementSection: some View {
         VigilSettingsSection("模型渠道") {
             HStack(alignment: .center, spacing: 10) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("自动发现 \(autoDiscoveredProfiles.count) 个本机渠道 · 自定义 \(customProfiles.count) 个")
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    Text("自定义渠道 \(customProfiles.count) 个 · 自动读取本机模型 \(autoDiscoveredProfiles.count) 个")
                         .font(VigilSettingsTypography.rowTitle)
                         .monospacedDigit()
                         .foregroundStyle(VigilSettingsTheme.rowTitle)
-                        .fixedSize(horizontal: false, vertical: true)
-                    HStack(spacing: 5) {
-                        Text("自动扫描本机已登录 AI 工具与环境变量，也支持手动添加外部模型。")
-                            .font(VigilSettingsTypography.body)
-                            .foregroundStyle(VigilSettingsTheme.rowDescription)
-                            .fixedSize(horizontal: false, vertical: true)
 
-                        Image(systemName: "info.circle")
-                            .font(VigilSettingsTypography.caption)
-                            .foregroundStyle(VigilSettingsTheme.metaText)
-                            .help("自动读取 ~/.pi/agent/models.json、Claude Code、Codex、CC Switch 与环境变量；自定义渠道保存在 ~/.vigil/models.json。")
-                    }
+                    Image(systemName: "info.circle")
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(Color.white.opacity(0.38))
                 }
                 .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .help("自动读取 ~/.pi/agent/models.json、Claude Code、Codex、CC Switch 与环境变量；自定义渠道保存在 ~/.vigil/models.json。")
 
                 HStack(spacing: 8) {
                     VigilActionButton(
@@ -1501,7 +1405,7 @@ struct LlmSettingsView: View {
                 .layoutPriority(1)
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 13)
+            .padding(.vertical, 11)
 
             if let feedback = store.lastLlmSaveFeedback,
                !feedback.message.isEmpty,
@@ -1515,29 +1419,11 @@ struct LlmSettingsView: View {
                 profileEditorForm
             }
 
-            VigilSettingsDivider()
-            subSectionHeader(
-                title: "本机自动发现",
-                count: autoDiscoveredProfiles.count
-            )
-
-            if autoDiscoveredProfiles.isEmpty {
-                emptyListRow("暂未在本机发现已登录渠道，可点击上方「添加外部模型」或「刷新」。")
-            } else {
-                ForEach(autoDiscoveredProfiles) { profile in
-                    VigilSettingsDivider()
-                    profileRow(profile, isCustom: false)
-                }
-            }
-
-            VigilSettingsDivider()
-            subSectionHeader(
-                title: "自定义外部渠道",
-                count: customProfiles.count
-            )
-
             if customProfiles.isEmpty {
-                emptyListRow("尚未添加自定义外部渠道，点击右上角「添加外部模型」即可按 DeepSeek / Anthropic / OpenAI / Ollama 预设一键接入。")
+                if !isEditorOpen {
+                    VigilSettingsDivider()
+                    emptyListRow("尚未添加自定义外部渠道")
+                }
             } else {
                 ForEach(customProfiles) { profile in
                     VigilSettingsDivider()
@@ -1545,26 +1431,30 @@ struct LlmSettingsView: View {
                 }
             }
         }
-    }
 
-    private func subSectionHeader(title: String, count: Int) -> some View {
-        HStack {
-            Text("\(title) · \(count)")
-                .font(VigilSettingsTypography.subsectionTitle)
-                .tracking(0.3)
-                .monospacedDigit()
-                .foregroundStyle(VigilSettingsTheme.subsectionTitle)
-            Spacer(minLength: 0)
+        VigilCollapsibleSection(
+            "自动读取到的本机模型",
+            summary: autoDiscoveredProfiles.isEmpty ? "暂未发现" : "\(autoDiscoveredProfiles.count) 个可用（只读）",
+            topPadding: 10
+        ) {
+            if autoDiscoveredProfiles.isEmpty {
+                emptyListRow("暂未在本机发现已登录渠道，可点击上方「刷新」重试。")
+            } else {
+                ForEach(Array(autoDiscoveredProfiles.enumerated()), id: \.element.id) { index, profile in
+                    if index > 0 {
+                        VigilSettingsDivider()
+                    }
+                    profileRow(profile, isCustom: false)
+                }
+            }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 9)
-        .background(Color.white.opacity(0.02))
     }
 
     private func emptyListRow(_ text: String) -> some View {
         Text(text)
             .font(VigilSettingsTypography.body)
             .foregroundStyle(VigilSettingsTheme.rowDescription)
+            .lineSpacing(3)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
@@ -1877,34 +1767,12 @@ struct LlmSettingsView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(presets) { preset in
-                            let isSelected = editorDraft.presetId == preset.id
-                            Button {
+                            VigilFilterPill(
+                                title: preset.label,
+                                isSelected: editorDraft.presetId == preset.id
+                            ) {
                                 applyPreset(preset)
-                            } label: {
-                                Text(preset.label)
-                                    .font(isSelected ? VigilSettingsTypography.captionStrong : VigilSettingsTypography.captionMedium)
-                                    .foregroundStyle(
-                                        isSelected ? VigilSettingsTheme.cardTitle : VigilSettingsTheme.rowDescription
-                                    )
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 5)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                            .fill(Color.white.opacity(isSelected ? 0.12 : 0.04))
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                                    .stroke(
-                                                        Color.white.opacity(isSelected ? 0.24 : 0.08),
-                                                        lineWidth: 1
-                                                    )
-                                            )
-                                    )
                             }
-                            .buttonStyle(.plain)
-                            .focusable(false)
-                            .focusEffectDisabled()
                         }
                     }
                     .padding(.vertical, 1)
@@ -1918,9 +1786,7 @@ struct LlmSettingsView: View {
                         .textFieldStyle(.plain)
                         .font(VigilSettingsTypography.body)
                         .foregroundStyle(VigilSettingsTheme.rowTitle)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(inputFieldBackground)
+                        .vigilInputSurface()
                 }
 
                 formFieldRow(label: "Base URL") {
@@ -1928,9 +1794,7 @@ struct LlmSettingsView: View {
                         .textFieldStyle(.plain)
                         .font(VigilSettingsTypography.bodyCode)
                         .foregroundStyle(VigilSettingsTheme.rowTitle)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(inputFieldBackground)
+                        .vigilInputSurface()
                 }
 
                 formFieldRow(label: "API Key") {
@@ -1946,9 +1810,7 @@ struct LlmSettingsView: View {
                             .textFieldStyle(.plain)
                             .font(VigilSettingsTypography.bodyCode)
                             .foregroundStyle(VigilSettingsTheme.rowTitle)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(inputFieldBackground)
+                            .vigilInputSurface()
 
                             Button {
                                 revealApiKeyInEditor.toggle()
@@ -1956,8 +1818,8 @@ struct LlmSettingsView: View {
                                 Image(systemName: revealApiKeyInEditor ? "eye.slash" : "eye")
                                     .font(VigilSettingsTypography.control)
                                     .foregroundStyle(VigilSettingsTheme.rowDescription)
-                                    .frame(width: 28, height: 28)
-                                    .background(inputFieldBackground)
+                                    .frame(width: 14, height: 15)
+                                    .vigilInputSurface()
                             }
                             .buttonStyle(.plain)
                             .focusable(false)
@@ -1971,6 +1833,7 @@ struct LlmSettingsView: View {
                                 Text("将自动继承「\(copiedName)」已存密钥（输入新密钥可覆盖）")
                                     .font(VigilSettingsTypography.caption)
                                     .foregroundStyle(VigilSettingsTheme.rowDescription)
+                                    .lineSpacing(3)
                                     .fixedSize(horizontal: false, vertical: true)
                                 Button("取消继承") {
                                     editorDraft.copyKeyFromProfileId = nil
@@ -1987,6 +1850,7 @@ struct LlmSettingsView: View {
                                 Text(editorDraft.clearApiKey ? "保存后将清空已存密钥" : "已安全存储密钥，留空则继续保留现有密钥")
                                     .font(VigilSettingsTypography.caption)
                                     .foregroundStyle(editorDraft.clearApiKey ? PulsePalette.coral : VigilSettingsTheme.rowDescription)
+                                    .lineSpacing(3)
                                     .fixedSize(horizontal: false, vertical: true)
 
                                 Button(editorDraft.clearApiKey ? "撤销清空" : "清空密钥") {
@@ -2008,49 +1872,33 @@ struct LlmSettingsView: View {
                             .textFieldStyle(.plain)
                             .font(VigilSettingsTypography.bodyCode)
                             .foregroundStyle(VigilSettingsTheme.rowTitle)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(inputFieldBackground)
+                            .vigilInputSurface()
 
                         if !editorDraft.suggestedModels.isEmpty {
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 6) {
                                     ForEach(editorDraft.suggestedModels, id: \.self) { model in
-                                        let isPicked = editorDraft.defaultModel == model
-                                        Button {
+                                        VigilFilterPill(
+                                            title: model,
+                                            isSelected: editorDraft.defaultModel == model
+                                        ) {
                                             editorDraft.defaultModel = model
-                                        } label: {
-                                            Text(model)
-                                                .font(VigilSettingsTypography.code)
-                                                .foregroundStyle(
-                                                    isPicked ? VigilSettingsTheme.cardTitle : VigilSettingsTheme.rowDescription
-                                                )
-                                                .lineLimit(1)
-                                                .fixedSize(horizontal: true, vertical: false)
-                                                .padding(.horizontal, 8)
-                                                .padding(.vertical, 4)
-                                                .background(
-                                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                                        .fill(Color.white.opacity(isPicked ? 0.11 : 0.04))
-                                                        .overlay(
-                                                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                                                .stroke(
-                                                                    Color.white.opacity(isPicked ? 0.22 : 0.08),
-                                                                    lineWidth: 1
-                                                                )
-                                                        )
-                                                )
                                         }
-                                        .buttonStyle(.plain)
-                                        .focusable(false)
-                                        .focusEffectDisabled()
                                     }
                                 }
                             }
                         }
                     }
                 }
-                DisclosureGroup("高级协议设置（选填，已按服务商自动匹配）", isExpanded: $isAdvancedProtocolExpanded) {
+                VigilDisclosureLink(
+                    title: "高级协议设置（已自动匹配）",
+                    isExpanded: isAdvancedProtocolExpanded
+                ) {
+                    isAdvancedProtocolExpanded.toggle()
+                }
+                .padding(.top, 2)
+
+                if isAdvancedProtocolExpanded {
                     VStack(alignment: .leading, spacing: 10) {
                         formFieldRow(label: "协议格式") {
                             VigilSegmentedPicker(
@@ -2084,16 +1932,13 @@ struct LlmSettingsView: View {
                                 Text(parts.joined(separator: "  ·  "))
                                     .font(VigilSettingsTypography.caption)
                                     .foregroundStyle(VigilSettingsTheme.metaText)
+                                    .lineSpacing(3)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                         }
                     }
-                    .padding(.top, 10)
+                    .padding(.top, 6)
                 }
-                .font(VigilSettingsTypography.control)
-                .foregroundStyle(VigilSettingsTheme.rowDescription)
-                .tint(VigilSettingsTheme.rowDescription)
-                .padding(.top, 2)
             }
 
             if store.testingLlmTargetKey == "form_draft" {
@@ -2122,7 +1967,7 @@ struct LlmSettingsView: View {
                 }
 
                 VigilActionButton(
-                    title: store.isLlmConfigSaving ? "保存中…" : "保存并热生效",
+                    title: store.isLlmConfigSaving ? "保存中…" : "保存并立即生效",
                     icon: store.isLlmConfigSaving ? "hourglass" : "checkmark.circle.fill",
                     tone: .primary
                 ) {
@@ -2154,15 +1999,6 @@ struct LlmSettingsView: View {
 
     // MARK: - 共用小组件与样式
 
-    private var inputFieldBackground: some View {
-        RoundedRectangle(cornerRadius: 7, style: .continuous)
-            .fill(Color.black.opacity(0.36))
-            .overlay(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .stroke(Color.white.opacity(0.10), lineWidth: 1)
-            )
-    }
-
     @ViewBuilder
     private func keyInlineText(hasApiKey: Bool, maskedApiKey: String?, font: Font = VigilSettingsTypography.code) -> some View {
         if let masked = maskedApiKey, !masked.isEmpty {
@@ -2189,9 +2025,10 @@ struct LlmSettingsView: View {
             HStack(spacing: 8) {
                 ProgressView()
                     .controlSize(.small)
-                Text("正在发送最小探测请求验证连通性…")
+                Text("正在测试模型是否可用…")
                     .font(VigilSettingsTypography.body)
                     .foregroundStyle(VigilSettingsTheme.rowDescription)
+                    .lineSpacing(3)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.horizontal, 10)
@@ -2214,6 +2051,7 @@ struct LlmSettingsView: View {
                         Text("连通成功 · \(result.latencyMs)ms\(suffix)")
                             .font(VigilSettingsTypography.controlStrong)
                             .monospacedDigit()
+                            .lineSpacing(3)
                             .fixedSize(horizontal: false, vertical: true)
                     } else {
                         let statusPart = result.httpStatus.map { "HTTP \($0) · " } ?? ""
@@ -2221,6 +2059,7 @@ struct LlmSettingsView: View {
                         Text("连通失败 · \(result.latencyMs)ms · \(statusPart)\(errText)")
                             .font(VigilSettingsTypography.controlStrong)
                             .monospacedDigit()
+                            .lineSpacing(3)
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
@@ -2544,7 +2383,7 @@ struct LlmSettingsView: View {
 
     private var apiKeyFieldPrompt: String {
         if editorDraft.authHeaderMode == LlmAuthHeaderMode.none.rawValue {
-            return "免鉴权模式可留空"
+            return "无需密钥可留空"
         }
         if editorDraft.isEditingExisting || editorDraft.copyKeyFromProfileId != nil {
             return "留空保持现有密钥"

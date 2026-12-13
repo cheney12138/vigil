@@ -25,10 +25,14 @@ import type {
   AtomDetectorId,
   DistillPolicyConfig,
   DistillStrictness,
+  GraduatableImmuneRuleId,
+  ImmuneRuleModeMap,
+  ImmuneUserFeedback,
   LegacyAssetAuditCode,
   ManagedArtifactCategory,
   PlanStepItem,
   PlanStepStatus,
+  SessionHygieneAuditSnapshot,
 } from '../../domain/types.js';
 import type {
   AgentSourceStatus,
@@ -49,6 +53,7 @@ import type {
   LlmConfigTestRequest,
   LlmUsageAuditSnapshot,
   ManagedAgentSourceId,
+  PolicyRuleMutationResult,
   RemoteNotifyConfig,
   RetrospectiveItemDecisionAction,
   SourceControlAction,
@@ -75,6 +80,7 @@ const ASSET_DECISION_ACTIONS: ReadonlySet<string> = new Set([
 ]);
 const POLICY_RULE_SCOPES: ReadonlySet<string> = new Set(['global', 'private_project']);
 const POLICY_RULE_ACTIONS: ReadonlySet<string> = new Set(['deny', 'confirm', 'allow']);
+const POLICY_RULE_SEVERITIES: ReadonlySet<string> = new Set(['red', 'amber']);
 const LIVE_CORRECTION_KINDS: ReadonlySet<string> = new Set<LiveCorrectionKind>([
   'approval_deny',
   'approval_deny_rule',
@@ -206,6 +212,8 @@ export interface UnixSocketServerOptions {
       readonly preventRepeatLargeReadEnabled?: boolean;
       readonly preventRunawayCommandEnabled?: boolean;
       readonly coldCacheAlertEnabled?: boolean;
+      readonly agyIslandQuestionReplyEnabled?: boolean;
+      readonly immuneRuleModes?: Partial<ImmuneRuleModeMap>;
     },
   ) => void;
   readonly onDangerousCommandGuardConfig?: (enabled: boolean) => void;
@@ -372,6 +380,15 @@ function finiteNumber(value: unknown): number | undefined {
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isImmuneUserFeedback(value: unknown): value is ImmuneUserFeedback {
+  return (
+    value === 'none' ||
+    value === 'helpful' ||
+    value === 'false_positive' ||
+    value === 'snoozed'
+  );
 }
 
 /** Readable project label from cwd（与服务端其它层保持同一口径的兜底）。 */
@@ -658,6 +675,8 @@ export class UnixSocketServer implements IpcServerPort {
           readonly preventRepeatLargeReadEnabled?: boolean;
           readonly preventRunawayCommandEnabled?: boolean;
           readonly coldCacheAlertEnabled?: boolean;
+          readonly agyIslandQuestionReplyEnabled?: boolean;
+          readonly immuneRuleModes?: Partial<ImmuneRuleModeMap>;
         },
       ) => void)
     | undefined;
@@ -1095,6 +1114,18 @@ export class UnixSocketServer implements IpcServerPort {
       case 'policy_rule_delete':
         this.handlePolicyRuleDelete(state, message);
         return;
+      case 'policy_code_rule_upsert':
+        this.handlePolicyCodeRuleUpsert(state, message);
+        return;
+      case 'policy_code_rule_delete':
+        this.handlePolicyCodeRuleDelete(state, message);
+        return;
+      case 'policy_delivery_contract_upsert':
+        this.handlePolicyDeliveryContractUpsert(state, message);
+        return;
+      case 'policy_delivery_contract_delete':
+        this.handlePolicyDeliveryContractDelete(state, message);
+        return;
       case 'record_live_correction':
         this.handleRecordLiveCorrection(state, message);
         return;
@@ -1169,6 +1200,36 @@ export class UnixSocketServer implements IpcServerPort {
         return;
       case 'retrospective_decide_item':
         this.handleRetrospectiveDecideItem(state, message);
+        return;
+      case 'immune_trace_get':
+        this.handleImmuneTraceGet(state, message);
+        return;
+      case 'immune_trace_feedback':
+        this.handleImmuneTraceFeedback(state, message);
+        return;
+      case 'immune_audit_summary':
+        this.handleImmuneAuditSummary(state, message);
+        return;
+      case 'context_ablation_scan':
+        this.handleContextAblationScan(state, message);
+        return;
+      case 'context_ablation_archive':
+        this.handleContextAblationAction(state, message, 'archive');
+        return;
+      case 'context_ablation_restore':
+        this.handleContextAblationAction(state, message, 'restore');
+        return;
+      case 'hygiene_session_audit':
+        this.handleHygieneSessionAudit(state, message);
+        return;
+      case 'flight_timeline_list':
+        this.handleFlightTimelineList(state, message);
+        return;
+      case 'flight_anchor_diff':
+        this.handleFlightAnchorDiff(state, message);
+        return;
+      case 'flight_rollback_anchor':
+        this.handleFlightRollbackAnchor(state, message);
         return;
       default:
         this.write(state, {
@@ -2848,6 +2909,9 @@ export class UnixSocketServer implements IpcServerPort {
       .preventRunawayCommandEnabled;
     const rawColdCacheAlert = (message as { coldCacheAlertEnabled?: unknown })
       .coldCacheAlertEnabled;
+    const rawAgyIslandQuestionReply = (message as { agyIslandQuestionReplyEnabled?: unknown })
+      .agyIslandQuestionReplyEnabled;
+    const rawImmuneRuleModes = (message as { immuneRuleModes?: unknown }).immuneRuleModes;
 
     if (rawEnabled !== undefined && typeof rawEnabled !== 'boolean') {
       this.write(state, {
@@ -2897,15 +2961,70 @@ export class UnixSocketServer implements IpcServerPort {
       });
       return;
     }
+    if (
+      rawAgyIslandQuestionReply !== undefined &&
+      typeof rawAgyIslandQuestionReply !== 'boolean'
+    ) {
+      this.write(state, {
+        type: 'error',
+        message: 'runtime_guardrail_config 的 agyIslandQuestionReplyEnabled 必须为布尔值',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    let immuneRuleModes: Partial<ImmuneRuleModeMap> | undefined;
+    if (rawImmuneRuleModes !== undefined) {
+      if (!isPlainObject(rawImmuneRuleModes)) {
+        this.write(state, {
+          type: 'error',
+          message: 'runtime_guardrail_config 的 immuneRuleModes 必须为对象',
+          ts: Date.now(),
+        });
+        return;
+      }
+      const allowedKeys: ReadonlySet<GraduatableImmuneRuleId> = new Set([
+        'shadow_loop_breaker',
+        'shadow_unverified_stop',
+        'shadow_evidence_tamper',
+      ]);
+      const parsedModes: Partial<Record<GraduatableImmuneRuleId, 'shadow' | 'soft_block'>> = {};
+      for (const [key, value] of Object.entries(rawImmuneRuleModes)) {
+        if (!allowedKeys.has(key as GraduatableImmuneRuleId)) {
+          this.write(state, {
+            type: 'error',
+            message: `runtime_guardrail_config 的 immuneRuleModes 包含未知规则：${key}`,
+            ts: Date.now(),
+          });
+          return;
+        }
+        if (value !== 'shadow' && value !== 'soft_block') {
+          this.write(state, {
+            type: 'error',
+            message: `runtime_guardrail_config 的 immuneRuleModes.${key} 必须为 shadow 或 soft_block`,
+            ts: Date.now(),
+          });
+          return;
+        }
+        parsedModes[key as GraduatableImmuneRuleId] = value;
+      }
+      if (Object.keys(parsedModes).length > 0) {
+        immuneRuleModes = parsedModes;
+      }
+    }
+
     const hasEfficiencyConfig =
       rawPreventRepeatLargeRead !== undefined ||
       rawPreventRunawayCommand !== undefined ||
       rawColdCacheAlert !== undefined;
+    const hasImmuneRuleModes = immuneRuleModes !== undefined;
     if (
       rawEnabled === undefined &&
       rawDangerous === undefined &&
       rawHeadlessGitGuard === undefined &&
-      !hasEfficiencyConfig
+      rawAgyIslandQuestionReply === undefined &&
+      !hasEfficiencyConfig &&
+      !hasImmuneRuleModes
     ) {
       this.write(state, {
         type: 'error',
@@ -2921,7 +3040,11 @@ export class UnixSocketServer implements IpcServerPort {
       this.handlers?.onDangerousCommandGuardConfig ?? this.onDangerousCommandGuardConfigOption;
 
     if (
-      (rawEnabled !== undefined || rawHeadlessGitGuard !== undefined || hasEfficiencyConfig) &&
+      (rawEnabled !== undefined ||
+        rawHeadlessGitGuard !== undefined ||
+        rawAgyIslandQuestionReply !== undefined ||
+        hasEfficiencyConfig ||
+        hasImmuneRuleModes) &&
       runtimeHandler === undefined
     ) {
       this.write(state, {
@@ -2958,13 +3081,22 @@ export class UnixSocketServer implements IpcServerPort {
         ...(rawColdCacheAlert === undefined
           ? {}
           : { coldCacheAlertEnabled: rawColdCacheAlert }),
+        ...(rawAgyIslandQuestionReply === undefined
+          ? {}
+          : { agyIslandQuestionReplyEnabled: rawAgyIslandQuestionReply }),
+        ...(immuneRuleModes === undefined ? {} : { immuneRuleModes }),
       };
       if (rawEnabled !== undefined) {
         runtimeHandler?.(
           rawEnabled,
           Object.keys(extraPayload).length === 0 ? undefined : extraPayload,
         );
-      } else if (rawHeadlessGitGuard !== undefined || hasEfficiencyConfig) {
+      } else if (
+        rawHeadlessGitGuard !== undefined ||
+        rawAgyIslandQuestionReply !== undefined ||
+        hasEfficiencyConfig ||
+        hasImmuneRuleModes
+      ) {
         runtimeHandler?.(false, {
           ...extraPayload,
           skipRuntimeHintsUpdate: true,
@@ -3393,6 +3525,675 @@ export class UnixSocketServer implements IpcServerPort {
       });
   }
 
+  private handleImmuneTraceGet(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'immune_trace_get' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const requestId = nonEmptyString(raw.requestId);
+    const traceId = nonEmptyString(raw.traceId);
+    if (traceId === undefined) {
+      this.write(state, {
+        type: 'immune_trace_detail',
+        ...(requestId === undefined ? {} : { requestId }),
+        ok: false,
+        traceId: typeof raw.traceId === 'string' ? raw.traceId : '',
+        error: 'immune_trace_get 缺少必要字段（traceId）',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const handler = this.handlers?.onImmuneTraceGet;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'immune_trace_detail',
+        ...(requestId === undefined ? {} : { requestId }),
+        ok: false,
+        traceId,
+        error: '免疫追溯查询处理器未注册',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler({ traceId }))
+      .then((trace) => {
+        if (trace === undefined) {
+          this.write(state, {
+            type: 'immune_trace_detail',
+            ...(requestId === undefined ? {} : { requestId }),
+            ok: false,
+            traceId,
+            error: '未找到对应的免疫追溯记录',
+            ts: Date.now(),
+          });
+          return;
+        }
+        this.write(state, {
+          type: 'immune_trace_detail',
+          ...(requestId === undefined ? {} : { requestId }),
+          ok: true,
+          traceId,
+          trace,
+          ts: Date.now(),
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'immune_trace_detail',
+          ...(requestId === undefined ? {} : { requestId }),
+          ok: false,
+          traceId,
+          error: error instanceof Error ? error.message : String(error),
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleImmuneTraceFeedback(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'immune_trace_feedback' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const requestId = nonEmptyString(raw.requestId);
+    const traceId = nonEmptyString(raw.traceId);
+    const feedback = raw.feedback;
+    const note = nonEmptyString(raw.note);
+
+    if (traceId === undefined || !isImmuneUserFeedback(feedback)) {
+      this.write(state, {
+        type: 'immune_trace_feedback_result',
+        ...(requestId === undefined ? {} : { requestId }),
+        ok: false,
+        traceId: traceId ?? (typeof raw.traceId === 'string' ? raw.traceId : ''),
+        feedback: isImmuneUserFeedback(feedback) ? feedback : 'none',
+        message:
+          'immune_trace_feedback 缺少必要字段或 feedback 非法（none | helpful | false_positive | snoozed）',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const handler = this.handlers?.onImmuneTraceFeedback;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'immune_trace_feedback_result',
+        ...(requestId === undefined ? {} : { requestId }),
+        ok: false,
+        traceId,
+        feedback,
+        message: '免疫反馈处理器未注册',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() =>
+        handler({
+          traceId,
+          feedback,
+          ...(note === undefined ? {} : { note }),
+        }),
+      )
+      .then((res) => {
+        this.write(state, {
+          type: 'immune_trace_feedback_result',
+          ...(requestId === undefined ? {} : { requestId }),
+          ok: res.ok,
+          traceId,
+          feedback,
+          message: res.message,
+          ts: Date.now(),
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'immune_trace_feedback_result',
+          ...(requestId === undefined ? {} : { requestId }),
+          ok: false,
+          traceId,
+          feedback,
+          message: error instanceof Error ? error.message : String(error),
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleImmuneAuditSummary(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'immune_audit_summary' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const requestId = nonEmptyString(raw.requestId);
+    let sinceDays: number | undefined;
+    if (raw.sinceDays !== undefined) {
+      if (
+        typeof raw.sinceDays !== 'number' ||
+        !Number.isFinite(raw.sinceDays) ||
+        raw.sinceDays <= 0
+      ) {
+        this.write(state, {
+          type: 'immune_audit_summary_result',
+          ...(requestId === undefined ? {} : { requestId }),
+          ok: false,
+          summary: {
+            generatedAt: Date.now(),
+            totalTraces: 0,
+            rules: [],
+          },
+          ts: Date.now(),
+        });
+        return;
+      }
+      sinceDays = raw.sinceDays;
+    }
+
+    const handler = this.handlers?.onImmuneAuditSummary;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'immune_audit_summary_result',
+        ...(requestId === undefined ? {} : { requestId }),
+        ok: false,
+        summary: {
+          generatedAt: Date.now(),
+          totalTraces: 0,
+          rules: [],
+        },
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler(sinceDays !== undefined ? { sinceDays } : {}))
+      .then((summary) => {
+        this.write(state, {
+          type: 'immune_audit_summary_result',
+          ...(requestId === undefined ? {} : { requestId }),
+          ok: true,
+          summary,
+          ts: Date.now(),
+        });
+      })
+      .catch(() => {
+        this.write(state, {
+          type: 'immune_audit_summary_result',
+          ...(requestId === undefined ? {} : { requestId }),
+          ok: false,
+          summary: {
+            generatedAt: Date.now(),
+            totalTraces: 0,
+            rules: [],
+          },
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleContextAblationScan(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'context_ablation_scan' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const requestId = nonEmptyString(raw.requestId);
+    let windowDays: number | undefined;
+    if (raw.windowDays !== undefined) {
+      if (
+        typeof raw.windowDays !== 'number' ||
+        !Number.isFinite(raw.windowDays) ||
+        raw.windowDays <= 0
+      ) {
+        this.write(state, {
+          type: 'context_ablation_snapshot',
+          ...(requestId === undefined ? {} : { requestId }),
+          ok: false,
+          error: 'windowDays 必须为正数',
+          ts: Date.now(),
+        });
+        return;
+      }
+      windowDays = raw.windowDays;
+    }
+
+    const handler = this.handlers?.onContextAblationScan;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'context_ablation_snapshot',
+        ...(requestId === undefined ? {} : { requestId }),
+        ok: false,
+        error: '上下文消融扫描处理器未注册',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler(windowDays !== undefined ? { windowDays } : {}))
+      .then((snapshot) => {
+        this.write(state, {
+          type: 'context_ablation_snapshot',
+          ...(requestId === undefined ? {} : { requestId }),
+          ok: true,
+          snapshot,
+          ts: Date.now(),
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'context_ablation_snapshot',
+          ...(requestId === undefined ? {} : { requestId }),
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleContextAblationAction(
+    state: ClientState,
+    message: Extract<
+      IpcClientMessage,
+      { type: 'context_ablation_archive' | 'context_ablation_restore' }
+    >,
+    action: 'archive' | 'restore',
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const requestId = nonEmptyString(raw.requestId);
+    const assetId = nonEmptyString(raw.assetId);
+    if (assetId === undefined) {
+      this.write(state, {
+        type: 'context_ablation_action_result',
+        ...(requestId === undefined ? {} : { requestId }),
+        ok: false,
+        result: {
+          ok: false,
+          action,
+          assetId: typeof raw.assetId === 'string' ? raw.assetId : '',
+          error: `context_ablation_${action} 缺少必要字段（assetId）`,
+        },
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const handler =
+      action === 'archive'
+        ? this.handlers?.onContextAblationArchive
+        : this.handlers?.onContextAblationRestore;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'context_ablation_action_result',
+        ...(requestId === undefined ? {} : { requestId }),
+        ok: false,
+        result: {
+          ok: false,
+          action,
+          assetId,
+          error: '上下文消融操作处理器未注册',
+        },
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler({ assetId }))
+      .then((result) => {
+        this.write(state, {
+          type: 'context_ablation_action_result',
+          ...(requestId === undefined ? {} : { requestId }),
+          ok: result.ok,
+          result,
+          ts: Date.now(),
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'context_ablation_action_result',
+          ...(requestId === undefined ? {} : { requestId }),
+          ok: false,
+          result: {
+            ok: false,
+            action,
+            assetId,
+            error: error instanceof Error ? error.message : String(error),
+          },
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private emptyHygieneAuditSnapshot(sinceDays?: number): SessionHygieneAuditSnapshot {
+    return {
+      generatedAt: Date.now(),
+      sinceDays: sinceDays ?? 14,
+      totalSessions: 0,
+      totalAlerts: 0,
+      adoptedCount: 0,
+      ignoredDegradedCount: 0,
+      ignoredRecoveredCount: 0,
+      falsePositiveCount: 0,
+      adoptionRate: null,
+      falsePositiveRate: null,
+      sessions: [],
+    };
+  }
+
+  private handleHygieneSessionAudit(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'hygiene_session_audit' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const requestId = nonEmptyString(raw.requestId);
+    let sinceDays: number | undefined;
+    if (raw.sinceDays !== undefined) {
+      if (
+        typeof raw.sinceDays !== 'number' ||
+        !Number.isFinite(raw.sinceDays) ||
+        raw.sinceDays <= 0
+      ) {
+        this.write(state, {
+          type: 'hygiene_session_audit_result',
+          ...(requestId === undefined ? {} : { requestId }),
+          ok: false,
+          snapshot: this.emptyHygieneAuditSnapshot(),
+          ts: Date.now(),
+        });
+        return;
+      }
+      sinceDays = raw.sinceDays;
+    }
+
+    const handler = this.handlers?.onHygieneSessionAudit;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'hygiene_session_audit_result',
+        ...(requestId === undefined ? {} : { requestId }),
+        ok: false,
+        snapshot: this.emptyHygieneAuditSnapshot(sinceDays),
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler(sinceDays !== undefined ? { sinceDays } : {}))
+      .then((snapshot) => {
+        this.write(state, {
+          type: 'hygiene_session_audit_result',
+          ...(requestId === undefined ? {} : { requestId }),
+          ok: true,
+          snapshot,
+          ts: Date.now(),
+        });
+      })
+      .catch(() => {
+        this.write(state, {
+          type: 'hygiene_session_audit_result',
+          ...(requestId === undefined ? {} : { requestId }),
+          ok: false,
+          snapshot: this.emptyHygieneAuditSnapshot(sinceDays),
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleFlightTimelineList(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'flight_timeline_list' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const requestId = nonEmptyString(raw.requestId);
+    if (requestId === undefined) {
+      this.write(state, {
+        type: 'error',
+        message: 'flight_timeline_list 缺少必要字段（requestId）',
+        ts: Date.now(),
+      });
+      return;
+    }
+    const cwd = nonEmptyString(raw.cwd);
+    const waveId = nonEmptyString(raw.waveId);
+    const sessionId = nonEmptyString(raw.sessionId);
+    const rawLimit = finiteNumber(raw.limit);
+    const limit =
+      rawLimit !== undefined && rawLimit > 0 ? Math.floor(rawLimit) : undefined;
+    const emptySnapshot = {
+      cwd: cwd ?? '',
+      ...(waveId === undefined ? {} : { waveId }),
+      ...(sessionId === undefined ? {} : { sessionId }),
+      generatedAt: Date.now(),
+      totalAnchors: 0,
+      anchors: [],
+    };
+    const handler = this.handlers?.onFlightTimelineList;
+    if (cwd === undefined || handler === undefined) {
+      this.write(state, {
+        type: 'flight_timeline_result',
+        requestId,
+        snapshot: emptySnapshot,
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() =>
+        handler({
+          cwd,
+          ...(waveId === undefined ? {} : { waveId }),
+          ...(sessionId === undefined ? {} : { sessionId }),
+          ...(limit === undefined ? {} : { limit }),
+        }),
+      )
+      .then((snapshot) => {
+        this.write(state, {
+          type: 'flight_timeline_result',
+          requestId,
+          snapshot,
+          ts: Date.now(),
+        });
+      })
+      .catch(() => {
+        this.write(state, {
+          type: 'flight_timeline_result',
+          requestId,
+          snapshot: emptySnapshot,
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleFlightAnchorDiff(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'flight_anchor_diff' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const requestId = nonEmptyString(raw.requestId);
+    if (requestId === undefined) {
+      this.write(state, {
+        type: 'error',
+        message: 'flight_anchor_diff 缺少必要字段（requestId）',
+        ts: Date.now(),
+      });
+      return;
+    }
+    const cwd = nonEmptyString(raw.cwd);
+    const checkpointId = nonEmptyString(raw.checkpointId);
+    const compareToCheckpointId = nonEmptyString(raw.compareToCheckpointId);
+    const compareTarget: 'working_tree' | 'previous_anchor' =
+      compareToCheckpointId !== undefined ? 'previous_anchor' : 'working_tree';
+
+    if (cwd === undefined || checkpointId === undefined) {
+      this.write(state, {
+        type: 'flight_anchor_diff_result',
+        requestId,
+        diff: {
+          ok: false,
+          checkpointId: checkpointId ?? '',
+          compareTarget,
+          totalChangedFiles: 0,
+          files: [],
+          truncated: false,
+          summary: 'flight_anchor_diff 缺少 cwd 或 checkpointId',
+          error: 'INVALID_REQUEST',
+        },
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const handler = this.handlers?.onFlightAnchorDiff;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'flight_anchor_diff_result',
+        requestId,
+        diff: {
+          ok: false,
+          checkpointId,
+          compareTarget,
+          totalChangedFiles: 0,
+          files: [],
+          truncated: false,
+          summary: '飞行黑匣子差异对比服务未启用',
+          error: 'NOT_ENABLED',
+        },
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() =>
+        handler({
+          cwd,
+          checkpointId,
+          ...(compareToCheckpointId === undefined ? {} : { compareToCheckpointId }),
+        }),
+      )
+      .then((diff) => {
+        this.write(state, {
+          type: 'flight_anchor_diff_result',
+          requestId,
+          diff,
+          ts: Date.now(),
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'flight_anchor_diff_result',
+          requestId,
+          diff: {
+            ok: false,
+            checkpointId,
+            compareTarget,
+            totalChangedFiles: 0,
+            files: [],
+            truncated: false,
+            summary: error instanceof Error ? error.message : String(error),
+            error: 'HANDLER_FAILED',
+          },
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleFlightRollbackAnchor(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'flight_rollback_anchor' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const requestId = nonEmptyString(raw.requestId);
+    if (requestId === undefined) {
+      this.write(state, {
+        type: 'error',
+        message: 'flight_rollback_anchor 缺少必要字段（requestId）',
+        ts: Date.now(),
+      });
+      return;
+    }
+    const cwd = nonEmptyString(raw.cwd);
+    const checkpointId = nonEmptyString(raw.checkpointId);
+    if (cwd === undefined || checkpointId === undefined) {
+      this.write(state, {
+        type: 'flight_rollback_result',
+        requestId,
+        result: {
+          ok: false,
+          checkpointId: checkpointId ?? '',
+          restoredFiles: [],
+          removedNewFiles: [],
+          summary: 'flight_rollback_anchor 缺少 cwd 或 checkpointId',
+          error: 'INVALID_REQUEST',
+        },
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const handler = this.handlers?.onFlightRollbackAnchor;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'flight_rollback_result',
+        requestId,
+        result: {
+          ok: false,
+          checkpointId,
+          restoredFiles: [],
+          removedNewFiles: [],
+          summary: '飞行黑匣子锚点回滚服务未启用',
+          error: 'NOT_ENABLED',
+        },
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const waveId = nonEmptyString(raw.waveId);
+    const filePaths = Array.isArray(raw.filePaths)
+      ? raw.filePaths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+      : undefined;
+    const reason = nonEmptyString(raw.reason);
+
+    void Promise.resolve()
+      .then(() =>
+        handler({
+          cwd,
+          checkpointId,
+          ...(waveId === undefined ? {} : { waveId }),
+          ...(filePaths === undefined ? {} : { filePaths }),
+          ...(reason === undefined ? {} : { reason }),
+        }),
+      )
+      .then((outcome) => {
+        this.write(state, {
+          type: 'flight_rollback_result',
+          requestId,
+          result: outcome.result,
+          ...(outcome.timeline === undefined ? {} : { timeline: outcome.timeline }),
+          ts: Date.now(),
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'flight_rollback_result',
+          requestId,
+          result: {
+            ok: false,
+            checkpointId,
+            restoredFiles: [],
+            removedNewFiles: [],
+            summary: error instanceof Error ? error.message : String(error),
+            error: 'HANDLER_FAILED',
+          },
+          ts: Date.now(),
+        });
+      });
+  }
+
   private handleApprovalAuditRefresh(state: ClientState): void {
     const handler = this.handlers?.onApprovalAuditRefresh;
     if (handler === undefined) {
@@ -3664,6 +4465,86 @@ export class UnixSocketServer implements IpcServerPort {
       });
   }
 
+  private runPolicyMutationAck(
+    state: ClientState,
+    requestType: string,
+    execute: () => Promise<PolicyRuleMutationResult> | PolicyRuleMutationResult,
+    fallbackError: string,
+  ): void {
+    void Promise.resolve()
+      .then(execute)
+      .then((result) => {
+        const ts = Date.now();
+        this.write(state, {
+          type: 'ack',
+          requestType,
+          ok: result.ok,
+          ...(result.ok
+            ? result.notice === undefined
+              ? {}
+              : { detail: result.notice }
+            : { detail: result.error ?? result.notice ?? fallbackError }),
+          ts,
+        });
+        if (result.ok && result.audit !== undefined) {
+          this.broadcast({
+            type: 'approval_audit_update',
+            audit: result.audit,
+            ...(result.notice === undefined ? {} : { lastRuleNotice: result.notice }),
+            ts,
+          });
+        }
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'ack',
+          requestType,
+          ok: false,
+          detail: error instanceof Error ? error.message : String(error),
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handlePolicyRuleDeleteCommon(
+    state: ClientState,
+    requestType: string,
+    raw: Record<string, unknown>,
+    handler:
+      | ((payload: {
+          readonly filePath: string;
+          readonly ruleId: string;
+        }) => Promise<PolicyRuleMutationResult> | PolicyRuleMutationResult)
+      | undefined,
+    fallbackError: string,
+  ): void {
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType,
+        ok: false,
+        detail: '策略规则管理服务未启用',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const filePath = nonEmptyString(raw.filePath);
+    const ruleId = nonEmptyString(raw.ruleId);
+    if (filePath === undefined || ruleId === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType,
+        ok: false,
+        detail: `${requestType} 缺少 filePath 或 ruleId`,
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    this.runPolicyMutationAck(state, requestType, () => handler({ filePath, ruleId }), fallbackError);
+  }
+
   private handlePolicyRuleUpsert(
     state: ClientState,
     message: Extract<IpcClientMessage, { type: 'policy_rule_upsert' }>,
@@ -3706,8 +4587,10 @@ export class UnixSocketServer implements IpcServerPort {
     const ruleId = nonEmptyString(raw.ruleId);
     const enabled = typeof raw.enabled === 'boolean' ? raw.enabled : undefined;
 
-    void Promise.resolve()
-      .then(() =>
+    this.runPolicyMutationAck(
+      state,
+      'policy_rule_upsert',
+      () =>
         handler({
           scope: scopeRaw as 'global' | 'private_project',
           ...(cwd === undefined ? {} : { cwd }),
@@ -3717,49 +4600,32 @@ export class UnixSocketServer implements IpcServerPort {
           reason,
           ...(enabled === undefined ? {} : { enabled }),
         }),
-      )
-      .then((result) => {
-        const ts = Date.now();
-        this.write(state, {
-          type: 'ack',
-          requestType: 'policy_rule_upsert',
-          ok: result.ok,
-          ...(result.ok
-            ? result.notice === undefined
-              ? {}
-              : { detail: result.notice }
-            : { detail: result.error ?? result.notice ?? '策略规则保存失败' }),
-          ts,
-        });
-        if (result.ok && result.audit !== undefined) {
-          this.broadcast({
-            type: 'approval_audit_update',
-            audit: result.audit,
-            ...(result.notice === undefined ? {} : { lastRuleNotice: result.notice }),
-            ts,
-          });
-        }
-      })
-      .catch((error: unknown) => {
-        this.write(state, {
-          type: 'ack',
-          requestType: 'policy_rule_upsert',
-          ok: false,
-          detail: error instanceof Error ? error.message : String(error),
-          ts: Date.now(),
-        });
-      });
+      '策略规则保存失败',
+    );
   }
 
   private handlePolicyRuleDelete(
     state: ClientState,
     message: Extract<IpcClientMessage, { type: 'policy_rule_delete' }>,
   ): void {
-    const handler = this.handlers?.onPolicyRuleDelete;
+    this.handlePolicyRuleDeleteCommon(
+      state,
+      'policy_rule_delete',
+      message as unknown as Record<string, unknown>,
+      this.handlers?.onPolicyRuleDelete,
+      '策略规则删除失败',
+    );
+  }
+
+  private handlePolicyCodeRuleUpsert(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'policy_code_rule_upsert' }>,
+  ): void {
+    const handler = this.handlers?.onPolicyCodeRuleUpsert;
     if (handler === undefined) {
       this.write(state, {
         type: 'ack',
-        requestType: 'policy_rule_delete',
+        requestType: 'policy_code_rule_upsert',
         ok: false,
         detail: '策略规则管理服务未启用',
         ts: Date.now(),
@@ -3768,52 +4634,162 @@ export class UnixSocketServer implements IpcServerPort {
     }
 
     const raw = message as unknown as Record<string, unknown>;
-    const filePath = nonEmptyString(raw.filePath);
-    const ruleId = nonEmptyString(raw.ruleId);
-    if (filePath === undefined || ruleId === undefined) {
+    const scopeRaw = nonEmptyString(raw.scope);
+    const cwd = nonEmptyString(raw.cwd);
+    const files = normalizeStringArray(raw.files);
+    const severityRaw = nonEmptyString(raw.severity);
+    const reason = nonEmptyString(raw.reason);
+    const protectPathRaw = raw.protectPath;
+    const protectPath = protectPathRaw === true;
+    const forbidPattern = nonEmptyString(raw.forbidPattern);
+
+    if (
+      scopeRaw === undefined ||
+      !POLICY_RULE_SCOPES.has(scopeRaw) ||
+      (scopeRaw === 'private_project' && cwd === undefined) ||
+      files === undefined ||
+      files.length === 0 ||
+      severityRaw === undefined ||
+      !POLICY_RULE_SEVERITIES.has(severityRaw) ||
+      reason === undefined ||
+      (protectPathRaw !== undefined && typeof protectPathRaw !== 'boolean') ||
+      (!protectPath && forbidPattern === undefined) ||
+      (raw.exclude !== undefined && !Array.isArray(raw.exclude))
+    ) {
       this.write(state, {
         type: 'ack',
-        requestType: 'policy_rule_delete',
+        requestType: 'policy_code_rule_upsert',
         ok: false,
-        detail: 'policy_rule_delete 缺少 filePath 或 ruleId',
+        detail:
+          'policy_code_rule_upsert 参数无效（需提供合法 scope/files/severity/reason 与 forbidPattern 或 protectPath）',
         ts: Date.now(),
       });
       return;
     }
 
-    void Promise.resolve()
-      .then(() => handler({ filePath, ruleId }))
-      .then((result) => {
-        const ts = Date.now();
-        this.write(state, {
-          type: 'ack',
-          requestType: 'policy_rule_delete',
-          ok: result.ok,
-          ...(result.ok
-            ? result.notice === undefined
-              ? {}
-              : { detail: result.notice }
-            : { detail: result.error ?? result.notice ?? '策略规则删除失败' }),
-          ts,
-        });
-        if (result.ok && result.audit !== undefined) {
-          this.broadcast({
-            type: 'approval_audit_update',
-            audit: result.audit,
-            ...(result.notice === undefined ? {} : { lastRuleNotice: result.notice }),
-            ts,
-          });
-        }
-      })
-      .catch((error: unknown) => {
-        this.write(state, {
-          type: 'ack',
-          requestType: 'policy_rule_delete',
-          ok: false,
-          detail: error instanceof Error ? error.message : String(error),
-          ts: Date.now(),
-        });
+    const ruleId = nonEmptyString(raw.ruleId);
+    const exclude = normalizeStringArray(raw.exclude);
+    const ignoreCommentLines =
+      typeof raw.ignoreCommentLines === 'boolean' ? raw.ignoreCommentLines : undefined;
+    const fixHint = nonEmptyString(raw.fixHint);
+    const enabled = typeof raw.enabled === 'boolean' ? raw.enabled : undefined;
+
+    this.runPolicyMutationAck(
+      state,
+      'policy_code_rule_upsert',
+      () =>
+        handler({
+          scope: scopeRaw as 'global' | 'private_project',
+          ...(cwd === undefined ? {} : { cwd }),
+          ...(ruleId === undefined ? {} : { ruleId }),
+          files,
+          ...(exclude === undefined ? {} : { exclude }),
+          ...(forbidPattern === undefined ? {} : { forbidPattern }),
+          ...(protectPathRaw === undefined ? {} : { protectPath }),
+          ...(ignoreCommentLines === undefined ? {} : { ignoreCommentLines }),
+          severity: severityRaw as 'red' | 'amber',
+          reason,
+          ...(fixHint === undefined ? {} : { fixHint }),
+          ...(enabled === undefined ? {} : { enabled }),
+        }),
+      '代码红线保存失败',
+    );
+  }
+
+  private handlePolicyCodeRuleDelete(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'policy_code_rule_delete' }>,
+  ): void {
+    this.handlePolicyRuleDeleteCommon(
+      state,
+      'policy_code_rule_delete',
+      message as unknown as Record<string, unknown>,
+      this.handlers?.onPolicyCodeRuleDelete,
+      '代码红线删除失败',
+    );
+  }
+
+  private handlePolicyDeliveryContractUpsert(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'policy_delivery_contract_upsert' }>,
+  ): void {
+    const handler = this.handlers?.onPolicyDeliveryContractUpsert;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'policy_delivery_contract_upsert',
+        ok: false,
+        detail: '策略规则管理服务未启用',
+        ts: Date.now(),
       });
+      return;
+    }
+
+    const raw = message as unknown as Record<string, unknown>;
+    const scopeRaw = nonEmptyString(raw.scope);
+    const cwd = nonEmptyString(raw.cwd);
+    const whenModified = normalizeStringArray(raw.whenModified);
+    const requireVerify = normalizeStringArray(raw.requireVerify);
+    const label = nonEmptyString(raw.label);
+    const verifyHint = nonEmptyString(raw.verifyHint);
+
+    if (
+      scopeRaw === undefined ||
+      !POLICY_RULE_SCOPES.has(scopeRaw) ||
+      (scopeRaw === 'private_project' && cwd === undefined) ||
+      whenModified === undefined ||
+      whenModified.length === 0 ||
+      requireVerify === undefined ||
+      requireVerify.length === 0 ||
+      label === undefined ||
+      verifyHint === undefined ||
+      (raw.exclude !== undefined && !Array.isArray(raw.exclude))
+    ) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'policy_delivery_contract_upsert',
+        ok: false,
+        detail:
+          'policy_delivery_contract_upsert 参数无效（需提供合法 scope/whenModified/requireVerify/label/verifyHint）',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const ruleId = nonEmptyString(raw.ruleId);
+    const exclude = normalizeStringArray(raw.exclude);
+    const enabled = typeof raw.enabled === 'boolean' ? raw.enabled : undefined;
+
+    this.runPolicyMutationAck(
+      state,
+      'policy_delivery_contract_upsert',
+      () =>
+        handler({
+          scope: scopeRaw as 'global' | 'private_project',
+          ...(cwd === undefined ? {} : { cwd }),
+          ...(ruleId === undefined ? {} : { ruleId }),
+          whenModified,
+          ...(exclude === undefined ? {} : { exclude }),
+          requireVerify,
+          label,
+          verifyHint,
+          ...(enabled === undefined ? {} : { enabled }),
+        }),
+      '交付契约保存失败',
+    );
+  }
+
+  private handlePolicyDeliveryContractDelete(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'policy_delivery_contract_delete' }>,
+  ): void {
+    this.handlePolicyRuleDeleteCommon(
+      state,
+      'policy_delivery_contract_delete',
+      message as unknown as Record<string, unknown>,
+      this.handlers?.onPolicyDeliveryContractDelete,
+      '交付契约删除失败',
+    );
   }
 
   private handleRecordLiveCorrection(

@@ -21,6 +21,13 @@ import {
   type HeadlessSteeringMode,
   type PendingHeadlessSteeringSummary,
 } from '../../domain/headless-control.js';
+import type { ImmuneRuleExecutionMode, ImmuneRuleModeMap } from '../../domain/types.js';
+
+export const DEFAULT_IMMUNE_RULE_MODES: ImmuneRuleModeMap = Object.freeze({
+  shadow_loop_breaker: 'shadow',
+  shadow_unverified_stop: 'shadow',
+  shadow_evidence_tamper: 'shadow',
+});
 
 const DEFAULT_STEERING_TTL_MS = 15 * 60 * 1000;
 
@@ -198,17 +205,19 @@ function readGuardConfigBoolFieldSync(
   fieldName:
     | 'preventRepeatLargeReadEnabled'
     | 'preventRunawayCommandEnabled'
-    | 'coldCacheAlertEnabled',
+    | 'coldCacheAlertEnabled'
+    | 'agyIslandQuestionReplyEnabled',
   defaultValue: boolean,
   homeDir?: string,
   configPath?: string,
+  vitestDefault = false,
 ): boolean {
   if (
     homeDir === undefined &&
     configPath === undefined &&
     (process.env['VITEST'] === 'true' || process.env['NODE_ENV'] === 'test')
   ) {
-    return false;
+    return vitestDefault;
   }
   const resolvedPath = configPath ?? defaultGuardConfigPath(homeDir);
   try {
@@ -260,6 +269,66 @@ export function isColdCacheAlertEnabledSync(
 }
 
 /**
+ * 读取 `~/.agentpulse/guard-config.json` 的 `agyIslandQuestionReplyEnabled` 开关。
+ * 生产环境与默认 Vitest 隔离态（未指定 homeDir / configPath）均默认返回 `true`，保障既有默认行为一致。
+ */
+export function isAgyIslandQuestionReplyEnabledSync(
+  homeDir?: string,
+  configPath?: string,
+): boolean {
+  return readGuardConfigBoolFieldSync(
+    'agyIslandQuestionReplyEnabled',
+    true,
+    homeDir,
+    configPath,
+    true,
+  );
+}
+
+function normalizeImmuneRuleExecutionMode(value: unknown): ImmuneRuleExecutionMode {
+  return value === 'soft_block' ? 'soft_block' : 'shadow';
+}
+
+function normalizeImmuneRuleModes(raw: unknown): ImmuneRuleModeMap {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return DEFAULT_IMMUNE_RULE_MODES;
+  }
+  const obj = raw as Record<string, unknown>;
+  return {
+    shadow_loop_breaker: normalizeImmuneRuleExecutionMode(obj['shadow_loop_breaker']),
+    shadow_unverified_stop: normalizeImmuneRuleExecutionMode(obj['shadow_unverified_stop']),
+    shadow_evidence_tamper: normalizeImmuneRuleExecutionMode(obj['shadow_evidence_tamper']),
+  };
+}
+
+/**
+ * 读取 `~/.agentpulse/guard-config.json` 的 `immuneRuleModes` 开关（<1ms 同步读、严格 fail-open）。
+ * 缺失、损坏或非法枚举值均安全回退为 `'shadow'`。
+ */
+export function readImmuneRuleModesSync(
+  options: { readonly homeDir?: string; readonly guardConfigPath?: string } = {},
+): ImmuneRuleModeMap {
+  if (
+    options.homeDir === undefined &&
+    options.guardConfigPath === undefined &&
+    (process.env['VITEST'] === 'true' || process.env['NODE_ENV'] === 'test')
+  ) {
+    return DEFAULT_IMMUNE_RULE_MODES;
+  }
+  const resolvedPath = options.guardConfigPath ?? defaultGuardConfigPath(options.homeDir);
+  try {
+    const raw = readFileSync(resolvedPath, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+      return normalizeImmuneRuleModes((parsed as Record<string, unknown>)['immuneRuleModes']);
+    }
+  } catch {
+    /* 文件不存在或解析失败：全部免疫规则默认回退为 shadow */
+  }
+  return DEFAULT_IMMUNE_RULE_MODES;
+}
+
+/**
  * 安全合并写入 `~/.agentpulse/guard-config.json`（保留已有字段，原子 tmp + rename）。
  */
 export function persistGuardConfigFieldsSync(
@@ -270,6 +339,8 @@ export function persistGuardConfigFieldsSync(
     readonly preventRepeatLargeReadEnabled?: boolean;
     readonly preventRunawayCommandEnabled?: boolean;
     readonly coldCacheAlertEnabled?: boolean;
+    readonly agyIslandQuestionReplyEnabled?: boolean;
+    readonly immuneRuleModes?: Partial<ImmuneRuleModeMap>;
   },
   homeDir?: string,
   configPath?: string,
@@ -287,6 +358,25 @@ export function persistGuardConfigFieldsSync(
     }
   } catch {
     /* 缺失或损坏时从空对象重建 */
+  }
+
+  let mergedImmuneRuleModes: ImmuneRuleModeMap | undefined;
+  if (patch.immuneRuleModes !== undefined) {
+    const existingModes = normalizeImmuneRuleModes(existing['immuneRuleModes']);
+    mergedImmuneRuleModes = {
+      shadow_loop_breaker:
+        patch.immuneRuleModes.shadow_loop_breaker === undefined
+          ? existingModes.shadow_loop_breaker
+          : normalizeImmuneRuleExecutionMode(patch.immuneRuleModes.shadow_loop_breaker),
+      shadow_unverified_stop:
+        patch.immuneRuleModes.shadow_unverified_stop === undefined
+          ? existingModes.shadow_unverified_stop
+          : normalizeImmuneRuleExecutionMode(patch.immuneRuleModes.shadow_unverified_stop),
+      shadow_evidence_tamper:
+        patch.immuneRuleModes.shadow_evidence_tamper === undefined
+          ? existingModes.shadow_evidence_tamper
+          : normalizeImmuneRuleExecutionMode(patch.immuneRuleModes.shadow_evidence_tamper),
+    };
   }
 
   const nextPayload: Record<string, unknown> = {
@@ -309,6 +399,10 @@ export function persistGuardConfigFieldsSync(
     ...(patch.coldCacheAlertEnabled === undefined
       ? {}
       : { coldCacheAlertEnabled: Boolean(patch.coldCacheAlertEnabled) }),
+    ...(patch.agyIslandQuestionReplyEnabled === undefined
+      ? {}
+      : { agyIslandQuestionReplyEnabled: Boolean(patch.agyIslandQuestionReplyEnabled) }),
+    ...(mergedImmuneRuleModes === undefined ? {} : { immuneRuleModes: mergedImmuneRuleModes }),
     updatedAt: Date.now(),
   };
 

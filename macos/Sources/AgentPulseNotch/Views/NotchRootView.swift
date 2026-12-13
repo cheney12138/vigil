@@ -36,25 +36,14 @@ public struct NotchRootView: View {
         self.onToggleExpanded = onToggleExpanded
     }
 
-    // MARK: - Motion
-
-    /// 展开：水滴自然弹性下滴（略欠阻尼 → 到底轻轻回弹一次）。
-    private var expandSpring: Animation { .spring(response: 0.42, dampingFraction: 0.76) }
-    /// 收起：干脆利落贴手回弹进刘海，零拖尾滞后感。
-    private var collapseSpring: Animation { .spring(response: 0.21, dampingFraction: 0.90) }
-    /// 完成微展探出：克制舒展，柔和落位。
-    private var peekShowSpring: Animation { .spring(response: 0.34, dampingFraction: 0.85) }
-    /// 完成微展收回：干脆利落回弹进刘海。
-    private var peekHideSpring: Animation { .spring(response: 0.26, dampingFraction: 0.94) }
-    /// 展开态内容高度变化（如审批卡插入/收起）：与抽屉内 VStack 共用同一根弹簧，避免外框与内容脱节。
-    private var contentResizeSpring: Animation { .spring(response: 0.30, dampingFraction: 0.88) }
-
     // MARK: - Body
 
     public var body: some View {
         let expanded = store.visualExpanded
+        let activePeek = store.completionPeek ?? displayedPeek
         let peeking = !expanded && store.visualPeek && store.completionPeek != nil
-        let peekSize = NotchGeometry.peekSize(for: metrics)
+        let isRolloverPeek = activePeek?.isPersistentRollover == true
+        let peekSize = NotchGeometry.peekSize(for: metrics, isRollover: isRolloverPeek)
         // 展开态高度随内容自适应（见 ExpandedDrawerView 的 PreferenceKey 回调）：
         // 顶边永远贴死屏幕顶部，只伸缩底边。
         let expandedHeight = min(
@@ -75,10 +64,10 @@ public struct NotchRootView: View {
                 .allowsHitTesting(false)
 
             island(shape: shape, size: islandSize, expanded: expanded, peeking: peeking, peekSize: peekSize)
-                .animation(reduceMotion ? nil : (expanded ? expandSpring : collapseSpring), value: expanded)
-                .animation(reduceMotion ? nil : (peeking ? peekShowSpring : peekHideSpring), value: peeking)
+                .animation(reduceMotion ? nil : (expanded ? NotchMotion.panelExpand : NotchMotion.panelCollapse), value: expanded)
+                .animation(reduceMotion ? nil : (peeking ? NotchMotion.panelExpand : NotchMotion.panelCollapse), value: peeking)
                 .animation(
-                    (!reduceMotion && expanded) ? contentResizeSpring : nil,
+                    (!reduceMotion && expanded) ? NotchMotion.contentResize : nil,
                     value: expandedHeight
                 )
         }
@@ -129,7 +118,7 @@ public struct NotchRootView: View {
 
             // 悬停微亮（仅折叠态/微展态，只局部作用在此高光层）
             shape.fill(Color.white.opacity(isHovered && !expanded ? 0.05 : 0))
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isHovered)
+                .animation(reduceMotion ? nil : NotchMotion.hover, value: isHovered)
 
             // 内容被水滴形状严密裁切，超出的部分（展开抽屉在折叠尺寸下）绝不外溢
             drawerContent(expanded: expanded, peeking: peeking, peekSize: peekSize)
@@ -183,13 +172,25 @@ public struct NotchRootView: View {
                 .frame(width: collapsedOrPeekWidth, height: metrics.collapsedSize.height)
 
                 if let peek = store.completionPeek ?? displayedPeek {
+                    let shelfHeight = peek.isPersistentRollover
+                        ? NotchGeometry.rolloverPeekShelfHeight
+                        : NotchGeometry.completionPeekShelfHeight
                     CompletionPeekBarView(
                         peek: peek,
                         onTap: handleCollapsedOrPeekTap,
                         onCopyFollowUp: { store.copyCompletionPeekFollowUp() },
-                        onJumpToHost: { store.jumpFromCompletionPeek() }
+                        onJumpToHost: { store.jumpFromCompletionPeek() },
+                        onCopyRolloverHandoff: {
+                            store.copyCompletionPeekRolloverHandoff(dismissImmediately: false)
+                        },
+                        onDismissRolloverAfterCopy: {
+                            store.dismissCompletionPeek()
+                        },
+                        onDismissRollover: {
+                            store.dismissCompletionPeekRolloverForCurrentTurn()
+                        }
                     )
-                    .frame(width: peekSize.width, height: NotchGeometry.completionPeekShelfHeight, alignment: .top)
+                    .frame(width: peekSize.width, height: shelfHeight, alignment: .top)
                     .opacity(peeking ? 1 : 0)
                     .offset(y: (peeking || reduceMotion) ? 0 : -4)
                     .allowsHitTesting(peeking)
@@ -230,6 +231,12 @@ struct CompletionPeekBarView: View {
     let onTap: () -> Void
     var onCopyFollowUp: (() -> Void)? = nil
     var onJumpToHost: (() -> Void)? = nil
+    var onCopyRolloverHandoff: (() -> Void)? = nil
+    var onDismissRolloverAfterCopy: (() -> Void)? = nil
+    var onDismissRollover: (() -> Void)? = nil
+
+    @State private var didCopyRolloverHandoff = false
+    @State private var copiedResetTask: Task<Void, Never>?
 
     private var statusColor: Color {
         switch peek.tone {
@@ -252,6 +259,41 @@ struct CompletionPeekBarView: View {
             || !peek.sessionId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    private var resolvedRolloverCopy: SessionHygieneRolloverCopy? {
+        peek.rolloverHygiene.map { SessionHygieneRolloverCopy.resolve(for: $0) }
+    }
+
+    private var resolvedRolloverTitle: String {
+        if let explicit = peek.rolloverTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicit.isEmpty {
+            return explicit
+        }
+        if let copy = resolvedRolloverCopy {
+            return copy.peekTitle
+        }
+        return "会话已达换窗水位 · 建议开新窗"
+    }
+
+    private var resolvedRolloverMetrics: String {
+        if let explicit = peek.rolloverMetrics?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicit.isEmpty {
+            return explicit
+        }
+        if let copy = resolvedRolloverCopy {
+            return copy.compactMetrics
+        }
+        return peek.subtitle
+    }
+
+    private var resolvedRolloverProjectName: String? {
+        let project = peek.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !project.isEmpty {
+            return project
+        }
+        let fallback = peek.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return fallback.isEmpty ? nil : fallback
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             Rectangle()
@@ -259,97 +301,282 @@ struct CompletionPeekBarView: View {
                 .frame(height: 0.75)
                 .padding(.horizontal, 18)
 
-            HStack(alignment: .center, spacing: 10) {
-                AgentLogoView(agentType: peek.agentType, isProcessing: false, size: 32)
-                    .fixedSize()
-
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(alignment: .center, spacing: 5) {
-                        Circle()
-                            .fill(statusColor)
-                            .frame(width: 6, height: 6)
-
-                        Text(peek.title)
-                            .font(NotchTypography.compactTitle)
-                            .foregroundStyle(PulsePalette.primaryText)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-
-                        if peek.remainingBusyCount > 0 {
-                            Text("· 余 \(peek.remainingBusyCount) 运行中")
-                                .font(NotchTypography.rowSecondary)
-                                .monospacedDigit()
-                                .foregroundStyle(PulsePalette.secondaryText)
-                                .lineLimit(1)
-                                .fixedSize()
-                        }
-                    }
-
-                    Text(peek.subtitle)
-                        .font(NotchTypography.rowSecondary)
-                        .foregroundStyle(PulsePalette.secondaryText)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-
-                if trimmedFollowUpPrompt != nil || canJumpToHost {
-                    Spacer(minLength: 6)
-
-                    HStack(alignment: .center, spacing: 6) {
-                        if trimmedFollowUpPrompt != nil {
-                            let followUpTint = peek.tone == .failed ? PulsePalette.coral : PulsePalette.warn
-                            compactPeekButton(
-                                title: "复制追问",
-                                foreground: followUpTint,
-                                fill: followUpTint.opacity(0.14),
-                                stroke: followUpTint.opacity(0.32),
-                                horizontalPadding: 11,
-                                height: 28,
-                                cornerRadius: 7,
-                                font: .system(size: 11, weight: .semibold),
-                                action: { onCopyFollowUp?() }
-                            )
-                            compactPeekButton(
-                                title: "去窗口",
-                                systemImage: "arrow.up.forward",
-                                foreground: PulsePalette.primaryText.opacity(0.92),
-                                fill: Color.white.opacity(0.09),
-                                stroke: Color.white.opacity(0.16),
-                                horizontalPadding: 12,
-                                height: 28,
-                                cornerRadius: 7,
-                                font: .system(size: 11, weight: .semibold),
-                                action: { onJumpToHost?() }
-                            )
-                            .help("跳转到对应工具窗口")
-                        } else if canJumpToHost {
-                            compactPeekButton(
-                                title: "去窗口",
-                                systemImage: "arrow.up.forward",
-                                foreground: PulsePalette.primaryText.opacity(0.95),
-                                fill: Color.white.opacity(0.10),
-                                stroke: Color.white.opacity(0.18),
-                                horizontalPadding: 14,
-                                height: 30,
-                                cornerRadius: 8,
-                                font: NotchTypography.compactTitle,
-                                minWidth: 76,
-                                action: { onJumpToHost?() }
-                            )
-                            .help("跳转到对应工具窗口")
-                        }
-                    }
-                    .fixedSize()
-                    .layoutPriority(1)
-                }
+            if peek.isPersistentRollover {
+                rolloverSpeechCalloutBody
+            } else {
+                standardCompletionBody
             }
-            .padding(.horizontal, 18)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
         }
         .contentShape(Rectangle())
         .onTapGesture {
             onTap()
         }
+        .onDisappear {
+            copiedResetTask?.cancel()
+            copiedResetTask = nil
+            didCopyRolloverHandoff = false
+        }
+    }
+
+    /// 手办右侧克制显眼的换窗/减负驻留卡：采用深曜石中性底座 + 细描边 + 轻重分级微标，
+    /// 摒弃厚重黄框与尖角气泡，全程零闪烁稳态驻留。
+    private var rolloverSpeechCalloutBody: some View {
+        let tier = resolvedRolloverCopy?.tier ?? .rolloverRecommended
+        let badgeTitle = resolvedRolloverCopy?.badgeTitle ?? "建议开新窗"
+        let actionTitle = resolvedRolloverCopy?.compactActionTitle ?? "复制摘要·开新窗"
+        let copiedTitle = tier == .compactRecoverable ? "已复制 /compact" : "已复制·去开新窗"
+        let actionIcon = tier == .compactRecoverable ? "text.badge.minus" : "plus.square.on.square"
+
+        let accentColor: Color = {
+            switch tier {
+            case .compactRecoverable: return PulsePalette.sky
+            case .rolloverRecommended: return PulsePalette.warn
+            case .urgentRollover: return PulsePalette.coral
+            }
+        }()
+        let cardFill: Color = tier == .urgentRollover
+            ? PulsePalette.coral.opacity(0.07)
+            : Color.white.opacity(0.06)
+        let cardStroke: Color = {
+            switch tier {
+            case .compactRecoverable: return Color.white.opacity(0.14)
+            case .rolloverRecommended: return PulsePalette.warn.opacity(0.26)
+            case .urgentRollover: return PulsePalette.coral.opacity(0.28)
+            }
+        }()
+        let buttonFill: Color = {
+            if didCopyRolloverHandoff { return PulsePalette.emerald.opacity(0.20) }
+            switch tier {
+            case .compactRecoverable: return Color.white.opacity(0.13)
+            case .rolloverRecommended, .urgentRollover: return Color.white.opacity(0.90)
+            }
+        }()
+        let buttonForeground: Color = {
+            if didCopyRolloverHandoff { return PulsePalette.emerald }
+            switch tier {
+            case .compactRecoverable: return PulsePalette.primaryText
+            case .rolloverRecommended, .urgentRollover: return PulsePalette.darkButtonLabel
+            }
+        }()
+        let buttonStroke: Color = {
+            if didCopyRolloverHandoff { return PulsePalette.emerald.opacity(0.28) }
+            return Color.clear
+        }()
+
+        return HStack(alignment: .center, spacing: 10) {
+            AgentLogoView(agentType: peek.agentType, isProcessing: false, size: 38)
+                .fixedSize()
+
+            HStack(alignment: .center, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(alignment: .center, spacing: 6) {
+                        Text(badgeTitle)
+                            .font(NotchTypography.microBadge)
+                            .foregroundStyle(accentColor)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(accentColor.opacity(0.14))
+                            )
+                            .fixedSize()
+
+                        Text(resolvedRolloverTitle)
+                            .font(NotchTypography.rowPrimaryStrong)
+                            .foregroundStyle(PulsePalette.primaryText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+
+                    HStack(alignment: .center, spacing: 5) {
+                        if let projectName = resolvedRolloverProjectName {
+                            Text(projectName)
+                                .font(NotchTypography.rowSecondaryStrong)
+                                .foregroundStyle(PulsePalette.bodyText)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .layoutPriority(1)
+
+                            Text("·")
+                                .font(NotchTypography.rowSecondary)
+                                .foregroundStyle(PulsePalette.metaText)
+                                .fixedSize()
+                        }
+
+                        Text(resolvedRolloverMetrics)
+                            .font(NotchTypography.rowSecondary)
+                            .monospacedDigit()
+                            .foregroundStyle(PulsePalette.secondaryText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+
+                HStack(alignment: .center, spacing: 5) {
+                    Button {
+                        guard !didCopyRolloverHandoff else { return }
+                        onCopyRolloverHandoff?()
+                        didCopyRolloverHandoff = true
+                        copiedResetTask?.cancel()
+                        copiedResetTask = Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(1050))
+                            guard !Task.isCancelled else { return }
+                            didCopyRolloverHandoff = false
+                            onDismissRolloverAfterCopy?()
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: didCopyRolloverHandoff ? "checkmark" : actionIcon)
+                                .font(NotchTypography.rowSecondaryStrong)
+                            Text(didCopyRolloverHandoff ? copiedTitle : actionTitle)
+                                .font(NotchTypography.rowSecondaryStrong)
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(buttonForeground)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 28, maxHeight: 28)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(buttonFill)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .stroke(buttonStroke, lineWidth: 0.75)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .fixedSize()
+                    }
+                    .buttonStyle(.plain)
+                    .help(
+                        tier == .compactRecoverable
+                            ? "复制 /compact 到剪贴板，贴入当前对话即可清理历史图片提速"
+                            : "复制轻装交接摘要到剪贴板，直接新建对话窗口粘贴继续（不会关闭当前窗口）"
+                    )
+
+                    Button {
+                        onDismissRollover?()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(NotchTypography.rowSecondary)
+                            .foregroundStyle(PulsePalette.metaText)
+                            .frame(width: 24, height: 24)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(Color.white.opacity(0.05))
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help("仅忽略本轮提醒（若继续在本窗口对话，下轮结束后仍会提醒）")
+                }
+                .fixedSize()
+                .layoutPriority(1)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(cardFill)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(cardStroke, lineWidth: 0.75)
+            )
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+    }
+
+    private var standardCompletionBody: some View {
+        HStack(alignment: .center, spacing: 10) {
+            AgentLogoView(agentType: peek.agentType, isProcessing: false, size: 38)
+                .fixedSize()
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(alignment: .center, spacing: 5) {
+                    Circle()
+                        .fill(statusColor)
+                        .frame(width: 6, height: 6)
+
+                    Text(peek.title)
+                        .font(NotchTypography.compactTitle)
+                        .foregroundStyle(PulsePalette.primaryText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    if peek.remainingBusyCount > 0 {
+                        Text("· 余 \(peek.remainingBusyCount) 运行中")
+                            .font(NotchTypography.rowSecondary)
+                            .monospacedDigit()
+                            .foregroundStyle(PulsePalette.secondaryText)
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
+                }
+
+                Text(peek.subtitle)
+                    .font(NotchTypography.rowSecondary)
+                    .foregroundStyle(PulsePalette.secondaryText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+
+            if trimmedFollowUpPrompt != nil || canJumpToHost {
+                Spacer(minLength: 6)
+
+                HStack(alignment: .center, spacing: 6) {
+                    if trimmedFollowUpPrompt != nil {
+                        let followUpTint = peek.tone == .failed ? PulsePalette.coral : PulsePalette.warn
+                        compactPeekButton(
+                            title: "复制追问",
+                            foreground: followUpTint,
+                            fill: followUpTint.opacity(0.14),
+                            stroke: followUpTint.opacity(0.28),
+                            horizontalPadding: 11,
+                            height: 28,
+                            cornerRadius: 7,
+                            font: NotchTypography.rowPrimaryStrong,
+                            action: { onCopyFollowUp?() }
+                        )
+                        compactPeekButton(
+                            title: "去窗口",
+                            systemImage: "arrow.up.forward",
+                            foreground: PulsePalette.primaryText.opacity(0.92),
+                            fill: Color.white.opacity(0.09),
+                            stroke: Color.white.opacity(0.16),
+                            horizontalPadding: 12,
+                            height: 28,
+                            cornerRadius: 7,
+                            font: NotchTypography.rowPrimaryStrong,
+                            action: { onJumpToHost?() }
+                        )
+                        .help("跳转到对应工具窗口")
+                    } else if canJumpToHost {
+                        compactPeekButton(
+                            title: "去窗口",
+                            systemImage: "arrow.up.forward",
+                            foreground: PulsePalette.primaryText.opacity(0.95),
+                            fill: Color.white.opacity(0.10),
+                            stroke: Color.white.opacity(0.18),
+                            horizontalPadding: 14,
+                            height: 28,
+                            cornerRadius: 7,
+                            font: NotchTypography.compactTitle,
+                            minWidth: 76,
+                            action: { onJumpToHost?() }
+                        )
+                        .help("跳转到对应工具窗口")
+                    }
+                }
+                .fixedSize()
+                .layoutPriority(1)
+            }
+        }
+        .padding(.horizontal, 18)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
     }
 
     private func compactPeekButton(

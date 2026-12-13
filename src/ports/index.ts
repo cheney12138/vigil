@@ -7,9 +7,21 @@ import type {
   AssetExportKind,
   AssetWorkbenchSnapshot,
   CommandBaselineStats,
+  ContextAblationActionResult,
+  ContextAblationSnapshot,
   DiscoveredSession,
   DistillPolicyConfig,
   FactEvent,
+  FlightAnchorDiffResult,
+  FlightAnchorDiffSummary,
+  FlightAnchorFactRange,
+  FlightAnchorKind,
+  FlightAnchorTopologySummary,
+  ImmuneCounterfactualResult,
+  ImmuneRuleAuditStats,
+  ImmuneTraceQueryOptions,
+  ImmuneTraceRecord,
+  ImmuneUserFeedback,
   L2DiagnosisRequest,
   ProcessProbeResult,
   ProjectCausalDossier,
@@ -224,6 +236,15 @@ export interface SemanticJudgePort {
   ): Promise<ReadonlyMap<string, SemanticVerdictInput>>;
 }
 
+export interface WaveCheckpointCaptureOptions {
+  readonly anchorKind?: FlightAnchorKind;
+  readonly sessionId?: string;
+  readonly label?: string;
+  readonly factRange?: FlightAnchorFactRange;
+  readonly topologySummary?: FlightAnchorTopologySummary;
+  readonly dedupeUnchangedTree?: boolean;
+}
+
 export interface WaveCheckpointCaptureResult {
   readonly checkpointId: string;
   readonly waveId: string;
@@ -232,6 +253,11 @@ export interface WaveCheckpointCaptureResult {
   readonly treeSha: string;
   readonly headCommit?: string;
   readonly capturedAt: number;
+  readonly anchorKind?: FlightAnchorKind;
+  readonly sessionId?: string;
+  readonly label?: string;
+  readonly noCodeDiff?: boolean;
+  readonly diffFromPrev?: FlightAnchorDiffSummary;
 }
 
 export interface WaveCheckpointRollbackRequest {
@@ -260,13 +286,40 @@ export interface WaveCheckpointPersistedSummary {
   readonly rollbackFiles: readonly string[];
   readonly canUndoRollback: boolean;
   readonly lastActionAt?: number;
+  readonly anchorKind?: FlightAnchorKind;
+  readonly sessionId?: string;
+  readonly label?: string;
+  readonly treeSha?: string;
+  readonly noCodeDiff?: boolean;
+  readonly factRange?: FlightAnchorFactRange;
+  readonly topologySummary?: FlightAnchorTopologySummary;
+  readonly diffFromPrev?: FlightAnchorDiffSummary;
+  readonly safetyCheckpointId?: string;
 }
 
 export interface WaveCheckpointPort {
-  capture(cwd: string, waveId: string): Promise<WaveCheckpointCaptureResult | null>;
+  capture(
+    cwd: string,
+    waveId: string,
+    options?: WaveCheckpointCaptureOptions,
+  ): Promise<WaveCheckpointCaptureResult | null>;
   rollback(request: WaveCheckpointRollbackRequest): Promise<WaveCheckpointRollbackResult>;
   undoRollback(checkpointId: string, cwd: string): Promise<WaveCheckpointRollbackResult>;
   listForRepo?(cwd: string): Promise<readonly WaveCheckpointPersistedSummary[]>;
+  diffFromAnchor?(
+    cwd: string,
+    checkpointId: string,
+    options?: {
+      readonly compareToCheckpointId?: string;
+      readonly maxFiles?: number;
+      readonly maxPatchChars?: number;
+    },
+  ): Promise<FlightAnchorDiffResult>;
+  rollbackToAnchor?(
+    cwd: string,
+    checkpointId: string,
+    options?: { readonly filePaths?: readonly string[] },
+  ): Promise<WaveCheckpointRollbackResult>;
 }
 
 export interface OrchestratorCommentRequest {
@@ -310,6 +363,40 @@ export interface RetrospectiveDecisionResult {
   readonly adoptedAssetId?: string;
   readonly targetPath?: string;
   readonly snapshot: ProjectRetrospectiveSnapshot;
+}
+
+/**
+ * Outbound Port: Persistent traceable decision & shadow immune ledger (`~/.smartflow/trace.db`).
+ */
+export interface ImmuneTraceStorePort {
+  record(entry: ImmuneTraceRecord): void;
+  getById(traceId: string): ImmuneTraceRecord | undefined;
+  listRecent(options?: ImmuneTraceQueryOptions): readonly ImmuneTraceRecord[];
+  listPendingCounterfactuals(options?: {
+    readonly olderThanMs?: number;
+    readonly sessionId?: string;
+    readonly limit?: number;
+  }): readonly ImmuneTraceRecord[];
+  updateCounterfactual(traceId: string, result: ImmuneCounterfactualResult): boolean;
+  updateUserFeedback(
+    traceId: string,
+    feedback: ImmuneUserFeedback,
+    note?: string,
+    feedbackAt?: number,
+  ): boolean;
+  summarizeByRule(options?: { readonly sinceMs?: number }): readonly ImmuneRuleAuditStats[];
+}
+
+/**
+ * Outbound Port: Local context & skill ablation scanner and reversible archive manager.
+ */
+export interface ContextAblationPort {
+  scan(options?: {
+    readonly windowDays?: number;
+    readonly projectDirs?: readonly string[];
+  }): Promise<ContextAblationSnapshot>;
+  archiveAsset(assetId: string): Promise<ContextAblationActionResult>;
+  restoreAsset(assetId: string): Promise<ContextAblationActionResult>;
 }
 
 export * from './live.js';

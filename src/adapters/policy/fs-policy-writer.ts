@@ -27,7 +27,12 @@ import {
   type DeliveryContractRule,
 } from '@agentpulse/policy';
 
-import type { PersistedCommandGuardSummary, PolicyRuleScope } from '../../domain/types.js';
+import type {
+  PersistedCodeRuleSummary,
+  PersistedCommandGuardSummary,
+  PersistedDeliveryContractSummary,
+  PolicyRuleScope,
+} from '../../domain/types.js';
 import { resolveVigilRoot, vigilProjectPolicyPath } from '../managed-artifacts/paths.js';
 import {
   defaultGlobalPolicyPath,
@@ -195,6 +200,7 @@ function buildPolicyPayloadWithUpdates(
   baseDoc: Record<string, unknown>,
   updates: {
     readonly commandGuards?: readonly unknown[];
+    readonly codeRules?: readonly unknown[];
     readonly deliveryContracts?: readonly unknown[];
   },
 ): Record<string, unknown> {
@@ -207,7 +213,12 @@ function buildPolicyPayloadWithUpdates(
         : Array.isArray(baseDoc['commandGuards'])
           ? [...baseDoc['commandGuards']]
           : [],
-    codeRules: Array.isArray(baseDoc['codeRules']) ? [...baseDoc['codeRules']] : [],
+    codeRules:
+      updates.codeRules !== undefined
+        ? [...updates.codeRules]
+        : Array.isArray(baseDoc['codeRules'])
+          ? [...baseDoc['codeRules']]
+          : [],
     deliveryContracts:
       updates.deliveryContracts !== undefined
         ? [...updates.deliveryContracts]
@@ -352,6 +363,8 @@ export interface ListPersistedPolicyRulesOptions {
 
 export interface ListPersistedPolicyRulesResult {
   readonly rules: readonly PersistedCommandGuardSummary[];
+  readonly codeRules: readonly PersistedCodeRuleSummary[];
+  readonly deliveryContracts: readonly PersistedDeliveryContractSummary[];
   readonly globalPolicyPath: string;
 }
 
@@ -383,6 +396,81 @@ export interface DeleteCommandGuardRuleInput {
 }
 
 export interface DeleteCommandGuardRuleResult {
+  readonly ok: boolean;
+  readonly filePath: string;
+  readonly notice: string;
+  readonly error?: string;
+}
+
+export interface UpsertCodeRuleInput {
+  readonly scope: 'global' | 'private_project';
+  readonly cwd?: string;
+  readonly ruleId?: string;
+  readonly files: readonly string[];
+  readonly exclude?: readonly string[];
+  readonly forbidPattern?: string;
+  readonly protectPath?: boolean;
+  readonly ignoreCommentLines?: boolean;
+  readonly severity: 'red' | 'amber';
+  readonly reason: string;
+  readonly fixHint?: string;
+  readonly enabled?: boolean;
+  readonly homeDir?: string;
+  readonly vigilRoot?: string;
+}
+
+export interface UpsertCodeRuleResult {
+  readonly ok: boolean;
+  readonly filePath: string;
+  readonly ruleId: string;
+  readonly notice: string;
+  readonly error?: string;
+}
+
+export interface DeleteCodeRuleInput {
+  readonly filePath: string;
+  readonly ruleId: string;
+  readonly homeDir?: string;
+  readonly vigilRoot?: string;
+}
+
+export interface DeleteCodeRuleResult {
+  readonly ok: boolean;
+  readonly filePath: string;
+  readonly notice: string;
+  readonly error?: string;
+}
+
+export interface UpsertDeliveryContractRuleInput {
+  readonly scope: 'global' | 'private_project';
+  readonly cwd?: string;
+  readonly ruleId?: string;
+  readonly whenModified: readonly string[];
+  readonly exclude?: readonly string[];
+  readonly requireVerify: readonly string[];
+  readonly label: string;
+  readonly verifyHint: string;
+  readonly enabled?: boolean;
+  readonly homeDir?: string;
+  readonly vigilRoot?: string;
+}
+
+export interface UpsertDeliveryContractRuleResult {
+  readonly ok: boolean;
+  readonly filePath: string;
+  readonly ruleId: string;
+  readonly notice: string;
+  readonly error?: string;
+}
+
+export interface DeleteDeliveryContractRuleInput {
+  readonly filePath: string;
+  readonly ruleId: string;
+  readonly homeDir?: string;
+  readonly vigilRoot?: string;
+}
+
+export interface DeleteDeliveryContractRuleResult {
   readonly ok: boolean;
   readonly filePath: string;
   readonly notice: string;
@@ -440,15 +528,19 @@ function extractEditableGuards(rawGuards: readonly unknown[]): EditableCommandGu
   return commandGuards;
 }
 
-function generateEditableRuleId(rawGuards: readonly unknown[]): string {
-  const existingIds = collectRuleIds(rawGuards);
+function generatePrefixedRuleId(existingRules: readonly unknown[], prefix: string): string {
+  const existingIds = collectRuleIds(existingRules);
   for (let i = 0; i < 8; i += 1) {
-    const candidate = `rule-${randomBytes(4).toString('hex')}`;
+    const candidate = `${prefix}-${randomBytes(4).toString('hex')}`;
     if (!existingIds.has(candidate)) {
       return candidate;
     }
   }
-  return `rule-${Date.now().toString(16).slice(-8)}`;
+  return `${prefix}-${Date.now().toString(16).slice(-8)}`;
+}
+
+function generateEditableRuleId(rawGuards: readonly unknown[]): string {
+  return generatePrefixedRuleId(rawGuards, 'rule');
 }
 
 function canonicalizeForBoundary(targetPath: string): string {
@@ -500,6 +592,8 @@ export function listPersistedPolicyRulesSync(
 ): ListPersistedPolicyRulesResult {
   const globalPolicyPath = defaultGlobalPolicyPath(options?.homeDir);
   const rules: PersistedCommandGuardSummary[] = [];
+  const codeRules: PersistedCodeRuleSummary[] = [];
+  const deliveryContracts: PersistedDeliveryContractSummary[] = [];
   const seenFiles = new Set<string>();
   const hitCounts = options?.hitCountByRuleId;
 
@@ -533,6 +627,96 @@ export function listPersistedPolicyRulesSync(
         hitCount: hitCounts?.get(guard.id) ?? 0,
       });
     }
+
+    const rawCodeRules = Array.isArray(readRes.doc['codeRules'])
+      ? readRes.doc['codeRules']
+      : [];
+    for (const item of rawCodeRules) {
+      const obj = asPlainRecord(item);
+      if (obj === undefined) continue;
+      const id = nonEmptyTrimmed(obj['id']);
+      const files = normalizeNonEmptyStrings(obj['files']);
+      const protectPath = obj['protectPath'] === true;
+      const forbidPattern = nonEmptyTrimmed(obj['forbidPattern']);
+      const reason = nonEmptyTrimmed(obj['reason']);
+      if (
+        id === undefined ||
+        files.length === 0 ||
+        reason === undefined ||
+        (!protectPath && forbidPattern === undefined)
+      ) {
+        continue;
+      }
+      const exclude = normalizeNonEmptyStrings(obj['exclude']);
+      const ignoreCommentLines =
+        typeof obj['ignoreCommentLines'] === 'boolean' ? obj['ignoreCommentLines'] : true;
+      const severity = obj['severity'] === 'amber' ? 'amber' : 'red';
+      const fixHint = nonEmptyTrimmed(obj['fixHint']);
+      const enabled = obj['enabled'] !== false;
+      const source =
+        obj['source'] === 'manual' || obj['source'] === 'smartflow' ? obj['source'] : undefined;
+      const assetId = nonEmptyTrimmed(obj['assetId']);
+      codeRules.push({
+        id,
+        scope,
+        filePath,
+        ...(meta === undefined ? {} : { projectName: meta.projectName, cwd: meta.cwd }),
+        files,
+        ...(exclude.length > 0 ? { exclude } : {}),
+        ...(forbidPattern === undefined ? {} : { forbidPattern }),
+        protectPath,
+        ignoreCommentLines,
+        severity,
+        reason,
+        ...(fixHint === undefined ? {} : { fixHint }),
+        enabled,
+        ...(source === undefined ? {} : { source }),
+        ...(assetId === undefined ? {} : { assetId }),
+        hitCount: hitCounts?.get(id) ?? 0,
+      });
+    }
+
+    const rawContracts = Array.isArray(readRes.doc['deliveryContracts'])
+      ? readRes.doc['deliveryContracts']
+      : [];
+    for (const item of rawContracts) {
+      const obj = asPlainRecord(item);
+      if (obj === undefined) continue;
+      const id = nonEmptyTrimmed(obj['id']);
+      const whenModified = normalizeNonEmptyStrings(obj['whenModified']);
+      const requireVerify = normalizeNonEmptyStrings(obj['requireVerify']);
+      const label = nonEmptyTrimmed(obj['label']);
+      const verifyHint = nonEmptyTrimmed(obj['verifyHint']);
+      if (
+        id === undefined ||
+        whenModified.length === 0 ||
+        requireVerify.length === 0 ||
+        label === undefined ||
+        verifyHint === undefined
+      ) {
+        continue;
+      }
+      const exclude = normalizeNonEmptyStrings(obj['exclude']);
+      const enabled = obj['enabled'] !== false;
+      const source =
+        obj['source'] === 'manual' || obj['source'] === 'smartflow' ? obj['source'] : undefined;
+      const assetId = nonEmptyTrimmed(obj['assetId']);
+      deliveryContracts.push({
+        id,
+        scope,
+        filePath,
+        ...(meta === undefined ? {} : { projectName: meta.projectName, cwd: meta.cwd }),
+        whenModified,
+        ...(exclude.length > 0 ? { exclude } : {}),
+        requireVerify,
+        label,
+        verifyHint,
+        enabled,
+        ...(source === undefined ? {} : { source }),
+        ...(assetId === undefined ? {} : { assetId }),
+        hitCount: hitCounts?.get(id) ?? 0,
+      });
+    }
   };
 
   collectFromFile(globalPolicyPath, 'global');
@@ -562,7 +746,7 @@ export function listPersistedPolicyRulesSync(
     });
   }
 
-  return { rules, globalPolicyPath };
+  return { rules, codeRules, deliveryContracts, globalPolicyPath };
 }
 
 /**
@@ -722,8 +906,15 @@ export function upsertCommandGuardRuleSync(
  * under `~/.agentpulse/` or `~/.vigil/`. Refuses any path outside those roots
  * (including git-tracked `<repo>/.agentpulse/rules.json`).
  */
-export function deleteCommandGuardRuleSync(
-  input: DeleteCommandGuardRuleInput,
+function deletePolicyRuleFromSectionSync(
+  input: {
+    readonly filePath: string;
+    readonly ruleId: string;
+    readonly homeDir?: string;
+    readonly vigilRoot?: string;
+  },
+  section: 'commandGuards' | 'codeRules' | 'deliveryContracts',
+  successNotice: string,
 ): DeleteCommandGuardRuleResult {
   const filePath = nonEmptyTrimmed(input.filePath) ?? '';
   const ruleId = nonEmptyTrimmed(input.ruleId) ?? '';
@@ -747,23 +938,24 @@ export function deleteCommandGuardRuleSync(
       return { ok: false, filePath, notice: readRes.error, error: readRes.error };
     }
 
-    const rawGuards = Array.isArray(readRes.doc['commandGuards'])
-      ? readRes.doc['commandGuards']
-      : [];
-    const nextGuards = rawGuards.filter((rule) => {
+    const rawItems = Array.isArray(readRes.doc[section]) ? readRes.doc[section] : [];
+    const nextItems = rawItems.filter((rule) => {
       const obj = asPlainRecord(rule);
       return obj === undefined || nonEmptyTrimmed(obj['id']) !== ruleId;
     });
-    if (nextGuards.length === rawGuards.length) {
+    if (nextItems.length === rawItems.length) {
       const error = `未找到规则 ID：${ruleId}`;
       return { ok: false, filePath, notice: error, error };
     }
 
-    writeJsonAtomicSync(filePath, buildUpdatedPolicyPayload(readRes.doc, nextGuards));
+    writeJsonAtomicSync(
+      filePath,
+      buildPolicyPayloadWithUpdates(readRes.doc, { [section]: nextItems }),
+    );
     return {
       ok: true,
       filePath,
-      notice: '已删除命令规则',
+      notice: successNotice,
     };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -776,11 +968,369 @@ export function deleteCommandGuardRuleSync(
   }
 }
 
+export function deleteCommandGuardRuleSync(
+  input: DeleteCommandGuardRuleInput,
+): DeleteCommandGuardRuleResult {
+  return deletePolicyRuleFromSectionSync(input, 'commandGuards', '已删除命令规则');
+}
+
+function resolveMutablePolicyTarget(input: {
+  readonly scope: 'global' | 'private_project';
+  readonly cwd?: string;
+  readonly homeDir?: string;
+  readonly vigilRoot?: string;
+}): { readonly ok: true; readonly filePath: string } | { readonly ok: false; readonly error: string } {
+  if (input.scope !== 'global' && input.scope !== 'private_project') {
+    return { ok: false, error: '无效的策略作用域 scope' };
+  }
+  const trimmedCwd = typeof input.cwd === 'string' ? input.cwd.trim() : '';
+  if (input.scope === 'private_project' && trimmedCwd.length === 0) {
+    return { ok: false, error: '缺少项目路径 cwd，无法写入项目私有策略' };
+  }
+  const filePath =
+    input.scope === 'private_project'
+      ? privateProjectPolicyPath(trimmedCwd, {
+          ...(input.homeDir === undefined ? {} : { homeDir: input.homeDir }),
+          ...(input.vigilRoot === undefined ? {} : { vigilRoot: input.vigilRoot }),
+        })
+      : defaultGlobalPolicyPath(input.homeDir);
+  return { ok: true, filePath };
+}
+
+function createEmptyPolicyDoc(): Record<string, unknown> {
+  return {
+    version: POLICY_SCHEMA_VERSION,
+    commandGuards: [],
+    codeRules: [],
+    deliveryContracts: [],
+  };
+}
+
+/**
+ * 校验并原子新增或更新一条 CodeRedlineRule 到 Global（`~/.agentpulse/rules.json`）
+ * 或 Private Project（`~/.vigil/projects/<slug>/rules.json`），完整保留其余规则。
+ */
+export function upsertCodeRuleSync(input: UpsertCodeRuleInput): UpsertCodeRuleResult {
+  const requestedRuleId = nonEmptyTrimmed(input.ruleId);
+  const target = resolveMutablePolicyTarget(input);
+  if (!target.ok) {
+    return {
+      ok: false,
+      filePath: '',
+      ruleId: requestedRuleId ?? '',
+      notice: target.error,
+      error: target.error,
+    };
+  }
+  const { filePath } = target;
+
+  const files = normalizeNonEmptyStrings(input.files);
+  if (files.length === 0) {
+    const error = '代码红线 files 至少包含一个文件匹配模式';
+    return { ok: false, filePath, ruleId: requestedRuleId ?? '', notice: error, error };
+  }
+
+  const protectPath = input.protectPath === true;
+  const forbidPattern = nonEmptyTrimmed(input.forbidPattern);
+  if (!protectPath && forbidPattern === undefined) {
+    const error = '未开启路径保护时，forbidPattern 不能为空';
+    return { ok: false, filePath, ruleId: requestedRuleId ?? '', notice: error, error };
+  }
+  if (forbidPattern !== undefined) {
+    const regexError = validateRegexPattern(forbidPattern);
+    if (regexError !== undefined) {
+      return {
+        ok: false,
+        filePath,
+        ruleId: requestedRuleId ?? '',
+        notice: regexError,
+        error: regexError,
+      };
+    }
+  }
+
+  if (input.severity !== 'red' && input.severity !== 'amber') {
+    const error = '代码红线 severity 仅允许 red 或 amber';
+    return { ok: false, filePath, ruleId: requestedRuleId ?? '', notice: error, error };
+  }
+
+  const reason = nonEmptyTrimmed(input.reason);
+  if (reason === undefined) {
+    const error = '代码红线 reason 不能为空';
+    return { ok: false, filePath, ruleId: requestedRuleId ?? '', notice: error, error };
+  }
+
+  const exclude = normalizeNonEmptyStrings(input.exclude);
+  const ignoreCommentLines =
+    typeof input.ignoreCommentLines === 'boolean' ? input.ignoreCommentLines : true;
+  const fixHint = nonEmptyTrimmed(input.fixHint);
+  const enabled = input.enabled !== false;
+
+  try {
+    const readRes = readPolicyDocumentStrictSync(filePath);
+    if (readRes.kind === 'error') {
+      return {
+        ok: false,
+        filePath,
+        ruleId: requestedRuleId ?? '',
+        notice: `代码红线保存失败：${readRes.error}`,
+        error: readRes.error,
+      };
+    }
+
+    const baseDoc = readRes.kind === 'ok' ? readRes.doc : createEmptyPolicyDoc();
+    const rawCodeRules = Array.isArray(baseDoc['codeRules']) ? baseDoc['codeRules'] : [];
+
+    if (requestedRuleId !== undefined) {
+      const idx = rawCodeRules.findIndex((r) => {
+        const obj = asPlainRecord(r);
+        return obj !== undefined && nonEmptyTrimmed(obj['id']) === requestedRuleId;
+      });
+      if (idx >= 0) {
+        const current = asPlainRecord(rawCodeRules[idx])!;
+        const updated: Record<string, unknown> = {
+          ...current,
+          id: requestedRuleId,
+          files,
+          ignoreCommentLines,
+          severity: input.severity,
+          reason,
+          enabled,
+        };
+        if (exclude.length > 0) {
+          updated['exclude'] = exclude;
+        } else {
+          delete updated['exclude'];
+        }
+        if (forbidPattern !== undefined) {
+          updated['forbidPattern'] = forbidPattern;
+        } else {
+          delete updated['forbidPattern'];
+        }
+        if (protectPath) {
+          updated['protectPath'] = true;
+        } else {
+          delete updated['protectPath'];
+        }
+        if (fixHint !== undefined) {
+          updated['fixHint'] = fixHint;
+        } else {
+          delete updated['fixHint'];
+        }
+
+        const nextCodeRules = rawCodeRules.map((rule, i) => (i === idx ? updated : rule));
+        writeJsonAtomicSync(
+          filePath,
+          buildPolicyPayloadWithUpdates(baseDoc, { codeRules: nextCodeRules }),
+        );
+        return {
+          ok: true,
+          filePath,
+          ruleId: requestedRuleId,
+          notice: enabled ? '已更新代码红线' : '已停用代码红线',
+        };
+      }
+    }
+
+    const ruleId = generatePrefixedRuleId(rawCodeRules, 'code');
+    const newRule: Record<string, unknown> = {
+      id: ruleId,
+      files,
+      ...(exclude.length > 0 ? { exclude } : {}),
+      ...(forbidPattern !== undefined ? { forbidPattern } : {}),
+      ...(protectPath ? { protectPath: true } : {}),
+      ignoreCommentLines,
+      severity: input.severity,
+      reason,
+      ...(fixHint !== undefined ? { fixHint } : {}),
+      enabled,
+      source: 'manual',
+    };
+    writeJsonAtomicSync(
+      filePath,
+      buildPolicyPayloadWithUpdates(baseDoc, { codeRules: [...rawCodeRules, newRule] }),
+    );
+    return {
+      ok: true,
+      filePath,
+      ruleId,
+      notice: '已新增代码红线',
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return {
+      ok: false,
+      filePath,
+      ruleId: requestedRuleId ?? '',
+      notice: `代码红线保存失败：${message}`,
+      error: message,
+    };
+  }
+}
+
+/**
+ * 从 `~/.agentpulse/` 或 `~/.vigil/` 下的策略文件中原子删除指定 `ruleId` 的代码红线。
+ */
+export function deleteCodeRuleSync(input: DeleteCodeRuleInput): DeleteCodeRuleResult {
+  return deletePolicyRuleFromSectionSync(input, 'codeRules', '已删除代码红线');
+}
+
+/**
+ * 校验并原子新增或更新一条 DeliveryContractRule 到 Global（`~/.agentpulse/rules.json`）
+ * 或 Private Project（`~/.vigil/projects/<slug>/rules.json`），完整保留其余规则。
+ */
+export function upsertDeliveryContractRuleSync(
+  input: UpsertDeliveryContractRuleInput,
+): UpsertDeliveryContractRuleResult {
+  const requestedRuleId = nonEmptyTrimmed(input.ruleId);
+  const target = resolveMutablePolicyTarget(input);
+  if (!target.ok) {
+    return {
+      ok: false,
+      filePath: '',
+      ruleId: requestedRuleId ?? '',
+      notice: target.error,
+      error: target.error,
+    };
+  }
+  const { filePath } = target;
+
+  const whenModified = normalizeNonEmptyStrings(input.whenModified);
+  if (whenModified.length === 0) {
+    const error = '交付契约 whenModified 至少包含一个文件路径模式';
+    return { ok: false, filePath, ruleId: requestedRuleId ?? '', notice: error, error };
+  }
+
+  const requireVerify = normalizeNonEmptyStrings(input.requireVerify);
+  if (requireVerify.length === 0) {
+    const error = '交付契约 requireVerify 至少包含一个校验命令模式';
+    return { ok: false, filePath, ruleId: requestedRuleId ?? '', notice: error, error };
+  }
+  for (const pattern of requireVerify) {
+    const regexError = validateRegexPattern(pattern);
+    if (regexError !== undefined) {
+      const error = `交付契约 requireVerify ${regexError}`;
+      return { ok: false, filePath, ruleId: requestedRuleId ?? '', notice: error, error };
+    }
+  }
+
+  const label = nonEmptyTrimmed(input.label);
+  if (label === undefined) {
+    const error = '交付契约 label 不能为空';
+    return { ok: false, filePath, ruleId: requestedRuleId ?? '', notice: error, error };
+  }
+
+  const verifyHint = nonEmptyTrimmed(input.verifyHint);
+  if (verifyHint === undefined) {
+    const error = '交付契约 verifyHint 不能为空';
+    return { ok: false, filePath, ruleId: requestedRuleId ?? '', notice: error, error };
+  }
+
+  const exclude = normalizeNonEmptyStrings(input.exclude);
+  const enabled = input.enabled !== false;
+
+  try {
+    const readRes = readPolicyDocumentStrictSync(filePath);
+    if (readRes.kind === 'error') {
+      return {
+        ok: false,
+        filePath,
+        ruleId: requestedRuleId ?? '',
+        notice: `交付契约保存失败：${readRes.error}`,
+        error: readRes.error,
+      };
+    }
+
+    const baseDoc = readRes.kind === 'ok' ? readRes.doc : createEmptyPolicyDoc();
+    const rawContracts = Array.isArray(baseDoc['deliveryContracts'])
+      ? baseDoc['deliveryContracts']
+      : [];
+
+    if (requestedRuleId !== undefined) {
+      const idx = rawContracts.findIndex((r) => {
+        const obj = asPlainRecord(r);
+        return obj !== undefined && nonEmptyTrimmed(obj['id']) === requestedRuleId;
+      });
+      if (idx >= 0) {
+        const current = asPlainRecord(rawContracts[idx])!;
+        const updated: Record<string, unknown> = {
+          ...current,
+          id: requestedRuleId,
+          whenModified,
+          requireVerify,
+          label,
+          verifyHint,
+          enabled,
+        };
+        if (exclude.length > 0) {
+          updated['exclude'] = exclude;
+        } else {
+          delete updated['exclude'];
+        }
+
+        const nextContracts = rawContracts.map((rule, i) => (i === idx ? updated : rule));
+        writeJsonAtomicSync(
+          filePath,
+          buildPolicyPayloadWithUpdates(baseDoc, { deliveryContracts: nextContracts }),
+        );
+        return {
+          ok: true,
+          filePath,
+          ruleId: requestedRuleId,
+          notice: enabled ? '已更新交付契约' : '已停用交付契约',
+        };
+      }
+    }
+
+    const ruleId = generatePrefixedRuleId(rawContracts, 'contract');
+    const newContract: Record<string, unknown> = {
+      id: ruleId,
+      whenModified,
+      ...(exclude.length > 0 ? { exclude } : {}),
+      requireVerify,
+      label,
+      verifyHint,
+      enabled,
+      source: 'manual',
+    };
+    writeJsonAtomicSync(
+      filePath,
+      buildPolicyPayloadWithUpdates(baseDoc, {
+        deliveryContracts: [...rawContracts, newContract],
+      }),
+    );
+    return {
+      ok: true,
+      filePath,
+      ruleId,
+      notice: '已新增交付契约',
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return {
+      ok: false,
+      filePath,
+      ruleId: requestedRuleId ?? '',
+      notice: `交付契约保存失败：${message}`,
+      error: message,
+    };
+  }
+}
+
+/**
+ * 从 `~/.agentpulse/` 或 `~/.vigil/` 下的策略文件中原子删除指定 `ruleId` 的交付契约。
+ */
+export function deleteDeliveryContractRuleSync(
+  input: DeleteDeliveryContractRuleInput,
+): DeleteDeliveryContractRuleResult {
+  return deletePolicyRuleFromSectionSync(input, 'deliveryContracts', '已删除交付契约');
+}
+
 // ============================================================================
 // Project Delivery Contract Persistence (~/.vigil/projects/<slug>/rules.json)
 // ============================================================================
 
-function normalizeNonEmptyStrings(items: readonly string[] | undefined): string[] {
+function normalizeNonEmptyStrings(items: unknown): string[] {
   if (!Array.isArray(items)) return [];
   const out: string[] = [];
   for (const item of items) {

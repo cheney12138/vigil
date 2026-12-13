@@ -170,6 +170,8 @@ export class SqliteCommandBaselinesAdapter implements CommandBaselinesPort {
             `  AND duration_ms < ${MAX_DURATION_MS}`,
             '  AND (cmd_skeleton IS NOT NULL OR raw_command IS NOT NULL)',
             '  AND (timestamp IS NULL OR timestamp >= ?)',
+            'ORDER BY timestamp DESC',
+            'LIMIT 25000',
           ].join(' '),
         )
         .all(cutoffParam) as readonly RawInvocationRow[];

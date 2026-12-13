@@ -2,7 +2,10 @@ import { basename, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 
 import { loadSmartFlowConfig } from '@smartflow/adapters';
-import { DEFAULT_SHADOW_REPLAY_WINDOW_DAYS } from '../../../domain/artifact-effectiveness.js';
+import {
+  DEFAULT_SHADOW_REPLAY_WINDOW_DAYS,
+  type ReplayInvocationSample,
+} from '../../../domain/artifact-effectiveness.js';
 import {
   buildDistilledObservabilitySummary,
   evaluateDistilledActiveRule,
@@ -56,23 +59,43 @@ import {
 export function loadHistoricalCommandSamples(
   db: DatabaseSync,
   nowMs: number,
+  preloadedSamples?: readonly ReplayInvocationSample[],
 ): HistoricalCommandSample[] {
+  if (preloadedSamples !== undefined) {
+    const samples: HistoricalCommandSample[] = [];
+    for (const row of preloadedSamples) {
+      const command =
+        asNonEmptyString(row.rawCommand) ?? asNonEmptyString(row.cmdSkeleton);
+      if (command === undefined) continue;
+      const projectKey = asNonEmptyString(row.projectKey);
+      samples.push({
+        command,
+        failed: row.isError,
+        ...(projectKey === undefined ? {} : { projectKey }),
+        timestamp: row.timestamp,
+      });
+    }
+    return samples;
+  }
   if (!tableExists(db, 'tool_invocations')) {
     return [];
   }
   try {
     const sinceMs = nowMs - DEFAULT_SHADOW_REPLAY_WINDOW_DAYS * MS_PER_DAY;
+    const sinceSec = Math.floor(sinceMs / 1000);
     const rows = db
       .prepare(
-        `SELECT ti.raw_command, ti.cmd_skeleton, ti.is_error, ti.timestamp, s.project_key
+        `SELECT SUBSTR(ti.raw_command, 1, 512) AS raw_command,
+                SUBSTR(ti.cmd_skeleton, 1, 256) AS cmd_skeleton,
+                ti.is_error, ti.timestamp, s.project_key
          FROM tool_invocations ti
          LEFT JOIN sessions s ON s.session_id = ti.session_id
-         WHERE ti.timestamp >= ?
+         WHERE (ti.timestamp >= ? OR (ti.timestamp < 100000000000 AND ti.timestamp >= ?))
            AND (ti.raw_command IS NOT NULL OR ti.cmd_skeleton IS NOT NULL)
          ORDER BY ti.timestamp DESC
          LIMIT 8000`,
       )
-      .all(sinceMs) as ReadonlyArray<{
+      .all(sinceMs, sinceSec) as ReadonlyArray<{
       readonly raw_command?: unknown;
       readonly cmd_skeleton?: unknown;
       readonly is_error?: unknown;
@@ -85,7 +108,7 @@ export function loadHistoricalCommandSamples(
       const command = asNonEmptyString(row.raw_command) ?? asNonEmptyString(row.cmd_skeleton);
       if (command === undefined) continue;
       const projectKey = asNonEmptyString(row.project_key);
-      const timestamp = asFiniteNumber(row.timestamp);
+      const timestamp = normalizeTimestampMs(row.timestamp);
       samples.push({
         command,
         failed: (asFiniteNumber(row.is_error) ?? 0) !== 0 || row.is_error === true,
@@ -330,8 +353,13 @@ export function buildDistilledObservabilitySnapshot(
           ...(sCols.has('started_at') ? ['started_at'] : []),
           ...(sCols.has('last_active_at') ? ['last_active_at'] : []),
         ];
+        const sOrderClause = sCols.has('last_active_at')
+          ? 'ORDER BY last_active_at DESC'
+          : sCols.has('started_at')
+            ? 'ORDER BY started_at DESC'
+            : '';
         const sRows = db
-          .prepare(`SELECT ${sFields.join(', ')} FROM sessions`)
+          .prepare(`SELECT ${sFields.join(', ')} FROM sessions ${sOrderClause} LIMIT 5000`)
           .all() as readonly Record<string, unknown>[];
         for (const sr of sRows) {
           const sid = asNonEmptyString(sr.session_id);
@@ -521,6 +549,14 @@ export function buildDistilledObservabilitySnapshot(
               minAdoptedMs = rowAdopted;
             }
           }
+          const argsNullConds: string[] = [];
+          if (tiCols.has('primary_target')) argsNullConds.push("NULLIF(primary_target, '') IS NULL");
+          if (tiCols.has('raw_command')) argsNullConds.push("NULLIF(raw_command, '') IS NULL");
+          const argsProjection =
+            argsNullConds.length > 0
+              ? `CASE WHEN ${argsNullConds.join(' AND ')} THEN SUBSTR(args_json, 1, 512) ELSE NULL END AS args_json`
+              : 'SUBSTR(args_json, 1, 512) AS args_json';
+
           const tiFields = [
             'rowid AS _rowid',
             'timestamp',
@@ -528,10 +564,10 @@ export function buildDistilledObservabilitySnapshot(
             ...(tiCols.has('session_id') ? ['session_id'] : []),
             ...(tiCols.has('tool_name') ? ['tool_name'] : []),
             ...(tiCols.has('raw_tool_name') ? ['raw_tool_name'] : []),
-            ...(tiCols.has('raw_command') ? ['raw_command'] : []),
-            ...(tiCols.has('cmd_skeleton') ? ['cmd_skeleton'] : []),
+            ...(tiCols.has('raw_command') ? ['SUBSTR(raw_command, 1, 512) AS raw_command'] : []),
+            ...(tiCols.has('cmd_skeleton') ? ['SUBSTR(cmd_skeleton, 1, 256) AS cmd_skeleton'] : []),
             ...(tiCols.has('primary_target') ? ['primary_target'] : []),
-            ...(tiCols.has('args_json') ? ['args_json'] : []),
+            ...(tiCols.has('args_json') ? [argsProjection] : []),
           ];
           const tiRows = (
             minAdoptedMs !== undefined && minAdoptedMs > 0

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 
 import { loadSmartFlowConfig } from '@smartflow/adapters';
+import type { ReplayInvocationSample } from '../../domain/artifact-effectiveness.js';
 import {
   auditLegacyActiveAssets,
   buildUpgradeMigrationNotice,
@@ -50,6 +51,7 @@ import {
   loadDraftAiReviews,
   loadHandledAssetIds,
   loadHandledFingerprints,
+  loadRecentReplayInvocationSamples,
   rankAndCapCandidates,
 } from './workbench/candidate-helpers.js';
 import {
@@ -362,8 +364,18 @@ export class SqliteAssetWorkbenchAdapter implements AssetWorkbenchPort {
       const fileCache = new Map<string, string | null>();
       const globalCorpus = buildGlobalCorpus(this.homeDir, this.pathOpts, fileCache);
       const projectCorpusCache = new Map<string, CorpusPool>();
-      const historyCommands = loadHistoricalCommandSamples(db, nowMs);
+      let cachedReplaySamples: readonly ReplayInvocationSample[] | null | undefined;
+      const getReplaySamples = (): readonly ReplayInvocationSample[] | null => {
+        if (cachedReplaySamples === undefined) {
+          cachedReplaySamples = loadRecentReplayInvocationSamples(db, nowMs) ?? null;
+        }
+        return cachedReplaySamples;
+      };
       const activeAssets = loadLegacyActiveAssets(db, fileCache);
+      const historyCommands =
+        activeAssets.length > 0
+          ? loadHistoricalCommandSamples(db, nowMs, getReplaySamples() ?? [])
+          : [];
       const legacyAuditFindings = auditLegacyActiveAssets(
         activeAssets,
         historyCommands,
@@ -443,6 +455,7 @@ export class SqliteAssetWorkbenchAdapter implements AssetWorkbenchPort {
             effectiveHandled,
             verdictCandidates,
             fileCache,
+            v2Ctx.nowMs,
           ),
         );
       }
@@ -484,7 +497,10 @@ export class SqliteAssetWorkbenchAdapter implements AssetWorkbenchPort {
       );
 
       const rankedCandidates = rankAndCapCandidates(filteredCandidates);
-      const replayedCandidates = attachShadowReplay(db, rankedCandidates);
+      const replayedCandidates =
+        rankedCandidates.length > 0
+          ? attachShadowReplay(db, rankedCandidates, getReplaySamples(), nowMs)
+          : [];
       const finalCandidates = replayedCandidates.map((candidate) => {
         const refreshedDigest = computeCandidateSourceDigest(
           candidate.title,

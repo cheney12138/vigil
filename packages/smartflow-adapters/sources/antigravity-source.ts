@@ -33,6 +33,7 @@ import {
 import {
   capString,
   closeToolInvocation,
+  compactArgsJsonForStorage,
   deriveProjectKey,
   extractExitCodeFromText,
   extractTextContent,
@@ -427,17 +428,14 @@ function buildAgyToolInvocation(params: {
     }
   }
 
-  let argsJson: string | undefined;
   const toSerialize = args ?? params.rawArgs;
-  if (toSerialize != null) {
-    try {
-      const serialized =
-        typeof toSerialize === "string" ? toSerialize : JSON.stringify(toSerialize);
-      argsJson = capString(serialized, 4096);
-    } catch {
-      // ignore non-serializable
-    }
-  }
+  const argsJson = compactArgsJsonForStorage(
+    actionKind,
+    params.rawToolName,
+    toSerialize,
+    rawCommand,
+    primaryTarget,
+  );
 
   return {
     invocation: {

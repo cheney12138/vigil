@@ -1,5 +1,4 @@
 import SwiftUI
-import AppKit
 
 // ============================================================================
 // OnboardingCoachmarkBubble — 首次展开 3 步微型暗色气泡引导
@@ -111,11 +110,10 @@ struct OnboardingCoachmarkBubble: View {
     let onNext: () -> Void
     var onOpenSettingsTour: (() -> Void)? = nil
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isNextHovered = false
     @State private var isSkipHovered = false
     @State private var isTourHovered = false
-
-    private static let surfaceFill = Color(agentPulseHex: 0x161C28)
 
     private var bubbleShape: CoachmarkBubbleShape {
         CoachmarkBubbleShape(cornerRadius: 10, pointerEdge: pointerEdge)
@@ -197,13 +195,8 @@ struct OnboardingCoachmarkBubble: View {
                 }
                 .buttonStyle(.plain)
                 .onHover { hovering in
-                    withAnimation(.easeOut(duration: 0.12)) {
+                    withAnimation(reduceMotion ? nil : NotchMotion.hover) {
                         isSkipHovered = hovering
-                    }
-                    if hovering {
-                        NSCursor.pointingHand.set()
-                    } else {
-                        NSCursor.arrow.set()
                     }
                 }
 
@@ -221,20 +214,15 @@ struct OnboardingCoachmarkBubble: View {
                         .padding(.horizontal, 9)
                         .padding(.vertical, 5)
                         .background(
-                            Capsule(style: .continuous)
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
                                 .fill(isTourHovered ? PulsePalette.sky.opacity(0.20) : PulsePalette.sky.opacity(0.12))
                         )
-                        .contentShape(Capsule(style: .continuous))
+                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
                     .buttonStyle(.plain)
                     .onHover { hovering in
-                        withAnimation(.easeOut(duration: 0.12)) {
+                        withAnimation(reduceMotion ? nil : NotchMotion.hover) {
                             isTourHovered = hovering
-                        }
-                        if hovering {
-                            NSCursor.pointingHand.set()
-                        } else {
-                            NSCursor.arrow.set()
                         }
                     }
                 }
@@ -242,24 +230,20 @@ struct OnboardingCoachmarkBubble: View {
                 Button(action: onNext) {
                     Text(nextButtonTitle)
                         .font(NotchTypography.rowSecondaryStrong)
-                        .foregroundStyle(Color(agentPulseHex: 0x0A1018))
+                        .monospacedDigit()
+                        .foregroundStyle(PulsePalette.darkButtonLabel)
                         .padding(.horizontal, 11)
                         .padding(.vertical, 5)
                         .background(
-                            Capsule(style: .continuous)
-                                .fill(isNextHovered ? PulsePalette.sky : PulsePalette.sky.opacity(0.88))
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color.white.opacity(isNextHovered ? 1.0 : 0.92))
                         )
-                        .contentShape(Capsule(style: .continuous))
+                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .onHover { hovering in
-                    withAnimation(.easeOut(duration: 0.12)) {
+                    withAnimation(reduceMotion ? nil : NotchMotion.hover) {
                         isNextHovered = hovering
-                    }
-                    if hovering {
-                        NSCursor.pointingHand.set()
-                    } else {
-                        NSCursor.arrow.set()
                     }
                 }
             }
@@ -271,22 +255,17 @@ struct OnboardingCoachmarkBubble: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             bubbleShape
-                .fill(Self.surfaceFill)
+                .fill(PulsePalette.elevatedSurface)
         )
         .overlay(
             bubbleShape
-                .stroke(Color.black.opacity(0.45), lineWidth: 2)
-        )
-        .overlay(
-            bubbleShape
-                .stroke(PulsePalette.sky.opacity(0.42), lineWidth: 1)
+                .stroke(Color.white.opacity(0.14), lineWidth: 1)
         )
         .onDisappear {
             if isNextHovered || isSkipHovered || isTourHovered {
                 isNextHovered = false
                 isSkipHovered = false
                 isTourHovered = false
-                NSCursor.arrow.set()
             }
         }
     }

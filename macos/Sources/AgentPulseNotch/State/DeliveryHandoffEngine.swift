@@ -1751,6 +1751,204 @@ public enum CompletionPeekFormatter {
     }
 }
 
+// MARK: - SessionHygieneRolloverCopy
+
+/// 会话体检提醒的轻重分级：
+/// - `.compactRecoverable`：窗口较新、主因是活跃图片堆叠导致变慢，`/compact` 清图即可恢复，不必强制废弃窗口；
+/// - `.rolloverRecommended`：已达换窗水位（高底噪 / 缓存持续失效 / 多项指标复合超标等），显眼提醒但色调克制；
+/// - `.urgentRollover`：高水位叠加报错循环等真正非切不可的严重劣化，才启用高优先级珊瑚红标。
+public enum SessionHygieneGuidanceTier: String, Equatable, Sendable {
+    case compactRecoverable
+    case rolloverRecommended
+    case urgentRollover
+}
+
+/// 换窗/减负提醒文案解析：明确区分「可先 `/compact` 清图恢复」与「建议开新窗」，
+/// 在保证一眼看清原因与指标的前提下，克制用色、轻重分明。
+public struct SessionHygieneRolloverCopy: Equatable, Sendable {
+    public let tier: SessionHygieneGuidanceTier
+    public let badgeTitle: String
+    public let cardTitle: String
+    public let peekTitle: String
+    public let metricsLine: String
+    public let compactMetrics: String
+    public let primaryActionTitle: String
+    public let compactActionTitle: String
+    public let secondaryHandoffTitle: String?
+    public let copiedToast: String
+    public let handoffCopiedToast: String
+
+    public var isCompactRecoverable: Bool {
+        tier == .compactRecoverable
+    }
+
+    public static func resolve(for hygiene: SessionHygieneReport) -> SessionHygieneRolloverCopy {
+        let alertCodes = Set(
+            hygiene.reasons
+                .filter { $0.severity == "alert" }
+                .map(\.reasonCode)
+        )
+        let allCodes = Set(hygiene.reasons.map(\.reasonCode))
+        let primaryCode = hygiene.reasons.first(where: { $0.severity == "alert" })?.reasonCode
+            ?? hygiene.reasons.first?.reasonCode
+            ?? .unknown
+
+        // 判定是否属于「新窗尚未反复压缩（< 2 次），可先 /compact 释放空间恢复」：
+        // 1) 活跃多模态图片过载（清图提速）；
+        // 2) 纯上下文打满（contextFillHigh）且无报错循环 / 高残留底噪 / 缓存崩坏 / 多项复合恶化。
+        let hasActiveImageLoad = allCodes.contains(.multimodalBloat) || (hygiene.activeWindowImageCount ?? 0) >= 6
+        let hasUnrecoverableSignal = alertCodes.contains(.memoryDriftCompounded)
+            || alertCodes.contains(.compactionFloorHigh)
+            || alertCodes.contains(.cacheThrashing)
+            || alertCodes.contains(.multiWatchCompounded)
+            || allCodes.contains(.compactionFloorHigh)
+        let isFreshCompactRecoverableContext = alertCodes.contains(.contextFillHigh)
+            && hygiene.compactionCount < 2
+            && !hasUnrecoverableSignal
+        let isFreshCompactRecoverableImages = hasActiveImageLoad
+            && !isFreshCompactRecoverableContext
+            && hygiene.compactionCount < 2
+            && !hasUnrecoverableSignal
+        let isFreshCompactRecoverable = isFreshCompactRecoverableContext || isFreshCompactRecoverableImages
+
+        let tier: SessionHygieneGuidanceTier
+        if alertCodes.contains(.memoryDriftCompounded) {
+            tier = .urgentRollover
+        } else if isFreshCompactRecoverable {
+            tier = .compactRecoverable
+        } else {
+            tier = .rolloverRecommended
+        }
+
+        let badgeTitle: String
+        let cardTitle: String
+        let peekTitle: String
+        switch tier {
+        case .compactRecoverable:
+            badgeTitle = "可先 /compact"
+            if isFreshCompactRecoverableContext {
+                if let ratio = hygiene.contextFillRatio, ratio > 0 {
+                    let pct = Int((min(1.0, ratio) * 100).rounded())
+                    cardTitle = "上下文已达 \(pct)% · 尚未反复压缩，可先 /compact 释放空间"
+                    peekTitle = "上下文已达 \(pct)% · 可先 /compact"
+                } else {
+                    cardTitle = "上下文接近上限 · 尚未反复压缩，可先 /compact 释放空间"
+                    peekTitle = "上下文接近上限 · 可先 /compact"
+                }
+            } else {
+                cardTitle = "活跃图片较多 · 已拖慢响应，建议先 /compact 清图"
+                peekTitle = "活跃图片较多 · 已拖慢响应"
+            }
+        case .urgentRollover:
+            badgeTitle = "立即开新窗"
+            cardTitle = "高水位叠加报错循环 · 效率骤降，建议立即开新窗"
+            peekTitle = "高水位报错循环 · 建议立即开新窗"
+        case .rolloverRecommended:
+            badgeTitle = "建议开新窗"
+            switch primaryCode {
+            case .multiWatchCompounded:
+                cardTitle = "上下文与响应已超水位 · 运行效率明显下降，建议开新窗"
+                peekTitle = "上下文与响应超水位 · 建议开新窗"
+            case .contextFillHigh:
+                if hygiene.compactionCount >= 2 {
+                    cardTitle = "已压缩 \(hygiene.compactionCount) 次且上下文达高水位 · 再压易失真，建议开新窗"
+                    peekTitle = "已压缩 \(hygiene.compactionCount) 次且近上限 · 建议开新窗"
+                } else {
+                    cardTitle = "上下文已达高水位 · 易失真变慢，建议开新窗"
+                    peekTitle = "上下文达高水位 · 建议开新窗"
+                }
+            case .latencyDegraded:
+                cardTitle = "响应明显变慢 · 会话偏重影响效率，建议开新窗"
+                peekTitle = "响应明显变慢 · 建议开新窗"
+            case .cacheThrashing:
+                cardTitle = "缓存持续未命中 · 每轮重算拖慢响应，建议开新窗"
+                peekTitle = "缓存持续未命中 · 建议开新窗"
+            case .compactionFloorHigh:
+                cardTitle = "压缩后残留仍高 · 越聊越重，建议开新窗"
+                peekTitle = "压缩残留过高 · 建议开新窗"
+            case .multimodalBloat:
+                if hygiene.compactionCount >= 2 {
+                    cardTitle = "已压缩 \(hygiene.compactionCount) 次且图片偏重 · 再压易失真，建议开新窗"
+                    peekTitle = "已压缩 \(hygiene.compactionCount) 次且图片偏重 · 建议开新窗"
+                } else {
+                    cardTitle = "图片负载过重且已拖慢 · 建议收口后开新窗"
+                    peekTitle = "图片负载过重 · 建议开新窗"
+                }
+            case .memoryDriftCompounded:
+                cardTitle = "高水位叠加报错循环 · 建议立即开新窗"
+                peekTitle = "高水位报错循环 · 建议立即开新窗"
+            case .compactionCountHigh, .diskFootprintBloat, .unknown:
+                cardTitle = "会话已达换窗水位 · 影响运行效率，建议开新窗"
+                peekTitle = "会话已达换窗水位 · 建议开新窗"
+            }
+        }
+
+        let trimmedSummary = hygiene.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        var cardParts: [String] = []
+        if !trimmedSummary.isEmpty {
+            cardParts.append(trimmedSummary)
+        }
+        if hygiene.compactionCount >= 4, !trimmedSummary.contains("压缩") {
+            cardParts.append("已压缩 \(hygiene.compactionCount) 次")
+        }
+        if let totalBytes = hygiene.totalFootprintBytes {
+            let irreversible = max(0, totalBytes - (hygiene.tempFileBytes ?? 0))
+            if irreversible >= 50 * 1024 * 1024, !trimmedSummary.contains("日志") {
+                cardParts.append("日志 \(SessionHygieneCleaner.formatBytes(irreversible))")
+            }
+        }
+
+        let metricsLine: String = {
+            if !cardParts.isEmpty {
+                return cardParts.joined(separator: " · ")
+            }
+            if let tokens = hygiene.latestContextTokens, tokens > 0 {
+                return "当前上下文约 \(WaveTelemetryFormatter.compactTokenLabel(tokens))"
+            }
+            return tier == .compactRecoverable
+                ? (isFreshCompactRecoverableContext
+                    ? "压缩历史上下文可快速释放窗口空间，继续在当前窗口推进"
+                    : "压缩后会把历史原图转为纯文本摘要，响应速度可立刻恢复")
+                : "新建对话窗口可清空历史负载并恢复响应速度"
+        }()
+
+        let compactMetrics = !trimmedSummary.isEmpty ? trimmedSummary : metricsLine
+        let handoffToast = "交接摘要已复制 ✓ 请直接新建对话窗口粘贴继续"
+
+        if tier == .compactRecoverable {
+            return SessionHygieneRolloverCopy(
+                tier: tier,
+                badgeTitle: badgeTitle,
+                cardTitle: cardTitle,
+                peekTitle: peekTitle,
+                metricsLine: metricsLine,
+                compactMetrics: compactMetrics,
+                primaryActionTitle: "复制 /compact",
+                compactActionTitle: "复制 /compact",
+                secondaryHandoffTitle: "开新窗摘要",
+                copiedToast: isFreshCompactRecoverableContext
+                    ? "已复制 /compact ✓ 贴入当前对话即可压缩释放空间"
+                    : "已复制 /compact ✓ 贴入当前对话即可清理历史图片提速",
+                handoffCopiedToast: handoffToast
+            )
+        }
+
+        return SessionHygieneRolloverCopy(
+            tier: tier,
+            badgeTitle: badgeTitle,
+            cardTitle: cardTitle,
+            peekTitle: peekTitle,
+            metricsLine: metricsLine,
+            compactMetrics: compactMetrics,
+            primaryActionTitle: "复制摘要 · 开新窗",
+            compactActionTitle: "复制摘要·开新窗",
+            secondaryHandoffTitle: nil,
+            copiedToast: handoffToast,
+            handoffCopiedToast: handoffToast
+        )
+    }
+}
+
 // MARK: - WaveTelemetryFormatter
 
 public enum WaveTelemetryFormatter {
@@ -2066,6 +2264,96 @@ public enum CrossAgentHandoffBuilder {
         lines.append("- 完成后无需手动 merge 回主仓，可在 Vigil 任务卡内一键拍安全快照并合回主分支。")
 
         return lines.joined(separator: "\n")
+    }
+
+    public static func buildPostRollbackCleanRestartHandoff(
+        projectName: String,
+        cwd: String,
+        anchor: FlightAnchorEntry,
+        restoredFiles: [String],
+        removedNewFiles: [String],
+        reason: String? = nil
+    ) -> String {
+        let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackProject = trimmedCwd.split(separator: "/").last.map(String.init) ?? ""
+        let resolvedProject = nonEmptyTrimmed(projectName)
+            ?? nonEmptyTrimmed(fallbackProject)
+            ?? "当前项目"
+
+        let anchorTitle = nonEmptyTrimmed(anchor.label) ?? anchor.anchorKind.label
+        let anchorTimeLabel = formatAnchorTimestamp(anchor.capturedAt)
+
+        var lines: [String] = [
+            "# 回退后干净重开交接包 · \(resolvedProject)",
+            "",
+            "- **项目名称**：\(resolvedProject)",
+        ]
+        if !trimmedCwd.isEmpty {
+            lines.append("- **工作目录**：`\(trimmedCwd)`")
+        }
+        lines.append("- **已回退至健康锚点**：\(singleLine(anchorTitle))（\(anchor.anchorKind.label) · \(anchorTimeLabel)）")
+        if let cleanReason = nonEmptyTrimmed(reason) {
+            lines.append("- **回退原因**：\(singleLine(cleanReason))")
+        }
+
+        let cleanRestored = normalizedUniqueFilePaths(restoredFiles)
+        let cleanRemoved = normalizedUniqueFilePaths(removedNewFiles)
+
+        lines.append("")
+        lines.append("## 工作区还原明细")
+        if !cleanRestored.isEmpty {
+            lines.append("- **已恢复修改/删除的文件（\(cleanRestored.count) 个）**：")
+            for path in cleanRestored.prefix(maxListedFiles) {
+                lines.append("  - `\(path)`")
+            }
+            if cleanRestored.count > maxListedFiles {
+                lines.append("  - … 其余 \(cleanRestored.count - maxListedFiles) 个已恢复文件未展开")
+            }
+        } else {
+            lines.append("- **已恢复修改/删除的文件**：无")
+        }
+
+        if !cleanRemoved.isEmpty {
+            lines.append("- **已清理的新增文件（\(cleanRemoved.count) 个）**：")
+            for path in cleanRemoved.prefix(maxListedFiles) {
+                lines.append("  - `\(path)`")
+            }
+            if cleanRemoved.count > maxListedFiles {
+                lines.append("  - … 其余 \(cleanRemoved.count - maxListedFiles) 个已清理文件未展开")
+            }
+        } else {
+            lines.append("- **已清理的新增文件**：无")
+        }
+
+        lines.append("")
+        lines.append("## 新窗口接力要求")
+        lines.append("- 当前工作区已回到上述健康锚点对应的干净已验证基线，回退前的错误变更及衍生临时文件均已还原或清理。")
+        lines.append("- 请直接基于当前工作目录的现有文件状态继续排查与实现，**不要沿用或重复已被回退的错误修改思路**。")
+        lines.append("- 完成新改动后，请重新运行对应技术栈的编译与测试校验，确认全部通过后再交付。")
+
+        return lines.joined(separator: "\n")
+    }
+
+    private static func formatAnchorTimestamp(_ rawTimestamp: Double) -> String {
+        guard rawTimestamp.isFinite, rawTimestamp > 0 else {
+            return "时间未知"
+        }
+        let seconds = rawTimestamp > 10_000_000_000 ? rawTimestamp / 1000.0 : rawTimestamp
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return formatter.string(from: Date(timeIntervalSince1970: seconds))
+    }
+
+    private static func normalizedUniqueFilePaths(_ paths: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for raw in paths {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+            result.append(trimmed)
+        }
+        return result
     }
 
     private static func buildBody(

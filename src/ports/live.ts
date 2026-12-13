@@ -16,13 +16,21 @@ import {
   type AssetDismissReason,
   type AssetExportKind,
   type AssetWorkbenchSnapshot,
+  type ContextAblationActionResult,
+  type ContextAblationSnapshot,
   type DingtalkStreamConfig,
   type DistilledObservabilitySnapshot,
   type DistillIdleBudgetStatus,
   type DistillPolicyConfig,
   type FactEvent,
+  type FlightAnchorDiffResult,
+  type FlightTimelineSnapshot,
   type HarnessPlaybookId,
   type HeadlessSteeringMode,
+  type ImmuneAuditSummarySnapshot,
+  type ImmuneRuleModeMap,
+  type ImmuneTraceRecord,
+  type ImmuneUserFeedback,
   type LegacyAssetAuditCode,
   type LegacyAssetAuditFinding,
   type LegacyMigrationResult,
@@ -45,7 +53,9 @@ import {
   type OutboundNotifyEventKind,
   type OutboundNotifyMessage,
   type OutboundNotifySeverity,
+  type PersistedCodeRuleSummary,
   type PersistedCommandGuardSummary,
+  type PersistedDeliveryContractSummary,
   type PlanStepItem,
   type PolicyRuleScope,
   type ProjectRetrospectiveSnapshot,
@@ -54,6 +64,7 @@ import {
   type RemoteNotifyQuietHours,
   type SessionAlwaysAllowRuleSummary,
   type SessionDiskFootprint,
+  type SessionHygieneAuditSnapshot,
   type SessionProjection,
   type StalledCommandDiagnosis,
   type UpgradeMigrationNotice,
@@ -79,6 +90,7 @@ export type {
 import type {
   RetrospectiveDecisionResult,
   RetrospectiveItemDecisionAction,
+  WaveCheckpointRollbackResult,
 } from './index.js';
 
 // ============================================================================
@@ -322,7 +334,9 @@ export type {
   ApprovalDecisionBrief,
   ApprovalDenyRuleSuggestion,
   ApprovalRiskLevel,
+  PersistedCodeRuleSummary,
   PersistedCommandGuardSummary,
+  PersistedDeliveryContractSummary,
   PolicyRuleScope,
   SessionAlwaysAllowRuleSummary,
   ManagedAgentSourceId,
@@ -882,6 +896,8 @@ export type IpcClientMessage =
       readonly preventRepeatLargeReadEnabled?: boolean;
       readonly preventRunawayCommandEnabled?: boolean;
       readonly coldCacheAlertEnabled?: boolean;
+      readonly agyIslandQuestionReplyEnabled?: boolean;
+      readonly immuneRuleModes?: Partial<ImmuneRuleModeMap>;
     }
   | { readonly type: 'managed_artifacts_refresh' }
   | {
@@ -937,6 +953,43 @@ export type IpcClientMessage =
     }
   | {
       readonly type: 'policy_rule_delete';
+      readonly filePath: string;
+      readonly ruleId: string;
+    }
+  | {
+      readonly type: 'policy_code_rule_upsert';
+      readonly scope: 'global' | 'private_project';
+      readonly cwd?: string;
+      readonly ruleId?: string;
+      readonly files: readonly string[];
+      readonly exclude?: readonly string[];
+      readonly forbidPattern?: string;
+      readonly protectPath?: boolean;
+      readonly ignoreCommentLines?: boolean;
+      readonly severity: 'red' | 'amber';
+      readonly reason: string;
+      readonly fixHint?: string;
+      readonly enabled?: boolean;
+    }
+  | {
+      readonly type: 'policy_code_rule_delete';
+      readonly filePath: string;
+      readonly ruleId: string;
+    }
+  | {
+      readonly type: 'policy_delivery_contract_upsert';
+      readonly scope: 'global' | 'private_project';
+      readonly cwd?: string;
+      readonly ruleId?: string;
+      readonly whenModified: readonly string[];
+      readonly exclude?: readonly string[];
+      readonly requireVerify: readonly string[];
+      readonly label: string;
+      readonly verifyHint: string;
+      readonly enabled?: boolean;
+    }
+  | {
+      readonly type: 'policy_delivery_contract_delete';
       readonly filePath: string;
       readonly ruleId: string;
     }
@@ -1070,7 +1123,68 @@ export type IpcClientMessage =
       readonly itemId: string;
       readonly action: RetrospectiveItemDecisionAction;
     }
-  | { readonly type: 'llm_usage_audit_get'; readonly limit?: number };
+  | { readonly type: 'llm_usage_audit_get'; readonly limit?: number }
+  | {
+      readonly type: 'immune_trace_get';
+      readonly requestId?: string;
+      readonly traceId: string;
+    }
+  | {
+      readonly type: 'immune_trace_feedback';
+      readonly requestId?: string;
+      readonly traceId: string;
+      readonly feedback: ImmuneUserFeedback;
+      readonly note?: string;
+    }
+  | {
+      readonly type: 'immune_audit_summary';
+      readonly requestId?: string;
+      readonly sinceDays?: number;
+    }
+  | {
+      readonly type: 'context_ablation_scan';
+      readonly requestId?: string;
+      readonly windowDays?: number;
+    }
+  | {
+      readonly type: 'context_ablation_archive';
+      readonly requestId?: string;
+      readonly assetId: string;
+    }
+  | {
+      readonly type: 'context_ablation_restore';
+      readonly requestId?: string;
+      readonly assetId: string;
+    }
+  | {
+      readonly type: 'hygiene_session_audit';
+      readonly requestId?: string;
+      readonly sinceDays?: number;
+    }
+  | {
+      readonly type: 'flight_timeline_list';
+      readonly requestId: string;
+      readonly cwd: string;
+      readonly waveId?: string;
+      readonly sessionId?: string;
+      readonly limit?: number;
+    }
+  | {
+      readonly type: 'flight_anchor_diff';
+      readonly requestId: string;
+      readonly cwd: string;
+      readonly checkpointId: string;
+      readonly compareToCheckpointId?: string;
+    }
+  | {
+      readonly type: 'flight_rollback_anchor';
+      readonly requestId: string;
+      readonly cwd: string;
+      readonly checkpointId: string;
+      readonly waveId?: string;
+      readonly filePaths?: readonly string[];
+      readonly reason?: string;
+    };
 
 export type IpcServerMessage =
   | {
@@ -1278,7 +1392,73 @@ export type IpcServerMessage =
       readonly lastAdoptedAssetId?: string;
       readonly ts: number;
     }
-  | { readonly type: 'llm_usage_audit_update'; readonly audit: LlmUsageAuditSnapshot; readonly ts: number };
+  | { readonly type: 'llm_usage_audit_update'; readonly audit: LlmUsageAuditSnapshot; readonly ts: number }
+  | {
+      readonly type: 'immune_trace_detail';
+      readonly requestId?: string;
+      readonly ok: boolean;
+      readonly traceId: string;
+      readonly trace?: ImmuneTraceRecord;
+      readonly error?: string;
+      readonly ts: number;
+    }
+  | {
+      readonly type: 'immune_trace_feedback_result';
+      readonly requestId?: string;
+      readonly ok: boolean;
+      readonly traceId: string;
+      readonly feedback: ImmuneUserFeedback;
+      readonly message: string;
+      readonly ts: number;
+    }
+  | {
+      readonly type: 'immune_audit_summary_result';
+      readonly requestId?: string;
+      readonly ok: boolean;
+      readonly summary: ImmuneAuditSummarySnapshot;
+      readonly ts: number;
+    }
+  | {
+      readonly type: 'context_ablation_snapshot';
+      readonly requestId?: string;
+      readonly ok: boolean;
+      readonly snapshot?: ContextAblationSnapshot;
+      readonly error?: string;
+      readonly ts: number;
+    }
+  | {
+      readonly type: 'context_ablation_action_result';
+      readonly requestId?: string;
+      readonly ok: boolean;
+      readonly result: ContextAblationActionResult;
+      readonly ts: number;
+    }
+  | {
+      readonly type: 'hygiene_session_audit_result';
+      readonly requestId?: string;
+      readonly ok: boolean;
+      readonly snapshot: SessionHygieneAuditSnapshot;
+      readonly ts: number;
+    }
+  | {
+      readonly type: 'flight_timeline_result';
+      readonly requestId: string;
+      readonly snapshot: FlightTimelineSnapshot;
+      readonly ts: number;
+    }
+  | {
+      readonly type: 'flight_anchor_diff_result';
+      readonly requestId: string;
+      readonly diff: FlightAnchorDiffResult;
+      readonly ts: number;
+    }
+  | {
+      readonly type: 'flight_rollback_result';
+      readonly requestId: string;
+      readonly result: WaveCheckpointRollbackResult;
+      readonly timeline?: FlightTimelineSnapshot;
+      readonly ts: number;
+    };
 
 // ============================================================================
 // Live Ports (Hexagonal Boundaries for M3 Daemon)
@@ -1474,6 +1654,8 @@ export interface IpcServerHandlers {
       readonly preventRepeatLargeReadEnabled?: boolean;
       readonly preventRunawayCommandEnabled?: boolean;
       readonly coldCacheAlertEnabled?: boolean;
+      readonly agyIslandQuestionReplyEnabled?: boolean;
+      readonly immuneRuleModes?: Partial<ImmuneRuleModeMap>;
     },
   ) => void;
   readonly onDangerousCommandGuardConfig?: (enabled: boolean) => void;
@@ -1530,6 +1712,39 @@ export interface IpcServerHandlers {
     readonly enabled?: boolean;
   }) => PolicyRuleMutationResult | Promise<PolicyRuleMutationResult>;
   readonly onPolicyRuleDelete?: (payload: {
+    readonly filePath: string;
+    readonly ruleId: string;
+  }) => PolicyRuleMutationResult | Promise<PolicyRuleMutationResult>;
+  readonly onPolicyCodeRuleUpsert?: (payload: {
+    readonly scope: 'global' | 'private_project';
+    readonly cwd?: string;
+    readonly ruleId?: string;
+    readonly files: readonly string[];
+    readonly exclude?: readonly string[];
+    readonly forbidPattern?: string;
+    readonly protectPath?: boolean;
+    readonly ignoreCommentLines?: boolean;
+    readonly severity: 'red' | 'amber';
+    readonly reason: string;
+    readonly fixHint?: string;
+    readonly enabled?: boolean;
+  }) => PolicyRuleMutationResult | Promise<PolicyRuleMutationResult>;
+  readonly onPolicyCodeRuleDelete?: (payload: {
+    readonly filePath: string;
+    readonly ruleId: string;
+  }) => PolicyRuleMutationResult | Promise<PolicyRuleMutationResult>;
+  readonly onPolicyDeliveryContractUpsert?: (payload: {
+    readonly scope: 'global' | 'private_project';
+    readonly cwd?: string;
+    readonly ruleId?: string;
+    readonly whenModified: readonly string[];
+    readonly exclude?: readonly string[];
+    readonly requireVerify: readonly string[];
+    readonly label: string;
+    readonly verifyHint: string;
+    readonly enabled?: boolean;
+  }) => PolicyRuleMutationResult | Promise<PolicyRuleMutationResult>;
+  readonly onPolicyDeliveryContractDelete?: (payload: {
     readonly filePath: string;
     readonly ruleId: string;
   }) => PolicyRuleMutationResult | Promise<PolicyRuleMutationResult>;
@@ -1707,6 +1922,57 @@ export interface IpcServerHandlers {
     readonly itemId: string;
     readonly action: RetrospectiveItemDecisionAction;
   }) => Promise<RetrospectiveDecisionResult> | RetrospectiveDecisionResult;
+  readonly onImmuneTraceGet?: (req: {
+    readonly traceId: string;
+  }) => Promise<ImmuneTraceRecord | undefined> | ImmuneTraceRecord | undefined;
+  readonly onImmuneTraceFeedback?: (req: {
+    readonly traceId: string;
+    readonly feedback: ImmuneUserFeedback;
+    readonly note?: string;
+  }) =>
+    | Promise<{ readonly ok: boolean; readonly message: string }>
+    | { readonly ok: boolean; readonly message: string };
+  readonly onImmuneAuditSummary?: (req: {
+    readonly sinceDays?: number;
+  }) => Promise<ImmuneAuditSummarySnapshot> | ImmuneAuditSummarySnapshot;
+  readonly onContextAblationScan?: (req: {
+    readonly windowDays?: number;
+  }) => Promise<ContextAblationSnapshot> | ContextAblationSnapshot;
+  readonly onContextAblationArchive?: (req: {
+    readonly assetId: string;
+  }) => Promise<ContextAblationActionResult> | ContextAblationActionResult;
+  readonly onContextAblationRestore?: (req: {
+    readonly assetId: string;
+  }) => Promise<ContextAblationActionResult> | ContextAblationActionResult;
+  readonly onHygieneSessionAudit?: (req: {
+    readonly sinceDays?: number;
+  }) => Promise<SessionHygieneAuditSnapshot> | SessionHygieneAuditSnapshot;
+  readonly onFlightTimelineList?: (req: {
+    readonly cwd: string;
+    readonly waveId?: string;
+    readonly sessionId?: string;
+    readonly limit?: number;
+  }) => Promise<FlightTimelineSnapshot> | FlightTimelineSnapshot;
+  readonly onFlightAnchorDiff?: (req: {
+    readonly cwd: string;
+    readonly checkpointId: string;
+    readonly compareToCheckpointId?: string;
+  }) => Promise<FlightAnchorDiffResult> | FlightAnchorDiffResult;
+  readonly onFlightRollbackAnchor?: (req: {
+    readonly cwd: string;
+    readonly checkpointId: string;
+    readonly waveId?: string;
+    readonly filePaths?: readonly string[];
+    readonly reason?: string;
+  }) =>
+    | Promise<{
+        readonly result: WaveCheckpointRollbackResult;
+        readonly timeline?: FlightTimelineSnapshot;
+      }>
+    | {
+        readonly result: WaveCheckpointRollbackResult;
+        readonly timeline?: FlightTimelineSnapshot;
+      };
 }
 
 export interface IpcServerPort {

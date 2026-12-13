@@ -206,6 +206,150 @@ export function capString(s: string | undefined, maxBytes: number): string | und
   return s.length > maxBytes ? s.slice(0, maxBytes) : s;
 }
 
+const LIGHTWEIGHT_MUTATE_KEYS = [
+  "file_path",
+  "path",
+  "Path",
+  "filePath",
+  "TargetFile",
+  "AbsolutePath",
+  "notebook_path",
+  "target_path",
+  "Overwrite",
+  "Append",
+] as const;
+
+const APPLY_PATCH_HEADER_RE = /\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*[^\r\n]+/g;
+
+function extractApplyPatchHeaders(raw: string): string | undefined {
+  APPLY_PATCH_HEADER_RE.lastIndex = 0;
+  const lines: string[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = APPLY_PATCH_HEADER_RE.exec(raw)) !== null) {
+    const line = m[0].trim();
+    if (line) lines.push(line);
+  }
+  return lines.length > 0 ? capString(lines.join("\n"), 1024) : undefined;
+}
+
+function extractCompactEdits(editsVal: unknown): Array<{ path: string }> {
+  let editsArr: unknown[] | undefined = Array.isArray(editsVal) ? editsVal : undefined;
+  if (!editsArr && typeof editsVal === "string") {
+    const trimmed = editsVal.trim();
+    if (trimmed.startsWith("[")) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        if (Array.isArray(parsed)) editsArr = parsed;
+      } catch {
+        // ignore malformed edits JSON
+      }
+    }
+  }
+  if (!editsArr) return [];
+
+  const compact: Array<{ path: string }> = [];
+  for (const item of editsArr) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const p =
+      rec.path ??
+      rec.file ??
+      rec.file_path ??
+      rec.filePath ??
+      rec.target ??
+      rec.TargetFile ??
+      rec.AbsolutePath;
+    if (typeof p === "string" && p.trim()) {
+      compact.push({ path: p.trim() });
+    }
+  }
+  return compact;
+}
+
+/**
+ * 裁剪工具调用参数 JSON，消除与 rawCommand/primaryTarget 重复及大块文件正文冗余。
+ * 保留多文件 co-edit（apply_patch / edits[]）与 file_read 切片定位字段，确保 DAG 与耗能审计无损。
+ */
+export function compactArgsJsonForStorage(
+  actionKind: ActionKind,
+  rawToolName: string,
+  args: unknown,
+  rawCommand?: string,
+  primaryTarget?: string,
+): string | undefined {
+  if (args == null) return undefined;
+
+  if (actionKind === "exec") {
+    if (rawCommand && rawCommand.trim()) {
+      return undefined;
+    }
+    try {
+      const serialized = typeof args === "string" ? args : JSON.stringify(args);
+      return capString(serialized, 1024);
+    } catch {
+      return undefined;
+    }
+  }
+
+  if (actionKind === "file_mutate") {
+    let obj: Record<string, unknown> | undefined;
+    if (typeof args === "string") {
+      obj = tryParseJsonObj(args);
+      if (!obj) {
+        return extractApplyPatchHeaders(args);
+      }
+    } else if (typeof args === "object" && !Array.isArray(args)) {
+      obj = args as Record<string, unknown>;
+    }
+
+    if (!obj) {
+      return undefined;
+    }
+
+    if (
+      rawToolName.toLowerCase() === "apply_patch" &&
+      typeof obj.patch === "string"
+    ) {
+      return extractApplyPatchHeaders(obj.patch);
+    }
+
+    const compactEdits = extractCompactEdits(obj.edits);
+    const distinctEditPaths = new Set(compactEdits.map((e) => e.path));
+    if (distinctEditPaths.size >= 2) {
+      return capString(JSON.stringify({ edits: compactEdits }), 512);
+    }
+
+    if (primaryTarget && primaryTarget.trim()) {
+      return undefined;
+    }
+
+    const compactObj: Record<string, unknown> = {};
+    for (const key of LIGHTWEIGHT_MUTATE_KEYS) {
+      if (obj[key] !== undefined && obj[key] !== null) {
+        compactObj[key] = obj[key];
+      }
+    }
+    if (compactEdits.length > 0) {
+      compactObj.edits = compactEdits;
+    }
+    if (Object.keys(compactObj).length === 0) {
+      return undefined;
+    }
+    try {
+      return capString(JSON.stringify(compactObj), 512);
+    } catch {
+      return undefined;
+    }
+  }
+
+  try {
+    const serialized = typeof args === "string" ? args : JSON.stringify(args);
+    return capString(serialized, 1024);
+  } catch {
+    return undefined;
+  }
+}
+
 export function buildToolInvocation(params: {
   sessionId: string;
   turnId: string;
@@ -281,16 +425,13 @@ export function buildToolInvocation(params: {
     }
   }
 
-  let argsJson: string | undefined;
-  if (params.args != null) {
-    try {
-      const serialized =
-        typeof params.args === "string" ? params.args : JSON.stringify(params.args);
-      argsJson = capString(serialized, 4096);
-    } catch {
-      // ignore non-serializable
-    }
-  }
+  const argsJson = compactArgsJsonForStorage(
+    actionKind as ActionKind,
+    params.rawToolName,
+    params.args,
+    rawCommand,
+    primaryTarget,
+  );
 
   return {
     invocationId: `${params.sessionId}:${params.toolCallId}`,

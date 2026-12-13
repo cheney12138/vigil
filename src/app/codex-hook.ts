@@ -48,6 +48,7 @@ import {
   HINT_BEACON_TIMEOUT_MS,
   asRecord,
   clipSnippet,
+  extractHookErrorText,
   extractStructuredQuestions,
   hasVigilHookInMap,
   pickString,
@@ -64,6 +65,7 @@ import {
   writeTextFilePreservingSymlink,
 } from './config-file-editor.js';
 import { captureTerminalRoutingHint } from './terminal-env.js';
+import { runImmuneShadowStopHook } from './immune-shadow-hook.js';
 import { isFileMutationToolName } from './policy-pretool-guard.js';
 import {
   appendSkillRunCommandGuide,
@@ -1431,9 +1433,41 @@ export async function handleCodexHook(
     } else {
       await sendBeacon(beaconEvent);
     }
+    if (hookEventName === 'Stop') {
+      try {
+        const stopReason = pickString(root, ['stop_reason', 'stopReason'])?.toLowerCase();
+        const isUserAborted =
+          root.is_user_aborted === true ||
+          stopReason === 'aborted' ||
+          stopReason === 'user_aborted' ||
+          stopReason === 'interrupted';
+        const stopResult = runImmuneShadowStopHook({
+          agent: CODEX_AGENT_TYPE,
+          sessionId,
+          cwd,
+          ...(isUserAborted ? { isUserAborted: true } : {}),
+          nowMs,
+          ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
+          ...(deps.guardStateDir === undefined ? {} : { guardStateDir: deps.guardStateDir }),
+          ...(deps.guardConfigPath === undefined ? {} : { guardConfigPath: deps.guardConfigPath }),
+          ...(deps.policyDbPath === undefined ? {} : { dbPath: deps.policyDbPath }),
+        });
+        if (stopResult?.softBlock?.action === 'stop_block') {
+          return {
+            stdoutJson: {
+              decision: 'block',
+              reason: stopResult.softBlock.feedbackPrompt,
+            },
+          };
+        }
+      } catch {
+        /* fail-open */
+      }
+    }
     if (hookEventName === 'PostToolUse') {
       const outcomeCommand = unwrapCodexShellCommand(toolInput);
       const isError = root.is_error === true || root.isError === true || root.success === false;
+      const errorText = isError ? extractHookErrorText(root) : undefined;
       runUnifiedPostToolPipeline(
         {
           agent: CODEX_AGENT_TYPE,
@@ -1443,9 +1477,11 @@ export async function handleCodexHook(
           toolInput: fileGuardToolInput,
           ...(outcomeCommand === undefined ? {} : { command: outcomeCommand }),
           isError,
+          ...(errorText === undefined ? {} : { errorText }),
           nowMs,
           ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
           ...(deps.vigilRoot === undefined ? {} : { vigilRoot: deps.vigilRoot }),
+          ...(deps.policyDbPath === undefined ? {} : { dbPath: deps.policyDbPath }),
           ...(deps.guardConfigPath === undefined ? {} : { guardConfigPath: deps.guardConfigPath }),
           ...(deps.guardStateDir === undefined ? {} : { guardStateDir: deps.guardStateDir }),
           ...(deps.preventRunawayCommandEnabled === undefined

@@ -10,6 +10,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AgentPulsePolicy } from '@agentpulse/policy';
 
 import {
+  isAgyIslandQuestionReplyEnabledSync,
+  persistGuardConfigFieldsSync,
+} from '../src/adapters/headless-steering/fs-steering-store.js';
+import { UnixSocketClient, UnixSocketServer } from '../src/adapters/ipc/index.js';
+import {
   AGY_CODE_RULE_PRE_TOOL_MATCHER,
   AGY_FILE_HINT_POST_TOOL_MATCHER,
   HOOK_MATCHER,
@@ -24,10 +29,15 @@ import {
   sendInteractionRequest,
 } from '../src/app/agy-hook.js';
 import { buildVigilHookCommand, parseJsoncObject } from '../src/app/config-file-editor.js';
+import { LiveDaemon } from '../src/app/live-daemon.js';
+import { SessionEngine } from '../src/domain/index.js';
 import type {
   InteractionQuestionItem,
   InteractionRequest,
   InteractionResponse,
+  IpcServerMessage,
+  LiveIngestionPort,
+  SemanticDiagnoserPort,
 } from '../src/ports/index.js';
 
 // ============================================================================
@@ -724,7 +734,7 @@ describe('handleAgyPreToolUse ask_question', () => {
     });
   });
 
-  it('answer 但答案为空 → ask（交回 AGY 原生弹窗兜底）', async () => {
+  it('answer 但答案为空 → allow（放行交回 AGY 原生问答弹窗，避免 ask 触发 permission check 冲突）', async () => {
     const decision = await handleAgyPreToolUse(
       questionPayload([{ question: '选一个', options: ['A', 'B'] }]),
       {
@@ -735,10 +745,10 @@ describe('handleAgyPreToolUse ask_question', () => {
         }),
       },
     );
-    expect(decision).toEqual({ decision: 'ask' });
+    expect(decision).toEqual({ decision: 'allow' });
   });
 
-  it('fallback_native / 无人作答 → ask（零死锁退回原生问答）', async () => {
+  it('fallback_native / 无人作答 → allow（零死锁退回原生问答）', async () => {
     const decision = await handleAgyPreToolUse(
       questionPayload([{ question: '选一个', options: ['A', 'B'] }]),
       {
@@ -748,10 +758,10 @@ describe('handleAgyPreToolUse ask_question', () => {
         }),
       },
     );
-    expect(decision).toEqual({ decision: 'ask' });
+    expect(decision).toEqual({ decision: 'allow' });
   });
 
-  it('问题为空（解析不出结构）→ 直接 ask，不发起阻塞请求', async () => {
+  it('问题为空（解析不出结构）→ 直接 allow，不发起阻塞请求', async () => {
     let called = 0;
     const decision = await handleAgyPreToolUse(
       { toolCall: { name: 'ask_question', args: { questions: [] } } },
@@ -762,11 +772,11 @@ describe('handleAgyPreToolUse ask_question', () => {
         },
       },
     );
-    expect(decision).toEqual({ decision: 'ask' });
+    expect(decision).toEqual({ decision: 'allow' });
     expect(called).toBe(0);
   });
 
-  it('stringified args + Daemon 离线 → ask', async () => {
+  it('stringified args + Daemon 离线 → allow', async () => {
     const socketPath = path.join(os.tmpdir(), `agentpulse-agy-missing-q-${process.pid}.sock`);
     const decision = await handleAgyPreToolUse(
       {
@@ -777,10 +787,10 @@ describe('handleAgyPreToolUse ask_question', () => {
       },
       { socketPath },
     );
-    expect(decision).toEqual({ decision: 'ask' });
+    expect(decision).toEqual({ decision: 'allow' });
   });
 
-  it('socket 请求抛异常 → ask（绝不卡住 AGY）', async () => {
+  it('socket 请求抛异常 → allow（绝不卡住 AGY 或误触发 permission check）', async () => {
     const decision = await handleAgyPreToolUse(
       questionPayload([{ question: '继续吗？', options: ['继续'] }]),
       {
@@ -789,7 +799,7 @@ describe('handleAgyPreToolUse ask_question', () => {
         },
       },
     );
-    expect(decision).toEqual({ decision: 'ask' });
+    expect(decision).toEqual({ decision: 'allow' });
   });
 
   it('支持问答工具名别名（askQuestion / ask-question）', async () => {
@@ -812,6 +822,129 @@ describe('handleAgyPreToolUse ask_question', () => {
       expect(decision.decision).toBe('deny');
       if (decision.decision !== 'deny') throw new Error('unreachable');
       expect(decision.reason).toContain('   回答：是');
+    }
+  });
+
+  it('deps.agyIslandQuestionReplyEnabled: false → 0ms 直接 allow 且绝不触发 requestor', async () => {
+    let called = 0;
+    const decision = await handleAgyPreToolUse(
+      questionPayload([{ question: '选择发布方式？', options: ['灰度', '全量'] }]),
+      {
+        agyIslandQuestionReplyEnabled: false,
+        requestInteraction: async () => {
+          called += 1;
+          return {
+            requestId: 'unexpected',
+            action: 'deny',
+            reason: '不应被调用',
+          };
+        },
+      },
+    );
+    expect(decision).toEqual({ decision: 'allow' });
+    expect(called).toBe(0);
+  });
+
+  it('隔离 guard-config.json 写入 agyIslandQuestionReplyEnabled: false 后直接 allow，改回 true 后恢复灵动岛问答', async () => {
+    const dir = await tempDir();
+    const guardConfigPath = path.join(dir, 'guard-config.json');
+    let called = 0;
+    const requestInteraction = async (request: InteractionRequest): Promise<InteractionResponse> => {
+      called += 1;
+      return {
+        requestId: request.requestId,
+        action: 'answer',
+        answers: [{ questionIndex: 0, selectedOptions: ['预发'] }],
+      };
+    };
+
+    // 1. 默认缺省 guard-config.json 时保持开启（走灵动岛问答）
+    expect(isAgyIslandQuestionReplyEnabledSync(undefined, guardConfigPath)).toBe(true);
+
+    // 2. 写入 false：0ms 放行，不触发 requestor
+    persistGuardConfigFieldsSync({ agyIslandQuestionReplyEnabled: false }, undefined, guardConfigPath);
+    expect(isAgyIslandQuestionReplyEnabledSync(undefined, guardConfigPath)).toBe(false);
+
+    const allowDecision = await handleAgyPreToolUse(
+      questionPayload([{ question: '选择环境？', options: ['预发', '生产'] }]),
+      { guardConfigPath, requestInteraction },
+    );
+    expect(allowDecision).toEqual({ decision: 'allow' });
+    expect(called).toBe(0);
+
+    // 3. 改回 true：恢复灵动岛问答（deny + reason）
+    persistGuardConfigFieldsSync({ agyIslandQuestionReplyEnabled: true }, undefined, guardConfigPath);
+    expect(isAgyIslandQuestionReplyEnabledSync(undefined, guardConfigPath)).toBe(true);
+
+    const denyDecision = await handleAgyPreToolUse(
+      questionPayload([{ question: '选择环境？', options: ['预发', '生产'] }]),
+      { guardConfigPath, requestInteraction },
+    );
+    expect(denyDecision.decision).toBe('deny');
+    if (denyDecision.decision !== 'deny') throw new Error('unreachable');
+    expect(denyDecision.reason).toContain('   回答：预发');
+    expect(called).toBe(1);
+  });
+
+  it('IPC runtime_guardrail_config 单独下发 agyIslandQuestionReplyEnabled: false 持久化到隔离 guard-config.json 并返回 ack', async () => {
+    const dir = await tempDir();
+    const socketPath = path.join(dir, 'daemon.sock');
+    const guardConfigPath = path.join(dir, 'guard-config.json');
+
+    const noopIngestion: LiveIngestionPort = {
+      start: async () => undefined,
+      stop: async () => undefined,
+    };
+    const noopDiagnoser: SemanticDiagnoserPort = {
+      name: 'noop',
+      diagnose: async () => {
+        throw new Error('unused');
+      },
+    };
+
+    const server = new UnixSocketServer({ socketPath });
+    const daemon = new LiveDaemon({
+      ingestion: noopIngestion,
+      ipc: server,
+      diagnoser: noopDiagnoser,
+      createEngine: () => new SessionEngine(),
+      enableCodexAppServer: false,
+      runtimeStateStore: null,
+      homeDir: dir,
+      guardConfigPath,
+    });
+    await daemon.start();
+    const client = new UnixSocketClient({ socketPath, reconnect: false });
+    const received: IpcServerMessage[] = [];
+    client.onMessage((msg) => received.push(msg));
+    await client.connect();
+
+    try {
+      client.send({
+        type: 'runtime_guardrail_config',
+        agyIslandQuestionReplyEnabled: false,
+      });
+
+      const deadline = Date.now() + 3000;
+      while (
+        !received.some(
+          (m) => m.type === 'ack' && m.requestType === 'runtime_guardrail_config' && m.ok,
+        )
+      ) {
+        if (Date.now() > deadline) {
+          throw new Error('timeout waiting for runtime_guardrail_config ack');
+        }
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      expect(isAgyIslandQuestionReplyEnabledSync(dir, guardConfigPath)).toBe(false);
+      const raw = JSON.parse(await readFile(guardConfigPath, 'utf8')) as {
+        agyIslandQuestionReplyEnabled?: unknown;
+      };
+      expect(raw.agyIslandQuestionReplyEnabled).toBe(false);
+    } finally {
+      await client.close();
+      await daemon.stop();
     }
   });
 });

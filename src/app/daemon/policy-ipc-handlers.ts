@@ -1,13 +1,19 @@
 import type { AssetWorkbenchSyncExtension } from './distill-ipc-handlers.js';
 import { syncDisabledAssetsToRetrospectiveReports } from './retrospective-ipc-handlers.js';
 import { nonEmpty } from './session-helpers.js';
+import { persistGuardConfigFieldsSync } from '../../adapters/headless-steering/fs-steering-store.js';
 import {
+  deleteCodeRuleSync,
   deleteCommandGuardRuleSync,
+  deleteDeliveryContractRuleSync,
+  upsertCodeRuleSync,
   upsertCommandGuardRuleSync,
+  upsertDeliveryContractRuleSync,
 } from '../../adapters/policy/fs-policy-writer.js';
 import { recordLiveCorrectionBestEffort } from '../../adapters/smartflow/correction-recorder.js';
 import { recordPolicyHitBestEffort } from '../../adapters/smartflow/policy-hit-recorder.js';
 import { projectNameOf } from './session-helpers.js';
+import type { ImmuneRuleModeMap } from '../../domain/types.js';
 import type {
   ApprovalAuditSnapshot,
   AssetWorkbenchPort,
@@ -18,6 +24,7 @@ import type {
 export interface PolicyIpcHandlersContext {
   readonly homeDir?: string;
   readonly vigilRoot?: string;
+  readonly guardConfigPath?: string;
   readonly resolveSmartFlowTraceDbPath: () => string | undefined;
   readonly log: (message: string) => void;
   readonly observePolicyForCwd: (cwd: string) => void;
@@ -49,8 +56,15 @@ export interface PolicyIpcHandlersContext {
     readonly coldCacheAlertEnabled?: boolean;
   }) => void;
   readonly setDangerousCommandGuardEnabled: (enabled: boolean) => void;
+  readonly setAgyIslandQuestionReplyEnabled?: (enabled: boolean) => void;
+  readonly setImmuneRuleModes?: (modes: Partial<ImmuneRuleModeMap>) => void;
+  readonly broadcastImmuneAuditSummary?: () => void;
   readonly upsertCommandGuardRule?: typeof upsertCommandGuardRuleSync;
   readonly deleteCommandGuardRule?: typeof deleteCommandGuardRuleSync;
+  readonly upsertCodeRule?: typeof upsertCodeRuleSync;
+  readonly deleteCodeRule?: typeof deleteCodeRuleSync;
+  readonly upsertDeliveryContractRule?: typeof upsertDeliveryContractRuleSync;
+  readonly deleteDeliveryContractRule?: typeof deleteDeliveryContractRuleSync;
   readonly recordLiveCorrection?: typeof recordLiveCorrectionBestEffort;
   readonly recordPolicyHit?: typeof recordPolicyHitBestEffort;
 }
@@ -60,6 +74,10 @@ export type PolicyIpcHandlers = Required<
     IpcServerHandlers,
     | 'onPolicyRuleUpsert'
     | 'onPolicyRuleDelete'
+    | 'onPolicyCodeRuleUpsert'
+    | 'onPolicyCodeRuleDelete'
+    | 'onPolicyDeliveryContractUpsert'
+    | 'onPolicyDeliveryContractDelete'
     | 'onRecordLiveCorrection'
     | 'onRuntimeGuardrailConfig'
     | 'onDangerousCommandGuardConfig'
@@ -73,15 +91,86 @@ export type PolicyIpcHandlers = Required<
 export function createPolicyIpcHandlers(ctx: PolicyIpcHandlersContext): PolicyIpcHandlers {
   const upsertRule = ctx.upsertCommandGuardRule ?? upsertCommandGuardRuleSync;
   const deleteRule = ctx.deleteCommandGuardRule ?? deleteCommandGuardRuleSync;
+  const upsertCodeRule = ctx.upsertCodeRule ?? upsertCodeRuleSync;
+  const deleteCodeRule = ctx.deleteCodeRule ?? deleteCodeRuleSync;
+  const upsertDeliveryContract =
+    ctx.upsertDeliveryContractRule ?? upsertDeliveryContractRuleSync;
+  const deleteDeliveryContract =
+    ctx.deleteDeliveryContractRule ?? deleteDeliveryContractRuleSync;
   const recordCorrection = ctx.recordLiveCorrection ?? recordLiveCorrectionBestEffort;
   const recordHit = ctx.recordPolicyHit ?? recordPolicyHitBestEffort;
+
+  const rootOpts = {
+    ...(ctx.homeDir === undefined ? {} : { homeDir: ctx.homeDir }),
+    ...(ctx.vigilRoot === undefined ? {} : { vigilRoot: ctx.vigilRoot }),
+  };
+
+  const syncWorkbenchAfterUpsert = (
+    ruleId: string,
+    patch: {
+      readonly pattern?: string;
+      readonly action?: string;
+      readonly enabled?: boolean;
+    },
+  ): void => {
+    const syncRes = ctx.getAssetWorkbenchWithSync()?.syncExternalPolicyRuleUpserted?.(
+      ruleId,
+      patch,
+    );
+    if (syncRes !== undefined) {
+      const reportChanged =
+        patch.enabled === false
+          ? syncDisabledAssetsToRetrospectiveReports(
+              ctx.getProjectRetrospective(),
+              syncRes.affectedAssetIds,
+            )
+          : false;
+      if (syncRes.snapshotChanged || reportChanged) {
+        ctx.refreshAssetWorkbenchSnapshotIncremental({ refreshObservability: true });
+        ctx.broadcastAssetCandidatesUpdate();
+      }
+      if (reportChanged) {
+        ctx.broadcastProjectRetrospectiveSnapshot();
+      }
+    }
+  };
+
+  const syncWorkbenchAfterDelete = (ruleId: string): void => {
+    const syncRes = ctx.getAssetWorkbenchWithSync()?.syncExternalPolicyRuleDeleted?.(ruleId);
+    if (syncRes !== undefined) {
+      const reportChanged = syncDisabledAssetsToRetrospectiveReports(
+        ctx.getProjectRetrospective(),
+        syncRes.affectedAssetIds,
+      );
+      if (syncRes.snapshotChanged || syncRes.affectedAssetIds.length > 0) {
+        ctx.refreshAssetWorkbenchSnapshotIncremental({ refreshObservability: true });
+        ctx.broadcastAssetCandidatesUpdate();
+        if (reportChanged || ctx.getProjectRetrospective() !== undefined) {
+          ctx.broadcastProjectRetrospectiveSnapshot();
+        }
+      } else if (reportChanged) {
+        ctx.broadcastProjectRetrospectiveSnapshot();
+      }
+    }
+  };
+
+  const refreshPolicyScopeAfterUpsert = (
+    scope: 'global' | 'private_project',
+    cwd: string | undefined,
+  ): void => {
+    const targetCwd = nonEmpty(cwd);
+    if (scope === 'global' || targetCwd === undefined) {
+      ctx.recomputeAllWorkspacePolicies();
+    } else {
+      ctx.observePolicyForCwd(targetCwd);
+    }
+  };
 
   return {
     onPolicyRuleUpsert: (payload) => {
       const result = upsertRule({
         ...payload,
-        ...(ctx.homeDir === undefined ? {} : { homeDir: ctx.homeDir }),
-        ...(ctx.vigilRoot === undefined ? {} : { vigilRoot: ctx.vigilRoot }),
+        ...rootOpts,
       });
       if (!result.ok) {
         return { ok: false, error: result.error ?? result.notice };
@@ -91,30 +180,11 @@ export function createPolicyIpcHandlers(ctx: PolicyIpcHandlersContext): PolicyIp
       if (targetCwd !== undefined) {
         ctx.observePolicyForCwd(targetCwd);
       }
-      const syncRes = ctx.getAssetWorkbenchWithSync()?.syncExternalPolicyRuleUpserted?.(
-        result.ruleId,
-        {
-          pattern: payload.pattern,
-          action: payload.action,
-          ...(payload.enabled === undefined ? {} : { enabled: payload.enabled }),
-        },
-      );
-      if (syncRes !== undefined) {
-        const reportChanged =
-          payload.enabled === false
-            ? syncDisabledAssetsToRetrospectiveReports(
-                ctx.getProjectRetrospective(),
-                syncRes.affectedAssetIds,
-              )
-            : false;
-        if (syncRes.snapshotChanged || reportChanged) {
-          ctx.refreshAssetWorkbenchSnapshotIncremental({ refreshObservability: true });
-          ctx.broadcastAssetCandidatesUpdate();
-        }
-        if (reportChanged) {
-          ctx.broadcastProjectRetrospectiveSnapshot();
-        }
-      }
+      syncWorkbenchAfterUpsert(result.ruleId, {
+        pattern: payload.pattern,
+        action: payload.action,
+        ...(payload.enabled === undefined ? {} : { enabled: payload.enabled }),
+      });
       return {
         ok: true,
         audit: ctx.buildApprovalAuditSnapshot(),
@@ -125,31 +195,91 @@ export function createPolicyIpcHandlers(ctx: PolicyIpcHandlersContext): PolicyIp
     onPolicyRuleDelete: (payload) => {
       const result = deleteRule({
         ...payload,
-        ...(ctx.homeDir === undefined ? {} : { homeDir: ctx.homeDir }),
-        ...(ctx.vigilRoot === undefined ? {} : { vigilRoot: ctx.vigilRoot }),
+        ...rootOpts,
       });
       if (!result.ok) {
         return { ok: false, error: result.error ?? result.notice };
       }
       ctx.log(`命令策略规则已删除（${payload.ruleId}）：${result.filePath}`);
-      const syncRes = ctx.getAssetWorkbenchWithSync()?.syncExternalPolicyRuleDeleted?.(
-        payload.ruleId,
-      );
-      if (syncRes !== undefined) {
-        const reportChanged = syncDisabledAssetsToRetrospectiveReports(
-          ctx.getProjectRetrospective(),
-          syncRes.affectedAssetIds,
-        );
-        if (syncRes.snapshotChanged || syncRes.affectedAssetIds.length > 0) {
-          ctx.refreshAssetWorkbenchSnapshotIncremental({ refreshObservability: true });
-          ctx.broadcastAssetCandidatesUpdate();
-          if (reportChanged || ctx.getProjectRetrospective() !== undefined) {
-            ctx.broadcastProjectRetrospectiveSnapshot();
-          }
-        } else if (reportChanged) {
-          ctx.broadcastProjectRetrospectiveSnapshot();
-        }
+      syncWorkbenchAfterDelete(payload.ruleId);
+      ctx.recomputeAllWorkspacePolicies();
+      return {
+        ok: true,
+        audit: ctx.buildApprovalAuditSnapshot(),
+        notice: result.notice,
+      };
+    },
+
+    onPolicyCodeRuleUpsert: (payload) => {
+      const result = upsertCodeRule({
+        ...payload,
+        ...rootOpts,
+      });
+      if (!result.ok) {
+        return { ok: false, error: result.error ?? result.notice };
       }
+      ctx.log(`代码红线规则已保存（${result.ruleId}）：${result.filePath}`);
+      refreshPolicyScopeAfterUpsert(payload.scope, payload.cwd);
+      syncWorkbenchAfterUpsert(result.ruleId, {
+        ...(payload.forbidPattern === undefined ? {} : { pattern: payload.forbidPattern }),
+        action: payload.severity === 'red' ? 'deny' : 'confirm',
+        ...(payload.enabled === undefined ? {} : { enabled: payload.enabled }),
+      });
+      return {
+        ok: true,
+        audit: ctx.buildApprovalAuditSnapshot(),
+        notice: result.notice,
+      };
+    },
+
+    onPolicyCodeRuleDelete: (payload) => {
+      const result = deleteCodeRule({
+        ...payload,
+        ...rootOpts,
+      });
+      if (!result.ok) {
+        return { ok: false, error: result.error ?? result.notice };
+      }
+      ctx.log(`代码红线规则已删除（${payload.ruleId}）：${result.filePath}`);
+      syncWorkbenchAfterDelete(payload.ruleId);
+      ctx.recomputeAllWorkspacePolicies();
+      return {
+        ok: true,
+        audit: ctx.buildApprovalAuditSnapshot(),
+        notice: result.notice,
+      };
+    },
+
+    onPolicyDeliveryContractUpsert: (payload) => {
+      const result = upsertDeliveryContract({
+        ...payload,
+        ...rootOpts,
+      });
+      if (!result.ok) {
+        return { ok: false, error: result.error ?? result.notice };
+      }
+      ctx.log(`交付契约已保存（${result.ruleId}）：${result.filePath}`);
+      refreshPolicyScopeAfterUpsert(payload.scope, payload.cwd);
+      syncWorkbenchAfterUpsert(result.ruleId, {
+        ...(payload.enabled === undefined ? {} : { enabled: payload.enabled }),
+      });
+      return {
+        ok: true,
+        audit: ctx.buildApprovalAuditSnapshot(),
+        notice: result.notice,
+      };
+    },
+
+    onPolicyDeliveryContractDelete: (payload) => {
+      const result = deleteDeliveryContract({
+        ...payload,
+        ...rootOpts,
+      });
+      if (!result.ok) {
+        return { ok: false, error: result.error ?? result.notice };
+      }
+      ctx.log(`交付契约已删除（${payload.ruleId}）：${result.filePath}`);
+      syncWorkbenchAfterDelete(payload.ruleId);
       ctx.recomputeAllWorkspacePolicies();
       return {
         ok: true,
@@ -215,6 +345,28 @@ export function createPolicyIpcHandlers(ctx: PolicyIpcHandlersContext): PolicyIp
             ? {}
             : { coldCacheAlertEnabled: extra.coldCacheAlertEnabled }),
         });
+      }
+      if (extra?.agyIslandQuestionReplyEnabled !== undefined) {
+        ctx.setAgyIslandQuestionReplyEnabled?.(extra.agyIslandQuestionReplyEnabled);
+      }
+      if (extra?.immuneRuleModes !== undefined) {
+        if (ctx.setImmuneRuleModes !== undefined) {
+          ctx.setImmuneRuleModes(extra.immuneRuleModes);
+        } else {
+          const hasIsolatedGuardTarget =
+            nonEmpty(ctx.homeDir) !== undefined || nonEmpty(ctx.guardConfigPath) !== undefined;
+          if (
+            hasIsolatedGuardTarget ||
+            (process.env['VITEST'] !== 'true' && process.env['NODE_ENV'] !== 'test')
+          ) {
+            persistGuardConfigFieldsSync(
+              { immuneRuleModes: extra.immuneRuleModes },
+              ctx.homeDir,
+              ctx.guardConfigPath,
+            );
+          }
+          ctx.broadcastImmuneAuditSummary?.();
+        }
       }
     },
 

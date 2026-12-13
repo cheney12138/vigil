@@ -328,14 +328,14 @@ final class LlmUsageAuditViewTests: XCTestCase {
         XCTAssertEqual(LlmUsageAuditHelper.formatLatency(55_800), "55.8s")
 
         // 场景中文标签（8 类全覆盖 + 兜底）
-        XCTAssertEqual(LlmUsageAuditHelper.reasonLabel(for: "project_retrospective"), "项目深度复盘")
+        XCTAssertEqual(LlmUsageAuditHelper.reasonLabel(for: "project_retrospective"), "项目复盘")
         XCTAssertEqual(LlmUsageAuditHelper.reasonLabel(for: "alert_review"), "异常告警诊断")
-        XCTAssertEqual(LlmUsageAuditHelper.reasonLabel(for: "episode_closed"), "片段复盘诊断")
+        XCTAssertEqual(LlmUsageAuditHelper.reasonLabel(for: "episode_closed"), "任务总结")
         XCTAssertEqual(LlmUsageAuditHelper.reasonLabel(for: "manual_request"), "灵动岛手动解读")
-        XCTAssertEqual(LlmUsageAuditHelper.reasonLabel(for: "distill_semantic_judge"), "经验语义精判")
+        XCTAssertEqual(LlmUsageAuditHelper.reasonLabel(for: "distill_semantic_judge"), "规则提取判断")
         XCTAssertEqual(LlmUsageAuditHelper.reasonLabel(for: "asset_review"), "经验 AI 复核")
         XCTAssertEqual(LlmUsageAuditHelper.reasonLabel(for: "asset_refine"), "经验追问改写")
-        XCTAssertEqual(LlmUsageAuditHelper.reasonLabel(for: "connectivity_test"), "模型连通测试")
+        XCTAssertEqual(LlmUsageAuditHelper.reasonLabel(for: "connectivity_test"), "连接测试")
         XCTAssertEqual(LlmUsageAuditHelper.reasonLabel(for: "unknown_reason"), "其他 AI 调用")
 
         // 结果状态映射

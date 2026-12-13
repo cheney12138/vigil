@@ -101,6 +101,7 @@ private struct SettingsWindowVisibilityHost<Content: View>: View {
     var body: some View {
         content()
             .environment(\.vigilSettingsWindowVisible, visibilityModel.isVisible)
+            .environment(\.vigilDrawerVisible, visibilityModel.isVisible)
     }
 }
 
@@ -412,6 +413,32 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             loginItemModel.refresh()
         } else {
             scheduleDeferredSystemStatusRefresh()
+        }
+    }
+
+    nonisolated static func resolvedVisibility(
+        isWindowOnScreen: Bool,
+        occlusionState: NSWindow.OcclusionState
+    ) -> Bool {
+        isWindowOnScreen && occlusionState.contains(.visible)
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        let targetWindow = (notification.object as? NSWindow) ?? self.window
+        guard let targetWindow else { return }
+        let nextVisible = Self.resolvedVisibility(
+            isWindowOnScreen: targetWindow.isVisible,
+            occlusionState: targetWindow.occlusionState
+        )
+        if visibilityModel.isVisible != nextVisible {
+            visibilityModel.isVisible = nextVisible
+        }
+        if nextVisible {
+            if Self.shouldPollAccessibility(for: navigation.selectedTab) {
+                accessibilityMonitor.resumePolling(deferInitialRefresh: !Self.isRunningTests)
+            }
+        } else {
+            accessibilityMonitor.stopPolling()
         }
     }
 

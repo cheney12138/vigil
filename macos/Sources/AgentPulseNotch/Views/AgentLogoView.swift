@@ -546,21 +546,26 @@ public struct AgentLogoView: View {
         isProcessing && isVisible && drawerVisible && !reduceMotion
     }
 
-    /// 2D 图标弹跳周期：0.86s 一个完整循环
-    private static let period: Double = 0.86
-    /// 3D 硬件手办性格化律动周期（按品牌区分节奏，兼顾 120Hz 丝滑与情绪价值）
+    /// 帧率上限：3D 手办保持 60fps 丝滑，20pt 以下紧凑图标降为 30fps，避免 120Hz ProMotion 无谓布局刷新。
+    public static func animationFrameInterval(forSize size: CGFloat) -> TimeInterval {
+        shouldUseMascot(forSize: size) ? (1.0 / 60.0) : (1.0 / 30.0)
+    }
+
+    /// 2D 图标平滑漂浮周期：1.12s 轻盈律动
+    private static let period: Double = 1.12
+    /// 3D 硬件手办性格化微悬浮周期（1.36s–1.65s，兼顾 120Hz 亚像素丝滑与克制精致感）
     private static func mascotPeriod(for brand: AgentBrand) -> Double {
         switch brand {
         case .gemini:
             return 1.55
         case .codex:
-            return 1.70
+            return 1.65
         case .dsh:
             return 1.48
         case .copilot:
             return 1.42
         case .claude, .pi, .workbuddy:
-            return 1.28
+            return 1.36
         }
     }
     /// 所有实例共享节拍原点：同屏多个 Logo 不会各跳各的。
@@ -646,33 +651,48 @@ public struct AgentLogoView: View {
             drawerVisible: drawerVisible,
             reduceMotion: reduceMotion
         )
-        // 使用原生 `.animation(paused:)` 自动对齐 60Hz / ProMotion 120Hz VSync，消除节流微抖与低帧感。
-        // 收起态或减动效模式下彻底暂停 TimelineView，避免后台 120Hz 空转。
-        TimelineView(.animation(paused: !shouldAnimate)) { context in
-            let pose = Self.pose(at: context.date, processing: shouldAnimate, brand: brand, size: size)
-
-            ZStack(alignment: .center) {
-                if shouldAnimate {
-                    if Self.shouldUseMascot(forSize: size) {
-                        mascotEnergyBase(pose: pose)
-                            .offset(y: size * 0.44)
-                    } else {
-                        groundShadow(pose: pose)
-                            .offset(y: size * 0.54)
-                    }
+        // 仅在真正需要动效时才挂载 TimelineView（60fps 手办 / 30fps 紧凑标）；
+        // 空闲、隐藏、收起或减动效时直接渲染静态内容，彻底消除 CVDisplayLink / 120Hz 空转。
+        Group {
+            if shouldAnimate {
+                TimelineView(
+                    .animation(
+                        minimumInterval: Self.animationFrameInterval(forSize: size),
+                        paused: false
+                    )
+                ) { context in
+                    let pose = Self.pose(at: context.date, processing: true, brand: brand, size: size)
+                    logoContent(pose: pose, animated: true)
                 }
-
-                mark
-                    .frame(width: size, height: size)
-                    .scaleEffect(x: pose.scaleX, y: pose.scaleY, anchor: .bottom)
-                    .rotationEffect(.degrees(pose.rotation), anchor: Self.shouldUseMascot(forSize: size) ? .center : .bottom)
-                    .offset(y: -pose.lift)
+            } else {
+                logoContent(pose: LogoPose(), animated: false)
             }
-            .frame(width: canvasWidth, height: canvasHeight, alignment: .center)
         }
         .frame(width: canvasWidth, height: canvasHeight, alignment: .center)
         .accessibilityHidden(true)
         .allowsHitTesting(false)
+    }
+
+    @ViewBuilder
+    private func logoContent(pose: LogoPose, animated: Bool) -> some View {
+        ZStack(alignment: .center) {
+            if animated {
+                if Self.shouldUseMascot(forSize: size) {
+                    mascotEnergyBase(pose: pose)
+                        .offset(y: size * 0.44)
+                } else {
+                    groundShadow(pose: pose)
+                        .offset(y: size * 0.54)
+                }
+            }
+
+            mark
+                .frame(width: size, height: size)
+                .scaleEffect(x: pose.scaleX, y: pose.scaleY, anchor: .bottom)
+                .rotationEffect(.degrees(pose.rotation), anchor: Self.shouldUseMascot(forSize: size) ? .center : .bottom)
+                .transformEffect(CGAffineTransform(translationX: 0, y: -pose.lift))
+        }
+        .frame(width: canvasWidth, height: canvasHeight, alignment: .center)
     }
 
     // MARK: 官方 PNG 图像缓存（Bundle.main + 开发直跑 Resources 兜底）
@@ -784,249 +804,152 @@ public struct AgentLogoView: View {
             }
 
         case .claude:
-            ZStack {
-                Circle()
+            if let image = Self.claudeLogoImage {
+                Image(nsImage: image)
+                    .resizable()
+                    .interpolation(.high)
+                    .antialiased(true)
+                    .aspectRatio(contentMode: .fit)
+                    .padding(size * 0.04)
+            } else {
+                ClaudeSunburstShape()
                     .fill(
-                        RadialGradient(
-                            colors: [
-                                AgentLogoPalette.claudeCore.opacity(0.20),
-                                AgentLogoPalette.claudeCore.opacity(0.05),
-                                Color.clear,
+                        LinearGradient(
+                            stops: [
+                                .init(color: AgentLogoPalette.claudeHighlight, location: 0.0),
+                                .init(color: AgentLogoPalette.claudeCore, location: 0.52),
+                                .init(color: AgentLogoPalette.claudeDeep, location: 1.0),
                             ],
-                            center: .center,
-                            startRadius: 0,
-                            endRadius: size * 0.54
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
                         )
                     )
-                if let image = Self.claudeLogoImage {
-                    Image(nsImage: image)
-                        .resizable()
-                        .interpolation(.high)
-                        .antialiased(true)
-                        .aspectRatio(contentMode: .fit)
-                        .padding(size * 0.04)
-                } else {
-                    ClaudeSunburstShape()
-                        .fill(
-                            LinearGradient(
-                                stops: [
-                                    .init(color: AgentLogoPalette.claudeHighlight, location: 0.0),
-                                    .init(color: AgentLogoPalette.claudeCore, location: 0.52),
-                                    .init(color: AgentLogoPalette.claudeDeep, location: 1.0),
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                }
             }
 
         case .codex:
-            ZStack {
-                Circle()
+            if let image = Self.codexLogoImage {
+                Image(nsImage: image)
+                    .resizable()
+                    .interpolation(.high)
+                    .antialiased(true)
+                    .aspectRatio(contentMode: .fit)
+            } else {
+                CodexHexKnotShape()
                     .fill(
-                        RadialGradient(
-                            colors: [
-                                AgentLogoPalette.codexIce.opacity(0.16),
-                                AgentLogoPalette.codexCyan.opacity(0.05),
-                                Color.clear,
+                        LinearGradient(
+                            stops: [
+                                .init(color: AgentLogoPalette.codexHighlight, location: 0.0),
+                                .init(color: AgentLogoPalette.codexCyan, location: 0.42),
+                                .init(color: AgentLogoPalette.codexIndigo, location: 1.0),
                             ],
-                            center: .center,
-                            startRadius: 0,
-                            endRadius: size * 0.54
-                        )
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        style: FillStyle(eoFill: true)
                     )
-                if let image = Self.codexLogoImage {
-                    Image(nsImage: image)
-                        .resizable()
-                        .interpolation(.high)
-                        .antialiased(true)
-                        .aspectRatio(contentMode: .fit)
-                } else {
-                    CodexHexKnotShape()
-                        .fill(
-                            LinearGradient(
-                                stops: [
-                                    .init(color: AgentLogoPalette.codexHighlight, location: 0.0),
-                                    .init(color: AgentLogoPalette.codexCyan, location: 0.42),
-                                    .init(color: AgentLogoPalette.codexIndigo, location: 1.0),
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ),
-                            style: FillStyle(eoFill: true)
-                        )
-                }
             }
 
         case .workbuddy:
-            ZStack {
-                Circle()
+            if let image = Self.workbuddyLogoImage {
+                Image(nsImage: image)
+                    .resizable()
+                    .interpolation(.high)
+                    .antialiased(true)
+                    .aspectRatio(contentMode: .fit)
+                    .padding(size * 0.04)
+            } else {
+                WorkBuddySparkShape()
                     .fill(
-                        RadialGradient(
-                            colors: [
-                                AgentLogoPalette.workbuddyMint.opacity(0.18),
-                                AgentLogoPalette.workbuddyMint.opacity(0.05),
-                                Color.clear,
+                        LinearGradient(
+                            stops: [
+                                .init(color: AgentLogoPalette.workbuddyHighlight, location: 0.0),
+                                .init(color: AgentLogoPalette.workbuddyMint, location: 0.52),
+                                .init(color: AgentLogoPalette.workbuddyDeep, location: 1.0),
                             ],
-                            center: .center,
-                            startRadius: 0,
-                            endRadius: size * 0.54
-                        )
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        style: FillStyle(eoFill: true)
                     )
-                if let image = Self.workbuddyLogoImage {
-                    Image(nsImage: image)
-                        .resizable()
-                        .interpolation(.high)
-                        .antialiased(true)
-                        .aspectRatio(contentMode: .fit)
-                        .padding(size * 0.04)
-                } else {
-                    WorkBuddySparkShape()
-                        .fill(
-                            LinearGradient(
-                                stops: [
-                                    .init(color: AgentLogoPalette.workbuddyHighlight, location: 0.0),
-                                    .init(color: AgentLogoPalette.workbuddyMint, location: 0.52),
-                                    .init(color: AgentLogoPalette.workbuddyDeep, location: 1.0),
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ),
-                            style: FillStyle(eoFill: true)
-                        )
-                }
             }
 
         case .dsh:
-            ZStack {
-                Circle()
+            if let image = Self.dshLogoImage {
+                Image(nsImage: image)
+                    .resizable()
+                    .interpolation(.high)
+                    .antialiased(true)
+                    .aspectRatio(contentMode: .fit)
+                    .padding(size * 0.04)
+            } else {
+                DshWhaleShape()
                     .fill(
-                        RadialGradient(
-                            colors: [
-                                AgentLogoPalette.deepseekBlue.opacity(0.20),
-                                AgentLogoPalette.deepseekBlue.opacity(0.05),
-                                Color.clear,
+                        LinearGradient(
+                            stops: [
+                                .init(color: AgentLogoPalette.deepseekHighlight, location: 0.0),
+                                .init(color: AgentLogoPalette.deepseekBlue, location: 0.50),
+                                .init(color: AgentLogoPalette.deepseekDeep, location: 1.0),
                             ],
-                            center: .center,
-                            startRadius: 0,
-                            endRadius: size * 0.54
-                        )
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        style: FillStyle(eoFill: true)
                     )
-                if let image = Self.dshLogoImage {
-                    Image(nsImage: image)
-                        .resizable()
-                        .interpolation(.high)
-                        .antialiased(true)
-                        .aspectRatio(contentMode: .fit)
-                        .padding(size * 0.04)
-                } else {
-                    DshWhaleShape()
-                        .fill(
-                            LinearGradient(
-                                stops: [
-                                    .init(color: AgentLogoPalette.deepseekHighlight, location: 0.0),
-                                    .init(color: AgentLogoPalette.deepseekBlue, location: 0.50),
-                                    .init(color: AgentLogoPalette.deepseekDeep, location: 1.0),
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ),
-                            style: FillStyle(eoFill: true)
-                        )
-                }
             }
 
         case .copilot:
-            ZStack {
-                Circle()
-                    .fill(
-                        RadialGradient(
-                            colors: [
-                                AgentLogoPalette.copilotElectricBlue.opacity(0.20),
-                                AgentLogoPalette.copilotElectricBlue.opacity(0.05),
-                                Color.clear,
+            if let image = Self.copilotLogoImage {
+                Image(nsImage: image)
+                    .resizable()
+                    .interpolation(.high)
+                    .antialiased(true)
+                    .aspectRatio(contentMode: .fit)
+                    .padding(size * 0.04)
+            } else {
+                Image(systemName: "airplane")
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .foregroundStyle(
+                        LinearGradient(
+                            stops: [
+                                .init(color: AgentLogoPalette.copilotHighlight, location: 0.0),
+                                .init(color: AgentLogoPalette.copilotElectricBlue, location: 0.52),
+                                .init(color: AgentLogoPalette.copilotDeep, location: 1.0),
                             ],
-                            center: .center,
-                            startRadius: 0,
-                            endRadius: size * 0.54
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
                         )
                     )
-                if let image = Self.copilotLogoImage {
-                    Image(nsImage: image)
-                        .resizable()
-                        .interpolation(.high)
-                        .antialiased(true)
-                        .aspectRatio(contentMode: .fit)
-                        .padding(size * 0.04)
-                } else {
-                    Image(systemName: "airplane")
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .foregroundStyle(
-                            LinearGradient(
-                                stops: [
-                                    .init(color: AgentLogoPalette.copilotHighlight, location: 0.0),
-                                    .init(color: AgentLogoPalette.copilotElectricBlue, location: 0.52),
-                                    .init(color: AgentLogoPalette.copilotDeep, location: 1.0),
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                        .padding(size * 0.14)
-                }
+                    .padding(size * 0.14)
             }
         }
     }
 
-    // MARK: 底座能量光盘与接地微影（零 blur）
+    // MARK: 底座接地微影（零发光盘 / 零 blur）
 
     private func mascotEnergyBase(pose: LogoPose) -> some View {
-        let pulse = min(max(pose.energyPulse, 0.45), 1.0)
         let airborne = min(max(pose.airborne, 0), 1)
-        let discWidth = max(1, size * 0.84)
-        let discHeight = max(1, size * 0.20)
-        let discScale = 0.88 + 0.20 * CGFloat(pulse)
-        let shadowWidth = max(1, size * 0.58)
-        let shadowHeight = max(1, size * 0.12)
-        let shadowScale = 1.0 - 0.28 * airborne
-        let shadowOpacity = 1.0 - 0.45 * Double(airborne)
+        let shadowWidth = max(1, size * 0.54)
+        let shadowHeight = max(1, size * 0.11)
+        let shadowScale = 1.0 - 0.22 * airborne
+        let shadowOpacity = 1.0 - 0.35 * Double(airborne)
 
-        return ZStack {
-            Ellipse()
-                .fill(
-                    RadialGradient(
-                        colors: [
-                            brand.accentColor.opacity(0.58 * pulse),
-                            brand.accentColor.opacity(0.20 * pulse),
-                            Color.clear,
-                        ],
-                        center: .center,
-                        startRadius: 0,
-                        endRadius: discWidth * 0.5
-                    )
+        return Ellipse()
+            .fill(
+                RadialGradient(
+                    colors: [
+                        Color.black.opacity(0.32),
+                        Color.black.opacity(0.10),
+                        Color.clear,
+                    ],
+                    center: .center,
+                    startRadius: 0,
+                    endRadius: shadowWidth * 0.5
                 )
-                .frame(width: discWidth, height: discHeight)
-                .scaleEffect(x: discScale, y: 0.92 + 0.14 * CGFloat(pulse))
-
-            Ellipse()
-                .fill(
-                    RadialGradient(
-                        colors: [
-                            Color.black.opacity(0.32),
-                            Color.black.opacity(0.10),
-                            Color.clear,
-                        ],
-                        center: .center,
-                        startRadius: 0,
-                        endRadius: shadowWidth * 0.5
-                    )
-                )
-                .frame(width: shadowWidth, height: shadowHeight)
-                .scaleEffect(x: shadowScale, y: 1.0 - 0.15 * airborne)
-                .opacity(shadowOpacity)
-        }
+            )
+            .frame(width: shadowWidth, height: shadowHeight)
+            .scaleEffect(x: shadowScale, y: 1.0 - 0.12 * airborne)
+            .opacity(shadowOpacity)
     }
 
     private func groundShadow(pose: LogoPose) -> some View {
@@ -1068,147 +991,78 @@ public struct AgentLogoView: View {
     }
 
     /// 相位 → 姿态。
-    /// - 3D 手办（size >= 20）：严格刚体零形变（`scaleX/Y = 1`），按品牌呈现高情绪价值 120Hz 性格化律动：
-    ///   - Antigravity（`.gemini`）：宽幅反重力失重巡航漂浮 + 御风微摆；
-    ///   - Codex（`.codex`）：万花筒机械陀螺往复精密微旋 + 轻盈悬浮；
-    ///   - Claude / Pi / WorkBuddy：欢快双拍左右俏皮摇摆小踏步 + 底座呼吸光盘。
-    /// - 2D 矢量标（size < 20）：0.86s 四段跳跃（蓄力微蹲 / 抛物线起跳 / 落地缓冲 / 站立呼吸）。
+    /// - 3D 手办（size >= 20）：严格刚体零形变（`scaleX/Y = 1`），保留 >= 3.8pt 充足行程与克制微倾
+    ///   （`±4.5°..±6.5°`），全程 C∞ 平滑余弦律动，彻底杜绝小尺寸步进卡顿感；
+    /// - 2D 矢量标（size < 20）：刚体平滑轻浮（>= 3.2pt 行程，零卡通压扁）。
     static func pose(forPhase phase: CGFloat, brand: AgentBrand, size: CGFloat) -> LogoPose {
         let p = min(max(phase, 0), 0.9999)
+        let theta = 2.0 * Double.pi * Double(p)
+        let u = 0.5 - 0.5 * cos(theta)
         if shouldUseMascot(forSize: size) {
-            let theta = 2.0 * Double.pi * Double(p)
             switch brand {
             case .gemini:
-                // 反重力失重巡航：宽幅平滑漂浮（最小 4.2pt 起步保证小尺寸无子像素卡顿）+ 轻盈左右御风摇摆
-                let u = 0.5 - 0.5 * cos(theta)
-                let maxLift = max(4.2, min(10.0, size * 0.16))
+                let maxLift = max(4.2, min(8.0, size * 0.145))
                 return LogoPose(
                     scaleX: 1.0,
                     scaleY: 1.0,
                     lift: maxLift * CGFloat(u),
-                    rotation: 5.5 * sin(theta),
+                    rotation: 4.5 * sin(theta),
                     airborne: CGFloat(u),
                     energyPulse: 0.48 + 0.52 * u
                 )
             case .codex:
-                // 万花筒精密陀螺核：丝滑往复微旋（±12°）+ 稳定悬浮
-                let u = 0.5 - 0.5 * cos(theta)
-                let maxLift = max(3.6, min(8.0, size * 0.12))
-                return LogoPose(
-                    scaleX: 1.0,
-                    scaleY: 1.0,
-                    lift: maxLift * CGFloat(u),
-                    rotation: 12.0 * sin(theta),
-                    airborne: CGFloat(u),
-                    energyPulse: 0.50 + 0.50 * abs(sin(theta))
-                )
-            case .dsh:
-                // DeepSeek 深海小蓝鲸：优雅活泼的深海轻游微浮（严格刚体，>= 3.8pt 起伏 + 柔顺左右摆尾倾角 ±6.5°）
-                let u = 0.5 - 0.5 * cos(theta)
-                let maxLift = max(4.0, min(9.0, size * 0.145))
+                let maxLift = max(3.8, min(7.0, size * 0.12))
                 return LogoPose(
                     scaleX: 1.0,
                     scaleY: 1.0,
                     lift: maxLift * CGFloat(u),
                     rotation: 6.5 * sin(theta),
                     airborne: CGFloat(u),
-                    energyPulse: 0.48 + 0.52 * u
+                    energyPulse: 0.50 + 0.50 * abs(sin(theta))
                 )
-            case .copilot:
-                // GitHub Copilot：轻盈高空悬停 + 喷口推进微仰侧倾（刚体零形变）
-                let u = 0.5 - 0.5 * cos(theta)
-                let maxLift = max(4.2, min(9.6, size * 0.155))
+            case .dsh:
+                let maxLift = max(4.0, min(7.6, size * 0.135))
                 return LogoPose(
                     scaleX: 1.0,
                     scaleY: 1.0,
                     lift: maxLift * CGFloat(u),
-                    rotation: 6.0 * sin(theta),
+                    rotation: 5.0 * sin(theta),
+                    airborne: CGFloat(u),
+                    energyPulse: 0.48 + 0.52 * u
+                )
+            case .copilot:
+                let maxLift = max(4.2, min(8.0, size * 0.145))
+                return LogoPose(
+                    scaleX: 1.0,
+                    scaleY: 1.0,
+                    lift: maxLift * CGFloat(u),
+                    rotation: 4.8 * sin(theta),
                     airborne: CGFloat(u),
                     energyPulse: 0.50 + 0.50 * u
                 )
             case .claude, .pi, .workbuddy:
-                // 桌面伙伴手办：双拍欢快左右摇摆小踏步（左倾轻跃 → 落回 → 右倾轻跃），刚体零压扁、情绪价值拉满
-                let stepArc = abs(sin(theta))
-                let easedArc = pow(stepArc, 0.85)
-                let maxLift = max(3.8, min(8.5, size * 0.13))
+                // 双拍 C∞ 平滑余弦起伏（0.5 - 0.5*cos(2θ)），谷底一阶导数为 0，消除折点顿挫
+                let smoothStep = 0.5 - 0.5 * cos(2.0 * theta)
+                let maxLift = max(3.8, min(7.2, size * 0.125))
                 return LogoPose(
                     scaleX: 1.0,
                     scaleY: 1.0,
-                    lift: maxLift * CGFloat(easedArc),
-                    rotation: 7.5 * sin(theta),
-                    airborne: CGFloat(easedArc),
-                    energyPulse: 0.46 + 0.54 * easedArc
+                    lift: maxLift * CGFloat(smoothStep),
+                    rotation: 5.2 * sin(theta),
+                    airborne: CGFloat(smoothStep),
+                    energyPulse: 0.46 + 0.54 * smoothStep
                 )
             }
         }
 
-        let maxLiftRatio: CGFloat = 0.30
-        let squatLiftRatio: CGFloat = 0.08
-        let landingLiftRatio: CGFloat = 0.06
-
-        if p < 0.14 {
-            // 蓄力微蹲：压实、微微下沉
-            let u = easeInOut(p / 0.14)
-            return LogoPose(
-                scaleX: 1 + 0.12 * u,
-                scaleY: 1 - 0.14 * u,
-                lift: -size * squatLiftRatio * u
-            )
-        }
-
-        if p < 0.62 {
-            let u = (p - 0.14) / 0.48
-            // 起跳初段迅速释放蹲姿（20% 内归一），避免与蓄力段出现姿态突跳。
-            let release = 1 - easeOutCubic(min(u / 0.20, 1))
-            // 抛物线包络：0 → 1 → 0
-            let arc = CGFloat(sin(Double.pi * Double(u)))
-            let airStretch = arc
-            let baseRotation: Double = switch brand {
-            case .gemini:
-                10 * sin(2 * Double.pi * Double(u))
-            case .claude:
-                12 * sin(2 * Double.pi * Double(u))
-            case .codex:
-                8 * sin(2 * Double.pi * Double(u))
-            case .workbuddy:
-                9 * sin(2 * Double.pi * Double(u))
-            case .dsh:
-                9 * sin(2 * Double.pi * Double(u))
-            case .copilot:
-                9 * sin(2 * Double.pi * Double(u))
-            case .pi:
-                0
-            }
-            return LogoPose(
-                scaleX: 1 + 0.12 * release - 0.07 * airStretch,
-                scaleY: 1 - 0.14 * release + 0.08 * airStretch,
-                // 起跳初段仍带着蹲姿的下沉量（负 lift），随 release 归零后才真正离地升空，
-                // 保证与蓄力末帧姿态连续，不会出现“从脚下瞬间跳到空中”的突跳。
-                lift: -size * squatLiftRatio * release + size * maxLiftRatio * arc,
-                rotation: baseRotation,
-                airborne: airStretch
-            )
-        }
-
-        if p < 0.76 {
-            // 落地缓冲：一脚踩下去，整块微微压扁
-            let u = easeOutCubic((p - 0.62) / 0.14)
-            return LogoPose(
-                scaleX: 1 + 0.09 * u,
-                scaleY: 1 - 0.11 * u,
-                lift: -size * landingLiftRatio * u
-            )
-        }
-
-        // 站立：从缓冲压扁回弹到自然比例，带一丝站立呼吸
-        let u = easeOutCubic((p - 0.76) / 0.24)
-        let breath = 1 + 0.014 * u * CGFloat(sin(2 * Double.pi * Double((p - 0.76) / 0.24)))
-        let startScaleX: CGFloat = 1.09
-        let startScaleY: CGFloat = 0.89
+        let maxLift: CGFloat = max(3.2, size * 0.24)
         return LogoPose(
-            scaleX: (startScaleX + (1 - startScaleX) * u) * breath,
-            scaleY: (startScaleY + (1 - startScaleY) * u) * breath,
-            lift: -size * landingLiftRatio * (1 - u)
+            scaleX: 1.0,
+            scaleY: 1.0,
+            lift: maxLift * CGFloat(u),
+            rotation: brand == .pi ? 0 : 3.5 * sin(theta),
+            airborne: CGFloat(u),
+            energyPulse: 0
         )
     }
 

@@ -197,7 +197,7 @@ final class DistillationV2SettingsUITests: XCTestCase {
         XCTAssertEqual(ExperienceDistillView.detectorDisplayName(for: "approval_reject_exact"), "审批弹窗里拒绝的命令")
         XCTAssertEqual(ExperienceDistillView.detectorDisplayName(for: "wave_rollback_context"), "撤销重做后的修正")
         XCTAssertEqual(ExperienceDistillView.detectorDisplayName(for: "real_env_trap"), "环境与配置报错")
-        XCTAssertEqual(ExperienceDistillView.detectorDisplayName(for: "l1_violation_upgrade"), "口头规矩管不住时升级")
+        XCTAssertEqual(ExperienceDistillView.detectorDisplayName(for: "l1_violation_upgrade"), "文本提示失效后升级为拦截")
         XCTAssertEqual(ExperienceDistillView.detectorDisplayName(for: "semantic_correction"), "对话里反复提的要求")
 
         let viewWithLlm = ExperienceDistillView(store: store)
@@ -1174,7 +1174,7 @@ final class DistillationV2SettingsUITests: XCTestCase {
             ExperienceCapabilityFilter.allCases,
             [.all, .hardGuard, .skill, .ruleHandbook]
         )
-        XCTAssertEqual(ExperienceCapabilityFilter.skill.title, "技能")
+        XCTAssertEqual(ExperienceCapabilityFilter.skill.title, "快捷脚本")
         XCTAssertEqual(ExperienceCapabilityFilter.skill.dotColor, PulsePalette.sky)
 
         XCTAssertTrue(DistillPolicyConfig.default.autoL2ScriptsEnabled)
@@ -1228,7 +1228,7 @@ final class DistillationV2SettingsUITests: XCTestCase {
         )
         XCTAssertEqual(
             ExperienceCandidateRow.aiReviewButtonTooltip(for: .l2Skill, hasReview: false),
-            "按需调用模型润色这条技能的触发条件、适用场景与失败排查说明（不会改动脚本命令，不自动消耗 Token）"
+            "按需调用模型润色这条快捷脚本的触发条件、适用场景与失败排查说明（不会改动脚本命令，不自动消耗 Token）"
         )
         XCTAssertEqual(
             ExperienceCandidateRow.aiReviewRetryButtonTitle(for: .l2Skill),

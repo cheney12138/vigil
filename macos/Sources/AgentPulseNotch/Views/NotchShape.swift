@@ -123,6 +123,22 @@ enum PulsePalette {
     static let cardFill = Color.white.opacity(0.042)
     /// 卡片填充（选中 / 悬停）
     static let cardFillStrong = Color.white.opacity(0.09)
+    /// 素白主按钮上的深墨前景色（统一替代零散的 0x0B0D12 / 0x071018 / 0x0A1018）
+    static let darkButtonLabel = Color(agentPulseHex: 0x0B0D12)
+    /// 柔和灰绿（用于已验真/已审阅类低干扰提示，替代各文件重复定义）
+    static let mutedSage = Color(agentPulseHex: 0x7FA896)
+    /// 浮层 / 引导气泡 / Toast 中性暗曜石底
+    static let elevatedSurface = Color(agentPulseHex: 0x12151C)
+}
+
+/// 全灵动岛统一动效 Token（收口散落的 12+ 套 spring 与多档 easeOut 参数）。
+enum NotchMotion {
+    static let hover: Animation = .easeOut(duration: 0.14)
+    static let press: Animation = .spring(response: 0.18, dampingFraction: 0.84)
+    static let stateChange: Animation = .spring(response: 0.24, dampingFraction: 0.88)
+    static let panelExpand: Animation = .spring(response: 0.36, dampingFraction: 0.84)
+    static let panelCollapse: Animation = .spring(response: 0.22, dampingFraction: 0.90)
+    static let contentResize: Animation = .spring(response: 0.28, dampingFraction: 0.88)
 }
 
 /// 灵动岛统一 6 级整数 pt 字阶（彻底消除 `.5pt` 碎片与 `<= 8pt` 不可读文字）。
@@ -244,7 +260,7 @@ struct StatusDot: View {
             if glowing {
                 Circle()
                     .fill(color.opacity(0.20))
-                    .frame(width: size + 4.5, height: size + 4.5)
+                    .frame(width: size + 4, height: size + 4)
             }
             Circle()
                 .fill(color)
@@ -329,55 +345,44 @@ struct BreathingDot: View {
     }
 
     private func bouncingDot(halo: CGFloat) -> some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: reduceMotion || effectiveStyle != .bounce)) { context in
-            let period = 0.76
+        TimelineView(.animation(paused: reduceMotion || effectiveStyle != .bounce)) { context in
+            let period = 1.05
             let phase = context.date.timeIntervalSinceReferenceDate
                 .truncatingRemainder(dividingBy: period) / period
             let p = phase < 0 ? phase + 1 : phase
 
-            // 0.00..0.48 利落上跳回落，0.48..0.64 轻微落地缓冲，0.64..1.00 短暂停顿
-            let lift: CGFloat
-            let scaleX: CGFloat
-            let scaleY: CGFloat
-            let ringScale: CGFloat
-            let ringOpacity: Double
-            if p < 0.48 {
-                let u = p / 0.48
-                let arc = CGFloat(sin(Double.pi * u))
-                lift = diameter * 0.52 * arc
-                scaleX = 1.0 - 0.08 * arc
-                scaleY = 1.0 + 0.12 * arc
-                ringScale = 0.55 + 0.55 * CGFloat(u)
-                ringOpacity = 0.85 * (1.0 - u)
-            } else if p < 0.64 {
-                let u = (p - 0.48) / 0.16
-                let squash = CGFloat(sin(Double.pi * u))
-                lift = -diameter * 0.06 * squash
-                scaleX = 1.0 + 0.14 * squash
-                scaleY = 1.0 - 0.14 * squash
-                ringScale = 0.48
-                ringOpacity = 0.25
-            } else {
-                lift = 0
-                scaleX = 1.0
-                scaleY = 1.0
-                ringScale = 0.46
-                ringOpacity = 0.18
-            }
+            let ring1 = pulseRingState(for: p, peakOpacity: 0.82)
+            let ring2Phase = (p + 0.34).truncatingRemainder(dividingBy: 1.0)
+            let ring2 = pulseRingState(for: ring2Phase, peakOpacity: 0.52)
 
             return ZStack {
                 Circle()
-                    .fill(color.opacity(0.42))
+                    .stroke(color.opacity(ring1.opacity), lineWidth: 1.25)
                     .frame(width: halo, height: halo)
-                    .scaleEffect(ringScale)
-                    .opacity(ringOpacity)
+                    .scaleEffect(ring1.scale)
+
+                Circle()
+                    .stroke(color.opacity(ring2.opacity), lineWidth: 1.0)
+                    .frame(width: halo, height: halo)
+                    .scaleEffect(ring2.scale)
+
                 Circle()
                     .fill(color)
                     .frame(width: diameter, height: diameter)
-                    .scaleEffect(x: scaleX, y: scaleY, anchor: .bottom)
-                    .offset(y: -lift)
             }
         }
+    }
+
+    private func pulseRingState(for phase: Double, peakOpacity: Double) -> (scale: CGFloat, opacity: Double) {
+        let activeWindow = 0.72
+        guard phase < activeWindow else {
+            return (0.48, 0)
+        }
+        let u = phase / activeWindow
+        let eased = 1.0 - pow(1.0 - u, 2.2)
+        let scale = 0.48 + 0.64 * CGFloat(eased)
+        let opacity = peakOpacity * (1.0 - eased)
+        return (scale, opacity)
     }
 
     private func updateBreathing(style: MotionStyle) {

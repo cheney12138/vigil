@@ -68,7 +68,7 @@ struct VigilSidebarBrandHeader: View {
             HStack(alignment: .lastTextBaseline, spacing: 5) {
                 Text("VIGIL")
                     .font(.custom("AvenirNext-Bold", size: 24))
-                    .tracking(3.8)
+                    .tracking(1.5)
                     .foregroundStyle(Color.white.opacity(0.96))
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
@@ -76,29 +76,12 @@ struct VigilSidebarBrandHeader: View {
                 Circle()
                     .fill(PulsePalette.emerald)
                     .frame(width: 5.5, height: 5.5)
-                    .background {
-                        Circle()
-                            .fill(
-                                RadialGradient(
-                                    colors: [
-                                        PulsePalette.emerald.opacity(0.42),
-                                        PulsePalette.emerald.opacity(0.12),
-                                        Color.clear
-                                    ],
-                                    center: .center,
-                                    startRadius: 1.5,
-                                    endRadius: 9.0
-                                )
-                            )
-                            .frame(width: 18, height: 18)
-                    }
                     .offset(y: -1.5)
             }
 
             Text("Agent 心电监护仪")
                 .font(.system(size: 11, weight: .medium))
-                .tracking(0.9)
-                .foregroundStyle(Color.white.opacity(0.46))
+                .foregroundStyle(Color.white.opacity(0.56))
                 .lineLimit(1)
                 .padding(.top, 3)
 
@@ -200,7 +183,7 @@ private struct AboutHeroEcgSweepView: View {
     }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: isPaused)) { timeline in
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: isPaused)) { timeline in
             ecgCanvas(time: isPaused ? 1.4 : timeline.date.timeIntervalSinceReferenceDate)
         }
     }
@@ -290,26 +273,8 @@ struct VigilAboutBrandHeroCard: View {
 
     var body: some View {
         ZStack(alignment: .top) {
-            // 深邃午夜精密底板 + 居中柔和径向翠绿氛围底光（零 .blur，严格遵守 macOS 26 渲染红线）
-            LinearGradient(
-                colors: [
-                    Color(red: 0.055, green: 0.082, blue: 0.13),
-                    Color(red: 0.045, green: 0.065, blue: 0.105)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-
-            RadialGradient(
-                colors: [
-                    PulsePalette.emerald.opacity(0.16),
-                    PulsePalette.emerald.opacity(0.045),
-                    Color.clear
-                ],
-                center: UnitPoint(x: 0.5, y: 0.46),
-                startRadius: 10,
-                endRadius: 190
-            )
+            // 纯净精密深底板（零 .blur，保留锐利对比衬托动态心电波）
+            VigilSettingsTheme.schematicBackground
 
             Canvas { context, size in
                 let step: CGFloat = 20
@@ -339,7 +304,7 @@ struct VigilAboutBrandHeroCard: View {
             VStack(spacing: 12) {
                 VigilBrandIconArtwork(size: iconSize)
                     .scaleEffect(isIconHovered && !reduceMotion ? 1.035 : 1.0)
-                    .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.72), value: isIconHovered)
+                    .animation(reduceMotion ? nil : VigilSettingsMotion.stateChange, value: isIconHovered)
                     .onHover { hovering in
                         isIconHovered = hovering
                     }
@@ -351,6 +316,7 @@ struct VigilAboutBrandHeroCard: View {
 
                     Text(versionText)
                         .font(VigilSettingsTypography.codeMedium)
+                        .monospacedDigit()
                         .foregroundStyle(VigilSettingsTheme.rowDescription)
                 }
             }
@@ -361,7 +327,7 @@ struct VigilAboutBrandHeroCard: View {
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.09), lineWidth: 1)
+                .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
         )
     }
 }
@@ -369,6 +335,7 @@ struct VigilAboutBrandHeroCard: View {
 // MARK: - 精密仪器网格底板
 
 private struct VigilSchematicFrame<Content: View>: View {
+    var height: CGFloat = 116
     @ViewBuilder let content: () -> Content
 
     var body: some View {
@@ -395,7 +362,7 @@ private struct VigilSchematicFrame<Content: View>: View {
 
             content()
         }
-        .frame(height: 116)
+        .frame(height: height)
         .frame(maxWidth: .infinity)
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
@@ -428,13 +395,13 @@ struct IslandScreenSchematicBanner: View {
     }
 
     var body: some View {
-        VigilSchematicFrame {
+        VigilSchematicFrame(height: 84) {
             GeometryReader { geo in
                 let midX = geo.size.width / 2
                 let leftCenterX = midX - 96
                 let rightCenterX = midX + 96
-                let leftTopY: CGFloat = 17
-                let rightTopY: CGFloat = 14
+                let leftTopY: CGFloat = 10
+                let rightTopY: CGFloat = 8
                 let islandX = targetsRightScreen ? rightCenterX : leftCenterX
                 let islandTopY = targetsRightScreen ? rightTopY : leftTopY
 
@@ -460,15 +427,15 @@ struct IslandScreenSchematicBanner: View {
                         if placementMode == .followMouse {
                             drawFollowMouseTrajectory(
                                 in: &context,
-                                from: CGPoint(x: leftCenterX + 18, y: leftTopY + 34),
-                                to: CGPoint(x: rightCenterX - 24, y: rightTopY + 18)
+                                from: CGPoint(x: leftCenterX + 16, y: leftTopY + 24),
+                                to: CGPoint(x: rightCenterX - 22, y: rightTopY + 13)
                             )
                         }
 
                         if hoverToExpandEnabled {
                             drawHoverRipples(
                                 in: &context,
-                                origin: CGPoint(x: islandX, y: islandTopY + (isPinned ? 14 : 6)),
+                                origin: CGPoint(x: islandX, y: islandTopY + (isPinned ? 12 : 5)),
                                 spread: hoverSpreadFactor
                             )
                         }
@@ -478,18 +445,18 @@ struct IslandScreenSchematicBanner: View {
                     Text("内建刘海屏")
                         .font(VigilSettingsTypography.captionMedium)
                         .foregroundStyle(
-                            Color.white.opacity(placementMode == .builtInNotch || placementMode == .followMouse ? 0.72 : 0.34)
+                            Color.white.opacity(placementMode == .builtInNotch || placementMode == .followMouse ? 0.72 : 0.48)
                         )
                         .frame(width: 112)
-                        .position(x: leftCenterX, y: 101)
+                        .position(x: leftCenterX, y: 73)
 
                     Text(placementMode == .primaryDisplay ? "主显示器 · 已锁定" : "外接显示器")
                         .font(VigilSettingsTypography.captionMedium)
                         .foregroundStyle(
-                            Color.white.opacity(placementMode != .builtInNotch ? 0.72 : 0.34)
+                            Color.white.opacity(placementMode != .builtInNotch ? 0.72 : 0.48)
                         )
                         .frame(width: 124)
-                        .position(x: rightCenterX, y: 101)
+                        .position(x: rightCenterX, y: 73)
 
                     // 实时弹簧迁移的灵动岛矢量胶囊
                     SchematicIslandPill(
@@ -499,32 +466,24 @@ struct IslandScreenSchematicBanner: View {
                     )
                     .position(
                         x: islandX,
-                        y: islandTopY + (isPinned ? 15.5 : 5.5)
+                        y: islandTopY + (isPinned ? 13 : 4.5)
                     )
                 }
             }
             .animation(
-                reduceMotion
-                    ? .easeOut(duration: 0.16)
-                    : .spring(response: 0.36, dampingFraction: 0.78),
+                reduceMotion ? nil : VigilSettingsMotion.stateChange,
                 value: placementMode
             )
             .animation(
-                reduceMotion
-                    ? .easeOut(duration: 0.16)
-                    : .spring(response: 0.30, dampingFraction: 0.78),
+                reduceMotion ? nil : VigilSettingsMotion.stateChange,
                 value: isPinned
             )
             .animation(
-                reduceMotion
-                    ? .easeOut(duration: 0.14)
-                    : .spring(response: 0.28, dampingFraction: 0.80),
+                reduceMotion ? nil : VigilSettingsMotion.stateChange,
                 value: hoverToExpandEnabled
             )
             .animation(
-                reduceMotion
-                    ? .easeOut(duration: 0.14)
-                    : .spring(response: 0.28, dampingFraction: 0.80),
+                reduceMotion ? nil : VigilSettingsMotion.stateChange,
                 value: hoverDelayPreset
             )
         }
@@ -537,48 +496,39 @@ struct IslandScreenSchematicBanner: View {
         isHighlighted: Bool,
         isPrimaryTarget: Bool
     ) {
-        let w: CGFloat = 108
-        let h: CGFloat = 64
+        let w: CGFloat = 96
+        let h: CGFloat = 46
         let rect = CGRect(x: centerX - w / 2, y: topY, width: w, height: h)
-        let screenPath = Path(roundedRect: rect, cornerRadius: 5.5)
+        let screenPath = Path(roundedRect: rect, cornerRadius: 5)
 
-        if isPrimaryTarget {
-            context.fill(
-                screenPath,
-                with: .radialGradient(
-                    Gradient(colors: [PulsePalette.emerald.opacity(0.16), Color.clear]),
-                    center: CGPoint(x: centerX, y: topY + 8),
-                    startRadius: 4,
-                    endRadius: 68
-                )
-            )
-        } else {
-            context.fill(screenPath, with: .color(Color.white.opacity(0.02)))
-        }
+        context.fill(
+            screenPath,
+            with: .color(Color.white.opacity(isPrimaryTarget ? 0.045 : 0.02))
+        )
 
         context.stroke(
             screenPath,
             with: .color(
                 isPrimaryTarget
-                    ? PulsePalette.emerald.opacity(0.72)
-                    : Color.white.opacity(isHighlighted ? 0.30 : 0.14)
+                    ? Color.white.opacity(0.34)
+                    : Color.white.opacity(isHighlighted ? 0.24 : 0.14)
             ),
-            lineWidth: isPrimaryTarget ? 1.35 : 1.0
+            lineWidth: isPrimaryTarget ? 1.2 : 1.0
         )
 
         // 摄像头物理凹槽
         var notch = Path()
-        notch.move(to: CGPoint(x: centerX - 11, y: topY))
-        notch.addLine(to: CGPoint(x: centerX - 9, y: topY + 5))
-        notch.addLine(to: CGPoint(x: centerX + 9, y: topY + 5))
-        notch.addLine(to: CGPoint(x: centerX + 11, y: topY))
+        notch.move(to: CGPoint(x: centerX - 10, y: topY))
+        notch.addLine(to: CGPoint(x: centerX - 8, y: topY + 4.5))
+        notch.addLine(to: CGPoint(x: centerX + 8, y: topY + 4.5))
+        notch.addLine(to: CGPoint(x: centerX + 10, y: topY))
         notch.closeSubpath()
         context.fill(notch, with: .color(Color.black.opacity(0.85)))
 
         // 笔记本底座唇边
-        let baseRect = CGRect(x: centerX - 62, y: topY + h + 2.5, width: 124, height: 4)
+        let baseRect = CGRect(x: centerX - 55, y: topY + h + 2, width: 110, height: 3.5)
         context.fill(
-            Path(roundedRect: baseRect, cornerRadius: 2),
+            Path(roundedRect: baseRect, cornerRadius: 1.75),
             with: .color(Color.white.opacity(isHighlighted ? 0.24 : 0.11))
         )
     }
@@ -590,40 +540,31 @@ struct IslandScreenSchematicBanner: View {
         isHighlighted: Bool,
         isPrimaryTarget: Bool
     ) {
-        let w: CGFloat = 122
-        let h: CGFloat = 68
+        let w: CGFloat = 110
+        let h: CGFloat = 49
         let rect = CGRect(x: centerX - w / 2, y: topY, width: w, height: h)
-        let screenPath = Path(roundedRect: rect, cornerRadius: 5)
+        let screenPath = Path(roundedRect: rect, cornerRadius: 4.5)
 
-        if isPrimaryTarget {
-            context.fill(
-                screenPath,
-                with: .radialGradient(
-                    Gradient(colors: [PulsePalette.sky.opacity(0.16), Color.clear]),
-                    center: CGPoint(x: centerX, y: topY + 10),
-                    startRadius: 4,
-                    endRadius: 72
-                )
-            )
-        } else {
-            context.fill(screenPath, with: .color(Color.white.opacity(0.02)))
-        }
+        context.fill(
+            screenPath,
+            with: .color(Color.white.opacity(isPrimaryTarget ? 0.045 : 0.02))
+        )
 
         context.stroke(
             screenPath,
             with: .color(
                 isPrimaryTarget
-                    ? PulsePalette.sky.opacity(0.75)
-                    : Color.white.opacity(isHighlighted ? 0.30 : 0.14)
+                    ? Color.white.opacity(0.34)
+                    : Color.white.opacity(isHighlighted ? 0.24 : 0.14)
             ),
-            lineWidth: isPrimaryTarget ? 1.35 : 1.0
+            lineWidth: isPrimaryTarget ? 1.2 : 1.0
         )
 
         // 显示器颈柱与底座
-        let neck = CGRect(x: centerX - 6, y: topY + h, width: 12, height: 7)
+        let neck = CGRect(x: centerX - 5, y: topY + h, width: 10, height: 5)
         context.fill(Path(neck), with: .color(Color.white.opacity(isHighlighted ? 0.18 : 0.09)))
-        let foot = CGRect(x: centerX - 20, y: topY + h + 7, width: 40, height: 2.5)
-        context.fill(Path(roundedRect: foot, cornerRadius: 1.25), with: .color(Color.white.opacity(isHighlighted ? 0.24 : 0.11)))
+        let foot = CGRect(x: centerX - 18, y: topY + h + 5, width: 36, height: 2)
+        context.fill(Path(roundedRect: foot, cornerRadius: 1), with: .color(Color.white.opacity(isHighlighted ? 0.24 : 0.11)))
     }
 
     private func drawFollowMouseTrajectory(
@@ -635,8 +576,8 @@ struct IslandScreenSchematicBanner: View {
         arc.move(to: start)
         arc.addCurve(
             to: end,
-            control1: CGPoint(x: start.x + 36, y: start.y - 26),
-            control2: CGPoint(x: end.x - 42, y: end.y - 18)
+            control1: CGPoint(x: start.x + 34, y: start.y - 18),
+            control2: CGPoint(x: end.x - 38, y: end.y - 12)
         )
         context.stroke(
             arc,
@@ -645,7 +586,7 @@ struct IslandScreenSchematicBanner: View {
         )
 
         // 矢量指针箭头置于飞线中段
-        let cursorTip = CGPoint(x: (start.x + end.x) / 2 + 4, y: min(start.y, end.y) - 6)
+        let cursorTip = CGPoint(x: (start.x + end.x) / 2 + 4, y: min(start.y, end.y) - 4)
         var cursor = Path()
         cursor.move(to: cursorTip)
         cursor.addLine(to: CGPoint(x: cursorTip.x - 3, y: cursorTip.y + 11))
@@ -662,8 +603,8 @@ struct IslandScreenSchematicBanner: View {
         spread: CGFloat
     ) {
         let radii: [(CGFloat, Double)] = [
-            (22 * spread, 0.52),
-            (30 * spread, 0.28),
+            (17 * spread, 0.52),
+            (23 * spread, 0.28),
         ]
         for (radius, alpha) in radii {
             var arc = Path()
@@ -689,15 +630,15 @@ private struct SchematicIslandPill: View {
     let accent: Color
 
     var body: some View {
-        let width: CGFloat = isPinned ? 48 : 34
-        let height: CGFloat = isPinned ? 27 : 9
+        let width: CGFloat = isPinned ? 44 : 30
+        let height: CGFloat = isPinned ? 23 : 8
 
         ZStack(alignment: .top) {
             RoundedRectangle(cornerRadius: isPinned ? 7 : 4.5, style: .continuous)
                 .fill(Color.black)
                 .overlay(
                     RoundedRectangle(cornerRadius: isPinned ? 7 : 4.5, style: .continuous)
-                        .stroke(accent.opacity(0.88), lineWidth: 1.2)
+                        .stroke(Color.white.opacity(0.28), lineWidth: 1.0)
                 )
 
             if isPinned {
@@ -749,11 +690,6 @@ struct TelemetryTopologySchematicBanner: View {
     let activeSessionCount: Int
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.vigilSettingsWindowVisible) private var settingsWindowVisible
-
-    private var isPaused: Bool {
-        !settingsWindowVisible || reduceMotion || (!isConnected && !isAccessibilityTrusted)
-    }
 
     var body: some View {
         VigilSchematicFrame {
@@ -770,46 +706,34 @@ struct TelemetryTopologySchematicBanner: View {
                 let nodeY: CGFloat = 45
 
                 ZStack(alignment: .topLeading) {
-                    TimelineView(
-                        .animation(
-                            minimumInterval: 1.0 / 30.0,
-                            paused: isPaused
+                    Canvas { context, _ in
+                        drawLinkSegment(
+                            in: &context,
+                            fromX: xs[0] + 22,
+                            toX: xs[1] - 22,
+                            y: nodeY,
+                            active: isConnected,
+                            phase: 0.0,
+                            showPulseDot: false
                         )
-                    ) { timeline in
-                        let phase = isPaused
-                            ? 0.0
-                            : timeline.date.timeIntervalSinceReferenceDate
-                                .truncatingRemainder(dividingBy: 1.6) / 1.6
-
-                        Canvas { context, _ in
-                            drawLinkSegment(
-                                in: &context,
-                                fromX: xs[0] + 22,
-                                toX: xs[1] - 22,
-                                y: nodeY,
-                                active: isConnected,
-                                phase: phase,
-                                showPulseDot: !isPaused
-                            )
-                            drawLinkSegment(
-                                in: &context,
-                                fromX: xs[1] + 22,
-                                toX: xs[2] - 22,
-                                y: nodeY,
-                                active: isConnected,
-                                phase: (phase + 0.33).truncatingRemainder(dividingBy: 1.0),
-                                showPulseDot: !isPaused
-                            )
-                            drawLinkSegment(
-                                in: &context,
-                                fromX: xs[2] + 22,
-                                toX: xs[3] - 22,
-                                y: nodeY,
-                                active: isAccessibilityTrusted,
-                                phase: (phase + 0.66).truncatingRemainder(dividingBy: 1.0),
-                                showPulseDot: !isPaused
-                            )
-                        }
+                        drawLinkSegment(
+                            in: &context,
+                            fromX: xs[1] + 22,
+                            toX: xs[2] - 22,
+                            y: nodeY,
+                            active: isConnected,
+                            phase: 0.0,
+                            showPulseDot: false
+                        )
+                        drawLinkSegment(
+                            in: &context,
+                            fromX: xs[2] + 22,
+                            toX: xs[3] - 22,
+                            y: nodeY,
+                            active: isAccessibilityTrusted,
+                            phase: 0.0,
+                            showPulseDot: false
+                        )
                     }
 
                     topologyNode(
@@ -823,7 +747,7 @@ struct TelemetryTopologySchematicBanner: View {
 
                     topologyNode(
                         icon: "cable.connector",
-                        label: "本地服务 (Socket)",
+                        label: "本地通信 (Socket)",
                         active: isConnected,
                         tint: PulsePalette.emerald,
                         x: xs[1],
@@ -841,7 +765,7 @@ struct TelemetryTopologySchematicBanner: View {
 
                     topologyNode(
                         icon: isAccessibilityTrusted ? "macwindow.on.rectangle" : "hand.raised.app",
-                        label: "窗口联动 (AX)",
+                        label: "辅助功能 (Accessibility)",
                         active: isAccessibilityTrusted,
                         tint: isAccessibilityTrusted ? PulsePalette.emerald : PulsePalette.amber,
                         warningRing: !isAccessibilityTrusted,
@@ -851,29 +775,26 @@ struct TelemetryTopologySchematicBanner: View {
 
                     Text(topologyStatusCaption)
                         .font(VigilSettingsTypography.captionMedium)
+                        .monospacedDigit()
                         .foregroundStyle(VigilSettingsTheme.rowDescription)
                         .frame(width: w)
                         .position(x: w / 2, y: 100)
                 }
             }
             .animation(
-                reduceMotion
-                    ? .easeOut(duration: 0.16)
-                    : .spring(response: 0.30, dampingFraction: 0.80),
+                reduceMotion ? nil : VigilSettingsMotion.stateChange,
                 value: isConnected
             )
             .animation(
-                reduceMotion
-                    ? .easeOut(duration: 0.16)
-                    : .spring(response: 0.30, dampingFraction: 0.80),
+                reduceMotion ? nil : VigilSettingsMotion.stateChange,
                 value: isAccessibilityTrusted
             )
         }
     }
 
     private var topologyStatusCaption: String {
-        let socketText = isConnected ? "本地服务已连通（\(activeSessionCount) 个活跃会话）" : "本地服务重连中"
-        let axText = isAccessibilityTrusted ? "窗口联动已授权" : "窗口联动未授权（仅影响精准跳窗与台前退让）"
+        let socketText = isConnected ? "本地通信已连接（\(activeSessionCount) 个活跃会话）" : "正在重连本地通信"
+        let axText = isAccessibilityTrusted ? "辅助功能已授权" : "未授予辅助功能权限（仅影响跳转原窗口和前台弹窗切换）"
         return "\(socketText)  ·  \(axText)"
     }
 
@@ -887,26 +808,34 @@ struct TelemetryTopologySchematicBanner: View {
         x: CGFloat,
         iconCenterY: CGFloat
     ) -> some View {
-        ZStack {
+        ZStack(alignment: .topTrailing) {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(active ? tint.opacity(0.14) : Color.white.opacity(0.04))
+                .fill(Color.white.opacity(active ? 0.055 : 0.025))
                 .frame(width: 36, height: 36)
                 .overlay(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .stroke(
                             warningRing
-                                ? PulsePalette.amber.opacity(0.75)
-                                : (active ? tint.opacity(0.62) : Color.white.opacity(0.16)),
+                                ? PulsePalette.amber.opacity(0.52)
+                                : Color.white.opacity(active ? 0.18 : 0.10),
                             style: StrokeStyle(
-                                lineWidth: 1.2,
+                                lineWidth: 1.0,
                                 dash: warningRing ? [3.5, 2.5] : []
                             )
                         )
                 )
-            Image(systemName: icon)
-                .font(VigilSettingsTypography.cardTitle)
-                .foregroundStyle(active || warningRing ? tint : Color.white.opacity(0.38))
+                .overlay {
+                    Image(systemName: icon)
+                        .font(VigilSettingsTypography.cardTitle)
+                        .foregroundStyle(Color.white.opacity(active ? 0.88 : (warningRing ? 0.68 : 0.48)))
+                }
+
+            Circle()
+                .fill(warningRing ? PulsePalette.amber : (active ? tint : Color.white.opacity(0.24)))
+                .frame(width: 5, height: 5)
+                .padding(4.5)
         }
+        .frame(width: 36, height: 36)
         .position(x: x, y: iconCenterY)
 
         Text(label)

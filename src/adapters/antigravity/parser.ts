@@ -138,6 +138,37 @@ const FILE_APPROVAL_TOOLS: ReadonlySet<string> = new Set<string>([
   'list_dir',
 ]);
 
+const QUESTION_TOOL_NAMES: ReadonlySet<string> = new Set<string>([
+  'ask_question',
+  'ask_user',
+  'askuserquestion',
+]);
+
+/**
+ * AGY `PreToolUse` 不支持直接回填 `ask_question` 答案，Vigil 借道 `decision: "deny"`
+ * 将用户已提交的选项或自定义回复回灌给模型。AGY 日志会把该步落盘为 `status: "ERROR"`，
+ * 实际属于「回答已成功送达模型」；仅真正未送达、超时或用户明确拒绝才应标记 `isError: true`。
+ */
+const VIGIL_ISLAND_ANSWER_RELAY_RE =
+  /(?:用户已在\s*Vigil\s*灵动岛直接回答|已在\s*Vigil\s*灵动岛(?:直接)?(?:回答|确认|回复)|无需再次调用\s*ask_question)/iu;
+
+function isVigilIslandAnswerRelay(tool: string, text: string): boolean {
+  if (!QUESTION_TOOL_NAMES.has(tool.trim().toLowerCase())) {
+    return false;
+  }
+  return VIGIL_ISLAND_ANSWER_RELAY_RE.test(text);
+}
+
+function extractVigilIslandAnswerSummary(text: string): string {
+  const answerMatches = Array.from(text.matchAll(/回答[：:]\s*([^\n]+)/gu))
+    .map((match) => (match[1] ?? '').trim())
+    .filter((item) => item.length > 0);
+  if (answerMatches.length > 0) {
+    return `已在灵动岛回复：${answerMatches.join('；')}`.slice(0, 140);
+  }
+  return '已在灵动岛回复';
+}
+
 export interface AntigravityParserOptions {
   /** 会话 id（AGY conversationId）。缺省时由调用方从目录名注入。 */
   readonly sessionId?: string;
@@ -993,10 +1024,18 @@ export class AntigravityTranscriptParser {
           }
         }
 
+        const combinedErrorProbe =
+          errorText.length > 0 && content.length > 0 && errorText !== content
+            ? `${errorText}\n${content}`
+            : errorText.length > 0
+              ? errorText
+              : content;
+        const isIslandAnswerRelay = isVigilIslandAnswerRelay(pending.tool, combinedErrorProbe);
         const isError =
-          status === 'ERROR' ||
-          errorText.length > 0 ||
-          /Command exited with code [1-9]\d*/u.test(content);
+          !isIslandAnswerRelay &&
+          (status === 'ERROR' ||
+            errorText.length > 0 ||
+            /Command exited with code [1-9]\d*/u.test(content));
         const killSucceeded =
           pending.subagentKill !== undefined &&
           !isError &&
@@ -1013,6 +1052,7 @@ export class AntigravityTranscriptParser {
           isError,
           events,
           killSucceeded,
+          isIslandAnswerRelay ? extractVigilIslandAnswerSummary(combinedErrorProbe) : undefined,
         );
         return { events, warnings };
       }
@@ -1353,6 +1393,7 @@ export class AntigravityTranscriptParser {
     isError: boolean,
     events: FactEvent[],
     killSucceeded = false,
+    overrideOutputSummary?: string,
   ): void {
     const parsedDuration = this.parseDuration(content);
     const durationMs =
@@ -1381,7 +1422,8 @@ export class AntigravityTranscriptParser {
         : killPlan.killedAllSubagents === true
           ? '已终止全部子任务'
           : `已终止子任务: ${(killPlan.killedSubagentIds ?? []).join(', ')}`;
-    const outputSummary = killOutputSummary ?? extractVerificationSummary(content, isError);
+    const outputSummary =
+      overrideOutputSummary ?? killOutputSummary ?? extractVerificationSummary(content, isError);
     const editLineDeltas = parseAppliedEditLineDeltas(content);
 
     pending.callIds.forEach((callId, index) => {

@@ -20,14 +20,14 @@ struct LabeledLine: View {
     var body: some View {
         HStack(alignment: .top, spacing: 5) {
             Image(systemName: icon)
-                .font(.system(size: 9, weight: .bold))
+                .font(.system(size: 9, weight: .semibold))
                 .foregroundStyle(tint)
                 .frame(width: 10, alignment: .center)
-                .padding(.top, 2.5)
+                .padding(.top, 2)
             Text(label)
                 .font(NotchTypography.microBadge)
                 .foregroundStyle(tint.opacity(0.9))
-                .padding(.top, 1.5)
+                .padding(.top, 2)
                 .fixedSize()
             Text(text)
                 .font(NotchTypography.rowSecondaryRegular)
@@ -88,7 +88,7 @@ struct CompactAlertStrip: View {
             }
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 6.5)
+        .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -113,17 +113,20 @@ struct CompactAlertStrip: View {
             HStack(spacing: 3) {
                 if let icon, !icon.isEmpty {
                     Image(systemName: icon)
-                        .font(.system(size: 9, weight: .bold))
+                        .font(.system(size: 9, weight: .semibold))
                 }
                 Text(label)
                     .font(NotchTypography.microBadge)
                     .lineLimit(1)
             }
             .foregroundStyle(tint)
-            .padding(.horizontal, 5)
-            .padding(.vertical, 1.5)
-            .background(Capsule(style: .continuous).fill(tint.opacity(isCritical ? 0.16 : 0.12)))
-            .contentShape(Capsule(style: .continuous))
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(tint.opacity(isCritical ? 0.16 : 0.12))
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             .fixedSize()
         }
         .buttonStyle(.plain)
@@ -147,6 +150,7 @@ struct FileConflictBanner: View {
     var onIsolateWorktree: (() -> Void)? = nil
     var isIsolatingWorktree: Bool = false
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hoveredFileId: String? = nil
     @State private var hoveredSessionId: String? = nil
 
@@ -228,10 +232,10 @@ struct FileConflictBanner: View {
         let labels = uniqueAgentLabels
         let agentTargets = Array(uniqueAgentTargets.prefix(3))
 
-        VStack(alignment: .leading, spacing: 3.5) {
+        VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .center, spacing: 5) {
                 Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 11, weight: .bold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(PulsePalette.coral)
 
                 Text("多个 AI 正在修改同一文件")
@@ -246,6 +250,7 @@ struct FileConflictBanner: View {
                 if files.count > maxVisibleFiles {
                     Text("等 \(files.count) 个")
                         .font(NotchTypography.microBadgeMedium)
+                        .monospacedDigit()
                         .foregroundStyle(PulsePalette.secondaryText)
                         .fixedSize()
                 }
@@ -264,24 +269,24 @@ struct FileConflictBanner: View {
                                     .frame(width: 9, height: 9)
                             } else {
                                 Image(systemName: "arrow.triangle.branch")
-                                    .font(.system(size: 9, weight: .bold))
+                                    .font(.system(size: 9, weight: .semibold))
                             }
                             Text("新建隔离副本目录")
                                 .font(NotchTypography.microBadge)
                                 .lineLimit(1)
                         }
                         .foregroundStyle(PulsePalette.sky)
-                        .padding(.horizontal, 6)
+                        .padding(.horizontal, 7)
                         .padding(.vertical, 2)
                         .background(
-                            Capsule(style: .continuous)
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
                                 .fill(PulsePalette.sky.opacity(0.15))
                         )
                         .overlay(
-                            Capsule(style: .continuous)
-                                .stroke(PulsePalette.sky.opacity(0.28), lineWidth: 1)
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .stroke(PulsePalette.sky.opacity(0.28), lineWidth: 0.75)
                         )
-                        .contentShape(Capsule(style: .continuous))
+                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                         .fixedSize()
                     }
                     .buttonStyle(.plain)
@@ -296,19 +301,19 @@ struct FileConflictBanner: View {
                     } label: {
                         HStack(alignment: .center, spacing: 3) {
                             Image(systemName: "doc.on.doc")
-                                .font(.system(size: 9, weight: .bold))
+                                .font(.system(size: 9, weight: .semibold))
                             Text("复制避让指令")
                                 .font(NotchTypography.microBadge)
                                 .lineLimit(1)
                         }
                         .foregroundStyle(PulsePalette.coral)
-                        .padding(.horizontal, 6)
+                        .padding(.horizontal, 7)
                         .padding(.vertical, 2)
                         .background(
-                            Capsule(style: .continuous)
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
                                 .fill(PulsePalette.coral.opacity(0.16))
                         )
-                        .contentShape(Capsule(style: .continuous))
+                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                         .fixedSize()
                     }
                     .buttonStyle(.plain)
@@ -338,7 +343,7 @@ struct FileConflictBanner: View {
             }
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 7.5)
+        .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -359,20 +364,20 @@ struct FileConflictBanner: View {
             .lineLimit(1)
             .truncationMode(.middle)
             .padding(.horizontal, 5)
-            .padding(.vertical, 1.5)
+            .padding(.vertical, 2)
             .background(
-                Capsule(style: .continuous)
-                    .fill(Color.white.opacity(isHovered ? 0.14 : 0.08))
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(Color.white.opacity(isHovered ? 0.12 : 0.05))
             )
             .overlay(
-                Capsule(style: .continuous)
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
                     .stroke(
-                        isHovered ? PulsePalette.coral.opacity(0.45) : Color.white.opacity(0.06),
+                        isHovered ? PulsePalette.coral.opacity(0.28) : Color.clear,
                         lineWidth: 0.75
                     )
             )
-            .contentShape(Capsule(style: .continuous))
-            .animation(.easeOut(duration: 0.12), value: isHovered)
+            .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .animation(reduceMotion ? nil : NotchMotion.hover, value: isHovered)
 
         if canOpenFiles {
             Button {
@@ -413,30 +418,30 @@ struct FileConflictBanner: View {
         Button {
             onFocusSession?(target.sessionId)
         } label: {
-            HStack(spacing: 2.5) {
+            HStack(spacing: 2) {
                 Text(target.label)
                     .font(NotchTypography.microBadgeMedium)
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Image(systemName: "arrow.up.forward")
-                    .font(.system(size: 7.5, weight: .bold))
+                    .font(.system(size: 8, weight: .semibold))
             }
             .foregroundStyle(isHovered ? Color.white : PulsePalette.coral.opacity(0.95))
-            .padding(.horizontal, 5.5)
-            .padding(.vertical, 1.5)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
             .background(
-                Capsule(style: .continuous)
-                    .fill(PulsePalette.coral.opacity(isHovered ? 0.24 : 0.12))
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(PulsePalette.coral.opacity(isHovered ? 0.22 : 0.12))
             )
             .overlay(
-                Capsule(style: .continuous)
-                    .stroke(PulsePalette.coral.opacity(isHovered ? 0.48 : 0.26), lineWidth: 0.75)
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .stroke(PulsePalette.coral.opacity(isHovered ? 0.28 : 0.18), lineWidth: 0.75)
             )
-            .contentShape(Capsule(style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             .fixedSize(horizontal: false, vertical: true)
         }
         .buttonStyle(.plain)
-        .animation(.easeOut(duration: 0.12), value: isHovered)
+        .animation(reduceMotion ? nil : NotchMotion.hover, value: isHovered)
         .onHover { hovering in
             if hovering {
                 hoveredSessionId = target.sessionId
@@ -490,8 +495,8 @@ struct SiblingWorktreeOverlapBanner: View {
             let primary = items[0]
             let extraCount = max(0, items.count - 1)
             let message = extraCount == 0
-                ? "另一副本目录 (\(primary.branchLabel)) 也改了 \(primary.fileName)，合并时注意冲突"
-                : "另一副本目录 (\(primary.branchLabel)) 等也改了 \(primary.fileName) 等 \(items.count) 个文件，合并时注意冲突"
+                ? "另一副本目录（\(primary.branchLabel)）也改了 \(primary.fileName)，合并时注意冲突"
+                : "另一副本目录（\(primary.branchLabel)）等也改了 \(primary.fileName) 等 \(items.count) 个文件，合并时注意冲突"
 
             HStack(alignment: .center, spacing: 6) {
                 Image(systemName: "arrow.triangle.branch")
@@ -500,6 +505,8 @@ struct SiblingWorktreeOverlapBanner: View {
 
                 Text(message)
                     .font(NotchTypography.rowSecondary)
+                    .monospacedDigit()
+                    .lineSpacing(2)
                     .foregroundStyle(PulsePalette.bodyText)
                     .lineLimit(2)
                     .truncationMode(.tail)
@@ -513,7 +520,7 @@ struct SiblingWorktreeOverlapBanner: View {
                         Text(primary.fileName)
                             .font(NotchTypography.microBadgeMono)
                             .foregroundStyle(PulsePalette.amber)
-                            .padding(.horizontal, 5.5)
+                            .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(
                                 Capsule(style: .continuous)
@@ -526,7 +533,7 @@ struct SiblingWorktreeOverlapBanner: View {
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 6.5)
+            .padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -560,11 +567,15 @@ struct DeliveryReceiptStrip: View {
     var isCheckpointBusy: Bool = false
     var onRollbackCheckpoint: (() -> Void)? = nil
     var onUndoRollback: (() -> Void)? = nil
+    var flightAnchors: [FlightAnchorEntry] = []
+    var onOpenRollbackOptions: (() -> Void)? = nil
+    var onRollbackToAnchor: ((FlightAnchorEntry, Bool) -> Void)? = nil
     var embeddedInHeader: Bool = false
     var headerDurationText: String? = nil
     var headerTrailingView: AnyView? = nil
 
     @State private var isConfirmingRollback = false
+    @State private var selectedRollbackAnchorId: String? = nil
     @State private var isDiffButtonHovered = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -587,6 +598,9 @@ struct DeliveryReceiptStrip: View {
         isCheckpointBusy: Bool = false,
         onRollbackCheckpoint: (() -> Void)? = nil,
         onUndoRollback: (() -> Void)? = nil,
+        flightAnchors: [FlightAnchorEntry] = [],
+        onOpenRollbackOptions: (() -> Void)? = nil,
+        onRollbackToAnchor: ((FlightAnchorEntry, Bool) -> Void)? = nil,
         embeddedInHeader: Bool = false,
         headerDurationText: String? = nil,
         headerTrailingView: AnyView? = nil
@@ -609,6 +623,9 @@ struct DeliveryReceiptStrip: View {
         self.isCheckpointBusy = isCheckpointBusy
         self.onRollbackCheckpoint = onRollbackCheckpoint
         self.onUndoRollback = onUndoRollback
+        self.flightAnchors = flightAnchors
+        self.onOpenRollbackOptions = onOpenRollbackOptions
+        self.onRollbackToAnchor = onRollbackToAnchor
         self.embeddedInHeader = embeddedInHeader
         self.headerDurationText = headerDurationText
         self.headerTrailingView = headerTrailingView
@@ -640,6 +657,27 @@ struct DeliveryReceiptStrip: View {
         return (checkpoint.status == .ready || checkpoint.status == .undone)
             && checkpoint.rollbackFileCount > 0
             && onRollbackCheckpoint != nil
+    }
+
+    private var selectableFlightAnchors: [FlightAnchorEntry] {
+        WaveFlightRecorderPresentation.distinctSelectableAnchors(from: flightAnchors, maxCount: 3)
+    }
+
+    private var activeSelectedAnchor: FlightAnchorEntry? {
+        let anchors = selectableFlightAnchors
+        guard anchors.count >= 2 else { return nil }
+        if let selectedId = selectedRollbackAnchorId,
+           let matched = anchors.first(where: { $0.checkpointId == selectedId }) {
+            return matched
+        }
+        if let waveStartAnchor = anchors.last(where: { $0.anchorKind == .waveStart }) {
+            return waveStartAnchor
+        }
+        if let currentCheckpointId = checkpoint?.checkpointId,
+           let matchedCheckpoint = anchors.first(where: { $0.checkpointId == currentCheckpointId }) {
+            return matchedCheckpoint
+        }
+        return anchors.last
     }
 
     private var rolledBackStatusNote: String? {
@@ -794,11 +832,12 @@ struct DeliveryReceiptStrip: View {
             Image(systemName: icon)
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(tint)
-                .padding(.top, singleLine ? 0 : 1.5)
+                .padding(.top, singleLine ? 0 : 2)
 
             if singleLine {
                 Text(summaryText)
                     .font(NotchTypography.rowPrimary)
+                    .monospacedDigit()
                     .foregroundStyle(Color.white.opacity(0.86))
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: true)
@@ -810,6 +849,7 @@ struct DeliveryReceiptStrip: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(summaryText)
                         .font(NotchTypography.rowPrimary)
+                        .monospacedDigit()
                         .lineSpacing(2)
                         .foregroundStyle(Color.white.opacity(0.86))
                         .lineLimit(receipt?.hasUncoveredStacks == true ? 3 : 2)
@@ -884,7 +924,7 @@ struct DeliveryReceiptStrip: View {
                     }
                 }
                 .padding(.horizontal, 11)
-                .padding(.vertical, 8.5)
+                .padding(.vertical, 8)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -916,9 +956,11 @@ struct DeliveryReceiptStrip: View {
         }
         .onChange(of: checkpoint?.checkpointId) { _, _ in
             isConfirmingRollback = false
+            selectedRollbackAnchorId = nil
         }
         .onChange(of: checkpoint?.status) { _, _ in
             isConfirmingRollback = false
+            selectedRollbackAnchorId = nil
         }
 
         if receipt?.gitReconciled == true {
@@ -976,7 +1018,7 @@ struct DeliveryReceiptStrip: View {
             hoverForeground: buttonTint,
             defaultFill: buttonTint.opacity(0.15),
             hoverFill: buttonTint.opacity(0.22),
-            strokeColor: buttonTint.opacity(0.32),
+            strokeColor: buttonTint.opacity(0.26),
             helpText: isCommentAction ? "带入代码隐患修复清单并展开评论框，发送后将公开发表到 Multica Issue 并唤醒 AI 重跑" : "复制代码隐患修复指令，直接粘贴给 Agent 修复",
             action: action
         )
@@ -990,7 +1032,7 @@ struct DeliveryReceiptStrip: View {
         let hoverForeground = isEmphasized ? accentColor : PulsePalette.primaryText
         let defaultFill = isEmphasized ? accentColor.opacity(0.14) : Color.clear
         let hoverFill = isEmphasized ? accentColor.opacity(0.20) : Color.white.opacity(0.08)
-        let strokeColor: Color? = isEmphasized ? accentColor.opacity(0.34) : nil
+        let strokeColor: Color? = isEmphasized ? accentColor.opacity(0.26) : nil
 
         return ReceiptGhostActionButton(
             icon: "arrow.uturn.backward",
@@ -1005,8 +1047,11 @@ struct DeliveryReceiptStrip: View {
             isDisabled: isCheckpointBusy,
             helpText: "仅撤销本轮改动，不影响其他修改"
         ) {
-            withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.9)) {
-                isConfirmingRollback.toggle()
+            let nextConfirming = !isConfirmingRollback
+            isConfirmingRollback = nextConfirming
+            if nextConfirming {
+                selectedRollbackAnchorId = nil
+                onOpenRollbackOptions?()
             }
         }
     }
@@ -1020,7 +1065,7 @@ struct DeliveryReceiptStrip: View {
             hoverForeground: PulsePalette.amber,
             defaultFill: PulsePalette.amber.opacity(0.14),
             hoverFill: PulsePalette.amber.opacity(0.20),
-            strokeColor: PulsePalette.amber.opacity(0.34),
+            strokeColor: PulsePalette.amber.opacity(0.26),
             isLoading: isCheckpointBusy,
             isDisabled: isCheckpointBusy,
             helpText: "还原刚刚撤销的本轮改动"
@@ -1042,6 +1087,9 @@ struct DeliveryReceiptStrip: View {
             previewFiles.joined(separator: " · ")
         }
         let confirmTint = receipt?.isFailingExit == true ? PulsePalette.coral : PulsePalette.amber
+        let selectableAnchors = selectableFlightAnchors
+        let showMultiAnchorSelector = selectableAnchors.count >= 2 && onRollbackToAnchor != nil
+        let selectedAnchor = showMultiAnchorSelector ? activeSelectedAnchor : nil
 
         return VStack(alignment: .leading, spacing: 7) {
             HStack(alignment: .top, spacing: 7) {
@@ -1053,6 +1101,7 @@ struct DeliveryReceiptStrip: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("仅撤销本轮改动的 \(totalCount) 个文件")
                         .font(NotchTypography.rowPrimaryStrong)
+                        .monospacedDigit()
                         .foregroundStyle(Color.white.opacity(0.94))
                         .lineLimit(1)
 
@@ -1067,18 +1116,73 @@ struct DeliveryReceiptStrip: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
 
+            if showMultiAnchorSelector {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(selectableAnchors) { anchor in
+                        let isSelected = selectedAnchor?.checkpointId == anchor.checkpointId
+                        let deltaText = WaveFlightRecorderPresentation.anchorCompactDeltaText(anchor)
+                        Button {
+                            selectedRollbackAnchorId = anchor.checkpointId
+                        } label: {
+                            HStack(alignment: .center, spacing: 6) {
+                                Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(isSelected ? confirmTint : PulsePalette.secondaryText)
+                                    .frame(width: 12, alignment: .center)
+
+                                Text(WaveFlightRecorderPresentation.formatShortTime(anchor.capturedAt))
+                                    .font(NotchTypography.microBadgeMono)
+                                    .monospacedDigit()
+                                    .foregroundStyle(isSelected ? PulsePalette.bodyText : PulsePalette.metaText)
+                                    .fixedSize()
+
+                                Text(WaveFlightRecorderPresentation.anchorDisplayTitle(anchor))
+                                    .font(isSelected ? NotchTypography.rowSecondaryStrong : NotchTypography.rowSecondary)
+                                    .foregroundStyle(isSelected ? PulsePalette.primaryText : PulsePalette.bodyText)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+
+                                Spacer(minLength: 6)
+
+                                if let deltaText {
+                                    Text(deltaText)
+                                        .font(NotchTypography.rowSecondary)
+                                        .monospacedDigit()
+                                        .foregroundStyle(PulsePalette.metaText)
+                                        .fixedSize()
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(isSelected ? Color.white.opacity(0.06) : Color.white.opacity(0.025))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .stroke(isSelected ? Color.white.opacity(0.16) : PulsePalette.hairline, lineWidth: 0.5)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .focusable(false)
+                        .focusEffectDisabled()
+                    }
+                }
+            }
+
             HStack(alignment: .center, spacing: 6) {
                 Text(cp.isPostMutationBaseline ? "快照拍于首改后 · 早期改动可能保留" : "不影响其他修改 · 撤销后可随时还原")
                     .font(NotchTypography.rowSecondary)
                     .foregroundStyle(cp.isPostMutationBaseline ? PulsePalette.warn.opacity(0.9) : PulsePalette.metaText)
                     .lineLimit(1)
+                    .truncationMode(.tail)
 
                 Spacer(minLength: 8)
 
                 Button {
-                    withAnimation(reduceMotion ? nil : .spring(response: 0.2, dampingFraction: 0.9)) {
-                        isConfirmingRollback = false
-                    }
+                    isConfirmingRollback = false
                 } label: {
                     Text("取消")
                         .font(NotchTypography.rowSecondary)
@@ -1098,10 +1202,41 @@ struct DeliveryReceiptStrip: View {
                 .buttonStyle(.plain)
                 .focusable(false)
                 .focusEffectDisabled()
+                .fixedSize()
+
+                if let anchor = selectedAnchor {
+                    Button {
+                        isConfirmingRollback = false
+                        onRollbackToAnchor?(anchor, true)
+                    } label: {
+                        Text("撤回并复制接力")
+                            .font(NotchTypography.rowSecondary)
+                            .foregroundStyle(PulsePalette.bodyText)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(Color.white.opacity(0.055))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .stroke(PulsePalette.hairline, lineWidth: 0.5)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .focusEffectDisabled()
+                    .fixedSize()
+                }
 
                 Button {
                     isConfirmingRollback = false
-                    onRollbackCheckpoint?()
+                    if let anchor = selectedAnchor {
+                        onRollbackToAnchor?(anchor, false)
+                    } else {
+                        onRollbackCheckpoint?()
+                    }
                 } label: {
                     Text("确认撤销")
                         .font(NotchTypography.rowSecondaryStrong)
@@ -1114,13 +1249,14 @@ struct DeliveryReceiptStrip: View {
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .stroke(confirmTint.opacity(0.38), lineWidth: 0.5)
+                                .stroke(confirmTint.opacity(0.28), lineWidth: 0.5)
                         )
                         .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .focusable(false)
                 .focusEffectDisabled()
+                .fixedSize()
             }
         }
         .padding(.horizontal, 12)
@@ -1132,7 +1268,7 @@ struct DeliveryReceiptStrip: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(PulsePalette.amber.opacity(0.32), lineWidth: 0.5)
+                .stroke(PulsePalette.amber.opacity(0.26), lineWidth: 0.5)
         )
     }
 
@@ -1153,7 +1289,7 @@ struct DeliveryReceiptStrip: View {
             Color.white.opacity(isDiffButtonHovered ? 0.08 : 0.0)
         }
         let strokeColor: Color = if isDiffActive {
-            PulsePalette.sky.opacity(0.35)
+            PulsePalette.sky.opacity(0.28)
         } else if isDiffPrimary {
             Color.white.opacity(isDiffButtonHovered ? 0.26 : 0.16)
         } else {
@@ -1165,8 +1301,8 @@ struct DeliveryReceiptStrip: View {
                 .font(NotchTypography.rowSecondaryStrong)
                 .lineLimit(1)
                 .foregroundStyle(foreground)
-                .padding(.horizontal, 7.5)
-                .padding(.vertical, 3.5)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .fill(fill)
@@ -1185,7 +1321,7 @@ struct DeliveryReceiptStrip: View {
             if reduceMotion {
                 isDiffButtonHovered = hovering
             } else {
-                withAnimation(.easeOut(duration: 0.14)) {
+                withAnimation(NotchMotion.hover) {
                     isDiffButtonHovered = hovering
                 }
             }
@@ -1218,7 +1354,7 @@ struct DeliveryReceiptStrip: View {
             hoverForeground: tint,
             defaultFill: tint.opacity(isGentleWarn ? 0.10 : 0.18),
             hoverFill: tint.opacity(isGentleWarn ? 0.16 : 0.24),
-            strokeColor: tint.opacity(isGentleWarn ? 0.24 : 0.36),
+            strokeColor: tint.opacity(isGentleWarn ? 0.22 : 0.28),
             helpText: receipt?.isSandboxBlocked == true
                 ? "复制放行重跑指令，直接粘给 Agent 在沙箱外补跑校验"
                 : "复制追问指令，直接粘给 Agent 补跑验证或修复报错"
@@ -1230,7 +1366,7 @@ struct DeliveryReceiptStrip: View {
     private func acknowledgeButton(action: @escaping () -> Void) -> some View {
         ReceiptGhostActionButton(
             icon: "checkmark",
-            iconSize: 8.5,
+            iconSize: 9,
             title: "已阅",
             foreground: PulsePalette.emerald.opacity(0.92),
             hoverForeground: PulsePalette.emerald,
@@ -1265,7 +1401,7 @@ private struct ReceiptGhostActionButton: View {
         let activeForeground = isHovered ? (hoverForeground ?? foreground) : foreground
 
         Button(action: action) {
-            HStack(spacing: 3.5) {
+            HStack(spacing: 4) {
                 if isLoading {
                     ProgressView()
                         .controlSize(.mini)
@@ -1281,7 +1417,7 @@ private struct ReceiptGhostActionButton: View {
             }
             .foregroundStyle(activeForeground)
             .padding(.horizontal, 7)
-            .padding(.vertical, 3.5)
+            .padding(.vertical, 4)
             .background(shape.fill(isHovered ? hoverFill : defaultFill))
             .overlay(
                 shape.stroke(strokeColor ?? Color.clear, lineWidth: 0.5)
@@ -1297,7 +1433,7 @@ private struct ReceiptGhostActionButton: View {
             if reduceMotion {
                 isHovered = hovering
             } else {
-                withAnimation(.easeOut(duration: 0.14)) {
+                withAnimation(NotchMotion.hover) {
                     isHovered = hovering
                 }
             }
@@ -1336,12 +1472,12 @@ struct HistoricalTrapStrip: View {
     var body: some View {
         HStack(alignment: .center, spacing: 6) {
             Image(systemName: "clock.arrow.circlepath")
-                .font(.system(size: 9, weight: .bold))
+                .font(.system(size: 9, weight: .semibold))
                 .foregroundStyle(PulsePalette.sky)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
-                    Text("历史踩过同坑")
+                    Text("命中历史经验")
                         .font(NotchTypography.microBadgeBold)
                         .foregroundStyle(PulsePalette.sky)
                         .fixedSize()
@@ -1349,6 +1485,7 @@ struct HistoricalTrapStrip: View {
                     if !metadataText.isEmpty {
                         Text(metadataText)
                             .font(NotchTypography.microBadgeMedium)
+                            .monospacedDigit()
                             .foregroundStyle(PulsePalette.metaText)
                             .lineLimit(1)
                             .truncationMode(.tail)
@@ -1372,7 +1509,7 @@ struct HistoricalTrapStrip: View {
             }
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 7.5)
+        .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -1390,20 +1527,20 @@ struct HistoricalTrapStrip: View {
         } label: {
             HStack(spacing: 3) {
                 Image(systemName: "doc.on.doc")
-                    .font(.system(size: 9, weight: .bold))
-                Text("复制避坑指令")
+                    .font(.system(size: 9, weight: .semibold))
+                Text("复制参考指引")
                     .font(NotchTypography.microBadge)
                     .lineLimit(1)
             }
             .foregroundStyle(PulsePalette.sky)
             .padding(.horizontal, 6)
-            .padding(.vertical, 2.5)
+            .padding(.vertical, 2)
             .background(Capsule(style: .continuous).fill(PulsePalette.sky.opacity(0.16)))
             .contentShape(Capsule(style: .continuous))
             .fixedSize()
         }
         .buttonStyle(.plain)
-        .help("复制历史已验证避坑指令，直接粘给 Agent 少走弯路")
+        .help("复制历史已验证的参考指引，直接粘给 Agent 少走弯路")
     }
 }
 
@@ -1459,7 +1596,7 @@ struct UnifiedAlertPanel: View {
     }
 
     private var buttonLabel: String {
-        entries.count > 1 ? "复制全部纠偏 (\(entries.count))" : "复制纠偏"
+        entries.count > 1 ? "复制全部纠偏（\(entries.count)）" : "复制纠偏"
     }
 
     private var resolvedActionLabelOverride: String? {
@@ -1499,7 +1636,7 @@ struct UnifiedAlertPanel: View {
             let actionPayload: String? = combinedPrompt ?? (resolvedActionLabelOverride != nil ? entries.map(\.reason).joined(separator: "；") : nil)
 
             HStack(alignment: .top, spacing: 8) {
-                VStack(alignment: .leading, spacing: 4.5) {
+                VStack(alignment: .leading, spacing: 4) {
                     ForEach(visible) { item in
                         entryRow(item)
                     }
@@ -1507,6 +1644,7 @@ struct UnifiedAlertPanel: View {
                     if overflowCount > 0 {
                         Text("另有 \(overflowCount) 条异常（点击右侧一次复制全部）")
                             .font(NotchTypography.rowSecondary)
+                            .monospacedDigit()
                             .foregroundStyle(PulsePalette.metaText)
                             .padding(.leading, 14)
                     }
@@ -1517,18 +1655,19 @@ struct UnifiedAlertPanel: View {
                     Button {
                         onCopyPrompt(prompt)
                     } label: {
-                        HStack(spacing: 3.5) {
+                        HStack(spacing: 4) {
                             Image(systemName: resolvedActionIcon)
                                 .font(.system(size: 9, weight: .semibold))
                             Text(resolvedActionLabel)
                                 .font(NotchTypography.microBadge)
+                                .monospacedDigit()
                                 .lineLimit(1)
                         }
                         .foregroundStyle(tint)
                         .padding(.horizontal, 8)
-                        .padding(.vertical, 3.5)
+                        .padding(.vertical, 4)
                         .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(tint.opacity(0.18)))
-                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(tint.opacity(0.36), lineWidth: 1))
+                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(tint.opacity(0.28), lineWidth: 1))
                         .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                         .fixedSize()
                     }
@@ -1565,12 +1704,12 @@ struct UnifiedAlertPanel: View {
         let itemTint = item.isRed ? PulsePalette.coral : PulsePalette.warn
         return HStack(alignment: .top, spacing: 5) {
             Image(systemName: iconName(for: item))
-                .font(.system(size: 10, weight: .bold))
+                .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(itemTint)
                 .frame(width: 10, alignment: .center)
                 .padding(.top, 2)
 
-            VStack(alignment: .leading, spacing: 1.5) {
+            VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
                     Text(item.badge)
                         .font(NotchTypography.sectionHeader)
@@ -1582,7 +1721,7 @@ struct UnifiedAlertPanel: View {
                             .font(NotchTypography.microBadgeMonoStrong)
                             .foregroundStyle(PulsePalette.primaryText)
                             .padding(.horizontal, 4)
-                            .padding(.vertical, 0.5)
+                            .padding(.vertical, 1)
                             .background(Capsule(style: .continuous).fill(itemTint.opacity(0.16)))
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -1628,6 +1767,7 @@ struct PolicyViolationsStrip: View {
                 if overflowCount > 0 {
                     Text("另有 \(overflowCount) 条规则违约")
                         .font(NotchTypography.rowSecondary)
+                        .monospacedDigit()
                         .foregroundStyle(PulsePalette.metaText)
                         .padding(.leading, 14)
                 }
@@ -1653,12 +1793,12 @@ struct PolicyViolationsStrip: View {
 
         return HStack(alignment: .top, spacing: 5) {
             Image(systemName: item.isRed ? "shield.slash.fill" : "exclamationmark.shield.fill")
-                .font(.system(size: 10, weight: .bold))
+                .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(itemTint)
                 .frame(width: 10, alignment: .center)
                 .padding(.top, 2)
 
-            VStack(alignment: .leading, spacing: 1.5) {
+            VStack(alignment: .leading, spacing: 2) {
                 if let location = item.locationLabel {
                     Text(location)
                         .font(NotchTypography.microBadgeMonoStrong)
@@ -1690,13 +1830,13 @@ struct PolicyViolationsStrip: View {
         } label: {
             HStack(spacing: 3) {
                 Image(systemName: "doc.on.doc")
-                    .font(.system(size: 9, weight: .bold))
+                    .font(.system(size: 9, weight: .semibold))
                 Text("复制修复指令")
                     .font(NotchTypography.microBadge)
                     .lineLimit(1)
             }
             .foregroundStyle(tint)
-            .padding(.horizontal, 5.5)
+            .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(Capsule(style: .continuous).fill(tint.opacity(0.16)))
             .contentShape(Capsule(style: .continuous))
@@ -1725,8 +1865,8 @@ struct CacheHitCapsule: View {
         Text("缓存")
             .font(NotchTypography.microBadgeBold)
             .foregroundStyle(PulsePalette.metaText)
-            .padding(.horizontal, 3.5)
-            .padding(.vertical, 0.5)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 1)
             .background(Capsule(style: .continuous).fill(Color.white.opacity(0.08)))
             .fixedSize()
     }
@@ -1917,7 +2057,7 @@ struct SessionSummaryCard: View {
             if !session.cwd.isEmpty {
                 HStack(spacing: 4) {
                     Image(systemName: "folder")
-                        .font(.system(size: 9, weight: .medium))
+                        .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(PulsePalette.metaText)
                     Text(abbreviateHome(session.cwd))
                         .font(NotchTypography.microBadgeMono)
@@ -1955,9 +2095,9 @@ struct SessionSummaryCard: View {
             if session.liveState == .waitingUser, let prompt = session.waitingPrompt, !prompt.isEmpty {
                 HStack(alignment: .top, spacing: 5) {
                     Image(systemName: "hand.raised.fill")
-                        .font(.system(size: 9, weight: .bold))
+                        .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(PulsePalette.amber)
-                        .padding(.top, 1.5)
+                        .padding(.top, 2)
                     Text(prompt)
                         .font(NotchTypography.rowSecondaryRegular)
                         .lineSpacing(2)
@@ -2009,7 +2149,7 @@ struct SessionSummaryCard: View {
         return HStack(spacing: 5) {
             StatusDot(color: tint, size: 6, glowing: state.isBusy)
             Text(label)
-                .font(.system(size: 10, weight: .semibold))
+                .font(NotchTypography.rowSecondaryStrong)
                 .foregroundStyle(PulsePalette.primaryText)
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -2021,9 +2161,9 @@ struct SessionSummaryCard: View {
             }
         }
         .padding(.horizontal, 8)
-        .padding(.vertical, 3.5)
+        .padding(.vertical, 4)
         .background(Capsule(style: .continuous).fill(tint.opacity(0.15)))
-        .overlay(Capsule(style: .continuous).stroke(tint.opacity(0.32), lineWidth: 1))
+        .overlay(Capsule(style: .continuous).stroke(tint.opacity(0.26), lineWidth: 1))
         .frame(maxWidth: 260, alignment: .trailing)
     }
 
@@ -2033,14 +2173,14 @@ struct SessionSummaryCard: View {
                 .font(NotchTypography.microBadgeMedium)
                 .foregroundStyle(PulsePalette.metaText)
             Text(value)
-                .font(.system(size: 10, weight: .semibold, design: .rounded))
+                .font(NotchTypography.rowSecondaryStrong)
                 .monospacedDigit()
                 .foregroundStyle(tint ?? PulsePalette.bodyText)
         }
         .padding(.horizontal, 6)
-        .padding(.vertical, 2.5)
+        .padding(.vertical, 2)
         .background(
-            RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .fill(PulsePalette.cardFill)
         )
         .fixedSize()
@@ -2060,6 +2200,8 @@ private struct LegacyFileListSection: View {
     let inspectedFiles: [String]
     @Binding var isExpanded: Bool
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
         Hairline()
         filesToggle
@@ -2070,16 +2212,18 @@ private struct LegacyFileListSection: View {
 
     private var filesToggle: some View {
         Button {
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) { isExpanded.toggle() }
+            withAnimation(reduceMotion ? nil : NotchMotion.contentResize) { isExpanded.toggle() }
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                    .font(.system(size: 8, weight: .bold))
+                    .font(.system(size: 8, weight: .semibold))
                 Text("改动 \(touchedFiles.count) 文件")
                     .font(NotchTypography.microBadgeMedium)
+                    .monospacedDigit()
                 if !inspectedFiles.isEmpty {
                     Text("· 阅读 \(inspectedFiles.count) 文件")
                         .font(NotchTypography.microBadgeMedium)
+                        .monospacedDigit()
                 }
                 Spacer(minLength: 0)
             }
@@ -2090,7 +2234,7 @@ private struct LegacyFileListSection: View {
     }
 
     private var fileList: some View {
-        VStack(alignment: .leading, spacing: 2.5) {
+        VStack(alignment: .leading, spacing: 2) {
             ForEach(Array(touchedFiles.prefix(10).enumerated()), id: \.offset) { item in
                 fileRow(item.element, tint: PulsePalette.warn, badge: "改")
             }
@@ -2179,11 +2323,11 @@ struct TurnCard: View {
     private var headerRow: some View {
         HStack(spacing: 5) {
             Text("第 \(turn.displayNumber) 轮")
-                .font(.system(size: 9, weight: .bold))
+                .font(NotchTypography.microBadgeBold)
                 .monospacedDigit()
                 .foregroundStyle(PulsePalette.secondaryText)
-                .padding(.horizontal, 5.5)
-                .padding(.vertical, 1.5)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
                 .background(
                     RoundedRectangle(cornerRadius: 4, style: .continuous)
                         .fill(PulsePalette.cardFillStrong)
@@ -2215,7 +2359,7 @@ struct TurnCard: View {
             .font(NotchTypography.microBadge)
             .foregroundStyle(tint)
             .padding(.horizontal, 5)
-            .padding(.vertical, 1.5)
+            .padding(.vertical, 2)
             .background(
                 RoundedRectangle(cornerRadius: 4, style: .continuous)
                     .fill(tint.opacity(0.15))
@@ -2227,14 +2371,17 @@ struct TurnCard: View {
         let tint = evidenceColor(level)
         return HStack(spacing: 3) {
             Image(systemName: evidenceIcon(level))
-                .font(.system(size: 8, weight: .bold))
+                .font(.system(size: 8, weight: .semibold))
             Text(level.badgeLabel)
                 .font(NotchTypography.microBadge)
         }
         .foregroundStyle(tint)
         .padding(.horizontal, 5)
-        .padding(.vertical, 1.5)
-        .background(Capsule(style: .continuous).fill(tint.opacity(0.13)))
+        .padding(.vertical, 2)
+        .background(
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .fill(tint.opacity(0.10))
+        )
         .fixedSize()
     }
 
@@ -2248,16 +2395,19 @@ struct TurnCard: View {
             )
         } label: {
             HStack(spacing: 3) {
-                Image(systemName: "sparkles")
-                    .font(.system(size: 8, weight: .bold))
+                Image(systemName: "doc.text.magnifyingglass")
+                    .font(.system(size: 8, weight: .semibold))
                 Text(annotation == nil ? "AI 解读" : "重译")
                     .font(NotchTypography.microBadge)
             }
             .foregroundStyle(PulsePalette.sky)
-            .padding(.horizontal, 5)
-            .padding(.vertical, 1.5)
-            .background(Capsule(style: .continuous).fill(PulsePalette.sky.opacity(0.14)))
-            .contentShape(Capsule(style: .continuous))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(PulsePalette.sky.opacity(0.14))
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
         .buttonStyle(.plain)
         .help("为这一轮任务补写「阶段标题 / 实质改动 / 关键取舍」")
@@ -2286,7 +2436,7 @@ struct TurnCard: View {
                 microStepChip(item.element)
                 if item.offset < visible.count - 1 {
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 7, weight: .bold))
+                        .font(.system(size: 7, weight: .semibold))
                         .foregroundStyle(PulsePalette.tertiaryText)
                 }
             }
@@ -2295,9 +2445,7 @@ struct TurnCard: View {
                     .font(NotchTypography.microBadgeRounded)
                     .monospacedDigit()
                     .foregroundStyle(PulsePalette.metaText)
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 1)
-                    .background(Capsule(style: .continuous).fill(PulsePalette.cardFill))
+                    .padding(.horizontal, 2)
             }
             Spacer(minLength: 0)
         }
@@ -2308,10 +2456,13 @@ struct TurnCard: View {
         return Text(microStepLabel(step))
             .font(NotchTypography.microBadge)
             .monospacedDigit()
-            .foregroundStyle(tint)
-            .padding(.horizontal, 4.5)
+            .foregroundStyle(tint.opacity(0.90))
+            .padding(.horizontal, 4)
             .padding(.vertical, 1)
-            .background(Capsule(style: .continuous).fill(tint.opacity(0.14)))
+            .background(
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(tint.opacity(0.08))
+            )
             .fixedSize()
     }
 
@@ -2338,6 +2489,7 @@ struct TurnCard: View {
                     if let title = annotation.stageTitle, !title.isEmpty {
                         Text(title)
                             .font(NotchTypography.compactTitleBold)
+                            .lineSpacing(2)
                             .foregroundStyle(PulsePalette.primaryText)
                             .lineLimit(2)
                     }
@@ -2368,7 +2520,7 @@ struct TurnCard: View {
         } else {
             HStack(alignment: .top, spacing: 5) {
                 Image(systemName: "text.append")
-                    .font(.system(size: 9, weight: .bold))
+                    .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(PulsePalette.tertiaryText)
                     .padding(.top, 2)
                 Text(turn.toolsSummary)
@@ -2464,7 +2616,7 @@ struct EpisodeCard: View {
             .font(NotchTypography.microBadge)
             .foregroundStyle(tint)
             .padding(.horizontal, 5)
-            .padding(.vertical, 1.5)
+            .padding(.vertical, 2)
             .background(
                 RoundedRectangle(cornerRadius: 4, style: .continuous)
                     .fill(tint.opacity(0.15))
@@ -2476,14 +2628,17 @@ struct EpisodeCard: View {
         let tint = evidenceColor(episode.evidenceLevel)
         return HStack(spacing: 3) {
             Image(systemName: evidenceIcon(episode.evidenceLevel))
-                .font(.system(size: 8, weight: .bold))
+                .font(.system(size: 8, weight: .semibold))
             Text(episode.evidenceLevel.badgeLabel)
                 .font(NotchTypography.microBadge)
         }
         .foregroundStyle(tint)
         .padding(.horizontal, 5)
-        .padding(.vertical, 1.5)
-        .background(Capsule(style: .continuous).fill(tint.opacity(0.13)))
+        .padding(.vertical, 2)
+        .background(
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .fill(tint.opacity(0.10))
+        )
         .fixedSize()
     }
 
@@ -2492,16 +2647,19 @@ struct EpisodeCard: View {
             store.requestDiagnose(sessionId: session.sessionId, episodeId: episode.id)
         } label: {
             HStack(spacing: 3) {
-                Image(systemName: "sparkles")
-                    .font(.system(size: 8, weight: .bold))
+                Image(systemName: "doc.text.magnifyingglass")
+                    .font(.system(size: 8, weight: .semibold))
                 Text(annotation == nil ? "AI 解读" : "重译")
                     .font(NotchTypography.microBadge)
             }
             .foregroundStyle(PulsePalette.sky)
-            .padding(.horizontal, 5)
-            .padding(.vertical, 1.5)
-            .background(Capsule(style: .continuous).fill(PulsePalette.sky.opacity(0.14)))
-            .contentShape(Capsule(style: .continuous))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(PulsePalette.sky.opacity(0.14))
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
         .buttonStyle(.plain)
         .help("为这个阶段补写「阶段标题 / 实质改动 / 关键取舍」")
@@ -2515,6 +2673,7 @@ struct EpisodeCard: View {
                     if let title = annotation.stageTitle, !title.isEmpty {
                         Text(title)
                             .font(NotchTypography.compactTitleBold)
+                            .lineSpacing(2)
                             .foregroundStyle(PulsePalette.primaryText)
                             .lineLimit(2)
                     }
@@ -2543,7 +2702,7 @@ struct EpisodeCard: View {
         } else {
             HStack(alignment: .top, spacing: 5) {
                 Image(systemName: "text.append")
-                    .font(.system(size: 9, weight: .bold))
+                    .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(PulsePalette.tertiaryText)
                     .padding(.top, 2)
                 Text(toolsSummary)

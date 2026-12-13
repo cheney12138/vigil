@@ -19,17 +19,16 @@ struct DrawerHeaderView: View {
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            // 左中区（项目 / 作用域上下文导航）：无框空气感排布，选中光带贴底呼应 Hairline
+        HStack(alignment: .center, spacing: 0) {
+            // 左中区（项目 / 作用域上下文导航）：纯平哑光原生滑块（零高光、零渐变、零光晕）
             topSwitcher
-                .padding(.trailing, 10)
+                .padding(.trailing, 8)
 
             zoneDivider
-                .padding(.trailing, 10)
-                .padding(.bottom, 3)
+                .padding(.trailing, 8)
 
-            // 右区（高置信沉淀角标 + 收起控制）
-            HStack(spacing: 6) {
+            // 右区（高置信沉淀角标 + 收起控制，全栏严格垂直居中）
+            HStack(spacing: 4) {
                 if store.unreadDistillCandidateCount > 0 {
                     DistillCandidateBadgeButton(count: store.unreadDistillCandidateCount) {
                         openExperienceDistillSettings()
@@ -38,10 +37,9 @@ struct DrawerHeaderView: View {
                 HeaderCollapseIconButton(systemName: "chevron.up", help: "收起", action: onCollapse)
             }
             .fixedSize()
-            .padding(.bottom, 3)
         }
+        .frame(height: 28, alignment: .center)
         .padding(.horizontal, 18)
-        .padding(.bottom, 0)
     }
 
     private func openExperienceDistillSettings() {
@@ -67,10 +65,10 @@ struct DrawerHeaderView: View {
     // MARK: - 项目工作区 Tab（同名项目永不重复）
 
     private var workspaceSwitcher: some View {
-        HStack(spacing: 8) {
+        HStack(alignment: .center, spacing: 8) {
             HeaderTabScrollContainer(selectedScrollId: store.selectedWorkspaceId) {
                 HeaderStageSpotlightTrack(selectedId: store.selectedWorkspaceId) {
-                    HStack(spacing: 14) {
+                    HStack(spacing: 4) {
                         ForEach(uniqueWorkspaces) { workspace in
                             workspaceTab(workspace)
                                 .headerStageTabAnchor(id: workspace.id)
@@ -86,7 +84,6 @@ struct DrawerHeaderView: View {
                         store.clearCompletedWorkspaces()
                     }
                 )
-                .padding(.bottom, 3)
             }
         }
     }
@@ -109,7 +106,7 @@ struct DrawerHeaderView: View {
         } else if isWorkspaceRunning {
             PulsePalette.emerald
         } else {
-            Color.white.opacity(0.24)
+            Color.white.opacity(0.28)
         }
         let accentTint: Color? = if isRed {
             PulsePalette.coral
@@ -151,7 +148,7 @@ struct DrawerHeaderView: View {
         if visibleSessions.count > 1 {
             HeaderTabScrollContainer(selectedScrollId: store.selectedSessionId) {
                 HeaderStageSpotlightTrack(selectedId: store.selectedSessionId) {
-                    HStack(spacing: 14) {
+                    HStack(spacing: 4) {
                         ForEach(visibleSessions) { session in
                             sessionPill(session)
                                 .headerStageTabAnchor(id: session.sessionId)
@@ -284,7 +281,7 @@ private struct HeaderTabScrollContainer<Content: View>: View {
     @State private var showTrailingFade = false
 
     private let coordinateSpaceName = "vigilHeaderTabScroll"
-    private let fadeWidth: CGFloat = 36
+    private let fadeWidth: CGFloat = 28
     private let barHeight: CGFloat = 28
 
     var body: some View {
@@ -297,7 +294,7 @@ private struct HeaderTabScrollContainer<Content: View>: View {
                         if reduceMotion {
                             scrollProxy.scrollTo(nextId, anchor: .center)
                         } else {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
+                            withAnimation(NotchMotion.contentResize) {
                                 scrollProxy.scrollTo(nextId, anchor: .center)
                             }
                         }
@@ -315,7 +312,7 @@ private struct HeaderTabScrollContainer<Content: View>: View {
                         )
                         .frame(width: fadeWidth)
                         .opacity(showLeadingFade ? 1 : 0)
-                        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: showLeadingFade)
+                        .animation(reduceMotion ? nil : NotchMotion.hover, value: showLeadingFade)
                         .allowsHitTesting(false)
                     }
                     .overlay(alignment: .trailing) {
@@ -331,7 +328,7 @@ private struct HeaderTabScrollContainer<Content: View>: View {
                         )
                         .frame(width: fadeWidth)
                         .opacity(showTrailingFade ? 1 : 0)
-                        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: showTrailingFade)
+                        .animation(reduceMotion ? nil : NotchMotion.hover, value: showTrailingFade)
                         .allowsHitTesting(false)
                     }
             }
@@ -399,7 +396,7 @@ private struct HeaderTabScrollOverflow: Equatable {
     let trailing: Bool
 }
 
-// MARK: - 话剧舞台月白追光轨道（标准 sRGB 解析高斯光锥 + 贴面浅反光 + 1.25pt 镜面脚光，零硬边 / 零变色负担 / 零 blur）
+// MARK: - 纯平哑光滑动选中轨（Linear / Raycast 原生暗色质感：零渐变 / 零高光 / 零亮边 / 零 blur）
 
 private struct HeaderStageTabFramesKey: PreferenceKey {
     static let defaultValue: [String: CGRect] = [:]
@@ -425,10 +422,9 @@ private extension View {
     }
 }
 
-/// 剧场月白追光光学画布（`Animatable` 驱动 120Hz 逐帧斜扫，静止时 0 CPU）：
-/// - 恒定清透月白光（永不变色，避免抢夺状态圆点语义或发暗发褐）；
-/// - 必须使用标准 sRGB（`.nonLinear`），避免 `.linear` gamma 2.2 提亮把柔雾变成实心帽壳；
-/// - 逐 Retina 1px 无重叠 9 站高斯扫描线绘制修长光锥，底部仅贴合极浅台面微反光（无外扩帽檐）+ 1.25pt 镜面脚光。
+/// 顶栏同材暗曜石微边滑块画布（`Animatable` 驱动 120Hz 干脆平移，静止时 0 CPU）：
+/// - 与下方 `WaveCard`（`0.042` 底 + `0.085` 描边）同源深曜石材质：`white 0.065` 深底 + 均匀 `1pt white 0.11` 细描边；
+/// - 零高光、零渐变、零光晕，`height: 24pt / cornerRadius: 7pt`，消除“亮灰砖”出戏感。
 internal struct StageSpotlightCanvas: View, Animatable {
     var lampX: CGFloat
     var floorX: CGFloat
@@ -453,169 +449,33 @@ internal struct StageSpotlightCanvas: View, Animatable {
         }
     }
 
-    /// 精确 9 站高斯钟形曲线 exp(-5.0 * (2x - 1)^2)，确保光锥左右两侧在 sRGB 下丝滑归零、绝无硬边。
-    private static let gaussianStops: [(location: CGFloat, weight: Double)] = [
-        (0.00, 0.000),
-        (0.11, 0.022),
-        (0.22, 0.125),
-        (0.35, 0.475),
-        (0.50, 1.000),
-        (0.65, 0.475),
-        (0.78, 0.125),
-        (0.89, 0.022),
-        (1.00, 0.000),
-    ]
-
-    /// 恒定清透月白外雾色温（极克制微冷银白，避免纯黑底上发灰发闷）。
-    private static let moonlightTint = Color(red: 0.89, green: 0.94, blue: 1.00)
+    private static let obsidianActiveFill = Color.white.opacity(0.065)
+    private static let obsidianActiveBorder = Color.white.opacity(0.11)
 
     var body: some View {
         Canvas(opaque: false, colorMode: .nonLinear, rendersAsynchronously: false) { context, size in
+            let width = max(1, size.width)
             let height = max(24, size.height)
-            let actorW = max(36, floorWidth)
+            let pillHeight: CGFloat = 24
+            let pillRadius: CGFloat = 7
+            let pillWidth = min(width, max(32, floorWidth))
 
-            // 扫动戏剧能量：灯头滞后倾角 + 切换瞬间脉冲，静止时收敛为 0
-            let tiltDelta = abs(floorX - lampX)
-            let tiltEnergy = min(1.0, Double(tiltDelta) / 56.0)
-            let motionBoost = min(1.0, tiltEnergy * 0.85 + max(0.0, sweepPulse) * 0.70)
+            let rawX = floorX - pillWidth * 0.5
+            let pillMinX = max(0.0, min(width - pillWidth, rawX))
+            let pillMinY = (height - pillHeight) * 0.5
+            let pillRect = CGRect(x: pillMinX, y: pillMinY, width: pillWidth, height: pillHeight)
+            let pillPath = Path(roundedRect: pillRect, cornerRadius: pillRadius, style: .continuous)
 
-            context.blendMode = .plusLighter
+            context.fill(pillPath, with: .color(Self.obsidianActiveFill))
 
-            // 1) 真实大气斜射柔光（无顶珠、无顶部水平切痕：顶边 0..85% 高度按平滑 S 曲线从纯黑渐亮，斜向左上 ~28° 柔和汇入底部居中脚光）
-            let restTiltX: CGFloat = -16.0
-            let topAnchorX = lampX + restTiltX
-
-            let ambTopHalf = max(16.0, actorW * 0.24)
-            let ambBottomHalf = max(30.0, actorW * 0.58)
-            let coreTopHalf = max(7.0, min(14.0, actorW * 0.11))
-            let coreBottomHalf = max(16.0, min(36.0, actorW * 0.28))
-
-            let ambientPeak = 0.135 + 0.075 * motionBoost
-            let corePeak = 0.115 + 0.085 * motionBoost
-
-            let step: CGFloat = 0.5
-            var y: CGFloat = 0.0
-            while y < height {
-                let sliceH = min(step, height - y)
-                let sampleY = y + sliceH * 0.5
-                let u = max(0.0, min(1.0, Double(sampleY / max(1, height))))
-                let cx = topAnchorX + (floorX - topAnchorX) * CGFloat(u)
-
-                // 自上而下平滑渐亮（y=0..4pt 近乎 0，彻底消除顶边硬切感，与上方纯黑刘海无痕融合）
-                let verticalEnvelope = pow(Self.smoothstep(edge0: 0.0, edge1: 0.78, x: u), 1.15)
-
-                // 1A) 外层月白柔雾：从左上暗部自然晕开至底部台面
-                let ambHalf = ambTopHalf + (ambBottomHalf - ambTopHalf) * CGFloat(u)
-                let ambAlpha = ambientPeak * verticalEnvelope
-                if ambAlpha > 0.001 {
-                    let ambRect = CGRect(x: cx - ambHalf, y: y, width: ambHalf * 2, height: sliceH)
-                    context.fill(
-                        Path(ambRect),
-                        with: .linearGradient(
-                            Self.gaussianGradient(color: Self.moonlightTint, peakAlpha: ambAlpha),
-                            startPoint: CGPoint(x: ambRect.minX, y: sampleY),
-                            endPoint: CGPoint(x: ambRect.maxX, y: sampleY)
-                        )
-                    )
-                }
-
-                // 1B) 中心斜向主光轴：静态极克制，切换 Tab 扫动时随 motionBoost 增强舞台追光张力
-                let cHalf = coreTopHalf + (coreBottomHalf - coreTopHalf) * CGFloat(u)
-                let cAlpha = corePeak * verticalEnvelope
-                if cAlpha > 0.001 {
-                    let cRect = CGRect(x: cx - cHalf, y: y, width: cHalf * 2, height: sliceH)
-                    context.fill(
-                        Path(cRect),
-                        with: .linearGradient(
-                            Self.gaussianGradient(color: Color.white, peakAlpha: cAlpha),
-                            startPoint: CGPoint(x: cRect.minX, y: sampleY),
-                            endPoint: CGPoint(x: cRect.maxX, y: sampleY)
-                        )
-                    )
-                }
-
-                y += step
-            }
-
-            // 2) 舞台台面极浅贴地反光（光线撞击黑曜石地面的二次漫反射，严格居中于 floorX，紧凑贴底不压字）
-            let floorGlowRx = max(20, actorW * 0.52)
-            let floorGlowRy: CGFloat = 3.2
-            Self.drawSoftEllipticalPool(
-                in: &context,
-                center: CGPoint(x: floorX, y: height - 0.8),
-                rx: floorGlowRx,
-                ry: floorGlowRy,
-                stops: [
-                    .init(color: Color.white.opacity(0.17 + 0.07 * motionBoost), location: 0.0),
-                    .init(color: Self.moonlightTint.opacity(0.055 + 0.025 * motionBoost), location: 0.48),
-                    .init(color: Self.moonlightTint.opacity(0.0), location: 1.0),
-                ]
+            let strokeRect = pillRect.insetBy(dx: 0.5, dy: 0.5)
+            let strokePath = Path(
+                roundedRect: strokeRect,
+                cornerRadius: max(1, pillRadius - 0.5),
+                style: .continuous
             )
-
-            // 4) 黑曜石地平线 1.25pt 月白镜面脚光（精准贴底衔接 Hairline）
-            let rimWidth = max(24, actorW * 0.84)
-            let rimRect = CGRect(
-                x: floorX - rimWidth * 0.5,
-                y: height - 1.25,
-                width: rimWidth,
-                height: 1.25
-            )
-            let rimGradient = Gradient(stops: [
-                .init(color: Self.moonlightTint.opacity(0.0), location: 0.00),
-                .init(color: Self.moonlightTint.opacity(0.16), location: 0.16),
-                .init(color: Self.moonlightTint.opacity(0.58), location: 0.36),
-                .init(color: Color.white.opacity(0.88 + 0.08 * motionBoost), location: 0.50),
-                .init(color: Self.moonlightTint.opacity(0.58), location: 0.64),
-                .init(color: Self.moonlightTint.opacity(0.16), location: 0.84),
-                .init(color: Self.moonlightTint.opacity(0.0), location: 1.00),
-            ])
-            context.fill(
-                Path(roundedRect: rimRect, cornerRadius: 0.625),
-                with: .linearGradient(
-                    rimGradient,
-                    startPoint: CGPoint(x: rimRect.minX, y: rimRect.midY),
-                    endPoint: CGPoint(x: rimRect.maxX, y: rimRect.midY)
-                )
-            )
+            context.stroke(strokePath, with: .color(Self.obsidianActiveBorder), lineWidth: 1.0)
         }
-    }
-
-    private static func gaussianGradient(color: Color, peakAlpha: Double) -> Gradient {
-        Gradient(
-            stops: gaussianStops.map { stop in
-                .init(color: color.opacity(peakAlpha * stop.weight), location: stop.location)
-            }
-        )
-    }
-
-    private static func drawSoftEllipticalPool(
-        in context: inout GraphicsContext,
-        center: CGPoint,
-        rx: CGFloat,
-        ry: CGFloat,
-        stops: [Gradient.Stop]
-    ) {
-        guard rx > 0.5, ry > 0.5 else { return }
-        context.drawLayer { layer in
-            layer.translateBy(x: center.x, y: center.y)
-            layer.scaleBy(x: 1.0, y: ry / rx)
-            let circleRect = CGRect(x: -rx, y: -rx, width: rx * 2, height: rx * 2)
-            layer.fill(
-                Path(ellipseIn: circleRect),
-                with: .radialGradient(
-                    Gradient(stops: stops),
-                    center: .zero,
-                    startRadius: 0,
-                    endRadius: rx
-                )
-            )
-        }
-    }
-
-    private static func smoothstep(edge0: Double, edge1: Double, x: Double) -> Double {
-        guard edge1 > edge0 else { return x >= edge1 ? 1.0 : 0.0 }
-        let t = min(max((x - edge0) / (edge1 - edge0), 0.0), 1.0)
-        return t * t * (3.0 - 2.0 * t)
     }
 }
 
@@ -628,14 +488,12 @@ private struct HeaderStageSpotlightTrack<Content: View>: View {
     @State private var lampX: CGFloat = 0
     @State private var floorX: CGFloat = 0
     @State private var floorWidth: CGFloat = 0
-    @State private var sweepPulse: Double = 0.0
     @State private var hasPositioned = false
-    @State private var burstResetTask: Task<Void, Never>?
 
     var body: some View {
         content()
-            .padding(.leading, 12)
-            .padding(.trailing, 32)
+            .padding(.leading, 0)
+            .padding(.trailing, 24)
             .frame(maxWidth: .infinity, alignment: .leading)
             .coordinateSpace(name: HeaderStageTrackSpace.name)
             .background {
@@ -644,67 +502,45 @@ private struct HeaderStageSpotlightTrack<Content: View>: View {
                         lampX: lampX,
                         floorX: floorX,
                         floorWidth: floorWidth,
-                        sweepPulse: sweepPulse
+                        sweepPulse: 0.0
                     )
                     .allowsHitTesting(false)
                 }
             }
             .onPreferenceChange(HeaderStageTabFramesKey.self) { nextFrames in
                 tabFrames = nextFrames
-                syncSpotlight(animated: hasPositioned)
+                syncIndicator(animated: hasPositioned)
             }
             .onChange(of: selectedId) { _, _ in
-                syncSpotlight(animated: true)
-            }
-            .onDisappear {
-                burstResetTask?.cancel()
-                burstResetTask = nil
+                syncIndicator(animated: true)
             }
     }
 
-    private func syncSpotlight(animated: Bool) {
+    private func syncIndicator(animated: Bool) {
         guard let selectedId, let rect = tabFrames[selectedId], rect.width > 1 else {
             return
         }
         let targetX = rect.midX
         let targetW = rect.width
-        let distance = abs(targetX - floorX)
 
         if !hasPositioned || !animated || reduceMotion {
             lampX = targetX
             floorX = targetX
             floorWidth = targetW
-            sweepPulse = 0.0
             hasPositioned = true
             return
         }
 
-        // 近临界阻尼双弹簧：落点干脆先到位，高空灯头略滞后优雅斜扫回正
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+        // 单弹簧近临界阻尼滑移：干脆到位、零过冲、零闪烁
+        withAnimation(NotchMotion.stateChange) {
+            lampX = targetX
             floorX = targetX
             floorWidth = targetW
-        }
-        withAnimation(.spring(response: 0.50, dampingFraction: 0.82)) {
-            lampX = targetX
-        }
-
-        if distance > 8 {
-            burstResetTask?.cancel()
-            withAnimation(.easeOut(duration: 0.11)) {
-                sweepPulse = 1.0
-            }
-            burstResetTask = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 140_000_000)
-                guard !Task.isCancelled else { return }
-                withAnimation(.easeOut(duration: 0.34)) {
-                    sweepPulse = 0.0
-                }
-            }
         }
     }
 }
 
-// MARK: - 轻盈无框 Tab 标签（纯字阶，聚光灯轨道接管选中光效）
+// MARK: - 纯平哑光 Tab 标签（零字宽抖动 + 光学等径状态点 + 静谧悬停）
 
 private struct HeaderTabChip: View {
     let title: String
@@ -721,26 +557,26 @@ private struct HeaderTabChip: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
 
-    private var indicatorTint: Color {
-        accentTint ?? Color.white
-    }
-
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 5) {
-                StatusDot(
-                    color: dotColor,
-                    size: max(4.5, dotSize - 0.5),
-                    glowing: dotGlowing
-                )
-                .opacity(isSelected || dotGlowing || isHovered ? 1.0 : 0.72)
+            HStack(spacing: 6) {
+                tabStatusDot
 
-                Text(title)
-                    .font(isSelected ? NotchTypography.tabSelected : NotchTypography.tabIdle)
-                    .tracking(isSelected ? -0.1 : 0)
-                    .foregroundStyle(textColor)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                // 隐藏 semibold 撑宽，保证选中/未选中切换字重时整排 0px 抖动
+                ZStack(alignment: .leading) {
+                    Text(title)
+                        .font(NotchTypography.tabSelected)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .hidden()
+                        .accessibilityHidden(true)
+
+                    Text(title)
+                        .font(isSelected ? NotchTypography.tabSelected : NotchTypography.tabIdle)
+                        .foregroundStyle(textColor)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
 
                 if let badgeText {
                     Text(badgeText)
@@ -750,32 +586,16 @@ private struct HeaderTabChip: View {
                         .fixedSize()
                 }
             }
-            .padding(.horizontal, 4)
-            .padding(.top, 5)
-            .padding(.bottom, 7)
-            .frame(height: 28, alignment: .bottom)
-            .overlay(alignment: .bottom) {
-                // 未选中项悬停时的轻柔脚灯微提示（选中态由全局舞台追光灯接管）
+            .padding(.horizontal, 9)
+            .frame(height: 24, alignment: .center)
+            .background {
                 if !isSelected {
-                    Capsule(style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                stops: [
-                                    .init(color: indicatorTint.opacity(0.0), location: 0.0),
-                                    .init(color: indicatorTint.opacity(0.28), location: 0.26),
-                                    .init(color: indicatorTint.opacity(0.28), location: 0.74),
-                                    .init(color: indicatorTint.opacity(0.0), location: 1.0),
-                                ],
-                                startPoint: .leading,
-                                endPoint: .trailing
-                            )
-                        )
-                        .frame(height: 1.25)
-                        .padding(.horizontal, 4)
-                        .opacity(isHovered ? 0.62 : 0.0)
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color.white.opacity(isHovered ? 0.04 : 0.0))
                 }
             }
-            .contentShape(Rectangle())
+            .frame(height: 28, alignment: .center)
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
         .buttonStyle(.plain)
         .focusable(false)
@@ -783,16 +603,33 @@ private struct HeaderTabChip: View {
         .onHover { hovering in
             isHovered = hovering
         }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isHovered)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: isSelected)
+        .animation(reduceMotion ? nil : NotchMotion.hover, value: isHovered)
+        .animation(reduceMotion ? nil : NotchMotion.stateChange, value: isSelected)
         .help(helpText)
+    }
+
+    /// 光学等径状态点（固定 6×6 占位盒，核心 5pt；运行态仅极克制微环，绝不糊成发光球）。
+    private var tabStatusDot: some View {
+        let core = max(4.5, dotSize)
+        return ZStack {
+            if dotGlowing {
+                Circle()
+                    .fill(dotColor.opacity(0.20))
+                    .frame(width: core + 2.0, height: core + 2.0)
+            }
+            Circle()
+                .fill(dotColor)
+                .frame(width: core, height: core)
+        }
+        .frame(width: 7, height: 7)
+        .opacity(isSelected || dotGlowing || isHovered ? 1.0 : 0.85)
     }
 
     private var textColor: Color {
         if isSelected {
             return PulsePalette.primaryText
         }
-        return isHovered ? Color.white.opacity(0.78) : Color.white.opacity(0.38)
+        return isHovered ? Color.white.opacity(0.80) : Color.white.opacity(0.48)
     }
 }
 
@@ -808,17 +645,13 @@ private struct HeaderCollapseIconButton: View {
         Button(action: action) {
             Image(systemName: systemName)
                 .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(isHovered ? PulsePalette.primaryText : PulsePalette.secondaryText)
-                .frame(width: 22, height: 22)
+                .foregroundStyle(isHovered ? PulsePalette.primaryText : Color.white.opacity(0.52))
+                .frame(width: 24, height: 24)
                 .background(
-                    RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                        .fill(Color.white.opacity(isHovered ? 0.11 : 0.0))
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.white.opacity(isHovered ? 0.08 : 0.0))
                 )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                        .strokeBorder(Color.white.opacity(isHovered ? 0.14 : 0.0), lineWidth: 0.5)
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
         .buttonStyle(.plain)
         .focusable(false)
@@ -826,7 +659,7 @@ private struct HeaderCollapseIconButton: View {
         .onHover { hovering in
             isHovered = hovering
         }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isHovered)
+        .animation(reduceMotion ? nil : NotchMotion.hover, value: isHovered)
         .help(help)
     }
 }
@@ -844,8 +677,8 @@ private struct DistillCandidateBadgeButton: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 3.5) {
-                Image(systemName: "sparkles")
+            HStack(spacing: 4) {
+                Image(systemName: "square.stack.3d.up")
                     .font(.system(size: 9, weight: .semibold))
                 Text(badgeText)
                     .font(NotchTypography.microBadge)
@@ -853,17 +686,17 @@ private struct DistillCandidateBadgeButton: View {
                     .lineLimit(1)
             }
             .foregroundStyle(isHovered ? PulsePalette.sky : PulsePalette.sky.opacity(0.88))
-            .padding(.horizontal, 7)
-            .frame(height: 22)
+            .padding(.horizontal, 8)
+            .frame(height: 24)
             .background(
-                Capsule(style: .continuous)
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .fill(PulsePalette.sky.opacity(isHovered ? 0.16 : 0.10))
             )
             .overlay(
-                Capsule(style: .continuous)
-                    .strokeBorder(PulsePalette.sky.opacity(isHovered ? 0.30 : 0.18), lineWidth: 0.5)
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(PulsePalette.sky.opacity(isHovered ? 0.24 : 0.14), lineWidth: 0.5)
             )
-            .contentShape(Capsule(style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             .fixedSize()
         }
         .buttonStyle(.plain)
@@ -872,7 +705,7 @@ private struct DistillCandidateBadgeButton: View {
         .onHover { hovering in
             isHovered = hovering
         }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isHovered)
+        .animation(reduceMotion ? nil : NotchMotion.hover, value: isHovered)
         .help("有 \(count) 条高置信沉淀规则待审阅，点击前往查看")
         .accessibilityLabel("有 \(count) 条高置信沉淀规则待审阅，点击前往查看")
     }
@@ -890,30 +723,26 @@ private struct ClearCompletedWorkspacesButton: View {
             if reduceMotion {
                 action()
             } else {
-                withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                withAnimation(NotchMotion.stateChange) {
                     action()
                 }
             }
         } label: {
-            HStack(spacing: 3) {
+            HStack(spacing: 4) {
                 Image(systemName: "eraser")
-                    .font(.system(size: 9, weight: .medium))
+                    .font(.system(size: 10, weight: .medium))
                 Text("清已结束")
-                    .font(NotchTypography.microBadgeMedium)
+                    .font(NotchTypography.rowSecondary)
                     .lineLimit(1)
             }
-            .foregroundStyle(isHovered ? PulsePalette.primaryText : PulsePalette.secondaryText)
-            .padding(.horizontal, 7)
-            .frame(height: 22)
+            .foregroundStyle(isHovered ? PulsePalette.primaryText : Color.white.opacity(0.48))
+            .padding(.horizontal, 8)
+            .frame(height: 24)
             .background(
-                RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                    .fill(Color.white.opacity(isHovered ? 0.11 : 0.05))
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.white.opacity(isHovered ? 0.08 : 0.0))
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                    .strokeBorder(Color.white.opacity(isHovered ? 0.16 : 0.10), lineWidth: 0.5)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
         .buttonStyle(.plain)
         .focusable(false)
@@ -922,7 +751,7 @@ private struct ClearCompletedWorkspacesButton: View {
         .onHover { hovering in
             isHovered = hovering
         }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isHovered)
+        .animation(reduceMotion ? nil : NotchMotion.hover, value: isHovered)
         .help("清空已结束的任务记录（不影响本地代码文件）")
         .accessibilityLabel("清空已结束的任务记录（\(count) 个）")
     }

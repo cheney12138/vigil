@@ -159,7 +159,7 @@ enum SettingsTourStep: Int, CaseIterable, Identifiable, Equatable, Sendable {
         case .safetyGate: return "checkmark.shield"
         case .nativeForwardAndHealth: return "stethoscope"
         case .islandPlacement: return "macwindow.on.rectangle"
-        case .experienceWorkshop: return "sparkles.rectangle.stack"
+        case .experienceWorkshop: return "square.stack.3d.up"
         case .costAudit: return "shield.checkered"
         case .automationDaemon: return "bolt.shield"
         case .permissionsAndReplay: return "lock.shield"
@@ -168,15 +168,15 @@ enum SettingsTourStep: Int, CaseIterable, Identifiable, Equatable, Sendable {
 
     var title: String {
         switch self {
-        case .welcomeMap: return "欢迎使用 Vigil · 功能地图"
+        case .welcomeMap: return "Vigil 功能地图"
         case .agentSources: return "第一步：接入常用 AI 工具"
         case .modelSetup: return "按需配模型，不点绝不花钱"
         case .safetyGate: return "高危命令先问你，不怕手滑"
-        case .nativeForwardAndHealth: return "前台自动退让与配置体检"
+        case .nativeForwardAndHealth: return "窗口切换策略与 Hook 检查"
         case .islandPlacement: return "决定灵动岛停在哪块屏幕"
-        case .experienceWorkshop: return "把踩过的坑沉淀成规范"
-        case .costAudit: return "省时防浪费护栏"
-        case .automationDaemon: return "防撞车、断网重试与离桌通知"
+        case .experienceWorkshop: return "把踩过的坑整理成规则与经验"
+        case .costAudit: return "省时防浪费"
+        case .automationDaemon: return "防撞车、断网重试与远程通知"
         case .permissionsAndReplay: return "检查辅助功能，随时可回看"
         }
     }
@@ -184,25 +184,25 @@ enum SettingsTourStep: Int, CaseIterable, Identifiable, Equatable, Sendable {
     var body: String {
         switch self {
         case .welcomeMap:
-            return "左侧按日常使用频率排好了全部设置：上面管灵动岛露面和安全拦截，中间看规范沉淀与运行守护，下面接 AI 工具、配模型和开省时护栏。"
+            return "左侧按日常使用频率排好了全部设置：上面管灵动岛显示和安全拦截，中间看规则与经验和自动化与通知，下面接 AI 工具、配模型和省时防浪费。"
         case .agentSources:
-            return "每张卡片对应一个 AI 编程工具。打开右上角「监听」就能在灵动岛看进度；挂载 Hook 后，确认弹窗也能转到灵动岛处理。"
+            return "每张卡片对应一个 AI 编程工具。打开右上角「监听」就能在灵动岛看进度；安装 Hook 后，确认弹窗也能转到灵动岛处理。"
         case .modelSetup:
-            return "Vigil 会自动发现本机已登录的模型渠道，也支持手动接入外部或本地模型，为「AI 解读」和「经验复核」分别指定模型。"
+            return "Vigil 会自动读取本机已登录的模型，也支持手动接入外部或本地模型，为「AI 解读」和「经验复核」分别指定模型。"
         case .safetyGate:
             return "推荐开启「无窗防乱推」和「高危命令二次确认」，在强推代码或删文件前先由灵动岛弹窗问你。"
         case .nativeForwardAndHealth:
-            return "你正盯着工具窗口时，确认弹窗会直接让给原窗口显示；切去别处办公时才由灵动岛接管提醒。"
+            return "你正盯着工具窗口时，确认弹窗会直接用原窗口显示；切去别处办公时才由灵动岛接管提醒。"
         case .islandPlacement:
             return "多屏办公时可以在这里挑停靠屏幕、开全屏自动隐藏，并设置鼠标扫过展开还是点击展开。"
         case .experienceWorkshop:
-            return "「效率策略」会结合历史记录推荐少返工的规则；「经验沉淀」能把平时纠正 AI 的话转成可复用的规范或拦截规则。"
+            return "「工作流建议」会结合历史记录推荐少返工的规则；「经验提取」能把平时纠正 AI 的话转成可复用的规范或拦截规则。"
         case .costAudit:
-            return "遇到 AI 反复通读大文件、跑易卡死搜索或续聊闲置长对话时，直接自动拦停并展示真实省下的次数与时间。"
+            return "遇到 AI 反复通读大文件、跑易卡死搜索或续聊闲置长对话时，直接自动拦截并展示真实省下的次数与时间。"
         case .automationDaemon:
-            return "同时开多个 AI 改同一项目时可开启「文件撞车提醒」；下方还能配断网自动重试、开机自启与离桌远程通知。"
+            return "同时开多个 AI 改同一项目时可开启「多任务改同文件提醒」；下方还能配断网自动重试、开机自启与离开电脑时远程通知。"
         case .permissionsAndReplay:
-            return "开启「辅助功能」权限后，Vigil 才能识别前台窗口，并支持从灵动岛一键跳回原终端或编辑器。"
+            return "开启「辅助功能」权限后，Vigil 才能识别前台窗口，并支持从灵动岛跳回原终端或编辑器。"
         }
     }
 
@@ -211,23 +211,23 @@ enum SettingsTourStep: Int, CaseIterable, Identifiable, Equatable, Sendable {
         case .welcomeMap:
             return "核心监听和拦截都在本机完成，不额外花额度；配好一次后平时交给顶部灵动岛即可。"
         case .agentSources:
-            return "每张卡片底部都标出了实际改写的本机配置路径，不会影响原有设置，随时可一键卸载。"
+            return "每张卡片底部都标出了实际改写的本机配置路径，不会影响原有设置，随时可移除。"
         case .modelSetup:
             return "只有你在灵动岛点击 AI 图标或手动点复核时才会调用模型；不配模型也完全不影响监控、拦截与回滚。"
         case .safetyGate:
-            return "拒绝时顺手写一句理由，Vigil 会直接把这句话退回给 AI 帮它纠偏。"
+            return "拒绝时顺手写一句理由，Vigil 会直接把这句话退回给 AI 帮它调整方向。"
         case .nativeForwardAndHealth:
-            return "如果之前装过其他插件留下失效配置，可以用下方的「健康体检」标出行号并一键清理。"
+            return "如果之前装过其他插件留下失效配置，可以用下方的「配置检查」标出行号并清理。"
         case .islandPlacement:
             return "担心菜单栏误触就把「鼠标悬停自动展开」关掉；遇到待确认审批时，全屏下也会破例弹出来。"
         case .experienceWorkshop:
-            return "本地初筛不消耗额度，每条规则落盘前都能先用沙箱测效果，绝不私自改动项目代码。"
+            return "本地初筛不消耗额度，每条规则生效前都能先做本地试跑测效果，绝不私自改动项目代码。"
         case .costAudit:
             return "全部统计都基于本机历史日志离线计算，不会额外消耗任何模型额度。"
         case .automationDaemon:
-            return "提醒默认关闭，平常零打扰；离桌通知修改开关或渠道后，记得点击「保存配置」才会生效。"
+            return "提醒默认关闭，平常零打扰；远程通知修改开关或渠道后，记得点击「保存配置」才会生效。"
         case .permissionsAndReplay:
-            return "页面支持 ⌘[ 和 ⌘] 前进后退；以后在侧边栏左下角「新手导览」或本页都能随时重开引导。"
+            return "页面支持 ⌘[ 和 ⌘] 前进后退；以后在侧边栏左下角「功能导览」或本页都能随时重开引导。"
         }
     }
 }
@@ -474,7 +474,7 @@ enum SettingsTourPlacementEngine {
         guard let cutout = cutoutRect else {
             let centeredX: CGFloat
             if containerSize.width >= cardWidth + 240 {
-                let sidebarOffset: CGFloat = 209
+                let sidebarOffset: CGFloat = VigilSettingsTheme.sidebarWidth + 1
                 centeredX = sidebarOffset + (containerSize.width - sidebarOffset - cardWidth) / 2
             } else {
                 centeredX = (containerSize.width - cardWidth) / 2
@@ -766,8 +766,7 @@ struct SettingsTourOverlay: View {
 
     private static let defaultCardWidth: CGFloat = 384
     private static let pointerHeight: CGFloat = 8
-    private static let cardSurfaceFill = Color(agentPulseHex: 0x1A2130)
-    private static let primaryButtonText = Color(agentPulseHex: 0x0A1018)
+    private static let cardSurfaceFill = Color(agentPulseHex: 0x181C24)
 
     var body: some View {
         GeometryReader { proxy in
@@ -789,7 +788,7 @@ struct SettingsTourOverlay: View {
             )
             let stepAnimation: Animation? = reduceMotion
                 ? nil
-                : .spring(response: 0.28, dampingFraction: 0.88)
+                : VigilSettingsMotion.stateChange
 
             ZStack(alignment: .topLeading) {
                 // 1. 暗色聚光灯遮罩（even-odd 挖洞，拦截背景点击防误触）
@@ -808,17 +807,11 @@ struct SettingsTourOverlay: View {
                     // 故意拦截背景点击，避免误点遮罩导致导览进度丢失
                 }
 
-                // 2. 高亮光环（零 blur，双层描边）
+                // 2. 高亮描边（零 blur，单层中性亮白细描边）
                 if let cutoutRect {
                     let cornerRadius = step.spotlightCornerRadius
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .stroke(PulsePalette.sky.opacity(0.22), lineWidth: 5)
-                        .frame(width: cutoutRect.width, height: cutoutRect.height)
-                        .position(x: cutoutRect.midX, y: cutoutRect.midY)
-                        .allowsHitTesting(false)
-
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .stroke(PulsePalette.sky, lineWidth: 2)
+                        .stroke(Color.white.opacity(0.36), lineWidth: 1.25)
                         .frame(width: cutoutRect.width, height: cutoutRect.height)
                         .position(x: cutoutRect.midX, y: cutoutRect.midY)
                         .allowsHitTesting(false)
@@ -878,12 +871,12 @@ struct SettingsTourOverlay: View {
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
 
-                Spacer(minLength: 6)
+                Spacer(minLength: 8)
 
                 Text("\(step.stepNumber) / \(step.totalSteps)")
                     .font(VigilSettingsTypography.captionMedium)
                     .monospacedDigit()
-                    .foregroundStyle(Color.white.opacity(0.48))
+                    .foregroundStyle(VigilSettingsTheme.metaText)
 
                 Button(action: onSkip) {
                     Text("跳过")
@@ -893,8 +886,8 @@ struct SettingsTourOverlay: View {
                                 ? Color.white.opacity(0.92)
                                 : Color.white.opacity(0.56)
                         )
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
                         .background(
                             RoundedRectangle(cornerRadius: 6, style: .continuous)
                                 .fill(Color.white.opacity(isHoveringSkip ? 0.08 : 0.0))
@@ -907,7 +900,7 @@ struct SettingsTourOverlay: View {
                 .onHover { hovering in
                     isHoveringSkip = hovering
                 }
-                .animation(.easeOut(duration: 0.12), value: isHoveringSkip)
+                .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isHoveringSkip)
                 .help("跳过导览（Esc）")
             }
 
@@ -932,8 +925,8 @@ struct SettingsTourOverlay: View {
                         .lineSpacing(3)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 9)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -949,6 +942,7 @@ struct SettingsTourOverlay: View {
                         HStack(spacing: 4) {
                             Text("顺便去灵动岛看 3 步现场演示")
                                 .font(VigilSettingsTypography.captionStrong)
+                                .monospacedDigit()
                             Image(systemName: "arrow.up.right")
                                 .font(VigilSettingsTypography.captionStrong)
                         }
@@ -967,7 +961,7 @@ struct SettingsTourOverlay: View {
                     .onHover { hovering in
                         isHoveringNotchReplay = hovering
                     }
-                    .animation(.easeOut(duration: 0.12), value: isHoveringNotchReplay)
+                    .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isHoveringNotchReplay)
                 }
             }
 
@@ -1004,8 +998,8 @@ struct SettingsTourOverlay: View {
                         Text("上一步")
                             .font(VigilSettingsTypography.control)
                             .foregroundStyle(Color.white.opacity(isHoveringPrev ? 0.94 : 0.80))
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
                             .background(
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                                     .fill(Color.white.opacity(isHoveringPrev ? 0.10 : 0.05))
@@ -1022,22 +1016,22 @@ struct SettingsTourOverlay: View {
                     .onHover { hovering in
                         isHoveringPrev = hovering
                     }
-                    .animation(.easeOut(duration: 0.12), value: isHoveringPrev)
+                    .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isHoveringPrev)
                     .help("上一步（←）")
                 }
 
                 Button(action: onNext) {
                     Text(step.isLast ? "完成导览" : "下一步")
                         .font(VigilSettingsTypography.controlStrong)
-                        .foregroundStyle(Self.primaryButtonText)
-                        .padding(.horizontal, 13)
-                        .padding(.vertical, 6)
+                        .foregroundStyle(PulsePalette.darkButtonLabel)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
                         .background(
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(isHoveringNext ? PulsePalette.sky : PulsePalette.sky.opacity(0.92))
+                                .fill(Color.white.opacity(isHoveringNext ? 1.0 : 0.92))
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .stroke(Color.white.opacity(isHoveringNext ? 0.30 : 0.18), lineWidth: 1)
+                                        .stroke(Color.white.opacity(isHoveringNext ? 0.28 : 0.16), lineWidth: 1)
                                 )
                         )
                         .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -1048,26 +1042,22 @@ struct SettingsTourOverlay: View {
                 .onHover { hovering in
                     isHoveringNext = hovering
                 }
-                .animation(.easeOut(duration: 0.12), value: isHoveringNext)
+                .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isHoveringNext)
                 .help(step.isLast ? "完成导览（→ / 回车）" : "下一步（→ / 回车）")
             }
-            .padding(.top, 2)
+            .padding(.top, 4)
         }
         .padding(.top, 16 + topPointerPad)
         .padding(.bottom, 16 + bottomPointerPad)
-        .padding(.leading, 18 + leadingPointerPad)
-        .padding(.trailing, 18 + trailingPointerPad)
+        .padding(.leading, 16 + leadingPointerPad)
+        .padding(.trailing, 16 + trailingPointerPad)
         .background(
             bubbleShape
                 .fill(Self.cardSurfaceFill)
         )
         .overlay(
             bubbleShape
-                .stroke(Color.black.opacity(0.50), lineWidth: 2)
-        )
-        .overlay(
-            bubbleShape
-                .stroke(PulsePalette.sky.opacity(0.45), lineWidth: 1)
+                .stroke(Color.white.opacity(0.14), lineWidth: 1)
         )
         .background {
             GeometryReader { cardProxy in

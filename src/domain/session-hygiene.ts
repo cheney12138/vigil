@@ -4,6 +4,7 @@ import type {
   SessionDiskFootprint,
   SessionHygieneLevel,
   SessionHygieneReason,
+  SessionHygieneReasonCode,
   SessionHygieneReport,
   SessionHygieneTelemetry,
   TurnProjection,
@@ -20,6 +21,10 @@ import { lookupModelSpec } from './wave-telemetry.js';
  *   communication/payload/latency degradations that opening `/new` actually fixes.
  * - Tier B (Soft Diagnostics -> `watch` max): subjective longevity/size proxies
  *   (`compaction_count_high`, `disk_footprint_bloat`) NEVER emit standalone `rollover_recommended`.
+ * - Multi-Watch Compound Escalation (`multi_watch_compounded`): when multiple active
+ *   degradation `watch` signals converge (anchored by objective Tier A signals and excluding
+ *   passive `idle_cache_cold`), escalate smoothly to `rollover_recommended` to prevent
+ *   single-metric boundary flickering (e.g. latency hovering 0.4s below the 15s hard cutoff).
  */
 
 export interface SessionHygieneThresholds {
@@ -99,6 +104,24 @@ const WATCH_DISK_WITH_TURNS_BYTES = 50 * 1024 * 1024;
 const WATCH_DISK_MIN_TURNS = 40;
 const TOKENLESS_MIN_TURNS = 60;
 const TOKENLESS_MIN_AGE_HOURS = 3.0;
+
+const TIER_A_WATCH_CODES: ReadonlySet<SessionHygieneReasonCode> = new Set([
+  'cache_thrashing',
+  'compaction_floor_high',
+  'context_fill_high',
+  'multimodal_bloat',
+  'latency_degraded',
+]);
+const TIER_B_WATCH_CODES: ReadonlySet<SessionHygieneReasonCode> = new Set([
+  'compaction_count_high',
+  'disk_footprint_bloat',
+]);
+const COMPOUND_WATCH_MIN_TIER_A = 2;
+const COMPOUND_WATCH_TOTAL_ESCALATION = 4;
+const COMPOUND_WATCH_TIER_A_ESCALATION = 3;
+const COMPOUND_WATCH_HIGH_PRESSURE_TOTAL = 3;
+const COMPOUND_WATCH_SEVERE_COMPACTION_COUNT = 10;
+const COMPOUND_WATCH_NEAR_ROLLOVER_LATENCY_RATIO = 0.8;
 
 const IMAGE_FILE_EXTENSION_PATTERN = /\.(?:png|jpe?g|webp|gif|heic)$/i;
 
@@ -697,6 +720,15 @@ function buildHygieneSummary(params: {
         parts.push('高水位叠加报错循环');
         break;
       }
+      case 'multi_watch_compounded': {
+        const activeWatchCount = params.reasons.filter(
+          (r) =>
+            r.severity === 'watch' &&
+            (TIER_A_WATCH_CODES.has(r.code) || TIER_B_WATCH_CODES.has(r.code)),
+        ).length;
+        parts.push(activeWatchCount > 0 ? `${activeWatchCount} 项预警叠加` : '多项预警叠加');
+        break;
+      }
       case 'idle_cache_cold': {
         if (params.idleMinutes !== undefined && params.latestContextTokens !== undefined) {
           if (addedContextSize) {
@@ -941,11 +973,17 @@ export function evaluateSessionHygiene(input: {
   // --------------------------------------------------------------------------
   const imageCount = activeWindowImageCount ?? 0;
   if (imageCount >= MULTIMODAL_WATCH_IMAGES) {
+    const hasChronicHeavyImages =
+      compactionCount >= t.watchCompactionCount &&
+      ((latestContextTokens ?? 0) >= LATENCY_LOCAL_CAUSE_MIN_TOKENS ||
+        (input.globalNetworkCongestionDetected !== true &&
+          (recentMedianLatencyMs ?? 0) >= t.watchLatencyMinRecentMs));
     const hasHeavyImageCompound =
       imageCount >= MULTIMODAL_ALERT_IMAGES &&
       (hasLatencyWatch ||
         (postCompactionFloorRatio ?? 0) >= floorElevatedRatio ||
-        (contextFillRatio ?? 0) >= t.watchContextFillRatio);
+        (contextFillRatio ?? 0) >= t.watchContextFillRatio ||
+        hasChronicHeavyImages);
     const isMultimodalAlert =
       imageCount >= MULTIMODAL_EXTREME_IMAGES ||
       hasLatencyAlert ||
@@ -957,7 +995,9 @@ export function evaluateSessionHygiene(input: {
       severity: isMultimodalAlert ? 'alert' : 'watch',
       label: '活跃窗口图片偏多',
       detail: isMultimodalAlert
-        ? `当前上下文仍携带 ${imageCount} 张图片且已引发缓存/延迟退化，建议切换新会话`
+        ? hasChronicHeavyImages && !hasLatencyAlert && !hasLatencyWatch && !hasCacheAlert
+          ? `当前上下文仍携带 ${imageCount} 张图片且会话已累计压缩 ${compactionCount} 次，建议切换新会话`
+          : `当前上下文仍携带 ${imageCount} 张图片且已引发缓存/延迟退化，建议切换新会话`
         : `当前上下文仍携带 ${imageCount} 张图片，可先 /compact 清理避免缓存失效与 TTFT 飙升`,
     });
   }
@@ -1058,6 +1098,55 @@ export function evaluateSessionHygiene(input: {
         ? diskDetail
         : `长会话已推进 ${turnCount} 轮 (${sessionAgeHours.toFixed(1)}h)`,
     });
+  }
+
+  // --------------------------------------------------------------------------
+  // Multi-Watch Compound Escalation (Anti-flicker convergence across active watches)
+  // Excludes passive `idle_cache_cold` and NEVER triggers from Tier B proxies alone.
+  // --------------------------------------------------------------------------
+  const hasAlertAlready = reasons.some((reason) => reason.severity === 'alert');
+  if (!hasAlertAlready) {
+    const tierAWatches = reasons.filter(
+      (reason) => reason.severity === 'watch' && TIER_A_WATCH_CODES.has(reason.code),
+    );
+    const tierBWatches = reasons.filter(
+      (reason) => reason.severity === 'watch' && TIER_B_WATCH_CODES.has(reason.code),
+    );
+    const activeWatchReasons = [...tierAWatches, ...tierBWatches];
+
+    const nearRolloverLatencyMinMs = Math.max(
+      t.watchLatencyMinRecentMs,
+      Math.round(t.rolloverLatencyMinRecentMs * COMPOUND_WATCH_NEAR_ROLLOVER_LATENCY_RATIO),
+    );
+    const hasNearRolloverLatencyWatch =
+      hasLatencyWatch &&
+      recentMedianLatencyMs !== undefined &&
+      latencyDegradationRatio !== undefined &&
+      latencyDegradationRatio >= t.rolloverLatencyRatio &&
+      recentMedianLatencyMs >= nearRolloverLatencyMinMs;
+    const hasSevereCompactionPressure =
+      compactionCount >= COMPOUND_WATCH_SEVERE_COMPACTION_COUNT;
+    const hasCacheAndLatencyPressure = hasCacheWatch && hasLatencyWatch;
+
+    const shouldEscalateMultiWatch =
+      tierAWatches.length >= COMPOUND_WATCH_TIER_A_ESCALATION ||
+      (tierAWatches.length >= COMPOUND_WATCH_MIN_TIER_A &&
+        activeWatchReasons.length >= COMPOUND_WATCH_TOTAL_ESCALATION) ||
+      (hasNearRolloverLatencyWatch &&
+        activeWatchReasons.length >= COMPOUND_WATCH_HIGH_PRESSURE_TOTAL) ||
+      (tierAWatches.length >= COMPOUND_WATCH_MIN_TIER_A &&
+        activeWatchReasons.length >= COMPOUND_WATCH_HIGH_PRESSURE_TOTAL &&
+        (hasSevereCompactionPressure || hasCacheAndLatencyPressure));
+
+    if (shouldEscalateMultiWatch) {
+      const watchLabels = activeWatchReasons.map((reason) => reason.label).join('、');
+      reasons.push({
+        code: 'multi_watch_compounded',
+        severity: 'alert',
+        label: '多项预警复合升级',
+        detail: `同时命中 ${activeWatchReasons.length} 项会话退化信号（${watchLabels}），综合负载已高，建议直接切换新会话`,
+      });
+    }
   }
 
   // Sort: alert first, then watch (stable relative order by code evaluation priority)

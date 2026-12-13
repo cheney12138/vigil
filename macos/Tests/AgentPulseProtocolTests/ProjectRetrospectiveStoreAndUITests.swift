@@ -56,13 +56,15 @@ final class ProjectRetrospectiveStoreAndUITests: XCTestCase {
     private func makeSampleProject(
         key: String = "proj-vigil",
         name: String = "agentBuild",
+        cwd: String? = nil,
         pendingCount: Int = 2,
-        adoptedCount: Int = 1
+        adoptedCount: Int = 1,
+        lastRetrospectiveAt: Double? = 1_765_490_000_000
     ) -> RetrospectiveProjectSummary {
         RetrospectiveProjectSummary(
             projectKey: key,
             projectName: name,
-            projectCwd: "/Users/qianyuchen/work/\(name)",
+            projectCwd: cwd ?? "/Users/qianyuchen/work/\(name)",
             sessionCount: 18,
             turnCount: 142,
             debugEpisodeCount: 7,
@@ -73,7 +75,7 @@ final class ProjectRetrospectiveStoreAndUITests: XCTestCase {
                 "Package.swift",
             ],
             lastActiveAt: 1_765_500_000_000,
-            lastRetrospectiveAt: 1_765_490_000_000,
+            lastRetrospectiveAt: lastRetrospectiveAt,
             pendingItemCount: pendingCount,
             adoptedItemCount: adoptedCount,
             hasNewActivitySinceLastRun: true,
@@ -426,10 +428,10 @@ final class ProjectRetrospectiveStoreAndUITests: XCTestCase {
                 )
             }
         }
-        XCTAssertEqual(ProjectRetrospectiveViewHelper.categoryLabel(for: .troubleshootingPlaybook), "排障避坑")
-        XCTAssertEqual(ProjectRetrospectiveViewHelper.categoryLabel(for: .engineeringRedline), "项目红线")
-        XCTAssertEqual(ProjectRetrospectiveViewHelper.categoryLabel(for: .executableSkill), "专属技能")
-        XCTAssertEqual(ProjectRetrospectiveViewHelper.categoryLabel(for: .hardGuard), "硬拦截")
+        XCTAssertEqual(ProjectRetrospectiveViewHelper.categoryLabel(for: .troubleshootingPlaybook), "常见问题")
+        XCTAssertEqual(ProjectRetrospectiveViewHelper.categoryLabel(for: .engineeringRedline), "项目规范")
+        XCTAssertEqual(ProjectRetrospectiveViewHelper.categoryLabel(for: .executableSkill), "快捷脚本")
+        XCTAssertEqual(ProjectRetrospectiveViewHelper.categoryLabel(for: .hardGuard), "命令拦截")
 
         let items = makeSampleDeliverables()
 
@@ -449,7 +451,7 @@ final class ProjectRetrospectiveStoreAndUITests: XCTestCase {
         let project = makeSampleProject()
         XCTAssertEqual(
             ProjectRetrospectiveViewHelper.formatProjectMetrics(project),
-            "18 次会话 · 7 条排障线索 · 5 次纠偏"
+            "18 次会话 · 7 条排错记录 · 5 次手动纠正"
         )
         XCTAssertEqual(
             ProjectRetrospectiveViewHelper.shortFileLabel("macos/Sources/AgentPulseNotch/State/PulseStore.swift"),
@@ -462,6 +464,98 @@ final class ProjectRetrospectiveStoreAndUITests: XCTestCase {
         XCTAssertEqual(
             ProjectRetrospectiveViewHelper.displayPath("/Users/qianyuchen/work/agentBuild"),
             "~/work/agentBuild"
+        )
+    }
+
+    func testProjectRetrospectiveViewHelperFilterProjectsByQueryAndScope() {
+        let projectPendingWithReport = makeSampleProject(
+            key: "proj-vigil-core",
+            name: "VigilCore",
+            cwd: "/Users/qianyuchen/work/VigilCore",
+            pendingCount: 3,
+            adoptedCount: 1,
+            lastRetrospectiveAt: 1_765_490_000_000
+        )
+        let projectCleanWithReport = makeSampleProject(
+            key: "proj-docs-site",
+            name: "DocsPortal",
+            cwd: "/Users/qianyuchen/sites/docs-portal",
+            pendingCount: 0,
+            adoptedCount: 2,
+            lastRetrospectiveAt: 1_765_480_000_000
+        )
+        let projectPendingWithoutReport = makeSampleProject(
+            key: "proj-mobile-app",
+            name: "MobileNotch",
+            cwd: "/Users/qianyuchen/clients/ios-companion",
+            pendingCount: 1,
+            adoptedCount: 0,
+            lastRetrospectiveAt: nil
+        )
+        let projectEmptyWithoutReport = makeSampleProject(
+            key: "proj-sandbox-tmp",
+            name: "Sandbox",
+            cwd: "/Users/qianyuchen/tmp/experiment",
+            pendingCount: 0,
+            adoptedCount: 0,
+            lastRetrospectiveAt: nil
+        )
+        let allProjects = [
+            projectPendingWithReport,
+            projectCleanWithReport,
+            projectPendingWithoutReport,
+            projectEmptyWithoutReport,
+        ]
+
+        XCTAssertEqual(
+            ProjectRetrospectiveViewHelper.ProjectPickerScope.allCases.map(\.title),
+            ["全部", "有待审", "已复盘"]
+        )
+
+        // 1) All scope with empty / whitespace query preserves original order
+        XCTAssertEqual(
+            ProjectRetrospectiveViewHelper.filterProjects(allProjects, query: "  \n ", scope: .all).map(\.projectKey),
+            ["proj-vigil-core", "proj-docs-site", "proj-mobile-app", "proj-sandbox-tmp"]
+        )
+
+        // 2) Pending only scope
+        XCTAssertEqual(
+            ProjectRetrospectiveViewHelper.filterProjects(allProjects, query: "", scope: .pendingOnly).map(\.projectKey),
+            ["proj-vigil-core", "proj-mobile-app"]
+        )
+
+        // 3) With report scope (checks lastRetrospectiveAt != nil)
+        XCTAssertEqual(
+            ProjectRetrospectiveViewHelper.filterProjects(allProjects, query: "", scope: .withReport).map(\.projectKey),
+            ["proj-vigil-core", "proj-docs-site"]
+        )
+
+        // 4) Case-insensitive match on projectName, projectCwd, and projectKey
+        XCTAssertEqual(
+            ProjectRetrospectiveViewHelper.filterProjects(allProjects, query: "vigilcore", scope: .all).map(\.projectKey),
+            ["proj-vigil-core"]
+        )
+        XCTAssertEqual(
+            ProjectRetrospectiveViewHelper.filterProjects(allProjects, query: "IOS-COMPANION", scope: .all).map(\.projectKey),
+            ["proj-mobile-app"]
+        )
+        XCTAssertEqual(
+            ProjectRetrospectiveViewHelper.filterProjects(allProjects, query: "SANDBOX-TMP", scope: .all).map(\.projectKey),
+            ["proj-sandbox-tmp"]
+        )
+
+        // 5) Combined query + scope filtering across multiple projects
+        XCTAssertEqual(
+            ProjectRetrospectiveViewHelper.filterProjects(allProjects, query: "  /Users/qianyuchen/  ", scope: .withReport).map(\.projectKey),
+            ["proj-vigil-core", "proj-docs-site"]
+        )
+        XCTAssertEqual(
+            ProjectRetrospectiveViewHelper.filterProjects(allProjects, query: "docs", scope: .pendingOnly).map(\.projectKey),
+            []
+        )
+        XCTAssertEqual(
+            ProjectRetrospectiveViewHelper.filterProjects(allProjects, query: "mobile", scope: .pendingOnly).map(\.projectKey),
+            ["proj-mobile-app"]
         )
     }
 
@@ -480,9 +574,16 @@ final class ProjectRetrospectiveStoreAndUITests: XCTestCase {
         emptyRenderer.scale = 1.0
         XCTAssertNotNil(emptyRenderer.cgImage)
 
-        // 2) Populated state with LLM enabled + notice banner + all 4 deliverable categories
+        // 2) Populated state with LLM enabled + notice banner + all 4 deliverable categories (multi-project triggers shortcut)
+        let secondProject = makeSampleProject(
+            key: "proj-second",
+            name: "CompanionKit",
+            pendingCount: 3,
+            adoptedCount: 0,
+            lastRetrospectiveAt: nil
+        )
         let snapshot = ProjectRetrospectiveSnapshot(
-            projects: [makeSampleProject()],
+            projects: [makeSampleProject(), secondProject],
             reportsByProjectKey: ["proj-vigil": makeSampleReport()],
             runningProjectKey: nil,
             lastError: nil,

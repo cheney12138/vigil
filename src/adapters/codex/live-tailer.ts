@@ -8,11 +8,12 @@
 // 4. 自动读取 `<codexRoot>/state_*.sqlite` 的 `thread_spawn_edges` 补齐 subagent parentSession。
 // ============================================================================
 
-import { open, readdir, readFile, stat } from 'node:fs/promises';
+import { open, readdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 
 import type { FactEvent } from '../../domain/types.js';
 import type { LiveFactsBatch, LiveIngestionPort } from '../../ports/live.js';
+import { readFileLinesChunked } from '../shared/chunked-file-reader.js';
 import {
   defaultCodexRoot,
   defaultCodexSessionsDir,
@@ -27,6 +28,7 @@ import {
 const DEFAULT_POLL_INTERVAL_MS = 800;
 const DEFAULT_MAX_ACTIVE_FILES = 16;
 const DEFAULT_ACTIVE_WINDOW_MS = 12 * 60 * 60 * 1000;
+const DB_REFRESH_TTL_MS = 10_000;
 const MAX_WALK_DEPTH = 4;
 const NEWLINE = 0x0a;
 
@@ -59,6 +61,9 @@ export class CodexLiveTailer implements LiveIngestionPort {
   private readonly tracked = new Map<string, FileCursor>();
   private readonly pendingWatch = new Set<string>();
   private parentEdges: ReadonlyMap<string, string> = new Map();
+  private cachedDbPath: string | undefined;
+  private dbSignature: string | undefined;
+  private lastDbRefreshAt = 0;
 
   private onBatch: ((batch: LiveFactsBatch) => void) | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
@@ -97,7 +102,7 @@ export class CodexLiveTailer implements LiveIngestionPort {
     this.onBatch = onBatch;
     this.running = true;
 
-    this.refreshParentEdges();
+    await this.refreshParentEdges(true);
     await this.loadExplicitFiles(this.pendingWatch);
     this.pendingWatch.clear();
     await this.discoverNewFiles();
@@ -120,6 +125,9 @@ export class CodexLiveTailer implements LiveIngestionPort {
     this.ticking = false;
     this.tracked.clear();
     this.pendingWatch.clear();
+    this.cachedDbPath = undefined;
+    this.dbSignature = undefined;
+    this.lastDbRefreshAt = 0;
   }
 
   async watchFile(filePath: string): Promise<void> {
@@ -128,7 +136,7 @@ export class CodexLiveTailer implements LiveIngestionPort {
       this.pendingWatch.add(resolved);
       return;
     }
-    this.refreshParentEdges();
+    await this.refreshParentEdges(this.cachedDbPath === undefined);
     const existing = this.tracked.get(resolved);
     if (existing !== undefined) {
       await this.refresh(existing);
@@ -157,15 +165,77 @@ export class CodexLiveTailer implements LiveIngestionPort {
     });
   }
 
-  private refreshParentEdges(): void {
-    this.parentEdges = readCodexParentEdges({ codexRoot: this.codexRoot });
+  private async resolveLatestStateDbPath(): Promise<string | undefined> {
+    let entries: string[];
+    try {
+      entries = await readdir(this.codexRoot);
+    } catch {
+      return undefined;
+    }
+    const candidates: Array<{ filePath: string; version: number; mtimeMs: number }> = [];
+    for (const name of entries) {
+      if (!/^state_.*\.sqlite$/u.test(name)) continue;
+      const fullPath = path.join(this.codexRoot, name);
+      try {
+        const info = await stat(fullPath);
+        if (!info.isFile()) continue;
+        const versionMatch = /^state_(\d+)\.sqlite$/u.exec(name);
+        const version = versionMatch?.[1] !== undefined ? Number(versionMatch[1]) : -1;
+        candidates.push({
+          filePath: fullPath,
+          version: Number.isFinite(version) ? version : -1,
+          mtimeMs: info.mtimeMs,
+        });
+      } catch {
+        // Ignore unreadable or concurrently removed files.
+      }
+    }
+    if (candidates.length === 0) return undefined;
+    candidates.sort((a, b) => {
+      if (a.version !== b.version) return b.version - a.version;
+      return b.mtimeMs - a.mtimeMs;
+    });
+    return candidates[0]?.filePath;
+  }
+
+  private async refreshParentEdges(force: boolean): Promise<void> {
+    const now = Date.now();
+    if (force || this.cachedDbPath === undefined || now - this.lastDbRefreshAt >= DB_REFRESH_TTL_MS) {
+      this.cachedDbPath = await this.resolveLatestStateDbPath();
+    }
+    const dbPath = this.cachedDbPath;
+    if (dbPath === undefined) {
+      if (!force && this.dbSignature === 'missing' && now - this.lastDbRefreshAt < DB_REFRESH_TTL_MS) {
+        return;
+      }
+      this.dbSignature = 'missing';
+      this.lastDbRefreshAt = now;
+      if (this.parentEdges.size > 0) {
+        this.parentEdges = new Map();
+      }
+      return;
+    }
+    const [dbStat, walStat] = await Promise.all([
+      stat(dbPath).catch(() => undefined),
+      stat(`${dbPath}-wal`).catch(() => undefined),
+    ]);
+    const sig =
+      `${dbPath}|` +
+      `${dbStat !== undefined ? `${dbStat.mtimeMs}:${dbStat.size}` : 'missing'}|` +
+      `${walStat !== undefined ? `${walStat.mtimeMs}:${walStat.size}` : 'missing'}`;
+    if (!force && sig === this.dbSignature && now - this.lastDbRefreshAt < DB_REFRESH_TTL_MS) {
+      return;
+    }
+    this.dbSignature = sig;
+    this.lastDbRefreshAt = now;
+    this.parentEdges = readCodexParentEdges({ codexRoot: this.codexRoot, dbPath });
   }
 
   private async tick(): Promise<void> {
     if (!this.running || this.ticking) return;
     this.ticking = true;
     try {
-      this.refreshParentEdges();
+      await this.refreshParentEdges(false);
       for (const cursor of [...this.tracked.values()]) {
         if (!this.running) return;
         await this.refresh(cursor);
@@ -262,28 +332,47 @@ export class CodexLiveTailer implements LiveIngestionPort {
   }
 
   private async replayFull(cursor: FileCursor): Promise<void> {
-    let buffer: Buffer;
+    const parser = this.createParser(cursor.filePath);
+    const events: FactEvent[] = [];
+    const warnings: string[] = [];
+    let batchLines: string[] = [];
+    let batchChars = 0;
+    const flushBatch = (): void => {
+      if (batchLines.length === 0) return;
+      const res = parser.feed(batchLines.join('\n'));
+      for (const ev of res.events) events.push(ev);
+      for (const w of res.warnings) warnings.push(w);
+      batchLines = [];
+      batchChars = 0;
+    };
+
+    let readResult;
     try {
-      buffer = await readFile(cursor.filePath);
+      readResult = await readFileLinesChunked(cursor.filePath, (line) => {
+        batchLines.push(line);
+        batchChars += line.length;
+        // Keep agent_message paired with an immediately following token_count line inside the same feed() call.
+        const mayPrecedingTokenCount =
+          line.includes('agent_message') || line.includes('"assistant"');
+        if (batchChars >= 512 * 1024 || (batchChars >= 128 * 1024 && !mayPrecedingTokenCount)) {
+          flushBatch();
+        }
+      });
     } catch {
       this.tracked.delete(cursor.filePath);
       return;
     }
 
-    const lastNewline = buffer.lastIndexOf(NEWLINE);
-    const completeEnd = lastNewline >= 0 ? lastNewline + 1 : 0;
-    const completeText = completeEnd > 0 ? buffer.subarray(0, completeEnd).toString('utf8') : '';
-    const tail = completeEnd > 0 ? buffer.subarray(completeEnd) : buffer;
+    cursor.byteOffset = readResult.nextOffset;
+    cursor.remainder = readResult.remainderBytes;
+    cursor.parser = parser;
 
-    cursor.byteOffset = completeEnd;
-    cursor.remainder = Buffer.from(tail);
-    cursor.parser = this.createParser(cursor.filePath);
-
-    if (completeEnd === 0) {
+    if (readResult.nextOffset === 0) {
+      cursor.ready = false;
       return;
     }
 
-    const { events, warnings } = cursor.parser.feed(completeText);
+    flushBatch();
     cursor.ready = true;
 
     let finalEvents = events;

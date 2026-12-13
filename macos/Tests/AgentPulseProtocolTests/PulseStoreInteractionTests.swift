@@ -4370,6 +4370,8 @@ final class PulseStoreInteractionTests: XCTestCase {
             }
 
             store.setBackgroundSynthesisDwellSecondsForTesting(0)
+            store.frontmostAppOverrideForTesting = (bundleId: "com.google.Chrome", appName: "Google Chrome")
+            store.axApprovalBridgeForTesting?.mockAntigravityFrontmostForTesting = false
             store.setMockAntigravityScanObservationForTesting(
                 mountedConversationIds: [],
                 isTurboModeDetected: false
@@ -4377,22 +4379,40 @@ final class PulseStoreInteractionTests: XCTestCase {
             store.setMockAccessibilityTrustedForTesting(isTrusted)
             store.setConnectedRunningForTesting(true)
 
-            let waitingFileSession = try makeAntigravitySession(
-                sessionId: "agy-no-synth-\(isTrusted)",
+            let heuristicSession = try makeAntigravitySession(
+                sessionId: "agy-no-heuristic-\(isTrusted)",
                 liveState: .waitingUser,
                 toolName: "read_file",
-                detail: "/Users/dev/outside/secret.txt",
-                callId: "call-no-synth-\(isTrusted)",
-                requiresApprovalHint: true,
-                waitingPrompt: "等待确认文件读取权限"
+                detail: "/Users/dev/projectA/Sources/Safe.swift",
+                callId: "call-no-heuristic-\(isTrusted)",
+                requiresApprovalHint: false,
+                waitingPrompt: "等待读取项目文件"
             )
-            store.applySnapshot(sessions: [waitingFileSession], workspaces: [])
+            store.applySnapshot(sessions: [heuristicSession], workspaces: [])
             store.triggerAntigravityScanNowForTesting()
             try await Task.sleep(nanoseconds: 120_000_000)
 
             XCTAssertTrue(
                 store.pendingInteractions.isEmpty,
-                "未扫到真实 AX DOM 审批卡时，无论辅助功能是否授权(\(isTrusted))，都不应合成 AGY 后台待确认假卡"
+                "未扫到真实 AX DOM 审批卡且无显式提权标记时，无论辅助功能是否授权(\(isTrusted))，都不应合成 AGY 后台假卡"
+            )
+
+            let explicitApprovalSession = try makeAntigravitySession(
+                sessionId: "agy-explicit-\(isTrusted)",
+                liveState: .waitingUser,
+                toolName: "read_file",
+                detail: "/Users/dev/outside/secret.txt",
+                callId: "call-explicit-\(isTrusted)",
+                requiresApprovalHint: true,
+                waitingPrompt: "等待确认文件读取权限"
+            )
+            store.applySnapshot(sessions: [explicitApprovalSession], workspaces: [])
+            store.triggerAntigravityScanNowForTesting()
+            try await Task.sleep(nanoseconds: 120_000_000)
+
+            XCTAssertTrue(
+                store.pendingInteractions.isEmpty,
+                "未物理扫到真实 AX 审批卡时，即便带显式提权标记且辅助功能已授权(\(isTrusted))，也绝不得凭空合成后台假卡"
             )
         }
     }

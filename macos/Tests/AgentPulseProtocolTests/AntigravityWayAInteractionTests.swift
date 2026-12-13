@@ -23,7 +23,9 @@ final class AntigravityWayAInteractionTests: XCTestCase {
         defaults.removePersistentDomain(forName: suiteName)
         return PulseStore(
             socketPath: "/tmp/agent-pulse-way-a-\(UUID().uuidString).sock",
-            userDefaults: defaults
+            userDefaults: defaults,
+            sceneMonitor: SceneMuteMonitor(),
+            idleSecondsProvider: { 0 }
         )
     }
 
@@ -146,6 +148,13 @@ final class AntigravityWayAInteractionTests: XCTestCase {
             "Antigravity 原生权限请求，请点下方按钮切回原窗口确认"
         )
         XCTAssertEqual(
+            InteractionPromptCard.openHostOnlyNoticeText(
+                isAccessibilityTrusted: true,
+                reason: "Antigravity 位于其他桌面空间或已隐藏，无法后台静默点击"
+            ),
+            "Antigravity 位于其他桌面空间或已隐藏，无法后台静默点击，请点下方按钮切去确认"
+        )
+        XCTAssertEqual(
             InteractionPromptCard.openHostOnlyNoticeText(isAccessibilityTrusted: false),
             "开启系统「辅助功能」权限后，即可直接在灵动岛点允许/拒绝，不必切回原窗口"
         )
@@ -189,7 +198,7 @@ final class AntigravityWayAInteractionTests: XCTestCase {
         }
     }
 
-    func testExplicitBypassSandboxSubagentAndCrossAppReminderNeverFabricatesFakeOpenHostCard() async throws {
+    func testExplicitBypassSandboxUnmountedTabAndOtherSpaceRemindWithClearReasonWhileMountedWhitelistStaysSilent() async throws {
         let store = makeStore()
         store.autoRetryEnabled = false
         let bridge = AntigravityAXApprovalBridge(store: store)
@@ -199,51 +208,67 @@ final class AntigravityWayAInteractionTests: XCTestCase {
         bridge.mockScanObservationForTesting = (mountedConversationIds: ["agy-main-1"], isTurboModeDetected: false)
         bridge.mockApprovalCardsForTesting = []
 
-        // 1) 主对话在前台、子代理未挂载且带 requiresApprovalHint=true：
-        //    无物理 AX 审批卡片时绝不合成假 `.openHostOnly` 卡片（避免点击跳转无卡片或自动跑完误报）
-        bridge.mockAntigravityFrontmostForTesting = true
-        let subagent = try makeAntigravityWaitingSession(
-            sessionId: "agy-sub-1",
-            parentSessionId: "agy-main-1",
-            toolName: "run_command",
-            detail: "npx vitest run tests/adapters/p1-policy-and-steering.test.ts",
-            requiresApprovalHint: true,
-            waitingPrompt: "等待你在宿主窗口确认命令执行"
-        )
-        store.applySnapshot(sessions: [subagent], workspaces: [])
-        await bridge.performSingleScanForTesting()
-        try await Task.sleep(nanoseconds: 80_000_000)
-        await bridge.performSingleScanForTesting()
-
-        XCTAssertTrue(
-            store.pendingInteractions.isEmpty,
-            "无真实物理 AX 卡片时，不得对未挂载子代理猜想合成假提醒卡"
-        )
-
-        // 2) 后台 Tab 同样以真实 AX 物理卡为真源，不凭 transcript 猜想合成假卡
-        let mountedMainSession = try makeAntigravityWaitingSession(
+        // 1) 已在当前可见 DOM 挂载（agy-main-1）但物理 AX 扫描无审批卡（已被白名单自动放行）：绝不合成假卡
+        let mountedWhitelistSession = try makeAntigravityWaitingSession(
             sessionId: "agy-main-1",
             toolName: "run_command",
             detail: "mcak dev",
             requiresApprovalHint: true,
             waitingPrompt: "等待你在宿主窗口确认命令执行"
         )
+        // 2) 未挂载的后台 Tab（agy-bg-tab-2）即便带 BypassSandbox 标记，在从未物理扫到真实审批卡前也绝不凭空合成假卡
+        //    （防止 Antigravity 云端安全审核/Always Allow 白名单排队期间误报「点回去什么都没有」）
         let unmountedBgMainSession = try makeAntigravityWaitingSession(
             sessionId: "agy-bg-tab-2",
-            toolName: "read_file",
-            detail: "/Users/qianyuchen/.agent-pulse/usage-ledger.jsonl",
+            toolName: "run_command",
+            detail: "cd macos && mcak dev",
             requiresApprovalHint: true,
-            waitingPrompt: "等待你在宿主窗口确认文件读取权限"
+            waitingPrompt: "等待你在宿主窗口确认命令授权"
         )
-        store.applySnapshot(sessions: [mountedMainSession, unmountedBgMainSession], workspaces: [])
+        store.applySnapshot(sessions: [mountedWhitelistSession, unmountedBgMainSession], workspaces: [])
         bridge.mockAntigravityFrontmostForTesting = true
         await bridge.performSingleScanForTesting()
         try await Task.sleep(nanoseconds: 80_000_000)
         await bridge.performSingleScanForTesting()
+
         XCTAssertTrue(
             store.pendingInteractions.isEmpty,
-            "无真实物理 AX 卡片时，后台 Tab 同样不得合成假 .openHostOnly 提醒卡"
+            "从未物理扫到真实 AX 审批卡时（无论已挂载白名单还是未挂载后台标签页），绝不得合成假卡"
         )
+
+        // 3) 切到全屏 App / 另一个桌面 Space（mountedConversationIds 为空且非前台）：
+        //    已物理验真过的审批卡 0 延迟保活为 .openHostOnly 并说明位于其他桌面空间
+        let spaceStore = makeStore()
+        spaceStore.autoRetryEnabled = false
+        let spaceBridge = AntigravityAXApprovalBridge(store: spaceStore)
+        spaceBridge.skipLiveAXTreeScanForTesting = true
+        spaceBridge.backgroundSynthesisDwellSeconds = 10.0
+        spaceBridge.mockAccessibilityTrustedForTesting = true
+        spaceBridge.mockAntigravityFrontmostForTesting = false
+        spaceBridge.mockScanObservationForTesting = (mountedConversationIds: ["agy-space-1"], isTurboModeDetected: false)
+        spaceBridge.mockApprovalCardsForTesting = [
+            .init(
+                headline: "Allow command execution?",
+                codePreview: "mcak dev",
+                radioTitles: ["1 Yes, allow this time", "3 Yes, and always allow", "4 No"],
+                webAreaURLs: ["antigravity://workspace/c/agy-space-1"]
+            )
+        ]
+        let spaceSession = try makeAntigravityWaitingSession(sessionId: "agy-space-1", detail: "mcak dev")
+        spaceStore.applySnapshot(sessions: [spaceSession], workspaces: [])
+        await spaceBridge.performSingleScanForTesting()
+        XCTAssertEqual(spaceStore.pendingInteractions.first?.presentationMode, .hostPermission)
+
+        // 用户切入全屏 App / 另一 Space：AX 返回空窗口列表，但会话仍在 waitingUser -> 0 延迟保活为 .openHostOnly
+        spaceBridge.mockScanObservationForTesting = (mountedConversationIds: [], isTurboModeDetected: false)
+        spaceBridge.mockApprovalCardsForTesting = []
+        await spaceBridge.performSingleScanForTesting()
+        let offSpaceCard = try XCTUnwrap(
+            spaceStore.pendingInteractions.first(where: { $0.sessionId == "agy-space-1" }),
+            "已物理验真的审批卡在切去其他桌面空间后应立即保活，不得凭空消失"
+        )
+        XCTAssertEqual(offSpaceCard.presentationMode, .openHostOnly)
+        XCTAssertTrue(offSpaceCard.reason?.contains("其他桌面空间") == true)
     }
 
     func testForegroundMountedCardIsSilentAndDoesNotFallbackToBackgroundSynthesis() async throws {
@@ -395,6 +420,18 @@ final class AntigravityWayAInteractionTests: XCTestCase {
         XCTAssertTrue(store.pendingInteractions.isEmpty)
         XCTAssertNil(store.toastMessage)
         XCTAssertTrue(store.isInteractionSeenForTesting(bgCard.requestId))
+        XCTAssertFalse(store.isExpanded, "切回 AGY 前台退让时应自动收起灵动岛")
+
+        // 3.5) 没在 AGY 内处理又第二次切走：必须可靠重新弹出灵动岛（修复二次切走不弹 Bug）
+        bridge.mockAntigravityFrontmostForTesting = false
+        await bridge.performSingleScanForTesting()
+        XCTAssertEqual(store.pendingInteractions.first?.requestId, bgCard.requestId)
+        XCTAssertTrue(store.isExpanded, "切回 AGY 未处理再次切走时，灵动岛必须重新展开提醒")
+
+        // 切回 AGY 以便验证步骤 4（宿主内处理完再切走）
+        bridge.mockAntigravityFrontmostForTesting = true
+        await bridge.performSingleScanForTesting()
+        XCTAssertTrue(store.pendingInteractions.isEmpty)
 
         // 4) 切去其他 App 且宿主内已点完批准后：卡片清理且 seenInteractionIds 清理
         bridge.mockAntigravityFrontmostForTesting = false
@@ -402,6 +439,70 @@ final class AntigravityWayAInteractionTests: XCTestCase {
         await bridge.performSingleScanForTesting()
         XCTAssertTrue(store.pendingInteractions.isEmpty)
         XCTAssertFalse(store.isInteractionSeenForTesting(bgCard.requestId))
+    }
+
+    func testForegroundMountedApprovalSuppressesNativeWaitingUserStrip() throws {
+        let store = makeStore()
+        store.setForegroundDeferralMode(.guiOnly)
+        store.frontmostAppOverrideForTesting = (bundleId: "com.google.antigravity", appName: "Antigravity")
+        let session = try makeAntigravityWaitingSession(sessionId: "agy-fg-strip-1")
+        let workspaceJson = """
+        {
+          "id": "ws-fg-strip-1",
+          "projectName": "projectA",
+          "cwd": "/Users/dev/projectA",
+          "agentTypes": ["antigravity"],
+          "primarySessionId": "agy-fg-strip-1",
+          "isBusy": true,
+          "activeWorkerCount": 1,
+          "totalSessionCount": 1,
+          "health": "healthy",
+          "lastActivityAt": 1759260120000,
+          "headline": "waiting",
+          "waves": [
+            {
+              "id": "wave-fg-strip-1",
+              "primarySessionId": "agy-fg-strip-1",
+              "agentTypes": ["antigravity"],
+              "isRunning": true,
+              "startedAt": 1759260100000,
+              "workers": [
+                {
+                  "sessionId": "agy-fg-strip-1",
+                  "agentType": "antigravity",
+                  "role": "worker",
+                  "roleTitle": "Agent",
+                  "promptSnippet": "run task",
+                  "liveState": "waiting_user",
+                  "isRunning": true,
+                  "health": "healthy",
+                  "evidenceLevel": "static_only",
+                  "startedAt": 1759260100000
+                }
+              ]
+            }
+          ]
+        }
+        """
+        let workspace = try JSONDecoder().decode(WorkspaceSummary.self, from: Data(workspaceJson.utf8))
+        store.applySnapshot(sessions: [session], workspaces: [workspace])
+        store.updateAntigravityMountObservation(
+            mountedCleanSessionIds: [],
+            allMountedSessionIds: ["agy-fg-strip-1"],
+            mountedApprovalSessionIds: ["agy-fg-strip-1"],
+            isTurboMode: false
+        )
+        let wave = try XCTUnwrap(store.workspaces.first?.waves.first)
+
+        XCTAssertTrue(
+            store.isWaveWaitingUserSuppressedByForeground(wave, in: workspace),
+            "AGY 在前台且物理审批卡已挂载在眼前时，应抑制卡片内冗余的『去原窗口确认』蓝条"
+        )
+        store.frontmostAppOverrideForTesting = (bundleId: "com.google.Chrome", appName: "Google Chrome")
+        XCTAssertFalse(store.isWaveWaitingUserSuppressedByForeground(wave, in: workspace))
+        store.frontmostAppOverrideForTesting = (bundleId: "com.google.antigravity", appName: "Antigravity")
+        store.setForegroundDeferralMode(.off)
+        XCTAssertFalse(store.isWaveWaitingUserSuppressedByForeground(wave, in: workspace))
     }
 
     func testWaitingUserAutoExpandDefersWhenDesktopHostIsFrontmost() throws {

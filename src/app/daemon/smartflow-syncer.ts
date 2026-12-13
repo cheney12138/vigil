@@ -10,6 +10,9 @@ const DEFAULT_MIN_COOLDOWN_MS = 5 * 60 * 1000;
 const DEFAULT_LOOKBACK_DAYS = 14;
 const DEFAULT_SYNC_TIMEOUT_MS = 30_000;
 const DEFAULT_MINE_TIMEOUT_MS = 45_000;
+const DEFAULT_COMPACT_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_COMPACT_RETAIN_DAYS = 45;
+const DEFAULT_COMPACT_TIMEOUT_MS = 30_000;
 
 export interface SmartFlowSyncSummary {
   readonly syncedFiles: number;
@@ -29,6 +32,10 @@ export interface SmartFlowBackgroundSyncerOptions {
   readonly lookbackDays?: number;
   readonly syncTimeoutMs?: number;
   readonly mineTimeoutMs?: number;
+  readonly compactIntervalMs?: number;
+  readonly compactRetainDays?: number;
+  readonly compactTimeoutMs?: number;
+  readonly enableAutoCompact?: boolean;
   readonly runner?: (args: readonly string[], timeoutMs: number) => Promise<string>;
   readonly onSynced?: (summary: SmartFlowSyncSummary) => void;
   readonly onIdleAfterSync?: (summary: SmartFlowSyncSummary) => Promise<void> | void;
@@ -122,6 +129,10 @@ export class SmartFlowBackgroundSyncer {
   private readonly lookbackDays: number;
   private readonly syncTimeoutMs: number;
   private readonly mineTimeoutMs: number;
+  private readonly compactIntervalMs: number;
+  private readonly compactRetainDays: number;
+  private readonly compactTimeoutMs: number;
+  private readonly enableAutoCompact: boolean;
   private readonly runner: (args: readonly string[], timeoutMs: number) => Promise<string>;
 
   private initialTimer: ReturnType<typeof setTimeout> | undefined;
@@ -129,7 +140,9 @@ export class SmartFlowBackgroundSyncer {
   private debounceTimer: ReturnType<typeof setTimeout> | undefined;
   private activeChild: ChildProcess | undefined;
   private inFlightPromise: Promise<SmartFlowSyncSummary | undefined> | undefined;
+  private compactInFlight: Promise<boolean> | undefined;
   private lastCompletedAtMs: number | undefined;
+  private lastCompactAtMs: number;
   private stopped = false;
 
   constructor(options: SmartFlowBackgroundSyncerOptions = {}) {
@@ -145,6 +158,26 @@ export class SmartFlowBackgroundSyncer {
     this.lookbackDays = options.lookbackDays ?? DEFAULT_LOOKBACK_DAYS;
     this.syncTimeoutMs = options.syncTimeoutMs ?? DEFAULT_SYNC_TIMEOUT_MS;
     this.mineTimeoutMs = options.mineTimeoutMs ?? DEFAULT_MINE_TIMEOUT_MS;
+    this.compactIntervalMs =
+      options.compactIntervalMs !== undefined &&
+      Number.isFinite(options.compactIntervalMs) &&
+      options.compactIntervalMs > 0
+        ? Math.floor(options.compactIntervalMs)
+        : DEFAULT_COMPACT_INTERVAL_MS;
+    this.compactRetainDays =
+      options.compactRetainDays !== undefined &&
+      Number.isFinite(options.compactRetainDays) &&
+      options.compactRetainDays >= 1
+        ? Math.floor(options.compactRetainDays)
+        : DEFAULT_COMPACT_RETAIN_DAYS;
+    this.compactTimeoutMs =
+      options.compactTimeoutMs !== undefined &&
+      Number.isFinite(options.compactTimeoutMs) &&
+      options.compactTimeoutMs > 0
+        ? Math.floor(options.compactTimeoutMs)
+        : DEFAULT_COMPACT_TIMEOUT_MS;
+    this.enableAutoCompact = options.enableAutoCompact ?? true;
+    this.lastCompactAtMs = Date.now();
     this.runner = options.runner ?? ((args, timeoutMs) => this.runCli(args, timeoutMs));
   }
 
@@ -260,6 +293,47 @@ export class SmartFlowBackgroundSyncer {
     return this.runOnce();
   }
 
+  async runCompactNow(): Promise<boolean> {
+    if (this.stopped) {
+      return false;
+    }
+    if (this.usingDefaultRunner && !existsSync(this.cliPath)) {
+      return false;
+    }
+    if (this.compactInFlight !== undefined) {
+      return this.compactInFlight;
+    }
+
+    const promise = (async (): Promise<boolean> => {
+      try {
+        await this.runner(
+          ['compact', '--retain-days', String(this.compactRetainDays), '--json'],
+          this.compactTimeoutMs,
+        );
+        return true;
+      } catch (error) {
+        if (!this.stopped) {
+          const detail = error instanceof Error ? error.message : String(error);
+          try {
+            this.options.onError?.(`smartflow compact error: ${detail}`);
+          } catch {
+            // Never allow error callback exceptions to escape background syncer
+          }
+        }
+        return false;
+      } finally {
+        this.lastCompactAtMs = Date.now();
+      }
+    })().finally(() => {
+      if (this.compactInFlight === promise) {
+        this.compactInFlight = undefined;
+      }
+    });
+
+    this.compactInFlight = promise;
+    return promise;
+  }
+
   private async executeRunOnce(): Promise<SmartFlowSyncSummary | undefined> {
     const startedAt = Date.now();
     try {
@@ -305,6 +379,13 @@ export class SmartFlowBackgroundSyncer {
           const detail = idleError instanceof Error ? idleError.message : String(idleError);
           this.options.onError?.(`idle semantic judge error: ${detail}`);
         }
+      }
+      if (
+        !this.stopped &&
+        this.enableAutoCompact &&
+        Date.now() - this.lastCompactAtMs >= this.compactIntervalMs
+      ) {
+        await this.runCompactNow();
       }
       return summary;
     } catch (error) {

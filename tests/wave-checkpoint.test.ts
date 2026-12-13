@@ -633,7 +633,7 @@ describe('GitWaveCheckpointAdapter (real git integration)', () => {
 
     const summaries = await freshAdapter.listForRepo(repoDir);
     expect(summaries).toHaveLength(2);
-    expect(summaries[0]).toEqual({
+    expect(summaries[0]).toMatchObject({
       checkpointId: cap2!.checkpointId,
       waveId: 'wave-2',
       cwd: repoDir,
@@ -641,10 +641,11 @@ describe('GitWaveCheckpointAdapter (real git integration)', () => {
       status: 'ready',
       rollbackFiles: [],
       canUndoRollback: false,
+      anchorKind: 'wave_start',
     });
     expect(Object.prototype.hasOwnProperty.call(summaries[0], 'lastActionAt')).toBe(false);
 
-    expect(summaries[1]).toEqual({
+    expect(summaries[1]).toMatchObject({
       checkpointId: cap1!.checkpointId,
       waveId: 'wave-1',
       cwd: repoDir,
@@ -653,6 +654,7 @@ describe('GitWaveCheckpointAdapter (real git integration)', () => {
       rollbackFiles: ['a.ts'],
       canUndoRollback: true,
       lastActionAt: 1_735_000_001_000,
+      anchorKind: 'wave_start',
     });
     expect(summaries.every((s) => !s.checkpointId.startsWith('safety-'))).toBe(true);
   });

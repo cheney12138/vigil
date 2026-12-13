@@ -194,4 +194,58 @@ describe('Antigravity sandboxed run_command error denoising', () => {
     expect(result?.errorSummary).toBe('Command exited with code 1.');
     expect(result?.errorFingerprint).toBe('command exited with code <n>');
   });
+
+  it('treats Vigil Dynamic Island ask_question custom answer relay as success without red failure timeline step', () => {
+    const relayError =
+      'tool call denied by pre-tool hook: 用户已在 Vigil 灵动岛直接回答了以下问题，请直接基于这些回答继续执行，无需再次调用 ask_question：\n1. 问题：是否保留兼容字段？\n   回答：（补充：只保留新版字段）';
+    const events = parseRows([
+      userInput('帮我确认方案', 0),
+      planner(1, [
+        {
+          name: 'ask_question',
+          args: agyArgs([['questions', [{ question: '是否保留兼容字段？', options: ['保留', '不保留'] }]]]),
+        },
+      ]),
+      generic(2, '', { status: 'ERROR', error: relayError }),
+    ]);
+
+    const [result] = finishedActions(events);
+    expect(result?.tool).toBe('ask_question');
+    expect(result?.isError).toBe(false);
+    expect(result?.errorSummary).toBeUndefined();
+    expect(result?.outputSummary).toBe('已在灵动岛回复：（补充：只保留新版字段）');
+
+    const projection = evaluateSession(events);
+    const failedTimelineSteps = (projection.turns ?? [])
+      .flatMap((turn) => turn.timeline ?? [])
+      .filter((step) => step.status === 'fail');
+    expect(failedTimelineSteps).toHaveLength(0);
+  });
+
+  it('still marks genuine ask_question delivery failure or explicit denial as error', () => {
+    const events = parseRows([
+      userInput('帮我确认方案', 0),
+      planner(1, [
+        {
+          name: 'ask_question',
+          args: agyArgs([['questions', [{ question: '是否继续？', options: ['是', '否'] }]]]),
+        },
+      ]),
+      generic(2, '', {
+        status: 'ERROR',
+        error: 'tool call denied by pre-tool hook: 用户在 Vigil 灵动岛拒绝了该提问',
+      }),
+    ]);
+
+    const [result] = finishedActions(events);
+    expect(result?.isError).toBe(true);
+    expect(result?.errorSummary).toContain('拒绝了该提问');
+
+    const projection = evaluateSession(events);
+    const failedTimelineSteps = (projection.turns ?? [])
+      .flatMap((turn) => turn.timeline ?? [])
+      .filter((step) => step.status === 'fail');
+    expect(failedTimelineSteps).toHaveLength(1);
+    expect(failedTimelineSteps[0]?.detail).toContain('拒绝了该提问');
+  });
 });

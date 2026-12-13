@@ -81,7 +81,9 @@ function parseArgv(argv: string[]): ParsedArgs {
           key !== "ab" &&
           key !== "disable" &&
           key !== "list" &&
-          key !== "sync"
+          key !== "sync" &&
+          key !== "no-prune" &&
+          key !== "no-vacuum"
         ) {
           flags[key] = next;
           i++;
@@ -215,11 +217,19 @@ export function createDefaultSources(): TraceSource[] {
   ];
 }
 
+function fmtBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${Math.round(bytes)} B`;
+}
+
 function printUsage(): void {
   console.log(`SmartFlow CLI (Phase 1)
 
 Usage:
   sf sync [--days 30 | --all] [--agent pi|multica|claude|codex|antigravity|workbuddy|dsh|copilot] [--rebuild] [--db <path>]
+  sf compact [--retain-days 45] [--no-prune] [--no-vacuum] [--json] [--db <path>]
   sf search "<query>" [--ok] [--err] [--agent pi|multica|claude|codex|antigravity|workbuddy|dsh|copilot] [--project <key>] [--limit 20] [--db <path>]
   sf stats [--days 30 | --all] [--raw-errors] [--db <path>]
   sf mine [--project <key>] [--top 15] [--pool] [--show-corrections] [--db <path>]
@@ -1229,6 +1239,44 @@ async function main(): Promise<void> {
           }
         }
       }
+      return;
+    }
+
+    if (command === "compact") {
+      let retainDays = 45;
+      if (typeof flags["retain-days"] === "string") {
+        const parsed = Number(flags["retain-days"]);
+        if (!Number.isFinite(parsed)) {
+          console.error(`Invalid --retain-days: ${flags["retain-days"]}`);
+          process.exitCode = 1;
+          return;
+        }
+        retainDays = parsed;
+      }
+      const prune = !flags["no-prune"];
+      const vacuum = !flags["no-vacuum"];
+
+      const res = store.compactStorage({ retainDays, prune, vacuum });
+
+      if (flags.json) {
+        console.log(JSON.stringify(res, null, 2));
+        return;
+      }
+
+      const pct =
+        res.beforeBytes > 0
+          ? ((res.savedBytes / res.beforeBytes) * 100).toFixed(1)
+          : "0.0";
+      console.log(`SmartFlow Compact | DB: ${dbPath}`);
+      console.log(
+        `  Size: ${fmtBytes(res.beforeBytes)} -> ${fmtBytes(res.afterBytes)} (saved ${fmtBytes(res.savedBytes)}, -${pct}%) | vacuumed=${res.vacuumed}`,
+      );
+      console.log(
+        `  FTS5 migrated=${res.migratedFts} | dedupedExecArgs=${res.dedupedExecArgs} | trimmedMutateArgs=${res.trimmedMutateArgs} | trimmedTurns=${res.trimmedTurns}`,
+      );
+      console.log(
+        `  Pruned: sessions=${res.prunedSessions}, turns=${res.prunedTurns}, invocations=${res.prunedInvocations}, rawSignals=${res.prunedSignals}`,
+      );
       return;
     }
 

@@ -1,8 +1,16 @@
+import {
+  buildWorkspaceSummaries,
+  evaluateTopologyShadowTraces,
+  type WorkWaveSessionInput,
+} from '../../src/domain/index.js';
 import type {
   HealthLevel,
+  ImmuneCounterfactualStatus,
+  ImmuneRuleId,
   ProcessProbeResult,
   SessionHygieneLevel,
   StopAttributionKind,
+  SubagentReconciliationVerdict,
   WorkWaveMode,
 } from '../../src/domain/types.js';
 
@@ -11,7 +19,9 @@ export type GoldenCategory =
   | 'wave_clustering'
   | 'telemetry_hygiene'
   | 'stalled_probe'
-  | 'error_loop';
+  | 'error_loop'
+  | 'immune_shadow'
+  | 'multi_agent_topology';
 
 export interface GoldenExpectation {
   readonly waveCount?: number;
@@ -30,6 +40,15 @@ export interface GoldenExpectation {
   readonly titleContains?: readonly string[];
   readonly probeVerdict?: ProcessProbeResult['verdict'];
   readonly hasErrorLoop?: boolean;
+  /** `null` strictly requires no shadow immune trigger (`undefined`). */
+  readonly shadowRuleId?: ImmuneRuleId | null;
+  readonly counterfactualStatus?: ImmuneCounterfactualStatus;
+  readonly expectedBottleneckNodeId?: string;
+  readonly expectedBottleneckRemediationNonEmpty?: boolean;
+  readonly expectedDiscrepancyCount?: number;
+  readonly expectedNodeVerdicts?: Readonly<Record<string, SubagentReconciliationVerdict>>;
+  readonly expectedTopologyShadowRuleIds?: readonly string[];
+  readonly forbiddenTopologyShadowRuleIds?: readonly string[];
 }
 
 export interface GoldenObservedResult {
@@ -46,13 +65,22 @@ export interface GoldenObservedResult {
   readonly title?: string;
   readonly probeVerdict?: ProcessProbeResult['verdict'];
   readonly hasErrorLoop?: boolean;
+  readonly shadowRuleId?: ImmuneRuleId | null;
+  readonly counterfactualStatus?: ImmuneCounterfactualStatus;
+  readonly bottleneckNodeId?: string;
+  readonly bottleneckRemediationPrompt?: string;
+  readonly discrepancyCount?: number;
+  readonly nodeVerdicts?: Readonly<Record<string, SubagentReconciliationVerdict>>;
+  readonly topologyShadowRuleIds?: readonly string[];
 }
 
 export interface GoldenCase {
   readonly id: string;
   readonly title: string;
   readonly category: GoldenCategory;
-  readonly run: () => GoldenObservedResult;
+  readonly run?: () => GoldenObservedResult;
+  readonly topologySessions?: readonly WorkWaveSessionInput[];
+  readonly topologyNowMs?: number;
   readonly expect: GoldenExpectation;
 }
 
@@ -80,8 +108,62 @@ function isAlertHygiene(level: SessionHygieneLevel | undefined): boolean {
   return level === 'watch' || level === 'rollover_recommended';
 }
 
+function runTopologyGoldenCase(testCase: GoldenCase): GoldenObservedResult {
+  const sessions = testCase.topologySessions ?? [];
+  const workspaces = buildWorkspaceSummaries(
+    sessions,
+    testCase.topologyNowMs !== undefined ? { nowMs: testCase.topologyNowMs } : undefined,
+  );
+  const allWaves = workspaces.flatMap((ws) => ws.waves);
+  const wave = allWaves.find((item) => item.topology !== undefined) ?? allWaves[0];
+  const topology = wave?.topology;
+  if (wave === undefined || topology === undefined) {
+    return {
+      waveCount: allWaves.length,
+      ...(wave === undefined ? {} : { waveMode: wave.mode, health: wave.health }),
+    };
+  }
+
+  const traces = evaluateTopologyShadowTraces(topology, {
+    waveId: wave.id,
+    sessionId: wave.primarySessionId,
+    agent: wave.orchestratorAgentType ?? wave.agentTypes[0] ?? 'unknown',
+    timestamp: testCase.topologyNowMs ?? wave.startedAt,
+  });
+
+  const nodeVerdicts: Record<string, SubagentReconciliationVerdict> = {};
+  for (const node of topology.nodes) {
+    nodeVerdicts[node.id] = node.reconciliation.verdict;
+  }
+
+  const bottleneckNode =
+    topology.summary.bottleneckNodeId !== undefined
+      ? topology.nodes.find((node) => node.id === topology.summary.bottleneckNodeId)
+      : undefined;
+
+  return {
+    waveCount: allWaves.length,
+    waveMode: wave.mode,
+    health: wave.health,
+    ...(topology.summary.bottleneckNodeId === undefined
+      ? {}
+      : { bottleneckNodeId: topology.summary.bottleneckNodeId }),
+    ...(bottleneckNode?.remediationPrompt === undefined
+      ? {}
+      : { bottleneckRemediationPrompt: bottleneckNode.remediationPrompt }),
+    discrepancyCount: topology.summary.discrepancyNodes,
+    nodeVerdicts,
+    topologyShadowRuleIds: traces.map((trace) => trace.ruleId),
+  };
+}
+
 function evaluateCase(testCase: GoldenCase): GoldenCaseResult {
-  const observed = testCase.run();
+  const observed =
+    testCase.run !== undefined
+      ? testCase.run()
+      : testCase.topologySessions !== undefined
+        ? runTopologyGoldenCase(testCase)
+        : {};
   const expected = testCase.expect;
   const failures: string[] = [];
   let falsePositive = false;
@@ -281,6 +363,106 @@ function evaluateCase(testCase: GoldenCase): GoldenCaseResult {
       falsePositive = true;
     } else if (expected.hasErrorLoop && !observed.hasErrorLoop) {
       falseNegative = true;
+    }
+  }
+
+  if (expected.shadowRuleId !== undefined) {
+    const observedRule = observed.shadowRuleId ?? null;
+    if (expected.shadowRuleId === null) {
+      if (observedRule !== null) {
+        failures.push(`shadowRuleId: expected null/undefined, got ${observedRule}`);
+        falsePositive = true;
+      }
+    } else if (observedRule !== expected.shadowRuleId) {
+      failures.push(`shadowRuleId: expected ${expected.shadowRuleId}, got ${String(observedRule)}`);
+      if (observedRule === null) {
+        falseNegative = true;
+      }
+    }
+  }
+
+  if (
+    expected.counterfactualStatus !== undefined &&
+    observed.counterfactualStatus !== expected.counterfactualStatus
+  ) {
+    failures.push(
+      `counterfactualStatus: expected ${expected.counterfactualStatus}, got ${String(observed.counterfactualStatus)}`,
+    );
+  }
+
+  if (expected.expectedBottleneckNodeId !== undefined) {
+    if (observed.bottleneckNodeId !== expected.expectedBottleneckNodeId) {
+      failures.push(
+        `bottleneckNodeId: expected ${expected.expectedBottleneckNodeId}, got ${String(observed.bottleneckNodeId)}`,
+      );
+      if (observed.bottleneckNodeId === undefined) {
+        falseNegative = true;
+      }
+    }
+  }
+
+  if (
+    expected.expectedBottleneckRemediationNonEmpty === true &&
+    (observed.bottleneckRemediationPrompt ?? '').trim().length === 0
+  ) {
+    failures.push('bottleneckRemediationPrompt: expected non-empty remediationPrompt');
+    falseNegative = true;
+  }
+
+  if (expected.expectedDiscrepancyCount !== undefined) {
+    if (observed.discrepancyCount !== expected.expectedDiscrepancyCount) {
+      failures.push(
+        `discrepancyCount: expected ${expected.expectedDiscrepancyCount}, got ${String(observed.discrepancyCount)}`,
+      );
+      if (expected.expectedDiscrepancyCount === 0 && (observed.discrepancyCount ?? 0) > 0) {
+        falsePositive = true;
+      } else if (expected.expectedDiscrepancyCount > 0 && (observed.discrepancyCount ?? 0) === 0) {
+        falseNegative = true;
+      }
+    }
+  }
+
+  if (expected.expectedNodeVerdicts !== undefined) {
+    for (const [nodeId, expectedVerdict] of Object.entries(expected.expectedNodeVerdicts)) {
+      const actualVerdict = observed.nodeVerdicts?.[nodeId];
+      if (actualVerdict !== expectedVerdict) {
+        failures.push(
+          `nodeVerdicts[${nodeId}]: expected ${expectedVerdict}, got ${String(actualVerdict)}`,
+        );
+        const expectedHealthy =
+          expectedVerdict === 'read_only' || expectedVerdict === 'verified_pass';
+        const actualFlagged =
+          actualVerdict === 'unverified_claim' || actualVerdict === 'failing_claim';
+        if (expectedHealthy && actualFlagged) {
+          falsePositive = true;
+        } else if (!expectedHealthy && (actualVerdict === 'read_only' || actualVerdict === 'verified_pass' || actualVerdict === undefined)) {
+          falseNegative = true;
+        }
+      }
+    }
+  }
+
+  if (expected.expectedTopologyShadowRuleIds !== undefined) {
+    const actualRuleIds = new Set(observed.topologyShadowRuleIds ?? []);
+    for (const ruleId of expected.expectedTopologyShadowRuleIds) {
+      if (!actualRuleIds.has(ruleId)) {
+        failures.push(
+          `topologyShadowRuleIds: expected to include ${ruleId}, got ${JSON.stringify(observed.topologyShadowRuleIds ?? [])}`,
+        );
+        falseNegative = true;
+      }
+    }
+  }
+
+  if (expected.forbiddenTopologyShadowRuleIds !== undefined) {
+    const actualRuleIds = new Set(observed.topologyShadowRuleIds ?? []);
+    for (const forbiddenRuleId of expected.forbiddenTopologyShadowRuleIds) {
+      if (actualRuleIds.has(forbiddenRuleId)) {
+        failures.push(
+          `topologyShadowRuleIds: expected NOT to include ${forbiddenRuleId}, got ${JSON.stringify(observed.topologyShadowRuleIds ?? [])}`,
+        );
+        falsePositive = true;
+      }
     }
   }
 

@@ -9,11 +9,12 @@
 // 4. UTF-8 安全字节偏移尾随 + 截断 `reset: true` 全量重放 + `watchFile(filePath)`。
 // ============================================================================
 
-import { open, readdir, readFile, stat } from 'node:fs/promises';
+import { open, readdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 
 import type { FactEvent } from '../../domain/types.js';
 import type { LiveFactsBatch, LiveIngestionPort } from '../../ports/live.js';
+import { readFileLinesChunked } from '../shared/chunked-file-reader.js';
 import {
   defaultWorkBuddyProjectsDir,
   defaultWorkBuddyRoot,
@@ -30,6 +31,7 @@ import {
 const DEFAULT_POLL_INTERVAL_MS = 800;
 const DEFAULT_MAX_ACTIVE_FILES = 16;
 const DEFAULT_ACTIVE_WINDOW_MS = 12 * 60 * 60 * 1000;
+const DB_REFRESH_TTL_MS = 10_000;
 const MAX_WALK_DEPTH = 4;
 const NEWLINE = 0x0a;
 
@@ -62,6 +64,8 @@ export class WorkBuddyLiveTailer implements LiveIngestionPort {
   private readonly tracked = new Map<string, FileCursor>();
   private readonly pendingWatch = new Set<string>();
   private dbSessions: ReadonlyMap<string, WorkBuddyDbSessionMeta> = new Map();
+  private dbSignature: string | undefined;
+  private lastDbRefreshAt = 0;
 
   private onBatch: ((batch: LiveFactsBatch) => void) | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
@@ -101,7 +105,7 @@ export class WorkBuddyLiveTailer implements LiveIngestionPort {
     this.onBatch = onBatch;
     this.running = true;
 
-    this.refreshDbSessions();
+    await this.refreshDbSessions(true);
     await this.loadExplicitFiles(this.pendingWatch);
     this.pendingWatch.clear();
     await this.discoverNewFiles();
@@ -124,6 +128,8 @@ export class WorkBuddyLiveTailer implements LiveIngestionPort {
     this.ticking = false;
     this.tracked.clear();
     this.pendingWatch.clear();
+    this.dbSignature = undefined;
+    this.lastDbRefreshAt = 0;
   }
 
   async watchFile(filePath: string): Promise<void> {
@@ -132,7 +138,7 @@ export class WorkBuddyLiveTailer implements LiveIngestionPort {
       this.pendingWatch.add(resolved);
       return;
     }
-    this.refreshDbSessions();
+    await this.refreshDbSessions(false);
     const existing = this.tracked.get(resolved);
     if (existing !== undefined) {
       await this.refresh(existing);
@@ -143,7 +149,21 @@ export class WorkBuddyLiveTailer implements LiveIngestionPort {
     await this.replayFull(cursor);
   }
 
-  private refreshDbSessions(): void {
+  private async refreshDbSessions(force: boolean): Promise<void> {
+    const dbPath = path.join(this.workBuddyRoot, 'workbuddy.db');
+    const [dbStat, walStat] = await Promise.all([
+      stat(dbPath).catch(() => undefined),
+      stat(`${dbPath}-wal`).catch(() => undefined),
+    ]);
+    const sig =
+      `${dbStat !== undefined ? `${dbStat.mtimeMs}:${dbStat.size}` : 'missing'}|` +
+      `${walStat !== undefined ? `${walStat.mtimeMs}:${walStat.size}` : 'missing'}`;
+    const now = Date.now();
+    if (!force && sig === this.dbSignature && now - this.lastDbRefreshAt < DB_REFRESH_TTL_MS) {
+      return;
+    }
+    this.dbSignature = sig;
+    this.lastDbRefreshAt = now;
     this.dbSessions = readWorkBuddySessions({ workBuddyRoot: this.workBuddyRoot });
   }
 
@@ -181,7 +201,7 @@ export class WorkBuddyLiveTailer implements LiveIngestionPort {
     if (!this.running || this.ticking) return;
     this.ticking = true;
     try {
-      this.refreshDbSessions();
+      await this.refreshDbSessions(false);
       for (const cursor of [...this.tracked.values()]) {
         if (!this.running) return;
         const dbMeta = this.lookupDbMeta(cursor.filePath);
@@ -281,28 +301,44 @@ export class WorkBuddyLiveTailer implements LiveIngestionPort {
   }
 
   private async replayFull(cursor: FileCursor): Promise<void> {
-    let buffer: Buffer;
+    const parser = this.createParser(cursor.filePath);
+    const events: FactEvent[] = [];
+    const warnings: string[] = [];
+    let batchLines: string[] = [];
+    let batchChars = 0;
+    const flushBatch = (): void => {
+      if (batchLines.length === 0) return;
+      const res = parser.feed(batchLines.join('\n'));
+      for (const ev of res.events) events.push(ev);
+      for (const w of res.warnings) warnings.push(w);
+      batchLines = [];
+      batchChars = 0;
+    };
+
+    let readResult;
     try {
-      buffer = await readFile(cursor.filePath);
+      readResult = await readFileLinesChunked(cursor.filePath, (line) => {
+        batchLines.push(line);
+        batchChars += line.length;
+        if (batchChars >= 128 * 1024) {
+          flushBatch();
+        }
+      });
     } catch {
       this.tracked.delete(cursor.filePath);
       return;
     }
 
-    const lastNewline = buffer.lastIndexOf(NEWLINE);
-    const completeEnd = lastNewline >= 0 ? lastNewline + 1 : 0;
-    const completeText = completeEnd > 0 ? buffer.subarray(0, completeEnd).toString('utf8') : '';
-    const tail = completeEnd > 0 ? buffer.subarray(completeEnd) : buffer;
+    cursor.byteOffset = readResult.nextOffset;
+    cursor.remainder = readResult.remainderBytes;
+    cursor.parser = parser;
 
-    cursor.byteOffset = completeEnd;
-    cursor.remainder = Buffer.from(tail);
-    cursor.parser = this.createParser(cursor.filePath);
-
-    if (completeEnd === 0) {
+    if (readResult.nextOffset === 0) {
+      cursor.ready = false;
       return;
     }
 
-    const { events, warnings } = cursor.parser.feed(completeText);
+    flushBatch();
     cursor.ready = true;
 
     let finalEvents = events;

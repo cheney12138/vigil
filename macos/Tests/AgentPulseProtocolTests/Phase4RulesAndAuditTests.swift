@@ -472,7 +472,7 @@ final class Phase4RulesAndAuditTests: XCTestCase {
         XCTAssertTrue(SettingsTab.primaryTabs.contains(.rulesAndAudit))
         XCTAssertTrue(SettingsTab.primaryTabs.contains(.assets))
         XCTAssertEqual(SettingsTab.rulesAndAudit.title, "安全拦截")
-        XCTAssertEqual(SettingsTab.automation.title, "运行与守护")
+        XCTAssertEqual(SettingsTab.automation.title, "自动化与通知")
     }
 
     @MainActor
@@ -1123,13 +1123,13 @@ final class Phase4RulesAndAuditTests: XCTestCase {
 
         nav.selectRulesSubtab(.hostNativeForward)
         XCTAssertTrue(nav.canGoBack)
-        XCTAssertEqual(nav.previousRouteLabel, "安全拦截 · Vigil 前置拦截")
+        XCTAssertEqual(nav.previousRouteLabel, "安全拦截 · 命令与代码拦截")
 
         nav.focusAgentSource("claude-code")
         XCTAssertEqual(nav.selectedTab, .dataSources)
         XCTAssertEqual(nav.dataSourcesSubtab, .agents)
         XCTAssertEqual(nav.focusedSourceId, "claude-code")
-        XCTAssertEqual(nav.previousRouteLabel, "安全拦截 · 原生弹窗与 Hook")
+        XCTAssertEqual(nav.previousRouteLabel, "安全拦截 · 窗口弹窗与 Hook")
 
         nav.goBack()
         XCTAssertEqual(nav.selectedTab, .rulesAndAudit)
@@ -1158,7 +1158,7 @@ final class Phase4RulesAndAuditTests: XCTestCase {
         nav.navigate(to: .automation)
         XCTAssertFalse(nav.canGoForward)
         XCTAssertNil(nav.nextRouteLabel)
-        XCTAssertEqual(nav.previousRouteLabel, "安全拦截 · Vigil 前置拦截")
+        XCTAssertEqual(nav.previousRouteLabel, "安全拦截 · 命令与代码拦截")
     }
 
     @MainActor
@@ -1533,5 +1533,99 @@ final class Phase4RulesAndAuditTests: XCTestCase {
         let brokenLevel = HookHealthDisplayHelper.coexistenceLevel(for: brokenIssue)
         XCTAssertEqual(brokenLevel, .broken)
         XCTAssertEqual(HookHealthDisplayHelper.coexistingPillTitle(for: brokenLevel), "程序已失效")
+    }
+
+    // MARK: - 10. Antigravity Island Question Reply Toggle
+
+    @MainActor
+    func testAgyIslandQuestionReplyEnabledDefaultPersistenceAndIpcEncoding() throws {
+        let defaults = makeIsolatedDefaults()
+        let guardConfigURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vigil-agy-reply-guard-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: guardConfigURL) }
+
+        let client = PulseSocketClient(socketPath: "/tmp/agent-pulse-phase4-agy-reply-\(UUID().uuidString).sock")
+        let recorder = JsonLineRecorder()
+        client.onSendRawJsonForTesting = { line in
+            recorder.append(line)
+        }
+
+        let store = PulseStore(
+            socketPath: client.socketPath,
+            client: client,
+            userDefaults: defaults,
+            guardConfigURL: guardConfigURL
+        )
+        defer { store.setConnectedRunningForTesting(false) }
+
+        XCTAssertTrue(store.agyIslandQuestionReplyEnabled)
+        XCTAssertNil(defaults.object(forKey: VigilPreferenceKeys.agyIslandQuestionReplyEnabled))
+
+        store.setConnectedRunningForTesting(true)
+        store.setAgyIslandQuestionReplyEnabled(false)
+
+        XCTAssertFalse(store.agyIslandQuestionReplyEnabled)
+        XCTAssertEqual(
+            defaults.object(forKey: VigilPreferenceKeys.agyIslandQuestionReplyEnabled) as? Bool,
+            false
+        )
+
+        let offPayload = try decodeJsonObject(try XCTUnwrap(recorder.last()))
+        XCTAssertEqual(offPayload["type"] as? String, "runtime_guardrail_config")
+        XCTAssertEqual(offPayload["agyIslandQuestionReplyEnabled"] as? Bool, false)
+
+        let guardData = try Data(contentsOf: guardConfigURL)
+        let guardJson = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: guardData) as? [String: Any]
+        )
+        XCTAssertEqual(guardJson["agyIslandQuestionReplyEnabled"] as? Bool, false)
+
+        let reloaded = PulseStore(
+            socketPath: client.socketPath,
+            client: PulseSocketClient(socketPath: client.socketPath),
+            userDefaults: defaults
+        )
+        XCTAssertFalse(reloaded.agyIslandQuestionReplyEnabled)
+
+        store.resetPreferencesToDefaults()
+        XCTAssertTrue(store.agyIslandQuestionReplyEnabled)
+        XCTAssertEqual(
+            defaults.object(forKey: VigilPreferenceKeys.agyIslandQuestionReplyEnabled) as? Bool,
+            true
+        )
+
+        let resetPayload = try decodeJsonObject(try XCTUnwrap(recorder.last()))
+        XCTAssertEqual(resetPayload["type"] as? String, "runtime_guardrail_config")
+        XCTAssertEqual(resetPayload["agyIslandQuestionReplyEnabled"] as? Bool, true)
+    }
+
+    @MainActor
+    func testRulesAndAuditHostNativeForwardAgyQuestionReplyToggleRendersOffscreenCleanly() throws {
+        let store = PulseStore(
+            socketPath: "/tmp/agent-pulse-phase4-agy-toggle-render-\(UUID().uuidString).sock",
+            userDefaults: makeIsolatedDefaults()
+        )
+        store.setAgyIslandQuestionReplyEnabled(false)
+
+        let monitor = AccessibilityTrustMonitor()
+        let nav = SettingsNavigationModel(initialTab: .rulesAndAudit)
+        let view = ScrollView(.vertical) {
+            RulesAndAuditView(
+                store: store,
+                navigation: nav,
+                accessibilityMonitor: monitor,
+                initialSubtab: .hostNativeForward
+            )
+            .padding(24)
+        }
+        .frame(width: 760, height: 640)
+        .background(VigilSettingsTheme.contentBackground)
+        .environment(\.colorScheme, .dark)
+
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 2.0
+        let cgImage = try XCTUnwrap(renderer.cgImage)
+        XCTAssertEqual(cgImage.width, 760 * 2)
+        XCTAssertEqual(cgImage.height, 640 * 2)
     }
 }

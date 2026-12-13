@@ -2043,6 +2043,307 @@ describe('evaluateSessionHygiene', () => {
     expect(floorBloatWithDrift.summary).toContain('高水位叠加报错循环');
     expect(floorBloatWithDrift.summary).not.toContain('重复读');
   });
+
+  it('escalates converged multi-watch sessions to rollover_recommended without 0.4s latency boundary flickering', () => {
+    // Exact real-world compound case: >250K context + >2.5x latency 0.4s shy of 15s (14.6s) + >10 compactions + >50MB log
+    const compound4Watch = evaluateSessionHygiene({
+      sessionId: 'sess-compound-4-watch',
+      telemetry: {
+        compactionCount: 11,
+        latestContextTokens: 280_000,
+        contextWindowTokens: 1_000_000,
+        contextFillRatio: 0.28,
+        postCompactionFloorTokens: 52_000,
+        postCompactionFloorRatio: 0.052,
+        recentCacheHitRatio: 0.96,
+        recentUncachedTokens: 10_000,
+        cacheMissStreak: 0,
+        sessionAgeHours: 6.5,
+        turnCount: 52,
+        latencySampleCount: 14,
+        earlyMedianLatencyMs: 5_400,
+        recentMedianLatencyMs: 14_600,
+        latencyDegradationRatio: 2.7,
+        hasMemoryDriftAlert: false,
+        model: 'gemini-4-neon-high',
+      },
+      footprint: makeFootprint({ totalBytes: 58 * MB, tempFileBytes: 0 }),
+    });
+
+    expect(compound4Watch.level).toBe('rollover_recommended');
+    expect(compound4Watch.headline).toBe('建议切换新会话');
+    expect(compound4Watch.reasons[0]?.code).toBe('multi_watch_compounded');
+    expect(compound4Watch.reasons[0]?.severity).toBe('alert');
+    expect(compound4Watch.reasons[0]?.detail).toContain('同时命中 4 项会话退化信号');
+    expect(compound4Watch.reasons.slice(1).map((r) => r.code)).toEqual([
+      'context_fill_high',
+      'latency_degraded',
+      'compaction_count_high',
+      'disk_footprint_bloat',
+    ]);
+    expect(compound4Watch.reasons.slice(1).every((r) => r.severity === 'watch')).toBe(true);
+    expect(compound4Watch.summary).toBe('4 项预警叠加 · 上下文 280K · 响应 14.6s');
+
+    // Crossing the standalone 15.0s latency alert cutoff keeps level stable with no redundant multi_watch_compounded
+    const crossed15s = evaluateSessionHygiene({
+      sessionId: 'sess-compound-crossed-15s',
+      telemetry: {
+        compactionCount: 11,
+        latestContextTokens: 280_000,
+        contextWindowTokens: 1_000_000,
+        contextFillRatio: 0.28,
+        sessionAgeHours: 6.5,
+        turnCount: 52,
+        latencySampleCount: 14,
+        earlyMedianLatencyMs: 5_400,
+        recentMedianLatencyMs: 15_000,
+        latencyDegradationRatio: 2.78,
+        hasMemoryDriftAlert: false,
+      },
+      footprint: makeFootprint({ totalBytes: 58 * MB, tempFileBytes: 0 }),
+    });
+    expect(crossed15s.level).toBe('rollover_recommended');
+    expect(crossed15s.reasons.map((r) => r.code)).not.toContain('multi_watch_compounded');
+    expect(crossed15s.reasons.find((r) => r.code === 'latency_degraded')?.severity).toBe('alert');
+
+    // Broad 4-watch cross-tier convergence (2 Tier A + 2 Tier B) even at moderate watch latency/compactions
+    const broad4Watch = evaluateSessionHygiene({
+      sessionId: 'sess-compound-4-moderate',
+      telemetry: {
+        compactionCount: 4,
+        latestContextTokens: 260_000,
+        contextWindowTokens: 1_000_000,
+        contextFillRatio: 0.26,
+        sessionAgeHours: 3.5,
+        turnCount: 44,
+        latencySampleCount: 10,
+        earlyMedianLatencyMs: 4_200,
+        recentMedianLatencyMs: 9_000,
+        latencyDegradationRatio: 2.14,
+        hasMemoryDriftAlert: false,
+      },
+      footprint: makeFootprint({ totalBytes: 54 * MB, tempFileBytes: 0 }),
+    });
+    expect(broad4Watch.level).toBe('rollover_recommended');
+    expect(broad4Watch.reasons[0]?.code).toBe('multi_watch_compounded');
+
+    // 3-Tier-A convergence (context_fill_high + cache_thrashing + latency_degraded) -> rollover_recommended
+    const threeTierA = evaluateSessionHygiene({
+      sessionId: 'sess-compound-3-tiera',
+      telemetry: {
+        compactionCount: 1,
+        latestContextTokens: 280_000,
+        contextWindowTokens: 1_000_000,
+        contextFillRatio: 0.28,
+        recentCacheHitRatio: 0.30,
+        recentUncachedTokens: 280_000,
+        cacheMissStreak: 2,
+        sessionAgeHours: 1.5,
+        turnCount: 16,
+        latencySampleCount: 10,
+        earlyMedianLatencyMs: 4_000,
+        recentMedianLatencyMs: 9_600,
+        latencyDegradationRatio: 2.4,
+        hasMemoryDriftAlert: false,
+      },
+    });
+    expect(threeTierA.level).toBe('rollover_recommended');
+    expect(threeTierA.reasons[0]?.code).toBe('multi_watch_compounded');
+    expect(threeTierA.summary).toContain('3 项预警叠加');
+
+    // 3-watch high-pressure: near-rollover latency (>=2.5x & >=12s) + context + disk (even when compactionCount < 4)
+    const threeWatchNearLatency = evaluateSessionHygiene({
+      sessionId: 'sess-compound-3-near-latency',
+      telemetry: {
+        compactionCount: 2,
+        latestContextTokens: 270_000,
+        contextWindowTokens: 1_000_000,
+        contextFillRatio: 0.27,
+        sessionAgeHours: 3.0,
+        turnCount: 45,
+        latencySampleCount: 12,
+        earlyMedianLatencyMs: 5_200,
+        recentMedianLatencyMs: 14_200,
+        latencyDegradationRatio: 2.73,
+        hasMemoryDriftAlert: false,
+      },
+      footprint: makeFootprint({ totalBytes: 60 * MB, tempFileBytes: 0 }),
+    });
+    expect(threeWatchNearLatency.level).toBe('rollover_recommended');
+    expect(threeWatchNearLatency.reasons[0]?.code).toBe('multi_watch_compounded');
+
+    // 3-watch high-pressure: near-rollover latency (14.6s, 2.7x, local cause 200K) + both Tier B watches (ctx < 250K)
+    const nearLatencyWithBothTierB = evaluateSessionHygiene({
+      sessionId: 'sess-compound-near-latency-tierb',
+      telemetry: {
+        compactionCount: 11,
+        latestContextTokens: 200_000,
+        contextWindowTokens: 1_000_000,
+        contextFillRatio: 0.20,
+        sessionAgeHours: 5.0,
+        turnCount: 50,
+        latencySampleCount: 12,
+        earlyMedianLatencyMs: 5_400,
+        recentMedianLatencyMs: 14_600,
+        latencyDegradationRatio: 2.7,
+        hasMemoryDriftAlert: false,
+      },
+      footprint: makeFootprint({ totalBytes: 62 * MB, tempFileBytes: 0 }),
+    });
+    expect(nearLatencyWithBothTierB.level).toBe('rollover_recommended');
+    expect(nearLatencyWithBothTierB.reasons[0]?.code).toBe('multi_watch_compounded');
+
+    // 3-watch high-pressure: severe chronic compaction (>=10) + 2 Tier A watches (even without disk watch / turns < 40)
+    const threeWatchSevereCompaction = evaluateSessionHygiene({
+      sessionId: 'sess-compound-3-severe-compaction',
+      telemetry: {
+        compactionCount: 11,
+        latestContextTokens: 280_000,
+        contextWindowTokens: 1_000_000,
+        contextFillRatio: 0.28,
+        sessionAgeHours: 4.0,
+        turnCount: 25,
+        latencySampleCount: 12,
+        earlyMedianLatencyMs: 3_600,
+        recentMedianLatencyMs: 9_400,
+        latencyDegradationRatio: 2.61,
+        hasMemoryDriftAlert: false,
+      },
+      footprint: makeFootprint({ totalBytes: 58 * MB, tempFileBytes: 0 }),
+    });
+    expect(threeWatchSevereCompaction.level).toBe('rollover_recommended');
+    expect(threeWatchSevereCompaction.reasons[0]?.code).toBe('multi_watch_compounded');
+
+    // 3-watch high-pressure: cache_thrashing + latency_degraded + Tier B compaction_count_high
+    const threeWatchCacheLatency = evaluateSessionHygiene({
+      sessionId: 'sess-compound-3-cache-latency',
+      telemetry: {
+        compactionCount: 5,
+        latestContextTokens: 160_000,
+        contextWindowTokens: 1_000_000,
+        contextFillRatio: 0.16,
+        recentCacheHitRatio: 0.30,
+        recentUncachedTokens: 270_000,
+        cacheMissStreak: 2,
+        sessionAgeHours: 2.5,
+        turnCount: 28,
+        latencySampleCount: 10,
+        earlyMedianLatencyMs: 4_000,
+        recentMedianLatencyMs: 9_200,
+        latencyDegradationRatio: 2.3,
+        hasMemoryDriftAlert: false,
+      },
+    });
+    expect(threeWatchCacheLatency.level).toBe('rollover_recommended');
+    expect(threeWatchCacheLatency.reasons[0]?.code).toBe('multi_watch_compounded');
+  });
+
+  it('guards multi-watch compound escalation against Tier-B-only, fast single-Tier-A, network congestion, and idle_cache_cold false positives', () => {
+    // 1. Single Tier A (context_fill_high) + both Tier B watches, but fast latency & healthy cache -> stays watch
+    const fastContextWithBothTierB = evaluateSessionHygiene({
+      sessionId: 'sess-guard-fast-1-tiera',
+      telemetry: {
+        compactionCount: 12,
+        latestContextTokens: 280_000,
+        contextWindowTokens: 1_000_000,
+        contextFillRatio: 0.28,
+        postCompactionFloorTokens: 42_000,
+        postCompactionFloorRatio: 0.042,
+        recentCacheHitRatio: 0.98,
+        recentUncachedTokens: 5_000,
+        cacheMissStreak: 0,
+        sessionAgeHours: 6.0,
+        turnCount: 60,
+        latencySampleCount: 12,
+        earlyMedianLatencyMs: 2_800,
+        recentMedianLatencyMs: 3_400,
+        latencyDegradationRatio: 1.21,
+        hasMemoryDriftAlert: false,
+      },
+      footprint: makeFootprint({ totalBytes: 85 * MB, tempFileBytes: 0 }),
+    });
+    expect(fastContextWithBothTierB.level).toBe('watch');
+    expect(fastContextWithBothTierB.reasons.map((r) => r.code)).toEqual([
+      'context_fill_high',
+      'compaction_count_high',
+      'disk_footprint_bloat',
+    ]);
+
+    // 2. Global network congestion suppresses latency_degraded on the 4-watch scenario -> stays watch (Hard Guard 1)
+    const congested4Watch = evaluateSessionHygiene({
+      sessionId: 'sess-guard-network-congestion',
+      telemetry: {
+        compactionCount: 11,
+        latestContextTokens: 280_000,
+        contextWindowTokens: 1_000_000,
+        contextFillRatio: 0.28,
+        sessionAgeHours: 6.5,
+        turnCount: 52,
+        latencySampleCount: 14,
+        earlyMedianLatencyMs: 5_400,
+        recentMedianLatencyMs: 14_600,
+        latencyDegradationRatio: 2.7,
+        hasMemoryDriftAlert: false,
+      },
+      footprint: makeFootprint({ totalBytes: 58 * MB, tempFileBytes: 0 }),
+      globalNetworkCongestionDetected: true,
+    });
+    expect(congested4Watch.level).toBe('watch');
+    expect(congested4Watch.reasons.map((r) => r.code)).not.toContain('latency_degraded');
+    expect(congested4Watch.reasons.map((r) => r.code)).not.toContain('multi_watch_compounded');
+
+    // 3. Pure Tier B extreme counts/size with 0 Tier A -> never escalates
+    const extremeTierBOnly = evaluateSessionHygiene({
+      sessionId: 'sess-guard-tierb-only',
+      telemetry: {
+        compactionCount: 15,
+        latestContextTokens: 55_000,
+        contextWindowTokens: 1_000_000,
+        contextFillRatio: 0.055,
+        postCompactionFloorTokens: 45_000,
+        postCompactionFloorRatio: 0.045,
+        recentCacheHitRatio: 0.97,
+        sessionAgeHours: 14,
+        turnCount: 130,
+        latencySampleCount: 12,
+        earlyMedianLatencyMs: 2_500,
+        recentMedianLatencyMs: 3_000,
+        latencyDegradationRatio: 1.2,
+        hasMemoryDriftAlert: false,
+      },
+      footprint: makeFootprint({ totalBytes: 210 * MB, tempFileBytes: 0 }),
+    });
+    expect(extremeTierBOnly.level).toBe('watch');
+    expect(extremeTierBOnly.reasons.map((r) => r.code)).toEqual([
+      'compaction_count_high',
+      'disk_footprint_bloat',
+    ]);
+
+    // 4. Passive idle_cache_cold must never count toward compound escalation
+    const idlePlus2ActiveWatches = evaluateSessionHygiene({
+      sessionId: 'sess-guard-idle-not-counted',
+      telemetry: {
+        compactionCount: 2,
+        latestContextTokens: 280_000,
+        contextWindowTokens: 1_000_000,
+        contextFillRatio: 0.28,
+        sessionAgeHours: 2.5,
+        turnCount: 20,
+        latencySampleCount: 10,
+        earlyMedianLatencyMs: 5_000,
+        recentMedianLatencyMs: 14_200,
+        latencyDegradationRatio: 2.84,
+        hasMemoryDriftAlert: false,
+        lastCacheActivityTs: TS,
+      },
+      nowMs: TS + 20 * 60_000,
+      isRunning: false,
+      coldCacheAlertEnabled: true,
+    });
+    expect(idlePlus2ActiveWatches.level).toBe('watch');
+    expect(idlePlus2ActiveWatches.reasons.map((r) => r.code)).toContain('idle_cache_cold');
+    expect(idlePlus2ActiveWatches.reasons.map((r) => r.code)).not.toContain('multi_watch_compounded');
+  });
 });
 
 describe('SessionEngine & WorkWave integration', () => {
@@ -2456,5 +2757,84 @@ describe('SessionEngine & WorkWave integration', () => {
       waveSummaries[0]?.waves[0]?.sessionHygiene?.reasons.some((r) => r.code === 'idle_cache_cold'),
     ).toBe(true);
     expect(waveSummaries[0]?.waves[0]?.sessionHygiene?.idleMinutes).toBe(25);
+  });
+
+  it('keeps chronic multi-compaction heavy-image sessions steadily at rollover_recommended when short-turn latency dips below 2.0x', () => {
+    // Mirrors real `screenshot` turn 102: 17 active images + 9 compactions + 207K context + 9.0s (1.63x < 2.0x)
+    const chronicDip = evaluateSessionHygiene({
+      sessionId: 'sess-chronic-img-dip',
+      telemetry: {
+        compactionCount: 9,
+        latestContextTokens: 206_920,
+        contextWindowTokens: 512_000,
+        contextFillRatio: 0.4041,
+        postCompactionFloorTokens: 43_821,
+        postCompactionFloorRatio: 0.0856,
+        recentCacheHitRatio: 0.9873,
+        recentUncachedTokens: 7_734,
+        cacheMissStreak: 0,
+        activeWindowImageCount: 17,
+        sessionAgeHours: 247.8,
+        turnCount: 102,
+        earlyMedianLatencyMs: 5_530,
+        recentMedianLatencyMs: 9_003,
+        latencyDegradationRatio: 1.63,
+        latencySampleCount: 67,
+        hasMemoryDriftAlert: false,
+      },
+    });
+    expect(chronicDip.level).toBe('rollover_recommended');
+    const multimodal = chronicDip.reasons.find((r) => r.code === 'multimodal_bloat');
+    expect(multimodal?.severity).toBe('alert');
+    expect(multimodal?.detail).toContain('17 张图片');
+    expect(multimodal?.detail).toContain('9 次');
+
+    // Fresh session (< 4 compactions) with identical 17 images + 1.63x latency + 98% cache stays `watch`
+    const freshSameImages = evaluateSessionHygiene({
+      sessionId: 'sess-fresh-img-dip',
+      telemetry: {
+        compactionCount: 1,
+        latestContextTokens: 206_920,
+        contextWindowTokens: 512_000,
+        contextFillRatio: 0.4041,
+        recentCacheHitRatio: 0.9873,
+        recentUncachedTokens: 7_734,
+        cacheMissStreak: 0,
+        activeWindowImageCount: 17,
+        sessionAgeHours: 0.5,
+        turnCount: 6,
+        earlyMedianLatencyMs: 5_530,
+        recentMedianLatencyMs: 9_003,
+        latencyDegradationRatio: 1.63,
+        latencySampleCount: 12,
+        hasMemoryDriftAlert: false,
+      },
+    });
+    expect(freshSameImages.level).toBe('watch');
+    expect(freshSameImages.reasons.find((r) => r.code === 'multimodal_bloat')?.severity).toBe('watch');
+
+    // Once compacted (activeWindowImageCount resets to 0), chronic image rollover clears cleanly
+    const postCompact = evaluateSessionHygiene({
+      sessionId: 'sess-chronic-img-cleared',
+      telemetry: {
+        compactionCount: 10,
+        latestContextTokens: 48_000,
+        contextWindowTokens: 512_000,
+        contextFillRatio: 0.0938,
+        postCompactionFloorTokens: 48_000,
+        postCompactionFloorRatio: 0.0938,
+        recentCacheHitRatio: 0.98,
+        activeWindowImageCount: 0,
+        sessionAgeHours: 248.0,
+        turnCount: 103,
+        earlyMedianLatencyMs: 5_530,
+        recentMedianLatencyMs: 6_200,
+        latencyDegradationRatio: 1.12,
+        latencySampleCount: 69,
+        hasMemoryDriftAlert: false,
+      },
+    });
+    expect(postCompact.level).toBe('watch');
+    expect(postCompact.reasons.some((r) => r.code === 'multimodal_bloat')).toBe(false);
   });
 });

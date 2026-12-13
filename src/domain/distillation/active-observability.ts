@@ -192,10 +192,10 @@ function evaluateL1Rule(
       statusLabel: '多次未遵守',
       verdictReason:
         recurrence > 0
-          ? `启用后仍复发 ${recurrence} 次，口头规矩拦不住，建议升为硬拦截`
-          : '启用后仍多次未遵守，口头规矩拦不住，建议升为硬拦截',
+          ? `启用后仍复发 ${recurrence} 次，文字备忘拦不住，建议转为硬门禁`
+          : '启用后仍多次未遵守，文字备忘拦不住，建议转为硬门禁',
       recommendation: 'upgrade_to_l3',
-      recommendationLabel: '建议升为硬拦截',
+      recommendationLabel: '建议转为硬门禁',
       totalHits,
     };
   }
@@ -212,7 +212,7 @@ function evaluateL1Rule(
     } else if (fileHintCount > 0) {
       verdictReason = `触达关联文件时已自动提醒 ${fileHintCount} 次且未再复发，规则持续生效中`;
     } else {
-      verdictReason = `手册已被查阅 ${handbookReadCount} 次且未再复发，规则持续生效中`;
+      verdictReason = `文字备忘已被查阅 ${handbookReadCount} 次且未再复发，规则持续生效中`;
     }
     return {
       ruleKind: 'soft_rule',
@@ -294,7 +294,7 @@ function evaluateL2Rule(
         ruleKind: 'script',
         status: 'violated',
         statusLabel: '多次被绕过',
-        verdictReason: `AI 多次手敲散装命令绕过此技能（绕过 ${bypassCount} 次，实际调用 ${totalHits} 次），建议设为提交前必跑验收`,
+        verdictReason: `AI 多次手敲散装命令绕过一键脚本（绕过 ${bypassCount} 次，实际调用 ${totalHits} 次），建议设为提交前必跑验收`,
         recommendation: 'upgrade_to_l3',
         recommendationLabel: '建议设为必跑验收',
         totalHits,
@@ -305,7 +305,7 @@ function evaluateL2Rule(
       ruleKind: 'script',
       status: 'observing',
       statusLabel: '观察中',
-      verdictReason: `AI 常手敲同类步骤（绕过 ${bypassCount} 次），可继续观察或降为文字规矩`,
+      verdictReason: `AI 常手敲同类步骤（绕过 ${bypassCount} 次），可继续观察或评估精简停用`,
       recommendation: 'keep',
       recommendationLabel: '继续观察',
       totalHits,
@@ -319,8 +319,8 @@ function evaluateL2Rule(
       statusLabel: '生效中',
       verdictReason:
         bypassCount > 0
-          ? `已调用执行 ${totalHits} 次（另有绕过 ${bypassCount} 次），脚本持续生效中`
-          : `已调用执行 ${totalHits} 次，脚本持续生效中`,
+          ? `已调用执行 ${totalHits} 次（另有绕过 ${bypassCount} 次），一键脚本持续生效中`
+          : `已调用执行 ${totalHits} 次，一键脚本持续生效中`,
       recommendation: 'keep',
       recommendationLabel: '继续保留',
       totalHits,
@@ -332,9 +332,9 @@ function evaluateL2Rule(
       ruleKind: 'script',
       status: 'unnecessary',
       statusLabel: '长期未命中',
-      verdictReason: `启用 ${activeDays} 天、历经 ${observedSessions} 个会话仍 0 调用，可降为文字规矩或停用`,
-      recommendation: 'downgrade_to_l1',
-      recommendationLabel: '可降为文字规矩',
+      verdictReason: `启用 ${activeDays} 天、历经 ${observedSessions} 个会话仍 0 调用，建议停用或归档（不降级为占上下文的文字备忘）`,
+      recommendation: 'disable',
+      recommendationLabel: '建议停用归档',
       totalHits,
     };
   }

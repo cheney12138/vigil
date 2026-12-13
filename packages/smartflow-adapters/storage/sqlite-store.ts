@@ -1,9 +1,14 @@
 /**
  * Driven Adapter · SQLite TraceStore（Node 22 原生 node:sqlite + WAL + FTS5）
  */
-import { mkdirSync } from "node:fs";
+import { mkdirSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import {
+  capString,
+  compactArgsJsonForStorage,
+  tryParseJsonObj,
+} from "../sources/common.js";
 import {
   emptyTokenAmount,
   isTransientAgentSlip,
@@ -43,6 +48,114 @@ import {
   type TraceTurn,
   type TurnRole,
 } from "@smartflow/core";
+
+const FTS_TABLES_DDL = `
+CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5(
+  text_content,
+  content='turns',
+  content_rowid='rowid',
+  tokenize = 'unicode61'
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS invocations_fts USING fts5(
+  raw_command,
+  primary_target,
+  error_snippet,
+  content='tool_invocations',
+  content_rowid='rowid',
+  tokenize = 'unicode61'
+);
+`;
+
+const FTS_TRIGGERS_DDL = `
+CREATE TRIGGER IF NOT EXISTS turns_fts_ai AFTER INSERT ON turns BEGIN
+  INSERT INTO turns_fts(rowid, text_content) VALUES (new.rowid, new.text_content);
+END;
+CREATE TRIGGER IF NOT EXISTS turns_fts_ad AFTER DELETE ON turns BEGIN
+  INSERT INTO turns_fts(turns_fts, rowid, text_content) VALUES ('delete', old.rowid, old.text_content);
+END;
+CREATE TRIGGER IF NOT EXISTS turns_fts_au AFTER UPDATE OF text_content ON turns BEGIN
+  INSERT INTO turns_fts(turns_fts, rowid, text_content) VALUES ('delete', old.rowid, old.text_content);
+  INSERT INTO turns_fts(rowid, text_content) VALUES (new.rowid, new.text_content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS invocations_fts_ai AFTER INSERT ON tool_invocations BEGIN
+  INSERT INTO invocations_fts(rowid, raw_command, primary_target, error_snippet)
+  VALUES (new.rowid, new.raw_command, new.primary_target, new.error_snippet);
+END;
+CREATE TRIGGER IF NOT EXISTS invocations_fts_ad AFTER DELETE ON tool_invocations BEGIN
+  INSERT INTO invocations_fts(invocations_fts, rowid, raw_command, primary_target, error_snippet)
+  VALUES ('delete', old.rowid, old.raw_command, old.primary_target, old.error_snippet);
+END;
+CREATE TRIGGER IF NOT EXISTS invocations_fts_au AFTER UPDATE OF raw_command, primary_target, error_snippet ON tool_invocations BEGIN
+  INSERT INTO invocations_fts(invocations_fts, rowid, raw_command, primary_target, error_snippet)
+  VALUES ('delete', old.rowid, old.raw_command, old.primary_target, old.error_snippet);
+  INSERT INTO invocations_fts(rowid, raw_command, primary_target, error_snippet)
+  VALUES (new.rowid, new.raw_command, new.primary_target, new.error_snippet);
+END;
+`;
+
+const MAX_TURN_TEXT_CHARS = 6000;
+const TURN_TEXT_HEAD_CHARS = 4500;
+const TURN_TEXT_TAIL_CHARS = 1200;
+const TURN_TEXT_TRUNCATE_MARKER = "\n…[truncated]…\n";
+const MS_PER_DAY = 86_400_000;
+const DEFAULT_RETAIN_DAYS = 45;
+const COMPACT_BATCH_SIZE = 500;
+
+function capTurnTextForStorage(text: string | undefined): string | null {
+  if (text == null) return null;
+  if (text.length <= MAX_TURN_TEXT_CHARS) return text;
+  return (
+    text.slice(0, TURN_TEXT_HEAD_CHARS) +
+    TURN_TEXT_TRUNCATE_MARKER +
+    text.slice(-TURN_TEXT_TAIL_CHARS)
+  );
+}
+
+function compactLegacyMutateArgs(
+  rawToolName: string,
+  primaryTarget: string | null,
+  argsJson: string,
+): string | null {
+  const compacted = compactArgsJsonForStorage(
+    "file_mutate",
+    rawToolName,
+    argsJson,
+    undefined,
+    primaryTarget ?? undefined,
+  );
+  if (compacted !== undefined) {
+    return compacted;
+  }
+  if (argsJson.includes('"edits"') && !tryParseJsonObj(argsJson)) {
+    const pathRe =
+      /"(?:path|file|file_path|filePath|TargetFile|AbsolutePath)"\s*:\s*"([^"]+)"/g;
+    const paths: string[] = [];
+    const seen = new Set<string>();
+    let m: RegExpExecArray | null;
+    while ((m = pathRe.exec(argsJson)) !== null) {
+      const p = m[1]?.trim();
+      if (p && !seen.has(p)) {
+        seen.add(p);
+        paths.push(p);
+      }
+    }
+    if (paths.length >= 2) {
+      return (
+        capString(JSON.stringify({ edits: paths.map((p) => ({ path: p })) }), 512) ??
+        null
+      );
+    }
+    if (primaryTarget && primaryTarget.trim()) {
+      return null;
+    }
+    if (paths.length === 1) {
+      return JSON.stringify({ path: paths[0] });
+    }
+  }
+  return null;
+}
 
 const SCHEMA_DDL = `
 PRAGMA journal_mode = WAL;
@@ -126,21 +239,7 @@ CREATE INDEX IF NOT EXISTS idx_inv_skeleton ON tool_invocations(cmd_skeleton, ti
 CREATE INDEX IF NOT EXISTS idx_inv_err_fp ON tool_invocations(error_fingerprint, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_inv_target ON tool_invocations(primary_target);
 
-CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5(
-  turn_id UNINDEXED,
-  session_id UNINDEXED,
-  text_content,
-  tokenize = 'unicode61'
-);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS invocations_fts USING fts5(
-  invocation_id UNINDEXED,
-  session_id UNINDEXED,
-  raw_command,
-  primary_target,
-  error_snippet,
-  tokenize = 'unicode61'
-);
+${FTS_TABLES_DDL}
 
 CREATE TABLE IF NOT EXISTS signals (
   signal_id         TEXT PRIMARY KEY,
@@ -397,10 +496,36 @@ export interface SqliteTraceStoreOptions {
   readonly busyTimeoutMs?: number;
 }
 
+export interface TraceStorageCompactOptions {
+  readonly retainDays?: number;
+  readonly prune?: boolean;
+  readonly deduplicateLegacy?: boolean;
+  readonly vacuum?: boolean;
+  readonly nowMs?: number;
+}
+
+export interface TraceStorageCompactResult {
+  readonly beforeBytes: number;
+  readonly afterBytes: number;
+  readonly savedBytes: number;
+  readonly migratedFts: boolean;
+  readonly dedupedExecArgs: number;
+  readonly trimmedMutateArgs: number;
+  readonly trimmedTurns: number;
+  readonly prunedSessions: number;
+  readonly prunedTurns: number;
+  readonly prunedInvocations: number;
+  readonly prunedSignals: number;
+  readonly vacuumed: boolean;
+}
+
 export class SqliteTraceStore implements TraceStore {
   readonly db: DatabaseSync;
+  private readonly dbPath: string;
+  private migratedFtsOnOpen = false;
 
   constructor(dbPath: string, options: SqliteTraceStoreOptions = {}) {
+    this.dbPath = dbPath;
     const readOnly = options.readOnly === true;
     const busyTimeoutMs =
       typeof options.busyTimeoutMs === "number" &&
@@ -427,6 +552,90 @@ export class SqliteTraceStore implements TraceStore {
     this.db.exec(SCHEMA_DDL);
     this.migrateInteractionVerdictsSchema();
     this.migrateTraceSchema();
+    this.migratedFtsOnOpen = this.migrateExternalContentFts();
+  }
+
+  private migrateExternalContentFts(): boolean {
+    const ftsTables = this.db
+      .prepare(
+        `SELECT name, sql FROM sqlite_master
+         WHERE type = 'table' AND name IN ('turns_fts', 'invocations_fts')`,
+      )
+      .all() as Array<{ name: string; sql: string | null }>;
+
+    const needsMigration =
+      ftsTables.length < 2 ||
+      ftsTables.some(
+        (row) => typeof row.sql !== "string" || !/content\s*=/i.test(row.sql),
+      );
+
+    if (needsMigration) {
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        const existingTriggers = this.db
+          .prepare(
+            `SELECT name, sql FROM sqlite_master
+             WHERE type = 'trigger' AND tbl_name IN ('turns', 'tool_invocations')`,
+          )
+          .all() as Array<{ name: string; sql: string | null }>;
+        for (const trig of existingTriggers) {
+          if (
+            typeof trig.sql === "string" &&
+            (/\bturns_fts\b/i.test(trig.sql) || /\binvocations_fts\b/i.test(trig.sql))
+          ) {
+            const safeName = trig.name.replace(/"/g, '""');
+            this.db.exec(`DROP TRIGGER IF EXISTS "${safeName}"`);
+          }
+        }
+
+        this.db.exec(`
+          DROP TRIGGER IF EXISTS turns_fts_ai;
+          DROP TRIGGER IF EXISTS turns_fts_ad;
+          DROP TRIGGER IF EXISTS turns_fts_au;
+          DROP TRIGGER IF EXISTS invocations_fts_ai;
+          DROP TRIGGER IF EXISTS invocations_fts_ad;
+          DROP TRIGGER IF EXISTS invocations_fts_au;
+          DROP TABLE IF EXISTS turns_fts;
+          DROP TABLE IF EXISTS invocations_fts;
+          ${FTS_TABLES_DDL}
+          ${FTS_TRIGGERS_DDL}
+          INSERT INTO turns_fts(turns_fts) VALUES('rebuild');
+          INSERT INTO invocations_fts(invocations_fts) VALUES('rebuild');
+        `);
+        this.db.exec("COMMIT");
+        return true;
+      } catch (err) {
+        this.db.exec("ROLLBACK");
+        throw err;
+      }
+    }
+
+    this.db.exec(FTS_TRIGGERS_DDL);
+    return false;
+  }
+
+  private measureDbBytes(checkpointFirst: boolean): number {
+    if (this.dbPath !== ":memory:") {
+      if (checkpointFirst) {
+        try {
+          this.db.exec(`PRAGMA wal_checkpoint(TRUNCATE);`);
+        } catch {
+          // Ignore checkpoint contention; statSync still reads main DB size.
+        }
+      }
+      try {
+        return statSync(this.dbPath).size;
+      } catch {
+        // Fallback to page_count * page_size if file stat fails.
+      }
+    }
+    const countRow = this.db.prepare(`PRAGMA page_count`).get() as
+      | { page_count?: number }
+      | undefined;
+    const sizeRow = this.db.prepare(`PRAGMA page_size`).get() as
+      | { page_size?: number }
+      | undefined;
+    return Number(countRow?.page_count ?? 0) * Number(sizeRow?.page_size ?? 4096);
   }
 
   private migrateTraceSchema(): void {
@@ -501,16 +710,227 @@ export class SqliteTraceStore implements TraceStore {
   resetTraceData(): void {
     this.db.exec(`
       BEGIN IMMEDIATE;
-      DELETE FROM invocations_fts;
-      DELETE FROM turns_fts;
       DELETE FROM tool_invocations;
       DELETE FROM turns;
       DELETE FROM sessions;
       DELETE FROM subagent_runs;
       DELETE FROM ingest_cursors;
       DELETE FROM signals WHERE status = 'raw' AND llm_verdict_json IS NULL;
+      INSERT INTO turns_fts(turns_fts) VALUES('rebuild');
+      INSERT INTO invocations_fts(invocations_fts) VALUES('rebuild');
       COMMIT;
     `);
+  }
+
+  compactStorage(options: TraceStorageCompactOptions = {}): TraceStorageCompactResult {
+    const retainDays = options.retainDays ?? DEFAULT_RETAIN_DAYS;
+    const shouldPrune = options.prune !== false && retainDays > 0;
+    const shouldDedup = options.deduplicateLegacy !== false;
+    const shouldVacuum = options.vacuum !== false;
+    const nowMs = options.nowMs ?? Date.now();
+
+    const beforeBytes = this.measureDbBytes(true);
+    const migratedNow = this.migrateExternalContentFts();
+    const migratedFts = this.migratedFtsOnOpen || migratedNow;
+    this.migratedFtsOnOpen = false;
+
+    let dedupedExecArgs = 0;
+    let trimmedMutateArgs = 0;
+    let trimmedTurns = 0;
+    let prunedSessions = 0;
+    let prunedTurns = 0;
+    let prunedInvocations = 0;
+    let prunedSignals = 0;
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (shouldPrune) {
+        const cutoffMs = nowMs - retainDays * MS_PER_DAY;
+        const turnCountRow = this.db
+          .prepare(
+            `SELECT COUNT(*) AS cnt FROM turns
+             WHERE session_id IN (SELECT session_id FROM sessions WHERE last_active_at < ?)`,
+          )
+          .get(cutoffMs) as { cnt?: number } | undefined;
+        const invCountRow = this.db
+          .prepare(
+            `SELECT COUNT(*) AS cnt FROM tool_invocations
+             WHERE session_id IN (SELECT session_id FROM sessions WHERE last_active_at < ?)`,
+          )
+          .get(cutoffMs) as { cnt?: number } | undefined;
+        prunedTurns = Number(turnCountRow?.cnt ?? 0);
+        prunedInvocations = Number(invCountRow?.cnt ?? 0);
+
+        const sessRes = this.db
+          .prepare(`DELETE FROM sessions WHERE last_active_at < ?`)
+          .run(cutoffMs);
+        prunedSessions = Number(sessRes.changes ?? 0);
+
+        const sigRes = this.db
+          .prepare(`DELETE FROM signals WHERE status = 'raw' AND detected_at < ?`)
+          .run(cutoffMs);
+        prunedSignals = Number(sigRes.changes ?? 0);
+
+        this.db
+          .prepare(`DELETE FROM ingest_cursors WHERE mtime_ms < ?`)
+          .run(cutoffMs);
+
+        const existingTables = new Set(
+          (
+            this.db
+              .prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`)
+              .all() as Array<{ name: string }>
+          ).map((r) => r.name),
+        );
+        for (const table of [
+          "policy_hits",
+          "immune_traces",
+          "live_correction_events",
+          "subagent_runs",
+        ]) {
+          if (existingTables.has(table)) {
+            this.db.prepare(`DELETE FROM ${table} WHERE timestamp < ?`).run(cutoffMs);
+          }
+        }
+      }
+
+      if (shouldDedup) {
+        const execRes = this.db
+          .prepare(
+            `UPDATE tool_invocations
+             SET args_json = NULL
+             WHERE action_kind = 'exec'
+               AND raw_command IS NOT NULL
+               AND raw_command != ''
+               AND args_json IS NOT NULL`,
+          )
+          .run();
+        dedupedExecArgs = Number(execRes.changes ?? 0);
+
+        const bulkMutateRes = this.db
+          .prepare(
+            `UPDATE tool_invocations
+             SET args_json = NULL
+             WHERE action_kind = 'file_mutate'
+               AND args_json IS NOT NULL
+               AND length(args_json) > 512
+               AND primary_target IS NOT NULL
+               AND instr(args_json, '"edits"') = 0
+               AND instr(args_json, '*** ') = 0`,
+          )
+          .run();
+        trimmedMutateArgs += Number(bulkMutateRes.changes ?? 0);
+
+        const selectMutateBatch = this.db.prepare(
+          `SELECT rowid, raw_tool_name, primary_target, args_json
+           FROM tool_invocations
+           WHERE rowid > ?
+             AND action_kind = 'file_mutate'
+             AND args_json IS NOT NULL
+             AND length(args_json) > 512
+           ORDER BY rowid ASC
+           LIMIT ${COMPACT_BATCH_SIZE}`,
+        );
+        const updateMutateArgs = this.db.prepare(
+          `UPDATE tool_invocations SET args_json = ? WHERE rowid = ?`,
+        );
+
+        let lastMutateRowId = 0;
+        while (true) {
+          const rows = selectMutateBatch.all(lastMutateRowId) as Array<{
+            rowid: number;
+            raw_tool_name: string;
+            primary_target: string | null;
+            args_json: string;
+          }>;
+          if (rows.length === 0) break;
+          for (const row of rows) {
+            lastMutateRowId = Number(row.rowid);
+            const nextVal = compactLegacyMutateArgs(
+              row.raw_tool_name,
+              row.primary_target,
+              row.args_json,
+            );
+            if (nextVal !== row.args_json) {
+              updateMutateArgs.run(nextVal, row.rowid);
+              trimmedMutateArgs++;
+            }
+          }
+          if (rows.length < COMPACT_BATCH_SIZE) break;
+        }
+
+        const selectTurnBatch = this.db.prepare(
+          `SELECT rowid, text_content
+           FROM turns
+           WHERE rowid > ?
+             AND text_content IS NOT NULL
+             AND length(text_content) > ${MAX_TURN_TEXT_CHARS}
+           ORDER BY rowid ASC
+           LIMIT ${COMPACT_BATCH_SIZE}`,
+        );
+        const updateTurnText = this.db.prepare(
+          `UPDATE turns SET text_content = ? WHERE rowid = ?`,
+        );
+
+        let lastTurnRowId = 0;
+        while (true) {
+          const rows = selectTurnBatch.all(lastTurnRowId) as Array<{
+            rowid: number;
+            text_content: string;
+          }>;
+          if (rows.length === 0) break;
+          for (const row of rows) {
+            lastTurnRowId = Number(row.rowid);
+            const nextText = capTurnTextForStorage(row.text_content);
+            if (nextText !== null && nextText !== row.text_content) {
+              updateTurnText.run(nextText, row.rowid);
+              trimmedTurns++;
+            }
+          }
+          if (rows.length < COMPACT_BATCH_SIZE) break;
+        }
+      }
+
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+
+    let vacuumed = false;
+    if (shouldVacuum) {
+      const autoVacRow = this.db.prepare(`PRAGMA auto_vacuum`).get() as
+        | { auto_vacuum?: number }
+        | undefined;
+      if (Number(autoVacRow?.auto_vacuum ?? 0) !== 2) {
+        this.db.exec(`PRAGMA auto_vacuum = INCREMENTAL;`);
+      }
+      this.db.exec(`VACUUM;`);
+      if (this.dbPath !== ":memory:") {
+        try {
+          this.db.exec(`PRAGMA wal_checkpoint(TRUNCATE);`);
+        } catch {
+          // Ignore checkpoint error if WAL is already truncated.
+        }
+      }
+      vacuumed = true;
+    }
+
+    const afterBytes = this.measureDbBytes(false);
+    return {
+      beforeBytes,
+      afterBytes,
+      savedBytes: Math.max(0, beforeBytes - afterBytes),
+      migratedFts,
+      dedupedExecArgs,
+      trimmedMutateArgs,
+      trimmedTurns,
+      prunedSessions,
+      prunedTurns,
+      prunedInvocations,
+      prunedSignals,
+      vacuumed,
+    };
   }
 
   getCursor(filePath: string): IngestCursor | null {
@@ -622,8 +1042,7 @@ export class SqliteTraceStore implements TraceStore {
             costDelta,
           );
 
-        // 2. Upsert turns + turns_fts (only delete from FTS5 on conflict to avoid O(N^2) unindexed scan)
-        const turnExists = this.db.prepare(`SELECT 1 FROM turns WHERE turn_id = ?`);
+        // 2. Upsert turns (external-content turns_fts maintained by AFTER INSERT/UPDATE triggers)
         const upsertTurn = this.db.prepare(
           `INSERT INTO turns (
              turn_id, session_id, seq, role, timestamp, model, provider,
@@ -645,14 +1064,9 @@ export class SqliteTraceStore implements TraceStore {
              cache_write = excluded.cache_write,
              raw_byte_offset = COALESCE(excluded.raw_byte_offset, turns.raw_byte_offset)`,
         );
-        const delTurnFts = this.db.prepare(`DELETE FROM turns_fts WHERE turn_id = ?`);
-        const insTurnFts = this.db.prepare(
-          `INSERT INTO turns_fts (turn_id, session_id, text_content) VALUES (?, ?, ?)`,
-        );
 
         for (const t of batch.turns) {
           const tok = t.tokens ?? emptyTokenAmount();
-          const existed = turnExists.get(t.turnId) !== undefined;
           upsertTurn.run(
             t.turnId,
             t.sessionId,
@@ -661,7 +1075,7 @@ export class SqliteTraceStore implements TraceStore {
             t.timestamp,
             t.model ?? null,
             t.provider ?? null,
-            t.textContent ?? null,
+            capTurnTextForStorage(t.textContent),
             t.stopReason ?? null,
             tok.burn.input,
             tok.burn.output,
@@ -670,18 +1084,9 @@ export class SqliteTraceStore implements TraceStore {
             tok.cache.write,
             t.rawByteOffset ?? null,
           );
-          if (existed) {
-            delTurnFts.run(t.turnId);
-          }
-          if (t.textContent && t.textContent.trim()) {
-            insTurnFts.run(t.turnId, t.sessionId, t.textContent);
-          }
         }
 
-        // 3. Upsert tool_invocations + invocations_fts
-        const invExists = this.db.prepare(
-          `SELECT 1 FROM tool_invocations WHERE invocation_id = ?`,
-        );
+        // 3. Upsert tool_invocations (external-content invocations_fts maintained by triggers)
         const upsertInv = this.db.prepare(
           `INSERT INTO tool_invocations (
              invocation_id, session_id, turn_id, seq, timestamp,
@@ -697,17 +1102,8 @@ export class SqliteTraceStore implements TraceStore {
              duration_ms = COALESCE(excluded.duration_ms, tool_invocations.duration_ms),
              result_bytes = COALESCE(excluded.result_bytes, tool_invocations.result_bytes)`,
         );
-        const delInvFts = this.db.prepare(
-          `DELETE FROM invocations_fts WHERE invocation_id = ?`,
-        );
-        const insInvFts = this.db.prepare(
-          `INSERT INTO invocations_fts (
-             invocation_id, session_id, raw_command, primary_target, error_snippet
-           ) VALUES (?, ?, ?, ?, ?)`,
-        );
 
         for (const inv of batch.invocations) {
-          const existed = invExists.get(inv.invocationId) !== undefined;
           upsertInv.run(
             inv.invocationId,
             inv.sessionId,
@@ -728,24 +1124,12 @@ export class SqliteTraceStore implements TraceStore {
             inv.durationMs ?? null,
             inv.resultBytes ?? null,
           );
-          if (existed) {
-            delInvFts.run(inv.invocationId);
-          }
-          if (inv.rawCommand || inv.primaryTarget || inv.errorSnippet) {
-            insInvFts.run(
-              inv.invocationId,
-              inv.sessionId,
-              inv.rawCommand ?? "",
-              inv.primaryTarget ?? "",
-              inv.errorSnippet ?? "",
-            );
-          }
         }
 
-        // 4. Close any cross-batch tool results
+        // 4. Close any cross-batch tool results (invocations_fts_au trigger handles FTS update)
         if (batch.pendingResults.length > 0) {
           const selectInv = this.db.prepare(
-            `SELECT invocation_id, tool_name, cmd_skeleton, raw_command, primary_target, timestamp
+            `SELECT invocation_id, tool_name, cmd_skeleton, timestamp
              FROM tool_invocations WHERE invocation_id = ?`,
           );
           const updateInv = this.db.prepare(
@@ -781,16 +1165,6 @@ export class SqliteTraceStore implements TraceStore {
               res.resultBytes ?? null,
               invId,
             );
-            delInvFts.run(invId);
-            if (existing.raw_command || existing.primary_target || res.errorSnippet) {
-              insInvFts.run(
-                invId,
-                res.sessionId,
-                existing.raw_command != null ? String(existing.raw_command) : "",
-                existing.primary_target != null ? String(existing.primary_target) : "",
-                res.errorSnippet ?? "",
-              );
-            }
           }
         }
 
@@ -868,7 +1242,7 @@ export class SqliteTraceStore implements TraceStore {
                 i.tool_name, i.action_kind, i.raw_command, i.cmd_skeleton,
                 i.primary_target, i.is_error, i.error_fingerprint, i.error_snippet
          FROM invocations_fts f
-         JOIN tool_invocations i ON i.invocation_id = f.invocation_id
+         JOIN tool_invocations i ON i.rowid = f.rowid
          JOIN sessions s ON s.session_id = i.session_id
          WHERE ${invConds.join(" AND ")}
          ORDER BY i.timestamp DESC
@@ -913,7 +1287,7 @@ export class SqliteTraceStore implements TraceStore {
           `SELECT t.turn_id, t.session_id, s.agent, s.project_key, t.timestamp,
                   t.role, t.text_content
            FROM turns_fts f
-           JOIN turns t ON t.turn_id = f.turn_id
+           JOIN turns t ON t.rowid = f.rowid
            JOIN sessions s ON s.session_id = t.session_id
            WHERE ${turnConds.join(" AND ")}
            ORDER BY t.timestamp DESC

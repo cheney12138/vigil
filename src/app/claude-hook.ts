@@ -54,6 +54,7 @@ import {
   writeTextFilePreservingSymlink,
 } from './config-file-editor.js';
 import { captureTerminalRoutingHint } from './terminal-env.js';
+import { runImmuneShadowStopHook } from './immune-shadow-hook.js';
 import { isFileMutationToolName } from './policy-pretool-guard.js';
 import {
   appendSkillRunCommandGuide,
@@ -285,6 +286,39 @@ export function clipSnippet(value: string | undefined, maxLen = MAX_SNIPPET_LENG
   const trimmed = value.trim();
   if (trimmed.length === 0) return undefined;
   return trimmed.length <= maxLen ? trimmed : trimmed.slice(0, maxLen);
+}
+
+export function extractHookErrorText(root: Record<string, unknown>): string | undefined {
+  const direct = pickString(root, [
+    'error_message',
+    'errorMessage',
+    'error_text',
+    'errorText',
+    'stderr',
+    'error',
+    'message',
+    'reason',
+  ]);
+  if (direct !== undefined) {
+    return direct.slice(0, 2000);
+  }
+  const errorObj = asRecord(root.error);
+  const fromErrorObj = pickString(errorObj, ['message', 'error', 'stderr', 'text', 'output']);
+  if (fromErrorObj !== undefined) {
+    return fromErrorObj.slice(0, 2000);
+  }
+  for (const key of ['tool_response', 'toolResponse', 'tool_result', 'toolResult', 'output']) {
+    const raw = root[key];
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+      return raw.trim().slice(0, 2000);
+    }
+    const rec = asRecord(raw);
+    const fromRec = pickString(rec, ['stderr', 'error', 'message', 'output', 'content', 'text']);
+    if (fromRec !== undefined) {
+      return fromRec.slice(0, 2000);
+    }
+  }
+  return undefined;
 }
 
 function currentUid(): number {
@@ -1192,8 +1226,40 @@ export async function handleClaudeCompatibleHook(
     } else {
       await sendBeacon(beaconEvent);
     }
+    if (hookEventName === 'Stop') {
+      try {
+        const stopReason = pickString(root, ['stop_reason', 'stopReason'])?.toLowerCase();
+        const isUserAborted =
+          root.is_user_aborted === true ||
+          stopReason === 'aborted' ||
+          stopReason === 'user_aborted' ||
+          stopReason === 'interrupted';
+        const stopResult = runImmuneShadowStopHook({
+          agent: profile.agentType,
+          sessionId,
+          cwd,
+          ...(isUserAborted ? { isUserAborted: true } : {}),
+          nowMs,
+          ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
+          ...(deps.guardStateDir === undefined ? {} : { guardStateDir: deps.guardStateDir }),
+          ...(deps.guardConfigPath === undefined ? {} : { guardConfigPath: deps.guardConfigPath }),
+          ...(deps.policyDbPath === undefined ? {} : { dbPath: deps.policyDbPath }),
+        });
+        if (stopResult?.softBlock?.action === 'stop_block') {
+          return {
+            stdoutJson: {
+              decision: 'block',
+              reason: stopResult.softBlock.feedbackPrompt,
+            },
+          };
+        }
+      } catch {
+        /* fail-open */
+      }
+    }
     if (hookEventName === 'PostToolUse' || hookEventName === 'PostToolUseFailure') {
       const isError = hookEventName === 'PostToolUseFailure' || root.is_error === true;
+      const errorText = isError ? extractHookErrorText(root) : undefined;
       const outcomeCommand = isClaudeShellTool(toolName)
         ? pickString(toolInput, ['command', 'cmd', 'script', 'shell_command'])
         : undefined;
@@ -1207,9 +1273,11 @@ export async function handleClaudeCompatibleHook(
           toolInput: postToolCall.toolInput,
           ...(outcomeCommand === undefined ? {} : { command: outcomeCommand }),
           isError,
+          ...(errorText === undefined ? {} : { errorText }),
           nowMs,
           ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
           ...(deps.vigilRoot === undefined ? {} : { vigilRoot: deps.vigilRoot }),
+          ...(deps.policyDbPath === undefined ? {} : { dbPath: deps.policyDbPath }),
           ...(deps.guardConfigPath === undefined ? {} : { guardConfigPath: deps.guardConfigPath }),
           ...(deps.guardStateDir === undefined ? {} : { guardStateDir: deps.guardStateDir }),
           ...(deps.preventRunawayCommandEnabled === undefined

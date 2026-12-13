@@ -114,11 +114,11 @@ final class Phase3QuotaProtocolTests: XCTestCase {
 
         XCTAssertEqual(
             LlmUsageAuditHelper.dailyAutoDiagnoseStatusText(usedToday: used, limit: 40),
-            "今日已用 11 / 40 次（不影响手动点击与项目深度复盘）"
+            "今日已用 11 / 40 次（不影响手动点击与项目复盘）"
         )
         XCTAssertEqual(
             LlmUsageAuditHelper.dailyAutoDiagnoseStatusText(usedToday: used, limit: 0),
-            "今日已用 11 次 · 自动旁路诊断已暂停（不影响手动点击与项目深度复盘）"
+            "今日已用 11 次 · 异常自动分析已暂停（不影响手动点击与项目复盘）"
         )
     }
 

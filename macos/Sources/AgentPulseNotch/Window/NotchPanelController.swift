@@ -86,6 +86,7 @@ final class NotchPanelController {
     /// 展开态期间 NSPanel 始终保持最大画布高度，不再因内容高度变化调 `setFrame`，
     /// 从根本上消灭 AppKit 底左坐标系变动引起的整岛顶边跳动。
     private var observedPresentation: PresentationState?
+    private var observedPeekIsRollover: Bool = false
     /// 可取消的延迟缩窗任务：等收缩弹簧完全落稳后再把面板静默缩回折叠尺寸。
     private var collapseWindowTask: Task<Void, Never>?
     private var animationSettledWorkItem: DispatchWorkItem?
@@ -240,7 +241,10 @@ final class NotchPanelController {
                 return CGSize(width: self.metrics.expandedSize.width, height: clampedHeight)
             }
             if self.store.visualPeek || self.store.completionPeek != nil {
-                return NotchGeometry.peekSize(for: self.metrics)
+                return NotchGeometry.peekSize(
+                    for: self.metrics,
+                    isRollover: self.store.completionPeek?.isPersistentRollover == true
+                )
             }
             return nil
         }
@@ -275,6 +279,7 @@ final class NotchPanelController {
         store.visualExpanded = (presentation == .expanded)
         store.visualPeek = (presentation == .peeking)
         observedPresentation = presentation
+        observedPeekIsRollover = store.completionPeek?.isPersistentRollover == true
         syncKeyWindowEligibility()
         applyPanelFrame(for: presentation)
         if store.isExpanded {
@@ -347,6 +352,7 @@ final class NotchPanelController {
         store.visualExpanded = (presentation == .expanded)
         store.visualPeek = (presentation == .peeking)
         observedPresentation = presentation
+        observedPeekIsRollover = store.completionPeek?.isPersistentRollover == true
         syncKeyWindowEligibility()
         applyPanelFrame(for: presentation)
         if store.isExpanded {
@@ -381,7 +387,8 @@ final class NotchPanelController {
         case .peeking:
             return NotchGeometry.peekPanelFrame(
                 for: metrics,
-                horizontalOffset: horizontalAvoidanceOffset
+                horizontalOffset: horizontalAvoidanceOffset,
+                isRollover: store.completionPeek?.isPersistentRollover == true
             )
         case .collapsed:
             return NotchGeometry.panelFrame(
@@ -623,6 +630,7 @@ final class NotchPanelController {
             _ = self.store.isExpanded
             _ = self.store.isPinned
             _ = self.store.completionPeek != nil
+            _ = self.store.completionPeek?.isPersistentRollover
             _ = self.store.pendingInteractions.isEmpty
             _ = self.store.isInlineInputActive
             _ = self.store.workspaces.count
@@ -631,13 +639,18 @@ final class NotchPanelController {
             Task { @MainActor in
                 guard let self, self.isWatchingExpansion else { return }
                 let nextPresentation = self.currentPresentation
+                let nextPeekIsRollover = self.store.completionPeek?.isPersistentRollover == true
 
                 self.syncKeyWindowEligibility()
                 if nextPresentation != self.observedPresentation {
                     let previous = self.observedPresentation
                     self.observedPresentation = nextPresentation
+                    self.observedPeekIsRollover = nextPeekIsRollover
                     // 尺寸切换分两阶段编排：窗口先落地，SwiftUI 水滴形变随后跟上。
                     self.handlePresentationChange(from: previous, to: nextPresentation)
+                } else if nextPresentation == .peeking && nextPeekIsRollover != self.observedPeekIsRollover {
+                    self.observedPeekIsRollover = nextPeekIsRollover
+                    self.applyPanelFrame(for: .peeking)
                 }
                 self.syncFullscreenVisibility()
                 self.syncTabSwitchHotKey()
@@ -782,7 +795,8 @@ final class NotchPanelController {
             if isPeeking {
                 let peekRect = NotchGeometry.peekHitRect(
                     for: metrics,
-                    horizontalOffset: horizontalAvoidanceOffset
+                    horizontalOffset: horizontalAvoidanceOffset,
+                    isRollover: store.completionPeek?.isPersistentRollover == true
                 )
                 hoverExpandTask?.cancel()
                 hoverExpandTask = nil

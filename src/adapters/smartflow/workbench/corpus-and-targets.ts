@@ -77,7 +77,9 @@ export function loadProjectMap(
     .prepare(
       `SELECT session_id, project_key, cwd, started_at, last_active_at
        FROM sessions
-       WHERE agent != 'multica' AND project_key IS NOT NULL AND cwd IS NOT NULL`,
+       WHERE agent != 'multica' AND project_key IS NOT NULL AND cwd IS NOT NULL
+       ORDER BY last_active_at DESC
+       LIMIT 5000`,
     )
     .all() as readonly RawSessionAggRow[];
 

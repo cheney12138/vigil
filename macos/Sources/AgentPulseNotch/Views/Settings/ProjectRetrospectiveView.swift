@@ -23,13 +23,13 @@ enum ProjectRetrospectiveViewHelper {
     static func categoryLabel(for category: RetrospectiveItemCategory) -> String {
         switch category {
         case .troubleshootingPlaybook:
-            return "排障避坑"
+            return "常见问题"
         case .engineeringRedline:
-            return "项目红线"
+            return "项目规范"
         case .executableSkill:
-            return "专属技能"
+            return "快捷脚本"
         case .hardGuard:
-            return "硬拦截"
+            return "命令拦截"
         }
     }
 
@@ -91,8 +91,54 @@ enum ProjectRetrospectiveViewHelper {
         .map(\.element)
     }
 
+    enum ProjectPickerScope: String, CaseIterable, Identifiable, Hashable {
+        case all
+        case pendingOnly
+        case withReport
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .all:
+                return "全部"
+            case .pendingOnly:
+                return "有待审"
+            case .withReport:
+                return "已复盘"
+            }
+        }
+    }
+
+    static func filterProjects(
+        _ projects: [RetrospectiveProjectSummary],
+        query: String,
+        scope: ProjectPickerScope
+    ) -> [RetrospectiveProjectSummary] {
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return projects.filter { project in
+            switch scope {
+            case .all:
+                break
+            case .pendingOnly:
+                guard project.pendingItemCount > 0 else { return false }
+            case .withReport:
+                guard project.lastRetrospectiveAt != nil else { return false }
+            }
+
+            if trimmedQuery.isEmpty {
+                return true
+            }
+
+            return project.projectName.localizedCaseInsensitiveContains(trimmedQuery)
+                || (project.projectCwd?.localizedCaseInsensitiveContains(trimmedQuery) ?? false)
+                || project.projectKey.localizedCaseInsensitiveContains(trimmedQuery)
+        }
+    }
+
     static func formatProjectMetrics(_ project: RetrospectiveProjectSummary) -> String {
-        "\(project.sessionCount) 次会话 · \(project.debugEpisodeCount) 条排障线索 · \(project.correctionCount) 次纠偏"
+        "\(project.sessionCount) 次会话 · \(project.debugEpisodeCount) 条排错记录 · \(project.correctionCount) 次手动纠正"
     }
 
     static func shortFileLabel(_ path: String) -> String {
@@ -123,12 +169,8 @@ enum ProjectRetrospectiveViewHelper {
 
     static func formatReportTimestamp(_ timestamp: Double) -> String {
         guard timestamp > 0 else { return "刚刚" }
-        let seconds = timestamp > 10_000_000_000 ? timestamp / 1000.0 : timestamp
-        let date = Date(timeIntervalSince1970: seconds)
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = "yyyy-MM-dd HH:mm"
-        return formatter.string(from: date)
+        let epochMs = timestamp > 10_000_000_000 ? Int64(timestamp) : Int64(timestamp * 1000.0)
+        return VigilSettingsFormat.shortDateTime(epochMs)
     }
 
     static func formatReportUsage(_ usage: RetrospectiveUsageSummary?) -> String? {
@@ -140,16 +182,7 @@ enum ProjectRetrospectiveViewHelper {
     }
 
     private static func formatCompactTokenCount(_ count: Int) -> String {
-        if count <= 0 {
-            return "0"
-        }
-        if count < 1_000 {
-            return "\(count)"
-        }
-        if count < 1_000_000 {
-            return String(format: "%.1fk", Double(count) / 1_000.0)
-        }
-        return String(format: "%.2fM", Double(count) / 1_000_000.0)
+        VigilSettingsFormat.tokens(max(0, count)).replacingOccurrences(of: " tok", with: "")
     }
 
     static func guardActionLabel(for rawAction: String?) -> String {
@@ -172,9 +205,9 @@ enum ProjectRetrospectiveViewHelper {
         }
         switch item.status {
         case .adopted:
-            return ("已绑定 \(item.affectedFiles.count) 个文件 · AI 触达时自动提醒", "bell.badge", true)
+            return ("已关联 \(item.affectedFiles.count) 个文件 · AI 读取或修改时自动提醒", "bell.badge", true)
         case .pending:
-            return ("启用后，AI 读改这 \(item.affectedFiles.count) 个文件时自动递纸条提醒", "bell", false)
+            return ("启用后，AI 读取或修改这 \(item.affectedFiles.count) 个文件时自动附带提示", "bell", false)
         case .dismissed:
             return nil
         }
@@ -203,15 +236,23 @@ struct ProjectRetrospectiveView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.vigilSettingsNavigation) private var settingsNavigation
     @State private var selectedCategory: RetrospectiveItemCategory? = nil
-    @State private var showHandledItems: Bool = true
+    @State private var showHandledItems: Bool = false
     @State private var expandedItemIds: Set<String> = []
+    @State private var expandedEvidenceItemIds: Set<String> = []
+    @State private var showHotspotFiles: Bool = false
     @State private var didCopyReportId: String? = nil
     @State private var copyFeedbackTask: Task<Void, Never>? = nil
+    @State private var isProjectPickerPresented: Bool = false
+    @State private var projectSearchQuery: String = ""
+    @State private var projectPickerScope: ProjectRetrospectiveViewHelper.ProjectPickerScope = .all
+    @State private var hoveredPickerScope: ProjectRetrospectiveViewHelper.ProjectPickerScope? = nil
+    @State private var hoveredProjectKey: String? = nil
+    @State private var isProjectTriggerHovered: Bool = false
+    @State private var isPendingShortcutHovered: Bool = false
+    @State private var projectListContentHeight: CGFloat = 0
 
-    private var expandAnimation: Animation {
-        reduceMotion
-            ? .easeOut(duration: 0.14)
-            : .spring(response: 0.24, dampingFraction: 0.84)
+    private var expandAnimation: Animation? {
+        reduceMotion ? nil : VigilSettingsMotion.hover
     }
 
     private var snapshot: ProjectRetrospectiveSnapshot {
@@ -249,12 +290,17 @@ struct ProjectRetrospectiveView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             headerSection
-            projectSelectorStrip
 
-            if let project = selectedProject {
+            if projects.isEmpty {
+                emptyProjectsCard
+            } else if let project = selectedProject ?? projects.first {
                 projectActionCard(for: project)
+
+                if !project.hotspotFiles.isEmpty {
+                    hotspotFilesSection(for: project)
+                }
             }
 
             if let report = selectedReport {
@@ -265,6 +311,8 @@ struct ProjectRetrospectiveView: View {
         .onChange(of: selectedProject?.projectKey) { _, _ in
             selectedCategory = nil
             expandedItemIds.removeAll()
+            expandedEvidenceItemIds.removeAll()
+            showHotspotFiles = false
         }
         .onChange(of: selectedReport?.reportId) { _, _ in
             if let report = selectedReport,
@@ -274,6 +322,11 @@ struct ProjectRetrospectiveView: View {
             }
         }
         .onDisappear {
+            isProjectPickerPresented = false
+            isProjectTriggerHovered = false
+            isPendingShortcutHovered = false
+            hoveredPickerScope = nil
+            hoveredProjectKey = nil
             copyFeedbackTask?.cancel()
             copyFeedbackTask = nil
         }
@@ -282,163 +335,89 @@ struct ProjectRetrospectiveView: View {
     // MARK: - 1. 顶部标题区
 
     private var headerSection: some View {
-        HStack(alignment: .center, spacing: 10) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("项目深度复盘")
-                    .font(VigilSettingsTypography.cardTitle)
-                    .foregroundStyle(VigilSettingsTheme.cardTitle)
-
-                Text("按单项目通读完整排障闭环与用户纠偏，提炼高可信工程资产（点击复盘时按需调用模型）")
-                    .font(VigilSettingsTypography.caption)
-                    .foregroundStyle(VigilSettingsTheme.rowDescription)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+        HStack(alignment: .center, spacing: 12) {
+            Text("项目复盘")
+                .font(VigilSettingsTypography.cardTitle)
+                .foregroundStyle(VigilSettingsTheme.cardTitle)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
             HStack(spacing: 8) {
                 if let onOpenAutoCapture, autoCaptureCount > 0 {
-                    Button(action: onOpenAutoCapture) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "tray")
-                                .font(VigilSettingsTypography.caption)
-                            Text("历史零散捕捉（\(autoCaptureCount)）")
-                                .font(VigilSettingsTypography.caption)
-                                .monospacedDigit()
-                                .lineLimit(1)
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 8.5, weight: .semibold))
-                        }
-                        .foregroundStyle(VigilSettingsTheme.metaText)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .frame(minHeight: 26)
-                        .background(
-                            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                                .fill(Color.white.opacity(0.03))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                                        .stroke(Color.white.opacity(0.07), lineWidth: 1)
-                                )
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .focusable(false)
-                    .focusEffectDisabled()
-                    .help("查看并清理历史残留的 \(autoCaptureCount) 条零散捕捉建议")
-                }
-
-                Button {
-                    store.refreshProjectRetrospective()
-                } label: {
-                    HStack(spacing: 5) {
-                        if store.isRefreshingRetrospectiveProjects {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Image(systemName: "arrow.clockwise")
-                                .font(VigilSettingsTypography.captionStrong)
-                        }
-                        Text(store.isRefreshingRetrospectiveProjects ? "刷新中…" : "刷新项目")
-                            .font(VigilSettingsTypography.captionStrong)
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .frame(minHeight: 26)
-                    .background(
-                        RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                            .fill(Color.white.opacity(0.06))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                                    .stroke(Color.white.opacity(0.10), lineWidth: 1)
-                            )
+                    RetrospectiveAutoCaptureLinkButton(
+                        count: autoCaptureCount,
+                        reduceMotion: reduceMotion,
+                        action: onOpenAutoCapture
                     )
                 }
-                .buttonStyle(.plain)
-                .fixedSize(horizontal: true, vertical: false)
-                .focusable(false)
-                .focusEffectDisabled()
+
+                VigilActionButton(
+                    title: store.isRefreshingRetrospectiveProjects ? "刷新中…" : "刷新项目",
+                    icon: store.isRefreshingRetrospectiveProjects ? "hourglass" : "arrow.clockwise",
+                    tone: .neutral,
+                    compact: true
+                ) {
+                    store.refreshProjectRetrospective()
+                }
                 .disabled(store.isRefreshingRetrospectiveProjects)
                 .opacity(store.isRefreshingRetrospectiveProjects ? 0.72 : 1.0)
-                .help("仅刷新本地项目与排障统计，不消耗模型额度")
+                .help("仅刷新本地项目与排错统计，不消耗模型额度")
             }
             .fixedSize(horizontal: true, vertical: false)
         }
-        .padding(.top, 14)
+        .padding(.top, 16)
     }
 
-    // MARK: - 2. 项目选择横条
+    // MARK: - 2. 项目选择器与空态
 
-    @ViewBuilder
-    private var projectSelectorStrip: some View {
-        if projects.isEmpty {
-            HStack(spacing: 10) {
-                Image(systemName: "folder.badge.questionmark")
-                    .font(VigilSettingsTypography.rowTitle)
-                    .foregroundStyle(VigilSettingsTheme.metaText)
+    private var emptyProjectsCard: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "folder.badge.questionmark")
+                .font(VigilSettingsTypography.rowTitle)
+                .foregroundStyle(VigilSettingsTheme.metaText)
 
-                Text("暂未发现可复盘的本地代码仓库，在任意项目中使用 Coding Agent 积累几次会话后即可一键复盘")
-                    .font(VigilSettingsTypography.caption)
-                    .foregroundStyle(VigilSettingsTheme.rowDescription)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: VigilSettingsRadius.card, style: .continuous)
-                    .fill(VigilSettingsTheme.groupBackground)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: VigilSettingsRadius.card, style: .continuous)
-                            .stroke(VigilSettingsTheme.groupBorder, lineWidth: 1)
-                    )
-            )
-        } else {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(projects) { project in
-                        projectPill(project)
-                    }
-                }
-                .padding(.vertical, 1)
-            }
+            Text("暂无可复盘仓库，使用 Agent 积累会话后自动展示")
+                .font(VigilSettingsTypography.caption)
+                .foregroundStyle(VigilSettingsTheme.rowDescription)
+                .fixedSize(horizontal: false, vertical: true)
         }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: VigilSettingsRadius.card, style: .continuous)
+                .fill(VigilSettingsTheme.groupBackground)
+                .overlay(
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.card, style: .continuous)
+                        .stroke(VigilSettingsTheme.groupBorder, lineWidth: 1)
+                )
+        )
     }
 
-    private func projectPill(_ project: RetrospectiveProjectSummary) -> some View {
-        let isSelected = selectedProject?.projectKey == project.projectKey
+    private func projectPickerTriggerButton(for project: RetrospectiveProjectSummary) -> some View {
         let isRunning = store.activeRunningRetrospectiveProjectKey == project.projectKey
+        let displayName = project.projectName.isEmpty ? "未命名项目" : project.projectName
+        let maskedPath = ProjectRetrospectiveViewHelper.displayPath(project.projectCwd)
+        let hasReport = selectedReport != nil
 
         return Button {
-            withAnimation(expandAnimation) {
-                store.selectRetrospectiveProject(project.projectKey)
-            }
+            isProjectPickerPresented.toggle()
         } label: {
-            HStack(spacing: 7) {
-                Text(project.projectName.isEmpty ? "未命名项目" : project.projectName)
-                    .font(isSelected ? VigilSettingsTypography.controlStrong : VigilSettingsTypography.control)
-                    .foregroundStyle(isSelected ? VigilSettingsTheme.pageTitle : VigilSettingsTheme.rowTitleMuted)
-                    .lineLimit(1)
+            HStack(spacing: 8) {
+                Image(systemName: "folder")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(VigilSettingsTheme.metaText)
 
-                Text("\(project.sessionCount) 会话")
-                    .font(VigilSettingsTypography.caption)
-                    .monospacedDigit()
-                    .foregroundStyle(isSelected ? Color.white.opacity(0.76) : VigilSettingsTheme.metaText)
+                Text(displayName)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Color.white.opacity(0.94))
                     .lineLimit(1)
 
                 if isRunning {
-                    ProgressView()
-                        .controlSize(.small)
-                } else if project.pendingItemCount > 0 {
                     HStack(spacing: 4) {
-                        Circle()
-                            .fill(PulsePalette.emerald)
-                            .frame(width: 5.5, height: 5.5)
-                        Text("待审 \(project.pendingItemCount)")
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text("分析中…")
                             .font(VigilSettingsTypography.captionStrong)
-                            .monospacedDigit()
                             .foregroundStyle(PulsePalette.emerald)
                             .lineLimit(1)
                     }
@@ -448,61 +427,348 @@ struct ProjectRetrospectiveView: View {
                         Capsule(style: .continuous)
                             .fill(PulsePalette.emerald.opacity(0.14))
                     )
+                } else if project.pendingItemCount > 0 {
+                    Text("待审 \(project.pendingItemCount)")
+                        .font(VigilSettingsTypography.captionStrong)
+                        .monospacedDigit()
+                        .foregroundStyle(PulsePalette.emerald)
+                        .lineLimit(1)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(PulsePalette.emerald.opacity(0.14))
+                        )
                 }
+
+                if project.hasNewActivitySinceLastRun && hasReport {
+                    VigilSoftTag(
+                        title: "有新动态",
+                        tint: PulsePalette.sky,
+                        fillOpacity: 0.14
+                    )
+                }
+
+                if projects.count > 1 {
+                    Text("(\(projects.count))")
+                        .font(VigilSettingsTypography.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(VigilSettingsTheme.metaText)
+                        .lineLimit(1)
+                }
+
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.48))
+                    .rotationEffect(.degrees(isProjectPickerPresented ? 180 : 0))
+                    .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isProjectPickerPresented)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
+            .padding(.horizontal, 10)
+            .frame(height: 32)
             .background(
                 RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
-                    .fill(isSelected ? PulsePalette.emerald.opacity(0.12) : VigilSettingsTheme.groupBackground)
+                    .fill(
+                        Color.white.opacity(
+                            isProjectPickerPresented ? 0.09 : (isProjectTriggerHovered ? 0.06 : 0.035)
+                        )
+                    )
                     .overlay(
                         RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
                             .stroke(
-                                isSelected ? PulsePalette.emerald.opacity(0.46) : VigilSettingsTheme.groupBorder,
+                                (isProjectTriggerHovered || isProjectPickerPresented)
+                                    ? Color.white.opacity(0.20)
+                                    : VigilSettingsTheme.groupBorder,
                                 lineWidth: 1
                             )
                     )
             )
+            .contentShape(RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(VigilSubtlePressButtonStyle(reduceMotion: reduceMotion))
+        .focusable(false)
+        .focusEffectDisabled()
+        .help(maskedPath.isEmpty ? "点击切换项目" : "\(maskedPath)（点击切换项目）")
+        .onHover { hovering in
+            isProjectTriggerHovered = hovering
+        }
+        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isProjectTriggerHovered)
+        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isProjectPickerPresented)
+        .onChange(of: isProjectPickerPresented) { _, presented in
+            if !presented {
+                hoveredPickerScope = nil
+                hoveredProjectKey = nil
+            }
+        }
+        .popover(
+            isPresented: $isProjectPickerPresented,
+            attachmentAnchor: .rect(.bounds),
+            arrowEdge: .bottom
+        ) {
+            projectPickerPopoverContent
+                .presentationBackground(VigilSettingsTheme.popoverBackground)
+        }
+    }
+
+    private func pendingProjectsShortcutButton(count: Int) -> some View {
+        Button {
+            projectPickerScope = .pendingOnly
+            isProjectPickerPresented = true
+        } label: {
+            Text("待审项目 (\(count))")
+                .font(VigilSettingsTypography.captionStrong)
+                .monospacedDigit()
+                .foregroundStyle(PulsePalette.emerald)
+                .lineLimit(1)
+                .padding(.horizontal, 10)
+                .frame(height: 32)
+                .background(
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                        .fill(PulsePalette.emerald.opacity(isPendingShortcutHovered ? 0.16 : 0.10))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                                .stroke(
+                                    PulsePalette.emerald.opacity(isPendingShortcutHovered ? 0.40 : 0.26),
+                                    lineWidth: 1
+                                )
+                        )
+                )
+                .contentShape(RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous))
+        }
+        .buttonStyle(VigilSubtlePressButtonStyle(reduceMotion: reduceMotion))
         .fixedSize(horizontal: true, vertical: false)
         .focusable(false)
         .focusEffectDisabled()
+        .onHover { hovering in
+            isPendingShortcutHovered = hovering
+        }
+        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isPendingShortcutHovered)
+        .help("直达有待审项目的筛选列表")
     }
 
-    // MARK: - 3. 当前项目作战卡片
+    private var projectPickerPopoverContent: some View {
+        let filteredProjects = ProjectRetrospectiveViewHelper.filterProjects(
+            projects,
+            query: projectSearchQuery,
+            scope: projectPickerScope
+        )
+        let pendingCount = projects.filter { $0.pendingItemCount > 0 }.count
+        let reportCount = projects.filter { $0.lastRetrospectiveAt != nil }.count
+        let maxListViewportHeight: CGFloat = 264
+        let resolvedListHeight: CGFloat = {
+            if projectListContentHeight > 0 {
+                return min(projectListContentHeight, maxListViewportHeight)
+            }
+            return min(CGFloat(max(filteredProjects.count, 1)) * 48 + 12, maxListViewportHeight)
+        }()
+        let isFiltered = !projectSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || projectPickerScope != .all
+        let isScrollable = filteredProjects.count > 5
+
+        return VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
+
+                    TextField("搜索项目名或路径", text: $projectSearchQuery)
+                        .textFieldStyle(.plain)
+                        .font(VigilSettingsTypography.body)
+                        .foregroundStyle(VigilSettingsTheme.rowTitle)
+
+                    if !projectSearchQuery.isEmpty {
+                        Button {
+                            projectSearchQuery = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(VigilSettingsTypography.caption)
+                                .foregroundStyle(VigilSettingsTheme.metaText)
+                        }
+                        .buttonStyle(.plain)
+                        .focusable(false)
+                        .focusEffectDisabled()
+                        .help("清空搜索")
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                        .fill(Color.black.opacity(0.28))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                                .stroke(Color.white.opacity(0.11), lineWidth: 1)
+                        )
+                )
+
+                HStack(spacing: 3) {
+                    ForEach(ProjectRetrospectiveViewHelper.ProjectPickerScope.allCases) { scope in
+                        let count: Int = {
+                            switch scope {
+                            case .all:
+                                return projects.count
+                            case .pendingOnly:
+                                return pendingCount
+                            case .withReport:
+                                return reportCount
+                            }
+                        }()
+                        RetrospectiveProjectPickerScopeButton(
+                            title: "\(scope.title) (\(count))",
+                            isSelected: projectPickerScope == scope,
+                            isHovered: hoveredPickerScope == scope,
+                            reduceMotion: reduceMotion,
+                            onHoverChanged: { hovering in
+                                hoveredPickerScope = hovering ? scope : (hoveredPickerScope == scope ? nil : hoveredPickerScope)
+                            }
+                        ) {
+                            projectPickerScope = scope
+                        }
+                    }
+                }
+                .padding(3)
+                .background(
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                        .fill(Color.black.opacity(0.24))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                                .stroke(Color.white.opacity(0.07), lineWidth: 1)
+                        )
+                )
+                .animation(reduceMotion ? nil : VigilSettingsMotion.stateChange, value: projectPickerScope)
+                .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: hoveredPickerScope)
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 12)
+            .padding(.bottom, 10)
+
+            Rectangle()
+                .fill(Color.white.opacity(0.08))
+                .frame(height: 1)
+
+            if filteredProjects.isEmpty {
+                VStack(spacing: 8) {
+                    Text("未找到匹配的项目")
+                        .font(VigilSettingsTypography.body)
+                        .foregroundStyle(VigilSettingsTheme.rowDescription)
+
+                    Button {
+                        projectSearchQuery = ""
+                        projectPickerScope = .all
+                    } label: {
+                        Text("清空筛选")
+                            .font(VigilSettingsTypography.captionStrong)
+                            .foregroundStyle(VigilSettingsTheme.rowTitle)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(
+                                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                    .fill(Color.white.opacity(0.08))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                            .stroke(Color.white.opacity(0.14), lineWidth: 1)
+                                    )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .focusEffectDisabled()
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 26)
+            } else {
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(filteredProjects) { project in
+                            let isSelected = selectedProject?.projectKey == project.projectKey
+                            let isRunning = store.activeRunningRetrospectiveProjectKey == project.projectKey
+
+                            RetrospectiveProjectPickerRow(
+                                project: project,
+                                isSelected: isSelected,
+                                isRunning: isRunning,
+                                isHovered: hoveredProjectKey == project.projectKey,
+                                reduceMotion: reduceMotion,
+                                onHoverChanged: { hovering in
+                                    hoveredProjectKey = hovering
+                                        ? project.projectKey
+                                        : (hoveredProjectKey == project.projectKey ? nil : hoveredProjectKey)
+                                }
+                            ) {
+                                store.selectRetrospectiveProject(project.projectKey)
+                                projectSearchQuery = ""
+                                isProjectPickerPresented = false
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 6)
+                    .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: hoveredProjectKey)
+                    .background(
+                        GeometryReader { proxy in
+                            Color.clear.preference(
+                                key: RetrospectiveProjectPickerListHeightKey.self,
+                                value: proxy.size.height
+                            )
+                        }
+                    )
+                }
+                .frame(height: resolvedListHeight)
+                .frame(maxHeight: maxListViewportHeight)
+                .onPreferenceChange(RetrospectiveProjectPickerListHeightKey.self) { height in
+                    guard height > 0, abs(height - projectListContentHeight) >= 0.5 else { return }
+                    projectListContentHeight = height
+                }
+            }
+
+            if !projects.isEmpty {
+                Rectangle()
+                    .fill(Color.white.opacity(0.08))
+                    .frame(height: 1)
+
+                HStack(spacing: 8) {
+                    Text(
+                        isFiltered
+                            ? "筛选出 \(filteredProjects.count) / \(projects.count) 个项目"
+                            : "共 \(projects.count) 个项目"
+                    )
+                    .font(VigilSettingsTypography.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(VigilSettingsTheme.metaText)
+
+                    Spacer(minLength: 0)
+
+                    if isScrollable {
+                        Text("上下滚动查看更多")
+                            .font(VigilSettingsTypography.caption)
+                            .foregroundStyle(Color.white.opacity(0.42))
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.black.opacity(0.16))
+            }
+        }
+        .frame(width: 348)
+    }
+
+    // MARK: - 3. 当前项目统一控制卡片
 
     private func projectActionCard(for project: RetrospectiveProjectSummary) -> some View {
         let runningKey = store.activeRunningRetrospectiveProjectKey
         let isRunning = runningKey == project.projectKey
         let isAnotherProjectRunning = runningKey != nil && !isRunning
-        let hasReport = selectedReport != nil
-        let maskedPath = ProjectRetrospectiveViewHelper.displayPath(project.projectCwd)
         let isCopied = selectedReport.map { didCopyReportId == $0.reportId } ?? false
+        let pendingProjectsCount = projects.filter { $0.pendingItemCount > 0 }.count
 
         return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
-                        Text(project.projectName.isEmpty ? "未命名项目" : project.projectName)
-                            .font(VigilSettingsTypography.rowTitleStrong)
-                            .foregroundStyle(VigilSettingsTheme.cardTitle)
-                            .lineLimit(1)
+                        projectPickerTriggerButton(for: project)
 
-                        if !maskedPath.isEmpty {
-                            Text(maskedPath)
-                                .font(VigilSettingsTypography.code)
-                                .foregroundStyle(VigilSettingsTheme.metaText)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-
-                        if project.hasNewActivitySinceLastRun && hasReport {
-                            VigilSoftTag(
-                                title: "有新动态",
-                                tint: PulsePalette.sky,
-                                fillOpacity: 0.14
-                            )
+                        if pendingProjectsCount > 0 && projects.count > 1 {
+                            pendingProjectsShortcutButton(count: pendingProjectsCount)
                         }
                     }
 
@@ -516,7 +782,7 @@ struct ProjectRetrospectiveView: View {
                             .font(VigilSettingsTypography.caption)
                             .foregroundStyle(VigilSettingsTheme.metaText)
 
-                        Text(isLlmEnabled ? "使用模型：\(activeModelDisplayName) · 仅点击时调用" : "未配置外部模型")
+                        Text(isLlmEnabled ? "模型：\(activeModelDisplayName)" : "未配置外部模型")
                             .font(VigilSettingsTypography.caption)
                             .foregroundStyle(VigilSettingsTheme.metaText)
                             .lineLimit(1)
@@ -530,20 +796,16 @@ struct ProjectRetrospectiveView: View {
                         HStack(spacing: 6) {
                             ProgressView()
                                 .controlSize(.small)
-                            Text("正在通读排障闭环并深度复盘…")
+                            Text("正在生成复盘…")
                                 .font(VigilSettingsTypography.captionMedium)
                                 .foregroundStyle(PulsePalette.emerald)
                                 .lineLimit(1)
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
                         .background(
                             RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
                                 .fill(PulsePalette.emerald.opacity(0.10))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
-                                        .stroke(PulsePalette.emerald.opacity(0.24), lineWidth: 1)
-                                )
                         )
                     } else if isAnotherProjectRunning, let runningKey {
                         HStack(spacing: 6) {
@@ -554,23 +816,17 @@ struct ProjectRetrospectiveView: View {
                                 .foregroundStyle(VigilSettingsTheme.metaText)
                                 .lineLimit(1)
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
                         .background(
                             RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
-                                .fill(Color.white.opacity(0.05))
+                                .fill(VigilSettingsTheme.insetSurface)
                         )
                     } else if !isLlmEnabled {
-                        Text("需先配置模型")
-                            .font(VigilSettingsTypography.caption)
-                            .foregroundStyle(VigilSettingsTheme.metaText)
-
-                        retrospectiveButton(
-                            title: "去配置",
+                        VigilActionButton(
+                            title: "去配置模型",
                             icon: "slider.horizontal.3",
-                            tint: PulsePalette.sky,
-                            fillOpacity: 0.14,
-                            borderOpacity: 0.34
+                            tone: .accent
                         ) {
                             if let onOpenModelSettings {
                                 onOpenModelSettings()
@@ -579,69 +835,34 @@ struct ProjectRetrospectiveView: View {
                             }
                         }
                     } else if let report = selectedReport {
-                        retrospectiveButton(
-                            title: isCopied ? "已复制 ✓" : "复制报告",
+                        VigilActionButton(
+                            title: isCopied ? "已复制" : "复制报告",
                             icon: isCopied ? "checkmark" : "doc.on.doc",
-                            tint: isCopied ? PulsePalette.emerald : VigilSettingsTheme.rowTitle,
-                            fillOpacity: isCopied ? 0.14 : 0.06,
-                            borderOpacity: isCopied ? 0.34 : 0.12
+                            tone: isCopied ? .emerald : .neutral
                         ) {
                             copyMarkdownReport(report)
                         }
 
-                        retrospectiveButton(
+                        VigilActionButton(
                             title: "重新复盘",
                             icon: "arrow.clockwise",
-                            tint: VigilSettingsTheme.rowTitle,
-                            fillOpacity: 0.07,
-                            borderOpacity: 0.14
+                            tone: .neutral
                         ) {
                             store.runProjectRetrospective(projectKey: project.projectKey, force: true)
                         }
+                        .help("按需调用 \(activeModelDisplayName) 重新生成复盘")
                     } else {
-                        retrospectiveButton(
-                            title: "开始深度复盘",
-                            icon: "sparkles",
-                            tint: Color(agentPulseHex: 0x06140B),
-                            solidFill: PulsePalette.emerald,
-                            borderOpacity: 0.25
+                        VigilActionButton(
+                            title: "开始复盘",
+                            icon: "doc.text.magnifyingglass",
+                            tone: .primary
                         ) {
                             store.runProjectRetrospective(projectKey: project.projectKey, force: false)
                         }
+                        .help("按需调用 \(activeModelDisplayName) 为当前项目生成复盘")
                     }
                 }
                 .fixedSize(horizontal: true, vertical: false)
-            }
-
-            if !project.hotspotFiles.isEmpty {
-                HStack(alignment: .center, spacing: 6) {
-                    Text("高频返工文件：")
-                        .font(VigilSettingsTypography.caption)
-                        .foregroundStyle(VigilSettingsTheme.metaText)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(Array(project.hotspotFiles.prefix(3)), id: \.self) { filePath in
-                                Text(ProjectRetrospectiveViewHelper.shortFileLabel(filePath))
-                                    .font(VigilSettingsTypography.code)
-                                    .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .frame(height: 22)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                                            .fill(Color.white.opacity(0.05))
-                                    )
-                                    .help(filePath)
-                            }
-                        }
-                    }
-                }
             }
 
             if let notice = store.retrospectiveNotice {
@@ -651,7 +872,8 @@ struct ProjectRetrospectiveView: View {
                 retrospectiveErrorBanner(lastError)
             }
         }
-        .padding(14)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: VigilSettingsRadius.card, style: .continuous)
@@ -661,6 +883,38 @@ struct ProjectRetrospectiveView: View {
                         .stroke(VigilSettingsTheme.groupBorder, lineWidth: 1)
                 )
         )
+    }
+
+    private func hotspotFilesSection(for project: RetrospectiveProjectSummary) -> some View {
+        VigilCollapsibleSection(
+            "高频返工文件",
+            summary: "\(project.hotspotFiles.count) 个文件",
+            topPadding: 0,
+            isExpanded: $showHotspotFiles
+        ) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(Array(project.hotspotFiles.prefix(8)), id: \.self) { filePath in
+                        Text(ProjectRetrospectiveViewHelper.shortFileLabel(filePath))
+                            .font(VigilSettingsTypography.code)
+                            .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .frame(height: 24)
+                            .background(
+                                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                    .fill(VigilSettingsTheme.insetSurface)
+                            )
+                            .help(filePath)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+            }
+        }
     }
 
     private func retrospectiveNoticeBanner(_ notice: ProjectRetrospectiveNotice) -> some View {
@@ -679,31 +933,21 @@ struct ProjectRetrospectiveView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
             if notice.showJumpToActiveRules {
-                Button {
+                VigilActionButton(
+                    title: "查看已启用",
+                    tone: .emerald,
+                    compact: true
+                ) {
                     store.dismissRetrospectiveNotice()
                     onOpenActiveRules?()
-                } label: {
-                    Text("查看已启用")
-                        .font(VigilSettingsTypography.captionStrong)
-                        .foregroundStyle(PulsePalette.emerald)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(PulsePalette.emerald.opacity(0.14))
-                        )
                 }
-                .buttonStyle(.plain)
-                .fixedSize(horizontal: true, vertical: false)
-                .focusable(false)
-                .focusEffectDisabled()
             }
 
             Button {
                 store.dismissRetrospectiveNotice()
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(VigilSettingsTypography.captionStrong)
                     .foregroundStyle(VigilSettingsTheme.metaText)
                     .padding(4)
                     .contentShape(Rectangle())
@@ -720,10 +964,6 @@ struct ProjectRetrospectiveView: View {
         .background(
             RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
                 .fill(tint.opacity(0.08))
-                .overlay(
-                    RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
-                        .stroke(tint.opacity(0.24), lineWidth: 1)
-                )
         )
     }
 
@@ -745,10 +985,6 @@ struct ProjectRetrospectiveView: View {
         .background(
             RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
                 .fill(PulsePalette.coral.opacity(0.08))
-                .overlay(
-                    RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
-                        .stroke(PulsePalette.coral.opacity(0.24), lineWidth: 1)
-                )
         )
     }
 
@@ -756,7 +992,7 @@ struct ProjectRetrospectiveView: View {
 
     private func reportSection(for report: ProjectRetrospectiveReport) -> some View {
         let categories = ProjectRetrospectiveViewHelper.availableCategories(in: report.items)
-        let hasHandled = report.items.contains { $0.status != .pending }
+        let handledCount = report.items.filter { $0.status != .pending }.count
         let deliverables = ProjectRetrospectiveViewHelper.sortedDeliverables(
             report.items,
             filter: selectedCategory,
@@ -770,7 +1006,7 @@ struct ProjectRetrospectiveView: View {
                 categoryFilterBar(
                     totalCount: report.items.count,
                     categories: categories,
-                    hasHandled: hasHandled
+                    handledCount: handledCount
                 )
 
                 if deliverables.isEmpty {
@@ -797,222 +1033,137 @@ struct ProjectRetrospectiveView: View {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         let hallucinationSuffix = report.filteredHallucinationCount > 0
-            ? " · 已拦截 \(report.filteredHallucinationCount) 条无实证噪音"
+            ? " · 已过滤 \(report.filteredHallucinationCount) 条低价值记录"
             : ""
-        let stats = report.dossierStats
-        let sessionCount = stats.sessionCount
-        let debugCount = stats.debugEpisodeCount
-        let correctionCount = stats.correctionEpisodeCount
         let formattedTime = ProjectRetrospectiveViewHelper.formatReportTimestamp(report.generatedAt)
-        let footnote = "基于 \(sessionCount) 会话 · \(debugCount) 条排障闭环 · \(correctionCount) 次纠偏 · \(formattedTime)\(hallucinationSuffix)"
+        let summaryPreview = "提取 \(report.items.count) 项 · \(formattedTime)"
+        let footnote = "生成于 \(formattedTime)\(hallucinationSuffix)"
 
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(PulsePalette.emerald)
-                    .frame(width: 6, height: 6)
-                Text("总体诊断")
-                    .font(VigilSettingsTypography.sectionTitle)
-                    .foregroundStyle(VigilSettingsTheme.sectionTitle)
-            }
+        return VigilCollapsibleSection(
+            "总体诊断",
+            summary: summaryPreview,
+            topPadding: 0
+        ) {
+            VStack(alignment: .leading, spacing: 10) {
+                if !cleanSummary.isEmpty {
+                    Text(cleanSummary)
+                        .font(VigilSettingsTypography.body)
+                        .foregroundStyle(VigilSettingsTheme.rowTitle)
+                        .lineSpacing(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
 
-            if !cleanSummary.isEmpty {
-                Text(cleanSummary)
-                    .font(VigilSettingsTypography.body)
-                    .foregroundStyle(VigilSettingsTheme.rowTitle)
-                    .lineSpacing(3)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            if !cleanThemes.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(cleanThemes, id: \.self) { theme in
-                            Text(theme)
-                                .font(VigilSettingsTypography.captionMedium)
-                                .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(
-                                    Capsule(style: .continuous)
-                                        .fill(Color.white.opacity(0.06))
-                                )
+                if !cleanThemes.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(cleanThemes, id: \.self) { theme in
+                                Text(theme)
+                                    .font(VigilSettingsTypography.captionMedium)
+                                    .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(
+                                        Capsule(style: .continuous)
+                                            .fill(Color.white.opacity(0.06))
+                                    )
+                            }
                         }
                     }
                 }
-            }
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text(footnote)
-                    .font(VigilSettingsTypography.caption)
-                    .monospacedDigit()
-                    .foregroundStyle(VigilSettingsTheme.metaText)
-                    .fixedSize(horizontal: false, vertical: true)
+                HStack(alignment: .center, spacing: 8) {
+                    Text(footnote)
+                        .font(VigilSettingsTypography.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(VigilSettingsTheme.metaText)
 
-                if let usageLabel = ProjectRetrospectiveViewHelper.formatReportUsage(report.usage) {
-                    RetrospectiveUsageAuditPillButton(
-                        usageLabel: usageLabel,
-                        reduceMotion: reduceMotion
-                    ) {
-                        if let onOpenAiUsageAudit {
-                            onOpenAiUsageAudit()
-                        } else if let settingsNavigation {
-                            settingsNavigation.openAiUsageAudit()
-                        } else {
-                            store.requestOpenAiUsageAudit()
-                        }
-                    }
-                }
-            }
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: VigilSettingsRadius.card, style: .continuous)
-                .fill(VigilSettingsTheme.groupBackground)
-                .overlay(
-                    RoundedRectangle(cornerRadius: VigilSettingsRadius.card, style: .continuous)
-                        .stroke(VigilSettingsTheme.groupBorder, lineWidth: 1)
-                )
-        )
-    }
+                    Spacer(minLength: 8)
 
-    private func categoryFilterBar(
-        totalCount: Int,
-        categories: [(category: RetrospectiveItemCategory, count: Int)],
-        hasHandled: Bool
-    ) -> some View {
-        HStack(alignment: .center, spacing: 8) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    filterPill(
-                        title: "全部",
-                        count: totalCount,
-                        dotColor: nil,
-                        isSelected: selectedCategory == nil
-                    ) {
-                        withAnimation(expandAnimation) {
-                            selectedCategory = nil
-                        }
-                    }
-
-                    ForEach(categories, id: \.category.rawValue) { entry in
-                        filterPill(
-                            title: ProjectRetrospectiveViewHelper.categoryLabel(for: entry.category),
-                            count: entry.count,
-                            dotColor: ProjectRetrospectiveViewHelper.categoryTint(for: entry.category),
-                            isSelected: selectedCategory == entry.category
+                    if let usageLabel = ProjectRetrospectiveViewHelper.formatReportUsage(report.usage) {
+                        RetrospectiveUsageAuditPillButton(
+                            usageLabel: usageLabel,
+                            reduceMotion: reduceMotion
                         ) {
-                            withAnimation(expandAnimation) {
-                                selectedCategory = (selectedCategory == entry.category) ? nil : entry.category
+                            if let onOpenAiUsageAudit {
+                                onOpenAiUsageAudit()
+                            } else if let settingsNavigation {
+                                settingsNavigation.openAiUsageAudit()
+                            } else {
+                                store.requestOpenAiUsageAudit()
                             }
                         }
                     }
                 }
             }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func categoryFilterBar(
+        totalCount: Int,
+        categories: [(category: RetrospectiveItemCategory, count: Int)],
+        handledCount: Int
+    ) -> some View {
+        HStack(alignment: .center, spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    VigilFilterPill(
+                        title: "全部",
+                        count: totalCount,
+                        dotColor: nil,
+                        isSelected: selectedCategory == nil
+                    ) {
+                        selectedCategory = nil
+                    }
+
+                    ForEach(categories, id: \.category.rawValue) { entry in
+                        VigilFilterPill(
+                            title: ProjectRetrospectiveViewHelper.categoryLabel(for: entry.category),
+                            count: entry.count,
+                            dotColor: ProjectRetrospectiveViewHelper.categoryTint(for: entry.category),
+                            isSelected: selectedCategory == entry.category
+                        ) {
+                            selectedCategory = (selectedCategory == entry.category) ? nil : entry.category
+                        }
+                    }
+                }
+            }
 
             Spacer(minLength: 8)
 
-            if hasHandled {
-                Button {
-                    withAnimation(expandAnimation) {
-                        showHandledItems.toggle()
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: showHandledItems ? "eye.slash" : "eye")
-                            .font(VigilSettingsTypography.captionMedium)
-                        Text(showHandledItems ? "隐藏已处理" : "显示已处理")
-                            .font(VigilSettingsTypography.captionMedium)
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(VigilSettingsTheme.metaText)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(Color.white.opacity(0.05))
-                    )
+            if handledCount > 0 {
+                VigilActionButton(
+                    title: showHandledItems ? "隐藏已处理 (\(handledCount))" : "显示已处理 (\(handledCount))",
+                    icon: showHandledItems ? "eye.slash" : "eye",
+                    tone: .neutral,
+                    compact: true
+                ) {
+                    showHandledItems.toggle()
                 }
-                .buttonStyle(.plain)
-                .fixedSize(horizontal: true, vertical: false)
-                .focusable(false)
-                .focusEffectDisabled()
             }
         }
-    }
-
-    private func filterPill(
-        title: String,
-        count: Int,
-        dotColor: Color?,
-        isSelected: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                if let dotColor {
-                    Circle()
-                        .fill(dotColor.opacity(isSelected ? 1.0 : 0.72))
-                        .frame(width: 6, height: 6)
-                }
-                Text(title)
-                    .font(isSelected ? VigilSettingsTypography.captionStrong : VigilSettingsTypography.captionMedium)
-                    .lineLimit(1)
-                Text("\(count)")
-                    .font(isSelected ? VigilSettingsTypography.captionStrong : VigilSettingsTypography.caption)
-                    .monospacedDigit()
-                    .foregroundStyle(Color.white.opacity(isSelected ? 0.78 : 0.44))
-            }
-            .foregroundStyle(Color.white.opacity(isSelected ? 0.96 : 0.66))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
-            .frame(minHeight: 24)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(Color.white.opacity(isSelected ? 0.14 : 0.04))
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .stroke(Color.white.opacity(isSelected ? 0.24 : 0.0), lineWidth: 1)
-                    )
-            )
-        }
-        .buttonStyle(.plain)
-        .fixedSize(horizontal: true, vertical: false)
-        .focusable(false)
-        .focusEffectDisabled()
     }
 
     private var emptyFilteredDeliverablesCard: some View {
-        HStack(spacing: 10) {
-            Text("当前筛选条件下的实战资产均已处理完毕")
+        HStack(spacing: 12) {
+            Text("当前筛选条件下的待确认建议均已处理完毕")
                 .font(VigilSettingsTypography.caption)
                 .foregroundStyle(VigilSettingsTheme.rowDescription)
 
             Spacer(minLength: 8)
 
-            Button {
-                withAnimation(expandAnimation) {
-                    showHandledItems = true
-                    selectedCategory = nil
-                }
-            } label: {
-                Text("查看全部")
-                    .font(VigilSettingsTypography.captionStrong)
-                    .foregroundStyle(PulsePalette.sky)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(PulsePalette.sky.opacity(0.12))
-                    )
+            VigilActionButton(
+                title: "显示已处理",
+                tone: .accent,
+                compact: true
+            ) {
+                showHandledItems = true
+                selectedCategory = nil
             }
-            .buttonStyle(.plain)
-            .fixedSize(horizontal: true, vertical: false)
-            .focusable(false)
-            .focusEffectDisabled()
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 16)
         .padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
@@ -1038,24 +1189,22 @@ struct ProjectRetrospectiveView: View {
         return VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center, spacing: 10) {
                 Button {
-                    withAnimation(expandAnimation) {
-                        if isExpanded {
-                            expandedItemIds.remove(item.itemId)
-                        } else {
-                            expandedItemIds.insert(item.itemId)
-                        }
+                    if isExpanded {
+                        expandedItemIds.remove(item.itemId)
+                    } else {
+                        expandedItemIds.insert(item.itemId)
                     }
                 } label: {
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack(spacing: 7) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
                             Text(categoryTitle)
-                                .font(VigilSettingsTypography.captionStrong)
-                                .foregroundStyle(categoryTint)
-                                .padding(.horizontal, 7)
+                                .font(VigilSettingsTypography.captionMedium)
+                                .foregroundStyle(Color.white.opacity(0.62))
+                                .padding(.horizontal, 8)
                                 .padding(.vertical, 2)
                                 .background(
                                     Capsule(style: .continuous)
-                                        .fill(categoryTint.opacity(0.15))
+                                        .fill(Color.white.opacity(0.06))
                                 )
 
                             Text(item.title)
@@ -1071,7 +1220,7 @@ struct ProjectRetrospectiveView: View {
                                 Text(ProjectRetrospectiveViewHelper.statusLabel(for: item.status))
                                     .font(VigilSettingsTypography.captionMedium)
                                     .foregroundStyle(statusTint)
-                                    .padding(.horizontal, 7)
+                                    .padding(.horizontal, 8)
                                     .padding(.vertical, 2)
                                     .background(
                                         Capsule(style: .continuous)
@@ -1091,9 +1240,10 @@ struct ProjectRetrospectiveView: View {
                         if let fileNudge = ProjectRetrospectiveViewHelper.fileNudgeHint(for: item) {
                             HStack(spacing: 4) {
                                 Image(systemName: fileNudge.icon)
-                                    .font(.system(size: 10, weight: .medium))
-                                Text(fileNudge.text)
+                                    .font(VigilSettingsTypography.captionMedium)
+                                Text(isExpanded ? fileNudge.text : "关联 \(item.affectedFiles.count) 个文件")
                                     .font(VigilSettingsTypography.caption)
+                                    .monospacedDigit()
                                     .lineLimit(1)
                                     .truncationMode(.tail)
                             }
@@ -1102,6 +1252,7 @@ struct ProjectRetrospectiveView: View {
                                     ? PulsePalette.emerald.opacity(0.9)
                                     : VigilSettingsTheme.metaText
                             )
+                            .help(fileNudge.text)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1111,19 +1262,16 @@ struct ProjectRetrospectiveView: View {
                 .focusable(false)
                 .focusEffectDisabled()
 
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     if isPending {
                         if isInFlight {
                             ProgressView()
                                 .controlSize(.small)
-                                .padding(.horizontal, 6)
+                                .padding(.horizontal, 8)
                         } else {
-                            retrospectiveButton(
+                            VigilActionButton(
                                 title: "启用",
-                                icon: nil,
-                                tint: PulsePalette.emerald,
-                                fillOpacity: 0.14,
-                                borderOpacity: 0.34,
+                                tone: .emerald,
                                 compact: true
                             ) {
                                 store.decideRetrospectiveItem(
@@ -1133,57 +1281,49 @@ struct ProjectRetrospectiveView: View {
                                 )
                             }
 
-                            Button {
+                            VigilGhostLinkButton(
+                                title: "忽略",
+                                icon: nil
+                            ) {
                                 store.decideRetrospectiveItem(
                                     projectKey: projectKey,
                                     itemId: item.itemId,
                                     action: .dismiss
                                 )
-                            } label: {
-                                Text("忽略")
-                                    .font(VigilSettingsTypography.captionMedium)
-                                    .foregroundStyle(VigilSettingsTheme.metaText)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 4)
-                                    .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .focusable(false)
-                            .focusEffectDisabled()
                         }
                     }
 
                     Button {
-                        withAnimation(expandAnimation) {
-                            if isExpanded {
-                                expandedItemIds.remove(item.itemId)
-                            } else {
-                                expandedItemIds.insert(item.itemId)
-                            }
+                        if isExpanded {
+                            expandedItemIds.remove(item.itemId)
+                        } else {
+                            expandedItemIds.insert(item.itemId)
                         }
                     } label: {
-                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 11, weight: .semibold))
+                        Image(systemName: "chevron.down")
+                            .font(VigilSettingsTypography.captionStrong)
                             .foregroundStyle(VigilSettingsTheme.metaText)
-                            .padding(5)
+                            .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                            .animation(expandAnimation, value: isExpanded)
+                            .padding(4)
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(VigilSubtlePressButtonStyle(reduceMotion: reduceMotion))
                     .fixedSize(horizontal: true, vertical: false)
                     .focusable(false)
                     .focusEffectDisabled()
-                    .help(isExpanded ? "收起详情" : "展开完整复盘剖析")
+                    .help(isExpanded ? "收起详情" : "展开详情")
                 }
                 .fixedSize(horizontal: true, vertical: false)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 11)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
 
             if isExpanded {
                 VigilSettingsDivider()
                 deliverableDetailBody(item)
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, 16)
                     .padding(.vertical, 12)
             }
         }
@@ -1214,17 +1354,12 @@ struct ProjectRetrospectiveView: View {
         let allowedEx = item.allowedExample?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let hasSkillDetails = item.category == .executableSkill || !skillSteps.isEmpty || !skillHint.isEmpty
         let hasGuardDetails = item.category == .hardGuard || !guardPattern.isEmpty
+        let hasPrimaryActionBody = !solution.isEmpty || !anti.isEmpty || hasSkillDetails || hasGuardDetails
         let hasFilesOrEvidence = !item.affectedFiles.isEmpty || !item.evidenceRefs.isEmpty
+        let hasRootCauseOrEvidence = !problem.isEmpty || !cause.isEmpty || hasFilesOrEvidence
+        let isEvidenceExpanded = !hasPrimaryActionBody || expandedEvidenceItemIds.contains(item.itemId)
 
         return VStack(alignment: .leading, spacing: 12) {
-            if !problem.isEmpty {
-                detailBlock(title: "问题现象", body: problem)
-            }
-
-            if !cause.isEmpty {
-                detailBlock(title: "根本原因", body: cause)
-            }
-
             if !solution.isEmpty || !anti.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("落地方案")
@@ -1240,7 +1375,7 @@ struct ProjectRetrospectiveView: View {
                     }
 
                     if !anti.isEmpty {
-                        VStack(alignment: .leading, spacing: 3) {
+                        VStack(alignment: .leading, spacing: 4) {
                             Text("反例警示")
                                 .font(VigilSettingsTypography.captionStrong)
                                 .foregroundStyle(PulsePalette.coral)
@@ -1249,16 +1384,12 @@ struct ProjectRetrospectiveView: View {
                                 .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
-                        .padding(.horizontal, 10)
+                        .padding(.horizontal, 12)
                         .padding(.vertical, 8)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(
                             RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
                                 .fill(PulsePalette.coral.opacity(0.08))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
-                                        .stroke(PulsePalette.coral.opacity(0.20), lineWidth: 1)
-                                )
                         )
                     }
                 }
@@ -1284,9 +1415,9 @@ struct ProjectRetrospectiveView: View {
                         }
 
                         if !skillSteps.isEmpty {
-                            VStack(alignment: .leading, spacing: 5) {
+                            VStack(alignment: .leading, spacing: 4) {
                                 ForEach(Array(skillSteps.enumerated()), id: \.offset) { index, step in
-                                    HStack(alignment: .top, spacing: 7) {
+                                    HStack(alignment: .top, spacing: 8) {
                                         Text("\(index + 1).")
                                             .font(VigilSettingsTypography.codeMedium)
                                             .monospacedDigit()
@@ -1298,7 +1429,7 @@ struct ProjectRetrospectiveView: View {
                                     }
                                 }
                             }
-                            .padding(10)
+                            .padding(12)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(
                                 RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
@@ -1308,7 +1439,7 @@ struct ProjectRetrospectiveView: View {
                     }
 
                     if hasGuardDetails {
-                        VStack(alignment: .leading, spacing: 7) {
+                        VStack(alignment: .leading, spacing: 8) {
                             if !guardPattern.isEmpty {
                                 HStack(alignment: .center, spacing: 6) {
                                     Text("匹配规则")
@@ -1317,7 +1448,7 @@ struct ProjectRetrospectiveView: View {
                                     Text(ProjectRetrospectiveViewHelper.guardActionLabel(for: item.guardAction))
                                         .font(VigilSettingsTypography.captionStrong)
                                         .foregroundStyle(PulsePalette.coral)
-                                        .padding(.horizontal, 6)
+                                        .padding(.horizontal, 8)
                                         .padding(.vertical, 2)
                                         .background(
                                             Capsule(style: .continuous)
@@ -1329,7 +1460,7 @@ struct ProjectRetrospectiveView: View {
                                     .font(VigilSettingsTypography.code)
                                     .foregroundStyle(VigilSettingsTheme.rowTitle)
                                     .fixedSize(horizontal: false, vertical: true)
-                                    .padding(9)
+                                    .padding(12)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .background(
                                         RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
@@ -1373,45 +1504,72 @@ struct ProjectRetrospectiveView: View {
                 }
             }
 
-            if hasFilesOrEvidence {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("关联文件与历史实证")
-                        .font(VigilSettingsTypography.subsectionTitle)
-                        .foregroundStyle(VigilSettingsTheme.subsectionTitle)
-
-                    if !item.affectedFiles.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                ForEach(item.affectedFiles, id: \.self) { filePath in
-                                    Text(ProjectRetrospectiveViewHelper.shortFileLabel(filePath))
-                                        .font(VigilSettingsTypography.code)
-                                        .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 3)
-                                        .background(
-                                            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                                                .fill(Color.white.opacity(0.06))
-                                        )
-                                        .help(filePath)
-                                }
-                            }
+            if hasRootCauseOrEvidence {
+                if hasPrimaryActionBody {
+                    VigilDisclosureLink(
+                        title: isEvidenceExpanded ? "收起原因与历史记录" : "查看原因与历史记录",
+                        isExpanded: isEvidenceExpanded
+                    ) {
+                        if expandedEvidenceItemIds.contains(item.itemId) {
+                            expandedEvidenceItemIds.remove(item.itemId)
+                        } else {
+                            expandedEvidenceItemIds.insert(item.itemId)
                         }
                     }
+                }
 
-                    if !item.evidenceRefs.isEmpty {
-                        VStack(alignment: .leading, spacing: 5) {
-                            ForEach(Array(item.evidenceRefs.prefix(4))) { ref in
-                                HStack(alignment: .top, spacing: 8) {
-                                    if !ref.date.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                        Text(ref.date)
-                                            .font(VigilSettingsTypography.code)
-                                            .monospacedDigit()
-                                            .foregroundStyle(VigilSettingsTheme.metaText)
+                if isEvidenceExpanded {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if !problem.isEmpty {
+                            detailBlock(title: "问题现象", body: problem)
+                        }
+
+                        if !cause.isEmpty {
+                            detailBlock(title: "根本原因", body: cause)
+                        }
+
+                        if hasFilesOrEvidence {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("关联文件与历史记录")
+                                    .font(VigilSettingsTypography.subsectionTitle)
+                                    .foregroundStyle(VigilSettingsTheme.subsectionTitle)
+
+                                if !item.affectedFiles.isEmpty {
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        HStack(spacing: 6) {
+                                            ForEach(item.affectedFiles, id: \.self) { filePath in
+                                                Text(ProjectRetrospectiveViewHelper.shortFileLabel(filePath))
+                                                    .font(VigilSettingsTypography.code)
+                                                    .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
+                                                    .padding(.horizontal, 8)
+                                                    .padding(.vertical, 4)
+                                                    .background(
+                                                        RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                                            .fill(VigilSettingsTheme.insetSurface)
+                                                    )
+                                                    .help(filePath)
+                                            }
+                                        }
                                     }
-                                    Text(ref.summary)
-                                        .font(VigilSettingsTypography.caption)
-                                        .foregroundStyle(VigilSettingsTheme.rowDescription)
-                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+
+                                if !item.evidenceRefs.isEmpty {
+                                    VStack(alignment: .leading, spacing: 5) {
+                                        ForEach(Array(item.evidenceRefs.prefix(4))) { ref in
+                                            HStack(alignment: .top, spacing: 8) {
+                                                if !ref.date.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                                    Text(ref.date)
+                                                        .font(VigilSettingsTypography.code)
+                                                        .monospacedDigit()
+                                                        .foregroundStyle(VigilSettingsTheme.metaText)
+                                                }
+                                                Text(ref.summary)
+                                                    .font(VigilSettingsTypography.caption)
+                                                    .foregroundStyle(VigilSettingsTheme.rowDescription)
+                                                    .fixedSize(horizontal: false, vertical: true)
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1438,16 +1596,12 @@ struct ProjectRetrospectiveView: View {
     // MARK: - 已有规范破戒提醒
 
     private func violatedRulesSection(_ notes: [ViolatedExistingRuleNote]) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(VigilSettingsTypography.captionStrong)
-                    .foregroundStyle(PulsePalette.amber)
-                Text("已有规范破戒提醒")
-                    .font(VigilSettingsTypography.controlStrong)
-                    .foregroundStyle(PulsePalette.amber)
-            }
-
+        VigilCollapsibleSection(
+            "未遵守的已有规范",
+            badge: "\(notes.count) 条",
+            badgeTint: PulsePalette.amber,
+            topPadding: 0
+        ) {
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(notes) { note in
                     VStack(alignment: .leading, spacing: 5) {
@@ -1469,12 +1623,13 @@ struct ProjectRetrospectiveView: View {
 
                         if !note.violationSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             HStack(alignment: .top, spacing: 6) {
-                                Text("AI 破戒情况：")
+                                Text("违规情况：")
                                     .font(VigilSettingsTypography.captionMedium)
                                     .foregroundStyle(PulsePalette.amber)
                                     .fixedSize(horizontal: true, vertical: false)
                                 inlineMarkdownText(note.violationSummary)
                                     .font(VigilSettingsTypography.caption)
+                                    .monospacedDigit()
                                     .foregroundStyle(VigilSettingsTheme.rowTitle)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
@@ -1482,7 +1637,7 @@ struct ProjectRetrospectiveView: View {
 
                         if !note.suggestion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             HStack(alignment: .top, spacing: 6) {
-                                Text("加固建议：")
+                                Text("改进建议：")
                                     .font(VigilSettingsTypography.captionMedium)
                                     .foregroundStyle(PulsePalette.emerald)
                                     .fixedSize(horizontal: true, vertical: false)
@@ -1493,25 +1648,18 @@ struct ProjectRetrospectiveView: View {
                             }
                         }
                     }
-                    .padding(10)
+                    .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(
                         RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
-                            .fill(Color.black.opacity(0.18))
+                            .fill(VigilSettingsTheme.codeSurface)
                     )
                 }
             }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: VigilSettingsRadius.card, style: .continuous)
-                .fill(PulsePalette.amber.opacity(0.08))
-                .overlay(
-                    RoundedRectangle(cornerRadius: VigilSettingsRadius.card, style: .continuous)
-                        .stroke(PulsePalette.amber.opacity(0.24), lineWidth: 1)
-                )
-        )
     }
 
     // MARK: - 通用按钮 & 剪贴板
@@ -1529,44 +1677,6 @@ struct ProjectRetrospectiveView: View {
         return Text(trimmed)
     }
 
-    private func retrospectiveButton(
-        title: String,
-        icon: String?,
-        tint: Color,
-        fillOpacity: Double = 0.14,
-        solidFill: Color? = nil,
-        borderOpacity: Double = 0.30,
-        compact: Bool = false,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: compact ? 4 : 5) {
-                if let icon {
-                    Image(systemName: icon)
-                        .font(VigilSettingsTypography.captionStrong)
-                }
-                Text(title)
-                    .font(compact ? VigilSettingsTypography.captionStrong : VigilSettingsTypography.controlStrong)
-                    .lineLimit(1)
-            }
-            .foregroundStyle(tint)
-            .padding(.horizontal, compact ? 9 : 11)
-            .padding(.vertical, compact ? 4 : 6)
-            .background(
-                RoundedRectangle(cornerRadius: compact ? VigilSettingsRadius.inset : VigilSettingsRadius.control, style: .continuous)
-                    .fill(solidFill ?? tint.opacity(fillOpacity))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: compact ? VigilSettingsRadius.inset : VigilSettingsRadius.control, style: .continuous)
-                            .stroke(solidFill != nil ? Color.white.opacity(borderOpacity) : tint.opacity(borderOpacity), lineWidth: 1)
-                    )
-            )
-        }
-        .buttonStyle(.plain)
-        .fixedSize(horizontal: true, vertical: false)
-        .focusable(false)
-        .focusEffectDisabled()
-    }
-
     private func copyMarkdownReport(_ report: ProjectRetrospectiveReport) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(report.markdownReport, forType: .string)
@@ -1581,6 +1691,194 @@ struct ProjectRetrospectiveView: View {
     }
 }
 
+private struct RetrospectiveAutoCaptureLinkButton: View {
+    let count: Int
+    let reduceMotion: Bool
+    let action: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: "tray")
+                    .font(VigilSettingsTypography.caption)
+                Text("自动提取的建议（\(count)）")
+                    .font(VigilSettingsTypography.caption)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                Image(systemName: "chevron.right")
+                    .font(VigilSettingsTypography.captionStrong)
+            }
+            .foregroundStyle(isHovered ? VigilSettingsTheme.rowTitle : VigilSettingsTheme.metaText)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .frame(minHeight: 26)
+            .background(
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                    .fill(isHovered ? Color.white.opacity(0.06) : VigilSettingsTheme.insetSurface)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                            .stroke(Color.white.opacity(isHovered ? 0.14 : 0.08), lineWidth: 1)
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+        .focusable(false)
+        .focusEffectDisabled()
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isHovered)
+        .help("查看并处理历史自动提取的 \(count) 条建议")
+    }
+}
+
+private struct RetrospectiveProjectPickerListHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+private struct RetrospectiveProjectPickerScopeButton: View {
+    let title: String
+    let isSelected: Bool
+    let isHovered: Bool
+    let reduceMotion: Bool
+    let onHoverChanged: (Bool) -> Void
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(isSelected ? VigilSettingsTypography.captionStrong : VigilSettingsTypography.captionMedium)
+                .monospacedDigit()
+                .foregroundStyle(
+                    Color.white.opacity(isSelected ? 0.96 : (isHovered ? 0.84 : 0.58))
+                )
+                .lineLimit(1)
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                        .fill(Color.white.opacity(isSelected ? 0.14 : (isHovered ? 0.06 : 0.0)))
+                )
+                .contentShape(RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous))
+        }
+        .buttonStyle(VigilSubtlePressButtonStyle(reduceMotion: reduceMotion))
+        .focusable(false)
+        .focusEffectDisabled()
+        .onHover(perform: onHoverChanged)
+    }
+}
+
+private struct RetrospectiveProjectPickerRow: View {
+    let project: RetrospectiveProjectSummary
+    let isSelected: Bool
+    let isRunning: Bool
+    let isHovered: Bool
+    let reduceMotion: Bool
+    let onHoverChanged: (Bool) -> Void
+    let action: () -> Void
+
+    var body: some View {
+        let displayName = project.projectName.isEmpty ? "未命名项目" : project.projectName
+        let maskedPath = ProjectRetrospectiveViewHelper.displayPath(project.projectCwd)
+
+        Button(action: action) {
+            HStack(alignment: .center, spacing: 8) {
+                Group {
+                    if isSelected {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(PulsePalette.emerald)
+                    } else {
+                        Color.clear
+                    }
+                }
+                .frame(width: 14, height: 14, alignment: .center)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(displayName)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(isSelected ? VigilSettingsTheme.pageTitle : VigilSettingsTheme.rowTitle)
+                        .lineLimit(1)
+
+                    if !maskedPath.isEmpty {
+                        Text(maskedPath)
+                            .font(.system(size: 10, weight: .regular, design: .monospaced))
+                            .foregroundStyle(Color.white.opacity(0.48))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                HStack(spacing: 6) {
+                    Text("\(project.sessionCount) 会话")
+                        .font(VigilSettingsTypography.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(VigilSettingsTheme.metaText)
+                        .lineLimit(1)
+
+                    if isRunning {
+                        Text("分析中")
+                            .font(VigilSettingsTypography.captionStrong)
+                            .foregroundStyle(PulsePalette.emerald)
+                            .lineLimit(1)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(PulsePalette.emerald.opacity(0.14))
+                            )
+                    } else if project.pendingItemCount > 0 {
+                        Text("待审 \(project.pendingItemCount)")
+                            .font(VigilSettingsTypography.captionStrong)
+                            .monospacedDigit()
+                            .foregroundStyle(PulsePalette.emerald)
+                            .lineLimit(1)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(PulsePalette.emerald.opacity(0.14))
+                            )
+                    }
+                }
+                .fixedSize(horizontal: true, vertical: false)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(
+                        isSelected
+                            ? PulsePalette.emerald.opacity(0.11)
+                            : (isHovered ? Color.white.opacity(0.06) : Color.clear)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .stroke(
+                                isSelected ? PulsePalette.emerald.opacity(0.26) : Color.clear,
+                                lineWidth: 1
+                            )
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(VigilSubtlePressButtonStyle(reduceMotion: reduceMotion))
+        .focusable(false)
+        .focusEffectDisabled()
+        .onHover(perform: onHoverChanged)
+    }
+}
+
 private struct RetrospectiveUsageAuditPillButton: View {
     let usageLabel: String
     let reduceMotion: Bool
@@ -1590,7 +1888,7 @@ private struct RetrospectiveUsageAuditPillButton: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 5) {
+            HStack(spacing: 6) {
                 Image(systemName: "chart.bar.doc.horizontal")
                     .font(VigilSettingsTypography.caption)
                     .foregroundStyle(isHovered ? PulsePalette.sky : VigilSettingsTheme.metaText)
@@ -1602,42 +1900,37 @@ private struct RetrospectiveUsageAuditPillButton: View {
                 Text("·")
                     .font(VigilSettingsTypography.caption)
                     .foregroundStyle(VigilSettingsTheme.metaText)
-                Text("查看全部 AI 用量审计")
+                Text("查看全部 AI 用量记录")
                     .font(VigilSettingsTypography.captionMedium)
                     .foregroundStyle(isHovered ? PulsePalette.sky : VigilSettingsTheme.metaText)
                     .lineLimit(1)
                 Image(systemName: "arrow.up.right")
-                    .font(.system(size: 8.5, weight: .semibold))
+                    .font(VigilSettingsTypography.captionStrong)
                     .foregroundStyle(isHovered ? PulsePalette.sky : VigilSettingsTheme.metaText)
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 3.5)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
             .background(
-                Capsule(style: .continuous)
-                    .fill(isHovered ? PulsePalette.sky.opacity(0.11) : Color.white.opacity(0.05))
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                    .fill(isHovered ? PulsePalette.sky.opacity(0.11) : VigilSettingsTheme.insetSurface)
                     .overlay(
-                        Capsule(style: .continuous)
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
                             .stroke(
                                 isHovered ? PulsePalette.sky.opacity(0.30) : Color.white.opacity(0.08),
                                 lineWidth: 1
                             )
                     )
             )
-            .contentShape(Capsule(style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous))
         }
         .buttonStyle(.plain)
         .fixedSize(horizontal: true, vertical: false)
         .focusable(false)
         .focusEffectDisabled()
         .onHover { hovering in
-            if reduceMotion {
-                isHovered = hovering
-            } else {
-                withAnimation(.easeOut(duration: 0.14)) {
-                    isHovered = hovering
-                }
-            }
+            isHovered = hovering
         }
-        .help("查看全部 AI 用量审计")
+        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isHovered)
+        .help("查看全部 AI 用量记录")
     }
 }

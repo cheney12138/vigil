@@ -1055,7 +1055,7 @@ export function buildVerdictCandidates(
   }
 
   const rows = db
-    .prepare('SELECT * FROM interaction_verdicts ORDER BY created_at DESC')
+    .prepare('SELECT * FROM interaction_verdicts ORDER BY created_at DESC LIMIT 1000')
     .all() as readonly Record<string, unknown>[];
 
   const verdicts: InteractionVerdict[] = [];
@@ -1165,40 +1165,51 @@ export function rankAndCapCandidates(candidates: readonly AssetCandidate[]): Ass
   );
 }
 
-/**
- * 事前 30 天历史日志「影子回放（Shadow Replay）」（纯确定性 0-Token）。
- * 仅在 `rankAndCapCandidates` 收敛到最终展示候选集之后执行一次批量只读查询，
- * 避免 N+1 SQL；表缺失或查询异常时严格 fail-open 原样返回。
- */
-export function attachShadowReplay(
+export function loadRecentReplayInvocationSamples(
   db: DatabaseSync,
-  candidates: readonly AssetCandidate[],
-): AssetCandidate[] {
-  if (candidates.length === 0) {
-    return [];
+  nowMs: number = Date.now(),
+): ReplayInvocationSample[] | undefined {
+  if (!tableExists(db, 'tool_invocations')) {
+    return undefined;
   }
-
-  let samples: ReplayInvocationSample[];
   try {
-    if (!tableExists(db, 'tool_invocations')) {
-      return [...candidates];
+    const tiCols = getTableColumns(db, 'tool_invocations');
+    if (!tiCols.has('timestamp')) {
+      return [];
     }
-
-    const sinceMs = Date.now() - DEFAULT_SHADOW_REPLAY_WINDOW_DAYS * MS_PER_DAY;
+    const hasSessions = tableExists(db, 'sessions') && tiCols.has('session_id');
+    const sinceMs = nowMs - DEFAULT_SHADOW_REPLAY_WINDOW_DAYS * MS_PER_DAY;
+    const sinceSec = Math.floor(sinceMs / 1000);
+    const tiFields = [
+      tiCols.has('tool_name') ? 'ti.tool_name' : 'NULL AS tool_name',
+      tiCols.has('action_kind') ? 'ti.action_kind' : 'NULL AS action_kind',
+      tiCols.has('raw_command')
+        ? 'SUBSTR(ti.raw_command, 1, 512) AS raw_command'
+        : 'NULL AS raw_command',
+      tiCols.has('cmd_skeleton')
+        ? 'SUBSTR(ti.cmd_skeleton, 1, 256) AS cmd_skeleton'
+        : 'NULL AS cmd_skeleton',
+      tiCols.has('primary_target') ? 'ti.primary_target' : 'NULL AS primary_target',
+      tiCols.has('error_snippet')
+        ? 'SUBSTR(ti.error_snippet, 1, 256) AS error_snippet'
+        : 'NULL AS error_snippet',
+      tiCols.has('is_error') ? 'ti.is_error' : '0 AS is_error',
+      'ti.timestamp',
+      hasSessions ? 's.project_key' : 'NULL AS project_key',
+    ];
+    const joinClause = hasSessions ? 'LEFT JOIN sessions s ON s.session_id = ti.session_id' : '';
     const rows = db
       .prepare(
-        `SELECT ti.tool_name, ti.action_kind, ti.raw_command, ti.cmd_skeleton,
-                ti.primary_target, ti.error_snippet, ti.is_error, ti.timestamp,
-                s.project_key
+        `SELECT ${tiFields.join(', ')}
          FROM tool_invocations ti
-         LEFT JOIN sessions s ON s.session_id = ti.session_id
-         WHERE ti.timestamp >= ?
+         ${joinClause}
+         WHERE (ti.timestamp >= ? OR (ti.timestamp < 100000000000 AND ti.timestamp >= ?))
          ORDER BY ti.timestamp DESC
          LIMIT 8000`,
       )
-      .all(sinceMs) as readonly RawShadowReplayInvocationRow[];
+      .all(sinceMs, sinceSec) as readonly RawShadowReplayInvocationRow[];
 
-    samples = rows.map((row) => ({
+    return rows.map((row) => ({
       toolName: asNonEmptyString(row.tool_name) ?? '',
       actionKind: asNonEmptyString(row.action_kind) ?? '',
       rawCommand: asNonEmptyString(row.raw_command) ?? null,
@@ -1210,7 +1221,36 @@ export function attachShadowReplay(
       timestamp: asFiniteNumber(row.timestamp) ?? 0,
     }));
   } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 事前 30 天历史日志「影子回放（Shadow Replay）」（纯确定性 0-Token）。
+ * 仅在 `rankAndCapCandidates` 收敛到最终展示候选集之后执行一次批量只读查询，
+ * 避免 N+1 SQL；表缺失或查询异常时严格 fail-open 原样返回。
+ */
+export function attachShadowReplay(
+  db: DatabaseSync,
+  candidates: readonly AssetCandidate[],
+  preloadedSamples?: readonly ReplayInvocationSample[] | null,
+  nowMs: number = Date.now(),
+): AssetCandidate[] {
+  if (candidates.length === 0) {
+    return [];
+  }
+
+  let samples: readonly ReplayInvocationSample[];
+  if (preloadedSamples === null) {
     return [...candidates];
+  } else if (preloadedSamples !== undefined) {
+    samples = preloadedSamples;
+  } else {
+    const loaded = loadRecentReplayInvocationSamples(db, nowMs);
+    if (loaded === undefined) {
+      return [...candidates];
+    }
+    samples = loaded;
   }
 
   return candidates.map((candidate) => {

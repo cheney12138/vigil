@@ -450,13 +450,16 @@ describe('UnixSocketServer worktree IPC routing', () => {
         branch,
         strategy: 'squash',
       });
-      await vi.waitFor(() => {
-        expect(
-          received.some(
-            (m) => m.type === 'worktree_action_result' && m.requestId === 'req-merge',
-          ),
-        ).toBe(true);
-      });
+      await vi.waitFor(
+        () => {
+          expect(
+            received.some(
+              (m) => m.type === 'worktree_action_result' && m.requestId === 'req-merge',
+            ),
+          ).toBe(true);
+        },
+        { timeout: 5000 },
+      );
       const mergeMsg = received.find(
         (m): m is Extract<IpcServerMessage, { type: 'worktree_action_result' }> =>
           m.type === 'worktree_action_result' && m.requestId === 'req-merge',

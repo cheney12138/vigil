@@ -14,19 +14,31 @@ enum HarnessWorkshopSubtab: String, CaseIterable, Identifiable, Sendable {
     case costAudit
     case experience
     case activeRules
+    case contextAblation
 
     static var allCases: [HarnessWorkshopSubtab] {
-        [.strategies, .experience, .activeRules]
+        [.strategies, .experience, .activeRules, .contextAblation]
     }
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .strategies: return "效率策略"
-        case .costAudit: return "耗能解剖"
-        case .experience: return "经验沉淀"
-        case .activeRules: return "已启用与审计"
+        case .strategies: return "工作流建议"
+        case .costAudit: return "消耗分析"
+        case .experience: return "经验提取"
+        case .activeRules: return "已启用规则"
+        case .contextAblation: return "冗余清理"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .strategies: return "bolt.badge.checkmark"
+        case .costAudit: return "gauge.with.needle"
+        case .experience: return "sparkles"
+        case .activeRules: return "checkmark.seal"
+        case .contextAblation: return "scissors"
         }
     }
 }
@@ -135,6 +147,11 @@ final class SettingsNavigationModel {
     var highlightedAiUsageAuditNonce: Int = 0
     var pendingPolicyRuleDraft: PolicyRulePrefillDraft?
     var pendingInspectPolicyArtifact: ManagedArtifactItem?
+    var pendingInspectPolicyRuleId: String? = nil
+    var pendingCodeRuleDraft: CodeRulePrefillDraft? = nil
+    var pendingInspectCodeRuleId: String? = nil
+    var pendingDeliveryContractDraft: DeliveryContractPrefillDraft? = nil
+    var pendingInspectDeliveryContractId: String? = nil
     var policyRuleHandoffNonce: Int = 0
 
     private(set) var backStack: [SettingsRoute] = []
@@ -232,6 +249,11 @@ final class SettingsNavigationModel {
         focusedSourceId = nil
         pendingPolicyRuleDraft = draft
         pendingInspectPolicyArtifact = nil
+        pendingInspectPolicyRuleId = nil
+        pendingCodeRuleDraft = nil
+        pendingInspectCodeRuleId = nil
+        pendingDeliveryContractDraft = nil
+        pendingInspectDeliveryContractId = nil
         policyRuleHandoffNonce &+= 1
         pushHistoryIfChanged(from: previous)
         requestScroll(to: "vigil-add-rule-form")
@@ -245,9 +267,110 @@ final class SettingsNavigationModel {
         focusedSourceId = nil
         pendingPolicyRuleDraft = nil
         pendingInspectPolicyArtifact = item
+        pendingInspectPolicyRuleId = nil
+        pendingCodeRuleDraft = nil
+        pendingInspectCodeRuleId = nil
+        pendingDeliveryContractDraft = nil
+        pendingInspectDeliveryContractId = nil
         policyRuleHandoffNonce &+= 1
         pushHistoryIfChanged(from: previous)
         requestScroll(to: "user-rules-section")
+    }
+
+    func openPersistedPolicyRule(_ ruleId: String) {
+        let clean = ruleId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        let previous = currentRoute
+        selectedTab = .rulesAndAudit
+        rulesSubtab = .vigilPreGate
+        focusedPlaybookId = nil
+        focusedSourceId = nil
+        pendingPolicyRuleDraft = nil
+        pendingInspectPolicyArtifact = nil
+        pendingInspectPolicyRuleId = clean
+        pendingCodeRuleDraft = nil
+        pendingInspectCodeRuleId = nil
+        pendingDeliveryContractDraft = nil
+        pendingInspectDeliveryContractId = nil
+        policyRuleHandoffNonce &+= 1
+        pushHistoryIfChanged(from: previous)
+        requestScroll(to: "policy-rule-\(clean)")
+    }
+
+    func openCodeRuleDraft(_ draft: CodeRulePrefillDraft) {
+        let previous = currentRoute
+        selectedTab = .rulesAndAudit
+        rulesSubtab = .vigilPreGate
+        focusedPlaybookId = nil
+        focusedSourceId = nil
+        pendingPolicyRuleDraft = nil
+        pendingInspectPolicyArtifact = nil
+        pendingInspectPolicyRuleId = nil
+        pendingCodeRuleDraft = draft
+        pendingInspectCodeRuleId = nil
+        pendingDeliveryContractDraft = nil
+        pendingInspectDeliveryContractId = nil
+        policyRuleHandoffNonce &+= 1
+        pushHistoryIfChanged(from: previous)
+        requestScroll(to: "vigil-add-code-rule-form")
+    }
+
+    func openPersistedCodeRule(_ ruleId: String) {
+        let clean = ruleId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        let previous = currentRoute
+        selectedTab = .rulesAndAudit
+        rulesSubtab = .vigilPreGate
+        focusedPlaybookId = nil
+        focusedSourceId = nil
+        pendingPolicyRuleDraft = nil
+        pendingInspectPolicyArtifact = nil
+        pendingInspectPolicyRuleId = nil
+        pendingCodeRuleDraft = nil
+        pendingInspectCodeRuleId = clean
+        pendingDeliveryContractDraft = nil
+        pendingInspectDeliveryContractId = nil
+        policyRuleHandoffNonce &+= 1
+        pushHistoryIfChanged(from: previous)
+        requestScroll(to: "policy-code-rule-\(clean)")
+    }
+
+    func openDeliveryContractDraft(_ draft: DeliveryContractPrefillDraft) {
+        let previous = currentRoute
+        selectedTab = .rulesAndAudit
+        rulesSubtab = .vigilPreGate
+        focusedPlaybookId = nil
+        focusedSourceId = nil
+        pendingPolicyRuleDraft = nil
+        pendingInspectPolicyArtifact = nil
+        pendingInspectPolicyRuleId = nil
+        pendingCodeRuleDraft = nil
+        pendingInspectCodeRuleId = nil
+        pendingDeliveryContractDraft = draft
+        pendingInspectDeliveryContractId = nil
+        policyRuleHandoffNonce &+= 1
+        pushHistoryIfChanged(from: previous)
+        requestScroll(to: "vigil-add-delivery-contract-form")
+    }
+
+    func openPersistedDeliveryContract(_ ruleId: String) {
+        let clean = ruleId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        let previous = currentRoute
+        selectedTab = .rulesAndAudit
+        rulesSubtab = .vigilPreGate
+        focusedPlaybookId = nil
+        focusedSourceId = nil
+        pendingPolicyRuleDraft = nil
+        pendingInspectPolicyArtifact = nil
+        pendingInspectPolicyRuleId = nil
+        pendingCodeRuleDraft = nil
+        pendingInspectCodeRuleId = nil
+        pendingDeliveryContractDraft = nil
+        pendingInspectDeliveryContractId = clean
+        policyRuleHandoffNonce &+= 1
+        pushHistoryIfChanged(from: previous)
+        requestScroll(to: "policy-delivery-contract-\(clean)")
     }
 
     func consumePendingPolicyRuleDraft() -> PolicyRulePrefillDraft? {
@@ -258,6 +381,31 @@ final class SettingsNavigationModel {
     func consumePendingInspectPolicyArtifact() -> ManagedArtifactItem? {
         defer { pendingInspectPolicyArtifact = nil }
         return pendingInspectPolicyArtifact
+    }
+
+    func consumePendingInspectPolicyRuleId() -> String? {
+        defer { pendingInspectPolicyRuleId = nil }
+        return pendingInspectPolicyRuleId
+    }
+
+    func consumePendingCodeRuleDraft() -> CodeRulePrefillDraft? {
+        defer { pendingCodeRuleDraft = nil }
+        return pendingCodeRuleDraft
+    }
+
+    func consumePendingInspectCodeRuleId() -> String? {
+        defer { pendingInspectCodeRuleId = nil }
+        return pendingInspectCodeRuleId
+    }
+
+    func consumePendingDeliveryContractDraft() -> DeliveryContractPrefillDraft? {
+        defer { pendingDeliveryContractDraft = nil }
+        return pendingDeliveryContractDraft
+    }
+
+    func consumePendingInspectDeliveryContractId() -> String? {
+        defer { pendingInspectDeliveryContractId = nil }
+        return pendingInspectDeliveryContractId
     }
 
     func focusPlaybook(_ playbookId: String?) {
@@ -346,6 +494,11 @@ final class SettingsNavigationModel {
         focusedSourceId = nil
         pendingPolicyRuleDraft = nil
         pendingInspectPolicyArtifact = nil
+        pendingInspectPolicyRuleId = nil
+        pendingCodeRuleDraft = nil
+        pendingInspectCodeRuleId = nil
+        pendingDeliveryContractDraft = nil
+        pendingInspectDeliveryContractId = nil
     }
 
     func applyTourRoute(_ route: SettingsRoute, scrollTo targetId: String? = "settingsTopAnchor") {
@@ -380,8 +533,8 @@ enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .islandScreen: return "灵动岛与提醒"
         case .rulesAndAudit: return "安全拦截"
-        case .assets: return "经验资产库"
-        case .automation: return "运行与守护"
+        case .assets: return "规则与经验"
+        case .automation: return "自动化与通知"
         case .dataSources: return "AI 工具与模型"
         case .costAudit: return "省时防浪费"
         case .about: return "已装文件与卸载"
@@ -392,7 +545,7 @@ enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .islandScreen: return "macwindow.on.rectangle"
         case .rulesAndAudit: return "checkmark.shield"
-        case .assets: return "sparkles.rectangle.stack"
+        case .assets: return "square.stack.3d.up"
         case .automation: return "bolt.shield"
         case .dataSources: return "cable.connector"
         case .costAudit: return "shield.checkered"
@@ -474,7 +627,7 @@ struct SettingsView: View {
         ZStack(alignment: .topLeading) {
             HStack(spacing: 0) {
                 sidebar
-                    .frame(width: 208)
+                    .frame(width: VigilSettingsTheme.sidebarWidth)
 
                 Rectangle()
                     .fill(VigilSettingsTheme.sectionDivider)
@@ -581,7 +734,7 @@ struct SettingsView: View {
             // 为窗口左上角红黄绿交通灯留出 38pt 安全内边距
             VigilSidebarBrandHeader()
                 .padding(.top, 40)
-                .padding(.horizontal, 18)
+                .padding(.horizontal, 16)
                 .padding(.bottom, 12)
 
             VStack(spacing: 4) {
@@ -593,12 +746,12 @@ struct SettingsView: View {
                     .fill(Color.white.opacity(0.07))
                     .frame(height: 1)
                     .padding(.horizontal, 8)
-                    .padding(.vertical, 6)
+                    .padding(.vertical, 8)
 
                 sidebarButton(for: .about)
             }
             .settingsTourAnchor(.sidebarNav)
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 12)
 
             Spacer(minLength: 16)
 
@@ -628,10 +781,10 @@ struct SettingsView: View {
         }()
         let badgeHelpText: String = {
             if retroPendingCount > 0 {
-                return "「经验沉淀（项目深度复盘）」共有 \(retroPendingCount) 条待审建议，点击直达查看"
+                return "「项目复盘」有 \(retroPendingCount) 条新建议，点击查看"
             }
             if unreadCount > 0 {
-                return "「经验沉淀」新增 \(unreadCount) 条未读候选，点击直达查看"
+                return "有 \(unreadCount) 条新提取的规则建议，点击查看"
             }
             return ""
         }()
@@ -651,14 +804,9 @@ struct SettingsView: View {
         } label: {
             HStack(spacing: 0) {
                 HStack(spacing: 10) {
-                    if isSelected {
-                        Capsule(style: .continuous)
-                            .fill(PulsePalette.emerald)
-                            .frame(width: 2.5, height: 14)
-                    } else {
-                        Color.clear
-                            .frame(width: 2.5, height: 14)
-                    }
+                    Capsule(style: .continuous)
+                        .fill(Color.white.opacity(isSelected ? 0.88 : 0.0))
+                        .frame(width: 2.5, height: 14)
 
                     Image(systemName: tab.icon)
                         .font(isSelected ? VigilSettingsTypography.rowTitleStrong : VigilSettingsTypography.rowTitle)
@@ -683,56 +831,42 @@ struct SettingsView: View {
 
                 if unreadCount > 0 {
                     Text(badgeLabel)
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(VigilSettingsTypography.captionStrong)
                         .monospacedDigit()
                         .foregroundStyle(isSelected ? PulsePalette.primaryText : PulsePalette.sky)
-                        .padding(.horizontal, 5.5)
-                        .padding(.vertical, 1.5)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
                         .background(
                             Capsule(style: .continuous)
                                 .fill(PulsePalette.sky.opacity(isSelected ? 0.28 : 0.14))
-                        )
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .strokeBorder(PulsePalette.sky.opacity(isSelected ? 0.42 : 0.22), lineWidth: 0.5)
                         )
                         .fixedSize()
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 9)
+            .padding(.vertical, 8)
             .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             .help(badgeHelpText)
             .background {
-                if isSelected {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.white.opacity(0.09))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .stroke(Color.white.opacity(0.14), lineWidth: 1)
-                        )
-                } else if isHovered {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.white.opacity(0.045))
-                }
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.white.opacity(isSelected ? 0.09 : (isHovered ? 0.045 : 0.0)))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(Color.white.opacity(isSelected ? 0.14 : 0.0), lineWidth: 1)
+                    )
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(VigilSubtlePressButtonStyle(reduceMotion: reduceMotion))
         .focusable(false)
         .focusEffectDisabled()
         .onHover { hovering in
             hoveredTab = hovering ? tab : (hoveredTab == tab ? nil : hoveredTab)
         }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isHovered)
+        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isHovered)
+        .animation(reduceMotion ? nil : VigilSettingsMotion.stateChange, value: isSelected)
     }
 
     // MARK: - 右侧内容区
-
-    private var paneTransition: AnyTransition {
-        reduceMotion
-            ? .opacity
-            : .opacity.combined(with: .offset(y: 6))
-    }
 
     @ViewBuilder
     private var contentPane: some View {
@@ -771,7 +905,7 @@ struct SettingsView: View {
             }
         }
         .padding(.horizontal, 28)
-        .padding(.top, showHistoryBar ? 14 : 26)
+        .padding(.top, showHistoryBar ? 16 : 24)
         .padding(.bottom, 32)
         .frame(minWidth: 0, maxWidth: VigilSettingsTheme.contentMaxWidth, alignment: .leading)
 
@@ -868,7 +1002,7 @@ struct SettingsView: View {
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 28)
-            .padding(.top, 10)
+            .padding(.top, 12)
             .padding(.bottom, 8)
 
             Rectangle()
@@ -886,6 +1020,7 @@ private struct SettingsHistoryNavButton: View {
     let helpText: String
     let action: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
 
     var body: some View {
@@ -913,7 +1048,7 @@ private struct SettingsHistoryNavButton: View {
         .onHover { hovering in
             isHovered = hovering
         }
-        .animation(.easeOut(duration: 0.12), value: isHovered)
+        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isHovered)
     }
 }
 
@@ -921,6 +1056,7 @@ private struct SettingsHistoryBackLabelButton: View {
     let label: String
     let action: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
 
     var body: some View {
@@ -941,7 +1077,7 @@ private struct SettingsHistoryBackLabelButton: View {
         .onHover { hovering in
             isHovered = hovering
         }
-        .animation(.easeOut(duration: 0.12), value: isHovered)
+        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isHovered)
     }
 }
 
@@ -965,7 +1101,7 @@ private struct VigilSidebarFooterView: View {
                     Image(systemName: "map")
                         .font(VigilSettingsTypography.captionStrong)
                         .foregroundStyle(isHoveringTour ? PulsePalette.sky : Color.white.opacity(0.62))
-                    Text("新手导览")
+                    Text("功能导览")
                         .font(VigilSettingsTypography.control)
                         .foregroundStyle(isHoveringTour ? Color.white.opacity(0.90) : Color.white.opacity(0.66))
                     Spacer(minLength: 0)
@@ -993,8 +1129,8 @@ private struct VigilSidebarFooterView: View {
             .onHover { hovering in
                 isHoveringTour = hovering
             }
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isHoveringTour)
-            .help("打开 10 步设置面板聚光灯导览")
+            .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isHoveringTour)
+            .help("重新浏览设置项说明")
 
             Rectangle()
                 .fill(Color.white.opacity(0.07))
@@ -1005,10 +1141,10 @@ private struct VigilSidebarFooterView: View {
                 BreathingDot(
                     color: store.isConnected ? PulsePalette.emerald : PulsePalette.amber,
                     diameter: 6.5,
-                    animated: !reduceMotion
+                    animated: !store.isConnected && !reduceMotion
                 )
 
-                Text(store.isConnected ? "Daemon 已连通" : "Daemon 重连中")
+                Text(store.isConnected ? "后台服务已连接" : "正在重连后台服务")
                     .font(VigilSettingsTypography.captionMedium)
                     .foregroundStyle(Color.white.opacity(0.76))
 
@@ -1019,7 +1155,7 @@ private struct VigilSidebarFooterView: View {
                 Text("v\(shortVersion)")
                     .font(VigilSettingsTypography.code)
                     .monospacedDigit()
-                    .foregroundStyle(Color.white.opacity(0.42))
+                    .foregroundStyle(VigilSettingsTheme.metaText)
 
                 Spacer(minLength: 4)
 
@@ -1029,7 +1165,7 @@ private struct VigilSidebarFooterView: View {
                     Text("GitHub")
                         .font(VigilSettingsTypography.captionMedium)
                         .lineLimit(1)
-                        .foregroundStyle(isHoveringRepo ? PulsePalette.sky : Color.white.opacity(0.48))
+                        .foregroundStyle(isHoveringRepo ? PulsePalette.sky : VigilSettingsTheme.metaText)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -1038,12 +1174,12 @@ private struct VigilSidebarFooterView: View {
                 .onHover { hovering in
                     isHoveringRepo = hovering
                 }
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isHoveringRepo)
+                .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isHoveringRepo)
                 .help("在浏览器打开 Vigil GitHub 开源仓库")
 
                 Text("·")
                     .font(VigilSettingsTypography.caption)
-                    .foregroundStyle(Color.white.opacity(0.24))
+                    .foregroundStyle(VigilSettingsTheme.regexText)
 
                 Button {
                     NSWorkspace.shared.open(Self.githubIssueURL)
@@ -1055,7 +1191,7 @@ private struct VigilSidebarFooterView: View {
                         Image(systemName: "arrow.up.right")
                             .font(VigilSettingsTypography.captionStrong)
                     }
-                    .foregroundStyle(isHoveringIssue ? PulsePalette.sky : Color.white.opacity(0.48))
+                    .foregroundStyle(isHoveringIssue ? PulsePalette.sky : VigilSettingsTheme.metaText)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -1064,71 +1200,9 @@ private struct VigilSidebarFooterView: View {
                 .onHover { hovering in
                     isHoveringIssue = hovering
                 }
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isHoveringIssue)
+                .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isHoveringIssue)
                 .help("前往 GitHub 提交问题或建议（cheney12138/vigil）")
             }
-        }
-    }
-}
-
-// MARK: - 页面头部模板
-
-struct SettingsPageHeader<Banner: View>: View {
-    let title: String
-    let subtitle: String
-    private let hasBanner: Bool
-    @ViewBuilder let banner: () -> Banner
-
-    init(
-        title: String,
-        subtitle: String,
-        @ViewBuilder banner: @escaping () -> Banner
-    ) {
-        self.title = title
-        self.subtitle = subtitle
-        self.hasBanner = true
-        self.banner = banner
-    }
-
-    fileprivate init(
-        title: String,
-        subtitle: String,
-        hasBanner: Bool,
-        @ViewBuilder banner: @escaping () -> Banner
-    ) {
-        self.title = title
-        self.subtitle = subtitle
-        self.hasBanner = hasBanner
-        self.banner = banner
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text(title)
-                .font(VigilSettingsTypography.pageTitle)
-                .foregroundStyle(VigilSettingsTheme.pageTitle)
-
-            Text(subtitle)
-                .font(VigilSettingsTypography.pageSubtitle)
-                .foregroundStyle(VigilSettingsTheme.pageSubtitle)
-                .lineSpacing(3)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: VigilSettingsTheme.proseMaxWidth, alignment: .leading)
-                .padding(.top, 6)
-                .padding(.bottom, hasBanner ? 18 : 8)
-
-            if hasBanner {
-                banner()
-                    .padding(.bottom, 4)
-            }
-        }
-    }
-}
-
-extension SettingsPageHeader where Banner == EmptyView {
-    init(title: String, subtitle: String) {
-        self.init(title: title, subtitle: subtitle, hasBanner: false) {
-            EmptyView()
         }
     }
 }
@@ -1160,11 +1234,27 @@ private struct IslandScreenSettingsTab: View {
     @AppStorage(VigilSoundPreferenceKeys.quietHoursEnabled)
     private var quietHoursEnabled: Bool = VigilSoundDefaults.quietHoursEnabled
 
+    private var enabledSoundEventCount: Int {
+        [approvalSoundEnabled, completionSoundEnabled, alertSoundEnabled].filter { $0 }.count
+    }
+
+    private var soundFineTuneSummary: String {
+        var parts = ["已开 \(enabledSoundEventCount)/3 类"]
+        if muteWhenAway {
+            parts.append("锁屏静音")
+        }
+        if quietHoursEnabled {
+            parts.append("夜间勿扰")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private var advancedDisplaySummary: String {
+        "留存 \(store.completedTabRetentionPreset.title) · 上限 \(store.maxWorkspaceTabsPreset.title)"
+    }
+
     var body: some View {
-        SettingsPageHeader(
-            title: "灵动岛与提醒",
-            subtitle: "控制灵动岛的多屏停靠、悬停展开，以及完成微展、异常告警与提示音。"
-        ) {
+        SettingsPageHeader(title: "灵动岛与提醒") {
             IslandScreenSchematicBanner(
                 placementMode: store.screenPlacementMode,
                 hoverToExpandEnabled: store.hoverToExpandEnabled,
@@ -1174,10 +1264,7 @@ private struct IslandScreenSettingsTab: View {
         }
 
         VigilSettingsSection("多显示器停靠", isFirst: true) {
-            VigilSettingsStackedRow(
-                title: "屏幕停靠位置",
-                description: "决定灵动岛在单屏或多屏连接时的顶部锚定屏幕。"
-            ) {
+            VigilSettingsStackedRow(title: "屏幕停靠位置") {
                 VigilSegmentedPicker(
                     options: ScreenPlacementMode.allCases,
                     selection: store.screenPlacementMode,
@@ -1193,39 +1280,9 @@ private struct IslandScreenSettingsTab: View {
                     Text(store.screenPlacementMode.summary)
                         .font(VigilSettingsTypography.body)
                         .foregroundStyle(VigilSettingsTheme.rowDescription)
-                        .lineSpacing(2)
+                        .lineSpacing(3)
                 }
                 .padding(.top, 2)
-            }
-
-            VigilSettingsDivider()
-
-            VigilSettingsRow(
-                title: "外接屏自动避让菜单栏图标",
-                description: "在无物理刘海的外接显示器顶部，自动避开系统或第三方菜单栏状态图标。"
-            ) {
-                VigilAnimatedToggle(
-                    isOn: menuBarIconAvoidance,
-                    accessibilityTitle: "外接屏自动避让菜单栏图标"
-                ) { enabled in
-                    menuBarIconAvoidance = enabled
-                    store.notifyWindowPreferencesChanged()
-                }
-            }
-
-            VigilSettingsDivider()
-
-            VigilSettingsRow(
-                title: "全屏应用时自动隐藏灵动岛",
-                description: "前台运行全屏应用时自动隐藏折叠态灵动岛；有待处理审批时会自动破例弹出。"
-            ) {
-                VigilAnimatedToggle(
-                    isOn: hideInFullscreen,
-                    accessibilityTitle: "全屏应用时自动隐藏灵动岛"
-                ) { enabled in
-                    hideInFullscreen = enabled
-                    store.notifyWindowPreferencesChanged()
-                }
             }
         }
         .id("tour-island-placement")
@@ -1234,7 +1291,7 @@ private struct IslandScreenSettingsTab: View {
         VigilSettingsSection("展开与交互方式") {
             VigilSettingsRow(
                 title: "鼠标悬停自动展开",
-                description: "将光标移入屏幕顶部灵动岛时自动滑开面板；关闭后仅在点击灵动岛时展开，避免操作顶部菜单栏时误触。"
+                description: "关闭后仅点击展开，防顶部菜单栏误触"
             ) {
                 VigilAnimatedToggle(
                     isOn: store.hoverToExpandEnabled,
@@ -1245,14 +1302,12 @@ private struct IslandScreenSettingsTab: View {
             }
 
             VigilCollapsibleSubRow(isVisible: store.hoverToExpandEnabled) {
-                VigilSettingsStackedRow(
-                    title: "悬停触发灵敏度",
-                    description: "光标在灵动岛内驻留多久后触发自动展开。"
-                ) {
+                VigilSettingsRow(title: "悬停触发灵敏度") {
                     VigilSegmentedPicker(
                         options: HoverDelayPreset.allCases,
                         selection: store.hoverExpandDelayPreset,
-                        titleForOption: \.title
+                        titleForOption: \.title,
+                        expands: false
                     ) { preset in
                         store.setHoverExpandDelayPreset(preset)
                     }
@@ -1263,7 +1318,7 @@ private struct IslandScreenSettingsTab: View {
 
             VigilSettingsRow(
                 title: "常驻钉住面板",
-                description: "展开灵动岛后保持常驻显示，移开鼠标或点击其它窗口时不会自动收起，适合副屏持续监看。"
+                description: "展开后不自动收起，适合副屏持续监看"
             ) {
                 VigilAnimatedToggle(
                     isOn: store.isPinned,
@@ -1272,153 +1327,75 @@ private struct IslandScreenSettingsTab: View {
                     store.setPinned(pinned, showFeedbackToast: false)
                 }
             }
+        }
 
-            VigilSettingsDivider()
-
+        VigilSettingsSection("任务完成与授权提醒") {
             VigilSettingsRow(
-                title: "卡片显示会话 Token 消耗",
-                description: "在灵动岛任务卡片状态栏展示当前会话的累计 Token 与估算费用；默认关闭以保持界面简洁。"
+                title: "需要确认时自动展开",
+                description: "关闭后仅在顶栏提示，不自动展开"
             ) {
                 VigilAnimatedToggle(
-                    isOn: store.showSessionTokenUsage,
-                    accessibilityTitle: "卡片显示会话 Token 消耗"
+                    isOn: store.autoExpandOnApproval,
+                    accessibilityTitle: "需要确认时自动展开"
                 ) { enabled in
-                    store.setShowSessionTokenUsage(enabled)
-                }
-            }
-        }
-
-        VigilSettingsSection("顶部任务 Tab") {
-            VigilSettingsStackedRow(
-                title: "已完成任务留存时长",
-                description: "已完成任务在顶栏继续留存的空闲时长；超时无新活动后自动退出顶栏，保持视野清爽。"
-            ) {
-                VigilSegmentedPicker(
-                    options: CompletedTabRetentionPreset.allCases,
-                    selection: store.completedTabRetentionPreset,
-                    titleForOption: \.title
-                ) { preset in
-                    store.setCompletedTabRetentionPreset(preset)
-                }
-            }
-
-            VigilSettingsDivider()
-
-            VigilSettingsStackedRow(
-                title: "顶部常驻槽位上限",
-                description: "控制顶栏最多同时保留的任务 Tab 槽位数；运行中或等待确认的任务永不裁剪，超限仅按最近活跃优先折叠已完成任务。"
-            ) {
-                VigilSegmentedPicker(
-                    options: MaxWorkspaceTabsPreset.allCases,
-                    selection: store.maxWorkspaceTabsPreset,
-                    titleForOption: \.title
-                ) { preset in
-                    store.setMaxWorkspaceTabsPreset(preset)
+                    store.setAutoExpandOnApproval(enabled)
                 }
             }
 
             VigilSettingsDivider()
 
             VigilSettingsRow(
-                title: "清理已完成任务 Tab",
-                description: store.hasClearableCompletedWorkspaces
-                    ? "当前有 \(store.clearableCompletedWorkspaceCount) 个已完成任务可从顶栏一键清理；运行中或等待确认的任务不会受影响。"
-                    : "当前顶栏暂无可清理的已完成任务；运行中或等待确认的任务不会被清理。"
-            ) {
-                VigilActionButton(
-                    title: store.hasClearableCompletedWorkspaces
-                        ? "清理 \(store.clearableCompletedWorkspaceCount) 个已完成"
-                        : "暂无可清理项",
-                    icon: "eraser",
-                    tone: .neutral
-                ) {
-                    store.clearCompletedWorkspaces()
-                }
-                .disabled(!store.hasClearableCompletedWorkspaces)
-                .opacity(store.hasClearableCompletedWorkspaces ? 1.0 : 0.45)
-            }
-        }
-
-        VigilSettingsSection("并行任务完成提示") {
-            VigilSettingsRow(
-                title: "完成时轻量微展提示",
-                description: "多任务并行时，每当有后台任务跑完，灵动岛底部会轻量滑出一条结果简报并告知剩余在跑任务数，不打断当前打字。"
+                title: "完成后弹出简要提示",
+                description: "后台任务结束时，在灵动岛下方显示结果条"
             ) {
                 VigilAnimatedToggle(
                     isOn: store.completionPeekEnabled,
-                    accessibilityTitle: "完成时轻量微展提示"
+                    accessibilityTitle: "完成后弹出简要提示"
                 ) { enabled in
                     store.setCompletionPeekEnabled(enabled)
                 }
             }
 
             VigilCollapsibleSubRow(isVisible: store.completionPeekEnabled) {
-                VigilSettingsStackedRow(
-                    title: "微展悬停停留时长",
-                    description: "完成简报从灵动岛底部滑出后自动悬停展示的时间长度。"
-                ) {
-                    VigilActionButton(
-                        title: showPreviewToast ? "已触发预览" : "预览微展",
-                        icon: showPreviewToast ? "checkmark" : "play.fill",
-                        tone: showPreviewToast ? .emerald : .accent
-                    ) {
-                        triggerPreview()
-                    }
-                } control: {
-                    VigilSegmentedPicker(
-                        options: PeekDurationPreset.allCases,
-                        selection: store.completionPeekDurationPreset,
-                        titleForOption: \.title
-                    ) { preset in
-                        store.setCompletionPeekDurationPreset(preset)
-                    }
-                } footer: {
-                    if showPreviewToast {
-                        HStack(spacing: 6) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(VigilSettingsTypography.captionStrong)
-                            Text("已在屏幕顶部触发微展预览")
-                                .font(VigilSettingsTypography.control)
+                VigilSettingsRow(title: "完成提示停留时长") {
+                    HStack(spacing: 8) {
+                        VigilSegmentedPicker(
+                            options: PeekDurationPreset.allCases,
+                            selection: store.completionPeekDurationPreset,
+                            titleForOption: \.title,
+                            expands: false
+                        ) { preset in
+                            store.setCompletionPeekDurationPreset(preset)
                         }
-                        .foregroundStyle(PulsePalette.emerald)
-                        .transition(.opacity)
+
+                        VigilActionButton(
+                            title: showPreviewToast ? "已预览" : "预览",
+                            icon: showPreviewToast ? "checkmark" : "play.fill",
+                            tone: showPreviewToast ? .emerald : .accent,
+                            compact: true
+                        ) {
+                            triggerPreview()
+                        }
                     }
                 }
             }
         }
 
-        VigilSettingsSection("授权提醒") {
+        VigilSettingsSection("事件提示音") {
             VigilSettingsRow(
-                title: "待确认授权自动弹开",
-                description: "当后台会话需要确认终端命令、跨目录读写或回答问题时，立即展开灵动岛置顶展示确认卡；关闭后仅在收起态灵动岛亮灯提示，悬停或点击即可查看确认卡。"
-            ) {
-                VigilAnimatedToggle(
-                    isOn: store.autoExpandOnApproval,
-                    accessibilityTitle: "待确认授权自动弹开"
-                ) { enabled in
-                    store.setAutoExpandOnApproval(enabled)
-                }
-            }
-        }
-
-        VigilSettingsSection("事件提示音与静音") {
-            VigilSettingsRow(
-                title: "启用克制事件提示音",
-                description: "在待审批到达、任务完成与红线告警时播放轻柔系统提示音，支持锁屏自动静音与告警冷却。"
+                title: "开启事件提示音",
+                tooltip: "在需要确认、任务完成或出现规则拦截与报错时播放系统提示音。"
             ) {
                 VigilAnimatedToggle(
                     isOn: soundEnabled,
-                    accessibilityTitle: "启用克制事件提示音"
+                    accessibilityTitle: "开启事件提示音"
                 ) { enabled in
                     soundEnabled = enabled
                 }
             }
 
             VigilCollapsibleSubRow(isVisible: soundEnabled) {
-                VigilSettingsRow(
-                    title: "提示音量",
-                    description: "控制事件提示音与试听的播放音量。"
-                ) {
+                VigilSettingsRow(title: "提示音量") {
                     HStack(spacing: 8) {
                         Image(systemName: soundVolume <= 0.01 ? "speaker.slash" : "speaker.wave.2")
                             .font(VigilSettingsTypography.captionMedium)
@@ -1437,12 +1414,18 @@ private struct IslandScreenSettingsTab: View {
                             .frame(width: 36, alignment: .trailing)
                     }
                 }
+            }
+        }
 
-                VigilSettingsDivider()
-
+        if soundEnabled {
+            VigilCollapsibleSection(
+                "细分事件音效与自动静音",
+                summary: soundFineTuneSummary,
+                topPadding: 10
+            ) {
                 VigilSettingsRow(
                     title: "待审批 / 待回答",
-                    description: "有新的权限确认或问答交互请求首次进入队列时提示（Glass）。"
+                    tooltip: "有新的权限确认或问答请求首次入队时播放（Glass）。"
                 ) {
                     HStack(spacing: 10) {
                         VigilSoundPreviewButton(event: .approval) {
@@ -1461,7 +1444,7 @@ private struct IslandScreenSettingsTab: View {
 
                 VigilSettingsRow(
                     title: "任务完成",
-                    description: "并行任务或工作波次完成弹出轻量微展时提示（Pop）。"
+                    tooltip: "并行任务或单次任务完成并弹出提示时播放（Pop）。"
                 ) {
                     HStack(spacing: 10) {
                         VigilSoundPreviewButton(event: .completion) {
@@ -1479,8 +1462,8 @@ private struct IslandScreenSettingsTab: View {
                 VigilSettingsDivider()
 
                 VigilSettingsRow(
-                    title: "红线告警",
-                    description: "检测到红线停滞或严重异常告警时提示，自带 60 秒冷却防刷屏（Basso）。"
+                    title: "规则拦截与报错",
+                    tooltip: "检测到规则拦截、任务卡住或报错时播放，60 秒内不重复响（Basso）。"
                 ) {
                     HStack(spacing: 10) {
                         VigilSoundPreviewButton(event: .alert) {
@@ -1488,7 +1471,7 @@ private struct IslandScreenSettingsTab: View {
                         }
                         VigilAnimatedToggle(
                             isOn: alertSoundEnabled,
-                            accessibilityTitle: "红线告警提示音"
+                            accessibilityTitle: "规则拦截与报错提示音"
                         ) { enabled in
                             alertSoundEnabled = enabled
                         }
@@ -1497,10 +1480,7 @@ private struct IslandScreenSettingsTab: View {
 
                 VigilSettingsDivider()
 
-                VigilSettingsRow(
-                    title: "锁屏 / 息屏自动静音",
-                    description: "检测到屏幕锁定、屏保运行或显示器休眠时自动静默所有提示音。"
-                ) {
+                VigilSettingsRow(title: "锁屏 / 息屏自动静音") {
                     VigilAnimatedToggle(
                         isOn: muteWhenAway,
                         accessibilityTitle: "锁屏或息屏自动静音"
@@ -1511,16 +1491,104 @@ private struct IslandScreenSettingsTab: View {
 
                 VigilSettingsDivider()
 
-                VigilSettingsRow(
-                    title: "本地提示音勿扰（23:00–08:00）",
-                    description: "在 23:00 至次日 08:00 之间自动静音全部本地事件提示音。"
-                ) {
+                VigilSettingsRow(title: "本地提示音勿扰（23:00–08:00）") {
                     VigilAnimatedToggle(
                         isOn: quietHoursEnabled,
                         accessibilityTitle: "本地提示音勿扰 23:00 到 08:00"
                     ) { enabled in
                         quietHoursEnabled = enabled
                     }
+                }
+            }
+        }
+
+        VigilCollapsibleSection(
+            "顶栏任务与显示",
+            summary: advancedDisplaySummary
+        ) {
+            VigilSettingsStackedRow(
+                title: "已完成任务留存时长",
+                tooltip: "已完成任务在顶栏继续留存的空闲时长，超时无新活动后自动移出顶栏。"
+            ) {
+                VigilSegmentedPicker(
+                    options: CompletedTabRetentionPreset.allCases,
+                    selection: store.completedTabRetentionPreset,
+                    titleForOption: \.title
+                ) { preset in
+                    store.setCompletedTabRetentionPreset(preset)
+                }
+            }
+
+            VigilSettingsDivider()
+
+            VigilSettingsStackedRow(
+                title: "顶栏最多显示任务数",
+                tooltip: "运行中和待确认任务始终保留，超出后优先收起最早完成的任务。"
+            ) {
+                VigilSegmentedPicker(
+                    options: MaxWorkspaceTabsPreset.allCases,
+                    selection: store.maxWorkspaceTabsPreset,
+                    titleForOption: \.title
+                ) { preset in
+                    store.setMaxWorkspaceTabsPreset(preset)
+                }
+            }
+
+            VigilSettingsDivider()
+
+            VigilSettingsRow(title: "清理已完成任务 Tab") {
+                VigilActionButton(
+                    title: store.hasClearableCompletedWorkspaces
+                        ? "清理 \(store.clearableCompletedWorkspaceCount) 个已完成"
+                        : "暂无可清理项",
+                    icon: "eraser",
+                    tone: .neutral
+                ) {
+                    store.clearCompletedWorkspaces()
+                }
+                .disabled(!store.hasClearableCompletedWorkspaces)
+                .opacity(store.hasClearableCompletedWorkspaces ? 1.0 : 0.45)
+            }
+            .monospacedDigit()
+
+            VigilSettingsDivider()
+
+            VigilSettingsRow(
+                title: "卡片显示会话 Token 消耗",
+                tooltip: "在灵动岛任务卡片状态栏展示当前会话的累计 Token 与估算费用。"
+            ) {
+                VigilAnimatedToggle(
+                    isOn: store.showSessionTokenUsage,
+                    accessibilityTitle: "卡片显示会话 Token 消耗"
+                ) { enabled in
+                    store.setShowSessionTokenUsage(enabled)
+                }
+            }
+
+            VigilSettingsDivider()
+
+            VigilSettingsRow(title: "外接屏自动避让菜单栏图标") {
+                VigilAnimatedToggle(
+                    isOn: menuBarIconAvoidance,
+                    accessibilityTitle: "外接屏自动避让菜单栏图标"
+                ) { enabled in
+                    menuBarIconAvoidance = enabled
+                    store.notifyWindowPreferencesChanged()
+                }
+            }
+
+            VigilSettingsDivider()
+
+            VigilSettingsRow(
+                title: "全屏应用时自动隐藏灵动岛",
+                description: "有待处理审批时仍会自动弹出"
+            ) {
+                VigilAnimatedToggle(
+                    isOn: hideInFullscreen,
+                    accessibilityTitle: "全屏应用时自动隐藏灵动岛"
+                ) { enabled in
+                    hideInFullscreen = enabled
+                    store.notifyWindowPreferencesChanged()
                 }
             }
         }
@@ -1533,19 +1601,11 @@ private struct IslandScreenSettingsTab: View {
     private func triggerPreview() {
         store.triggerCompletionPeekPreview()
         previewResetTask?.cancel()
-        withAnimation(
-            reduceMotion
-                ? .easeOut(duration: 0.14)
-                : .spring(response: 0.25, dampingFraction: 0.82)
-        ) {
-            showPreviewToast = true
-        }
+        showPreviewToast = true
         previewResetTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 2_200_000_000)
             guard !Task.isCancelled else { return }
-            withAnimation(reduceMotion ? .easeOut(duration: 0.14) : .easeOut(duration: 0.2)) {
-                showPreviewToast = false
-            }
+            showPreviewToast = false
         }
     }
 }
@@ -1554,6 +1614,7 @@ private struct VigilSoundPreviewButton: View {
     let event: VigilSoundEvent
     let onPreview: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
 
     var body: some View {
@@ -1579,7 +1640,7 @@ private struct VigilSoundPreviewButton: View {
         .onHover { hovering in
             isHovered = hovering
         }
-        .animation(.easeOut(duration: 0.12), value: isHovered)
+        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isHovered)
     }
 }
 
@@ -1591,19 +1652,17 @@ private struct AutomationSettingsTab: View {
     let navigation: SettingsNavigationModel
 
     var body: some View {
-        SettingsPageHeader(
-            title: "运行与守护",
-            subtitle: "管理跨 Agent 协作软提醒、网络闪断自愈、开机自启与后台 Daemon 托管。"
-        )
+        SettingsPageHeader(title: "自动化与通知")
 
-        VigilSettingsSection("运行时协作提醒", isFirst: true) {
+        VigilSettingsSection("并发保护与自动重试", isFirst: true) {
             VigilSettingsRow(
-                title: "跨 Agent 文件撞车与交付质检提醒",
-                description: "默认关闭。开启后仅在检测到同项目并发修改同一文件，或重复触发本地历史已解报错时，通过 Hook 静默递送一条单行提醒；常规对话零注入、不破坏模型缓存。"
+                title: "多任务改同文件与验证提醒",
+                description: "同项目并发改同一文件或复现历史报错时，通过 Hook 单行提醒",
+                tooltip: "仅在异常时通过 Hook 提示，不注入常规对话。"
             ) {
                 VigilAnimatedToggle(
                     isOn: store.runtimeGuardrailHintsEnabled,
-                    accessibilityTitle: "跨 Agent 文件撞车与交付质检提醒"
+                    accessibilityTitle: "多任务改同文件与验证提醒"
                 ) { enabled in
                     store.setRuntimeGuardrailHintsEnabled(enabled)
                 }
@@ -1612,24 +1671,9 @@ private struct AutomationSettingsTab: View {
             VigilSettingsDivider()
 
             VigilSettingsRow(
-                title: "审批规则、原生转发与审计账本已统一收口至「安全拦截」",
-                description: "集中管理 Vigil 前置拦截、宿主原生弹窗转发策略与审批拦截审计记录。"
-            ) {
-                VigilActionButton(
-                    title: "前往管理",
-                    icon: "checkmark.shield",
-                    tone: .accent
-                ) {
-                    navigation.navigate(to: .rulesAndAudit)
-                }
-            }
-        }
-        .settingsTourAnchor(.automationGuards)
-
-        VigilSettingsSection("网络容错与自愈") {
-            VigilSettingsRow(
                 title: "网络闪断静默自动重试",
-                description: "检测到 Antigravity 因网络波动中断或远端繁忙时，按 2.5s → 8s → 18s 指数退避自动触发重试，恢复连续运行超过 20s 后自动清零计数。"
+                description: "Antigravity 断网或服务繁忙时自动重试",
+                tooltip: "失败后依次间隔 2.5s、8s、18s 重试，恢复稳定后自动重置次数。"
             ) {
                 VigilAnimatedToggle(
                     isOn: store.autoRetryEnabled,
@@ -1640,10 +1684,7 @@ private struct AutomationSettingsTab: View {
             }
 
             VigilCollapsibleSubRow(isVisible: store.autoRetryEnabled) {
-                VigilSettingsRow(
-                    title: "单轮连续重试上限",
-                    description: "达到上限仍未恢复时停止自动重试并提醒检查网络，避免无意义消耗调用额度。"
-                ) {
+                VigilSettingsRow(title: "单轮连续重试上限") {
                     VigilSegmentedPicker(
                         options: AutoRetryLimitPreset.allCases,
                         selection: store.autoRetryLimitPreset,
@@ -1655,91 +1696,91 @@ private struct AutomationSettingsTab: View {
                 }
             }
         }
+        .settingsTourAnchor(.automationGuards)
 
         RemoteNotifySettingsSection(store: store)
 
-        VigilSettingsSection("系统启动") {
-            VigilSettingsRow(
-                title: "开机启动 Vigil 桌面界面（系统登录项）",
-                description: "控制开机后自动打开灵动岛与菜单栏图标。"
-            ) {
-                VigilAnimatedToggle(
-                    isOn: loginItemModel.isEnabled,
-                    accessibilityTitle: "开机启动 Vigil 桌面界面（系统登录项）"
-                ) { enabled in
-                    loginItemModel.setEnabled(enabled)
-                }
-            } footer: {
-                if loginItemModel.requiresApproval {
-                    HStack(spacing: 10) {
-                        Image(systemName: "exclamationmark.circle")
-                            .font(VigilSettingsTypography.controlStrong)
-                            .foregroundStyle(PulsePalette.amber)
-                        Text("系统正在等待你在「系统设置 → 通用 → 登录项」中批准 Vigil 自启。")
-                            .font(VigilSettingsTypography.body)
-                            .foregroundStyle(PulsePalette.amber.opacity(0.92))
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 8)
-                        VigilActionButton(title: "打开登录项设置", tone: .neutral) {
-                            loginItemModel.openSystemLoginItemsSettings()
-                        }
-                    }
-                    .padding(.top, 2)
-                } else if let errorMessage = loginItemModel.errorMessage {
-                    HStack(alignment: .top, spacing: 6) {
-                        Image(systemName: "info.circle")
-                            .font(VigilSettingsTypography.control)
-                            .foregroundStyle(PulsePalette.warn)
-                            .padding(.top, 2)
-                        Text(errorMessage)
-                            .font(VigilSettingsTypography.body)
-                            .foregroundStyle(PulsePalette.warn.opacity(0.92))
-                            .lineSpacing(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(.top, 2)
-                }
-            }
-            .onAppear {
-                loginItemModel.refresh()
-            }
-        }
-
-        DaemonLifecycleSettingsSection(store: store)
-
-        SoftwareUpdateSettingsSection()
+        DaemonLifecycleSettingsSection(store: store, loginItemModel: loginItemModel)
     }
 }
 
 struct DaemonLifecycleSettingsSection: View {
     let store: PulseStore
+    var loginItemModel: LoginItemStatusModel? = nil
+
+    @State private var automaticallyChecksForUpdates: Bool = true
+    @State private var lastCheckDescription: String? = nil
+
+    private var shortVersion: String {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        if let version, !version.isEmpty {
+            return version
+        }
+        return "0.1.0"
+    }
 
     var body: some View {
-        VigilSettingsSection("后台守护进程与开机保活") {
-            HStack(alignment: .center, spacing: 18) {
-                HStack(alignment: .center, spacing: 8) {
-                    Circle()
-                        .fill(store.isConnected ? PulsePalette.emerald : PulsePalette.amber)
-                        .frame(width: 6, height: 6)
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Vigil 后台守护进程")
-                            .font(VigilSettingsTypography.rowTitle)
-                            .foregroundStyle(VigilSettingsTheme.rowTitle)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        Text("\(store.isConnected ? "运行中" : "未连接") · \(store.daemonProbe.launchAgentInstalled ? "LaunchAgent 已开启" : "LaunchAgent 未开启")")
-                            .font(VigilSettingsTypography.body)
-                            .foregroundStyle(VigilSettingsTheme.rowDescription)
-                            .fixedSize(horizontal: false, vertical: true)
+        VigilSettingsSection("启动、后台服务与更新") {
+            if let loginItemModel {
+                VigilSettingsRow(title: "开机启动 Vigil 桌面界面") {
+                    VigilAnimatedToggle(
+                        isOn: loginItemModel.isEnabled,
+                        accessibilityTitle: "开机启动 Vigil 桌面界面"
+                    ) { enabled in
+                        loginItemModel.setEnabled(enabled)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                } footer: {
+                    if loginItemModel.requiresApproval {
+                        HStack(spacing: 10) {
+                            Image(systemName: "exclamationmark.circle")
+                                .font(VigilSettingsTypography.controlStrong)
+                                .foregroundStyle(PulsePalette.amber)
+                            Text("系统正在等待你在「系统设置 → 通用 → 登录项」中批准 Vigil 自启。")
+                                .font(VigilSettingsTypography.body)
+                                .foregroundStyle(PulsePalette.amber.opacity(0.92))
+                                .lineSpacing(3)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 8)
+                            VigilActionButton(title: "打开登录项设置", tone: .neutral) {
+                                loginItemModel.openSystemLoginItemsSettings()
+                            }
+                        }
+                        .padding(.top, 2)
+                    } else if let errorMessage = loginItemModel.errorMessage {
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "info.circle")
+                                .font(VigilSettingsTypography.control)
+                                .foregroundStyle(PulsePalette.warn)
+                                .padding(.top, 2)
+                            Text(errorMessage)
+                                .font(VigilSettingsTypography.body)
+                                .foregroundStyle(PulsePalette.warn.opacity(0.92))
+                                .lineSpacing(3)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.top, 2)
+                    }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .task {
+                    await Task.yield()
+                    loginItemModel.refresh()
+                }
 
+                VigilSettingsDivider()
+            }
+
+            VigilSettingsRow(
+                title: "Vigil 后台服务",
+                description: store.daemonProbe.launchAgentInstalled ? "后台服务已启用" : "后台服务未启用"
+            ) {
                 HStack(alignment: .center, spacing: 8) {
+                    VigilStatusBadge(
+                        title: store.isConnected ? "运行中" : "未连接",
+                        tint: store.isConnected ? PulsePalette.emerald : PulsePalette.amber
+                    )
+
                     VigilActionButton(
-                        title: store.isConnected ? "重启守护进程" : "一键启动",
+                        title: store.isConnected ? "重启后台服务" : "启动后台服务",
                         icon: store.isConnected ? "arrow.triangle.2.circlepath" : "play.fill",
                         tone: store.isConnected ? .neutral : .emerald
                     ) {
@@ -1762,25 +1803,24 @@ struct DaemonLifecycleSettingsSection: View {
                     .disabled(store.isDaemonActionInFlight)
                     .opacity(store.isDaemonActionInFlight ? 0.55 : 1.0)
                 }
-                .layoutPriority(1)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 13)
 
             VigilSettingsDivider()
 
             VigilSettingsRow(
-                title: "后台监听服务常驻与崩溃自拉起（写入 ~/Library/LaunchAgents）",
-                description: "控制后台服务开机运行与异常 3 秒重启。"
+                title: "开机保持后台运行，异常退出后自动重启",
+                description: "开机自启，异常退出 3 秒后自动重启",
+                tooltip: "写入 ~/Library/LaunchAgents，异常退出 3 秒后自动重启。"
             ) {
                 VigilAnimatedToggle(
                     isOn: store.daemonProbe.launchAgentInstalled,
-                    accessibilityTitle: "后台监听服务常驻与崩溃自拉起",
+                    accessibilityTitle: "开机保持后台运行，异常退出后自动重启",
                     isDisabled: !store.daemonProbe.canManageLocally || store.isDaemonActionInFlight
                 ) { next in
                     store.setLaunchAgentEnabled(next)
                 }
             }
+            .monospacedDigit()
 
             if let notice = store.lastDaemonActionNotice?.trimmingCharacters(in: .whitespacesAndNewlines),
                !notice.isEmpty {
@@ -1789,36 +1829,16 @@ struct DaemonLifecycleSettingsSection: View {
                 Text(notice)
                     .font(VigilSettingsTypography.caption)
                     .foregroundStyle(Color.white.opacity(0.68))
+                    .lineSpacing(3)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-        }
-        .onAppear {
-            store.refreshDaemonLifecycle()
-        }
-    }
-}
 
-private struct SoftwareUpdateSettingsSection: View {
-    @State private var automaticallyChecksForUpdates: Bool = VigilUpdater.shared.automaticallyChecksForUpdates
-    @State private var lastCheckDescription: String? = VigilUpdater.shared.lastCheckDescription
+            VigilSettingsDivider()
 
-    private var shortVersion: String {
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-        if let version, !version.isEmpty {
-            return version
-        }
-        return "0.1.0"
-    }
-
-    var body: some View {
-        VigilSettingsSection("应用版本与自动更新") {
-            VigilSettingsRow(
-                title: "自动检查更新",
-                description: "在后台定期检查 Vigil 新版本发布，并在发现更新时温和提醒。"
-            ) {
+            VigilSettingsRow(title: "自动检查更新") {
                 VigilAnimatedToggle(
                     isOn: automaticallyChecksForUpdates,
                     accessibilityTitle: "自动检查更新"
@@ -1834,8 +1854,8 @@ private struct SoftwareUpdateSettingsSection: View {
                 title: "当前版本 v\(shortVersion)",
                 description: lastCheckDescription ?? (
                     VigilUpdater.shared.isSparkleAvailable
-                        ? "支持通过 Sparkle 校验签名并原地安装新版本。"
-                        : "当前为离线开发构建；正式安装包启用自动更新。"
+                        ? nil
+                        : "本地开发构建"
                 )
             ) {
                 VigilActionButton(
@@ -1848,7 +1868,9 @@ private struct SoftwareUpdateSettingsSection: View {
                 }
             }
         }
-        .onAppear {
+        .task {
+            await Task.yield()
+            store.refreshDaemonLifecycle()
             automaticallyChecksForUpdates = VigilUpdater.shared.automaticallyChecksForUpdates
             lastCheckDescription = VigilUpdater.shared.lastCheckDescription
         }
@@ -1953,8 +1975,6 @@ private struct RemoteNotifySettingsSection: View {
     @State private var revealDingtalkStreamSecret = false
     @State private var dingtalkTargetUserIdsText: String
     @State private var pendingTestAfterSave: PendingTestTarget?
-    @State private var isDingtalkAdvancedExpanded: Bool
-    @State private var hasToggledDingtalkDisclosure = false
 
     private static let channelKindOrder = ["feishu", "wecom", "dingtalk"]
     private static let awayThresholdOptions = [180, 300, 600, 900]
@@ -1970,12 +1990,9 @@ private struct RemoteNotifySettingsSection: View {
         self._dingtalkTargetUserIdsText = State(
             initialValue: initialStream.targetUserIds.joined(separator: ", ")
         )
-        self._isDingtalkAdvancedExpanded = State(
-            initialValue: Self.shouldExpandDingtalkAdvanced(initialStream)
-        )
     }
 
-    private static func shouldExpandDingtalkAdvanced(_ stream: DingtalkStreamConfig) -> Bool {
+    private static func hasDingtalkStreamCredentials(_ stream: DingtalkStreamConfig) -> Bool {
         if stream.enabled { return true }
         let hasClientId = !(stream.clientId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         let hasClientSecret = !(stream.clientSecret?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
@@ -1998,392 +2015,410 @@ private struct RemoteNotifySettingsSection: View {
         draft != store.remoteNotifyConfig
     }
 
+    private var hasFeedbackOrTestResults: Bool {
+        let hasFeedback = !(store.notifyFeedbackMessage?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        return hasFeedback || !store.lastNotifyTestResults.isEmpty
+    }
+
+    private var shouldShowNotifyWorkspace: Bool {
+        draft.enabled
+            || draft.macosLocalNotificationsEnabled
+            || hasUnsavedChanges
+            || channelEditorDraft != nil
+            || hasFeedbackOrTestResults
+            || resolvedDingtalkStream.enabled
+    }
+
+    private var notifyPolicySummary: String {
+        let awayMin = normalizedOption(draft.awayIdleThresholdSec, in: Self.awayThresholdOptions, fallback: 300) / 60
+        let awayGrace = normalizedOption(draft.approvalGraceAwaySec, in: Self.awayGraceOptions, fallback: 15)
+        let graceLabel = awayGrace == 0 ? "立即" : "\(awayGrace)s"
+        let eventCount = [
+            draft.events.approvalPending,
+            draft.events.stalledOrRedAlert,
+            draft.events.longWaveSettled,
+        ].filter { $0 }.count
+        var parts = ["空闲 \(awayMin)m", "宽限 \(graceLabel)", "\(eventCount) 类事件"]
+        if draft.quietHours.enabled {
+            parts.append("勿扰已开")
+        }
+        return parts.joined(separator: " · ")
+    }
+
     var body: some View {
-        VigilSettingsSection("离桌值守与远程通知") {
-            if hasUnsavedChanges {
-                unsavedDraftReminderBanner()
+        VStack(alignment: .leading, spacing: 0) {
+            VigilSettingsSection("离开电脑时远程通知") {
+                VigilSettingsRow(
+                    title: "开启离开后远程通知",
+                    description: "离开或锁屏时，将待确认、异常和完成通知推送到外部 IM"
+                ) {
+                    HStack(spacing: 10) {
+                        VigilStatusBadge(title: presenceBadge.title, tint: presenceBadge.tint)
+                        VigilAnimatedToggle(
+                            isOn: draft.enabled,
+                            accessibilityTitle: "开启离开后远程通知"
+                        ) { next in
+                            updateConfig(enabled: next)
+                        }
+                    }
+                }
+
                 VigilSettingsDivider()
-            }
 
-            VigilSettingsRow(
-                title: "启用远程出站值守通知",
-                description: "离桌、锁屏或息屏时，将待审批、红灯卡死与长波次完成事件推送到外部 IM 通道。"
-            ) {
-                HStack(spacing: 10) {
-                    VigilStatusBadge(title: presenceBadge.title, tint: presenceBadge.tint)
+                VigilSettingsRow(
+                    title: "macOS 离桌系统通知",
+                    description: "仅在离桌或锁屏时发送系统通知，点击直达对应窗口"
+                ) {
                     VigilAnimatedToggle(
-                        isOn: draft.enabled,
-                        accessibilityTitle: "启用远程出站值守通知"
+                        isOn: draft.macosLocalNotificationsEnabled,
+                        accessibilityTitle: "macOS 本地系统通知"
                     ) { next in
-                        updateConfig(enabled: next)
+                        updateConfig(macosLocalNotificationsEnabled: next)
                     }
                 }
-            }
 
-            VigilSettingsDivider()
+                if shouldShowNotifyWorkspace {
+                    if draft.enabled || !draft.channels.isEmpty || channelEditorDraft != nil {
+                        VigilSettingsDivider()
 
-            VigilSettingsRow(
-                title: "macOS 离桌系统通知",
-                description: "默认关闭。开启后仅在离桌/锁屏时通过系统通知中心补发提醒（在桌时始终由灵动岛微展负责，不重复打扰）；点击横幅可直达对应宿主窗口与 Panel。"
-            ) {
-                VigilAnimatedToggle(
-                    isOn: draft.macosLocalNotificationsEnabled,
-                    accessibilityTitle: "macOS 本地系统通知"
-                ) { next in
-                    updateConfig(macosLocalNotificationsEnabled: next)
-                }
-            }
+                        VigilSettingsStackedRow(
+                            title: "通知渠道",
+                            tooltip: "支持飞书、企业微信与钉钉自定义机器人，字段支持 ${ENV_VAR} 环境变量引用。"
+                        ) {
+                            Text("\(draft.channels.filter(\.enabled).count)/\(draft.channels.count) 已启用")
+                                .font(VigilSettingsTypography.captionMedium)
+                                .monospacedDigit()
+                                .foregroundStyle(VigilSettingsTheme.metaText)
+                        } control: {
+                            VStack(alignment: .leading, spacing: 10) {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 6) {
+                                        ForEach(Self.channelKindOrder, id: \.self) { kind in
+                                            VigilActionButton(
+                                                title: "添加\(Self.channelKindLabel(kind))",
+                                                icon: "plus",
+                                                tone: .neutral,
+                                                compact: true
+                                            ) {
+                                                revealSecretInEditor = false
+                                                channelEditorDraft = RemoteNotifyChannelDraft.template(kind: kind)
+                                            }
+                                        }
+                                    }
+                                }
 
-            VigilSettingsDivider()
+                                if draft.channels.isEmpty {
+                                    Text("暂未配置通知渠道，点击上方模板按钮添加。")
+                                        .font(VigilSettingsTypography.caption)
+                                        .foregroundStyle(VigilSettingsTheme.metaText)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 8)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                                                .fill(VigilSettingsTheme.insetSurface)
+                                        )
+                                } else {
+                                    VStack(spacing: 6) {
+                                        ForEach(draft.channels) { channel in
+                                            channelRow(channel)
+                                        }
+                                    }
+                                }
 
-            VigilSettingsRow(
-                title: "离桌空闲判定阈值",
-                description: "连续无键鼠输入达到该时长后自动切换为「已离桌」，提前收窄远程提醒等待时间。"
-            ) {
-                VigilSegmentedPicker(
-                    options: Self.awayThresholdOptions,
-                    selection: normalizedOption(draft.awayIdleThresholdSec, in: Self.awayThresholdOptions, fallback: 300),
-                    titleForOption: { "\($0 / 60) 分钟" },
-                    expands: false
-                ) { sec in
-                    updateConfig(awayIdleThresholdSec: sec)
-                }
-            }
-
-            VigilSettingsDivider()
-
-            VigilSettingsStackedRow(
-                title: "审批等待宽限期与长波次门槛",
-                description: "在桌工作时先给足本地响应缓冲；已离桌或锁屏时缩短宽限，确保尽快转达远程通道。"
-            ) {
-                EmptyView()
-            } control: {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 12) {
-                        Text("离桌审批宽限")
-                            .font(VigilSettingsTypography.captionMedium)
-                            .foregroundStyle(VigilSettingsTheme.rowDescription)
-                            .frame(width: 88, alignment: .leading)
-
-                        VigilSegmentedPicker(
-                            options: Self.awayGraceOptions,
-                            selection: normalizedOption(draft.approvalGraceAwaySec, in: Self.awayGraceOptions, fallback: 15),
-                            titleForOption: { $0 == 0 ? "立即" : "\($0) 秒" },
-                            expands: false
-                        ) { sec in
-                            updateConfig(approvalGraceAwaySec: sec)
+                                if channelEditorDraft != nil {
+                                    inlineChannelEditor
+                                }
+                            }
                         }
                     }
 
-                    HStack(spacing: 12) {
-                        Text("在桌审批宽限")
-                            .font(VigilSettingsTypography.captionMedium)
-                            .foregroundStyle(VigilSettingsTheme.rowDescription)
-                            .frame(width: 88, alignment: .leading)
+                    VigilSettingsDivider()
 
-                        VigilSegmentedPicker(
-                            options: Self.activeGraceOptions,
-                            selection: normalizedOption(draft.approvalGraceActiveSec, in: Self.activeGraceOptions, fallback: 90),
-                            titleForOption: { "\($0) 秒" },
-                            expands: false
-                        ) { sec in
-                            updateConfig(approvalGraceActiveSec: sec)
-                        }
+                    if hasUnsavedChanges {
+                        unsavedDraftReminderBanner()
+                        VigilSettingsDivider()
                     }
 
-                    HStack(spacing: 12) {
-                        Text("长波次播报门槛")
-                            .font(VigilSettingsTypography.captionMedium)
-                            .foregroundStyle(VigilSettingsTheme.rowDescription)
-                            .frame(width: 88, alignment: .leading)
+                    VigilSettingsRow(
+                        title: hasUnsavedChanges ? "保存配置并测试连通性" : "配置与连通性测试"
+                    ) {
+                        HStack(spacing: 8) {
+                            VigilActionButton(
+                                title: store.notifyActionBusy ? "处理中…" : "发送测试通知",
+                                icon: "paperplane",
+                                tone: .neutral
+                            ) {
+                                triggerTestNotification(channelId: nil)
+                            }
+                            .disabled(store.notifyActionBusy)
+                            .opacity(store.notifyActionBusy ? 0.55 : 1.0)
+                            .help(hasUnsavedChanges ? "将先保存当前修改，再发送测试通知" : "发送测试通知验证各启用通道")
 
+                            VigilActionButton(
+                                title: store.notifyActionBusy ? "保存中…" : "保存配置",
+                                icon: "checkmark.circle",
+                                tone: hasUnsavedChanges ? .emerald : .accent
+                            ) {
+                                pendingTestAfterSave = nil
+                                store.saveRemoteNotifyConfig(draft)
+                            }
+                            .disabled(store.notifyActionBusy)
+                            .opacity(store.notifyActionBusy ? 0.55 : 1.0)
+                        }
+                    } footer: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if let feedback = store.notifyFeedbackMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
+                               !feedback.isEmpty {
+                                HStack(alignment: .top, spacing: 6) {
+                                    Image(systemName: store.notifyFeedbackIsError ? "exclamationmark.triangle" : "checkmark.circle")
+                                        .font(VigilSettingsTypography.captionStrong)
+                                        .padding(.top, 1)
+                                    Text(feedback)
+                                        .font(VigilSettingsTypography.captionMedium)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .foregroundStyle(store.notifyFeedbackIsError ? PulsePalette.coral : PulsePalette.emerald)
+                            }
+
+                            if !store.lastNotifyTestResults.isEmpty {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    ForEach(Array(store.lastNotifyTestResults.enumerated()), id: \.offset) { _, result in
+                                        HStack(spacing: 8) {
+                                            Image(systemName: result.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                                .font(VigilSettingsTypography.captionStrong)
+                                                .foregroundStyle(result.ok ? PulsePalette.emerald : PulsePalette.coral)
+
+                                            Text(result.channelName.isEmpty ? result.channelId : result.channelName)
+                                                .font(VigilSettingsTypography.captionMedium)
+                                                .foregroundStyle(VigilSettingsTheme.rowTitle)
+                                                .lineLimit(1)
+
+                                            VigilSoftTag(title: Self.channelKindLabel(result.kind))
+
+                                            Spacer(minLength: 4)
+
+                                            if let statusCode = result.statusCode {
+                                                Text("HTTP \(statusCode)")
+                                                    .font(VigilSettingsTypography.code)
+                                                    .monospacedDigit()
+                                                    .foregroundStyle(VigilSettingsTheme.metaText)
+                                            }
+
+                                            Text("\(result.latencyMs)ms")
+                                                .font(VigilSettingsTypography.code)
+                                                .monospacedDigit()
+                                                .foregroundStyle(VigilSettingsTheme.metaText)
+
+                                            if let err = result.error, !err.isEmpty {
+                                                Text(err)
+                                                    .font(VigilSettingsTypography.caption)
+                                                    .foregroundStyle(PulsePalette.coral)
+                                                    .lineLimit(1)
+                                                    .truncationMode(.tail)
+                                            }
+                                        }
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                                .fill(VigilSettingsTheme.insetSurface)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if shouldShowNotifyWorkspace {
+                VigilCollapsibleSection(
+                    "推送判定阈值、宽限期与勿扰策略",
+                    summary: notifyPolicySummary,
+                    topPadding: 10
+                ) {
+                    VigilSettingsRow(
+                        title: "无操作多久视为离开",
+                        tooltip: "连续无键鼠输入达到该时长后自动切换为已离桌，缩短远程提醒等待时间。"
+                    ) {
                         VigilSegmentedPicker(
-                            options: Self.waveDurationOptions,
-                            selection: normalizedOption(draft.minWaveDurationSec, in: Self.waveDurationOptions, fallback: 120),
+                            options: Self.awayThresholdOptions,
+                            selection: normalizedOption(draft.awayIdleThresholdSec, in: Self.awayThresholdOptions, fallback: 300),
                             titleForOption: { "\($0 / 60) 分钟" },
                             expands: false
                         ) { sec in
-                            updateConfig(minWaveDurationSec: sec)
+                            updateConfig(awayIdleThresholdSec: sec)
                         }
                     }
-                }
-            }
 
-            VigilSettingsDivider()
+                    VigilSettingsDivider()
 
-            VigilSettingsRow(
-                title: "远程推送勿扰时段",
-                description: "在指定小时区间内静默远程出站通知，避免深夜打扰。"
-            ) {
-                VigilAnimatedToggle(
-                    isOn: draft.quietHours.enabled,
-                    accessibilityTitle: "远程推送勿扰时段"
-                ) { next in
-                    updateConfig(
-                        quietHours: RemoteNotifyQuietHours(
-                            enabled: next,
-                            startHour: draft.quietHours.startHour,
-                            endHour: draft.quietHours.endHour
-                        )
-                    )
-                }
-            }
+                    VigilSettingsStackedRow(title: "等待与耗时通知门槛") {
+                        EmptyView()
+                    } control: {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 12) {
+                                Text("离开后等待多久推送")
+                                    .font(VigilSettingsTypography.captionMedium)
+                                    .foregroundStyle(VigilSettingsTheme.rowDescription)
+                                    .frame(width: 132, alignment: .leading)
 
-            VigilCollapsibleSubRow(isVisible: draft.quietHours.enabled) {
-                VigilSettingsRow(
-                    title: "勿扰起止时间",
-                    description: "支持跨午夜区间（例如 23:00 至次日 08:00）。"
-                ) {
-                    HStack(spacing: 8) {
-                        hourPicker(
-                            label: "开始",
-                            hour: draft.quietHours.startHour
-                        ) { nextStart in
+                                VigilSegmentedPicker(
+                                    options: Self.awayGraceOptions,
+                                    selection: normalizedOption(draft.approvalGraceAwaySec, in: Self.awayGraceOptions, fallback: 15),
+                                    titleForOption: { $0 == 0 ? "立即" : "\($0) 秒" },
+                                    expands: false
+                                ) { sec in
+                                    updateConfig(approvalGraceAwaySec: sec)
+                                }
+                            }
+
+                            HStack(spacing: 12) {
+                                Text("使用中等待多久推送")
+                                    .font(VigilSettingsTypography.captionMedium)
+                                    .foregroundStyle(VigilSettingsTheme.rowDescription)
+                                    .frame(width: 132, alignment: .leading)
+
+                                VigilSegmentedPicker(
+                                    options: Self.activeGraceOptions,
+                                    selection: normalizedOption(draft.approvalGraceActiveSec, in: Self.activeGraceOptions, fallback: 90),
+                                    titleForOption: { "\($0) 秒" },
+                                    expands: false
+                                ) { sec in
+                                    updateConfig(approvalGraceActiveSec: sec)
+                                }
+                            }
+
+                            HStack(spacing: 12) {
+                                Text("单次任务超过此时长再通知")
+                                    .font(VigilSettingsTypography.captionMedium)
+                                    .foregroundStyle(VigilSettingsTheme.rowDescription)
+                                    .frame(width: 132, alignment: .leading)
+
+                                VigilSegmentedPicker(
+                                    options: Self.waveDurationOptions,
+                                    selection: normalizedOption(draft.minWaveDurationSec, in: Self.waveDurationOptions, fallback: 120),
+                                    titleForOption: { "\($0 / 60) 分钟" },
+                                    expands: false
+                                ) { sec in
+                                    updateConfig(minWaveDurationSec: sec)
+                                }
+                            }
+                        }
+                    }
+
+                    VigilSettingsDivider()
+
+                    VigilSettingsRow(title: "远程推送勿扰时段") {
+                        VigilAnimatedToggle(
+                            isOn: draft.quietHours.enabled,
+                            accessibilityTitle: "远程推送勿扰时段"
+                        ) { next in
                             updateConfig(
                                 quietHours: RemoteNotifyQuietHours(
-                                    enabled: draft.quietHours.enabled,
-                                    startHour: nextStart,
+                                    enabled: next,
+                                    startHour: draft.quietHours.startHour,
                                     endHour: draft.quietHours.endHour
                                 )
                             )
                         }
-
-                        Text("至")
-                            .font(VigilSettingsTypography.caption)
-                            .foregroundStyle(VigilSettingsTheme.metaText)
-
-                        hourPicker(
-                            label: "结束",
-                            hour: draft.quietHours.endHour
-                        ) { nextEnd in
-                            updateConfig(
-                                quietHours: RemoteNotifyQuietHours(
-                                    enabled: draft.quietHours.enabled,
-                                    startHour: draft.quietHours.startHour,
-                                    endHour: nextEnd
-                                )
-                            )
-                        }
-                    }
-                }
-            }
-
-            VigilSettingsDivider()
-
-            VigilSettingsStackedRow(
-                title: "触发事件矩阵",
-                description: "选择需要触发远程与系统通知的关键运行态势。"
-            ) {
-                EmptyView()
-            } control: {
-                HStack(spacing: 8) {
-                    eventMatrixPill(
-                        title: "审批挂起超时",
-                        icon: "hand.raised",
-                        isOn: draft.events.approvalPending
-                    ) { next in
-                        updateConfig(
-                            events: RemoteNotifyEvents(
-                                approvalPending: next,
-                                stalledOrRedAlert: draft.events.stalledOrRedAlert,
-                                longWaveSettled: draft.events.longWaveSettled
-                            )
-                        )
                     }
 
-                    eventMatrixPill(
-                        title: "红灯卡死 / 冲突",
-                        icon: "exclamationmark.triangle",
-                        isOn: draft.events.stalledOrRedAlert
-                    ) { next in
-                        updateConfig(
-                            events: RemoteNotifyEvents(
-                                approvalPending: draft.events.approvalPending,
-                                stalledOrRedAlert: next,
-                                longWaveSettled: draft.events.longWaveSettled
-                            )
-                        )
-                    }
+                    VigilCollapsibleSubRow(isVisible: draft.quietHours.enabled) {
+                        VigilSettingsRow(title: "勿扰起止时间") {
+                            HStack(spacing: 8) {
+                                hourPicker(
+                                    label: "开始",
+                                    hour: draft.quietHours.startHour
+                                ) { nextStart in
+                                    updateConfig(
+                                        quietHours: RemoteNotifyQuietHours(
+                                            enabled: draft.quietHours.enabled,
+                                            startHour: nextStart,
+                                            endHour: draft.quietHours.endHour
+                                        )
+                                    )
+                                }
 
-                    eventMatrixPill(
-                        title: "长波次完成 / 失败",
-                        icon: "flag.checkered",
-                        isOn: draft.events.longWaveSettled
-                    ) { next in
-                        updateConfig(
-                            events: RemoteNotifyEvents(
-                                approvalPending: draft.events.approvalPending,
-                                stalledOrRedAlert: draft.events.stalledOrRedAlert,
-                                longWaveSettled: next
-                            )
-                        )
-                    }
-                }
-            }
+                                Text("至")
+                                    .font(VigilSettingsTypography.caption)
+                                    .foregroundStyle(VigilSettingsTheme.metaText)
 
-            VigilSettingsDivider()
-
-            VigilSettingsStackedRow(
-                title: "出站通知渠道",
-                description: "支持飞书、企业微信与钉钉自定义机器人，字段支持 ${ENV_VAR} 环境变量引用。"
-            ) {
-                Text("\(draft.channels.filter(\.enabled).count)/\(draft.channels.count) 已启用")
-                    .font(VigilSettingsTypography.captionMedium)
-                    .monospacedDigit()
-                    .foregroundStyle(VigilSettingsTheme.metaText)
-            } control: {
-                VStack(alignment: .leading, spacing: 10) {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(Self.channelKindOrder, id: \.self) { kind in
-                                VigilActionButton(
-                                    title: "添加\(Self.channelKindLabel(kind))",
-                                    icon: "plus",
-                                    tone: .neutral,
-                                    compact: true
-                                ) {
-                                    revealSecretInEditor = false
-                                    channelEditorDraft = RemoteNotifyChannelDraft.template(kind: kind)
+                                hourPicker(
+                                    label: "结束",
+                                    hour: draft.quietHours.endHour
+                                ) { nextEnd in
+                                    updateConfig(
+                                        quietHours: RemoteNotifyQuietHours(
+                                            enabled: draft.quietHours.enabled,
+                                            startHour: draft.quietHours.startHour,
+                                            endHour: nextEnd
+                                        )
+                                    )
                                 }
                             }
                         }
                     }
 
-                    if draft.channels.isEmpty {
-                        Text("尚未配置远程出站通道，点击上方模板按钮即可添加。")
-                            .font(VigilSettingsTypography.caption)
-                            .foregroundStyle(VigilSettingsTheme.metaText)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(
-                                RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
-                                    .fill(VigilSettingsTheme.insetSurface)
-                            )
-                    } else {
-                        VStack(spacing: 6) {
-                            ForEach(draft.channels) { channel in
-                                channelRow(channel)
+                    VigilSettingsDivider()
+
+                    VigilSettingsStackedRow(title: "触发事件矩阵") {
+                        EmptyView()
+                    } control: {
+                        HStack(spacing: 8) {
+                            eventMatrixPill(
+                                title: "审批挂起超时",
+                                icon: "hand.raised",
+                                isOn: draft.events.approvalPending
+                            ) { next in
+                                updateConfig(
+                                    events: RemoteNotifyEvents(
+                                        approvalPending: next,
+                                        stalledOrRedAlert: draft.events.stalledOrRedAlert,
+                                        longWaveSettled: draft.events.longWaveSettled
+                                    )
+                                )
                             }
-                        }
-                    }
 
-                    if channelEditorDraft != nil {
-                        inlineChannelEditor
-                    }
-                }
-            }
+                            eventMatrixPill(
+                                title: "红灯卡死 / 冲突",
+                                icon: "exclamationmark.triangle",
+                                isOn: draft.events.stalledOrRedAlert
+                            ) { next in
+                                updateConfig(
+                                    events: RemoteNotifyEvents(
+                                        approvalPending: draft.events.approvalPending,
+                                        stalledOrRedAlert: next,
+                                        longWaveSettled: draft.events.longWaveSettled
+                                    )
+                                )
+                            }
 
-            VigilSettingsDivider()
-
-            dingtalkStreamApprovalSection
-
-            VigilSettingsDivider()
-
-            if hasUnsavedChanges {
-                unsavedDraftReminderBanner()
-                VigilSettingsDivider()
-            }
-
-            VigilSettingsRow(
-                title: hasUnsavedChanges ? "保存配置并测试连通性" : "配置与连通性测试",
-                description: hasUnsavedChanges
-                    ? "有未保存修改，点击下方「保存配置」后生效；直接点击「发送测试通知」会先自动保存。"
-                    : "可随时发送一条测试通知验证各启用通道的可达性与延迟。"
-            ) {
-                HStack(spacing: 8) {
-                    VigilActionButton(
-                        title: store.notifyActionBusy ? "处理中…" : "发送测试通知",
-                        icon: "paperplane",
-                        tone: .neutral
-                    ) {
-                        triggerTestNotification(channelId: nil)
-                    }
-                    .disabled(store.notifyActionBusy)
-                    .opacity(store.notifyActionBusy ? 0.55 : 1.0)
-                    .help(hasUnsavedChanges ? "将先保存当前修改，再发送测试通知" : "发送测试通知验证各启用通道")
-
-                    VigilActionButton(
-                        title: store.notifyActionBusy ? "保存中…" : "保存配置",
-                        icon: "checkmark.circle",
-                        tone: hasUnsavedChanges ? .emerald : .accent
-                    ) {
-                        pendingTestAfterSave = nil
-                        store.saveRemoteNotifyConfig(draft)
-                    }
-                    .disabled(store.notifyActionBusy)
-                    .opacity(store.notifyActionBusy ? 0.55 : 1.0)
-                }
-            } footer: {
-                VStack(alignment: .leading, spacing: 6) {
-                    if let feedback = store.notifyFeedbackMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
-                       !feedback.isEmpty {
-                        HStack(alignment: .top, spacing: 6) {
-                            Image(systemName: store.notifyFeedbackIsError ? "exclamationmark.triangle" : "checkmark.circle")
-                                .font(VigilSettingsTypography.captionStrong)
-                                .padding(.top, 1)
-                            Text(feedback)
-                                .font(VigilSettingsTypography.captionMedium)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .foregroundStyle(store.notifyFeedbackIsError ? PulsePalette.coral : PulsePalette.emerald)
-                    }
-
-                    if !store.lastNotifyTestResults.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(Array(store.lastNotifyTestResults.enumerated()), id: \.offset) { _, result in
-                                HStack(spacing: 8) {
-                                    Image(systemName: result.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
-                                        .font(VigilSettingsTypography.captionStrong)
-                                        .foregroundStyle(result.ok ? PulsePalette.emerald : PulsePalette.coral)
-
-                                    Text(result.channelName.isEmpty ? result.channelId : result.channelName)
-                                        .font(VigilSettingsTypography.captionMedium)
-                                        .foregroundStyle(VigilSettingsTheme.rowTitle)
-                                        .lineLimit(1)
-
-                                    VigilSoftTag(title: Self.channelKindLabel(result.kind))
-
-                                    Spacer(minLength: 4)
-
-                                    if let statusCode = result.statusCode {
-                                        Text("HTTP \(statusCode)")
-                                            .font(VigilSettingsTypography.code)
-                                            .foregroundStyle(VigilSettingsTheme.metaText)
-                                    }
-
-                                    Text("\(result.latencyMs)ms")
-                                        .font(VigilSettingsTypography.code)
-                                        .monospacedDigit()
-                                        .foregroundStyle(VigilSettingsTheme.metaText)
-
-                                    if let err = result.error, !err.isEmpty {
-                                        Text(err)
-                                            .font(VigilSettingsTypography.caption)
-                                            .foregroundStyle(PulsePalette.coral)
-                                            .lineLimit(1)
-                                            .truncationMode(.tail)
-                                    }
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(
-                                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                                        .fill(VigilSettingsTheme.insetSurface)
+                            eventMatrixPill(
+                                title: "长任务结束或失败",
+                                icon: "flag.checkered",
+                                isOn: draft.events.longWaveSettled
+                            ) { next in
+                                updateConfig(
+                                    events: RemoteNotifyEvents(
+                                        approvalPending: draft.events.approvalPending,
+                                        stalledOrRedAlert: draft.events.stalledOrRedAlert,
+                                        longWaveSettled: next
+                                    )
                                 )
                             }
                         }
                     }
                 }
+
+                dingtalkStreamApprovalSection
             }
         }
         .onAppear {
             draft = store.remoteNotifyConfig
             let loadedStream = store.remoteNotifyConfig.resolvedDingtalkStream
             dingtalkTargetUserIdsText = loadedStream.targetUserIds.joined(separator: ", ")
-            if !hasToggledDingtalkDisclosure {
-                isDingtalkAdvancedExpanded = Self.shouldExpandDingtalkAdvanced(loadedStream)
-            }
             if store.isConnected {
                 store.refreshRemoteNotifyConfig()
             }
@@ -2397,9 +2432,6 @@ private struct RemoteNotifySettingsSection: View {
             let incomingIds = nextStream.targetUserIds
             if Self.parseCommaSeparatedIds(dingtalkTargetUserIdsText) != incomingIds {
                 dingtalkTargetUserIdsText = incomingIds.joined(separator: ", ")
-            }
-            if !hasToggledDingtalkDisclosure && Self.shouldExpandDingtalkAdvanced(nextStream) {
-                isDingtalkAdvancedExpanded = true
             }
         }
         .onChange(of: store.notifyActionBusy) { wasBusy, isBusy in
@@ -2434,10 +2466,6 @@ private struct RemoteNotifySettingsSection: View {
         .background(
             RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
                 .fill(PulsePalette.amber.opacity(0.10))
-                .overlay(
-                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                        .stroke(PulsePalette.amber.opacity(0.32), lineWidth: 1)
-                )
         )
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
@@ -2511,10 +2539,6 @@ private struct RemoteNotifySettingsSection: View {
         .background(
             RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
                 .fill(VigilSettingsTheme.insetSurface)
-                .overlay(
-                    RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
-                        .stroke(VigilSettingsTheme.rowDivider, lineWidth: 1)
-                )
         )
     }
 
@@ -2562,9 +2586,7 @@ private struct RemoteNotifySettingsSection: View {
                         .textFieldStyle(.plain)
                         .font(VigilSettingsTypography.body)
                         .foregroundStyle(VigilSettingsTheme.rowTitle)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(editorFieldBackground)
+                        .vigilInputSurface()
                 }
 
                 channelFieldRow(label: "Webhook URL") {
@@ -2572,9 +2594,7 @@ private struct RemoteNotifySettingsSection: View {
                         .textFieldStyle(.plain)
                         .font(VigilSettingsTypography.bodyCode)
                         .foregroundStyle(VigilSettingsTheme.rowTitle)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(editorFieldBackground)
+                        .vigilInputSurface()
                 }
 
                 if kindBinding.wrappedValue != "wecom" {
@@ -2590,35 +2610,28 @@ private struct RemoteNotifySettingsSection: View {
                             .textFieldStyle(.plain)
                             .font(VigilSettingsTypography.bodyCode)
                             .foregroundStyle(VigilSettingsTheme.rowTitle)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(editorFieldBackground)
+                            .vigilInputSurface()
 
                             secretRevealToggleButton
                         }
                     }
                 }
 
-                if kindBinding.wrappedValue == "feishu" {
-                    Text("飞书接入：群设置 → 群机器人 → 添加自定义机器人，复制 Webhook 地址。安全设置选「自定义关键词」请填 Vigil，选「签名校验」则填写上方加签密钥。")
-                        .font(VigilSettingsTypography.caption)
-                        .foregroundStyle(VigilSettingsTheme.metaText)
-                        .fixedSize(horizontal: false, vertical: true)
-                } else if kindBinding.wrappedValue == "wecom" {
-                    Text("企业微信接入：群右上角菜单 → 消息推送（原群机器人）→ 添加，复制完整 Webhook 地址（含 ?key=...）即可，无需加签密钥（单机器人上限 20 条/分钟）。")
-                        .font(VigilSettingsTypography.caption)
-                        .foregroundStyle(VigilSettingsTheme.metaText)
-                        .fixedSize(horizontal: false, vertical: true)
-                } else if kindBinding.wrappedValue == "dingtalk" {
-                    Text("钉钉接入：群设置 → 智能群助手 → 添加自定义机器人，复制 Webhook 地址（含 ?access_token=...）。安全设置选「加签」请填 SEC 开头密钥，选「自定义关键词」填 Vigil（上限 20 条/分钟，超限限流 10 分钟）。")
-                        .font(VigilSettingsTypography.caption)
-                        .foregroundStyle(VigilSettingsTheme.metaText)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                let channelSetupHint: String = {
+                    switch kindBinding.wrappedValue {
+                    case "wecom":
+                        return "企业微信：粘贴含 ?key=... 的群机器人 Webhook 地址，无需加签密钥。"
+                    case "dingtalk":
+                        return "钉钉：安全设置选「加签」填 SEC 开头密钥，或选「自定义关键词」填 Vigil。"
+                    default:
+                        return "飞书：安全设置选「自定义关键词」填 Vigil，或选「签名校验」填写密钥。"
+                    }
+                }()
 
-                Text("支持 ${ENV_VAR} 环境变量引用；已保存密钥由守护进程脱敏后下发，保存后生效。")
+                Text(channelSetupHint)
                     .font(VigilSettingsTypography.caption)
                     .foregroundStyle(VigilSettingsTheme.metaText)
+                    .lineSpacing(3)
                     .fixedSize(horizontal: false, vertical: true)
 
                 HStack(spacing: 8) {
@@ -2640,10 +2653,6 @@ private struct RemoteNotifySettingsSection: View {
             .background(
                 RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
                     .fill(VigilSettingsTheme.insetSurface)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
-                            .stroke(PulsePalette.sky.opacity(0.24), lineWidth: 1)
-                    )
             )
         }
     }
@@ -2655,21 +2664,12 @@ private struct RemoteNotifySettingsSection: View {
             Image(systemName: revealSecretInEditor ? "eye.slash" : "eye")
                 .font(VigilSettingsTypography.control)
                 .foregroundStyle(VigilSettingsTheme.rowDescription)
-                .frame(width: 28, height: 28)
-                .background(editorFieldBackground)
+                .frame(width: 14, height: 15)
+                .vigilInputSurface()
         }
         .buttonStyle(.plain)
         .focusable(false)
         .focusEffectDisabled()
-    }
-
-    private var editorFieldBackground: some View {
-        RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-            .fill(Color.black.opacity(0.26))
-            .overlay(
-                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                    .stroke(Color.white.opacity(0.10), lineWidth: 1)
-            )
     }
 
     private var resolvedDingtalkStream: DingtalkStreamConfig {
@@ -2710,26 +2710,33 @@ private struct RemoteNotifySettingsSection: View {
             }
         )
 
-        let disclosureExpandedBinding = Binding<Bool>(
-            get: { isDingtalkAdvancedExpanded },
-            set: { next in
-                hasToggledDingtalkDisclosure = true
-                isDingtalkAdvancedExpanded = next
+        let hasCredentialsConfigured = Self.hasDingtalkStreamCredentials(stream)
+        let streamSummary: String? = {
+            if !stream.targetUserIds.isEmpty {
+                return "已绑 \(stream.targetUserIds.count) 人"
             }
-        )
+            return nil
+        }()
+        let streamBadge: String? = stream.enabled ? "已启用" : (hasCredentialsConfigured ? "已填凭证" : nil)
+        let streamBadgeTint: Color = stream.enabled ? PulsePalette.emerald : PulsePalette.sky
 
-        let hasCredentialsConfigured = Self.shouldExpandDingtalkAdvanced(stream)
-
-        DisclosureGroup(isExpanded: disclosureExpandedBinding) {
+        VigilCollapsibleSection(
+            "高级：钉钉企业应用双向互动卡片",
+            summary: streamSummary,
+            badge: streamBadge,
+            badgeTint: streamBadgeTint,
+            topPadding: 10
+        ) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .center, spacing: 12) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("启用钉钉 Stream 长连接互动卡片")
                             .font(VigilSettingsTypography.rowTitle)
                             .foregroundStyle(VigilSettingsTheme.rowTitle)
-                        Text("零公网端口，支持在手机钉钉点击「允许本次 / 拒绝 / 紧急刹车」并实时刷新卡片；严禁触发始终允许。")
+                        Text("零公网端口，支持在手机钉钉执行单次「允许本次 / 拒绝 / 紧急刹车」。")
                             .font(VigilSettingsTypography.body)
                             .foregroundStyle(VigilSettingsTheme.rowDescription)
+                            .lineSpacing(3)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -2737,19 +2744,16 @@ private struct RemoteNotifySettingsSection: View {
                     HStack(spacing: 8) {
                         if !stream.targetUserIds.isEmpty {
                             VigilSoftTag(title: "已绑 \(stream.targetUserIds.count) 人", tint: PulsePalette.emerald)
+                                .monospacedDigit()
                         }
                         VigilAnimatedToggle(
                             isOn: stream.enabled,
                             accessibilityTitle: "启用钉钉 Stream 长连接互动卡片"
                         ) { next in
                             updateDingtalkStream { $0.enabled = next }
-                            if next {
-                                isDingtalkAdvancedExpanded = true
-                            }
                         }
                     }
                 }
-                .padding(.top, 8)
 
                 VStack(alignment: .leading, spacing: 10) {
                     channelFieldRow(label: "Client ID (AppKey)", labelWidth: 116) {
@@ -2757,9 +2761,7 @@ private struct RemoteNotifySettingsSection: View {
                             .textFieldStyle(.plain)
                             .font(VigilSettingsTypography.bodyCode)
                             .foregroundStyle(VigilSettingsTheme.rowTitle)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(editorFieldBackground)
+                            .vigilInputSurface()
                     }
 
                     channelFieldRow(label: "Client Secret", labelWidth: 116) {
@@ -2774,9 +2776,7 @@ private struct RemoteNotifySettingsSection: View {
                             .textFieldStyle(.plain)
                             .font(VigilSettingsTypography.bodyCode)
                             .foregroundStyle(VigilSettingsTheme.rowTitle)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(editorFieldBackground)
+                            .vigilInputSurface()
 
                             Button {
                                 revealDingtalkStreamSecret.toggle()
@@ -2784,8 +2784,8 @@ private struct RemoteNotifySettingsSection: View {
                                 Image(systemName: revealDingtalkStreamSecret ? "eye.slash" : "eye")
                                     .font(VigilSettingsTypography.control)
                                     .foregroundStyle(VigilSettingsTheme.rowDescription)
-                                    .frame(width: 28, height: 28)
-                                    .background(editorFieldBackground)
+                                    .frame(width: 14, height: 15)
+                                    .vigilInputSurface()
                             }
                             .buttonStyle(.plain)
                             .focusable(false)
@@ -2798,9 +2798,7 @@ private struct RemoteNotifySettingsSection: View {
                             .textFieldStyle(.plain)
                             .font(VigilSettingsTypography.bodyCode)
                             .foregroundStyle(VigilSettingsTheme.rowTitle)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(editorFieldBackground)
+                            .vigilInputSurface()
                     }
 
                     VStack(alignment: .leading, spacing: 4) {
@@ -2809,14 +2807,13 @@ private struct RemoteNotifySettingsSection: View {
                                 .textFieldStyle(.plain)
                                 .font(VigilSettingsTypography.bodyCode)
                                 .foregroundStyle(VigilSettingsTheme.rowTitle)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(editorFieldBackground)
+                                .vigilInputSurface()
                         }
 
                         Text("开启并保存后，直接在手机钉钉给 Vigil 机器人发一句「绑定」即可自动填入，无需手抄。")
                             .font(VigilSettingsTypography.caption)
                             .foregroundStyle(VigilSettingsTheme.metaText)
+                            .lineSpacing(3)
                             .fixedSize(horizontal: false, vertical: true)
                             .padding(.leading, 126)
                     }
@@ -2832,6 +2829,7 @@ private struct RemoteNotifySettingsSection: View {
                             Text("开启时，删除、强推等高危动作在手机钉钉仅显示「拒绝 / 紧急刹车」，禁止远程放行。")
                                 .font(VigilSettingsTypography.caption)
                                 .foregroundStyle(VigilSettingsTheme.metaText)
+                                .lineSpacing(3)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
 
@@ -2854,6 +2852,7 @@ private struct RemoteNotifySettingsSection: View {
                             Text("风控提示：当前已允许在手机钉钉远程放行高危不可逆操作（仍严禁触发「始终允许」）。请确认仅向受信任的 Staff ID 推送卡片。")
                                 .font(VigilSettingsTypography.caption)
                                 .foregroundStyle(PulsePalette.amber.opacity(0.95))
+                                .lineSpacing(3)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         .padding(.horizontal, 10)
@@ -2862,10 +2861,6 @@ private struct RemoteNotifySettingsSection: View {
                         .background(
                             RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
                                 .fill(PulsePalette.amber.opacity(0.10))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                                        .stroke(PulsePalette.amber.opacity(0.28), lineWidth: 1)
-                                )
                         )
                     }
 
@@ -2902,33 +2897,11 @@ private struct RemoteNotifySettingsSection: View {
                 .background(
                     RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
                         .fill(VigilSettingsTheme.insetSurface)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
-                                .stroke(VigilSettingsTheme.rowDivider, lineWidth: 1)
-                        )
                 )
             }
-        } label: {
-            HStack(spacing: 8) {
-                Text("高级：钉钉企业应用双向互动卡片")
-                    .font(VigilSettingsTypography.rowTitle)
-                    .foregroundStyle(VigilSettingsTheme.rowTitle)
-
-                if stream.enabled {
-                    VigilSoftTag(title: "已启用", tint: PulsePalette.emerald)
-                } else if hasCredentialsConfigured {
-                    VigilSoftTag(title: "已填凭证", tint: PulsePalette.sky)
-                }
-
-                Spacer(minLength: 0)
-            }
-            .contentShape(Rectangle())
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
         }
-        .tint(Color.white.opacity(0.68))
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .focusable(false)
-        .focusEffectDisabled()
     }
 
     private func channelFieldRow<Field: View>(
@@ -2962,9 +2935,7 @@ private struct RemoteNotifySettingsSection: View {
                     .font(VigilSettingsTypography.caption)
             }
             .foregroundStyle(VigilSettingsTheme.rowTitle)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(editorFieldBackground)
+            .vigilInputSurface()
         }
         .menuStyle(.borderlessButton)
         .fixedSize(horizontal: true, vertical: false)
@@ -3001,7 +2972,7 @@ private struct RemoteNotifySettingsSection: View {
                     .overlay(
                         RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
                             .stroke(
-                                isOn ? PulsePalette.emerald.opacity(0.30) : VigilSettingsTheme.rowDivider,
+                                isOn ? PulsePalette.emerald.opacity(0.28) : Color.clear,
                                 lineWidth: 1
                             )
                     )
@@ -3190,6 +3161,7 @@ private struct DataSourcesSettingsTab: View {
     let store: PulseStore
     let navigation: SettingsNavigationModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.vigilSettingsWindowVisible) private var settingsWindowVisible
 
     @AppStorage(VigilPreferenceKeys.claudeMascotVariant)
     private var claudeVariantRaw: String = ClaudeMascotVariant.auto.rawValue
@@ -3216,20 +3188,9 @@ private struct DataSourcesSettingsTab: View {
         CopilotMascotVariant(rawValue: copilotVariantRaw) ?? .auto
     }
 
-    private var pageSubtitle: String {
-        switch navigation.dataSourcesSubtab {
-        case .agents:
-            return "统一管理 \(orderedAgentSources.count) 类 AI 编程工具的实时会话监听、审批 Hook 与全局规范文件入口。"
-        case .models:
-            return "自动发现本机已登录模型渠道，为「AI 解读」与「经验复核」指定模型或接入外部 API，修改后实时热生效。"
-        }
-    }
-
     var body: some View {
-        SettingsPageHeader(
-            title: "AI 工具与模型",
-            subtitle: pageSubtitle
-        )
+        SettingsPageHeader(title: "AI 工具与模型")
+            .monospacedDigit()
 
         VigilSegmentedPicker(
             options: DataSourcesSubtab.allCases,
@@ -3239,7 +3200,7 @@ private struct DataSourcesSettingsTab: View {
         ) { subtab in
             navigation.selectDataSourcesSubtab(subtab)
         }
-        .padding(.top, 14)
+        .padding(.top, 10)
 
         switch navigation.dataSourcesSubtab {
         case .agents:
@@ -3252,23 +3213,23 @@ private struct DataSourcesSettingsTab: View {
             )
 
             let driftedSources = sources.filter { $0.hookDrifted && !$0.hookInstalled }
+            let installedOrFocused = sources.filter {
+                $0.detectedOnDisk || $0.activeSessionCount > 0 || navigation.focusedSourceId == $0.id
+            }
+            let undetected = sources.filter {
+                !$0.detectedOnDisk && $0.activeSessionCount == 0 && navigation.focusedSourceId != $0.id
+            }
+            let shouldSplitUndetected = !installedOrFocused.isEmpty && undetected.count >= 2
+            let visiblePrimarySources = shouldSplitUndetected ? installedOrFocused : sources
 
             fleetSummaryBar(sources: sources, usageBySourceId: resolvedUsageBySourceId)
                 .id("tour-agent-fleet")
-                .padding(.top, 18)
+                .padding(.top, 16)
 
             if !driftedSources.isEmpty {
                 agentHookDriftBanner(driftedSources)
                     .padding(.top, 12)
             }
-
-            Text("AI 工具接入与交互 Hook")
-                .font(VigilSettingsTypography.sectionTitle)
-                .tracking(0.2)
-                .foregroundStyle(VigilSettingsTheme.sectionTitle)
-                .padding(.top, driftedSources.isEmpty ? 18 : 14)
-                .padding(.bottom, 8)
-                .padding(.horizontal, 2)
 
             LazyVGrid(
                 columns: [
@@ -3278,7 +3239,7 @@ private struct DataSourcesSettingsTab: View {
                 alignment: .leading,
                 spacing: 12
             ) {
-                ForEach(Array(sources.enumerated()), id: \.element.id) { offset, source in
+                ForEach(Array(visiblePrimarySources.enumerated()), id: \.element.id) { offset, source in
                     let usage = resolvedUsageBySourceId[source.id]
                         ?? resolvedUsage(for: source, groupedUsageByBrand: groupedUsageByBrand)
                     let card = gridAgentSourceCard(source, usage: usage)
@@ -3290,13 +3251,39 @@ private struct DataSourcesSettingsTab: View {
                     }
                 }
             }
+            .padding(.top, 14)
             .task(id: navigation.focusedSourceNonce) {
                 let nonce = navigation.focusedSourceNonce
                 guard nonce > 0, navigation.focusedSourceId != nil else { return }
                 try? await Task.sleep(nanoseconds: 2_400_000_000)
                 guard !Task.isCancelled, navigation.focusedSourceNonce == nonce else { return }
-                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.25)) {
+                withAnimation(reduceMotion ? nil : VigilSettingsMotion.stateChange) {
                     navigation.focusedSourceId = nil
+                }
+            }
+
+            if shouldSplitUndetected {
+                VigilCollapsibleSection(
+                    "未在本机检测到的工具",
+                    summary: "\(undetected.count) 款未安装",
+                    topPadding: 14
+                ) {
+                    LazyVGrid(
+                        columns: [
+                            GridItem(.flexible(), spacing: 12),
+                            GridItem(.flexible(), spacing: 12),
+                        ],
+                        alignment: .leading,
+                        spacing: 12
+                    ) {
+                        ForEach(undetected, id: \.id) { source in
+                            let usage = resolvedUsageBySourceId[source.id]
+                                ?? resolvedUsage(for: source, groupedUsageByBrand: groupedUsageByBrand)
+                            gridAgentSourceCard(source, usage: usage)
+                                .id("agent-source-\(source.id)")
+                        }
+                    }
+                    .padding(12)
                 }
             }
 
@@ -3344,42 +3331,42 @@ private struct DataSourcesSettingsTab: View {
         case ManagedAgentSourceId.claudeCode.rawValue:
             return AgentSourceMetadata(
                 title: "Claude Code",
-                description: "~/.claude/projects 实时尾随；挂载 Hook 后可在灵动岛直接放行授权与回答 AskUserQuestion。"
+                description: "监听 ~/.claude/projects 会话日志；安装 Hook 后支持在灵动岛直接审批授权与回答问题。"
             )
         case ManagedAgentSourceId.codex.rawValue:
             return AgentSourceMetadata(
                 title: "OpenAI Codex",
-                description: "~/.codex/sessions CLI 与桌面端共享日志实时尾随；支持挂载 hooks.json 灵动岛确认。"
+                description: "监听 ~/.codex/sessions 命令行与桌面端日志；安装 hooks.json 后支持在灵动岛确认授权。"
             )
         case ManagedAgentSourceId.workbuddy.rawValue:
             return AgentSourceMetadata(
                 title: "WorkBuddy",
-                description: "~/.workbuddy/projects 与任务库实时尾随；支持挂载 settings.json 灵动岛确认与问答 Hook。"
+                description: "监听 ~/.workbuddy/projects 会话与任务日志；安装 settings.json Hook 后支持在灵动岛审批与问答。"
             )
         case ManagedAgentSourceId.antigravity.rawValue:
             return AgentSourceMetadata(
                 title: "Antigravity",
-                description: "transcript.jsonl 与后台面板无感放行；支持挂载 PreToolUse 问答与高危拦截 Hook。"
+                description: "监听会话日志与后台任务；安装 PreToolUse Hook 后支持在灵动岛问答与拦截高危命令。"
             )
         case ManagedAgentSourceId.pi.rawValue:
             return AgentSourceMetadata(
                 title: "Pi Coding Agent",
-                description: "~/.pi/agent/sessions 树形会话尾随；支持安装 Vigil 心跳与高危拦截扩展。"
+                description: "监听 ~/.pi/agent/sessions 会话日志；支持安装 Vigil 心跳与高危命令拦截扩展。"
             )
         case ManagedAgentSourceId.dsh.rawValue:
             return AgentSourceMetadata(
                 title: "DeepSeek Harness",
-                description: "~/.dsh/sessions 事件日志实时尾随；支持挂载 Claude 兼容 Hook 审批与双皮肤切换。"
+                description: "监听 ~/.dsh/sessions 会话日志；支持安装兼容 Hook 进行灵动岛审批与外观切换。"
             )
         case ManagedAgentSourceId.copilot.rawValue:
             return AgentSourceMetadata(
                 title: "GitHub Copilot",
-                description: "~/.copilot/session-state 会话日志实时尾随；支持挂载 hooks/vigil.json 红线硬拦截与遥测。"
+                description: "监听 ~/.copilot/session-state 会话日志；安装 hooks/vigil.json 后支持规则拦截与状态同步。"
             )
         default:
             return AgentSourceMetadata(
                 title: AgentBrand.displayName(for: source.id),
-                description: source.hookConfigPath ?? "实时监听该数据源的本地会话日志。"
+                description: source.hookConfigPath ?? "只读监听该工具的本地会话日志。"
             )
         }
     }
@@ -3391,7 +3378,7 @@ private struct DataSourcesSettingsTab: View {
         if source.detectedOnDisk {
             return ("已就绪", Color.white.opacity(0.68))
         }
-        return ("未安装", Color.white.opacity(0.42))
+        return ("未安装", VigilSettingsTheme.metaText)
     }
 
     private func variantTitle(for brand: AgentBrand) -> String? {
@@ -3436,14 +3423,14 @@ private struct DataSourcesSettingsTab: View {
                 title: title,
                 tooltip: tooltip,
                 onToggle: {
-                    withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                    withAnimation(reduceMotion ? nil : VigilSettingsMotion.stateChange) {
                         cycleMascotVariant(for: brand)
                     }
                 }
             )
             .contextMenu {
                 if brand == .claude {
-                    Button(claudeVariant == .auto ? "✓ 运行时自动亮灯" : "运行时自动亮灯（空闲呆萌 / 运行台灯）") {
+                    Button(claudeVariant == .auto ? "✓ 运行时自动亮灯" : "运行时自动亮灯（空闲灵动 / 运行台灯）") {
                         claudeVariantRaw = ClaudeMascotVariant.auto.rawValue
                     }
                 } else if brand == .copilot {
@@ -3635,7 +3622,7 @@ private struct DataSourcesSettingsTab: View {
                     if source.hookSupported {
                         compactHookChip(for: source, isInFlight: isHookInFlight)
                     } else {
-                        Text("无侵入日志监听")
+                        Text("只读监听会话日志")
                             .font(VigilSettingsTypography.captionMedium)
                             .foregroundStyle(VigilSettingsTheme.metaText)
                     }
@@ -3653,23 +3640,6 @@ private struct DataSourcesSettingsTab: View {
                     }
                 }
                 .frame(height: 22, alignment: .leading)
-
-                let shortPath = compactConfigPath(source.hookConfigPath)
-                let pathText = source.hookSupported
-                    ? (shortPath.map { "写入 \($0)，可随时卸载" } ?? "写入本机 Hook 配置，可随时卸载")
-                    : (shortPath.map { "只读监听 \($0)，不改写配置" } ?? "只读监听本地日志，不改写配置")
-                let pathTooltip = source.hookSupported
-                    ? "仅向 \(shortPath ?? "本机配置文件") 增量写入 Vigil Hook 配置，不影响你原有的设置与其他插件，可随时卸载。"
-                    : "仅只读监听 \(shortPath ?? "本地日志目录")，不会修改你原有的配置文件。"
-
-                Text(pathText)
-                    .font(VigilSettingsTypography.code)
-                    .foregroundStyle(VigilSettingsTheme.metaText)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .frame(height: 14, alignment: .leading)
-                    .help(pathTooltip)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
@@ -3686,11 +3656,11 @@ private struct DataSourcesSettingsTab: View {
         .clipShape(cardShape)
         .overlay(
             cardShape.stroke(
-                isFocused ? PulsePalette.sky.opacity(0.72) : VigilSettingsTheme.groupBorder,
-                lineWidth: isFocused ? 1.5 : 1
+                isFocused ? PulsePalette.sky.opacity(0.32) : VigilSettingsTheme.groupBorder,
+                lineWidth: 1
             )
         )
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: isFocused)
+        .animation(reduceMotion ? nil : VigilSettingsMotion.stateChange, value: isFocused)
     }
 
     @ViewBuilder
@@ -3754,7 +3724,7 @@ private struct DataSourcesSettingsTab: View {
     private var compactDotSeparator: some View {
         Text("·")
             .font(VigilSettingsTypography.captionStrong)
-            .foregroundStyle(Color.white.opacity(0.28))
+            .foregroundStyle(VigilSettingsTheme.regexText)
     }
 
     private func compactConfigPath(_ raw: String?) -> String? {
@@ -3790,9 +3760,10 @@ private struct DataSourcesSettingsTab: View {
                 .font(VigilSettingsTypography.controlStrong)
                 .foregroundStyle(PulsePalette.amber)
 
-            Text("\(names) 的 Vigil Hook 似乎被外部配置变更移除（如 CC Switch 切源），可一键恢复且保留原 Provider 配置。")
+            Text("\(names) 的 Vigil Hook 被外部配置变更移除，可无损恢复。")
                 .font(VigilSettingsTypography.body)
                 .foregroundStyle(VigilSettingsTheme.rowTitle)
+                .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -3800,7 +3771,7 @@ private struct DataSourcesSettingsTab: View {
                 VigilActionButton(
                     title: isRestoring
                         ? "恢复中…"
-                        : (sources.count == 1 ? "一键恢复" : "全部恢复（\(sources.count)）"),
+                        : (sources.count == 1 ? "恢复 Hook" : "全部恢复（\(sources.count)）"),
                     icon: "arrow.counterclockwise",
                     tone: .accent,
                     compact: true
@@ -3809,6 +3780,7 @@ private struct DataSourcesSettingsTab: View {
                         store.toggleAgentSourceHook(sourceId: source.id, install: true)
                     }
                 }
+                .monospacedDigit()
                 .disabled(isRestoring)
                 .opacity(isRestoring ? 0.6 : 1.0)
 
@@ -3862,7 +3834,7 @@ private struct DataSourcesSettingsTab: View {
         return HStack(alignment: .center, spacing: 16) {
             // 左区：标题 + 大号等宽总 Token + 5pt 品牌占比分布条
             VStack(alignment: .leading, spacing: 5) {
-                Text("全员近期用量")
+                Text("各工具近期用量")
                     .font(VigilSettingsTypography.captionStrong)
                     .foregroundStyle(Color.white.opacity(0.56))
                     .lineLimit(1)
@@ -3948,7 +3920,7 @@ private struct DataSourcesSettingsTab: View {
                             HStack(alignment: .center, spacing: 4) {
                                 Image(systemName: store.isBatchHookInstallInFlight ? "arrow.triangle.2.circlepath" : "link.badge.plus")
                                     .font(VigilSettingsTypography.captionStrong)
-                                Text(store.isBatchHookInstallInFlight ? "安装中…" : "一键补齐 Hook（\(missingHooks.count)）")
+                                Text(store.isBatchHookInstallInFlight ? "安装中…" : "一键安装 Hook（\(missingHooks.count)）")
                                     .font(VigilSettingsTypography.captionStrong)
                                     .monospacedDigit()
                                     .lineLimit(1)
@@ -3971,7 +3943,7 @@ private struct DataSourcesSettingsTab: View {
                         .focusEffectDisabled()
                         .disabled(store.isBatchHookInstallInFlight)
                     } else if supportedHooks > 0 && installedHooks == supportedHooks {
-                        Text("Hook 全部就绪")
+                        Text("Hook 已全部安装")
                             .font(VigilSettingsTypography.captionMedium)
                             .foregroundStyle(PulsePalette.emerald.opacity(0.84))
                             .lineLimit(1)
@@ -4113,14 +4085,15 @@ private struct DataSourcesSettingsTab: View {
                         ? "在灵动岛上点击 AI 图标触发 AI 解读；在此处点击可切换造型（右键可设自动态），当前为 \(currentVariantTitle)"
                         : "在灵动岛上点击 AI 图标触发 AI 解读；在此处点击可切换造型，当前为 \(currentVariantTitle)"
                     Button {
-                        withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                        withAnimation(reduceMotion ? nil : VigilSettingsMotion.stateChange) {
                             cycleMascotVariant(for: brand)
                         }
                     } label: {
                         AgentLogoView(
                             agentType: source.id,
                             isProcessing: isProcessing,
-                            size: 90
+                            size: 90,
+                            isVisible: settingsWindowVisible && navigation.selectedTab == .dataSources
                         )
                         .contentShape(Rectangle())
                     }
@@ -4129,7 +4102,7 @@ private struct DataSourcesSettingsTab: View {
                     .focusEffectDisabled()
                     .contextMenu {
                         if brand == .claude {
-                            Button(claudeVariant == .auto ? "✓ 运行时自动亮灯" : "运行时自动亮灯（空闲呆萌 / 运行台灯）") {
+                            Button(claudeVariant == .auto ? "✓ 运行时自动亮灯" : "运行时自动亮灯（空闲灵动 / 运行台灯）") {
                                 claudeVariantRaw = ClaudeMascotVariant.auto.rawValue
                             }
                         } else if brand == .copilot {
@@ -4143,7 +4116,8 @@ private struct DataSourcesSettingsTab: View {
                     AgentLogoView(
                         agentType: source.id,
                         isProcessing: isProcessing,
-                        size: 90
+                        size: 90,
+                        isVisible: settingsWindowVisible && navigation.selectedTab == .dataSources
                     )
                     .help("在灵动岛上点击 AI 图标触发 AI 解读")
                 }
@@ -4189,7 +4163,7 @@ private struct DataSourcesSettingsTab: View {
 
     private func hookActionButton(for source: AgentSourceStatus, isInFlight: Bool) -> some View {
         VigilActionButton(
-            title: isInFlight ? "处理中" : (source.hookInstalled ? "卸载审批 Hook" : "挂载审批 Hook"),
+            title: isInFlight ? "处理中" : (source.hookInstalled ? "移除 Hook" : "安装 Hook"),
             icon: isInFlight ? "arrow.triangle.2.circlepath" : (source.hookInstalled ? "checkmark.circle.fill" : "link"),
             tone: source.hookInstalled ? .emerald : .accent
         ) {
@@ -4231,7 +4205,6 @@ private struct AboutSettingsTab: View {
     @State private var isRefreshedState = false
     @State private var refreshRotationDegrees: Double = 0
     @State private var refreshResetTask: Task<Void, Never>?
-    @State private var showManagedArtifacts = false
     @State private var diagnosticPreview: DiagnosticBundlePreview?
     @State private var isBuildingDiagnosticPreview = false
 
@@ -4240,45 +4213,56 @@ private struct AboutSettingsTab: View {
             versionText: formattedBundleVersion
         )
 
-        VigilSettingsSection("已装文件与一键卸载", isFirst: true) {
-            VigilSettingsRow(
-                title: "查看已写入本机的全部文件与一键卸载",
-                description: "实时盘点本机已写入的 Hook、后台服务、规范手册与拦截规则，支持单条撤回或一键无痕卸载。"
-            ) {
+        if !store.isConnected {
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(VigilSettingsTypography.controlStrong)
+                    .foregroundStyle(PulsePalette.amber)
+
+                Text("后台服务未连接 · 正在自动重连")
+                    .font(VigilSettingsTypography.body)
+                    .foregroundStyle(VigilSettingsTheme.rowTitle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
                 VigilActionButton(
-                    title: showManagedArtifacts ? "收起清单" : "查看与卸载",
-                    icon: showManagedArtifacts ? "chevron.up" : "tray.full",
-                    tone: showManagedArtifacts ? .neutral : .accent
+                    title: isRefreshedState ? "已刷新" : "立即重连",
+                    icon: isRefreshedState ? "checkmark" : "arrow.clockwise",
+                    tone: isRefreshedState ? .emerald : .accent,
+                    compact: true,
+                    iconRotationDegrees: refreshRotationDegrees
                 ) {
-                    withAnimation(
-                        reduceMotion
-                            ? .easeOut(duration: 0.14)
-                            : .spring(response: 0.26, dampingFraction: 0.86)
-                    ) {
-                        showManagedArtifacts.toggle()
-                    }
+                    triggerReconnectAndRefresh()
                 }
             }
-        }
-
-        if showManagedArtifacts {
-            ManagedArtifactsView(
-                store: store,
-                showPageHeader: false,
-                onUpgradeToL3: { draft in
-                    navigation.openPolicyRuleDraft(draft)
-                },
-                onNarrowPolicyGuard: { item in
-                    navigation.inspectPolicyGuardArtifact(item)
-                }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.card, style: .continuous)
+                    .fill(PulsePalette.amber.opacity(0.08))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.card, style: .continuous)
+                            .stroke(PulsePalette.amber.opacity(0.26), lineWidth: 1)
+                    )
             )
             .padding(.top, 14)
         }
 
-        VigilSettingsSection("系统权限体检", isFirst: false) {
+        ManagedArtifactsView(
+            store: store,
+            showPageHeader: false,
+            onUpgradeToL3: { draft in
+                navigation.openPolicyRuleDraft(draft)
+            },
+            onNarrowPolicyGuard: { item in
+                navigation.inspectPolicyGuardArtifact(item)
+            }
+        )
+        .padding(.top, 4)
+
+        VigilSettingsSection("系统权限", isFirst: false) {
             VigilSettingsRow(
                 title: "macOS 辅助功能（Accessibility）",
-                description: "用于感知宿主前台窗口状态、检测待确认提醒，以及一键精准跳转回对应终端 Tab / IDE 会话窗口。"
+                description: "用于检测前台状态与一键跳回对应终端 / IDE 窗口"
             ) {
                 HStack(spacing: 10) {
                     VigilStatusBadge(
@@ -4306,55 +4290,26 @@ private struct AboutSettingsTab: View {
             refreshResetTask = nil
         }
 
-        VigilSettingsSection("交互引导教程") {
-            onboardingTutorialRow(
-                icon: "sparkles",
-                tint: PulsePalette.sky,
-                title: "在灵动岛上点击 AI 图标触发 AI 解读",
-                description: "在灵动岛上点击 AI 图标即可按需解读当前态势与风险（不点不花钱）；在「AI 工具接入」页点击手办可切换造型（右键可设自动态）。"
-            )
-
-            VigilSettingsDivider()
-
-            onboardingTutorialRow(
-                icon: "arrow.up.right",
-                tint: PulsePalette.emerald,
-                title: "点击状态行 ↗ 回到原窗口",
-                description: "状态耗时右侧轻点 ↗，精准切回对应的终端 Tab 或 IDE 会话窗口。"
-            )
-
-            VigilSettingsDivider()
-
-            onboardingTutorialRow(
-                icon: "bell.badge",
-                tint: PulsePalette.violet,
-                title: "灵动岛直批与跨应用提醒",
-                description: "悬停或点击灵动岛展开控制台；待确认审批或异常卡住时自动弹出提醒，支持直接在灵动岛审批或一键跳回原窗口处理。"
-            )
-
-            VigilSettingsDivider()
-
-            VigilSettingsRow(
-                title: "设置面板功能导览（10 步）",
-                description: "带聚光灯高亮逐页讲解 AI 工具接入、外部模型、安全拦截、省时防浪费及系统权限。"
-            ) {
+        VigilCollapsibleSection(
+            "使用引导",
+            summary: "功能导览 · 灵动岛操作演示"
+        ) {
+            VigilSettingsRow(title: "设置功能导览（10 步）") {
                 VigilActionButton(
-                    title: "开始聚光灯导览",
+                    title: "开始导览",
                     icon: "map",
                     tone: .accent
                 ) {
                     onStartTour()
                 }
             }
+            .monospacedDigit()
 
             VigilSettingsDivider()
 
-            VigilSettingsRow(
-                title: "灵动岛原地气泡演示",
-                description: "立即展开灵动岛并重置引导进度，从第 1 步开始现场演示。"
-            ) {
+            VigilSettingsRow(title: "灵动岛操作演示") {
                 VigilActionButton(
-                    title: "在灵动岛重新演示气泡引导",
+                    title: "开始演示",
                     icon: "play.circle.fill",
                     tone: .neutral
                 ) {
@@ -4363,27 +4318,39 @@ private struct AboutSettingsTab: View {
             }
         }
 
-        TelemetryTopologySchematicBanner(
-            isConnected: store.isConnected,
-            isAccessibilityTrusted: accessibilityMonitor.isTrusted,
-            activeSessionCount: store.activeSessionCount
-        )
-        .padding(.top, 20)
+        VigilCollapsibleSection(
+            "诊断日志、连接排障与重置",
+            summary: "日志目录 · 脱敏诊断包 · 恢复默认"
+        ) {
+            TelemetryTopologySchematicBanner(
+                isConnected: store.isConnected,
+                isAccessibilityTrusted: accessibilityMonitor.isTrusted,
+                activeSessionCount: store.activeSessionCount
+            )
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
 
-        VigilSettingsSection("守护进程实时连接", isFirst: false) {
+            VigilSettingsDivider()
+
             VigilSettingsRow(
-                title: "Vigil Daemon 通信链路",
+                title: "Vigil 后台服务连接",
                 description: store.isConnected
-                    ? "已连接 · \(store.activeSessionCount) 个活跃会话正在实时同步。"
-                    : "未连接 · 客户端正在自动重试接入守护进程。"
+                    ? "已连接 · \(store.activeSessionCount) 个活跃会话实时同步"
+                    : "未连接 · 客户端正在自动重试"
             ) {
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    VigilGhostLinkButton(title: "复制 Socket 路径", icon: "doc.on.doc") {
+                        store.copyToClipboard(store.socketPath, toast: "Socket 路径已复制")
+                    }
+                    .help(store.socketPath)
+
                     VigilStatusBadge(
                         title: store.isConnected ? "已连接" : "重连中",
                         tint: store.isConnected ? PulsePalette.emerald : PulsePalette.amber
                     )
+
                     VigilActionButton(
-                        title: isRefreshedState ? "已刷新" : "立即重连并刷新",
+                        title: isRefreshedState ? "已刷新" : "立即重连",
                         icon: isRefreshedState ? "checkmark" : "arrow.clockwise",
                         tone: isRefreshedState ? .emerald : .neutral,
                         iconRotationDegrees: refreshRotationDegrees
@@ -4391,26 +4358,14 @@ private struct AboutSettingsTab: View {
                         triggerReconnectAndRefresh()
                     }
                 }
-            } footer: {
-                HStack(spacing: 6) {
-                    Text("Socket 路径")
-                        .font(VigilSettingsTypography.captionMedium)
-                        .foregroundStyle(VigilSettingsTheme.metaText)
-                    Text(store.socketPath)
-                        .font(VigilSettingsTypography.code)
-                        .foregroundStyle(Color.white.opacity(0.74))
-                        .textSelection(.enabled)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                .padding(.top, 2)
             }
-        }
+            .monospacedDigit()
 
-        VigilSettingsSection("诊断日志与重置") {
+            VigilSettingsDivider()
+
             VigilSettingsRow(
                 title: "运行追踪日志",
-                description: "在 Finder 中打开本地诊断日志目录（~/Library/Logs/Vigil），便于排查会话解析或连接异常。"
+                tooltip: "本地日志目录：~/Library/Logs/Vigil"
             ) {
                 VigilActionButton(
                     title: "打开日志目录",
@@ -4425,7 +4380,7 @@ private struct AboutSettingsTab: View {
 
             VigilSettingsRow(
                 title: "导出脱敏诊断包",
-                description: "汇总最近 20 分钟运行追踪并自动脱敏路径、密钥与对话正文；先本地预览确认，再决定是否附到 GitHub Issue。"
+                description: "汇总最近 20 分钟脱敏运行追踪（先本地预览再导出）"
             ) {
                 VigilActionButton(
                     title: isBuildingDiagnosticPreview ? "正在生成…" : "预览并导出",
@@ -4440,7 +4395,7 @@ private struct AboutSettingsTab: View {
 
             VigilSettingsRow(
                 title: "恢复默认配置",
-                description: "将灵动岛停靠、微展时长与自动重试等偏好全部还原为出厂推荐值。"
+                tooltip: "将灵动岛停靠、完成提示时长与自动重试等偏好全部还原为默认推荐值。"
             ) {
                 VigilTwoStepResetControl {
                     store.resetPreferencesToDefaults()
@@ -4460,38 +4415,6 @@ private struct AboutSettingsTab: View {
         return "v0.1.0"
     }
 
-    private func onboardingTutorialRow(
-        icon: String,
-        tint: Color,
-        title: String,
-        description: String
-    ) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: icon)
-                .font(VigilSettingsTypography.controlStrong)
-                .foregroundStyle(tint)
-                .frame(width: 26, height: 26)
-                .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(tint.opacity(0.14))
-                )
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title)
-                    .font(VigilSettingsTypography.rowTitleStrong)
-                    .foregroundStyle(VigilSettingsTheme.rowTitle)
-                Text(description)
-                    .font(VigilSettingsTypography.body)
-                    .foregroundStyle(VigilSettingsTheme.rowDescription)
-                    .lineSpacing(2.5)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 13)
-    }
-
     private func triggerReconnectAndRefresh() {
         store.handleSystemWake()
         store.refreshSnapshot()
@@ -4502,18 +4425,14 @@ private struct AboutSettingsTab: View {
                 refreshRotationDegrees += 360
             }
         }
-        withAnimation(
-            reduceMotion
-                ? .easeOut(duration: 0.14)
-                : .spring(response: 0.25, dampingFraction: 0.82)
-        ) {
+        withAnimation(reduceMotion ? nil : VigilSettingsMotion.stateChange) {
             isRefreshedState = true
         }
 
         refreshResetTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_400_000_000)
             guard !Task.isCancelled else { return }
-            withAnimation(reduceMotion ? .easeOut(duration: 0.14) : .easeOut(duration: 0.2)) {
+            withAnimation(reduceMotion ? nil : VigilSettingsMotion.stateChange) {
                 isRefreshedState = false
             }
         }
@@ -4562,6 +4481,7 @@ private struct DiagnosticBundlePreviewSheet: View {
                     "最近 \(preview.windowMinutes) 分钟 · \(preview.entryCount) 条追踪事件 · 已脱敏 \(preview.redactedFieldCount) 处敏感信息"
                 )
                 .font(VigilSettingsTypography.body)
+                .monospacedDigit()
                 .foregroundStyle(VigilSettingsTheme.pageSubtitle)
             }
 
@@ -4572,6 +4492,7 @@ private struct DiagnosticBundlePreviewSheet: View {
                 Text("仅保存在本机，不会自动上传；路径用户名、密钥 Token 与命令/对话正文均已脱敏。")
                     .font(VigilSettingsTypography.captionMedium)
                     .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
+                    .lineSpacing(3)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.horizontal, 12)
@@ -4683,6 +4604,7 @@ private struct MascotVariantSwitchButton: View {
     let tooltip: String
     let onToggle: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
 
     var body: some View {
@@ -4710,7 +4632,7 @@ private struct MascotVariantSwitchButton: View {
         .focusable(false)
         .focusEffectDisabled()
         .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.14)) {
+            withAnimation(reduceMotion ? nil : VigilSettingsMotion.hover) {
                 isHovered = hovering
             }
             if hovering {
@@ -4729,10 +4651,11 @@ private struct MascotVariantSwitchButton: View {
     }
 }
 
-/// 手办展示台右下角固定入口：一键打开对应 Agent 的全局 AGENTS.md / CLAUDE.md / copilot-instructions.md。
+/// 手办展示台右下角固定入口：打开对应 Agent 的全局 AGENTS.md / CLAUDE.md / copilot-instructions.md。
 private struct MascotInstructionFileButton: View {
     let spec: AgentInstructionFileSpec
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
     @State private var existsOnDisk: Bool
 
@@ -4743,7 +4666,7 @@ private struct MascotInstructionFileButton: View {
 
     private var tooltipText: String {
         if existsOnDisk {
-            return "一键打开 \(spec.displayPath)（右键可在 Finder 显示）"
+            return "打开 \(spec.displayPath)（右键可在 Finder 显示）"
         }
         return "尚未创建 \(spec.displayPath)，点击新建并打开"
     }
@@ -4762,7 +4685,7 @@ private struct MascotInstructionFileButton: View {
             }
             .foregroundStyle(
                 Color.white.opacity(
-                    isHovered ? 0.94 : (existsOnDisk ? 0.62 : 0.42)
+                    isHovered ? 0.94 : (existsOnDisk ? 0.62 : 0.48)
                 )
             )
             .padding(.horizontal, 7)
@@ -4793,7 +4716,7 @@ private struct MascotInstructionFileButton: View {
             existsOnDisk = newValue
         }
         .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.14)) {
+            withAnimation(reduceMotion ? nil : VigilSettingsMotion.hover) {
                 isHovered = hovering
             }
             if hovering {
@@ -4836,9 +4759,11 @@ private struct CompactSourceSwitch: View {
     let accessibilityTitle: String
     let onToggle: (Bool) -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
         Button {
-            withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+            withAnimation(reduceMotion ? nil : VigilSettingsMotion.toggle) {
                 onToggle(!isOn)
             }
         } label: {
@@ -4878,6 +4803,7 @@ private struct CompactHookActionChip: View {
     var configPath: String? = nil
     let action: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
 
     private var chipFillColor: Color {
@@ -4914,7 +4840,7 @@ private struct CompactHookActionChip: View {
                     Circle()
                         .fill(isHovered ? PulsePalette.coral.opacity(0.88) : PulsePalette.emerald.opacity(0.85))
                         .frame(width: 5, height: 5)
-                    Text(isHovered ? "卸载 Hook" : "Hook 已挂载")
+                    Text(isHovered ? "移除 Hook" : "已安装 Hook")
                         .font(VigilSettingsTypography.captionMedium)
                         .foregroundStyle(isHovered ? PulsePalette.coral.opacity(0.92) : Color.white.opacity(0.72))
                 } else if isDrifted {
@@ -4928,7 +4854,7 @@ private struct CompactHookActionChip: View {
                     Image(systemName: "link")
                         .font(VigilSettingsTypography.captionStrong)
                         .foregroundStyle(PulsePalette.sky.opacity(0.88))
-                    Text("挂载 Hook")
+                    Text("安装 Hook")
                         .font(VigilSettingsTypography.captionMedium)
                         .foregroundStyle(PulsePalette.sky.opacity(0.92))
                 }
@@ -4951,7 +4877,7 @@ private struct CompactHookActionChip: View {
         .disabled(isInFlight)
         .opacity(isInFlight ? 0.55 : 1.0)
         .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.14)) {
+            withAnimation(reduceMotion ? nil : VigilSettingsMotion.hover) {
                 isHovered = hovering
             }
             if hovering {
@@ -4972,11 +4898,11 @@ private struct CompactHookActionChip: View {
     private var hookHelpText: String {
         let target = configPath ?? "本机 Hook 配置文件"
         if isInstalled {
-            return "点击从 \(target) 卸载 Vigil Hook，不影响你原有的配置。"
+            return "点击从 \(target) 移除 Vigil Hook，不影响你原有的配置。"
         }
         if isDrifted {
-            return "原已开启的 Hook 似乎被外部配置移除，点击一键恢复到 \(target)（不影响原有配置）。"
+            return "原已开启的 Hook 似乎被外部配置移除，点击恢复到 \(target)（不影响原有配置）。"
         }
-        return "点击将 Vigil Hook 写入 \(target)，不影响你原有的设置与插件，可随时卸载。"
+        return "点击将 Vigil Hook 安装到 \(target)，不影响你原有的设置与插件，可随时移除。"
     }
 }

@@ -1,4 +1,5 @@
 import type {
+  AgentTopologyTree,
   DeliveryReceipt,
   DeliveryVerdict,
   EpisodePhase,
@@ -79,6 +80,15 @@ import {
 import { buildWaveLiveTelemetry } from './wave-telemetry.js';
 import { evaluateSessionHygiene } from './session-hygiene.js';
 import { reconcileWaveWithSilentRisk } from './silent-risk-scanner.js';
+import {
+  buildAgentTopologyTree,
+  refreshTopologyFileConflicts,
+  type TopologyWorkerInput,
+} from './agent-topology.js';
+import {
+  buildTargetedRemediationPrompt,
+  reconcileSubagentNode,
+} from './subagent-reconciler.js';
 
 /**
  * 抽象任务波次（WorkWave）+ 项目工作区聚合（纯领域，零 I/O）。
@@ -1010,9 +1020,11 @@ function buildWorker(
         });
 
   const sourcePath = validSourcePath(session.sourcePath);
+  const parentSessionId = nonEmpty(session.parentSessionId);
 
   const baseWorker: WaveWorkerSummary = {
     sessionId: session.sessionId,
+    ...(parentSessionId === undefined ? {} : { parentSessionId }),
     agentType: session.agentType,
     ...(sourcePath === undefined ? {} : { sourcePath }),
     roleTitle,
@@ -1058,6 +1070,105 @@ interface WorkerEntry {
 
 function isEntrySessionActive(entry: WorkerEntry): boolean {
   return entry.session.isActive !== false;
+}
+
+interface BuildWaveTopologyInput {
+  readonly waveId: string;
+  readonly entries: readonly WorkerEntry[];
+  readonly orchestratorSessionId?: string;
+  readonly orchestratorDeliveryReceipt?: DeliveryReceipt;
+  readonly inSessionSubagents?: readonly SubagentActivity[];
+  readonly waveTitle?: string;
+  readonly nowMs?: number;
+}
+
+function deriveEntryPhase(entry: WorkerEntry): EpisodePhase {
+  if (entry.turn !== undefined) {
+    return entry.turn.dominantPhase;
+  }
+  const episodes = entry.session.projection.episodes;
+  const lastEpisode = episodes[episodes.length - 1];
+  return lastEpisode?.phase ?? 'exploring';
+}
+
+function countEntryErrors(entry: WorkerEntry): number {
+  const failedTimelineSteps =
+    entry.turn?.timeline?.filter((step) => step.status === 'fail').length ?? 0;
+  const activeAlerts =
+    entry.turn !== undefined
+      ? entry.turn.activeAlertCount
+      : entry.session.projection.alerts.filter((alert) => alert.resolved !== true).length;
+  const sessionErrors =
+    entry.turn === undefined ? entry.session.projection.summary.errorCount : 0;
+  return entry.worker.verifyFailCount + failedTimelineSteps + activeAlerts + sessionErrors;
+}
+
+function resolveTopologyNowMs(entries: readonly WorkerEntry[], nowMs?: number): number {
+  if (nowMs !== undefined && Number.isFinite(nowMs)) {
+    return nowMs;
+  }
+  let latest = 0;
+  for (const entry of entries) {
+    latest = Math.max(
+      latest,
+      entry.worker.startedAt,
+      entry.worker.endedAt ?? 0,
+      entry.session.lastActivityAt,
+    );
+  }
+  return latest;
+}
+
+function buildWaveTopology(input: BuildWaveTopologyInput): AgentTopologyTree | undefined {
+  const workers: TopologyWorkerInput[] = input.entries.map((entry) => {
+    const parentSessionId =
+      entry.worker.parentSessionId ?? nonEmpty(entry.session.parentSessionId);
+    const taskSnippet = nonEmpty(entry.worker.promptSnippet);
+    return {
+      sessionId: entry.worker.sessionId,
+      ...(parentSessionId === undefined ? {} : { parentSessionId }),
+      ...(entry.worker.role === undefined ? {} : { role: entry.worker.role }),
+      agentType: entry.worker.agentType,
+      label: entry.worker.roleTitle,
+      ...(taskSnippet === undefined ? {} : { taskSnippet }),
+      liveState: entry.worker.liveState,
+      isRunning: entry.worker.isRunning,
+      health: entry.worker.health,
+      phase: deriveEntryPhase(entry),
+      startedAt: entry.worker.startedAt,
+      ...(entry.worker.endedAt === undefined ? {} : { endedAt: entry.worker.endedAt }),
+      errorCount: countEntryErrors(entry),
+      verifyPassCount: entry.worker.verifyPassCount,
+      verifyFailCount: entry.worker.verifyFailCount,
+      touchedFiles: entry.worker.touchedFiles,
+      ...(entry.worker.stalledDetail === undefined
+        ? {}
+        : { stalledDetail: entry.worker.stalledDetail }),
+      ...(entry.worker.stalledActionability === undefined
+        ? {}
+        : { stalledActionability: entry.worker.stalledActionability }),
+      ...(entry.turn === undefined ? {} : { turn: entry.turn }),
+    };
+  });
+
+  const cleanWaveTitle = nonEmpty(input.waveTitle);
+  return buildAgentTopologyTree({
+    waveId: input.waveId,
+    nowMs: resolveTopologyNowMs(input.entries, input.nowMs),
+    ...(cleanWaveTitle === undefined ? {} : { waveTitle: cleanWaveTitle }),
+    ...(input.orchestratorSessionId === undefined
+      ? {}
+      : { orchestratorSessionId: input.orchestratorSessionId }),
+    ...(input.orchestratorDeliveryReceipt === undefined
+      ? {}
+      : { orchestratorDeliveryReceipt: input.orchestratorDeliveryReceipt }),
+    workers,
+    ...(input.inSessionSubagents !== undefined && input.inSessionSubagents.length > 0
+      ? { inSessionSubagents: input.inSessionSubagents }
+      : {}),
+    reconcileNode: reconcileSubagentNode,
+    buildRemediationPrompt: buildTargetedRemediationPrompt,
+  });
 }
 
 function workerIsRunning(entry: WorkerEntry): boolean {
@@ -2814,11 +2925,20 @@ function buildParallelWave(
     stopAttribution,
   );
 
+  const waveId = `wave:parallel:${entries
+    .map((entry) => entry.worker.sessionId)
+    .sort()
+    .join('+')}`;
+  const topology = buildWaveTopology({
+    waveId,
+    entries,
+    inSessionSubagents: subagents,
+    waveTitle: title,
+    nowMs,
+  });
+
   return {
-    id: `wave:parallel:${entries
-      .map((entry) => entry.worker.sessionId)
-      .sort()
-      .join('+')}`,
+    id: waveId,
     mode: 'parallel_wave',
     title,
     summary,
@@ -2860,6 +2980,7 @@ function buildParallelWave(
     ...(stopAttribution === undefined ? {} : { stopAttribution }),
     ...(liveTelemetry === undefined ? {} : { liveTelemetry }),
     ...(waveMultica === undefined ? {} : { multicaIssue: waveMultica }),
+    ...(topology === undefined ? {} : { topology }),
   };
 }
 
@@ -2927,9 +3048,24 @@ function buildSingleTurnWave(
     ]) ?? '未命名任务';
 
   const primarySourcePath = validSourcePath(session.sourcePath);
+  const waveId = `wave:single:${session.sessionId}:${turn?.id ?? 'latest'}`;
+  const topology =
+    subagents.length > 0
+      ? buildWaveTopology({
+          waveId,
+          entries: [entry],
+          orchestratorSessionId: isOrchestratorAgent(session.agentType)
+            ? session.sessionId
+            : undefined,
+          orchestratorDeliveryReceipt: turn?.deliveryReceipt,
+          inSessionSubagents: subagents,
+          waveTitle: title,
+          nowMs,
+        })
+      : undefined;
 
   return {
-    id: `wave:single:${session.sessionId}:${turn?.id ?? 'latest'}`,
+    id: waveId,
     mode: 'single_turn',
     title,
     summary,
@@ -2973,6 +3109,7 @@ function buildSingleTurnWave(
     ...(stopAttribution === undefined ? {} : { stopAttribution }),
     ...(liveTelemetry === undefined ? {} : { liveTelemetry }),
     ...(waveMultica === undefined ? {} : { multicaIssue: waveMultica }),
+    ...(topology === undefined ? {} : { topology }),
   };
 }
 
@@ -3535,15 +3672,19 @@ function buildOrchestratedWave(
 
   if (rawChildren.length === 0) {
     const base = buildSingleTurnWave(orchestrator, effectiveTurn, nowMs);
+    const orchestratedId = `wave:orchestrated:${orchestrator.sessionId}:${turn.id}`;
     const master = base.workers[0];
     const workers: readonly WaveWorkerSummary[] =
       master === undefined ? base.workers : [{ ...master, role: 'orchestrator' }];
     return {
       ...base,
-      id: `wave:orchestrated:${orchestrator.sessionId}:${turn.id}`,
+      id: orchestratedId,
       orchestratorAgentType: orchestrator.agentType,
       agentTypes: [orchestrator.agentType],
       workers,
+      ...(base.topology === undefined
+        ? {}
+        : { topology: { ...base.topology, waveId: orchestratedId } }),
     };
   }
 
@@ -3672,9 +3813,19 @@ function buildOrchestratedWave(
     ]) ?? '协作推进任务';
 
   const primarySourcePath = validSourcePath(orchestrator.sourcePath);
+  const waveId = `wave:orchestrated:${orchestrator.sessionId}:${turn.id}`;
+  const topology = buildWaveTopology({
+    waveId,
+    entries,
+    orchestratorSessionId: orchestrator.sessionId,
+    orchestratorDeliveryReceipt: master.turn?.deliveryReceipt,
+    inSessionSubagents: subagents,
+    waveTitle: title,
+    nowMs,
+  });
 
   return {
-    id: `wave:orchestrated:${orchestrator.sessionId}:${turn.id}`,
+    id: waveId,
     mode: 'parallel_wave',
     title,
     summary,
@@ -3721,6 +3872,7 @@ function buildOrchestratedWave(
     ...(stopAttribution === undefined ? {} : { stopAttribution }),
     ...(liveTelemetry === undefined ? {} : { liveTelemetry }),
     ...(waveMultica === undefined ? {} : { multicaIssue: waveMultica }),
+    ...(topology === undefined ? {} : { topology }),
   };
 }
 
@@ -4527,10 +4679,20 @@ function buildWorkspaceSummary(
     const activeAlertBanner = hasStalledWorker
       ? wave.activeAlertBanner
       : waveConflictGuardrail.reason;
+    const nextTopology =
+      wave.topology !== undefined && waveConflicts.length > 0
+        ? refreshTopologyFileConflicts(
+            wave.topology,
+            waveConflicts,
+            buildTargetedRemediationPrompt,
+            wave.title,
+          )
+        : wave.topology;
     return {
       ...wave,
       health: 'alert',
       fileConflicts: waveConflicts,
+      ...(nextTopology === undefined ? {} : { topology: nextTopology }),
       ...(activeGuardrail === undefined ? {} : { activeGuardrail }),
       ...(activeAlertBanner === undefined ? {} : { activeAlertBanner }),
     };

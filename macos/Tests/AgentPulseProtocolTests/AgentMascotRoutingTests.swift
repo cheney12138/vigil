@@ -413,17 +413,17 @@ final class AgentMascotRoutingTests: XCTestCase {
         XCTAssertTrue(hasLogoRep, "copilot_logo.png 应为 128×128 级别高清图像")
     }
 
-    // MARK: - 3D 刚体微悬浮 vs 2D Q 弹双轨动效
+    // MARK: - 3D 手办与 2D 小标丝滑刚体微悬浮动效
 
     func testMascotPoseRemainsRigidWithEnergyPulseWhileSmallVectorKeepsBounce() {
         let brands: [(AgentBrand, Double)] = [
-            (.gemini, 5.5),
-            (.codex, 12.0),
-            (.claude, 7.5),
-            (.pi, 7.5),
-            (.workbuddy, 7.5),
-            (.dsh, 6.5),
-            (.copilot, 6.0),
+            (.gemini, 4.5),
+            (.codex, 6.5),
+            (.claude, 5.2),
+            (.pi, 5.2),
+            (.workbuddy, 5.2),
+            (.dsh, 5.0),
+            (.copilot, 4.8),
         ]
         for size in [CGFloat(28), CGFloat(64)] {
             for (brand, maxRot) in brands {
@@ -434,13 +434,13 @@ final class AgentMascotRoutingTests: XCTestCase {
                     XCTAssertEqual(pose.scaleX, 1.0, accuracy: 0.0001, "3D 手办不得出现横向形变")
                     XCTAssertEqual(pose.scaleY, 1.0, accuracy: 0.0001, "3D 手办不得出现纵向压扁/拉伸")
                     XCTAssertGreaterThanOrEqual(pose.lift, -0.0001)
-                    XCTAssertLessThanOrEqual(pose.lift, 10.1)
+                    XCTAssertLessThanOrEqual(pose.lift, 8.1)
                     XCTAssertLessThanOrEqual(abs(pose.rotation), maxRot + 0.0001)
                     XCTAssertGreaterThanOrEqual(pose.energyPulse, 0.45 - 0.0001)
                     XCTAssertLessThanOrEqual(pose.energyPulse, 1.0 + 0.0001)
                     peakLift = max(peakLift, pose.lift)
                 }
-                // 确保行程足够充足（>= 3.5pt），杜绝 28pt 小尺寸下因仅 1–2px 位移导致的步进卡顿感
+                // 保持充足行程（>= 3.5pt），杜绝 28pt 小尺寸下因 1–2px 位移导致的步进卡顿感
                 XCTAssertGreaterThanOrEqual(peakLift, 3.5)
             }
 
@@ -448,10 +448,17 @@ final class AgentMascotRoutingTests: XCTestCase {
             XCTAssertEqual(idlePose, LogoPose())
         }
 
-        // size < 20 的 2D 矢量标继续保留蓄力压扁与起跳拉伸
-        let squatPose = AgentLogoView.pose(forPhase: 0.13, brand: .pi, size: 15)
-        XCTAssertGreaterThan(squatPose.scaleX, 1.05)
-        XCTAssertLessThan(squatPose.scaleY, 0.95)
-        XCTAssertEqual(squatPose.energyPulse, 0)
+        // size < 20 的 2D 矢量标同样保持刚体丝滑微浮（>= 3.0pt 行程，零卡通挤压拉伸）
+        var smallPeakLift: CGFloat = 0
+        for step in 0..<24 {
+            let phase = CGFloat(step) / 24.0
+            let smallPose = AgentLogoView.pose(forPhase: phase, brand: .pi, size: 15)
+            XCTAssertEqual(smallPose.scaleX, 1.0, accuracy: 0.0001)
+            XCTAssertEqual(smallPose.scaleY, 1.0, accuracy: 0.0001)
+            XCTAssertEqual(smallPose.rotation, 0, accuracy: 0.0001)
+            XCTAssertEqual(smallPose.energyPulse, 0)
+            smallPeakLift = max(smallPeakLift, smallPose.lift)
+        }
+        XCTAssertGreaterThanOrEqual(smallPeakLift, 3.0)
     }
 }

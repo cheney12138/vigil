@@ -520,7 +520,7 @@ final class ProjectRetrospectiveProtocolTests: XCTestCase {
         XCTAssertTrue(md.contains("协议字段缺失同步校验"))
         XCTAssertTrue(md.contains("## 沉淀产出建议（共 2 项）"))
         XCTAssertTrue(md.contains("[可执行技能] 协议变更联调自检"))
-        XCTAssertTrue(md.contains("[硬门禁] 阻断强制推送主分支"))
+        XCTAssertTrue(md.contains("[拦截规则] 阻断强制推送主分支"))
         XCTAssertTrue(md.contains("~/.vigil/skills/protocol-check.md"))
         XCTAssertTrue(md.contains("ep-101"))
         XCTAssertTrue(md.contains("## 已有规则违背提醒"))

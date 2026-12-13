@@ -3270,7 +3270,7 @@ final class ProtocolDecodingTests: XCTestCase {
         """.trimmingCharacters(in: .whitespacesAndNewlines)
         let protectLines = AssetCandidate.formatL3HookPreviewLines(previewDiff: "", draftContent: protectPathDraft)
         XCTAssertEqual(protectLines, [
-            "生效方式：修改受保护路径时自动物理拦截（红灯阻断）",
+            "生效方式：修改受保护路径时自动拦截（高危阻断）",
             "作用范围：src/domain/**",
             "拦截规则：领域内核禁止非授权直接修改",
         ])

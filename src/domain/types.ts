@@ -200,6 +200,8 @@ export interface RuleAlert {
   readonly threshold: number;
   readonly detectedAt: number;
   readonly resolved?: boolean;
+  /** Optional traceable decision ledger ID linked to `immune_traces`. */
+  readonly traceId?: string;
 }
 
 export interface Episode {
@@ -452,6 +454,7 @@ export type SessionHygieneReasonCode =
   | 'disk_footprint_bloat'
   | 'latency_degraded'
   | 'memory_drift_compounded'
+  | 'multi_watch_compounded'
   | 'idle_cache_cold';
 
 export interface SessionHygieneReason {
@@ -534,6 +537,8 @@ export interface SessionHygieneReport {
   readonly inspectPath?: string;
   readonly trashablePaths?: readonly string[];
   readonly idleMinutes?: number;
+  /** Optional traceable decision ledger ID linked to `immune_traces`. */
+  readonly traceId?: string;
 }
 
 export type SilentRiskCode =
@@ -598,6 +603,9 @@ export interface WaveCheckpointInfo {
   readonly baselineQuality?: WaveCheckpointBaselineQuality;
   readonly lastActionAt?: number;
   readonly lastActionSummary?: string;
+  readonly anchorCount?: number;
+  readonly latestAnchorKind?: FlightAnchorKind;
+  readonly latestAnchorLabel?: string;
 }
 
 export interface WorkspaceCheckpointInput {
@@ -823,6 +831,8 @@ export type WorkWaveMode = 'single_turn' | 'parallel_wave';
 
 export interface WaveWorkerSummary {
   readonly sessionId: string;
+  /** Parent session ID when this worker was spawned by an orchestrator or nested subagent. */
+  readonly parentSessionId?: string;
   readonly agentType: string;
   /** Session log/transcript absolute path when known (omitted when absent or `<memory>`). */
   readonly sourcePath?: string;
@@ -942,6 +952,8 @@ export interface WorkWave {
   readonly steeringCapabilities?: WaveSteeringCapabilities;
   readonly worktreeMeta?: WorktreeMeta;
   readonly siblingWorktreeOverlaps?: readonly SiblingWorktreeOverlap[];
+  /** Multi-agent causal execution tree, critical-path attribution & cross-agent verification (M6, 0-Token). */
+  readonly topology?: AgentTopologyTree;
 }
 
 export type MulticaTriggerKind = 'ownership' | 'comment' | 'wakeup' | 'run';
@@ -1345,7 +1357,469 @@ export type {
   ApprovalFileConflictHint,
   ApprovalReversibility,
   ApprovalRiskLevel,
+  PersistedCodeRuleSummary,
   PersistedCommandGuardSummary,
+  PersistedDeliveryContractSummary,
   PolicyRuleScope,
   SessionAlwaysAllowRuleSummary,
 } from './approval-brief.js';
+
+// ============================================================================
+// Milestone 5 (Phase A): Trace-First Immune Ledger & Shadow Mode Contracts
+// ============================================================================
+
+export type ImmuneTraceCategory =
+  | 'hygiene'
+  | 'anomaly'
+  | 'immune_shadow'
+  | 'immune_active';
+
+export type ImmuneTraceMode = 'alert' | 'shadow' | 'soft_block';
+
+export type ImmuneRuleId =
+  | 'shadow_loop_breaker'
+  | 'shadow_unverified_stop'
+  | 'shadow_evidence_tamper'
+  | 'shadow_subagent_unverified_claim'
+  | 'shadow_subagent_silent_stall'
+  | (string & {});
+
+export type ImmuneCounterfactualStatus =
+  | 'pending'
+  | 'confirmed_waste'
+  | 'self_recovered'
+  | 'inconclusive';
+
+export type ImmuneUserFeedback =
+  | 'none'
+  | 'helpful'
+  | 'false_positive'
+  | 'snoozed';
+
+export type ImmuneMetricScalar = number | string | boolean;
+
+export interface ImmuneTraceEvidence {
+  readonly citedFactIds: readonly string[];
+  readonly summary: string;
+  readonly metrics?: Readonly<Record<string, ImmuneMetricScalar>>;
+  readonly thresholds?: Readonly<Record<string, ImmuneMetricScalar>>;
+  readonly errorFingerprint?: string;
+  readonly commandNormalized?: string;
+  readonly affectedFiles?: readonly string[];
+}
+
+export interface ImmuneCounterfactualResult {
+  readonly status: ImmuneCounterfactualStatus;
+  readonly evaluatedAt?: number;
+  readonly extraFailureSteps?: number;
+  readonly extraWastedMs?: number;
+  readonly note?: string;
+}
+
+export interface ImmuneTraceRecord {
+  readonly traceId: string;
+  readonly timestamp: number;
+  readonly sessionId: string;
+  readonly waveId?: string;
+  readonly agent: string;
+  readonly projectKey?: string;
+  readonly ruleId: ImmuneRuleId;
+  readonly category: ImmuneTraceCategory;
+  readonly mode: ImmuneTraceMode;
+  readonly evidence: ImmuneTraceEvidence;
+  readonly counterfactual: ImmuneCounterfactualResult;
+  readonly userFeedback: ImmuneUserFeedback;
+  readonly feedbackNote?: string;
+  readonly feedbackAt?: number;
+}
+
+export interface ImmuneTraceQueryOptions {
+  readonly ruleId?: string;
+  readonly sessionId?: string;
+  readonly category?: ImmuneTraceCategory;
+  readonly status?: ImmuneCounterfactualStatus;
+  readonly sinceMs?: number;
+  readonly limit?: number;
+}
+
+export interface ImmuneRuleAuditStats {
+  readonly ruleId: string;
+  readonly category: ImmuneTraceCategory;
+  readonly totalHits: number;
+  readonly confirmedWaste: number;
+  readonly selfRecovered: number;
+  readonly inconclusive: number;
+  readonly pending: number;
+  readonly helpfulFeedback: number;
+  readonly falsePositiveFeedback: number;
+  readonly precisionRate: number | null;
+  readonly falsePositiveRate: number | null;
+  readonly readyForGraduation: boolean;
+  readonly totalEstimatedSavedMs: number;
+  readonly executionMode?: ImmuneRuleExecutionMode;
+  readonly graduationGapReason?: string;
+}
+
+export interface ImmuneAuditSummarySnapshot {
+  readonly generatedAt: number;
+  readonly sinceMs?: number;
+  readonly totalTraces: number;
+  readonly rules: readonly ImmuneRuleAuditStats[];
+  readonly activeModes?: ImmuneRuleModeMap;
+}
+
+// ============================================================================
+// Multi-Agent Causal Topology & Cross-Agent Reconciliation (Milestone 6)
+// ============================================================================
+
+export type AgentTopologyNodeKind = 'orchestrator' | 'worker' | 'in_session_subagent';
+
+export type AgentTopologyNodeStatus =
+  | 'running'
+  | 'stalled'
+  | 'slow'
+  | 'waiting_user'
+  | 'done'
+  | 'failed'
+  | 'aborted';
+
+export type SubagentReconciliationVerdict =
+  | 'verified_pass'
+  | 'unverified_claim'
+  | 'failing_claim'
+  | 'read_only'
+  | 'in_progress'
+  | 'unknown';
+
+export interface SubagentReconciliationReport {
+  readonly verdict: SubagentReconciliationVerdict;
+  /** 1-line human Chinese reconciliation verdict. */
+  readonly summary: string;
+  readonly claimedCompleted: boolean;
+  readonly mutatedSourceFiles: number;
+  readonly uncoveredStacks?: readonly TechStack[];
+  readonly verifyPassCount: number;
+  readonly verifyFailCount: number;
+  /** True when the orchestrator ran a matching passing verify after this child finished. */
+  readonly verifiedByOrchestrator?: boolean;
+  readonly citedFactIds?: readonly string[];
+  /** Linked M5 Runtime Trace Ledger ID (populated by Daemon when shadow trace is recorded). */
+  readonly traceId?: string;
+}
+
+export interface AgentTopologyNodeAttribution {
+  readonly elapsedMs: number;
+  readonly activeMs: number;
+  readonly blockedMs: number;
+  /** Share of wave total/critical duration in [0, 1]. */
+  readonly durationShare: number;
+  readonly totalTokens?: number;
+  /** Share of wave total tokens in [0, 1]. */
+  readonly tokenShare?: number;
+  readonly estimatedCostUsd?: number;
+  /** Share of wave estimated cost in [0, 1]. */
+  readonly costShare?: number;
+  /** Context window fill ratio in [0, 1]. */
+  readonly contextFillRatio?: number;
+  readonly isCriticalPath: boolean;
+  readonly isBottleneck: boolean;
+  readonly bottleneckReason?: string;
+}
+
+export interface AgentTopologyNode {
+  /** Session ID for real child sessions, or `subagent:<id>` for in-session subagents. */
+  readonly id: string;
+  readonly parentId?: string;
+  /** Tree depth: 0 for root, 1 for direct children, 2+ for nested subagents. */
+  readonly depth: number;
+  readonly kind: AgentTopologyNodeKind;
+  readonly sessionId?: string;
+  readonly agentType: string;
+  readonly label: string;
+  readonly taskSnippet?: string;
+  readonly status: AgentTopologyNodeStatus;
+  readonly phase: EpisodePhase;
+  readonly health: HealthLevel;
+  readonly startedAt: number;
+  readonly endedAt?: number;
+  readonly errorCount: number;
+  readonly touchedFiles: readonly string[];
+  readonly conflictingFiles?: readonly string[];
+  readonly stalledDetail?: string;
+  readonly attribution: AgentTopologyNodeAttribution;
+  readonly reconciliation: SubagentReconciliationReport;
+  /** Deterministic 0-token safe remediation prompt for problematic nodes (Decision 1A). */
+  readonly remediationPrompt?: string;
+}
+
+export interface AgentTopologySummary {
+  readonly totalNodes: number;
+  readonly maxDepth: number;
+  readonly runningNodes: number;
+  readonly stalledNodes: number;
+  /** Count of nodes with `unverified_claim` or `failing_claim`. */
+  readonly discrepancyNodes: number;
+  readonly criticalPathNodeIds: readonly string[];
+  readonly criticalPathMs: number;
+  readonly bottleneckNodeId?: string;
+  readonly bottleneckSummary?: string;
+}
+
+export interface AgentTopologyTree {
+  readonly waveId: string;
+  readonly rootNodeId: string;
+  /** Pre-order traversal (parent immediately precedes its subtree). */
+  readonly nodes: readonly AgentTopologyNode[];
+  readonly summary: AgentTopologySummary;
+}
+
+// ============================================================================
+// Context & Skill Ablation Audit (Milestone 6.5)
+// ============================================================================
+
+export type ContextAssetKind = 'skill' | 'instruction_doc' | 'rule_file';
+
+export type ContextAssetScope = 'global' | 'project';
+
+export type ContextAblationVerdict =
+  | 'active'
+  | 'zombie_unused'
+  | 'mechanical_candidate'
+  | 'low_usage'
+  | 'archived';
+
+export type MechanicalGuardSuggestionKind =
+  | 'command_guard'
+  | 'code_rule'
+  | 'delivery_contract';
+
+export interface MechanicalRuleCandidate {
+  readonly lineExcerpt: string;
+  readonly suggestedGuardKind: MechanicalGuardSuggestionKind;
+  readonly reason: string;
+}
+
+export interface ContextAssetAuditItem {
+  readonly id: string;
+  readonly name: string;
+  readonly path: string;
+  readonly kind: ContextAssetKind;
+  readonly scope: ContextAssetScope;
+  readonly hostSource: string;
+  readonly byteSize: number;
+  readonly estimatedTokens: number;
+  readonly alwaysInPrompt: boolean;
+  readonly indexEstimatedTokens: number;
+  readonly openCount30d: number;
+  readonly lastOpenedAt?: number;
+  readonly verdict: ContextAblationVerdict;
+  readonly canArchive: boolean;
+  readonly archivedAt?: number;
+  readonly originalPath?: string;
+  /** True when at least one host mount is a symlink (e.g. CC Switch `~/.cc-switch/skills/*`). */
+  readonly isSymlink?: boolean;
+  /** Total host mount points merged into this single canonical source (>= 1). */
+  readonly mountCount?: number;
+  /** All host mount paths merged into this canonical source (for display & audit). */
+  readonly mountedPaths?: readonly string[];
+  /** Underlying real source path when mounted via symlinks. */
+  readonly canonicalSourcePath?: string;
+  readonly mechanicalCandidates: readonly MechanicalRuleCandidate[];
+  readonly recommendation: string;
+}
+
+export interface ContextAblationSnapshot {
+  readonly scannedAt: number;
+  readonly windowDays: number;
+  readonly scannedSessionsCount: number;
+  readonly totalAssets: number;
+  readonly totalAlwaysInPromptTokens: number;
+  readonly zombieCount: number;
+  readonly zombieEstimatedTokens: number;
+  readonly mechanicalCandidateCount: number;
+  readonly archivedCount: number;
+  readonly items: readonly ContextAssetAuditItem[];
+  readonly ablationPrompt: string;
+}
+
+export interface ContextAblationActionResult {
+  readonly ok: boolean;
+  readonly action: 'archive' | 'restore';
+  readonly assetId: string;
+  readonly archivePath?: string;
+  readonly restoredPath?: string;
+  readonly error?: string;
+  readonly snapshot?: ContextAblationSnapshot;
+}
+
+// ============================================================================
+// Session-Level Hygiene Watermark & Rollover Audit (Milestone 6.5)
+// ============================================================================
+
+export type HygieneGuidanceTier =
+  | 'compact_recoverable'
+  | 'rollover_recommended'
+  | 'urgent_rollover';
+
+export type HygieneSessionOutcome =
+  | 'adopted_compacted'
+  | 'adopted_rolled_over'
+  | 'ignored_degraded'
+  | 'ignored_recovered'
+  | 'false_positive'
+  | 'pending';
+
+export interface SessionHygieneAuditEvent {
+  readonly traceId: string;
+  readonly timestamp: number;
+  readonly tier: HygieneGuidanceTier;
+  readonly primaryReason: string;
+  readonly summary: string;
+  readonly contextFillRatio?: number;
+  readonly compactionCount?: number;
+  readonly recentMedianLatencyMs?: number;
+  readonly activeWindowImageCount?: number;
+  readonly userFeedback: ImmuneUserFeedback;
+  readonly counterfactualStatus: ImmuneCounterfactualStatus;
+  readonly extraWastedMs?: number;
+  readonly note?: string;
+}
+
+export interface SessionHygieneAuditRow {
+  readonly sessionId: string;
+  readonly projectKey: string;
+  readonly agent: string;
+  readonly firstAlertAt: number;
+  readonly lastAlertAt: number;
+  readonly totalAlerts: number;
+  readonly compactSuggestedCount: number;
+  readonly rolloverSuggestedCount: number;
+  readonly urgentRolloverCount: number;
+  readonly latestTier: HygieneGuidanceTier;
+  readonly outcome: HygieneSessionOutcome;
+  readonly outcomeSummary: string;
+  readonly peakContextFillRatio?: number;
+  readonly peakLatencyMs?: number;
+  readonly falsePositiveCount: number;
+  readonly events: readonly SessionHygieneAuditEvent[];
+}
+
+export interface SessionHygieneAuditSnapshot {
+  readonly generatedAt: number;
+  readonly sinceDays: number;
+  readonly totalSessions: number;
+  readonly totalAlerts: number;
+  readonly adoptedCount: number;
+  readonly ignoredDegradedCount: number;
+  readonly ignoredRecoveredCount: number;
+  readonly falsePositiveCount: number;
+  readonly adoptionRate: number | null;
+  readonly falsePositiveRate: number | null;
+  readonly sessions: readonly SessionHygieneAuditRow[];
+}
+
+// ============================================================================
+// Multi-Anchor Flight Recorder & Immune Graduation (Milestone 7)
+// ============================================================================
+
+export type FlightAnchorKind =
+  | 'wave_start'
+  | 'pre_compact'
+  | 'pre_subagent_merge'
+  | 'pre_immune_action';
+
+export interface FlightAnchorFactRange {
+  readonly fromFactId?: string;
+  readonly toFactId?: string;
+  readonly factCount: number;
+  readonly firstTimestamp?: number;
+  readonly lastTimestamp?: number;
+}
+
+export interface FlightAnchorDiffSummary {
+  readonly changedFileCount: number;
+  readonly addedCount: number;
+  readonly modifiedCount: number;
+  readonly deletedCount: number;
+  readonly sampleFiles: readonly string[];
+}
+
+export interface FlightAnchorTopologySummary {
+  readonly totalNodes: number;
+  readonly runningNodes: number;
+  readonly blockedNodes: number;
+  readonly activeNodeLabels: readonly string[];
+}
+
+export interface FlightAnchorEntry {
+  readonly checkpointId: string;
+  readonly waveId: string;
+  readonly sessionId?: string;
+  readonly anchorKind: FlightAnchorKind;
+  readonly label: string;
+  readonly capturedAt: number;
+  readonly treeSha: string;
+  readonly status: WaveCheckpointStatus;
+  readonly noCodeDiff?: boolean;
+  readonly canUndoRollback: boolean;
+  readonly safetyCheckpointId?: string;
+  readonly factRange?: FlightAnchorFactRange;
+  readonly topologySummary?: FlightAnchorTopologySummary;
+  readonly diffFromPrev?: FlightAnchorDiffSummary;
+  readonly diffVsCurrent?: FlightAnchorDiffSummary;
+}
+
+export interface FlightTimelineSnapshot {
+  readonly cwd: string;
+  readonly repoRoot?: string;
+  readonly waveId?: string;
+  readonly sessionId?: string;
+  readonly generatedAt: number;
+  readonly totalAnchors: number;
+  readonly anchors: readonly FlightAnchorEntry[];
+  readonly latestRollbackAnchorId?: string;
+}
+
+export interface FlightAnchorDiffFile {
+  readonly path: string;
+  readonly changeKind: 'added' | 'modified' | 'deleted';
+  readonly additions: number;
+  readonly deletions: number;
+  readonly patchPreview?: string;
+}
+
+export interface FlightAnchorDiffResult {
+  readonly ok: boolean;
+  readonly checkpointId: string;
+  readonly compareTarget: 'working_tree' | 'previous_anchor';
+  readonly totalChangedFiles: number;
+  readonly files: readonly FlightAnchorDiffFile[];
+  readonly truncated: boolean;
+  readonly summary: string;
+  readonly error?: string;
+}
+
+export type ImmuneRuleExecutionMode = 'shadow' | 'soft_block';
+
+export type GraduatableImmuneRuleId =
+  | 'shadow_loop_breaker'
+  | 'shadow_unverified_stop'
+  | 'shadow_evidence_tamper';
+
+export interface ImmuneRuleModeMap {
+  readonly shadow_loop_breaker: ImmuneRuleExecutionMode;
+  readonly shadow_unverified_stop: ImmuneRuleExecutionMode;
+  readonly shadow_evidence_tamper: ImmuneRuleExecutionMode;
+}
+
+export type ImmuneSoftBlockAction = 'deny' | 'confirm' | 'stop_block';
+
+export interface ImmuneSoftBlockDecision {
+  readonly ruleId: GraduatableImmuneRuleId;
+  readonly action: ImmuneSoftBlockAction;
+  readonly reason: string;
+  readonly feedbackPrompt: string;
+  readonly traceId: string;
+  readonly requiresSafetyCheckpoint: boolean;
+  readonly safetyCheckpointId?: string;
+}

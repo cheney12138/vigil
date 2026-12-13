@@ -65,7 +65,7 @@ public enum VigilSoundEvent: String, CaseIterable, Identifiable, Codable, Sendab
         switch self {
         case .approval: return "待审批 / 待回答"
         case .completion: return "任务完成"
-        case .alert: return "红线 / 停滞 / 报错"
+        case .alert: return "规则拦截 / 卡住 / 报错"
         }
     }
 

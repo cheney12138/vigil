@@ -74,10 +74,14 @@ public enum NotchGeometry {
 
     /// 完成微展底栏高度（承载 32pt 3D 手办 + 双行摘要的报喜台）。
     public static let completionPeekShelfHeight: CGFloat = 48
+    /// 换窗水位强提示微展底栏高度（承载 32pt 3D 手办 + 右侧对话气泡强提示卡 + 实心开新窗按钮）。
+    public static let rolloverPeekShelfHeight: CGFloat = 62
     /// 完成微展在折叠刘海两侧额外舒展的宽度。
     public static let completionPeekEarBoost: CGFloat = 56
     /// 完成微展最小宽度（保证展示 3D 手办、项目名、简短结论与语义胶囊）。
     public static let completionPeekMinWidth: CGFloat = 388
+    /// 换窗水位强提示微展最小宽度（给手办右侧项目名、原因卡片与「复制摘要·开新窗」按钮留足呼吸空间）。
+    public static let rolloverPeekMinWidth: CGFloat = 512
 
     // MARK: Screen selection
 
@@ -243,19 +247,22 @@ public enum NotchGeometry {
         )
     }
 
-    /// 完成微展态可见岛体尺寸：宽度在折叠态基础上对称舒展，高度向下多展开 `completionPeekShelfHeight`。
-    public static func peekSize(for metrics: NotchMetrics) -> CGSize {
-        let width = max(metrics.collapsedSize.width + completionPeekEarBoost, completionPeekMinWidth)
-        let height = metrics.collapsedSize.height + completionPeekShelfHeight
+    /// 完成微展态可见岛体尺寸：宽度在折叠态基础上对称舒展，高度向下多展开 `completionPeekShelfHeight`（换窗强提示态按需加宽加高）。
+    public static func peekSize(for metrics: NotchMetrics, isRollover: Bool = false) -> CGSize {
+        let minWidth = isRollover ? rolloverPeekMinWidth : completionPeekMinWidth
+        let shelfHeight = isRollover ? rolloverPeekShelfHeight : completionPeekShelfHeight
+        let width = max(metrics.collapsedSize.width + completionPeekEarBoost, minWidth)
+        let height = metrics.collapsedSize.height + shelfHeight
         return CGSize(width: width, height: height)
     }
 
     /// 完成微展态 NSPanel 画布矩形：四周（左 / 右 / 下）同样留出 `shadowMargin`，顶部贴死 `screenFrame.maxY`。
     public static func peekPanelFrame(
         for metrics: NotchMetrics,
-        horizontalOffset: CGFloat = 0
+        horizontalOffset: CGFloat = 0,
+        isRollover: Bool = false
     ) -> CGRect {
-        let peek = peekSize(for: metrics)
+        let peek = peekSize(for: metrics, isRollover: isRollover)
         let width = peek.width + shadowMargin * 2
         let height = peek.height + shadowMargin
         let originX = resolvedOriginX(for: metrics, width: width, horizontalOffset: horizontalOffset)
@@ -273,10 +280,11 @@ public enum NotchGeometry {
     /// 不把左右 / 下方阴影呼吸区算作鼠标命中热区。
     public static func peekHitRect(
         for metrics: NotchMetrics,
-        horizontalOffset: CGFloat = 0
+        horizontalOffset: CGFloat = 0,
+        isRollover: Bool = false
     ) -> CGRect {
-        let peek = peekSize(for: metrics)
-        let panel = peekPanelFrame(for: metrics, horizontalOffset: horizontalOffset)
+        let peek = peekSize(for: metrics, isRollover: isRollover)
+        let panel = peekPanelFrame(for: metrics, horizontalOffset: horizontalOffset, isRollover: isRollover)
         return CGRect(
             x: panel.minX + shadowMargin,
             y: metrics.screenFrame.maxY - peek.height,

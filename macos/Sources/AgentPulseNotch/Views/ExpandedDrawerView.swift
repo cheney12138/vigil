@@ -85,8 +85,6 @@ struct ExpandedDrawerView: View {
     private static let drawerCommand = "npm run replay -- daemon --llm auto"
     /// 灵动岛高度有限：旧版会话视图只展示最近 4 轮，更早的收敛成一行提示。
     private static let maxVisibleTurns = 4
-    /// 顶栏下方那条 0.75pt 分隔线。
-    private static let headerHairlineHeight: CGFloat = 0.75
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var measuredContentHeight: CGFloat = 0
@@ -100,9 +98,6 @@ struct ExpandedDrawerView: View {
     private var topInset: CGFloat {
         metrics.hasNotch ? max(10, metrics.notchHeight + 2) : 12
     }
-
-    /// 与 NotchRootView.contentResizeSpring 同曲线，保证审批卡滑入/滑出与外框伸缩在同帧同步完成。
-    private static let interactionTransitionSpring: Animation = .spring(response: 0.30, dampingFraction: 0.88)
 
     private var interactionLayoutKey: String {
         let alive = store.pendingInteractions.filter { !$0.isExpired() }
@@ -127,9 +122,6 @@ struct ExpandedDrawerView: View {
                 .clipped()
                 .background(sectionHeightReader(DrawerHeaderHeightKey.self))
 
-            Hairline()
-                .padding(.horizontal, 18)
-
             DrawerVerticalScrollContainer(
                 drawerWidth: drawerWidth,
                 hideBottomPill: store.toastMessage != nil
@@ -141,17 +133,17 @@ struct ExpandedDrawerView: View {
                             step: step,
                             pointerEdge: .none,
                             onSkip: {
-                                withAnimation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.88)) {
+                                withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
                                     store.dismissOnboardingGuide()
                                 }
                             },
                             onNext: {
-                                withAnimation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.88)) {
+                                withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
                                     store.advanceOnboardingStep()
                                 }
                             },
                             onOpenSettingsTour: {
-                                withAnimation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.88)) {
+                                withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
                                     store.dismissOnboardingGuide()
                                 }
                                 NotificationCenter.default.post(name: .vigilOpenSettingsTour, object: nil)
@@ -188,12 +180,12 @@ struct ExpandedDrawerView: View {
                     }
                 }
                 .padding(.horizontal, 18)
-                .padding(.top, 12)
+                .padding(.top, 8)
                 .padding(.bottom, 18)
                 .frame(width: drawerWidth, alignment: .leading)
                 .clipped()
                 .animation(
-                    reduceMotion ? nil : Self.interactionTransitionSpring,
+                    reduceMotion ? nil : NotchMotion.contentResize,
                     value: interactionLayoutKey
                 )
                 .background(sectionHeightReader(DrawerScrollContentHeightKey.self))
@@ -205,8 +197,8 @@ struct ExpandedDrawerView: View {
         .clipped()
         .environment(\.vigilDrawerVisible, store.isExpanded)
         .overlay(alignment: .bottom) { toastLayer }
-        .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.9), value: store.toastMessage)
-        .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.88), value: store.activeOnboardingStep)
+        .animation(reduceMotion ? nil : NotchMotion.contentResize, value: store.toastMessage)
+        .animation(reduceMotion ? nil : NotchMotion.contentResize, value: store.activeOnboardingStep)
         .onAppear {
             consumePendingMulticaIssueFocus()
             triggerOnboardingIfNeeded()
@@ -340,7 +332,6 @@ struct ExpandedDrawerView: View {
         let total: CGFloat = measuredContentHeight > 0
             ? topInset
                 + measuredHeaderHeight
-                + Self.headerHairlineHeight
                 + measuredContentHeight
             : 168
 
@@ -411,25 +402,30 @@ struct ExpandedDrawerView: View {
 
                 Text("其他项目有 \(otherRequests.count) 项待审批（\(otherLabel)）")
                     .font(NotchTypography.rowSecondary)
+                    .monospacedDigit()
                     .foregroundStyle(PulsePalette.amber)
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                Text("去查看 ↗")
-                    .font(NotchTypography.microBadgeMedium)
-                    .foregroundStyle(PulsePalette.amber)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(PulsePalette.amber.opacity(0.16))
-                    )
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .stroke(PulsePalette.amber.opacity(0.36), lineWidth: 0.75)
-                    )
-                    .fixedSize()
+                HStack(spacing: 2) {
+                    Text("去查看")
+                        .font(NotchTypography.microBadgeMedium)
+                    Image(systemName: "arrow.up.forward")
+                        .font(.system(size: 8, weight: .semibold))
+                }
+                .foregroundStyle(PulsePalette.amber)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(PulsePalette.amber.opacity(0.16))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(PulsePalette.amber.opacity(0.26), lineWidth: 0.75)
+                )
+                .fixedSize()
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
@@ -440,7 +436,7 @@ struct ExpandedDrawerView: View {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(PulsePalette.amber.opacity(0.28), lineWidth: 0.85)
+                    .stroke(PulsePalette.amber.opacity(0.28), lineWidth: 0.75)
             )
             .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
@@ -806,12 +802,14 @@ struct ExpandedDrawerView: View {
                 if !turns.isEmpty {
                     Text("展示最新 \(visibleTurns.count) / 共 \(turns.count) 轮")
                         .font(NotchTypography.rowSecondary)
+                        .monospacedDigit()
                         .foregroundStyle(PulsePalette.metaText)
                         .lineLimit(1)
                         .fixedSize()
                 } else if !episodes.isEmpty {
                     Text("展示最新 \(visibleEpisodes.count) / 共 \(episodes.count) 个阶段")
                         .font(NotchTypography.rowSecondary)
+                        .monospacedDigit()
                         .foregroundStyle(PulsePalette.metaText)
                         .lineLimit(1)
                         .fixedSize()
@@ -860,6 +858,7 @@ struct ExpandedDrawerView: View {
     private func foldedHint(_ text: String) -> some View {
         Text(text)
             .font(NotchTypography.rowSecondary)
+            .monospacedDigit()
             .foregroundStyle(PulsePalette.metaText)
             .frame(maxWidth: .infinity, alignment: .center)
             .padding(.top, 1)
@@ -925,19 +924,19 @@ struct ExpandedDrawerView: View {
                 } label: {
                     HStack(alignment: .center, spacing: 4) {
                         Image(systemName: store.isDaemonActionInFlight ? "hourglass" : "play.fill")
-                            .font(.system(size: 9, weight: .bold))
+                            .font(.system(size: 9, weight: .semibold))
                         Text(store.isDaemonActionInFlight ? "正在启动…" : "启动后台监听")
                             .font(NotchTypography.rowSecondaryStrong)
                             .lineLimit(1)
                     }
-                    .foregroundStyle(Color(agentPulseHex: 0x071018))
+                    .foregroundStyle(PulsePalette.darkButtonLabel)
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 4.5)
+                    .padding(.vertical, 5)
                     .background(
-                        Capsule(style: .continuous)
-                            .fill(PulsePalette.emerald.opacity(store.isDaemonActionInFlight ? 0.55 : 0.94))
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.white.opacity(store.isDaemonActionInFlight ? 0.55 : 0.92))
                     )
-                    .contentShape(Capsule(style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     .fixedSize()
                 }
                 .buttonStyle(.plain)
@@ -948,16 +947,19 @@ struct ExpandedDrawerView: View {
                 } label: {
                     HStack(alignment: .center, spacing: 4) {
                         Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 9, weight: .bold))
+                            .font(.system(size: 9, weight: .semibold))
                         Text("重新连接")
                             .font(NotchTypography.rowSecondaryStrong)
                             .lineLimit(1)
                     }
                     .foregroundStyle(PulsePalette.primaryText)
                     .padding(.horizontal, 9)
-                    .padding(.vertical, 4.5)
-                    .background(Capsule(style: .continuous).fill(PulsePalette.cardFillStrong))
-                    .contentShape(Capsule(style: .continuous))
+                    .padding(.vertical, 5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(PulsePalette.cardFillStrong)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     .fixedSize()
                 }
                 .buttonStyle(.plain)
@@ -993,7 +995,7 @@ struct ExpandedDrawerView: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 Button {
-                    withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.88)) {
+                    withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
                         showManualDaemonCommand.toggle()
                     }
                 } label: {
@@ -1021,32 +1023,31 @@ struct ExpandedDrawerView: View {
                         } label: {
                             HStack(alignment: .center, spacing: 3) {
                                 Image(systemName: "doc.on.doc")
-                                    .font(.system(size: 9, weight: .bold))
+                                    .font(.system(size: 9, weight: .semibold))
                                 Text("复制")
                                     .font(NotchTypography.microBadge)
                             }
                             .foregroundStyle(PulsePalette.sky)
-                            .padding(.horizontal, 6)
+                            .padding(.horizontal, 8)
                             .padding(.vertical, 2)
-                            .background(Capsule(style: .continuous).fill(PulsePalette.sky.opacity(0.16)))
-                            .contentShape(Capsule(style: .continuous))
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(PulsePalette.sky.opacity(0.16))
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                         }
                         .buttonStyle(.plain)
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 6)
                     .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .fill(Color.black.opacity(0.35))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .stroke(PulsePalette.hairline, lineWidth: 1)
                     )
 
                     HStack(alignment: .center, spacing: 5) {
                         Image(systemName: "network")
-                            .font(.system(size: 9, weight: .medium))
+                            .font(.system(size: 9, weight: .semibold))
                         Text(store.socketPath)
                             .font(NotchTypography.rowSecondaryMono)
                             .lineLimit(1)
@@ -1077,7 +1078,7 @@ struct ExpandedDrawerView: View {
                 .padding(.vertical, 6)
                 .background(
                     Capsule(style: .continuous)
-                        .fill(Color(red: 0.11, green: 0.12, blue: 0.16).opacity(0.96))
+                        .fill(PulsePalette.elevatedSurface.opacity(0.96))
                 )
                 .overlay(
                     Capsule(style: .continuous)
@@ -1205,21 +1206,21 @@ private struct MulticaRequirementStrip: View {
                     }
                     if targetURL != nil {
                         Image(systemName: "arrow.up.forward")
-                            .font(.system(size: 8, weight: .bold))
+                            .font(.system(size: 8, weight: .semibold))
                     }
                 }
                 .foregroundStyle(PulsePalette.sky)
-                .padding(.horizontal, 6.5)
-                .padding(.vertical, 2.5)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
                 .background(
-                    Capsule(style: .continuous)
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .fill(PulsePalette.sky.opacity(0.14))
                 )
                 .overlay(
-                    Capsule(style: .continuous)
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .stroke(PulsePalette.sky.opacity(0.28), lineWidth: 0.75)
                 )
-                .contentShape(Capsule(style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 .fixedSize()
 
                 if let targetURL {
@@ -1254,7 +1255,7 @@ private struct MulticaRequirementStrip: View {
                         ? "\(runningCount) 运行中 · \(completedCount)/\(visibleTree.count) 完成"
                         : "\(completedCount)/\(visibleTree.count) 完成"
                     Text(statsText)
-                        .font(.system(size: 9, weight: .medium, design: .rounded))
+                        .font(NotchTypography.microBadgeMedium)
                         .monospacedDigit()
                         .foregroundStyle(PulsePalette.secondaryText)
                         .fixedSize()
@@ -1264,24 +1265,24 @@ private struct MulticaRequirementStrip: View {
                     Button {
                         onOpenURL(targetURL)
                     } label: {
-                        HStack(spacing: 2.5) {
+                        HStack(spacing: 2) {
                             Text("看板")
                                 .font(NotchTypography.microBadge)
                             Image(systemName: "arrow.up.forward")
-                                .font(.system(size: 8, weight: .bold))
+                                .font(.system(size: 8, weight: .semibold))
                         }
                         .foregroundStyle(PulsePalette.sky)
-                        .padding(.horizontal, 6.5)
-                        .padding(.vertical, 2.5)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
                         .background(
-                            Capsule(style: .continuous)
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
                                 .fill(PulsePalette.sky.opacity(0.14))
                         )
                         .overlay(
-                            Capsule(style: .continuous)
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
                                 .stroke(PulsePalette.sky.opacity(0.28), lineWidth: 0.75)
                         )
-                        .contentShape(Capsule(style: .continuous))
+                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
                     .buttonStyle(.plain)
                     .fixedSize()
@@ -1313,7 +1314,7 @@ private struct MulticaRequirementStrip: View {
         .clipped()
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color.white.opacity(0.038))
+                .fill(PulsePalette.cardFill)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -1323,12 +1324,13 @@ private struct MulticaRequirementStrip: View {
 
     private func parallelRunningPill(count: Int, isSelected: Bool) -> some View {
         Button {
-            withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.88)) {
+            withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
                 selectedIssueId = nil
             }
         } label: {
-            Text("并行中 (\(count))")
+            Text("并行中（\(count)）")
                 .font(isSelected ? NotchTypography.microBadge : NotchTypography.microBadgeMedium)
+                .monospacedDigit()
                 .foregroundStyle(isSelected ? PulsePalette.primaryText : PulsePalette.secondaryText)
                 .lineLimit(1)
                 .padding(.horizontal, 7)
@@ -1339,7 +1341,7 @@ private struct MulticaRequirementStrip: View {
                 )
                 .overlay(
                     Capsule(style: .continuous)
-                        .stroke(isSelected ? PulsePalette.sky.opacity(0.36) : Color.white.opacity(0.08), lineWidth: 0.75)
+                        .stroke(isSelected ? PulsePalette.sky.opacity(0.28) : Color.white.opacity(0.08), lineWidth: 0.75)
                 )
                 .contentShape(Capsule(style: .continuous))
                 .fixedSize()
@@ -1372,7 +1374,7 @@ private struct MulticaRequirementStrip: View {
         let tooltipText = statusTooltip
 
         return Button {
-            withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.88)) {
+            withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
                 selectedIssueId = (selectedIssueId == node.id) ? nil : node.id
             }
         } label: {
@@ -1391,7 +1393,7 @@ private struct MulticaRequirementStrip: View {
             )
             .overlay(
                 Capsule(style: .continuous)
-                    .stroke(isSelected ? PulsePalette.sky.opacity(0.36) : Color.white.opacity(0.08), lineWidth: 0.75)
+                    .stroke(isSelected ? PulsePalette.sky.opacity(0.28) : Color.white.opacity(0.08), lineWidth: 0.75)
             )
             .contentShape(Capsule(style: .continuous))
             .fixedSize()
@@ -1419,7 +1421,7 @@ private struct MulticaRequirementStrip: View {
         case .pending:
             Circle()
                 .fill(Color.white.opacity(0.28))
-                .frame(width: 4.5, height: 4.5)
+                .frame(width: 4, height: 4)
         }
     }
 
@@ -1540,7 +1542,7 @@ private struct DrawerVerticalScrollContainer<Content: View>: View {
         )
         .frame(height: 18)
         .opacity(edgeState.canScrollUp ? 1 : 0)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: edgeState.canScrollUp)
+        .animation(reduceMotion ? nil : NotchMotion.hover, value: edgeState.canScrollUp)
         .allowsHitTesting(false)
     }
 
@@ -1563,7 +1565,7 @@ private struct DrawerVerticalScrollContainer<Content: View>: View {
                     Image(systemName: "chevron.compact.down")
                         .font(.system(size: 10, weight: .semibold))
                     Text("下滑查看更多")
-                        .font(.system(size: 10, weight: .medium, design: .rounded))
+                        .font(NotchTypography.rowSecondary)
                 }
                 .foregroundStyle(Color.white.opacity(0.68))
                 .padding(.horizontal, 9)
@@ -1580,7 +1582,7 @@ private struct DrawerVerticalScrollContainer<Content: View>: View {
             }
         }
         .opacity(edgeState.canScrollDown ? 1 : 0)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: edgeState.canScrollDown)
+        .animation(reduceMotion ? nil : NotchMotion.hover, value: edgeState.canScrollDown)
         .allowsHitTesting(false)
     }
 }

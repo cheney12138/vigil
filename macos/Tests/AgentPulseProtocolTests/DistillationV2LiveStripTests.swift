@@ -481,36 +481,31 @@ final class DistillationV2LiveStripTests: XCTestCase {
 
         let preview = VStack(spacing: 16) {
             spotlightSampleRow(
-                label: "中间 Tab 静止态（月白）",
-                selectedIndex: 1,
-                lampX: 132,
-                floorX: 132,
-                floorWidth: 70,
-                sweepPulse: 0.0
-            )
-            spotlightSampleRow(
-                label: "切换斜扫瞬间（右扫）",
-                selectedIndex: 2,
-                lampX: 155,
-                floorX: 224,
-                floorWidth: 84,
-                sweepPulse: 0.90
-            )
-            spotlightSampleRow(
-                label: "最右 Tab 静止态（确认零右切、零帽檐）",
-                selectedIndex: 3,
-                lampX: 318,
-                floorX: 318,
-                floorWidth: 78,
-                sweepPulse: 0.0
-            )
-            spotlightSampleRow(
-                label: "最左 Tab 静止态（确认零左切）",
+                label: "首项 agentBuild（方案 A 同材暗曜石微边：0.065 底 + 0.11 细边，与卡片同源）",
                 selectedIndex: 0,
-                lampX: 52,
-                floorX: 52,
-                floorWidth: 74,
-                sweepPulse: 0.0
+                lampX: 46,
+                floorX: 46,
+                floorWidth: 92,
+                sweepPulse: 0.0,
+                showMockCard: true
+            )
+            spotlightSampleRow(
+                label: "中间 Tab（exp-strategy-dashboard 哑光滑块）",
+                selectedIndex: 1,
+                lampX: 174,
+                floorX: 174,
+                floorWidth: 160,
+                sweepPulse: 0.0,
+                showMockCard: false
+            )
+            spotlightSampleRow(
+                label: "最右 Tab（tab-group-search 哑光滑块）",
+                selectedIndex: 2,
+                lampX: 322,
+                floorX: 322,
+                floorWidth: 126,
+                sweepPulse: 0.0,
+                showMockCard: false
             )
         }
         .padding(18)
@@ -544,20 +539,20 @@ final class DistillationV2LiveStripTests: XCTestCase {
         lampX: CGFloat,
         floorX: CGFloat,
         floorWidth: CGFloat,
-        sweepPulse: Double
+        sweepPulse: Double,
+        showMockCard: Bool
     ) -> some View {
-        let tabs: [(title: String, dot: Color)] = [
-            ("demo-app", PulsePalette.emerald),
-            ("studio-ui", Color.white.opacity(0.24)),
-            ("core-engine", PulsePalette.emerald),
-            ("TASK-1847", Color.white.opacity(0.24)),
+        let tabs: [(title: String, dot: Color, glowing: Bool)] = [
+            ("agentBuild", PulsePalette.emerald, true),
+            ("exp-strategy-dashboard", Color.white.opacity(0.28), false),
+            ("tab-group-search", Color.white.opacity(0.28), false),
         ]
         VStack(alignment: .leading, spacing: 0) {
             Text(label)
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(Color.white.opacity(0.32))
-                .padding(.bottom, 10)
-            ZStack(alignment: .bottomLeading) {
+                .padding(.bottom, 8)
+            ZStack(alignment: .leading) {
                 StageSpotlightCanvas(
                     lampX: lampX,
                     floorX: floorX,
@@ -568,26 +563,70 @@ final class DistillationV2LiveStripTests: XCTestCase {
                 .frame(height: 28)
                 .clipped()
 
-                HStack(spacing: 14) {
-                    ForEach(Array(tabs.enumerated()), id: \.offset) { index, tab in
-                        let isSelected = index == selectedIndex
-                        HStack(spacing: 5) {
-                            Circle()
-                                .fill(tab.dot)
-                                .frame(width: 5, height: 5)
-                            Text(tab.title)
-                                .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
-                                .foregroundStyle(isSelected ? PulsePalette.primaryText : Color.white.opacity(0.38))
+                HStack(alignment: .center, spacing: 0) {
+                    HStack(spacing: 4) {
+                        ForEach(Array(tabs.enumerated()), id: \.offset) { index, tab in
+                            let isSelected = index == selectedIndex
+                            HStack(spacing: 6) {
+                                ZStack {
+                                    if tab.glowing {
+                                        Circle()
+                                            .fill(tab.dot.opacity(0.20))
+                                            .frame(width: 7, height: 7)
+                                    }
+                                    Circle()
+                                        .fill(tab.dot)
+                                        .frame(width: 5, height: 5)
+                                }
+                                .frame(width: 7, height: 7)
+                                Text(tab.title)
+                                    .font(isSelected ? NotchTypography.tabSelected : NotchTypography.tabIdle)
+                                    .foregroundStyle(isSelected ? PulsePalette.primaryText : Color.white.opacity(0.50))
+                            }
+                            .padding(.horizontal, 8)
+                            .frame(height: 24)
                         }
-                        .frame(width: 74, alignment: .center)
                     }
+                    Spacer(minLength: 8)
+                    HStack(spacing: 4) {
+                        Image(systemName: "eraser")
+                            .font(.system(size: 10, weight: .medium))
+                        Text("清已结束")
+                            .font(NotchTypography.rowSecondary)
+                    }
+                    .foregroundStyle(Color.white.opacity(0.48))
+                    .padding(.horizontal, 8)
+                    .frame(height: 24)
+                    .padding(.trailing, 8)
+                    Rectangle()
+                        .fill(Color.white.opacity(0.10))
+                        .frame(width: 1, height: 12)
+                        .padding(.trailing, 8)
+                    Image(systemName: "chevron.up")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.52))
+                        .frame(width: 24, height: 24)
                 }
-                .padding(.leading, 12)
-                .padding(.bottom, 7)
+                .frame(height: 28, alignment: .center)
             }
             .frame(height: 28)
 
-            Hairline()
+            if showMockCard {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(PulsePalette.cardFill)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(PulsePalette.hairline, lineWidth: 1)
+                    )
+                    .frame(height: 44)
+                    .overlay(alignment: .leading) {
+                        Text("焦点任务卡顶部（纯平哑光滑块，零高光、零多余分割线）")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Color.white.opacity(0.45))
+                            .padding(.horizontal, 14)
+                    }
+                    .padding(.top, 8)
+            }
         }
     }
 }

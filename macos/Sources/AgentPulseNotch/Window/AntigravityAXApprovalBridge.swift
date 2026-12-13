@@ -73,7 +73,9 @@ final class AntigravityAXApprovalBridge {
         let skipButton: AXElementBox?
     }
 
-    private nonisolated static let pollIntervalNs: UInt64 = 1_200_000_000
+    nonisolated static let fastPollIntervalNs: UInt64 = 1_200_000_000
+    nonisolated static let moderatePollIntervalNs: UInt64 = 3_000_000_000
+    private nonisolated static let antigravityAppNegativeLookupCooldownSeconds: TimeInterval = 4.0
     private nonisolated static let maxSearchDepth = 56
     private nonisolated static let maxVisitedNodes = 36_000
     private nonisolated static let maxAncestorLookupDepth = 10
@@ -121,7 +123,20 @@ final class AntigravityAXApprovalBridge {
         let diagnostics: [String: String]
     }
 
+    private struct VerifiedPhysicalApprovalSnapshot {
+        let requestId: String
+        let sessionId: String
+        let callId: String?
+        let headline: String
+        let displayCommand: String?
+        let projectName: String
+        let cwd: String
+        let sessionIds: [String]
+        let createdAt: Double
+    }
+
     private var hasMountedPhysicalApprovalCard = false
+    private var verifiedPhysicalCardsBySessionId: [String: VerifiedPhysicalApprovalSnapshot] = [:]
     internal var backgroundSynthesisDwellSeconds: TimeInterval = 2.5
     var skipLiveAXTreeScanForTesting = false
     var mockAccessibilityTrustedForTesting: Bool?
@@ -134,7 +149,10 @@ final class AntigravityAXApprovalBridge {
     var mockDirectClickExecutorForTesting: (@MainActor (NativeAxApprovalChoice, String, Int?) async -> NativeAxDirectClickOutcome)?
     var mockFallbackPanelActivatedRequestIdsForTesting: [String] = []
     var directClickVerifyDelayNsForTesting: UInt64?
+    private var cachedAntigravityApp: NSRunningApplication?
+    private var lastAntigravityAppLookupAt: Date = .distantPast
     nonisolated(unsafe) private var workspaceActivationObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var workspaceLaunchObserver: NSObjectProtocol?
 
     init(store: PulseStore) {
         self.store = store
@@ -145,17 +163,34 @@ final class AntigravityAXApprovalBridge {
         if let workspaceActivationObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(workspaceActivationObserver)
         }
+        if let workspaceLaunchObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(workspaceLaunchObserver)
+        }
     }
 
     private func ensureWorkspaceActivationObserver() {
-        guard workspaceActivationObserver == nil else { return }
-        workspaceActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.handleWorkspaceApplicationActivation()
+        if workspaceActivationObserver == nil {
+            workspaceActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleWorkspaceApplicationActivation()
+                }
+            }
+        }
+        if workspaceLaunchObserver == nil {
+            workspaceLaunchObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didLaunchApplicationNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] notification in
+                let launchedApp = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                let isAntigravity = launchedApp.map { Self.isAntigravityApplication($0) } ?? false
+                Task { @MainActor [weak self] in
+                    self?.handleWorkspaceApplicationLaunch(isAntigravity: isAntigravity)
+                }
             }
         }
     }
@@ -165,13 +200,32 @@ final class AntigravityAXApprovalBridge {
             NSWorkspace.shared.notificationCenter.removeObserver(workspaceActivationObserver)
             self.workspaceActivationObserver = nil
         }
+        if let workspaceLaunchObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(workspaceLaunchObserver)
+            self.workspaceLaunchObserver = nil
+        }
     }
 
     func handleWorkspaceApplicationActivation() {
+        lastAntigravityAppLookupAt = .distantPast
         guard let store else { return }
         let wasPolling = (pollTask != nil)
         syncPollingState(isStoreRunning: store.isRunning)
         if wasPolling, store.isRunning, shouldPoll() {
+            triggerImmediateScan()
+        }
+    }
+
+    private func handleWorkspaceApplicationLaunch(isAntigravity: Bool) {
+        guard isAntigravity else { return }
+        if let cached = cachedAntigravityApp, cached.isTerminated || cached.activationPolicy != .regular {
+            cachedAntigravityApp = nil
+        }
+        lastAntigravityAppLookupAt = .distantPast
+        guard let store, store.isRunning else { return }
+        let wasPolling = (pollTask != nil)
+        syncPollingState(isStoreRunning: true)
+        if wasPolling, shouldPoll() {
             triggerImmediateScan()
         }
     }
@@ -208,7 +262,8 @@ final class AntigravityAXApprovalBridge {
                 guard let self, self.pollGeneration == startedGeneration else { return }
                 await self.scanAndSync(requireActivePolling: true)
                 guard !Task.isCancelled, self.pollGeneration == startedGeneration else { return }
-                try? await Task.sleep(nanoseconds: Self.pollIntervalNs)
+                let intervalNs = self.currentPollIntervalNs()
+                try? await Task.sleep(nanoseconds: intervalNs)
             }
         }
     }
@@ -219,8 +274,10 @@ final class AntigravityAXApprovalBridge {
         pollTask = nil
         needsRescan = false
         hasMountedPhysicalApprovalCard = false
+        lastAntigravityAppLookupAt = .distantPast
         liveHandles.removeAll()
         backgroundCandidateFirstSeen.removeAll()
+        verifiedPhysicalCardsBySessionId.removeAll()
         store?.updateAntigravityMountObservation(
             mountedCleanSessionIds: [],
             allMountedSessionIds: [],
@@ -244,9 +301,51 @@ final class AntigravityAXApprovalBridge {
         await performSingleScan(requireActivePolling: false)
     }
 
+    nonisolated static func recommendedPollIntervalNs(
+        hasMountedPhysicalApprovalCard: Bool,
+        hasVerifiedPhysicalCards: Bool,
+        hasBackgroundCandidates: Bool,
+        isAntigravityFrontmost: Bool,
+        hasUrgentActiveAntigravitySession: Bool
+    ) -> UInt64 {
+        if hasMountedPhysicalApprovalCard
+            || hasVerifiedPhysicalCards
+            || hasBackgroundCandidates
+            || isAntigravityFrontmost
+            || hasUrgentActiveAntigravitySession {
+            return fastPollIntervalNs
+        }
+        return moderatePollIntervalNs
+    }
+
+    private func hasUrgentActiveAntigravitySession(store: PulseStore) -> Bool {
+        let hasUrgentSession = store.rawSessionsForAxBridge.contains { session in
+            guard session.isActive,
+                  session.agentType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "antigravity" else {
+                return false
+            }
+            return session.liveState == .executingTool || session.liveState == .waitingUser
+        }
+        if hasUrgentSession {
+            return true
+        }
+        return store.autoRetryEnabled && store.hasRecentRetryableAntigravitySession(withinMs: 90_000)
+    }
+
+    private func currentPollIntervalNs() -> UInt64 {
+        let hasUrgent = store.map { hasUrgentActiveAntigravitySession(store: $0) } ?? false
+        return Self.recommendedPollIntervalNs(
+            hasMountedPhysicalApprovalCard: hasMountedPhysicalApprovalCard,
+            hasVerifiedPhysicalCards: !verifiedPhysicalCardsBySessionId.isEmpty,
+            hasBackgroundCandidates: !backgroundCandidateFirstSeen.isEmpty,
+            isAntigravityFrontmost: isAntigravityFrontmost(),
+            hasUrgentActiveAntigravitySession: hasUrgent
+        )
+    }
+
     private func shouldPoll() -> Bool {
         guard let store, store.isConnected else { return false }
-        if hasMountedPhysicalApprovalCard {
+        if hasMountedPhysicalApprovalCard || !verifiedPhysicalCardsBySessionId.isEmpty {
             return true
         }
         if !backgroundCandidateFirstSeen.isEmpty {
@@ -268,7 +367,7 @@ final class AntigravityAXApprovalBridge {
             let nowMs = Date().timeIntervalSince1970 * 1000
             if store.rawSessionsForAxBridge.contains(where: { session in
                 session.agentType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "antigravity"
-                    && (nowMs - session.lastActivityAt) < 300_000
+                    && (nowMs - session.lastActivityAt) < 60_000
             }) {
                 return true
             }
@@ -281,18 +380,17 @@ final class AntigravityAXApprovalBridge {
             return mockAntigravityFrontmostForTesting
         }
         guard let frontmost = NSWorkspace.shared.frontmostApplication else { return false }
-        let bundleId = frontmost.bundleIdentifier?.lowercased() ?? ""
-        let name = frontmost.localizedName?.lowercased() ?? ""
-        return bundleId.contains("antigravity") || name.contains("antigravity")
+        return Self.isAntigravityApplication(frontmost)
     }
 
     /// 彻底关闭普通命令的启发式「AGY 后台待确认」瞎猜合成（避免 `mcak dev` 等普通沙箱命令误报假警报）。
     nonisolated static let enableHeuristicBackgroundSynthesis = false
 
-    /// 彻底关闭未挂载后台 Tab / 子代理的 transcript 猜想提醒：
-    /// Antigravity 的已授权白名单与自动放行状态无法从 transcript 观测，仅凭 `requiresApprovalHint`
-    /// 合成 `.openHostOnly` 卡片会导致「点跳转无卡片」与「几秒后自行消失误报自动放行」的假弹窗。
-    /// 严格以真实 AX 物理审批卡片为唯一真源，宁可不瞎猜、绝不弹假卡。
+    /// 严格禁止未扫到物理 AX 审批卡时的后台瞎猜合成（哪怕带 `BypassSandbox` 标记）：
+    /// 实测 Antigravity 对 `cd macos && mcak dev` 等白名单（Always Allow）命令在真正启动进程前会经历
+    /// 5~25s 的云端安全审核/排队，此时 `ps` 返回 `not_found` 且后台标签页 DOM 已卸载，无法区分「真待确认」
+    /// 与「审核后自动放行」，强行合成必然产生「点回去什么都没有」的假卡。
+    /// 仅保留 `verifiedPhysicalCardsBySessionId` 对**曾物理扫到过真卡**的跨全屏/跨桌面保活，保证 0 假阳。
     nonisolated static let enableExplicitApprovalUnmountedReminder = false
 
     /// 遵循用户「前台宿主交互退让」策略：
@@ -413,6 +511,24 @@ final class AntigravityAXApprovalBridge {
         var activeRequests: [InteractionRequest] = []
         var activeIds = Set<String>()
         var coveredSessionIds = Set<String>()
+        let sessionsById: [String: LiveSessionSnapshot] = Dictionary(
+            uniqueKeysWithValues: latestSessions.map { ($0.sessionId, $0) }
+        )
+
+        // 清理已离开 waitingUser 或切换了工具调用、或已回到可见 DOM 且物理卡消失的历史缓存。
+        verifiedPhysicalCardsBySessionId = verifiedPhysicalCardsBySessionId.filter { sessionId, snapshot in
+            guard let session = sessionsById[sessionId],
+                  session.isActive,
+                  session.liveState == .waitingUser else {
+                return false
+            }
+            if let expectedCallId = snapshot.callId,
+               let currentCallId = session.activeTool?.callId,
+               expectedCallId != currentCallId {
+                return false
+            }
+            return true
+        }
 
         for card in cards {
             let matchedSession = Self.matchBestSession(for: card, in: latestSessions)
@@ -440,6 +556,36 @@ final class AntigravityAXApprovalBridge {
                 continue
             }
 
+            let createdAt = firstSeenAtMs[requestId] ?? nowMs
+            firstSeenAtMs[requestId] = createdAt
+
+            var sessionIds: [String] = []
+            if let matchedSession {
+                sessionIds.append(matchedSession.sessionId)
+                if let parent = matchedSession.parentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !parent.isEmpty,
+                   !sessionIds.contains(parent) {
+                    sessionIds.append(parent)
+                }
+            }
+            let projectName = matchedSession?.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedProjectName = (projectName?.isEmpty == false) ? projectName! : "Antigravity"
+            let resolvedCwd = matchedSession?.cwd ?? ""
+
+            if !matchedSessionId.isEmpty {
+                verifiedPhysicalCardsBySessionId[matchedSessionId] = VerifiedPhysicalApprovalSnapshot(
+                    requestId: requestId,
+                    sessionId: matchedSessionId,
+                    callId: matchedSession?.activeTool?.callId,
+                    headline: card.headline,
+                    displayCommand: displayCommand,
+                    projectName: resolvedProjectName,
+                    cwd: resolvedCwd,
+                    sessionIds: sessionIds,
+                    createdAt: createdAt
+                )
+            }
+
             // 方式 A（前台免打扰）：Antigravity 在前台且审批卡已挂载于当前可见窗口 DOM 中时，
             // 用户就在眼前直接点击，灵动岛不再弹出冗余审批大卡；
             // 上方 coveredSessionIds 已标记该会话，避免回落成后台合成假卡。
@@ -450,23 +596,7 @@ final class AntigravityAXApprovalBridge {
                 continue
             }
 
-            let createdAt = firstSeenAtMs[requestId] ?? nowMs
-            firstSeenAtMs[requestId] = createdAt
-
             let radioTitles = card.radioTitles
-            var sessionIds: [String] = []
-            if let matchedSession {
-                sessionIds.append(matchedSession.sessionId)
-                if let parent = matchedSession.parentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !parent.isEmpty,
-                   !sessionIds.contains(parent) {
-                    sessionIds.append(parent)
-                }
-            }
-
-            let projectName = matchedSession?.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
-            let resolvedProjectName = (projectName?.isEmpty == false) ? projectName! : "Antigravity"
-            let resolvedCwd = matchedSession?.cwd ?? ""
 
             nextHandles[requestId] = LiveApprovalHandle(
                 sessionIds: sessionIds,
@@ -514,11 +644,87 @@ final class AntigravityAXApprovalBridge {
             )
         }
 
+        // 若面板仍在当前可见 DOM 中且本轮物理 AX 扫描已无该会话审批卡，说明宿主内已处理完毕，立即清缓存。
+        if !scanned.mountedConversationIds.isEmpty {
+            for mountedId in scanned.mountedConversationIds where !coveredSessionIds.contains(mountedId) {
+                verifiedPhysicalCardsBySessionId.removeValue(forKey: mountedId)
+            }
+        }
+
+        // 跨桌面 Space / 全屏 App 场景保活：
+        // 当 Antigravity 不在前台且 AX 因跨桌面/隐藏返回 0 个可见面板（`mountedConversationIds.isEmpty`）时，
+        // 对先前已物理验真过且仍在 `.waitingUser` 的审批卡 0 延迟保活为 `.openHostOnly` 提醒卡，
+        // 并明确告知原因；用户切回原桌面空间后 AX 扫到按钮会自动升回 `.hostPermission`。
+        let isAntigravityOffSpaceOrHidden = isAccessibilityTrusted
+            && !antigravityFrontmost
+            && scanned.mountedConversationIds.isEmpty
+            && cards.isEmpty
+        if isAntigravityOffSpaceOrHidden {
+            let offSpaceReason = "Antigravity 位于其他桌面空间或已隐藏，无法后台静默点击"
+            for (sessionId, snapshot) in verifiedPhysicalCardsBySessionId {
+                guard !coveredSessionIds.contains(sessionId),
+                      activeIds.insert(snapshot.requestId).inserted else {
+                    continue
+                }
+                if let inFlightUntil = inFlightCooldowns[snapshot.requestId], inFlightUntil > now {
+                    if let existing = liveHandles[snapshot.requestId] {
+                        nextHandles[snapshot.requestId] = existing
+                    }
+                    continue
+                }
+                coveredSessionIds.insert(sessionId)
+                firstSeenAtMs[snapshot.requestId] = snapshot.createdAt
+                nextHandles[snapshot.requestId] = LiveApprovalHandle(
+                    sessionIds: snapshot.sessionIds,
+                    projectName: snapshot.projectName,
+                    cwd: snapshot.cwd,
+                    agentType: "antigravity",
+                    headline: snapshot.headline,
+                    radioTitles: [],
+                    hasMountedAxCard: false,
+                    radioButtons: [],
+                    submitButton: nil,
+                    skipButton: nil
+                )
+                activeRequests.append(
+                    InteractionRequest(
+                        requestId: snapshot.requestId,
+                        kind: .permission,
+                        agentType: "antigravity",
+                        sessionId: sessionId,
+                        cwd: snapshot.cwd,
+                        projectName: snapshot.projectName,
+                        toolName: snapshot.headline,
+                        createdAt: snapshot.createdAt,
+                        expiresAt: 0,
+                        command: snapshot.displayCommand,
+                        reason: offSpaceReason,
+                        questions: [
+                            InteractionQuestionItem(
+                                question: snapshot.headline,
+                                options: ["1 Yes, allow this time", "3 Yes, and always allow", "4 No"],
+                                isMultiSelect: false
+                            )
+                        ],
+                        brief: LocalApprovalBriefAnalyzer.analyze(
+                            command: snapshot.displayCommand,
+                            toolName: snapshot.headline,
+                            reason: offSpaceReason,
+                            cwd: snapshot.cwd
+                        ),
+                        origin: .hostNativePrompt,
+                        transport: .backgroundHint,
+                        presentationMode: Self.resolvedNativePresentationMode(hasMountedAxCard: false)
+                    )
+                )
+            }
+        }
+
         var activeBackgroundCandidateIds = Set<String>()
         if Self.enableHeuristicBackgroundSynthesis || Self.enableExplicitApprovalUnmountedReminder {
-            // 后台面板 / 子代理（未在当前 AXWebArea 挂载 DOM）或切出 AGY 时的显式提权确认提醒。
-            // 仅当 `enableExplicitApprovalUnmountedReminder` 开启时，严格限定为 `requiresApprovalHint == true`
-            // （如 `BypassSandbox: true` / 工作区外文件授权）且 OS 探针已确认 `waitingUser`，绝不误报普通沙箱命令。
+            // 后台面板 / 子代理（未在当前 AXWebArea 挂载 DOM）或切去全屏/其他桌面 Space 时的显式提权确认提醒。
+            // 严格限定为 `requiresApprovalHint == true`（`BypassSandbox: true` / 工作区外文件授权）
+            // 且持续停在 `.waitingUser` 超过 `backgroundSynthesisDwellSeconds`，绝不误报普通沙箱命令或已挂载白名单自动放行。
             let explicitOnlyMode = !Self.enableHeuristicBackgroundSynthesis
 
             for session in latestSessions {
@@ -533,23 +739,36 @@ final class AntigravityAXApprovalBridge {
                 let panelConversationId = isSubagent ? parentSessionId! : session.sessionId
                 let requiresApproval = session.activeTool?.requiresApprovalHint == true
 
+                var openHostReason: String? = nil
                 if explicitOnlyMode {
                     guard requiresApproval else {
+                        continue
+                    }
+                    guard !scanned.isTurboModeDetected else {
                         continue
                     }
                     if coveredSessionIds.contains(session.sessionId) {
                         continue
                     }
-                    // 仅当 AX 已读出当前挂载的会话面板（证明辅助功能正常且窗口在线），
-                    // 且该显式提权会话本身并未挂载在当前可见 DOM 中（例如后台 Tab 或子代理面板）时，
-                    // 才推送 `.openHostOnly`「去原窗口确认」提醒；已挂载的会话一律以真实 AX 物理卡为真源。
-                    let hasKnownMountedTabs = !scanned.mountedConversationIds.isEmpty
-                    guard isAccessibilityTrusted,
-                          hasKnownMountedTabs,
-                          !scanned.mountedConversationIds.contains(session.sessionId) else {
+                    guard isAccessibilityTrusted else {
+                        continue
+                    }
+                    // 若该会话本身就在当前可见 DOM 中挂载却没扫到审批卡，说明已被 AGY 白名单自动放行，绝不合成假卡。
+                    if scanned.mountedConversationIds.contains(session.sessionId) {
                         continue
                     }
                     if !isSubagent, coveredSessionIds.contains(panelConversationId) {
+                        continue
+                    }
+                    let hasKnownMountedTabs = !scanned.mountedConversationIds.isEmpty
+                    if hasKnownMountedTabs {
+                        openHostReason = isSubagent
+                            ? "子代理权限卡未挂载在当前面板，无法后台静默点击"
+                            : "该对话位于 Antigravity 后台标签页，无法后台静默点击"
+                    } else if !antigravityFrontmost {
+                        openHostReason = "Antigravity 位于其他桌面空间或已隐藏，无法后台静默点击"
+                    } else {
+                        // AGY 正在前台且未能读出任何已挂载面板时保持克制不瞎猜。
                         continue
                     }
                 } else {
@@ -652,7 +871,7 @@ final class AntigravityAXApprovalBridge {
                         createdAt: createdAt,
                         expiresAt: 0,
                         command: displayCommand,
-                        reason: nil,
+                        reason: openHostReason,
                         questions: [
                             InteractionQuestionItem(
                                 question: headline,
@@ -663,7 +882,7 @@ final class AntigravityAXApprovalBridge {
                         brief: LocalApprovalBriefAnalyzer.analyze(
                             command: displayCommand,
                             toolName: headline,
-                            reason: nil,
+                            reason: openHostReason,
                             cwd: resolvedCwd
                         ),
                         origin: .hostNativePrompt,
@@ -2656,19 +2875,41 @@ final class AntigravityAXApprovalBridge {
 
     // MARK: - 宿主进程与 AX 属性读取
 
+    private nonisolated static func isAntigravityApplication(_ app: NSRunningApplication) -> Bool {
+        let bundleId = app.bundleIdentifier?.lowercased() ?? ""
+        let name = app.localizedName?.lowercased() ?? ""
+        return bundleId.contains("antigravity") || name.contains("antigravity")
+    }
+
     private func resolveRunningAntigravityApp() -> NSRunningApplication? {
+        if let cached = cachedAntigravityApp, !cached.isTerminated {
+            return cached
+        }
+        cachedAntigravityApp = nil
+
         let selfPid = ProcessInfo.processInfo.processIdentifier
+        if let frontmost = NSWorkspace.shared.frontmostApplication,
+           frontmost.processIdentifier != selfPid,
+           frontmost.activationPolicy == .regular,
+           Self.isAntigravityApplication(frontmost) {
+            cachedAntigravityApp = frontmost
+            return frontmost
+        }
+
+        let now = Date()
+        if now.timeIntervalSince(lastAntigravityAppLookupAt) < Self.antigravityAppNegativeLookupCooldownSeconds {
+            return nil
+        }
+        lastAntigravityAppLookupAt = now
+
         let running = NSWorkspace.shared.runningApplications.filter {
             $0.processIdentifier != selfPid
         }
         let regular = running.filter { $0.activationPolicy == .regular }
         let pools = regular.isEmpty ? [running] : [regular, running]
         for pool in pools {
-            if let match = pool.first(where: { app in
-                let bundleId = app.bundleIdentifier?.lowercased() ?? ""
-                let name = app.localizedName?.lowercased() ?? ""
-                return bundleId.contains("antigravity") || name.contains("antigravity")
-            }) {
+            if let match = pool.first(where: { Self.isAntigravityApplication($0) }) {
+                cachedAntigravityApp = match
                 return match
             }
         }

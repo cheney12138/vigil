@@ -13,8 +13,8 @@ import SwiftUI
 enum StatusBarPopoverLayout {
     static let width: CGFloat = 316
     static let cornerRadius: CGFloat = 16
-    static let cardCornerRadius: CGFloat = 11
-    static let bannerCornerRadius: CGFloat = 10
+    static let cardCornerRadius: CGFloat = 8
+    static let bannerCornerRadius: CGFloat = 8
     static let gridCardHeight: CGFloat = 72
 }
 
@@ -156,7 +156,7 @@ struct StatusBarPopoverView: View {
 
         if store.unreadDistillCandidateCount > 0 {
             return StatusBarLiveBanner(
-                title: "经验沉淀发现 \(store.unreadDistillCandidateCount) 条新规则",
+                title: "经验提取发现 \(store.unreadDistillCandidateCount) 条新规则",
                 actionLabel: "去查看 ↗",
                 tone: .accent,
                 action: .openExperience
@@ -174,7 +174,7 @@ struct StatusBarPopoverView: View {
 
         if !store.assetCandidates.isEmpty {
             return StatusBarLiveBanner(
-                title: "经验沉淀 · \(store.assetCandidates.count) 条待审规则",
+                title: "经验提取 · \(store.assetCandidates.count) 条待审规则",
                 actionLabel: "去审阅",
                 tone: .accentSubtle,
                 action: .openExperience
@@ -208,7 +208,7 @@ struct StatusBarPopoverView: View {
         }.count
         if readySources > 0 {
             return StatusBarLiveBanner(
-                title: "守护中 · 监听 \(readySources) 个工具",
+                title: "运行中 · 监听 \(readySources) 个工具",
                 actionLabel: "实时",
                 tone: .idle,
                 action: .none
@@ -330,7 +330,7 @@ struct StatusBarPopoverView: View {
             return "有新规则待审阅"
         }
         if !store.assetCandidates.isEmpty {
-            return "历史零散 · \(store.assetCandidates.count) 条待审"
+            return "经验提取 · \(store.assetCandidates.count) 条待审"
         }
         if store.activeDistilledRuleCount > 0 {
             return "项目复盘 · 已启用 \(store.activeDistilledRuleCount) 条"
@@ -348,7 +348,7 @@ struct StatusBarPopoverView: View {
         }
         if isSafetyGuardActive {
             return (
-                "守护中",
+                "监听中",
                 PulsePalette.emerald,
                 PulsePalette.emerald.opacity(0.14)
             )
@@ -395,17 +395,17 @@ struct StatusBarPopoverView: View {
 
         VStack(alignment: .leading, spacing: 0) {
             brandHeaderZone
-                .padding(.horizontal, 14)
-                .padding(.top, 13)
-                .padding(.bottom, 10)
+                .padding(.horizontal, 12)
+                .padding(.top, 12)
+                .padding(.bottom, 8)
 
             liveBannerZone
-                .padding(.horizontal, 14)
+                .padding(.horizontal, 12)
                 .padding(.bottom, 12)
 
             quickGridZone
-                .padding(.horizontal, 14)
-                .padding(.bottom, 10)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 8)
 
             quickListZone
                 .padding(.horizontal, 8)
@@ -451,12 +451,13 @@ struct StatusBarPopoverView: View {
             VigilBrandIconArtwork(size: 24)
 
             Text("Vigil")
-                .font(.system(size: 15, weight: .semibold))
+                .font(NotchTypography.heroTitle)
                 .tracking(-0.2)
                 .foregroundStyle(PulsePalette.primaryText)
 
             Text(versionLabel)
                 .font(NotchTypography.rowSecondaryMono)
+                .monospacedDigit()
                 .foregroundStyle(PulsePalette.secondaryText)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
@@ -477,16 +478,17 @@ struct StatusBarPopoverView: View {
                         .font(NotchTypography.rowSecondaryStrong)
                 }
                 .foregroundStyle(isUpdateHovered ? PulsePalette.primaryText : PulsePalette.bodyText)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4.5)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
                 .background(
-                    Capsule()
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .fill(Color.white.opacity(isUpdateHovered ? 0.12 : 0.065))
                 )
                 .overlay(
-                    Capsule()
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .stroke(Color.white.opacity(isUpdateHovered ? 0.18 : 0.10), lineWidth: 1)
                 )
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
             .buttonStyle(.plain)
             .focusable(false)
@@ -542,11 +544,12 @@ struct StatusBarPopoverView: View {
                     .frame(width: 12, height: 12)
                 Circle()
                     .fill(style.dot)
-                    .frame(width: 6.5, height: 6.5)
+                    .frame(width: 6, height: 6)
             }
 
             Text(banner.title)
                 .font(NotchTypography.rowPrimaryStrong)
+                .monospacedDigit()
                 .foregroundStyle(PulsePalette.primaryText)
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -690,9 +693,9 @@ struct StatusBarPopoverView: View {
             )
 
             StatusBarQuickCard(
-                icon: "sparkles.rectangle.stack",
+                icon: "square.stack.3d.up",
                 iconTint: store.unreadDistillCandidateCount > 0 ? PulsePalette.sky : PulsePalette.bodyText,
-                title: "经验沉淀",
+                title: "经验提取",
                 subtitle: experienceSubtitle,
                 badgeText: expBadge.text,
                 badgeTint: expBadge.tint,
@@ -706,7 +709,7 @@ struct StatusBarPopoverView: View {
                 icon: "checkmark.shield",
                 iconTint: activePendingCount > 0 ? PulsePalette.amber : (isSafetyGuardActive ? PulsePalette.emerald : PulsePalette.secondaryText),
                 title: "安全拦截",
-                subtitle: "命令门禁与审批记录",
+                subtitle: "命令拦截与审批记录",
                 badgeText: guardBadge.text,
                 badgeTint: guardBadge.tint,
                 badgeFill: guardBadge.fill,
@@ -718,7 +721,7 @@ struct StatusBarPopoverView: View {
             StatusBarQuickCard(
                 icon: "flame",
                 iconTint: PulsePalette.warn,
-                title: "用量与防浪费",
+                title: "省时防浪费",
                 subtitle: "Token 消耗与耗时",
                 badgeText: auditBadge.text,
                 badgeTint: auditBadge.tint,
@@ -744,12 +747,13 @@ struct StatusBarPopoverView: View {
                 trailing: {
                     Text(completedWorkspaceCount > 0 ? "\(completedWorkspaceCount)" : "暂无")
                         .font(NotchTypography.rowSecondaryMonoStrong)
+                        .monospacedDigit()
                         .foregroundStyle(
                             completedWorkspaceCount > 0
                                 ? PulsePalette.bodyText
-                                : PulsePalette.tertiaryText
+                                : PulsePalette.metaText
                         )
-                        .padding(.horizontal, 6.5)
+                        .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(
                             Capsule()
@@ -770,9 +774,10 @@ struct StatusBarPopoverView: View {
                     HStack(spacing: 5) {
                         Text("\(listeningSourceCount) 个监听中")
                             .font(NotchTypography.rowSecondary)
+                            .monospacedDigit()
                             .foregroundStyle(PulsePalette.secondaryText)
                         Image(systemName: "chevron.right")
-                            .font(.system(size: 9.5, weight: .semibold))
+                            .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(PulsePalette.tertiaryText)
                     }
                 },
@@ -788,16 +793,12 @@ struct StatusBarPopoverView: View {
                 hoveredRowId: $hoveredRowId,
                 trailing: {
                     Image(systemName: isMaintenanceExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 9.5, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(PulsePalette.tertiaryText)
                 },
                 action: {
-                    if reduceMotion {
+                    withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
                         isMaintenanceExpanded.toggle()
-                    } else {
-                        withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
-                            isMaintenanceExpanded.toggle()
-                        }
                     }
                 }
             )
@@ -859,7 +860,7 @@ struct StatusBarPopoverView: View {
                     HStack(spacing: 4) {
                         Circle()
                             .fill(store.autoRetryEnabled ? PulsePalette.emerald : PulsePalette.tertiaryText)
-                            .frame(width: 5.5, height: 5.5)
+                            .frame(width: 6, height: 6)
                         Text(store.autoRetryEnabled ? "已开启" : "已关闭")
                             .font(NotchTypography.microBadgeMedium)
                             .foregroundStyle(store.autoRetryEnabled ? PulsePalette.emerald : PulsePalette.metaText)
@@ -914,18 +915,18 @@ struct StatusBarPopoverView: View {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "gearshape")
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(.system(size: 11, weight: .medium))
                         Text("偏好设置…")
                             .font(NotchTypography.rowPrimary)
                         Text("⌘,")
                             .font(NotchTypography.rowSecondaryMono)
-                            .foregroundStyle(PulsePalette.tertiaryText)
+                            .foregroundStyle(PulsePalette.metaText)
                     }
                     .foregroundStyle(hoveredRowId == "footer_prefs" ? PulsePalette.primaryText : PulsePalette.bodyText)
                     .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
+                    .padding(.vertical, 4)
                     .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
                             .fill(Color.white.opacity(hoveredRowId == "footer_prefs" ? 0.08 : 0))
                     )
                     .contentShape(Rectangle())
@@ -949,13 +950,13 @@ struct StatusBarPopoverView: View {
                             .font(NotchTypography.rowPrimary)
                         Text("⌘Q")
                             .font(NotchTypography.rowSecondaryMono)
-                            .foregroundStyle(PulsePalette.tertiaryText)
+                            .foregroundStyle(PulsePalette.metaText)
                     }
                     .foregroundStyle(hoveredRowId == "footer_quit" ? PulsePalette.coral : PulsePalette.secondaryText)
                     .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
+                    .padding(.vertical, 4)
                     .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
                             .fill(Color.white.opacity(hoveredRowId == "footer_quit" ? 0.07 : 0))
                     )
                     .contentShape(Rectangle())
@@ -968,7 +969,7 @@ struct StatusBarPopoverView: View {
                 }
             }
             .padding(.horizontal, 8)
-            .padding(.vertical, 7)
+            .padding(.vertical, 6)
         }
     }
 }
@@ -1002,13 +1003,14 @@ private struct StatusBarQuickCard: View {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(alignment: .center, spacing: 4) {
                     Image(systemName: icon)
-                        .font(.system(size: 13.5, weight: .semibold))
+                        .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(iconTint)
 
                     Spacer(minLength: 4)
 
                     Text(badgeText)
                         .font(isMonospaceBadge ? NotchTypography.microBadgeMonoStrong : NotchTypography.microBadge)
+                        .monospacedDigit()
                         .foregroundStyle(badgeTint)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
@@ -1028,13 +1030,14 @@ private struct StatusBarQuickCard: View {
 
                 Text(subtitle)
                     .font(NotchTypography.rowSecondary)
+                    .monospacedDigit()
                     .foregroundStyle(PulsePalette.secondaryText)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .padding(.top, 1.5)
+                    .padding(.top, 2)
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 9)
+            .padding(.vertical, 8)
             .frame(maxWidth: .infinity)
             .frame(height: StatusBarPopoverLayout.gridCardHeight)
             .background(shape.fill(baseFill))
@@ -1081,7 +1084,7 @@ private struct StatusBarMenuRow<Trailing: View>: View {
                 trailing()
             }
             .padding(.horizontal, 8)
-            .padding(.vertical, 6.5)
+            .padding(.vertical, 6)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(Color.white.opacity(isHovered ? 0.075 : 0))
@@ -1134,9 +1137,9 @@ private struct StatusBarSubRow<Trailing: View>: View {
                 trailing()
             }
             .padding(.horizontal, 8)
-            .padding(.vertical, 5.5)
+            .padding(.vertical, 5)
             .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .fill(Color.white.opacity(isHovered ? 0.07 : 0))
             )
             .contentShape(Rectangle())

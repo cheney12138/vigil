@@ -30,7 +30,7 @@ final class Phase2ObservabilityAndUiTests: XCTestCase {
     // MARK: - 1. SettingsTab.assets 命名统一
 
     func testSettingsTabAssetsTitleUnifiedToExperienceAssetLibrary() {
-        XCTAssertEqual(SettingsTab.assets.title, "经验资产库")
+        XCTAssertEqual(SettingsTab.assets.title, "规则与经验")
     }
 
     // MARK: - 2. 审计筛选补齐 .warned（「提醒」）

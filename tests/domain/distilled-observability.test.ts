@@ -106,7 +106,8 @@ describe('distilled active rule observability domain evaluator', () => {
       expect(byViolations.status).toBe('violated');
       expect(byViolations.statusLabel).toBe('多次未遵守');
       expect(byViolations.recommendation).toBe('upgrade_to_l3');
-      expect(byViolations.recommendationLabel).toBe('建议升为硬拦截');
+      expect(byViolations.recommendationLabel).toBe('建议转为硬门禁');
+      expect(byViolations.verdictReason).toContain('文字备忘拦不住');
 
       const byRecurrence = evaluateDistilledActiveRule({
         level: 'L1_RULE',
@@ -194,9 +195,10 @@ describe('distilled active rule observability domain evaluator', () => {
         scriptRunCount: 0,
       });
       expect(unnec.status).toBe('unnecessary');
-      expect(unnec.recommendation).toBe('downgrade_to_l1');
-      expect(unnec.recommendationLabel).toBe('可降为文字规矩');
-      expect(unnec.verdictReason).toContain('可降为文字规矩');
+      expect(unnec.recommendation).toBe('disable');
+      expect(unnec.recommendationLabel).toBe('建议停用归档');
+      expect(unnec.verdictReason).toContain('建议停用或归档');
+      expect(unnec.verdictReason).toContain('不降级为占上下文的文字备忘');
 
       const obs = evaluateDistilledActiveRule({
         level: 'L2_SKILL',
@@ -237,7 +239,7 @@ describe('distilled active rule observability domain evaluator', () => {
       expect(bypassedNonVerification.recommendation).toBe('keep');
       expect(bypassedNonVerification.recommendationLabel).toBe('继续观察');
       expect(bypassedNonVerification.verdictReason).toContain('绕过 3 次');
-      expect(bypassedNonVerification.verdictReason).toContain('可继续观察或降为文字规矩');
+      expect(bypassedNonVerification.verdictReason).toContain('可继续观察或评估精简停用');
 
       // Effective with partial bypass notes bypass count while keeping
       const effWithBypass = evaluateDistilledActiveRule({
@@ -342,7 +344,7 @@ describe('distilled active rule observability domain evaluator', () => {
           statusLabel: '多次未遵守',
           verdictReason: 'violated',
           recommendation: 'upgrade_to_l3',
-          recommendationLabel: '建议升为硬拦截',
+          recommendationLabel: '建议转为硬门禁',
           totalHits: 2,
           violationCount: 2,
         },
@@ -355,8 +357,8 @@ describe('distilled active rule observability domain evaluator', () => {
           status: 'unnecessary',
           statusLabel: '长期未命中',
           verdictReason: 'unused',
-          recommendation: 'downgrade_to_l1',
-          recommendationLabel: '可降为文字规矩',
+          recommendation: 'disable',
+          recommendationLabel: '建议停用归档',
           totalHits: 0,
           skillSlug: 'verify-flow',
           fileScopes: ['src/**'],
@@ -431,6 +433,49 @@ describe('distilled active rule observability domain evaluator', () => {
         unnecessaryCount: 1,
         totalAuditEvents30d: 3,
       });
+    });
+
+    it('never emits legacy L1/L2/L3 or downgrade_to_l1 jargon in user-facing labels', () => {
+      const cases = [
+        evaluateDistilledActiveRule({
+          level: 'L1_RULE',
+          activeDays: 10,
+          observedSessions: 5,
+          violationCount: 2,
+        }),
+        evaluateDistilledActiveRule({
+          level: 'L1_RULE',
+          activeDays: 5,
+          observedSessions: 3,
+          handbookReadCount: 2,
+        }),
+        evaluateDistilledActiveRule({
+          level: 'L2_SKILL',
+          activeDays: 20,
+          observedSessions: 10,
+          scriptRunCount: 0,
+        }),
+        evaluateDistilledActiveRule({
+          level: 'L2_SKILL',
+          activeDays: 10,
+          observedSessions: 6,
+          scriptRunCount: 1,
+          bypassCount: 3,
+          deliveryGateEligible: false,
+        }),
+        evaluateDistilledActiveRule({
+          level: 'L2_SKILL',
+          activeDays: 10,
+          observedSessions: 6,
+          scriptRunCount: 2,
+        }),
+      ];
+
+      for (const evaluation of cases) {
+        expect(evaluation.recommendation).not.toBe('downgrade_to_l1');
+        const text = `${evaluation.statusLabel} ${evaluation.recommendationLabel} ${evaluation.verdictReason}`;
+        expect(text).not.toMatch(/\bL[123]\b|口头规矩|文字规矩|此技能/);
+      }
     });
   });
 });

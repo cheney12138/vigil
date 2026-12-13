@@ -22,7 +22,7 @@ public enum ScreenPlacementMode: String, CaseIterable, Equatable, Sendable {
         switch self {
         case .followMouse: return "鼠标移到哪块屏幕，灵动岛就平滑跟到哪块屏幕顶部"
         case .primaryDisplay: return "始终固定在系统主显示器顶部，不随鼠标跨屏迁移"
-        case .builtInNotch: return "优先锚定 MacBook 内建刘海屏，合盖外接时自动退回主屏"
+        case .builtInNotch: return "固定在 MacBook 内建刘海屏；合盖外接时自动切到主屏"
         }
     }
 }
@@ -35,9 +35,9 @@ public enum HoverDelayPreset: String, CaseIterable, Equatable, Sendable {
 
     public var title: String {
         switch self {
-        case .fast: return "灵敏 100ms"
-        case .standard: return "标准 160ms"
-        case .relaxed: return "防误触 280ms"
+        case .fast: return "较快 100ms"
+        case .standard: return "默认 160ms"
+        case .relaxed: return "延迟 280ms（防误触）"
         }
     }
 
@@ -66,9 +66,9 @@ public enum PeekDurationPreset: String, CaseIterable, Equatable, Sendable {
 
     public var title: String {
         switch self {
-        case .brief: return "紧凑 1.2s"
-        case .standard: return "标准 1.85s"
-        case .lingering: return "从容 3.0s"
+        case .brief: return "较短 1.2s"
+        case .standard: return "默认 1.85s"
+        case .lingering: return "较长 3.0s"
         }
     }
 
@@ -122,17 +122,17 @@ public enum ForegroundDeferralMode: String, CaseIterable, Equatable, Sendable, C
 
     public var title: String {
         switch self {
-        case .all: return "全部前台退让"
-        case .guiOnly: return "仅桌面端退让"
-        case .off: return "始终灵动岛"
+        case .all: return "桌面端与终端都用原弹窗"
+        case .guiOnly: return "仅桌面端用原弹窗"
+        case .off: return "始终用灵动岛"
         }
     }
 
     public var summary: String {
         switch self {
-        case .all: return "停留在发起请求的桌面端面板（Antigravity / Codex / WorkBuddy）或终端焦点窗口时，0ms 退让给原生弹窗；切去其他面板或后台时由灵动岛接管"
-        case .guiOnly: return "仅 Antigravity / Codex 桌面端 / WorkBuddy 聚焦当前面板时退让给原生弹窗；终端 CLI（TUI）始终由灵动岛便捷弹出"
-        case .off: return "无论桌面端还是终端是否在前台，统一在灵动岛弹出便捷直答与授权卡片"
+        case .all: return "当前正在使用发起请求的桌面端（Antigravity / Codex / WorkBuddy）或终端窗口时，直接显示原窗口弹窗；切到其他窗口时由灵动岛接管提醒"
+        case .guiOnly: return "仅在当前正在使用 Antigravity / Codex 桌面端 / WorkBuddy 窗口时显示原窗口弹窗；终端命令行始终由灵动岛弹窗处理"
+        case .off: return "无论桌面端还是终端是否在前台，统一在灵动岛弹出确认与回答卡片"
         }
     }
 }
@@ -259,15 +259,15 @@ public enum WaveHeaderMascotLayout: String, CaseIterable, Identifiable, Equatabl
 
     public var title: String {
         switch self {
-        case .rightCompanion: return "右上伴生"
-        case .leftHero: return "左侧 Hero"
+        case .rightCompanion: return "图标放右上角"
+        case .leftHero: return "图标放左上角"
         }
     }
 
     public var subtitle: String {
         switch self {
-        case .rightCompanion: return "左侧信息流统一对齐，右上角 56pt 手办陪跑"
-        case .leftHero: return "左上 50pt 立体手办跨两行，下方信息通栏"
+        case .rightCompanion: return "左侧信息统一对齐，右上角显示 56pt 工具图标"
+        case .leftHero: return "左上角显示 50pt 立体图标，下方信息通栏展示"
         }
     }
 
@@ -322,7 +322,7 @@ public enum OnboardingGuideStep: Int, CaseIterable, Identifiable, Equatable, Sen
         case .jumpToHost:
             return "悬停顶部耗时栏末尾会亮出「回窗口」，点一下精准切回发起任务的终端或编辑器窗口，不用在一堆窗口里翻。"
         case .keyboardShortcuts:
-            return "高危命令和 Hook 审批可以直接在灵动岛点「允许 / 拒绝」；宿主原生弹窗卡住时也会自动冒头提醒。"
+            return "高危命令和 Hook 审批可以直接在灵动岛点「允许 / 拒绝」；原窗口弹窗长时间未处理时也会自动弹出提醒。"
         }
     }
 }
@@ -356,4 +356,5 @@ public enum VigilPreferenceKeys {
     public static let hasCompletedOnboardingGuide = "vigil.hasCompletedOnboardingGuide"
     public static let hasCompletedSettingsTour = "vigil.hasCompletedSettingsTour"
     public static let showSessionTokenUsage = "vigil.showSessionTokenUsage"
+    public static let agyIslandQuestionReplyEnabled = "vigil.agyIslandQuestionReplyEnabled"
 }

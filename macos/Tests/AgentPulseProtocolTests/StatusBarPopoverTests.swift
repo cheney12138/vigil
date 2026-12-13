@@ -173,7 +173,7 @@ final class StatusBarPopoverTests: XCTestCase {
         ))
 
         let banner = StatusBarPopoverView.resolveLiveBanner(for: store)
-        XCTAssertEqual(banner.title, "经验沉淀发现 2 条新规则")
+        XCTAssertEqual(banner.title, "经验提取发现 2 条新规则")
         XCTAssertEqual(banner.actionLabel, "去查看 ↗")
         XCTAssertEqual(banner.tone, .accent)
         XCTAssertEqual(banner.action, .openExperience)
@@ -217,7 +217,7 @@ final class StatusBarPopoverTests: XCTestCase {
         ))
 
         let banner = StatusBarPopoverView.resolveLiveBanner(for: store)
-        XCTAssertEqual(banner.title, "经验沉淀 · 3 条待审规则")
+        XCTAssertEqual(banner.title, "经验提取 · 3 条待审规则")
         XCTAssertEqual(banner.actionLabel, "去审阅")
         XCTAssertEqual(banner.tone, .accentSubtle)
         XCTAssertEqual(banner.action, .openExperience)
@@ -253,7 +253,7 @@ final class StatusBarPopoverTests: XCTestCase {
             ts: 1_759_260_000_000
         ))
         let guardingBanner = StatusBarPopoverView.resolveLiveBanner(for: store)
-        XCTAssertEqual(guardingBanner.title, "守护中 · 监听 2 个工具")
+        XCTAssertEqual(guardingBanner.title, "运行中 · 监听 2 个工具")
         XCTAssertEqual(guardingBanner.tone, .idle)
 
         // 6d. Idle without ready sources

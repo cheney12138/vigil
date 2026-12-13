@@ -23,17 +23,9 @@ struct ManagedArtifactsView: View {
     var onUpgradeToL3: ((PolicyRulePrefillDraft) -> Void)? = nil
     var onNarrowPolicyGuard: ((ManagedArtifactItem) -> Void)? = nil
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var expandedItemIds: Set<String> = []
     @State private var confirmingUninstallItemId: String?
-    @State private var showAdvancedPurge: Bool = false
     @State private var dismissedLegacyAuditIds: Set<String> = []
-
-    private var expandCollapseAnimation: Animation {
-        reduceMotion
-            ? .easeOut(duration: 0.14)
-            : .spring(response: 0.24, dampingFraction: 0.84)
-    }
 
     private var snapshot: ManagedArtifactsSnapshot? {
         store.managedArtifacts
@@ -46,17 +38,14 @@ struct ManagedArtifactsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if showPageHeader {
-                SettingsPageHeader(
-                    title: "托管与卸载",
-                    subtitle: "实时盘点 Vigil 写入本机的全部 Hook、系统常驻提示、按需参考手册、自动脚本工具与执行前拦截规则。所有注入均明文可见、可单条撤回，也支持一键无痕卸载。"
-                )
+                SettingsPageHeader(title: "托管与卸载")
             }
 
             overviewSection
 
-            inventorySections
-
             uninstallCenterSection
+
+            inventorySections
         }
         .onAppear {
             if store.isConnected && store.managedArtifacts == nil {
@@ -79,37 +68,30 @@ struct ManagedArtifactsView: View {
         let isRefreshing = store.isManagedArtifactsRefreshing
         let isMigrating = store.inFlightManagedArtifactAction == "migrate"
 
-        return VigilSettingsSection("实时盘点", isFirst: true) {
+        return VigilSettingsSection("已安装文件", isFirst: true) {
             HStack(alignment: .center, spacing: 16) {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 4) {
                     if let snapshot {
                         overviewMetrics(for: snapshot)
                     } else if isRefreshing {
                         HStack(spacing: 8) {
                             ProgressView()
                                 .controlSize(.small)
-                            Text("正在扫描本机 Vigil 托管与外部注入状态…")
+                            Text("正在扫描本机托管状态…")
                                 .font(VigilSettingsTypography.rowTitle)
                                 .foregroundStyle(VigilSettingsTheme.rowTitle)
                         }
                     } else if !store.isConnected {
-                        Text("尚未连接守护进程")
+                        Text("尚未连接后台服务")
                             .font(VigilSettingsTypography.rowTitle)
                             .foregroundStyle(VigilSettingsTheme.rowTitle)
-                        Text("连接 Vigil Daemon 后将自动盘点本机全部外部注入、规范手册与物理拦截规则。")
-                            .font(VigilSettingsTypography.body)
+                        Text("连接后自动盘点本机托管文件。")
+                            .font(VigilSettingsTypography.caption)
                             .foregroundStyle(VigilSettingsTheme.rowDescription)
-                            .lineSpacing(2)
-                            .fixedSize(horizontal: false, vertical: true)
                     } else {
                         Text("等待扫描托管清单")
                             .font(VigilSettingsTypography.rowTitle)
                             .foregroundStyle(VigilSettingsTheme.rowTitle)
-                        Text("点击右侧「重新扫描」，实时盘点本机全部 Hook、效率策略与规范手册。")
-                            .font(VigilSettingsTypography.body)
-                            .foregroundStyle(VigilSettingsTheme.rowDescription)
-                            .lineSpacing(2)
-                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -126,29 +108,29 @@ struct ManagedArtifactsView: View {
                 .layoutPriority(1)
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 14)
+            .padding(.vertical, 12)
 
             if let snapshot, snapshot.summary.legacyCount > 0 {
                 VigilSettingsDivider()
 
-                HStack(alignment: .center, spacing: 14) {
-                    HStack(alignment: .top, spacing: 10) {
+                HStack(alignment: .center, spacing: 12) {
+                    HStack(alignment: .top, spacing: 8) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(VigilSettingsTypography.rowTitleStrong)
                             .foregroundStyle(PulsePalette.amber)
                             .frame(width: 18, alignment: .center)
                             .padding(.top, 2)
 
-                        Text("检测到旧版围栏或直接写在 AGENTS.md 中的历史沉淀，可一键自动迁回 ~/.vigil/handbook/（Vigil 手册目录）并清理原文件（保留手写内容且自动备份）")
+                        Text("发现旧版本写入的规则或 AGENTS.md 片段，可一键迁移至 ~/.vigil/handbook/（会自动备份）。")
                             .font(VigilSettingsTypography.body)
                             .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
-                            .lineSpacing(2.5)
+                            .lineSpacing(3)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                     VigilActionButton(
-                        title: isMigrating ? "迁回中…" : "一键自动迁回",
+                        title: isMigrating ? "迁移中…" : "一键迁移",
                         icon: isMigrating ? "hourglass" : "arrow.uturn.left.circle.fill",
                         tone: .primary
                     ) {
@@ -186,7 +168,7 @@ struct ManagedArtifactsView: View {
                         : PulsePalette.emerald.opacity(0.95)
                 )
                 .padding(.horizontal, 16)
-                .padding(.vertical, 11)
+                .padding(.vertical, 12)
             }
         }
     }
@@ -200,11 +182,11 @@ struct ManagedArtifactsView: View {
             ? " · 上次扫描 \(formattedTime(snapshot.scannedAt))"
             : ""
 
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .center, spacing: 6) {
                 Circle()
                     .fill(summary.activeCount > 0 ? PulsePalette.emerald : Color.white.opacity(0.45))
-                    .frame(width: 6.5, height: 6.5)
+                    .frame(width: 6, height: 6)
 
                 Text("已生效 \(summary.activeCount) 项")
                     .font(VigilSettingsTypography.rowTitleStrong)
@@ -234,16 +216,15 @@ struct ManagedArtifactsView: View {
                         .monospacedDigit()
                         .foregroundStyle(PulsePalette.amber)
                         .lineLimit(1)
-                        .help("包含破戒待升格、高误杀或休眠规则，建议查看下方生效成绩单并优化")
+                        .help("包含规则未生效、误报偏多或长期未触发的规则，建议查看下方统计并调整")
                 }
             }
 
-            Text("首轮常驻 ~\(summary.totalEstimatedTokens) tok（仅含系统常驻提示与手册索引）\(scanSuffix)")
+            Text("初始上下文约 \(VigilSettingsFormat.tokens(summary.totalEstimatedTokens, approximate: true))\(scanSuffix)")
                 .font(VigilSettingsTypography.caption)
                 .monospacedDigit()
                 .foregroundStyle(VigilSettingsTheme.rowDescription)
-                .lineSpacing(2)
-                .fixedSize(horizontal: false, vertical: true)
+                .help("仅统计每次对话固定加载的规则和文档目录，按需读取的正文不计入。")
         }
     }
 
@@ -276,7 +257,7 @@ struct ManagedArtifactsView: View {
 
                 if !legacyItems.isEmpty {
                     artifactSection(
-                        title: "历史散落沉淀（建议迁回）",
+                        title: "旧位置文件（建议移回统一目录）",
                         items: legacyItems,
                         actionLabel: "撤回",
                         categoryForBatchClear: .legacyRule
@@ -285,7 +266,7 @@ struct ManagedArtifactsView: View {
 
                 if !fenceItems.isEmpty {
                     artifactSection(
-                        title: "系统常驻提示（规范策略）",
+                        title: "全局规则文件",
                         items: fenceItems,
                         actionLabel: "撤回",
                         categoryForBatchClear: .efficiencyFence
@@ -294,7 +275,7 @@ struct ManagedArtifactsView: View {
 
                 if !handbookItems.isEmpty {
                     artifactSection(
-                        title: "按需参考手册",
+                        title: "参考文档",
                         items: handbookItems,
                         actionLabel: "移除",
                         categoryForBatchClear: nil
@@ -303,7 +284,7 @@ struct ManagedArtifactsView: View {
 
                 if !scriptItems.isEmpty {
                     artifactSection(
-                        title: "自动脚本工具",
+                        title: "快捷脚本",
                         items: scriptItems,
                         actionLabel: "卸载脚本",
                         categoryForBatchClear: nil
@@ -312,7 +293,7 @@ struct ManagedArtifactsView: View {
 
                 if !policyItems.isEmpty {
                     artifactSection(
-                        title: "执行前拦截规则",
+                        title: "命令拦截规则",
                         items: policyItems,
                         actionLabel: "移除",
                         categoryForBatchClear: .policyGuard
@@ -321,7 +302,7 @@ struct ManagedArtifactsView: View {
 
                 if !hookAndAgentItems.isEmpty {
                     artifactSection(
-                        title: "审批 Hook 与后台服务",
+                        title: "Hook 与后台服务",
                         items: hookAndAgentItems,
                         actionLabel: "卸载",
                         categoryForBatchClear: nil
@@ -333,26 +314,37 @@ struct ManagedArtifactsView: View {
 
     private var emptyInventorySection: some View {
         VigilSettingsSection("托管清单") {
-            HStack(alignment: .center, spacing: 12) {
+            HStack(alignment: .center, spacing: 10) {
                 Image(systemName: "checkmark.shield.fill")
                     .font(VigilSettingsTypography.cardTitle)
                     .foregroundStyle(PulsePalette.emerald)
-                    .frame(width: 22, alignment: .center)
+                    .frame(width: 20, alignment: .center)
 
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("当前无任何外部注入（零残留状态）")
-                        .font(VigilSettingsTypography.rowTitleStrong)
-                        .foregroundStyle(PulsePalette.emerald)
-                    Text("Vigil 未向任何 Agent 配置文件、规范手册、脚本目录或后台服务写入外部托管项。")
-                        .font(VigilSettingsTypography.body)
-                        .foregroundStyle(VigilSettingsTheme.rowDescription)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                Text("当前未向其他工具写入任何配置")
+                    .font(VigilSettingsTypography.rowTitleStrong)
+                    .foregroundStyle(PulsePalette.emerald)
 
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 14)
+            .padding(.vertical, 11)
+        }
+    }
+
+    private func hasPendingAttention(in items: [ManagedArtifactItem]) -> Bool {
+        items.contains { item in
+            if item.category == .legacyRule || item.status == .legacy {
+                return true
+            }
+            if let finding = store.legacyAuditFinding(forArtifact: item),
+               !dismissedLegacyAuditIds.contains(finding.id) {
+                return true
+            }
+            if let eff = item.effectiveness,
+               eff.status == .violated || eff.status == .highNoise {
+                return true
+            }
+            return false
         }
     }
 
@@ -365,21 +357,33 @@ struct ManagedArtifactsView: View {
         let removableItems = items.filter(\.removable)
         let batchActionKey = categoryForBatchClear.map { "category:\($0.rawValue)" }
         let isBatchInFlight = batchActionKey != nil && store.inFlightManagedArtifactAction == batchActionKey
+        let totalTokens = items.reduce(0) { $0 + max(0, $1.estimatedTokens ?? 0) }
+        let summaryText = totalTokens > 0
+            ? "\(items.count) 项 · \(VigilSettingsFormat.tokens(totalTokens, approximate: true))"
+            : "\(items.count) 项"
+        let needsAttention = hasPendingAttention(in: items)
 
-        return VigilSettingsSection(title) {
+        return VigilCollapsibleSection(
+            title,
+            summary: summaryText,
+            badge: needsAttention ? "待处理" : nil,
+            badgeTint: PulsePalette.amber,
+            defaultExpanded: needsAttention
+        ) {
             if let categoryForBatchClear, removableItems.count > 1 {
                 HStack(spacing: 10) {
-                    Text("共 \(items.count) 项托管记录，其中 \(removableItems.count) 项可单条或整类撤回")
+                    Text("\(removableItems.count) 项支持整类\(actionLabel)")
                         .font(VigilSettingsTypography.caption)
                         .monospacedDigit()
-                        .foregroundStyle(VigilSettingsTheme.rowDescription)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
 
                     Spacer(minLength: 0)
 
                     VigilActionButton(
                         title: isBatchInFlight ? "清理中…" : "整类\(actionLabel)",
                         icon: isBatchInFlight ? "hourglass" : "trash",
-                        tone: .neutral
+                        tone: .neutral,
+                        compact: true
                     ) {
                         store.uninstallManagedArtifacts(category: categoryForBatchClear)
                     }
@@ -387,7 +391,7 @@ struct ManagedArtifactsView: View {
                     .opacity(isBusy ? 0.60 : 1.0)
                 }
                 .padding(.horizontal, 16)
-                .padding(.vertical, 10)
+                .padding(.vertical, 8)
 
                 VigilSettingsDivider()
             }
@@ -401,6 +405,23 @@ struct ManagedArtifactsView: View {
         }
     }
 
+    private func artifactRowTooltip(for item: ManagedArtifactItem, shownPath: String) -> String {
+        var parts: [String] = []
+        if let prefix = metadataPrefix(for: item) {
+            parts.append(prefix)
+        }
+        if !item.description.isEmpty {
+            parts.append(item.description)
+        }
+        if !shownPath.isEmpty {
+            parts.append("位置：\(Self.annotatedPath(shownPath))")
+        }
+        if let lines = item.lineCount, lines > 0 {
+            parts.append("\(lines) 行")
+        }
+        return parts.joined(separator: "\n")
+    }
+
     private func artifactRow(_ item: ManagedArtifactItem, actionLabel: String) -> some View {
         let isExpanded = expandedItemIds.contains(item.id)
         let itemActionKey = "item:\(item.id)"
@@ -409,117 +430,75 @@ struct ManagedArtifactsView: View {
         let canPreview = nonEmpty(item.preview) != nil || !shownPath.isEmpty
         let isScriptFlow = Self.isExecutableScriptArtifact(item)
         let resolvedActionLabel = isScriptFlow ? "卸载脚本" : actionLabel
-        let metaPrefix = metadataPrefix(for: item)
+        let rowTooltip = artifactRowTooltip(for: item, shownPath: shownPath)
 
-        return VStack(alignment: .leading, spacing: 9) {
-            HStack(alignment: .top, spacing: 12) {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(alignment: .center, spacing: 7) {
-                        if let sourceId = nonEmpty(item.sourceId) {
-                            AgentLogoView(agentType: sourceId, isProcessing: false, size: 16)
-                        }
-
-                        Text(item.title.isEmpty ? item.id : item.title)
-                            .font(VigilSettingsTypography.rowTitleStrong)
-                            .foregroundStyle(VigilSettingsTheme.rowTitle)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        statusTag(for: item)
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .center, spacing: 10) {
+                HStack(alignment: .center, spacing: 7) {
+                    if let sourceId = nonEmpty(item.sourceId) {
+                        AgentLogoView(agentType: sourceId, isProcessing: false, size: 15)
                     }
 
-                    if !item.description.isEmpty {
-                        Text(item.description)
-                            .font(VigilSettingsTypography.body)
-                            .foregroundStyle(VigilSettingsTheme.rowDescription)
-                            .lineSpacing(2)
-                            .fixedSize(horizontal: false, vertical: true)
+                    Text(item.title.isEmpty ? item.id : item.title)
+                        .font(VigilSettingsTypography.rowTitleStrong)
+                        .foregroundStyle(VigilSettingsTheme.rowTitle)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    statusTag(for: item)
+
+                    if item.scope == .project {
+                        VigilSoftTag(title: scopeLabel(for: item))
                     }
 
-                    if let eff = item.effectiveness {
-                        effectivenessBar(eff, item: item)
+                    if let tok = item.estimatedTokens, tok > 0 {
+                        Text(VigilSettingsFormat.tokens(tok, approximate: true))
+                            .font(VigilSettingsTypography.codeMedium)
+                            .monospacedDigit()
+                            .foregroundStyle(PulsePalette.warn)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(alignment: .center, spacing: 8) {
-                            if let metaPrefix {
-                                Text(metaPrefix)
-                                    .font(VigilSettingsTypography.caption)
-                                    .foregroundStyle(VigilSettingsTheme.rowDescription)
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-                            }
-
-                            if let tok = item.estimatedTokens, tok > 0 {
-                                Text("~\(tok) tok")
-                                    .font(VigilSettingsTypography.codeMedium)
-                                    .monospacedDigit()
-                                    .foregroundStyle(PulsePalette.warn)
-                                    .fixedSize(horizontal: true, vertical: false)
-                            }
-
-                            if let lines = item.lineCount, lines > 0 {
-                                Text("\(lines) 行")
-                                    .font(VigilSettingsTypography.code)
-                                    .monospacedDigit()
-                                    .foregroundStyle(VigilSettingsTheme.metaText)
-                                    .fixedSize(horizontal: true, vertical: false)
-                            }
-
-                            if canPreview {
-                                VigilDisclosureLink(
-                                    title: isScriptFlow
-                                        ? (isExpanded ? "收起脚本" : "查看脚本")
-                                        : (isExpanded ? "收起原文" : "查看原文"),
-                                    isExpanded: isExpanded
-                                ) {
-                                    togglePreview(item.id)
-                                }
-                            }
+                    if canPreview {
+                        VigilDisclosureLink(
+                            title: isScriptFlow
+                                ? (isExpanded ? "收起脚本" : "查看脚本")
+                                : (isExpanded ? "收起原文" : "查看原文"),
+                            isExpanded: isExpanded
+                        ) {
+                            togglePreview(item.id)
                         }
-
-                        if !shownPath.isEmpty {
-                            HStack(spacing: 5) {
-                                Text(shownPath)
-                                    .font(VigilSettingsTypography.code)
-                                    .foregroundStyle(VigilSettingsTheme.metaText)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                    .textSelection(.enabled)
-
-                                if let dirNote = Self.directoryRoleAnnotation(for: shownPath) {
-                                    Text(dirNote)
-                                        .font(VigilSettingsTypography.caption)
-                                        .foregroundStyle(VigilSettingsTheme.metaText.opacity(0.88))
-                                        .lineLimit(1)
-                                        .fixedSize(horizontal: true, vertical: false)
-                                }
-                            }
-                        }
+                        .fixedSize(horizontal: true, vertical: false)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .help(rowTooltip)
 
                 if item.removable {
                     let isConfirmingThisRow = confirmingUninstallItemId == item.id
                     VigilActionButton(
                         title: isItemInFlight ? "处理中…" : (isConfirmingThisRow ? "收起确认" : resolvedActionLabel),
                         icon: isItemInFlight ? "hourglass" : (isConfirmingThisRow ? "xmark" : "arrow.uturn.backward"),
-                        tone: item.category == .legacyRule ? .destructive : .neutral
+                        tone: item.category == .legacyRule ? .destructive : .neutral,
+                        compact: true
                     ) {
-                        withAnimation(expandCollapseAnimation) {
-                            confirmingUninstallItemId = isConfirmingThisRow ? nil : item.id
-                        }
+                        confirmingUninstallItemId = isConfirmingThisRow ? nil : item.id
                     }
                     .disabled(isBusy)
                     .opacity(isBusy ? 0.60 : 1.0)
                     .layoutPriority(1)
                 } else {
-                    Text("只读托管")
+                    Text("只读")
                         .font(VigilSettingsTypography.caption)
-                        .foregroundStyle(VigilSettingsTheme.rowDescription)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
                         .fixedSize(horizontal: true, vertical: false)
                         .layoutPriority(1)
                 }
+            }
+
+            if let eff = item.effectiveness {
+                effectivenessBar(eff, item: item)
             }
 
             if let finding = store.legacyAuditFinding(forArtifact: item),
@@ -536,7 +515,7 @@ struct ManagedArtifactsView: View {
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 13)
+        .padding(.vertical, 10)
         .background(item.category == .legacyRule ? PulsePalette.amber.opacity(0.035) : Color.clear)
     }
 
@@ -560,16 +539,9 @@ struct ManagedArtifactsView: View {
                     .padding(.top, 1)
 
                 VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Text("版本复检提醒")
-                            .font(VigilSettingsTypography.captionStrong)
-                            .foregroundStyle(accent)
-
-                        Text("该规则当前保持原样生效，由您决定是否调整")
-                            .font(VigilSettingsTypography.caption)
-                            .foregroundStyle(VigilSettingsTheme.metaText)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                    Text("规则有新版本可复查")
+                        .font(VigilSettingsTypography.captionStrong)
+                        .foregroundStyle(accent)
 
                     Text(reasonText)
                         .font(VigilSettingsTypography.caption)
@@ -595,9 +567,7 @@ struct ManagedArtifactsView: View {
                     tone: .neutral,
                     compact: true
                 ) {
-                    withAnimation(expandCollapseAnimation) {
-                        _ = dismissedLegacyAuditIds.insert(finding.id)
-                    }
+                    _ = dismissedLegacyAuditIds.insert(finding.id)
                     store.keepLegacyAuditFinding(finding)
                 }
                 .disabled(isAuditInFlight)
@@ -645,16 +615,14 @@ struct ManagedArtifactsView: View {
                     compact: true
                 ) {
                     guard item.removable else { return }
-                    withAnimation(expandCollapseAnimation) {
-                        confirmingUninstallItemId = item.id
-                    }
+                    confirmingUninstallItemId = item.id
                 }
                 .disabled(isBusy || isAuditInFlight || !item.removable)
                 .opacity((isBusy || isAuditInFlight || !item.removable) ? 0.55 : 1.0)
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 9)
+        .padding(.vertical, 8)
         .background(
             RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
                 .fill(fillTint)
@@ -676,9 +644,7 @@ struct ManagedArtifactsView: View {
         case .openFile(let fileURL):
             AgentInstructionFileResolver.openFileURL(fileURL)
         case .togglePreview:
-            withAnimation(expandCollapseAnimation) {
-                togglePreview(item.id)
-            }
+            togglePreview(item.id)
         }
     }
 
@@ -686,6 +652,13 @@ struct ManagedArtifactsView: View {
         let previewText = nonEmpty(item.preview) ?? "（当前项未附带明文片段）"
 
         return VStack(alignment: .leading, spacing: 6) {
+            if !item.description.isEmpty {
+                Text(item.description)
+                    .font(VigilSettingsTypography.caption)
+                    .foregroundStyle(VigilSettingsTheme.rowDescription)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             HStack(spacing: 8) {
                 Text("目标位置")
                     .font(VigilSettingsTypography.captionMedium)
@@ -696,12 +669,23 @@ struct ManagedArtifactsView: View {
                     .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                    .textSelection(.enabled)
 
                 Spacer(minLength: 4)
 
+                if !shownPath.isEmpty {
+                    VigilGhostLinkButton(title: "复制路径", icon: "doc.on.doc") {
+                        store.copyToClipboard(shownPath, toast: "路径已复制")
+                    }
+                }
+
+                if nonEmpty(item.preview) != nil {
+                    VigilGhostLinkButton(title: "复制原文", icon: "doc.on.clipboard") {
+                        store.copyToClipboard(previewText, toast: "原文已复制")
+                    }
+                }
+
                 if let updatedAt = item.updatedAt, updatedAt > 0 {
-                    Text("更新于 \(formattedTime(updatedAt))")
+                    Text(formattedTime(updatedAt))
                         .font(VigilSettingsTypography.code)
                         .monospacedDigit()
                         .foregroundStyle(VigilSettingsTheme.metaText)
@@ -712,7 +696,6 @@ struct ManagedArtifactsView: View {
                 .font(VigilSettingsTypography.code)
                 .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
                 .lineSpacing(3)
-                .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(10)
@@ -721,7 +704,7 @@ struct ManagedArtifactsView: View {
                         .fill(VigilSettingsTheme.codeSurface)
                 )
         }
-        .padding(.top, 2)
+        .padding(.top, 4)
     }
 
     private func singleItemUninstallConfirmBanner(
@@ -745,8 +728,8 @@ struct ManagedArtifactsView: View {
                         .truncationMode(.tail)
 
                     Text(shownPath.isEmpty
-                        ? "移除前自动备份到 ~/.vigil/backups/（Vigil 备份目录），可在备份目录找回。"
-                        : "将从 \(Self.annotatedPath(shownPath)) 安全移除（改动前自动备份到 ~/.vigil/backups/（Vigil 备份目录））。")
+                        ? "移除前将自动备份到 ~/.vigil/backups/，可在备份目录找回。"
+                        : "将从 \(Self.annotatedPath(shownPath)) 移除，改动前自动备份到 ~/.vigil/backups/。")
                         .font(VigilSettingsTypography.caption)
                         .foregroundStyle(VigilSettingsTheme.rowDescription)
                         .lineLimit(2)
@@ -760,9 +743,7 @@ struct ManagedArtifactsView: View {
                         tone: .neutral,
                         compact: true
                     ) {
-                        withAnimation(expandCollapseAnimation) {
-                            confirmingUninstallItemId = nil
-                        }
+                        confirmingUninstallItemId = nil
                     }
 
                     VigilActionButton(
@@ -780,7 +761,7 @@ struct ManagedArtifactsView: View {
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 9)
+        .padding(.vertical, 8)
         .background(
             RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
                 .fill(PulsePalette.coral.opacity(0.08))
@@ -802,10 +783,10 @@ struct ManagedArtifactsView: View {
         let isActionDisabled = isBusy || (suggestion == .uninstallDormant && !item.removable)
 
         HStack(alignment: .center, spacing: 8) {
-            HStack(spacing: 5) {
+            HStack(spacing: 4) {
                 Circle()
                     .fill(statusColor)
-                    .frame(width: 5.5, height: 5.5)
+                    .frame(width: 6, height: 6)
 
                 Text(badgeText)
                     .font(VigilSettingsTypography.captionStrong)
@@ -818,9 +799,10 @@ struct ManagedArtifactsView: View {
                 Text(eff.detail)
                     .font(VigilSettingsTypography.caption)
                     .foregroundStyle(VigilSettingsTheme.rowDescription)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .help(eff.detail)
             } else {
                 Spacer(minLength: 0)
             }
@@ -828,6 +810,7 @@ struct ManagedArtifactsView: View {
             if let suggestion {
                 EffectivenessSuggestionButton(
                     title: suggestion.title,
+                    icon: suggestion.icon,
                     tint: suggestion.tint,
                     tooltip: suggestion.tooltip(for: item),
                     isDisabled: isActionDisabled
@@ -836,8 +819,8 @@ struct ManagedArtifactsView: View {
                 }
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
         .background(
             RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
                 .fill(VigilSettingsTheme.insetSurface)
@@ -857,9 +840,7 @@ struct ManagedArtifactsView: View {
             routeToNarrow(for: item)
         case .uninstallDormant:
             guard item.removable else { return }
-            withAnimation(expandCollapseAnimation) {
-                confirmingUninstallItemId = item.id
-            }
+            confirmingUninstallItemId = item.id
         }
     }
 
@@ -899,9 +880,9 @@ struct ManagedArtifactsView: View {
     private func defaultEffectivenessBadgeLabel(_ status: ArtifactEffectivenessStatus) -> String {
         switch status {
         case .effective: return "已验证有效"
-        case .violated: return "出现破戒"
-        case .highNoise: return "误杀偏高"
-        case .dormant: return "长期休眠"
+        case .violated: return "规则未生效"
+        case .highNoise: return "误报偏多"
+        case .dormant: return "长期未触发"
         case .observing: return "观察中"
         }
     }
@@ -912,7 +893,7 @@ struct ManagedArtifactsView: View {
         case .active:
             EmptyView()
         case .legacy:
-            VigilStatusBadge(title: "待迁回", tint: PulsePalette.amber)
+            VigilStatusBadge(title: "待迁移", tint: PulsePalette.amber)
         case .missing:
             VigilStatusBadge(title: "目标缺失", tint: PulsePalette.warn)
         }
@@ -936,70 +917,47 @@ struct ManagedArtifactsView: View {
 
     // MARK: - 分组 3：安全卸载中心
 
+    @ViewBuilder
     private var uninstallCenterSection: some View {
         let isExternalUninstalling = store.inFlightManagedArtifactAction == "all:external_only"
         let isPurging = store.inFlightManagedArtifactAction == "all:purge_local_data"
 
-        return VigilSettingsSection("一键卸载") {
+        VigilSettingsSection("一键卸载") {
             VigilSettingsRow(
-                title: "无痕撤回全部外部注入",
-                description: "移除所有 Agent Hook、Pi Beacon、开机自启、规范策略、按需参考手册软链接、自动脚本工具与外部登记规则（改动前自动备份到 ~/.vigil/backups/（Vigil 备份目录））；保留 ~/.vigil/handbook/（Vigil 手册目录）沉淀手册与历史数据库。"
+                title: "移除全部 Vigil 写入的配置",
+                description: "移除全部 Hook 与写入的规则，保留本地历史与文档",
+                tooltip: "移除前自动备份至 ~/.vigil/backups/；保留 ~/.vigil/handbook/ 手册与本地历史数据库。"
             ) {
                 TwoStepDangerousActionControl(
-                    idleTitle: "无痕撤回全部注入",
-                    confirmTitle: "确认撤回外部注入",
-                    inFlightTitle: "撤回中…",
+                    idleTitle: "移除全部写入配置",
+                    confirmTitle: "确认移除配置",
+                    inFlightTitle: "移除中…",
                     isInFlight: isExternalUninstalling,
                     isDisabled: isBusy
                 ) {
                     store.uninstallAllManagedArtifacts(mode: .externalOnly)
                 }
             }
+        }
 
-            VigilSettingsDivider()
-
-            Button {
-                showAdvancedPurge.toggle()
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(VigilSettingsTypography.control)
-                        .foregroundStyle(VigilSettingsTheme.metaText)
-
-                    Text(showAdvancedPurge ? "收起高级清理选项" : "展开高级清理选项")
-                        .font(VigilSettingsTypography.control)
-                        .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
-
-                    Spacer(minLength: 0)
-
-                    Image(systemName: showAdvancedPurge ? "chevron.up" : "chevron.down")
-                        .font(VigilSettingsTypography.captionStrong)
-                        .foregroundStyle(VigilSettingsTheme.metaText)
-                }
-                .contentShape(Rectangle())
-                .padding(.horizontal, 16)
-                .padding(.vertical, 11)
-            }
-            .buttonStyle(.plain)
-            .focusable(false)
-            .focusEffectDisabled()
-
-            if showAdvancedPurge {
-                VigilSettingsDivider()
-
-                VigilSettingsRow(
-                    title: "彻底抹除全部 Vigil 本地数据",
-                    description: "在完成外部无痕撤回后，进一步永久删除 ~/.vigil/（Vigil 数据目录）、~/.agentpulse/（旧版数据目录）与 ~/.smartflow/trace.db（旧版规则与轨迹库）全部本地历史数据（不可恢复）。"
+        VigilCollapsibleSection(
+            "高级清理：删除全部本地历史数据",
+            summary: "永久清空本地数据库与手册",
+            topPadding: 10
+        ) {
+            VigilSettingsRow(
+                title: "删除全部 Vigil 本地数据",
+                description: "移除全部写入的配置并永久删除本地数据（不可恢复）",
+                tooltip: "永久删除 ~/.vigil/、~/.agentpulse/ 与 ~/.smartflow/trace.db 中的全部本地历史数据。"
+            ) {
+                TwoStepDangerousActionControl(
+                    idleTitle: "删除全部本地数据",
+                    confirmTitle: "确认永久删除",
+                    inFlightTitle: "删除中…",
+                    isInFlight: isPurging,
+                    isDisabled: isBusy
                 ) {
-                    TwoStepDangerousActionControl(
-                        idleTitle: "彻底抹除本地数据",
-                        confirmTitle: "确认永久抹除",
-                        inFlightTitle: "抹除中…",
-                        isInFlight: isPurging,
-                        isDisabled: isBusy
-                    ) {
-                        store.uninstallAllManagedArtifacts(mode: .purgeLocalData)
-                    }
+                    store.uninstallAllManagedArtifacts(mode: .purgeLocalData)
                 }
             }
         }
@@ -1054,7 +1012,7 @@ struct ManagedArtifactsView: View {
     static func handbookSkillTagMeta(for item: ManagedArtifactItem) -> (title: String, tint: Color)? {
         guard item.category == .handbookSkill else { return nil }
         if isExecutableScriptArtifact(item) {
-            return ("脚本工具流", PulsePalette.violet)
+            return ("快捷脚本", PulsePalette.violet)
         }
         return ("规范手册", PulsePalette.emerald)
     }
@@ -1085,12 +1043,9 @@ struct ManagedArtifactsView: View {
     }
 
     private func formattedTime(_ rawTimestamp: Double) -> String {
-        guard rawTimestamp > 0 else { return "--:--" }
-        let seconds = rawTimestamp > 1_000_000_000_000 ? rawTimestamp / 1000.0 : rawTimestamp
-        let date = Date(timeIntervalSince1970: seconds)
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm"
-        return formatter.string(from: date)
+        guard rawTimestamp > 0 else { return "--" }
+        let epochMs = rawTimestamp > 1_000_000_000_000 ? Int64(rawTimestamp) : Int64(rawTimestamp * 1000.0)
+        return VigilSettingsFormat.shortDateTime(epochMs)
     }
 }
 
@@ -1202,11 +1157,20 @@ enum ArtifactEffectivenessAction: String, Equatable, Sendable {
     var title: String {
         switch self {
         case .upgradeL3:
-            return "↗ 转为执行前拦截"
+            return "转为执行前拦截"
         case .narrowOrRemove:
-            return "↗ 建议收窄"
+            return "建议收窄"
         case .uninstallDormant:
             return "可卸载减负"
+        }
+    }
+
+    var icon: String? {
+        switch self {
+        case .upgradeL3, .narrowOrRemove:
+            return "arrow.up.right"
+        case .uninstallDormant:
+            return nil
         }
     }
 
@@ -1224,15 +1188,15 @@ enum ArtifactEffectivenessAction: String, Equatable, Sendable {
     func tooltip(for item: ManagedArtifactItem) -> String {
         switch self {
         case .upgradeL3:
-            return "前往「审批与门禁」并预填执行前拦截规则草稿"
+            return "前往「安全拦截」并预填命令拦截规则草稿"
         case .narrowOrRemove:
             if item.category == .policyGuard {
-                return "前往「审批与门禁」定位并收窄对应拦截规则"
+                return "前往「安全拦截」定位并收窄对应拦截规则"
             }
             return "打开对应托管文件以收窄或精简规则范围"
         case .uninstallDormant:
             return item.removable
-                ? "触发单条安全卸载二次确认，移除长期休眠项"
+                ? "触发单条卸载二次确认，移除长期未触发项"
                 : "当前项为只读托管，暂不支持卸载"
         }
     }
@@ -1246,29 +1210,37 @@ enum ArtifactNarrowActionRoute: Equatable {
 
 private struct EffectivenessSuggestionButton: View {
     let title: String
+    var icon: String? = nil
     let tint: Color
     let tooltip: String
     let isDisabled: Bool
     let action: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
 
     var body: some View {
         Button(action: action) {
-            Text(title)
-                .font(VigilSettingsTypography.captionStrong)
-                .foregroundStyle(tint.opacity(isDisabled ? 0.50 : (isHovered ? 1.0 : 0.92)))
-                .lineLimit(1)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 3.5)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(tint.opacity(isHovered && !isDisabled ? 0.20 : 0.12))
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .stroke(tint.opacity(isHovered && !isDisabled ? 0.42 : 0.20), lineWidth: 1)
-                        )
-                )
+            HStack(spacing: 4) {
+                if let icon {
+                    Image(systemName: icon)
+                        .font(VigilSettingsTypography.captionStrong)
+                }
+                Text(title)
+                    .font(VigilSettingsTypography.captionStrong)
+                    .lineLimit(1)
+            }
+            .foregroundStyle(tint.opacity(isDisabled ? 0.50 : (isHovered ? 1.0 : 0.92)))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                    .fill(tint.opacity(isHovered && !isDisabled ? 0.20 : 0.12))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                            .stroke(tint.opacity(isHovered && !isDisabled ? 0.42 : 0.20), lineWidth: 1)
+                    )
+            )
         }
         .buttonStyle(.plain)
         .fixedSize(horizontal: true, vertical: false)
@@ -1277,19 +1249,11 @@ private struct EffectivenessSuggestionButton: View {
         .disabled(isDisabled)
         .onHover { hovering in
             isHovered = hovering
-            if hovering && !isDisabled {
-                NSCursor.pointingHand.set()
-            } else {
-                NSCursor.arrow.set()
-            }
         }
         .onDisappear {
-            if isHovered {
-                isHovered = false
-                NSCursor.arrow.set()
-            }
+            isHovered = false
         }
-        .animation(.easeOut(duration: 0.12), value: isHovered)
+        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isHovered)
         .help(tooltip)
     }
 }

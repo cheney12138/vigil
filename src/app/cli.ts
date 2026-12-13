@@ -4,10 +4,20 @@ import { basename, resolve as resolvePath, join as joinPath } from 'node:path';
 import { homedir } from 'node:os';
 import { copyFile, mkdir, open, readFile, rm } from 'node:fs/promises';
 
-import { SessionEngine, classifyAction, normalizeErrorFingerprint } from '../domain/index.js';
+import {
+  SessionEngine,
+  assembleFlightTimeline,
+  buildFlightAnchorLabel,
+  buildImmuneAuditSummarySnapshot,
+  classifyAction,
+  normalizeErrorFingerprint,
+} from '../domain/index.js';
 import type {
   ArtifactUninstallMode,
   DiscoveredSession,
+  FlightAnchorEntry,
+  FlightAnchorKind,
+  ImmuneTraceRecord,
   ManagedArtifactCategory,
 } from '../domain/types.js';
 import { defaultAntigravityRoot } from '../adapters/antigravity/index.js';
@@ -60,6 +70,9 @@ import {
 } from '../adapters/diagnoser/index.js';
 import { OpenAISemanticJudgeAdapter } from '../adapters/diagnoser/openai-semantic-judge.js';
 import { GitGroundTruthAdapter } from '../adapters/git-ground-truth/index.js';
+import { GitWaveCheckpointAdapter } from '../adapters/git-ground-truth/wave-checkpoint.js';
+import { readImmuneRuleModesSync } from '../adapters/headless-steering/fs-steering-store.js';
+import { createImmuneTraceStore } from '../adapters/smartflow/immune-trace-store.js';
 import { FsPolicyEvaluator } from '../adapters/policy/fs-policy-loader.js';
 import { SqliteTrapMemoryAdapter } from '../adapters/smartflow/trap-memory.js';
 import {
@@ -114,6 +127,14 @@ import {
   installPiBeaconFile,
 } from './daemon/source-registry.js';
 import { installHarnessPack, type HarnessPackSourceId } from './harness-pack.js';
+import {
+  runContextAblationCommand,
+  runGoldenExportCommand,
+  runHygieneAuditCommand,
+  runImmuneAuditCommand,
+  runImmuneTraceCommand,
+  runTopologySummaryCommand,
+} from './immune-cli.js';
 import {
   LiveDaemon,
   archiveWorkbenchAssetsForUninstalledItems,
@@ -171,6 +192,14 @@ const USAGE = `Vigil — 面向 Coding Agent 的离线回放诊断器
   install-harness-pack [--agent <all|pi|antigravity|claude|codex|workbuddy|copilot>] [--uninstall]  安装/卸载 Agent 阶段清单与并行协作效率约定包
   install-launch-agent [--uninstall]  安装/卸载 macOS LaunchAgent（开机自启 + 崩溃自动拉起）
   artifacts <status|migrate|uninstall> [options]  盘点、迁移或无痕卸载 Vigil 托管产出物（默认保留本地历史库）
+  immune-audit [--since-days N] [--db <path>] [--json]  汇总 Shadow/Immune 规则命中率、假阳性率与晋升就绪度
+  immune-status [--days N] [--db <path>] [--json]      查看铁证免疫规则实时生效模式（shadow / soft_block）与近 N 天审计状态
+  immune-trace <traceId> [--db <path>] [--json]         查看单条免疫追溯记录的证据链、反事实结论与反馈
+  flight-timeline [--cwd <dir>] [--wave <waveId>] [--limit N] [--json]  查看指定仓库的黑匣子多锚点时间轴
+  topology [--since-days N] [--db <path>] [--json]      查看多代理拓扑核验与卡死短板汇总
+  ablation [--days N] [--project <dir>] [--json]        扫描本机 Skill 与指令文档，输出僵尸清单与可转硬门禁报告
+  hygiene-audit [--since-days N] [--db <path>] [--json] 汇总会话换窗与压缩卫生审计账单（采纳率与误报率）
+  golden export <traceId> [--session-file <path>] [--case-id <id>] [--db <path>]  导出脱敏后的 Golden 用例模板
   copilot-hook --event <name>         GitHub Copilot CLI Hook 入口：stdin 读 JSON，fail-open 输出决策
   hook pre-tool                       AGY PreToolUse Hook 入口：stdin 读 JSON，stdout 写 decision
   hook agy-post-tool                  AGY PostToolUse Hook 入口：stdin 读 JSON，暂存文件避坑纸条并输出 {}
@@ -250,7 +279,7 @@ artifacts 选项:
   npm run replay -- install-pi-beacon
 `;
 
-type CliCommand =
+export type CliCommand =
   | 'list'
   | 'replay'
   | 'eval'
@@ -267,6 +296,14 @@ type CliCommand =
   | 'install-harness-pack'
   | 'install-launch-agent'
   | 'artifacts'
+  | 'immune-audit'
+  | 'immune-status'
+  | 'immune-trace'
+  | 'flight-timeline'
+  | 'topology'
+  | 'ablation'
+  | 'hygiene-audit'
+  | 'golden-export'
   | 'copilot-hook'
   | 'hook-pre-tool'
   | 'hook-agy-post-tool'
@@ -287,7 +324,7 @@ type ListAgentFilter =
   | 'dsh'
   | 'copilot';
 
-interface CliOptions {
+export interface CliOptions {
   readonly command: CliCommand;
   readonly path?: string;
   readonly limit: number;
@@ -324,6 +361,17 @@ interface CliOptions {
   readonly artifactUninstallMode?: ArtifactUninstallMode;
   readonly homeDir?: string;
   readonly vigilRoot?: string;
+  readonly sinceDays?: number;
+  readonly days?: number;
+  readonly projectDirs?: readonly string[];
+  readonly dbPath?: string;
+  readonly traceId?: string;
+  readonly sessionFile?: string;
+  readonly caseId?: string;
+  readonly maxFacts?: number;
+  readonly cwd?: string;
+  readonly waveId?: string;
+  readonly guardConfigPath?: string;
 }
 
 const VALID_ARTIFACT_CATEGORIES: ReadonlySet<string> = new Set([
@@ -366,6 +414,17 @@ function parsePositiveInt(flag: string, raw: string | undefined): number {
   const parsed = Number.parseInt(raw, 10);
   if (!Number.isFinite(parsed) || parsed <= 0) {
     throw new UsageError(`${flag} 需要正整数，收到：${raw}`);
+  }
+  return parsed;
+}
+
+function parsePositiveNumber(flag: string, raw: string | undefined): number {
+  if (raw === undefined) {
+    throw new UsageError(`${flag} 需要一个正数值`);
+  }
+  const parsed = Number.parseFloat(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    throw new UsageError(`${flag} 需要大于 0 的数字，收到：${raw}`);
   }
   return parsed;
 }
@@ -454,7 +513,7 @@ function parseDurationMs(raw: string | undefined): number {
   return ms;
 }
 
-function parseArgs(argv: readonly string[]): CliOptions {
+export function parseArgs(argv: readonly string[]): CliOptions {
   const rest: string[] = [];
   let json = false;
   let verbose = false;
@@ -488,6 +547,16 @@ function parseArgs(argv: readonly string[]): CliOptions {
   let artifactUninstallMode: ArtifactUninstallMode | undefined;
   let homeDir: string | undefined;
   let vigilRoot: string | undefined;
+  let sinceDays: number | undefined;
+  let days: number | undefined;
+  const projectDirs: string[] = [];
+  let dbPath: string | undefined;
+  let sessionFile: string | undefined;
+  let caseId: string | undefined;
+  let maxFacts: number | undefined;
+  let cwd: string | undefined;
+  let waveId: string | undefined;
+  let guardConfigPath: string | undefined;
 
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]!;
@@ -558,6 +627,56 @@ function parseArgs(argv: readonly string[]): CliOptions {
       case '--vigil-root': {
         index += 1;
         vigilRoot = parseNonEmpty('--vigil-root', argv[index]);
+        break;
+      }
+      case '--since-days': {
+        index += 1;
+        sinceDays = parsePositiveNumber('--since-days', argv[index]);
+        break;
+      }
+      case '--days': {
+        index += 1;
+        days = parsePositiveNumber('--days', argv[index]);
+        break;
+      }
+      case '--project': {
+        index += 1;
+        projectDirs.push(parseNonEmpty('--project', argv[index]));
+        break;
+      }
+      case '--db': {
+        index += 1;
+        dbPath = parseNonEmpty('--db', argv[index]);
+        break;
+      }
+      case '--session-file': {
+        index += 1;
+        sessionFile = parseNonEmpty('--session-file', argv[index]);
+        break;
+      }
+      case '--case-id': {
+        index += 1;
+        caseId = parseNonEmpty('--case-id', argv[index]);
+        break;
+      }
+      case '--max-facts': {
+        index += 1;
+        maxFacts = parsePositiveInt('--max-facts', argv[index]);
+        break;
+      }
+      case '--cwd': {
+        index += 1;
+        cwd = parseNonEmpty('--cwd', argv[index]);
+        break;
+      }
+      case '--wave': {
+        index += 1;
+        waveId = parseNonEmpty('--wave', argv[index]);
+        break;
+      }
+      case '--guard-config': {
+        index += 1;
+        guardConfigPath = parseNonEmpty('--guard-config', argv[index]);
         break;
       }
       case '--limit': {
@@ -716,6 +835,26 @@ function parseArgs(argv: readonly string[]): CliOptions {
           homeDir = parseNonEmpty('--home', arg.slice('--home='.length));
         } else if (arg.startsWith('--vigil-root=')) {
           vigilRoot = parseNonEmpty('--vigil-root', arg.slice('--vigil-root='.length));
+        } else if (arg.startsWith('--since-days=')) {
+          sinceDays = parsePositiveNumber('--since-days', arg.slice('--since-days='.length));
+        } else if (arg.startsWith('--days=')) {
+          days = parsePositiveNumber('--days', arg.slice('--days='.length));
+        } else if (arg.startsWith('--project=')) {
+          projectDirs.push(parseNonEmpty('--project', arg.slice('--project='.length)));
+        } else if (arg.startsWith('--db=')) {
+          dbPath = parseNonEmpty('--db', arg.slice('--db='.length));
+        } else if (arg.startsWith('--session-file=')) {
+          sessionFile = parseNonEmpty('--session-file', arg.slice('--session-file='.length));
+        } else if (arg.startsWith('--case-id=')) {
+          caseId = parseNonEmpty('--case-id', arg.slice('--case-id='.length));
+        } else if (arg.startsWith('--max-facts=')) {
+          maxFacts = parsePositiveInt('--max-facts', arg.slice('--max-facts='.length));
+        } else if (arg.startsWith('--cwd=')) {
+          cwd = parseNonEmpty('--cwd', arg.slice('--cwd='.length));
+        } else if (arg.startsWith('--wave=')) {
+          waveId = parseNonEmpty('--wave', arg.slice('--wave='.length));
+        } else if (arg.startsWith('--guard-config=')) {
+          guardConfigPath = parseNonEmpty('--guard-config', arg.slice('--guard-config='.length));
         } else if (arg.startsWith('-')) {
           throw new UsageError(`未知选项：${arg}`);
         } else {
@@ -759,6 +898,16 @@ function parseArgs(argv: readonly string[]): CliOptions {
     artifactUninstallMode,
     homeDir,
     vigilRoot,
+    sinceDays,
+    days,
+    ...(projectDirs.length > 0 ? { projectDirs } : {}),
+    dbPath,
+    sessionFile,
+    caseId,
+    maxFacts,
+    cwd,
+    waveId,
+    guardConfigPath,
   };
   if (command === undefined) {
     return { ...base, command: 'help' };
@@ -815,6 +964,74 @@ function parseArgs(argv: readonly string[]): CliOptions {
       throw new UsageError(`artifacts ${sub} 不接受额外位置参数：${positional.slice(1).join(' ')}`);
     }
     return { ...base, command: 'artifacts', artifactsAction: sub };
+  }
+  if (command === 'immune-audit') {
+    if (positional.length > 0) {
+      throw new UsageError(`immune-audit 不接受位置参数，多余参数：${positional.join(' ')}`);
+    }
+    return { ...base, command: 'immune-audit' };
+  }
+  if (command === 'immune-status') {
+    if (positional.length > 0) {
+      throw new UsageError(`immune-status 不接受位置参数，多余参数：${positional.join(' ')}`);
+    }
+    return { ...base, command: 'immune-status' };
+  }
+  if (command === 'flight-timeline') {
+    if (positional.length > 0) {
+      throw new UsageError(`flight-timeline 不接受位置参数，多余参数：${positional.join(' ')}`);
+    }
+    return { ...base, command: 'flight-timeline' };
+  }
+  if (command === 'topology') {
+    if (positional.length > 0) {
+      throw new UsageError(`topology 不接受位置参数，多余参数：${positional.join(' ')}`);
+    }
+    return { ...base, command: 'topology' };
+  }
+  if (command === 'ablation') {
+    if (positional.length > 0) {
+      throw new UsageError(`ablation 不接受位置参数，多余参数：${positional.join(' ')}`);
+    }
+    return { ...base, command: 'ablation' };
+  }
+  if (command === 'hygiene-audit') {
+    if (positional.length > 0) {
+      throw new UsageError(`hygiene-audit 不接受位置参数，多余参数：${positional.join(' ')}`);
+    }
+    return { ...base, command: 'hygiene-audit' };
+  }
+  if (command === 'immune-trace') {
+    const traceId = positional[0];
+    if (traceId === undefined || traceId.trim().length === 0) {
+      throw new UsageError('immune-trace 需要 traceId，例如：immune-trace it_0123456789abcdef');
+    }
+    if (positional.length > 1) {
+      throw new UsageError(
+        `immune-trace 只接受一个 traceId，多余参数：${positional.slice(1).join(' ')}`,
+      );
+    }
+    return { ...base, command: 'immune-trace', traceId: traceId.trim() };
+  }
+  if (command === 'golden') {
+    const sub = positional[0];
+    if (sub !== 'export') {
+      throw new UsageError(
+        sub === undefined
+          ? 'golden 需要子命令：export <traceId>'
+          : `未知 golden 子命令：${sub}（仅支持 export）`,
+      );
+    }
+    const traceId = positional[1];
+    if (traceId === undefined || traceId.trim().length === 0) {
+      throw new UsageError('golden export 需要 traceId，例如：golden export it_0123456789abcdef');
+    }
+    if (positional.length > 2) {
+      throw new UsageError(
+        `golden export 只接受一个 traceId，多余参数：${positional.slice(2).join(' ')}`,
+      );
+    }
+    return { ...base, command: 'golden-export', traceId: traceId.trim() };
   }
   if (command === 'hook') {
     const sub = positional[0];
@@ -2681,6 +2898,84 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     if (options.command === 'artifacts') {
       return await runArtifacts(options);
     }
+    if (options.command === 'immune-audit') {
+      return runImmuneAuditCommand({
+        ...(options.sinceDays === undefined ? {} : { sinceDays: options.sinceDays }),
+        ...(options.dbPath === undefined ? {} : { dbPath: options.dbPath }),
+        json: options.json,
+      });
+    }
+    if (options.command === 'immune-status') {
+      return runImmuneStatusCommand({
+        ...(options.days !== undefined
+          ? { days: options.days }
+          : options.sinceDays !== undefined
+            ? { days: options.sinceDays }
+            : {}),
+        ...(options.dbPath === undefined ? {} : { dbPath: options.dbPath }),
+        ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
+        ...(options.guardConfigPath === undefined
+          ? {}
+          : { guardConfigPath: options.guardConfigPath }),
+        json: options.json,
+      });
+    }
+    if (options.command === 'flight-timeline') {
+      return await runFlightTimelineCommand({
+        ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+        ...(options.waveId === undefined ? {} : { waveId: options.waveId }),
+        limit: options.limit,
+        json: options.json,
+      });
+    }
+    if (options.command === 'topology') {
+      return runTopologySummaryCommand({
+        ...(options.sinceDays === undefined ? {} : { sinceDays: options.sinceDays }),
+        ...(options.dbPath === undefined ? {} : { dbPath: options.dbPath }),
+        json: options.json,
+      });
+    }
+    if (options.command === 'ablation') {
+      const windowDays = options.days ?? options.sinceDays;
+      const resolvedProjectDirs =
+        options.projectDirs !== undefined && options.projectDirs.length > 0
+          ? options.projectDirs
+          : [process.cwd()];
+      const res = await runContextAblationCommand({
+        ...(windowDays === undefined ? {} : { windowDays }),
+        projectDirs: resolvedProjectDirs,
+        json: options.json,
+        ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
+        ...(options.vigilRoot === undefined ? {} : { vigilRoot: options.vigilRoot }),
+      });
+      process.stdout.write(res.output);
+      return res.exitCode;
+    }
+    if (options.command === 'hygiene-audit') {
+      const res = runHygieneAuditCommand({
+        ...(options.sinceDays === undefined ? {} : { sinceDays: options.sinceDays }),
+        ...(options.dbPath === undefined ? {} : { dbPath: options.dbPath }),
+        json: options.json,
+      });
+      process.stdout.write(res.output);
+      return res.exitCode;
+    }
+    if (options.command === 'immune-trace') {
+      return runImmuneTraceCommand({
+        traceId: options.traceId ?? '',
+        ...(options.dbPath === undefined ? {} : { dbPath: options.dbPath }),
+        json: options.json,
+      });
+    }
+    if (options.command === 'golden-export') {
+      return await runGoldenExportCommand({
+        traceId: options.traceId ?? '',
+        ...(options.dbPath === undefined ? {} : { dbPath: options.dbPath }),
+        ...(options.sessionFile === undefined ? {} : { sessionFile: options.sessionFile }),
+        ...(options.caseId === undefined ? {} : { caseId: options.caseId }),
+        ...(options.maxFacts === undefined ? {} : { maxFacts: options.maxFacts }),
+      });
+    }
     if (options.command === 'hook-pre-tool') {
       return await runHookPreTool();
     }
@@ -2714,6 +3009,166 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     }
     return 1;
   }
+}
+
+function formatAnchorKindLabel(kind: FlightAnchorKind): string {
+  switch (kind) {
+    case 'wave_start':
+      return '波次开始';
+    case 'pre_compact':
+      return '压缩前';
+    case 'pre_subagent_merge':
+      return '合流前';
+    case 'pre_immune_action':
+      return '熔断前';
+  }
+}
+
+export async function runFlightTimelineCommand(options: {
+  readonly cwd?: string;
+  readonly waveId?: string;
+  readonly limit?: number;
+  readonly json?: boolean;
+  readonly stdout?: { write(chunk: string): void };
+} = {}): Promise<number> {
+  const stdout = options.stdout ?? process.stdout;
+  const cwd = options.cwd ?? process.cwd();
+  const adapter = new GitWaveCheckpointAdapter();
+  let summaries: readonly import('../ports/index.js').WaveCheckpointPersistedSummary[] = [];
+  try {
+    summaries = await adapter.listForRepo(cwd);
+  } catch {
+    summaries = [];
+  }
+  const records: FlightAnchorEntry[] = summaries.map((summary) => {
+    const anchorKind: FlightAnchorKind = summary.anchorKind ?? 'wave_start';
+    return {
+      checkpointId: summary.checkpointId,
+      waveId: summary.waveId,
+      ...(summary.sessionId !== undefined ? { sessionId: summary.sessionId } : {}),
+      anchorKind,
+      label: summary.label?.trim() || buildFlightAnchorLabel(anchorKind),
+      capturedAt: summary.capturedAt,
+      treeSha: summary.treeSha ?? '',
+      status: summary.status,
+      ...(summary.noCodeDiff !== undefined ? { noCodeDiff: summary.noCodeDiff } : {}),
+      canUndoRollback: summary.canUndoRollback,
+      ...(summary.safetyCheckpointId !== undefined
+        ? { safetyCheckpointId: summary.safetyCheckpointId }
+        : {}),
+      ...(summary.factRange !== undefined ? { factRange: summary.factRange } : {}),
+      ...(summary.topologySummary !== undefined
+        ? { topologySummary: summary.topologySummary }
+        : {}),
+      ...(summary.diffFromPrev !== undefined ? { diffFromPrev: summary.diffFromPrev } : {}),
+    };
+  });
+  const snapshot = assembleFlightTimeline({
+    cwd,
+    ...(options.waveId !== undefined ? { waveId: options.waveId } : {}),
+    records,
+    ...(options.limit !== undefined ? { limit: options.limit } : {}),
+    nowMs: Date.now(),
+  });
+
+  if (options.json === true) {
+    stdout.write(`${JSON.stringify(snapshot, null, 2)}\n`);
+    return 0;
+  }
+
+  const lines: string[] = [
+    `Vigil 飞行黑匣子时间轴（工作区：${snapshot.cwd}，共 ${snapshot.totalAnchors} 个锚点）`,
+  ];
+  if (snapshot.anchors.length === 0) {
+    lines.push('暂无黑匣子锚点记录。');
+  } else {
+    for (const anchor of snapshot.anchors) {
+      const ts = new Date(anchor.capturedAt).toISOString();
+      const diffText =
+        anchor.noCodeDiff === true
+          ? '无代码变动'
+          : anchor.diffFromPrev !== undefined
+            ? `改动 ${anchor.diffFromPrev.changedFileCount} 文件`
+            : '基线';
+      lines.push(
+        `  - [${formatAnchorKindLabel(anchor.anchorKind)}] ${anchor.label} | ${anchor.checkpointId} | ${anchor.status} | ${diffText} | ${ts}`,
+      );
+    }
+  }
+  stdout.write(`${lines.join('\n')}\n`);
+  return 0;
+}
+
+export function runImmuneStatusCommand(options: {
+  readonly days?: number;
+  readonly dbPath?: string;
+  readonly homeDir?: string;
+  readonly guardConfigPath?: string;
+  readonly json?: boolean;
+  readonly stdout?: { write(chunk: string): void };
+} = {}): number {
+  const stdout = options.stdout ?? process.stdout;
+  const nowMs = Date.now();
+  const days =
+    typeof options.days === 'number' && Number.isFinite(options.days) && options.days > 0
+      ? options.days
+      : 30;
+  const sinceMs = nowMs - Math.round(days * 86_400_000);
+  const activeModes = readImmuneRuleModesSync({
+    ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
+    ...(options.guardConfigPath === undefined ? {} : { guardConfigPath: options.guardConfigPath }),
+  });
+
+  let traces: readonly ImmuneTraceRecord[] = [];
+  try {
+    const store = createImmuneTraceStore(
+      options.dbPath !== undefined ? { dbPath: options.dbPath } : undefined,
+    );
+    traces = store.listRecent({ sinceMs, limit: 2000 });
+  } catch {
+    traces = [];
+  }
+
+  const summary = buildImmuneAuditSummarySnapshot(traces, {
+    nowMs,
+    sinceMs,
+    activeModes,
+  });
+
+  if (options.json === true) {
+    stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
+    return 0;
+  }
+
+  const ruleTitles: Record<keyof typeof activeModes, string> = {
+    shadow_loop_breaker: '死循环自动止血',
+    shadow_unverified_stop: '改码零验真温和打回',
+    shadow_evidence_tamper: '毁证据 / 失控爆改熔断',
+  };
+  const statsByRule = new Map(summary.rules.map((rule) => [rule.ruleId, rule]));
+  const lines: string[] = [
+    `Vigil 运行时免疫系统状态（近 ${Math.round(days)} 天，共 ${summary.totalTraces} 条追溯记录）`,
+  ];
+  for (const ruleId of Object.keys(activeModes) as Array<keyof typeof activeModes>) {
+    const mode = activeModes[ruleId];
+    const modeLabel = mode === 'soft_block' ? '软拦截 (soft_block)' : '影子观察 (shadow)';
+    const stat = statsByRule.get(ruleId);
+    const hits = stat?.totalHits ?? 0;
+    const precision =
+      stat?.precisionRate !== null && stat?.precisionRate !== undefined
+        ? `${Math.round(stat.precisionRate * 100)}%`
+        : '-';
+    const fpRate =
+      stat?.falsePositiveRate !== null && stat?.falsePositiveRate !== undefined
+        ? `${(stat.falsePositiveRate * 100).toFixed(1)}%`
+        : '-';
+    const gap = stat?.graduationGapReason ?? `样本观察中（当前 ${hits}/10 次）`;
+    lines.push(
+      `  - ${ruleTitles[ruleId]} (${ruleId}): ${modeLabel} | 命中 ${hits} 次 | 精准度 ${precision} | 误报 ${fpRate} | ${gap}`,
+    );
+  }
+  stdout.write(`${lines.join('\n')}\n`);
+  return 0;
 }
 
 function isDirectInvocation(): boolean {

@@ -331,7 +331,7 @@ final class CostAuditProtocolTests: XCTestCase {
             for: neutralAgent,
             playbookId: "checklist-anchoring"
         )
-        XCTAssertEqual(neutralPresentation.message, "效果持平 · 列清单从 0% 升到 50%")
+        XCTAssertEqual(neutralPresentation.message, "效果持平 · 先列步骤从 0% 升到 50%")
         XCTAssertFalse(neutralPresentation.showRollbackButton)
         XCTAssertEqual(neutralPresentation.metrics, [
             HarnessWorkshopView.ABEvidenceMetric(text: "返工减少 9%", polarity: .positive),
@@ -352,14 +352,14 @@ final class CostAuditProtocolTests: XCTestCase {
             for: rollbackAgent,
             playbookId: "small-task-fast-path"
         )
-        XCTAssertEqual(rollbackPresentation.message, "效果变差 · 小活直改从 60% 降到 30%，建议撤回")
+        XCTAssertEqual(rollbackPresentation.message, "效果变差 · 简单改动直改从 60% 降到 30%，建议撤回")
         XCTAssertFalse(rollbackPresentation.showPromoteButton)
         XCTAssertTrue(rollbackPresentation.showRollbackButton)
         XCTAssertEqual(rollbackPresentation.rollbackButtonTitle, "一键撤回")
         XCTAssertTrue(rollbackPresentation.isNegativeVerdict)
         XCTAssertEqual(rollbackPresentation.metrics, [
             HarnessWorkshopView.ABEvidenceMetric(text: "单文件变慢 35%", polarity: .negative),
-            HarnessWorkshopView.ABEvidenceMetric(text: "纠偏增加 12%", polarity: .negative),
+            HarnessWorkshopView.ABEvidenceMetric(text: "手动打断增加 12%", polarity: .negative),
         ])
 
         let lowComplianceUnpinned = HarnessPlaybookAgentState(
@@ -374,7 +374,7 @@ final class CostAuditProtocolTests: XCTestCase {
             for: lowComplianceUnpinned,
             playbookId: "disjoint-parallel-subagents"
         )
-        XCTAssertEqual(lowComplianceUnpinnedPresentation.message, "模型很少照做 · 并行派发从 10% 降到 0%")
+        XCTAssertEqual(lowComplianceUnpinnedPresentation.message, "模型很少遵守 · 并行处理从 10% 降到 0%")
         XCTAssertTrue(lowComplianceUnpinnedPresentation.showPromoteButton)
         XCTAssertTrue(lowComplianceUnpinnedPresentation.showRollbackButton)
         XCTAssertEqual(lowComplianceUnpinnedPresentation.rollbackButtonTitle, "关闭")
@@ -392,7 +392,7 @@ final class CostAuditProtocolTests: XCTestCase {
             for: lowCompliancePinned,
             playbookId: "disjoint-parallel-subagents"
         )
-        XCTAssertEqual(lowCompliancePinnedPresentation.message, "规则已置顶但模型仍很少照做 · 并行派发从 10% 降到 0%")
+        XCTAssertEqual(lowCompliancePinnedPresentation.message, "规则已置顶但模型仍很少遵守 · 并行处理从 10% 降到 0%")
         XCTAssertFalse(lowCompliancePinnedPresentation.showPromoteButton)
         XCTAssertTrue(lowCompliancePinnedPresentation.showRollbackButton)
         XCTAssertEqual(lowCompliancePinnedPresentation.rollbackButtonTitle, "一键关闭")
@@ -426,7 +426,7 @@ final class CostAuditProtocolTests: XCTestCase {
                 afterRate: 0.5,
                 playbookId: "disjoint-parallel-subagents"
             ),
-            "并行派发保持 50%"
+            "并行处理保持 50%"
         )
 
         // 2) 耗能解剖品牌展示名：dsh -> DeepSeek, copilot -> Copilot
@@ -438,7 +438,7 @@ final class CostAuditProtocolTests: XCTestCase {
         // 3) L1 / L2 / L3 术语零重叠
         XCTAssertEqual(AssetExportKind.l1Rule.label, "规范手册")
         XCTAssertEqual(AssetExportKind.l2Skill.label, "可执行脚本")
-        XCTAssertEqual(AssetExportKind.l3Hook.label, "物理拦截")
+        XCTAssertEqual(AssetExportKind.l3Hook.label, "命令拦截")
 
         let handbookItem = ManagedArtifactItem(
             id: "skill-link:claude-code",
@@ -465,9 +465,9 @@ final class CostAuditProtocolTests: XCTestCase {
         XCTAssertFalse(ManagedArtifactsView.isExecutableScriptArtifact(handbookItem))
         XCTAssertEqual(ManagedArtifactsView.handbookSkillTagMeta(for: handbookItem)?.title, "规范手册")
         XCTAssertTrue(ManagedArtifactsView.isExecutableScriptArtifact(scriptItemById))
-        XCTAssertEqual(ManagedArtifactsView.handbookSkillTagMeta(for: scriptItemById)?.title, "脚本工具流")
+        XCTAssertEqual(ManagedArtifactsView.handbookSkillTagMeta(for: scriptItemById)?.title, "快捷脚本")
         XCTAssertTrue(ManagedArtifactsView.isExecutableScriptArtifact(scriptItemByPath))
-        XCTAssertEqual(ManagedArtifactsView.handbookSkillTagMeta(for: scriptItemByPath)?.title, "脚本工具流")
+        XCTAssertEqual(ManagedArtifactsView.handbookSkillTagMeta(for: scriptItemByPath)?.title, "快捷脚本")
     }
 
     func testDecodesGuardrailScorecardOpportunitiesAndSessionHygieneIdleMinutes() throws {

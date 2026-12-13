@@ -81,7 +81,7 @@ final class SettingsTourTests: XCTestCase {
         let uniqueAnchors = Set(steps.map(\.anchorID))
         XCTAssertEqual(uniqueAnchors.count, steps.count, "10 个引导步骤应对应 10 个不重复的 anchorID")
         XCTAssertEqual(SettingsTab.costAudit.title, "省时防浪费")
-        XCTAssertEqual(SettingsTourStep.costAudit.title, "省时防浪费护栏")
+        XCTAssertEqual(SettingsTourStep.costAudit.title, "省时防浪费")
     }
 
     func testOnboardingGuideStepCopyAndContractPreserved() {

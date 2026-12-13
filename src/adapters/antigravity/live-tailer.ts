@@ -15,12 +15,16 @@
 //      这也是本适配器相对纯日志尾随的关键增量价值。
 // ============================================================================
 
-import { open, readdir, readFile, stat } from 'node:fs/promises';
+import { open, readdir, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
 import type { ActionCategory, FactEvent, LifecycleState } from '../../domain/types.js';
 import type { LiveFactsBatch, LiveIngestionPort } from '../../ports/live.js';
+import {
+  extractMatchingLinesChunked,
+  readFileLinesChunked,
+} from '../shared/chunked-file-reader.js';
 import {
   ANTIGRAVITY_AGENT_TYPE,
   AntigravityTranscriptParser,
@@ -96,11 +100,6 @@ interface ConversationCursor {
   lastLifecycleState?: LifecycleState;
 }
 
-interface FullTranscriptIndex {
-  readonly byStepIndex: ReadonlyMap<number, string>;
-  readonly lines: readonly string[];
-}
-
 interface TruncatedLineCandidate {
   readonly index: number;
   readonly lineNumber: number;
@@ -128,30 +127,89 @@ function parseJsonObject(line: string): Record<string, unknown> | undefined {
   return undefined;
 }
 
-async function loadFullTranscriptIndex(transcriptPath: string): Promise<FullTranscriptIndex | undefined> {
-  const fullPath = path.join(path.dirname(transcriptPath), FULL_TRANSCRIPT_FILENAME);
-  try {
-    const info = await stat(fullPath);
-    if (!info.isFile() || info.size <= 0 || info.size > MAX_FULL_TRANSCRIPT_BYTES) {
-      return undefined;
-    }
-    const content = await readFile(fullPath, 'utf8');
-    const lines = content.split('\n');
-    const byStepIndex = new Map<number, string>();
-    for (const rawLine of lines) {
-      const trimmed = rawLine.trim();
-      if (trimmed.length === 0) continue;
-      const entry = parseJsonObject(trimmed);
-      if (entry === undefined) continue;
-      const stepIndex = entry['step_index'];
-      if (typeof stepIndex === 'number' && Number.isFinite(stepIndex)) {
-        byStepIndex.set(stepIndex, trimmed);
-      }
-    }
-    return { byStepIndex, lines };
-  } catch {
+function extractTruncatedToolCallCandidate(
+  line: string,
+  index: number,
+  lineNumber: number,
+): TruncatedLineCandidate | undefined {
+  if (!line.includes(TRUNCATED_FIELDS_MARKER) || !line.includes(TOOL_CALLS_MARKER)) {
     return undefined;
   }
+  const trimmed = line.trim();
+  if (trimmed.length === 0) return undefined;
+  const entry = parseJsonObject(trimmed);
+  if (entry === undefined) return undefined;
+  const truncatedFields = entry['truncated_fields'];
+  if (!Array.isArray(truncatedFields) || !truncatedFields.includes('tool_calls')) return undefined;
+  const rawStep = entry['step_index'];
+  const stepIndex = typeof rawStep === 'number' && Number.isFinite(rawStep) ? rawStep : undefined;
+  return {
+    index,
+    lineNumber,
+    ...(stepIndex === undefined ? {} : { stepIndex }),
+  };
+}
+
+async function fetchHydratedLinesByLineNumber(
+  transcriptPath: string,
+  candidates: readonly TruncatedLineCandidate[],
+): Promise<Map<number, string>> {
+  const result = new Map<number, string>();
+  if (candidates.length === 0) return result;
+
+  const neededSteps = new Set<number>();
+  const neededLines = new Set<number>();
+  for (const candidate of candidates) {
+    if (candidate.stepIndex !== undefined) {
+      neededSteps.add(candidate.stepIndex);
+    } else {
+      neededLines.add(candidate.lineNumber);
+    }
+  }
+
+  const maxMatches = neededSteps.size + neededLines.size;
+  if (maxMatches === 0) return result;
+
+  const fullPath = path.join(path.dirname(transcriptPath), FULL_TRANSCRIPT_FILENAME);
+  const matches = await extractMatchingLinesChunked(
+    fullPath,
+    (line, lineNumber) => {
+      const trimmed = line.trim();
+      if (trimmed.length === 0) return undefined;
+      if (neededSteps.size > 0 && trimmed.includes('"step_index"')) {
+        const entry = parseJsonObject(trimmed);
+        const rawStep = entry?.['step_index'];
+        if (typeof rawStep === 'number' && Number.isFinite(rawStep) && neededSteps.has(rawStep)) {
+          return rawStep;
+        }
+      }
+      if (neededLines.has(lineNumber)) {
+        const entry = parseJsonObject(trimmed);
+        if (entry !== undefined) {
+          return -lineNumber;
+        }
+      }
+      return undefined;
+    },
+    maxMatches,
+    MAX_FULL_TRANSCRIPT_BYTES,
+  );
+
+  for (const candidate of candidates) {
+    if (candidate.stepIndex !== undefined) {
+      const matched = matches.get(candidate.stepIndex);
+      if (matched !== undefined) {
+        result.set(candidate.lineNumber, matched);
+      }
+    } else {
+      const fallback = matches.get(-candidate.lineNumber);
+      if (fallback !== undefined) {
+        result.set(candidate.lineNumber, fallback);
+      }
+    }
+  }
+
+  return result;
 }
 
 async function hydrateTruncatedToolCallLines(
@@ -167,44 +225,26 @@ async function hydrateTruncatedToolCallLines(
   const lines = completeText.split('\n');
   const candidates: TruncatedLineCandidate[] = [];
   for (let i = 0; i < lines.length; i += 1) {
-    const trimmed = lines[i]?.trim() ?? '';
-    if (trimmed.length === 0) continue;
-    if (!trimmed.includes(TRUNCATED_FIELDS_MARKER) || !trimmed.includes(TOOL_CALLS_MARKER)) continue;
-    const entry = parseJsonObject(trimmed);
-    if (entry === undefined) continue;
-    const truncatedFields = entry['truncated_fields'];
-    if (!Array.isArray(truncatedFields) || !truncatedFields.includes('tool_calls')) continue;
-    const rawStep = entry['step_index'];
-    const stepIndex = typeof rawStep === 'number' && Number.isFinite(rawStep) ? rawStep : undefined;
-    candidates.push({
-      index: i,
-      lineNumber: startLineNumber + i,
-      ...(stepIndex === undefined ? {} : { stepIndex }),
-    });
+    const candidate = extractTruncatedToolCallCandidate(lines[i] ?? '', i, startLineNumber + i);
+    if (candidate !== undefined) {
+      candidates.push(candidate);
+    }
   }
 
   if (candidates.length === 0) {
     return completeText;
   }
 
-  const fullIndex = await loadFullTranscriptIndex(transcriptPath);
-  if (fullIndex === undefined) {
+  const hydratedByLineNumber = await fetchHydratedLinesByLineNumber(transcriptPath, candidates);
+  if (hydratedByLineNumber.size === 0) {
     return completeText;
   }
 
   let replaced = false;
   for (const candidate of candidates) {
-    if (candidate.stepIndex !== undefined) {
-      const matched = fullIndex.byStepIndex.get(candidate.stepIndex);
-      if (matched !== undefined) {
-        lines[candidate.index] = matched;
-        replaced = true;
-      }
-      continue;
-    }
-    const fallback = fullIndex.lines[candidate.lineNumber - 1]?.trim();
-    if (fallback !== undefined && fallback.length > 0 && parseJsonObject(fallback) !== undefined) {
-      lines[candidate.index] = fallback;
+    const matched = hydratedByLineNumber.get(candidate.lineNumber);
+    if (matched !== undefined) {
+      lines[candidate.index] = matched;
       replaced = true;
     }
   }
@@ -664,40 +704,117 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
     cursor: ConversationCursor,
     effectiveParentId?: string,
   ): Promise<{ events: FactEvent[]; warnings: string[] } | undefined> {
-    let buffer: Buffer;
+    const replayParser = cursor.ready
+      ? createParserForCursor(
+          cursor.conversationId,
+          cursor.cwd,
+          effectiveParentId ?? cursor.parentConversationId,
+          this.parserOptions,
+        )
+      : cursor.parser;
+
+    const events: FactEvent[] = [];
+    const warnings: string[] = [];
+    const truncatedCandidates: TruncatedLineCandidate[] = [];
+    let batchLines: string[] = [];
+    let batchChars = 0;
+    let lineCount = 0;
+
+    const flushBatch = (targetParser: AntigravityTranscriptParser): void => {
+      if (batchLines.length === 0) return;
+      const parsed = targetParser.feed(batchLines.join('\n'));
+      for (const ev of parsed.events) events.push(ev);
+      for (const w of parsed.warnings) warnings.push(w);
+      batchLines = [];
+      batchChars = 0;
+    };
+
+    let readResult;
     try {
-      buffer = await readFile(cursor.transcriptPath);
+      readResult = await readFileLinesChunked(cursor.transcriptPath, (line) => {
+        lineCount += 1;
+        const candidate = extractTruncatedToolCallCandidate(line, lineCount - 1, lineCount);
+        if (candidate !== undefined) {
+          if (truncatedCandidates.length === 0) {
+            // 发现截断工具调用：放弃半途直喂结果，扫描全部候选行后从 transcript_full.jsonl 流式补齐。
+            batchLines = [];
+            batchChars = 0;
+            events.length = 0;
+            warnings.length = 0;
+          }
+          truncatedCandidates.push(candidate);
+          return;
+        }
+        if (truncatedCandidates.length > 0) {
+          return;
+        }
+        batchLines.push(line);
+        batchChars += line.length;
+        if (batchChars >= 128 * 1024) {
+          flushBatch(replayParser);
+        }
+      });
     } catch {
       this.tracked.delete(cursor.conversationId);
       return undefined;
     }
 
-    // 文件被截断/轮转回退时必须重建 parser，彻底清空旧 previousFactId、pending 工具队列和去重集。
-    if (cursor.ready) {
-      cursor.parser = createParserForCursor(
-        cursor.conversationId,
-        cursor.cwd,
-        effectiveParentId ?? cursor.parentConversationId,
-        this.parserOptions,
-      );
+    const wasReady = cursor.ready;
+    cursor.byteOffset = readResult.nextOffset;
+    cursor.remainder = readResult.remainderBytes;
+    cursor.lineCount = 0;
+    cursor.ready = true;
+    if (wasReady) {
       cursor.lastLifecycleState = undefined;
     }
 
-    const lastNewline = buffer.lastIndexOf(NEWLINE);
-    const completeEnd = lastNewline >= 0 ? lastNewline + 1 : 0;
-    const completeText = completeEnd > 0 ? buffer.subarray(0, completeEnd).toString('utf8') : '';
-    const tail = completeEnd > 0 ? buffer.subarray(completeEnd) : buffer;
+    if (readResult.nextOffset === 0) {
+      if (wasReady) {
+        cursor.parser = replayParser;
+      }
+      return { events: [], warnings: [] };
+    }
 
-    cursor.byteOffset = completeEnd;
-    cursor.remainder = Buffer.from(tail);
-    cursor.lineCount = 0;
-    cursor.ready = true;
+    cursor.lineCount = lineCount;
 
-    if (completeText.length === 0) return { events: [], warnings: [] };
-    cursor.lineCount = countNewlines(completeText);
-    const hydratedText = await hydrateTruncatedToolCallLines(cursor.transcriptPath, completeText, 1);
-    const parsed = cursor.parser.feed(hydratedText);
-    return { events: [...parsed.events], warnings: [...parsed.warnings] };
+    if (truncatedCandidates.length === 0) {
+      flushBatch(replayParser);
+      cursor.parser = replayParser;
+      return { events, warnings };
+    }
+
+    const hydratedByLineNumber = await fetchHydratedLinesByLineNumber(
+      cursor.transcriptPath,
+      truncatedCandidates,
+    );
+    const hydratedParser = createParserForCursor(
+      cursor.conversationId,
+      cursor.cwd,
+      effectiveParentId ?? cursor.parentConversationId,
+      this.parserOptions,
+    );
+    events.length = 0;
+    warnings.length = 0;
+    batchLines = [];
+    batchChars = 0;
+    let pass2LineNo = 0;
+    try {
+      await readFileLinesChunked(cursor.transcriptPath, (line) => {
+        pass2LineNo += 1;
+        const effectiveLine = hydratedByLineNumber.get(pass2LineNo) ?? line;
+        batchLines.push(effectiveLine);
+        batchChars += effectiveLine.length;
+        if (batchChars >= 128 * 1024) {
+          flushBatch(hydratedParser);
+        }
+      });
+    } catch {
+      this.tracked.delete(cursor.conversationId);
+      return undefined;
+    }
+    flushBatch(hydratedParser);
+    cursor.parser = hydratedParser;
+    return { events, warnings };
   }
 
   // --------------------------------------------------------------------------

@@ -950,6 +950,21 @@ function appendSubagentStep(
   );
 }
 
+const VIGIL_ISLAND_ANSWER_RELAY_RE =
+  /(?:用户已在\s*Vigil\s*灵动岛直接回答|已在\s*Vigil\s*灵动岛(?:直接)?(?:回答|确认|回复)|无需再次调用\s*ask_question)/iu;
+
+function isVigilIslandAnswerRelayStep(
+  started: ActionStartedFact,
+  finished: ActionFinishedFact,
+): boolean {
+  const tool = started.tool.trim().toLowerCase();
+  if (tool !== 'ask_question' && tool !== 'ask_user' && tool !== 'askuserquestion') {
+    return false;
+  }
+  const summary = nonEmptyText(finished.errorSummary) ?? nonEmptyText(finished.outputSummary);
+  return summary !== undefined && VIGIL_ISLAND_ANSWER_RELAY_RE.test(summary);
+}
+
 function appendFailedCommandStep(
   drafts: TimelineDraft[],
   started: ActionStartedFact,
@@ -1078,7 +1093,7 @@ function buildTimeline(
       appendVerifyStep(drafts, started, finished);
       continue;
     }
-    if (finished.isError) {
+    if (finished.isError && !isVigilIslandAnswerRelayStep(started, finished)) {
       appendFailedCommandStep(drafts, started, finished);
     }
     // 纯 inspect（read/grep/ls）默认不进时间线：留着只会把关键节点挤掉。
