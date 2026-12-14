@@ -1,3 +1,4 @@
+import ApplicationServices
 import Foundation
 import SwiftUI
 import XCTest
@@ -1627,5 +1628,265 @@ final class Phase4RulesAndAuditTests: XCTestCase {
         let cgImage = try XCTUnwrap(renderer.cgImage)
         XCTAssertEqual(cgImage.width, 760 * 2)
         XCTAssertEqual(cgImage.height, 640 * 2)
+    }
+
+    // MARK: - 10. AdapterHealth & Antigravity AX Probe Degradation + Conservative Toggle
+
+    func testAntigravityAXHealthTrackerPermissionDeniedAndInvalidUIElement() {
+        var tracker = AntigravityAXHealthTracker()
+
+        // 1) 按钮点击期间的自然退场错误 `.invalidUIElement` 不计入 AX 降级
+        XCTAssertTrue(AntigravityAXApprovalBridge.isPressLikelyUnmounted(.invalidUIElement))
+        let afterTransient = tracker.recordScan(
+            windowsError: .invalidUIElement,
+            isAccessibilityTrusted: true,
+            hasRunningAntigravityApp: true,
+            hasActiveAntigravitySession: true,
+            windowCount: 0,
+            mountedConversationCount: 0,
+            matchedCardCount: 0,
+            nowMs: 1_000
+        )
+        XCTAssertNil(afterTransient)
+        XCTAssertEqual(tracker.consecutiveEmptyActiveScans, 0)
+
+        // 2) `.apiDisabled` 立即触发 permissionDenied / AX_PERMISSION_DENIED
+        let denied = tracker.recordScan(
+            windowsError: .apiDisabled,
+            isAccessibilityTrusted: false,
+            hasRunningAntigravityApp: true,
+            hasActiveAntigravitySession: true,
+            windowCount: 0,
+            mountedConversationCount: 0,
+            matchedCardCount: 0,
+            nowMs: 2_000
+        )
+        XCTAssertEqual(denied?.state, .permissionDenied)
+        XCTAssertEqual(denied?.code, "AX_PERMISSION_DENIED")
+        XCTAssertTrue(denied?.isDegraded == true)
+        XCTAssertEqual(denied?.consecutiveFailures, 1)
+        XCTAssertEqual(denied?.degradedSince, 2_000)
+
+        // 3) 恢复扫到有效 `/c/` 对话或卡片后立即重置为 healthy
+        let recovered = tracker.recordScan(
+            windowsError: .success,
+            isAccessibilityTrusted: true,
+            hasRunningAntigravityApp: true,
+            hasActiveAntigravitySession: true,
+            windowCount: 1,
+            mountedConversationCount: 1,
+            matchedCardCount: 0,
+            nowMs: 5_000
+        )
+        XCTAssertEqual(recovered?.state, .healthy)
+        XCTAssertFalse(recovered?.isDegraded ?? true)
+        XCTAssertEqual(recovered?.consecutiveFailures, 0)
+        XCTAssertEqual(recovered?.lastHealthyAt, 5_000)
+        XCTAssertNil(recovered?.degradedSince)
+    }
+
+    func testAntigravityAXHealthTrackerDegradesAfter10EmptyActiveScansAndRecovers() {
+        var tracker = AntigravityAXHealthTracker()
+
+        // 前 9 次活跃扫描未扫到窗口/卡片，仍保持健康不误报
+        for idx in 1...9 {
+            let status = tracker.recordScan(
+                windowsError: .success,
+                isAccessibilityTrusted: true,
+                hasRunningAntigravityApp: true,
+                hasActiveAntigravitySession: true,
+                windowCount: 1,
+                mountedConversationCount: 0,
+                matchedCardCount: 0,
+                nowMs: Double(idx * 1_000)
+            )
+            XCTAssertEqual(status?.state, .healthy)
+            XCTAssertFalse(status?.isDegraded ?? true)
+            XCTAssertEqual(tracker.consecutiveEmptyActiveScans, idx)
+        }
+
+        // 第 10 次连续空载扫描触发 AX_DOM_MISMATCH 降级
+        let degraded = tracker.recordScan(
+            windowsError: .success,
+            isAccessibilityTrusted: true,
+            hasRunningAntigravityApp: true,
+            hasActiveAntigravitySession: true,
+            windowCount: 1,
+            mountedConversationCount: 0,
+            matchedCardCount: 0,
+            nowMs: 10_000
+        )
+        XCTAssertEqual(degraded?.state, .degraded)
+        XCTAssertEqual(degraded?.code, "AX_DOM_MISMATCH")
+        XCTAssertTrue(degraded?.isDegraded == true)
+        XCTAssertEqual(degraded?.consecutiveFailures, 10)
+        XCTAssertEqual(degraded?.degradedSince, 10_000)
+
+        // 恢复扫到有效 `/c/` 节点后立即清零恢复
+        let recovered = tracker.recordScan(
+            windowsError: .success,
+            isAccessibilityTrusted: true,
+            hasRunningAntigravityApp: true,
+            hasActiveAntigravitySession: true,
+            windowCount: 1,
+            mountedConversationCount: 1,
+            matchedCardCount: 0,
+            nowMs: 12_000
+        )
+        XCTAssertEqual(recovered?.state, .healthy)
+        XCTAssertFalse(recovered?.isDegraded ?? true)
+        XCTAssertEqual(tracker.consecutiveEmptyActiveScans, 0)
+    }
+
+    @MainActor
+    func testPulseStoreEffectiveAdapterHealthMerging() {
+        let store = PulseStore(
+            socketPath: "/tmp/agent-pulse-phase4-health-merge-\(UUID().uuidString).sock",
+            userDefaults: makeIsolatedDefaults()
+        )
+
+        let claudeSchemaMismatch = AdapterHealthStatus(
+            state: .schemaMismatch,
+            code: "LOG_SCHEMA_CHANGED",
+            message: "日志格式变化",
+            consecutiveFailures: 2
+        )
+        let claudeSource = AgentSourceStatus(
+            id: "claude-code",
+            monitoringEnabled: true,
+            detectedOnDisk: true,
+            activeSessionCount: 1,
+            hookSupported: true,
+            hookInstalled: true,
+            adapterHealth: claudeSchemaMismatch
+        )
+        XCTAssertEqual(store.effectiveAdapterHealth(for: claudeSource), claudeSchemaMismatch)
+
+        let agyHealthy = AgentSourceStatus(
+            id: "antigravity",
+            monitoringEnabled: true,
+            detectedOnDisk: true,
+            activeSessionCount: 1,
+            hookSupported: true,
+            hookInstalled: true,
+            adapterHealth: AdapterHealthStatus(state: .healthy, consecutiveFailures: 0)
+        )
+        let axDegraded = AdapterHealthStatus(
+            state: .degraded,
+            code: "AX_DOM_MISMATCH",
+            message: "连续 10 次未扫到卡片",
+            consecutiveFailures: 10
+        )
+        store.updateAntigravityAXHealth(axDegraded)
+        XCTAssertEqual(store.effectiveAdapterHealth(for: agyHealthy), axDegraded)
+
+        // 若后端已报 schema_mismatch 且 AX 为普通降级，保留后端结构异常；但 AX 权限拒绝优先曝光
+        let agySchemaMismatch = AgentSourceStatus(
+            id: "antigravity",
+            monitoringEnabled: true,
+            detectedOnDisk: true,
+            activeSessionCount: 1,
+            hookSupported: true,
+            hookInstalled: true,
+            adapterHealth: claudeSchemaMismatch
+        )
+        XCTAssertEqual(store.effectiveAdapterHealth(for: agySchemaMismatch), claudeSchemaMismatch)
+
+        let axDenied = AdapterHealthStatus(
+            state: .permissionDenied,
+            code: "AX_PERMISSION_DENIED",
+            message: "辅助功能权限未生效",
+            consecutiveFailures: 1
+        )
+        store.updateAntigravityAXHealth(axDenied)
+        XCTAssertEqual(store.effectiveAdapterHealth(for: agySchemaMismatch), axDenied)
+    }
+
+    @MainActor
+    func testDataSourcesDegradedHealthAndBackgroundTabSwitchToggleRenderCleanly() throws {
+        let defaults = makeIsolatedDefaults()
+        let store = PulseStore(
+            socketPath: "/tmp/agent-pulse-phase4-health-ui-\(UUID().uuidString).sock",
+            userDefaults: defaults
+        )
+
+        XCTAssertFalse(store.allowBackgroundTabSwitchApproval)
+        store.setAllowBackgroundTabSwitchApproval(true)
+        XCTAssertTrue(store.allowBackgroundTabSwitchApproval)
+        XCTAssertEqual(
+            defaults.object(forKey: VigilPreferenceKeys.allowBackgroundTabSwitchApproval) as? Bool,
+            true
+        )
+
+        store.applyAgentSourcesUpdate([
+            AgentSourceStatus(
+                id: "claude-code",
+                monitoringEnabled: true,
+                detectedOnDisk: true,
+                activeSessionCount: 1,
+                hookSupported: true,
+                hookInstalled: true,
+                adapterHealth: AdapterHealthStatus(
+                    state: .schemaMismatch,
+                    code: "LOG_SCHEMA_CHANGED",
+                    message: "日志字段发生变化，部分指标降级",
+                    consecutiveFailures: 3
+                )
+            ),
+            AgentSourceStatus(
+                id: "antigravity",
+                monitoringEnabled: true,
+                detectedOnDisk: true,
+                activeSessionCount: 1,
+                hookSupported: true,
+                hookInstalled: true
+            ),
+        ])
+        store.updateAntigravityAXHealth(
+            AdapterHealthStatus(
+                state: .permissionDenied,
+                code: "AX_PERMISSION_DENIED",
+                message: "辅助功能权限未生效，灵动岛无法读取 Antigravity 窗口审批卡片，请重新授权",
+                consecutiveFailures: 1
+            )
+        )
+
+        let dataSourcesView = SettingsView(
+            store: store,
+            accessibilityMonitor: AccessibilityTrustMonitor(),
+            loginItemModel: LoginItemStatusModel(),
+            navigation: SettingsNavigationModel(initialTab: .dataSources)
+        )
+        .frame(width: 1040, height: 760)
+        .environment(\.colorScheme, .dark)
+        .environment(\.vigilEmbedInScrollView, false)
+
+        let dsRenderer = ImageRenderer(content: dataSourcesView)
+        dsRenderer.scale = 2.0
+        let dsImage = try XCTUnwrap(dsRenderer.cgImage)
+        XCTAssertEqual(dsImage.width, 1040 * 2)
+        XCTAssertEqual(dsImage.height, 760 * 2)
+
+        let rulesView = ScrollView(.vertical) {
+            RulesAndAuditView(
+                store: store,
+                navigation: SettingsNavigationModel(initialTab: .rulesAndAudit),
+                accessibilityMonitor: AccessibilityTrustMonitor(),
+                initialSubtab: .hostNativeForward
+            )
+            .padding(24)
+        }
+        .frame(width: 760, height: 720)
+        .background(VigilSettingsTheme.contentBackground)
+        .environment(\.colorScheme, .dark)
+
+        let rulesRenderer = ImageRenderer(content: rulesView)
+        rulesRenderer.scale = 2.0
+        let rulesImage = try XCTUnwrap(rulesRenderer.cgImage)
+        XCTAssertEqual(rulesImage.width, 760 * 2)
+        XCTAssertEqual(rulesImage.height, 720 * 2)
+
+        store.resetPreferencesToDefaults()
+        XCTAssertFalse(store.allowBackgroundTabSwitchApproval)
     }
 }

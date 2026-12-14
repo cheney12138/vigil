@@ -10,6 +10,25 @@ import SwiftUI
 // 4. 正文全面去黑话，按「痛点收益 → 真实项目案例 → 对症推荐 Agent → 人话 A/B 效果」因果流呈现。
 // ============================================================================
 
+enum HarnessWorkshopRecommendationHelper {
+    static func pendingRecommendations(from snapshot: HarnessWorkshopSnapshot?) -> [HarnessPlaybookBatchTarget] {
+        let playbooks = snapshot?.playbooks ?? []
+        var targets: [HarnessPlaybookBatchTarget] = []
+        for item in playbooks {
+            for agent in item.agents where agent.recommended == true && !agent.enabled {
+                targets.append(
+                    HarnessPlaybookBatchTarget(
+                        sourceId: agent.sourceId,
+                        playbookId: item.id,
+                        enabled: true
+                    )
+                )
+            }
+        }
+        return targets
+    }
+}
+
 struct HarnessWorkshopView: View {
     let store: PulseStore
     let navigation: SettingsNavigationModel
@@ -33,20 +52,7 @@ struct HarnessWorkshopView: View {
     }
 
     private var pendingRecommendations: [HarnessPlaybookBatchTarget] {
-        let playbooks = workshop?.playbooks ?? []
-        var targets: [HarnessPlaybookBatchTarget] = []
-        for item in playbooks {
-            for agent in item.agents where agent.recommended == true && !agent.enabled {
-                targets.append(
-                    HarnessPlaybookBatchTarget(
-                        sourceId: agent.sourceId,
-                        playbookId: item.id,
-                        enabled: true
-                    )
-                )
-            }
-        }
-        return targets
+        HarnessWorkshopRecommendationHelper.pendingRecommendations(from: workshop)
     }
 
     private var priorityPlaybooks: [HarnessPlaybookItem] {
@@ -77,18 +83,14 @@ struct HarnessWorkshopView: View {
                     switch subtab {
                     case .strategies:
                         return "工作流建议"
-                    case .costAudit:
-                        return "用量与费用"
                     case .experience:
                         return store.pendingAssetCount > 0
                             ? "经验提取 (\(store.pendingAssetCount))"
                             : "经验提取"
                     case .activeRules:
                         return store.activeDistilledRuleCount > 0
-                            ? "已启用规则 (\(store.activeDistilledRuleCount))"
-                            : "已启用规则"
-                    case .contextAblation:
-                        return "冗余清理"
+                            ? "规则资产与清理 (\(store.activeDistilledRuleCount))"
+                            : "规则资产与清理"
                     }
                 },
                 badgeForOption: { subtab in
@@ -99,24 +101,25 @@ struct HarnessWorkshopView: View {
                             ? "+99 新"
                             : "+\(store.unreadDistillCandidateCount) 新"
                     case .activeRules:
-                        guard store.unreadNewlyEnabledAssetCount > 0 else { return nil }
-                        return store.unreadNewlyEnabledAssetCount > 99
-                            ? "+99"
-                            : "+\(store.unreadNewlyEnabledAssetCount)"
-                    case .contextAblation:
-                        guard let zombieCount = store.contextAblationSnapshot?.zombieCount, zombieCount > 0 else {
-                            return nil
+                        if store.unreadNewlyEnabledAssetCount > 0 {
+                            return store.unreadNewlyEnabledAssetCount > 99
+                                ? "+99"
+                                : "+\(store.unreadNewlyEnabledAssetCount)"
                         }
-                        return zombieCount > 99 ? "99+" : "\(zombieCount)"
+                        if let zombieCount = store.contextAblationSnapshot?.zombieCount, zombieCount > 0 {
+                            return zombieCount > 99 ? "99+" : "\(zombieCount)"
+                        }
+                        return nil
                     default:
                         return nil
                     }
                 },
                 badgeTintForOption: { subtab in
                     switch subtab {
-                    case .activeRules: return PulsePalette.emerald
-                    case .contextAblation: return PulsePalette.amber
-                    default: return PulsePalette.sky
+                    case .activeRules:
+                        return store.unreadNewlyEnabledAssetCount > 0 ? PulsePalette.emerald : PulsePalette.amber
+                    default:
+                        return PulsePalette.sky
                     }
                 },
                 expands: false
@@ -138,20 +141,15 @@ struct HarnessWorkshopView: View {
 
                 matrixSection
 
-            case .costAudit:
-                EmptyView()
-
             case .experience:
                 ExperienceDistillView(store: store)
 
             case .activeRules:
                 DistilledObservabilityView(
                     store: store,
+                    navigation: navigation,
                     onJumpToExperience: { navigation.selectWorkshopSubtab(.experience) }
                 )
-
-            case .contextAblation:
-                ContextAblationView(store: store, navigation: navigation)
             }
         }
         .onAppear {

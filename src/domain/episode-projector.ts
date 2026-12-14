@@ -49,6 +49,12 @@ interface CallRecord {
   readonly category: ActionCategory;
 }
 
+export const DEFAULT_MAX_CLOSED_EPISODES = 40;
+
+export interface EpisodeProjectorOptions {
+  readonly maxClosedEpisodes?: number;
+}
+
 export interface EpisodeProjectorStep {
   readonly closedEpisode?: Episode;
   readonly currentEpisode?: Episode;
@@ -81,9 +87,11 @@ function computeEvidenceLevel(draft: EpisodeDraft): EvidenceLevel {
 }
 
 export class EpisodeProjector {
+  private readonly maxClosedEpisodes: number;
   private readonly closed: Episode[] = [];
   private current: EpisodeDraft | undefined;
   private readonly callIndex = new Map<string, CallRecord>();
+  private readonly episodeCallIds = new Map<string, string[]>();
   /** User prompt text per 0-based turn index (read by the turn projector). */
   private readonly turnPrompts = new Map<number, string>();
   /** Agent 本轮最终回复（仅非 `tool_use` 的最后一条非空 `assistant_note`）→ 0 Token 交付摘要源料。 */
@@ -96,9 +104,12 @@ export class EpisodeProjector {
 
   private turnIndex = 0;
   private turnPrompt = '';
+  private firstPrompt: string | undefined;
   private promptCount = 0;
   private episodeSeqInTurn = 0;
   private pendingRecover = false;
+  private archivedEpisodeCount = 0;
+  private archivedTurnCount = 0;
 
   private totalFacts = 0;
   private totalActions = 0;
@@ -114,8 +125,31 @@ export class EpisodeProjector {
   private firstTs: number | undefined;
   private lastTs: number | undefined;
 
+  constructor(options?: EpisodeProjectorOptions) {
+    const rawLimit = options?.maxClosedEpisodes;
+    if (rawLimit === Number.POSITIVE_INFINITY) {
+      this.maxClosedEpisodes = Number.POSITIVE_INFINITY;
+    } else if (rawLimit !== undefined && Number.isFinite(rawLimit) && rawLimit >= 1) {
+      this.maxClosedEpisodes = Math.floor(rawLimit);
+    } else {
+      this.maxClosedEpisodes = DEFAULT_MAX_CLOSED_EPISODES;
+    }
+  }
+
   getEpisodes(): readonly Episode[] {
     return this.closed;
+  }
+
+  getArchivedEpisodeCount(): number {
+    return this.archivedEpisodeCount;
+  }
+
+  getArchivedTurnCount(): number {
+    return this.archivedTurnCount;
+  }
+
+  getFirstPrompt(): string | undefined {
+    return this.firstPrompt;
   }
 
   getTurnPrompts(): ReadonlyMap<number, string> {
@@ -141,6 +175,7 @@ export class EpisodeProjector {
     this.closed.length = 0;
     this.current = undefined;
     this.callIndex.clear();
+    this.episodeCallIds.clear();
     this.turnPrompts.clear();
     this.turnAssistantNotes.clear();
     this.turnProgressNotes.clear();
@@ -148,9 +183,12 @@ export class EpisodeProjector {
     this.pendingFactIds = [];
     this.turnIndex = 0;
     this.turnPrompt = '';
+    this.firstPrompt = undefined;
     this.promptCount = 0;
     this.episodeSeqInTurn = 0;
     this.pendingRecover = false;
+    this.archivedEpisodeCount = 0;
+    this.archivedTurnCount = 0;
     this.totalFacts = 0;
     this.totalActions = 0;
     this.totalMutations = 0;
@@ -212,6 +250,12 @@ export class EpisodeProjector {
         this.promptCount += 1;
         this.turnIndex = this.promptCount - 1;
         this.turnPrompt = event.text;
+        if (
+          this.firstPrompt === undefined ||
+          (this.firstPrompt.trim().length === 0 && event.text.trim().length > 0)
+        ) {
+          this.firstPrompt = event.text;
+        }
         this.turnPrompts.set(this.turnIndex, event.text);
         this.episodeSeqInTurn = 0;
         closedEpisode = this.closeCurrent(event.ts);
@@ -257,6 +301,12 @@ export class EpisodeProjector {
             addUnique(draft.inspectedFiles, event.targetPath);
           }
           this.callIndex.set(event.callId, { episode: draft, category });
+          const trackedCalls = this.episodeCallIds.get(draft.id);
+          if (trackedCalls === undefined) {
+            this.episodeCallIds.set(draft.id, [event.callId]);
+          } else {
+            trackedCalls.push(event.callId);
+          }
         }
         break;
       }
@@ -463,7 +513,65 @@ export class EpisodeProjector {
     }
     const episode = this.snapshot(draft, endedAt);
     this.closed.push(episode);
+    this.evictClosedOverflow();
     return episode;
+  }
+
+  private evictClosedOverflow(): void {
+    if (!Number.isFinite(this.maxClosedEpisodes)) {
+      return;
+    }
+    while (this.closed.length > this.maxClosedEpisodes) {
+      const evicted = this.closed.shift();
+      if (evicted === undefined) {
+        break;
+      }
+      this.archivedEpisodeCount += 1;
+      const callIds = this.episodeCallIds.get(evicted.id);
+      if (callIds !== undefined) {
+        for (const callId of callIds) {
+          this.callIndex.delete(callId);
+        }
+        this.episodeCallIds.delete(evicted.id);
+      }
+      const stillInWindow =
+        this.current?.turnIndex === evicted.turnIndex ||
+        this.closed.some((candidate) => candidate.turnIndex === evicted.turnIndex);
+      if (!stillInWindow) {
+        this.archivedTurnCount += 1;
+        this.pruneTurnMapsUpTo(evicted.turnIndex);
+      }
+    }
+  }
+
+  private pruneTurnMapsUpTo(maxEvictedTurnIndex: number): void {
+    for (const turnIdx of this.turnPrompts.keys()) {
+      if (
+        turnIdx <= maxEvictedTurnIndex &&
+        turnIdx !== this.current?.turnIndex &&
+        !this.closed.some((candidate) => candidate.turnIndex === turnIdx)
+      ) {
+        if (turnIdx !== maxEvictedTurnIndex && (this.turnPlanSteps.get(turnIdx)?.length ?? 0) > 0) {
+          this.archivedTurnCount += 1;
+        }
+        this.turnPrompts.delete(turnIdx);
+      }
+    }
+    for (const turnIdx of this.turnAssistantNotes.keys()) {
+      if (turnIdx <= maxEvictedTurnIndex && !this.turnPrompts.has(turnIdx)) {
+        this.turnAssistantNotes.delete(turnIdx);
+      }
+    }
+    for (const turnIdx of this.turnProgressNotes.keys()) {
+      if (turnIdx <= maxEvictedTurnIndex && !this.turnPrompts.has(turnIdx)) {
+        this.turnProgressNotes.delete(turnIdx);
+      }
+    }
+    for (const turnIdx of this.turnPlanSteps.keys()) {
+      if (turnIdx <= maxEvictedTurnIndex && !this.turnPrompts.has(turnIdx)) {
+        this.turnPlanSteps.delete(turnIdx);
+      }
+    }
   }
 
   private snapshot(draft: EpisodeDraft, endedAt?: number): Episode {

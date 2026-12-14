@@ -774,6 +774,178 @@ describe('GitWaveCheckpointAdapter (real git integration)', () => {
     const metaFiles = await readdir(metaDir);
     expect(metaFiles).toEqual([`${repoHash}.json`]);
   });
+
+  it('skips oversized (>5MB) untracked binaries, build dirs, and .dmg/.zip across capture and rollbackToAnchor without bloating .git/objects', async () => {
+    const repoDir = await makeTempDir('vigil-ckpt-bloat-');
+    const metaDir = await makeTempDir('vigil-ckpt-meta-');
+    await initRepoWithInitialCommit(repoDir);
+
+    // Pre-existing build/archive/oversized untracked artifacts
+    await mkdir(path.join(repoDir, 'dist'), { recursive: true });
+    await writeFile(path.join(repoDir, 'dist', 'bundle.js'), 'console.log("dist");\n', 'utf8');
+    await mkdir(path.join(repoDir, 'node_modules', 'pkg'), { recursive: true });
+    await writeFile(path.join(repoDir, 'node_modules', 'pkg', 'index.js'), 'module.exports = 1;\n', 'utf8');
+    await writeFile(path.join(repoDir, 'Vigil.dmg'), 'fake-dmg-binary\n', 'utf8');
+    await writeFile(path.join(repoDir, 'archive.ZIP'), 'fake-zip-binary\n', 'utf8');
+
+    const oversizedBuf = Buffer.alloc(5 * 1024 * 1024 + 64, 0x61);
+    const oversizedPath = path.join(repoDir, 'large-model.bin');
+    await writeFile(oversizedPath, oversizedBuf);
+    const oversizedBlobSha = (await git(repoDir, ['hash-object', oversizedPath])).trim();
+
+    const adapter = new GitWaveCheckpointAdapter({ metadataDir: metaDir });
+    const captured = await adapter.capture(repoDir, 'wave-bloat');
+    expect(captured).not.toBeNull();
+    expect(captured!.skippedOversizedUntracked).toEqual(
+      expect.arrayContaining([
+        'dist/bundle.js',
+        'node_modules/pkg/index.js',
+        'Vigil.dmg',
+        'archive.ZIP',
+        'large-model.bin',
+      ]),
+    );
+
+    // Oversized binary & build artifacts must NOT be in the checkpoint tree or .git/objects
+    const treeList = await git(repoDir, ['ls-tree', '-r', '--name-only', captured!.treeSha]);
+    expect(treeList).not.toContain('large-model.bin');
+    expect(treeList).not.toContain('dist/bundle.js');
+    expect(treeList).not.toContain('node_modules/pkg/index.js');
+    expect(treeList).not.toContain('Vigil.dmg');
+    expect(treeList).not.toContain('archive.ZIP');
+
+    let blobExistsInObjects = true;
+    try {
+      await git(repoDir, ['cat-file', '-e', `${oversizedBlobSha}^{blob}`]);
+    } catch {
+      blobExistsInObjects = false;
+    }
+    expect(blobExistsInObjects).toBe(false);
+
+    const summaries = await adapter.listForRepo(repoDir);
+    expect(summaries[0]?.skippedOversizedUntracked).toEqual(captured!.skippedOversizedUntracked);
+
+    // Mutate tracked file + add post-anchor build/oversized artifact, then rollbackToAnchor
+    await writeFile(path.join(repoDir, 'a.ts'), 'export const a = "mutated";\n', 'utf8');
+    await writeFile(path.join(repoDir, 'dist', 'later.js'), 'console.log("later");\n', 'utf8');
+    await writeFile(path.join(repoDir, 'post-large.bin'), Buffer.alloc(5 * 1024 * 1024 + 128, 0x62));
+
+    const diff = await adapter.diffFromAnchor(repoDir, captured!.checkpointId);
+    expect(diff.ok).toBe(true);
+    expect(diff.files.map((f) => f.path)).toEqual(['a.ts']);
+
+    const rb = await adapter.rollbackToAnchor(repoDir, captured!.checkpointId);
+    expect(rb.ok).toBe(true);
+    expect(rb.status).toBe('ok');
+    expect(rb.restoredFiles).toEqual(['a.ts']);
+    expect(rb.removedNewFiles).toEqual([]);
+
+    // Skipped artifacts (both pre-anchor and post-anchor) MUST survive rollback untouched
+    expect(await readFile(path.join(repoDir, 'dist', 'bundle.js'), 'utf8')).toBe('console.log("dist");\n');
+    expect(await readFile(path.join(repoDir, 'dist', 'later.js'), 'utf8')).toBe('console.log("later");\n');
+    expect(await readFile(path.join(repoDir, 'node_modules', 'pkg', 'index.js'), 'utf8')).toBe('module.exports = 1;\n');
+    expect(await readFile(path.join(repoDir, 'Vigil.dmg'), 'utf8')).toBe('fake-dmg-binary\n');
+    expect(await readFile(path.join(repoDir, 'archive.ZIP'), 'utf8')).toBe('fake-zip-binary\n');
+    expect((await stat(oversizedPath)).size).toBe(oversizedBuf.length);
+    expect((await stat(path.join(repoDir, 'post-large.bin'))).size).toBe(5 * 1024 * 1024 + 128);
+  });
+
+  it('blocks overlapping rollback by default with peerConflictPaths/safeRollbackPaths, preserves peer edits on selective rollback, and supports allowPeerOverlap override', async () => {
+    const repoDir = await makeTempDir('vigil-ckpt-peer-');
+    const metaDir = await makeTempDir('vigil-ckpt-meta-');
+    await initRepoWithInitialCommit(repoDir);
+
+    const adapter = new GitWaveCheckpointAdapter({ metadataDir: metaDir });
+    const captured = await adapter.capture(repoDir, 'wave-agent-a', {
+      anchorKind: 'wave_start',
+      sessionId: 'sess-a',
+    });
+    expect(captured).not.toBeNull();
+
+    // Agent A mutates a.ts, creates only-a.ts; Agent B mutates b.ts and creates only-b.ts
+    await writeFile(path.join(repoDir, 'a.ts'), 'export const a = "agent-a";\n', 'utf8');
+    await writeFile(path.join(repoDir, 'only-a.ts'), 'export const onlyA = true;\n', 'utf8');
+    await writeFile(path.join(repoDir, 'b.ts'), 'export const b = "agent-b";\n', 'utf8');
+    await writeFile(path.join(repoDir, 'only-b.ts'), 'export const onlyB = true;\n', 'utf8');
+
+    // 1. Default rollbackToAnchor blocks on peer conflict without touching disk or creating safety ref
+    const blocked = await adapter.rollbackToAnchor(repoDir, captured!.checkpointId, {
+      sessionTouchedPaths: ['a.ts', 'only-a.ts'],
+      protectedPeerPaths: ['b.ts', 'only-b.ts'],
+    });
+    expect(blocked.ok).toBe(false);
+    expect(blocked.status).toBe('blocked_by_peer_conflict');
+    expect(blocked.error).toBe('PEER_CONFLICT_BLOCKED');
+    expect(blocked.safetyCheckpointId).toBeUndefined();
+    expect(blocked.peerConflictPaths?.slice().sort()).toEqual(['b.ts', 'only-b.ts']);
+    expect(blocked.safeRollbackPaths?.slice().sort()).toEqual(['a.ts', 'only-a.ts']);
+    expect(blocked.bashUntrackedPaths).toBeUndefined();
+
+    expect(await readFile(path.join(repoDir, 'a.ts'), 'utf8')).toBe('export const a = "agent-a";\n');
+    expect(await readFile(path.join(repoDir, 'b.ts'), 'utf8')).toBe('export const b = "agent-b";\n');
+    expect(await readFile(path.join(repoDir, 'only-b.ts'), 'utf8')).toBe('export const onlyB = true;\n');
+
+    // 2. Selective rollback using safeRollbackPaths rolls back only Agent A's exclusive files
+    const selective = await adapter.rollbackToAnchor(repoDir, captured!.checkpointId, {
+      filePaths: blocked.safeRollbackPaths,
+      sessionTouchedPaths: ['a.ts', 'only-a.ts'],
+      protectedPeerPaths: ['b.ts', 'only-b.ts'],
+    });
+    expect(selective.ok).toBe(true);
+    expect(selective.status).toBe('ok');
+    expect(selective.restoredFiles).toEqual(['a.ts']);
+    expect(selective.removedNewFiles).toEqual(['only-a.ts']);
+
+    expect(await readFile(path.join(repoDir, 'a.ts'), 'utf8')).toBe('export const a = 1;\n');
+    await expect(stat(path.join(repoDir, 'only-a.ts'))).rejects.toThrow();
+    // Agent B's concurrent files MUST remain intact
+    expect(await readFile(path.join(repoDir, 'b.ts'), 'utf8')).toBe('export const b = "agent-b";\n');
+    expect(await readFile(path.join(repoDir, 'only-b.ts'), 'utf8')).toBe('export const onlyB = true;\n');
+
+    // 3. Explicit allowPeerOverlap: true overrides the block and rolls back Agent B's files too
+    const forced = await adapter.rollbackToAnchor(repoDir, captured!.checkpointId, {
+      sessionTouchedPaths: ['a.ts'],
+      protectedPeerPaths: ['b.ts', 'only-b.ts'],
+      allowPeerOverlap: true,
+    });
+    expect(forced.ok).toBe(true);
+    expect(forced.status).toBe('ok');
+    expect(await readFile(path.join(repoDir, 'b.ts'), 'utf8')).toBe('export const b = 2;\n');
+    await expect(stat(path.join(repoDir, 'only-b.ts'))).rejects.toThrow();
+  });
+
+  it('rolls back Bash-created/edited files outside sessionTouchedPaths and reports them in bashUntrackedPaths', async () => {
+    const repoDir = await makeTempDir('vigil-ckpt-bash-');
+    const metaDir = await makeTempDir('vigil-ckpt-meta-');
+    await initRepoWithInitialCommit(repoDir);
+
+    const adapter = new GitWaveCheckpointAdapter({ metadataDir: metaDir });
+    const captured = await adapter.capture(repoDir, 'wave-bash', {
+      anchorKind: 'wave_start',
+      sessionId: 'sess-bash',
+    });
+    expect(captured).not.toBeNull();
+
+    // Agent explicitly edited a.ts via Write tool, while a Bash script modified b.ts and created generated.ts
+    await writeFile(path.join(repoDir, 'a.ts'), 'export const a = "tool-edit";\n', 'utf8');
+    await writeFile(path.join(repoDir, 'b.ts'), 'export const b = "bash-edit";\n', 'utf8');
+    await writeFile(path.join(repoDir, 'generated.ts'), 'export const gen = 1;\n', 'utf8');
+
+    const rb = await adapter.rollbackToAnchor(repoDir, captured!.checkpointId, {
+      sessionTouchedPaths: ['a.ts'],
+      protectedPeerPaths: [],
+    });
+    expect(rb.ok).toBe(true);
+    expect(rb.status).toBe('ok');
+    expect(rb.bashUntrackedPaths?.slice().sort()).toEqual(['b.ts', 'generated.ts']);
+    expect(rb.summary).toContain('含 2 个终端脚本改动文件');
+    expect(rb.restoredFiles.slice().sort()).toEqual(['a.ts', 'b.ts']);
+    expect(rb.removedNewFiles).toEqual(['generated.ts']);
+
+    expect(await readFile(path.join(repoDir, 'a.ts'), 'utf8')).toBe('export const a = 1;\n');
+    expect(await readFile(path.join(repoDir, 'b.ts'), 'utf8')).toBe('export const b = 2;\n');
+    await expect(stat(path.join(repoDir, 'generated.ts'))).rejects.toThrow();
+  });
 });
 
 describe('WaveCheckpointTracker & InteractionBroker linkage', () => {

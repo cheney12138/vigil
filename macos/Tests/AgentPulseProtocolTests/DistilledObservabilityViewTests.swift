@@ -310,9 +310,8 @@ final class DistilledObservabilityViewTests: XCTestCase {
     }
 
     func testWorkshopSubtabIncludesActiveRulesAndRendersOffscreen() {
-        XCTAssertEqual(HarnessWorkshopSubtab.allCases, [.strategies, .experience, .activeRules, .contextAblation])
-        XCTAssertEqual(HarnessWorkshopSubtab.activeRules.title, "已启用规则")
-        XCTAssertEqual(HarnessWorkshopSubtab.contextAblation.title, "冗余清理")
+        XCTAssertEqual(HarnessWorkshopSubtab.allCases, [.strategies, .experience, .activeRules])
+        XCTAssertEqual(HarnessWorkshopSubtab.activeRules.title, "规则资产与清理")
 
         let store = makeIsolatedStore()
         let emptyView = DistilledObservabilityView(store: store, onJumpToExperience: {})
@@ -1453,5 +1452,33 @@ final class DistilledObservabilityViewTests: XCTestCase {
         )
         store.applyAssetCandidatesUpdate([], distilledObservability: updatedSnapshot)
         XCTAssertTrue(store.inFlightDemoteProjectAssetIds.isEmpty)
+    }
+
+    func testNavigationOpenRulesCleanupAndSelectRulesSubtabRouting() {
+        let nav = SettingsNavigationModel(initialTab: .islandScreen)
+        nav.openRulesCleanup(filter: .unused)
+        XCTAssertEqual(nav.selectedTab, .assets)
+        XCTAssertEqual(nav.workshopSubtab, .activeRules)
+        XCTAssertEqual(nav.consumePendingRulesCleanupFilter(), .unused)
+        XCTAssertNil(nav.consumePendingRulesCleanupFilter())
+
+        nav.openRulesCleanup(filter: .convertible)
+        XCTAssertEqual(nav.selectedTab, .assets)
+        XCTAssertEqual(nav.workshopSubtab, .activeRules)
+        XCTAssertEqual(nav.consumePendingRulesCleanupFilter(), .convertible)
+
+        nav.selectRulesSubtab(.vigilPreGate)
+        XCTAssertEqual(nav.selectedTab, .rulesAndAudit)
+        XCTAssertEqual(nav.rulesSubtab, .vigilPreGate)
+
+        let store = makeIsolatedStore()
+        let embeddedView = DistilledObservabilityView(store: store, navigation: nav)
+            .padding(24)
+            .frame(width: 780, alignment: .topLeading)
+            .background(VigilSettingsTheme.contentBackground)
+            .environment(\.colorScheme, .dark)
+        let renderer = ImageRenderer(content: embeddedView)
+        renderer.scale = 1.0
+        XCTAssertNotNil(renderer.cgImage)
     }
 }

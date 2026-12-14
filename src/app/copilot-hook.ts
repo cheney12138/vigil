@@ -407,6 +407,57 @@ function buildSessionStartContext(cwd: string, deps: CopilotHookDeps): string | 
   return parts.length > 0 ? parts.join('\n') : undefined;
 }
 
+export function extractCopilotPostToolErrorText(root: Record<string, unknown>): string | undefined {
+  const direct = pickString(root, [
+    'error_message',
+    'errorMessage',
+    'error_text',
+    'errorText',
+    'stderr',
+    'error',
+    'message',
+    'reason',
+  ]);
+  if (direct !== undefined) {
+    return direct.slice(0, 2000);
+  }
+  const errorObj = asRecord(root.error);
+  const fromErrorObj = pickString(errorObj, ['message', 'error', 'stderr', 'text', 'output']);
+  if (fromErrorObj !== undefined) {
+    return fromErrorObj.slice(0, 2000);
+  }
+  for (const key of ['tool_response', 'toolResponse', 'tool_result', 'toolResult', 'result', 'output']) {
+    const raw = root[key];
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+      return raw.trim().slice(0, 2000);
+    }
+    const rec = asRecord(raw);
+    const fromRec = pickString(rec, [
+      'error_message',
+      'errorMessage',
+      'error_text',
+      'errorText',
+      'stderr',
+      'error',
+      'message',
+      'reason',
+      'output',
+      'content',
+      'text',
+      'textResultForLlm',
+    ]);
+    if (fromRec !== undefined) {
+      return fromRec.slice(0, 2000);
+    }
+    const nestedErr = asRecord(rec?.error);
+    const fromNestedErr = pickString(nestedErr, ['message', 'error', 'stderr', 'text', 'output']);
+    if (fromNestedErr !== undefined) {
+      return fromNestedErr.slice(0, 2000);
+    }
+  }
+  return undefined;
+}
+
 function detectToolResultError(root: Record<string, unknown>): boolean {
   if (root.isError === true || root.is_error === true || root.success === false) {
     return true;
@@ -506,6 +557,7 @@ export async function handleCopilotHook(
       await sendBeacon(beaconEvent);
       if (eventNorm === 'posttooluse') {
         const isOutcomeError = detectToolResultError(root);
+        const errorText = isOutcomeError ? extractCopilotPostToolErrorText(root) : undefined;
         const outcomeCommand = COPILOT_SHELL_TOOLS.has(toolName.trim().toLowerCase())
           ? pickString(toolArgs, [
               'command',
@@ -525,11 +577,13 @@ export async function handleCopilotHook(
             toolInput: rawToolArgs ?? toolArgs,
             ...(outcomeCommand === undefined ? {} : { command: outcomeCommand }),
             isError: isOutcomeError,
+            ...(errorText === undefined ? {} : { errorText }),
             nowMs: ts,
             ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
             ...(deps.vigilRoot === undefined ? {} : { vigilRoot: deps.vigilRoot }),
             ...(deps.guardConfigPath === undefined ? {} : { guardConfigPath: deps.guardConfigPath }),
             ...(deps.guardStateDir === undefined ? {} : { guardStateDir: deps.guardStateDir }),
+            ...(deps.policyDbPath === undefined ? {} : { dbPath: deps.policyDbPath }),
             ...(deps.preventRunawayCommandEnabled === undefined
               ? {}
               : { preventRunawayCommandEnabled: deps.preventRunawayCommandEnabled }),

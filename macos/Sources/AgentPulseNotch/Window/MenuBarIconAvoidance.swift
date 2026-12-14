@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import CoreGraphics
 import Foundation
 
@@ -6,13 +7,13 @@ import Foundation
 
 /// 灵动岛窗口行为独立偏好键（与 `UserDefaults.standard` 联动，后续可直接接入设置页）。
 public enum VigilWindowPreferenceKeys {
-    /// 进入全屏应用时自动隐藏折叠态灵动岛（默认 `false`，保持老用户既有可见性习惯）。
+    /// 进入全屏应用时自动隐藏折叠态灵动岛（默认 `true`，看视频/全屏专注时不遮挡；待审批时仍会自动弹出）。
     public static let hideInFullscreen = "vigil.hideInFullscreen"
     /// 外接无刘海屏自动避让系统/第三方菜单栏状态图标（默认 `true`）。
     public static let menuBarIconAvoidance = "vigil.menuBarIconAvoidance"
 
     public static func isHideInFullscreenEnabled(defaults: UserDefaults = .standard) -> Bool {
-        defaults.object(forKey: hideInFullscreen) as? Bool ?? false
+        defaults.object(forKey: hideInFullscreen) as? Bool ?? true
     }
 
     public static func isMenuBarIconAvoidanceEnabled(defaults: UserDefaults = .standard) -> Bool {
@@ -225,6 +226,7 @@ public enum FullscreenAppDetector {
     ]
 
     /// 判断 `screen` 当前是否存在其他应用的在屏全屏窗口（排除自身进程与 Finder Desktop）。
+    /// - 兼容普通外接屏/视频整屏覆盖，以及刘海屏原生 macOS 全屏窗口停在物理刘海下方（`safeAreaInsets.top`）的场景。
     @MainActor
     public static func isFullscreenActive(
         on screen: NSScreen,
@@ -238,23 +240,48 @@ public enum FullscreenAppDetector {
             return false
         }
 
+        let safeTopInset = max(0, screen.safeAreaInsets.top)
         return containsFullscreenWindow(
             in: windowList,
             screenFrame: screen.frame,
             primaryScreenMaxY: primary.frame.maxY,
-            excludingPid: excludingPid
+            excludingPid: excludingPid,
+            safeTopInset: safeTopInset,
+            axFullscreenCheck: { pid in
+                Self.queryAXFullscreenState(
+                    pid: pid,
+                    on: screen.frame,
+                    primaryScreenMaxY: primary.frame.maxY
+                )
+            }
         )
     }
 
     /// 纯判定逻辑：从 `CGWindowListCopyWindowInfo` 格式数组检查是否存在覆盖 `screenFrame` 的全屏窗口。
+    /// 当 `safeTopInset > 0`（刘海屏）且窗口恰好贴满刘海下方整块区域时：
+    /// 1. 优先读取 `axFullscreenCheck`（Accessibility `AXFullScreen` 权威属性），精确区分原生全屏与普通最大化；
+    /// 2. 未授权或无 AX 属性时，回退检查该屏是否存在可见系统菜单栏（`layer == 24`）。
     static func containsFullscreenWindow(
         in windowList: [[String: Any]],
         screenFrame: CGRect,
         primaryScreenMaxY: CGFloat,
         excludingPid: pid_t,
-        tolerance: CGFloat = 2
+        tolerance: CGFloat = 2,
+        safeTopInset: CGFloat = 0,
+        axFullscreenCheck: ((pid_t) -> Bool?)? = nil
     ) -> Bool {
         guard screenFrame.width > 0, screenFrame.height > 0 else { return false }
+
+        let belowNotchFrame: CGRect? = safeTopInset > 0
+            ? CGRect(
+                x: screenFrame.minX,
+                y: screenFrame.minY,
+                width: screenFrame.width,
+                height: max(0, screenFrame.height - safeTopInset)
+            )
+            : nil
+        var menubarVisibleCache: Bool? = nil
+        var axResultByPid: [pid_t: Bool?] = [:]
 
         for info in windowList {
             guard let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue,
@@ -292,9 +319,144 @@ public enum FullscreenAppDetector {
             if isFullscreenWindowFrame(appKitFrame, covering: screenFrame, tolerance: tolerance) {
                 return true
             }
+
+            if let belowNotchFrame,
+               isFullscreenWindowFrame(appKitFrame, covering: belowNotchFrame, tolerance: tolerance) {
+                let axResult: Bool?
+                if let cached = axResultByPid[ownerPid] {
+                    axResult = cached
+                } else {
+                    let queried = axFullscreenCheck?(ownerPid)
+                    axResultByPid[ownerPid] = queried
+                    axResult = queried
+                }
+
+                if let axResult {
+                    if axResult {
+                        return true
+                    }
+                    continue
+                }
+
+                let menubarVisible: Bool
+                if let cached = menubarVisibleCache {
+                    menubarVisible = cached
+                } else {
+                    let computed = hasVisibleMenubar(
+                        in: windowList,
+                        on: screenFrame,
+                        primaryScreenMaxY: primaryScreenMaxY,
+                        tolerance: tolerance
+                    )
+                    menubarVisibleCache = computed
+                    menubarVisible = computed
+                }
+                if !menubarVisible {
+                    return true
+                }
+            }
         }
 
         return false
+    }
+
+    /// 检查目标屏幕顶部是否存在可见的系统菜单栏窗口（`Window Server` / `layer == 24`）。
+    static func hasVisibleMenubar(
+        in windowList: [[String: Any]],
+        on screenFrame: CGRect,
+        primaryScreenMaxY: CGFloat,
+        tolerance: CGFloat = 2
+    ) -> Bool {
+        for info in windowList {
+            guard let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue,
+                  layer == 24 else { continue }
+            if let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, alpha <= 0.01 {
+                continue
+            }
+            guard let cgBounds = MenuBarIconAvoidance.parseCGRect(info[kCGWindowBounds as String]),
+                  cgBounds.width > 0,
+                  cgBounds.height > 0 else { continue }
+
+            let appKitMaxY = primaryScreenMaxY - cgBounds.minY
+            let appKitMinX = cgBounds.minX
+            let appKitMaxX = cgBounds.maxX
+            let overlapsX = appKitMaxX > screenFrame.minX + tolerance && appKitMinX < screenFrame.maxX - tolerance
+            let sitsAtScreenTop = abs(appKitMaxY - screenFrame.maxY) <= tolerance + 4
+            if overlapsX && sitsAtScreenTop {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 通过 Accessibility `AXFullScreen` 权威属性确认 `pid` 在目标屏幕上是否存在原生全屏窗口。
+    /// 未获辅助功能授权或目标进程未暴露该属性时返回 `nil`，由调用方回退到菜单栏启发式判定。
+    nonisolated private static func queryAXFullscreenState(
+        pid: pid_t,
+        on screenFrame: CGRect,
+        primaryScreenMaxY: CGFloat
+    ) -> Bool? {
+        guard AXIsProcessTrusted() else { return nil }
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, 0.08)
+
+        var windowsRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+              let windows = windowsRef as? [AXUIElement],
+              !windows.isEmpty else {
+            return nil
+        }
+
+        var sawExplicitFalseOnScreen = false
+        for window in windows {
+            if let axFrame = axWindowAppKitFrame(window, primaryScreenMaxY: primaryScreenMaxY) {
+                let center = CGPoint(x: axFrame.midX, y: axFrame.midY)
+                guard screenFrame.insetBy(dx: -8, dy: -8).contains(center) else { continue }
+            }
+            var fsRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(window, "AXFullScreen" as CFString, &fsRef) == .success,
+                  let boolValue = (fsRef as? NSNumber)?.boolValue else {
+                continue
+            }
+            if boolValue {
+                return true
+            }
+            sawExplicitFalseOnScreen = true
+        }
+        return sawExplicitFalseOnScreen ? false : nil
+    }
+
+    nonisolated private static func axWindowAppKitFrame(
+        _ window: AXUIElement,
+        primaryScreenMaxY: CGFloat
+    ) -> CGRect? {
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &posRef) == .success,
+              AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let posRef,
+              let sizeRef,
+              CFGetTypeID(posRef) == AXValueGetTypeID(),
+              CFGetTypeID(sizeRef) == AXValueGetTypeID() else {
+            return nil
+        }
+        var origin = CGPoint.zero
+        var size = CGSize.zero
+        let posAX = unsafeBitCast(posRef, to: AXValue.self)
+        let sizeAX = unsafeBitCast(sizeRef, to: AXValue.self)
+        guard AXValueGetValue(posAX, .cgPoint, &origin),
+              AXValueGetValue(sizeAX, .cgSize, &size),
+              size.width > 0,
+              size.height > 0 else {
+            return nil
+        }
+        let appKitMaxY = primaryScreenMaxY - origin.y
+        return CGRect(
+            x: origin.x,
+            y: appKitMaxY - size.height,
+            width: size.width,
+            height: size.height
+        )
     }
 
     /// 判断 AppKit 坐标下的窗口 bounds 是否几乎完全覆盖 `screenFrame`（包含顶部菜单栏以上区域）。

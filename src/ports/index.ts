@@ -258,6 +258,7 @@ export interface WaveCheckpointCaptureResult {
   readonly label?: string;
   readonly noCodeDiff?: boolean;
   readonly diffFromPrev?: FlightAnchorDiffSummary;
+  readonly skippedOversizedUntracked?: readonly string[];
 }
 
 export interface WaveCheckpointRollbackRequest {
@@ -275,6 +276,10 @@ export interface WaveCheckpointRollbackResult {
   readonly safetyCheckpointId?: string;
   readonly summary: string;
   readonly error?: string;
+  readonly status?: 'ok' | 'blocked_by_peer_conflict' | 'error';
+  readonly peerConflictPaths?: readonly string[];
+  readonly safeRollbackPaths?: readonly string[];
+  readonly bashUntrackedPaths?: readonly string[];
 }
 
 export interface WaveCheckpointPersistedSummary {
@@ -295,6 +300,7 @@ export interface WaveCheckpointPersistedSummary {
   readonly topologySummary?: FlightAnchorTopologySummary;
   readonly diffFromPrev?: FlightAnchorDiffSummary;
   readonly safetyCheckpointId?: string;
+  readonly skippedOversizedUntracked?: readonly string[];
 }
 
 export interface WaveCheckpointPort {
@@ -318,7 +324,12 @@ export interface WaveCheckpointPort {
   rollbackToAnchor?(
     cwd: string,
     checkpointId: string,
-    options?: { readonly filePaths?: readonly string[] },
+    options?: {
+      readonly filePaths?: readonly string[];
+      readonly sessionTouchedPaths?: readonly string[];
+      readonly protectedPeerPaths?: readonly string[];
+      readonly allowPeerOverlap?: boolean;
+    },
   ): Promise<WaveCheckpointRollbackResult>;
 }
 

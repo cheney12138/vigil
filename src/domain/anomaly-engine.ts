@@ -80,6 +80,7 @@ export function verifyAnnotation(
   factsById: ReadonlyMap<string, FactEvent>,
   episodes: readonly Episode[],
   turns?: readonly TurnProjection[],
+  knownFactIds?: ReadonlySet<string>,
 ): SemanticAnnotation {
   if (annotation.verificationStatus === 'degraded_offline') {
     return annotation;
@@ -93,7 +94,9 @@ export function verifyAnnotation(
     });
   }
 
-  const unknown = cited.filter((factId) => !factsById.has(factId));
+  const unknown = cited.filter(
+    (factId) => !factsById.has(factId) && !(knownFactIds?.has(factId) ?? false),
+  );
   if (unknown.length > 0) {
     return sameAnnotation(annotation, {
       verificationStatus: 'rejected_hallucination',
@@ -203,6 +206,8 @@ export interface AnomalyEvaluationInput {
   readonly facts: readonly FactEvent[];
   readonly episodes: readonly Episode[];
   readonly now?: number;
+  readonly recentWindowSize?: number;
+  readonly archivedExploredDirs?: ReadonlySet<string>;
 }
 
 export interface AnomalyEvaluationResult {
@@ -374,6 +379,36 @@ function extractCommandDirs(command: string | undefined): string[] {
   return dirs;
 }
 
+const EMPTY_EXPLORED_DIRS: readonly string[] = [];
+const exploredDirsCache = new WeakMap<FactEvent, readonly string[]>();
+
+/**
+ * Pure deterministic extractor of explored directory paths from an `inspect`
+ * or `probe` action fact (memoized per frozen `FactEvent` via `WeakMap`).
+ */
+export function extractExploredDirsFromFact(fact: FactEvent): readonly string[] {
+  if (fact.kind !== 'action_started') {
+    return EMPTY_EXPLORED_DIRS;
+  }
+  if (fact.category !== 'inspect' && fact.category !== 'probe') {
+    return EMPTY_EXPLORED_DIRS;
+  }
+  const cached = exploredDirsCache.get(fact);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const dirs: string[] = [];
+  if (fact.targetPath !== undefined && fact.targetPath.length > 0) {
+    dirs.push(dirnameOf(fact.targetPath));
+  }
+  for (const cmdDir of extractCommandDirs(fact.command)) {
+    dirs.push(cmdDir);
+  }
+  const frozen = Object.freeze(dirs);
+  exploredDirsCache.set(fact, frozen);
+  return frozen;
+}
+
 function isExemptDriftDir(dir: string): boolean {
   const normalized = dir.replace(/\\/g, '/').toLowerCase();
   return /(^|\/)(tests?|__tests__|spec|specs|scripts|docs)(\/|$)/.test(normalized);
@@ -407,6 +442,16 @@ function isGenericErrorFingerprint(fingerprint: string): boolean {
     /^exit code <n>$/.test(fingerprint)
   );
 }
+
+interface CallMeta {
+  readonly category: string;
+  readonly tool: string;
+  readonly command?: string;
+  readonly startedOrder: number;
+}
+
+const MAX_REGISTERED_ALERTS = 256;
+const MAX_EMITTED_TRIGGER_KEYS = 512;
 
 /**
  * Deterministic Layer 1 anomaly engine.
@@ -494,15 +539,74 @@ export class AnomalyEngine {
       }
     }
 
+    const windowSize = input.recentWindowSize;
+    const windowStart =
+      windowSize !== undefined &&
+      Number.isFinite(windowSize) &&
+      windowSize > 0 &&
+      facts.length > windowSize
+        ? facts.length - Math.floor(windowSize)
+        : 0;
+    const windowFacts = windowStart > 0 ? facts.slice(windowStart) : facts;
+
+    const callInfo = new Map<string, CallMeta>();
+    const unmatchedFinishedCallIds = new Set<string>();
+    for (let index = 0; index < windowFacts.length; index += 1) {
+      const fact = windowFacts[index];
+      if (fact === undefined) {
+        continue;
+      }
+      if (fact.kind === 'action_started') {
+        callInfo.set(fact.callId, {
+          category: fact.category,
+          tool: fact.tool,
+          ...(fact.command === undefined ? {} : { command: fact.command }),
+          startedOrder: index,
+        });
+      } else if (fact.kind === 'action_finished' && !callInfo.has(fact.callId)) {
+        unmatchedFinishedCallIds.add(fact.callId);
+      }
+    }
+
+    let prefixExploredDirs: Set<string> | undefined;
+    if (windowStart > 0) {
+      for (let index = 0; index < windowStart; index += 1) {
+        const fact = facts[index];
+        if (fact === undefined || fact.kind !== 'action_started') {
+          continue;
+        }
+        if (fact.category === 'inspect' || fact.category === 'probe') {
+          const dirs = extractExploredDirsFromFact(fact);
+          if (dirs.length > 0) {
+            if (prefixExploredDirs === undefined) {
+              prefixExploredDirs = new Set<string>();
+            }
+            for (const dir of dirs) {
+              prefixExploredDirs.add(dir);
+            }
+          }
+        }
+        if (unmatchedFinishedCallIds.has(fact.callId)) {
+          callInfo.set(fact.callId, {
+            category: fact.category,
+            tool: fact.tool,
+            ...(fact.command === undefined ? {} : { command: fact.command }),
+            startedOrder: -1,
+          });
+          unmatchedFinishedCallIds.delete(fact.callId);
+        }
+      }
+    }
+
     const drafts: AlertDraft[] = [
-      ...this.ruleUnverifiedMutationStreak(facts, factEpisode),
-      ...this.ruleErrorLoop(facts, factEpisode),
-      ...this.ruleFileChurn(facts, factEpisode),
-      ...this.ruleScopeDrift(facts, factEpisode),
-      ...this.ruleDuplicateRead(facts, factEpisode),
+      ...this.ruleUnverifiedMutationStreak(windowFacts, factEpisode),
+      ...this.ruleErrorLoop(windowFacts, factEpisode, callInfo),
+      ...this.ruleFileChurn(windowFacts, factEpisode, callInfo),
+      ...this.ruleScopeDrift(windowFacts, factEpisode, input.archivedExploredDirs, prefixExploredDirs),
+      ...this.ruleDuplicateRead(windowFacts, factEpisode),
     ];
 
-    const lastGreenVerifyTs = findLastGreenVerifyTs(facts);
+    const lastGreenVerifyTs = findLastGreenVerifyTs(windowFacts, callInfo);
     const resolvedCodes = new Set<RuleAlertCode>([
       'unverified_mutation_streak',
       'file_churn',
@@ -530,10 +634,18 @@ export class AnomalyEngine {
       const isEscalation =
         !effectiveDraft.resolved &&
         SEVERITY_RANK[effectiveDraft.severity] > SEVERITY_RANK[existing.severity];
+      const keepExistingMetric =
+        !isEscalation &&
+        effectiveDraft.severity === existing.severity &&
+        effectiveDraft.metricValue < existing.metricValue;
       const refreshed: RuleAlert =
-        SEVERITY_RANK[effectiveDraft.severity] >= SEVERITY_RANK[existing.severity]
-          ? toRuleAlert(key, effectiveDraft)
-          : { ...existing, ...(effectiveDraft.resolved ? { resolved: true } : {}) };
+        keepExistingMetric
+          ? existing.resolved || !effectiveDraft.resolved
+            ? existing
+            : { ...existing, resolved: true }
+          : SEVERITY_RANK[effectiveDraft.severity] >= SEVERITY_RANK[existing.severity]
+            ? toRuleAlert(key, effectiveDraft)
+            : { ...existing, ...(effectiveDraft.resolved ? { resolved: true } : {}) };
       this.registry.set(key, refreshed);
       if (isEscalation) {
         escalated.push(refreshed);
@@ -548,6 +660,8 @@ export class AnomalyEngine {
         }
       }
     }
+
+    this.pruneRegistry();
 
     const alerts = this.getAlerts();
     this.lastHealth = healthOf(alerts);
@@ -566,7 +680,7 @@ export class AnomalyEngine {
         continue;
       }
       const key = `alert_review:${alert.episodeId}`;
-      if (specs.some((spec) => spec.key === key)) {
+      if (this.emittedTriggerKeys.has(key) || specs.some((spec) => spec.key === key)) {
         continue;
       }
       specs.push({ key, reason: 'alert_review', episodeId: alert.episodeId });
@@ -575,8 +689,12 @@ export class AnomalyEngine {
       if (episode.endedAt === undefined) {
         continue;
       }
+      const key = `episode_closed:${episode.id}`;
+      if (this.emittedTriggerKeys.has(key)) {
+        continue;
+      }
       specs.push({
-        key: `episode_closed:${episode.id}`,
+        key,
         reason: 'episode_closed',
         episodeId: episode.id,
       });
@@ -594,6 +712,15 @@ export class AnomalyEngine {
     if (this.pendingSpecs.length > MAX_PENDING_TRIGGERS) {
       this.pendingSpecs = this.pendingSpecs.slice(-MAX_PENDING_TRIGGERS);
     }
+    if (this.emittedTriggerKeys.size > MAX_EMITTED_TRIGGER_KEYS) {
+      for (const key of this.emittedTriggerKeys) {
+        const sepIdx = key.indexOf(':');
+        const epId = sepIdx >= 0 ? key.slice(sepIdx + 1) : '';
+        if (!episodeById.has(epId)) {
+          this.emittedTriggerKeys.delete(key);
+        }
+      }
+    }
 
     const triggers: L2DiagnosisRequest[] = [];
     for (const spec of fresh) {
@@ -603,6 +730,27 @@ export class AnomalyEngine {
       }
     }
     return { alerts, health: this.lastHealth, triggers };
+  }
+
+  private pruneRegistry(): void {
+    if (this.registry.size <= MAX_REGISTERED_ALERTS) {
+      return;
+    }
+    for (const [key, alert] of this.registry) {
+      if (alert.resolved) {
+        this.registry.delete(key);
+        if (this.registry.size <= MAX_REGISTERED_ALERTS) {
+          return;
+        }
+      }
+    }
+    while (this.registry.size > MAX_REGISTERED_ALERTS) {
+      const oldestKey = this.registry.keys().next().value;
+      if (oldestKey === undefined) {
+        break;
+      }
+      this.registry.delete(oldestKey);
+    }
   }
 
   private buildRequest(
@@ -686,6 +834,7 @@ export class AnomalyEngine {
   private ruleErrorLoop(
     facts: readonly FactEvent[],
     factEpisode: ReadonlyMap<string, string>,
+    callInfo: ReadonlyMap<string, CallMeta>,
   ): AlertDraft[] {
     const limit = this.thresholds.errorLoopAlert;
     const peaks = new Map<
@@ -693,21 +842,6 @@ export class AnomalyEngine {
       { metric: number; factIds: string[]; detectedAt: number; resolved: boolean }
     >();
     const activePeakEpisodes = new Set<string>();
-    const callInfo = new Map<
-      string,
-      { category: string; tool: string; command?: string; startedOrder: number }
-    >();
-    for (let index = 0; index < facts.length; index += 1) {
-      const fact = facts[index];
-      if (fact?.kind === 'action_started') {
-        callInfo.set(fact.callId, {
-          category: fact.category,
-          tool: fact.tool,
-          ...(fact.command === undefined ? {} : { command: fact.command }),
-          startedOrder: index,
-        });
-      }
-    }
 
     let lastFingerprint: string | undefined;
     let lastErrorTool: string | undefined;
@@ -878,16 +1012,10 @@ export class AnomalyEngine {
   private ruleFileChurn(
     facts: readonly FactEvent[],
     factEpisode: ReadonlyMap<string, string>,
+    callInfo: ReadonlyMap<string, CallMeta>,
   ): AlertDraft[] {
     const watch = this.thresholds.fileChurnWatch;
     const alertAt = this.thresholds.fileChurnAlert;
-
-    const callCategory = new Map<string, string>();
-    for (const fact of facts) {
-      if (fact.kind === 'action_started') {
-        callCategory.set(fact.callId, fact.category);
-      }
-    }
 
     interface ChurnEntry {
       count: number;
@@ -904,7 +1032,7 @@ export class AnomalyEngine {
     const peaks = new Map<string, ChurnEntry>();
     for (const fact of facts) {
       if (fact.kind === 'action_finished') {
-        const category = callCategory.get(fact.callId);
+        const category = callInfo.get(fact.callId)?.category;
         if (category === 'verify' && !fact.isError) {
           counts.clear();
         }
@@ -972,9 +1100,17 @@ export class AnomalyEngine {
   private ruleScopeDrift(
     facts: readonly FactEvent[],
     factEpisode: ReadonlyMap<string, string>,
+    archivedExploredDirs?: ReadonlySet<string>,
+    prefixExploredDirs?: ReadonlySet<string>,
   ): AlertDraft[] {
     const watch = this.thresholds.scopeDriftWatchDirs;
-    const explored = new Set<string>();
+    const explored = new Set<string>(archivedExploredDirs);
+    if (prefixExploredDirs !== undefined) {
+      for (const dir of prefixExploredDirs) {
+        explored.add(dir);
+      }
+    }
+    const exploredLookupCache = new Map<string, boolean>();
     const drift = new Map<string, { count: number; factIds: string[]; episodeId?: string; detectedAt: number }>();
 
     for (const fact of facts) {
@@ -982,11 +1118,11 @@ export class AnomalyEngine {
         continue;
       }
       if (fact.category === 'inspect' || fact.category === 'probe') {
-        if (fact.targetPath !== undefined && fact.targetPath.length > 0) {
-          explored.add(dirnameOf(fact.targetPath));
-        }
-        for (const cmdDir of extractCommandDirs(fact.command)) {
-          explored.add(cmdDir);
+        for (const dir of extractExploredDirsFromFact(fact)) {
+          if (!explored.has(dir)) {
+            explored.add(dir);
+            exploredLookupCache.clear();
+          }
         }
         continue;
       }
@@ -998,7 +1134,15 @@ export class AnomalyEngine {
         continue;
       }
       const dir = dirnameOf(path);
-      if (isExemptDriftDir(dir) || isDirExplored(dir, explored)) {
+      if (isExemptDriftDir(dir)) {
+        continue;
+      }
+      let dirExplored = exploredLookupCache.get(dir);
+      if (dirExplored === undefined) {
+        dirExplored = isDirExplored(dir, explored);
+        exploredLookupCache.set(dir, dirExplored);
+      }
+      if (dirExplored) {
         continue;
       }
       const entry = drift.get(dir) ?? { count: 0, factIds: [], detectedAt: fact.ts };
@@ -1110,22 +1254,19 @@ export class AnomalyEngine {
   }
 }
 
-function findLastGreenVerifyTs(facts: readonly FactEvent[]): number | undefined {
-  const verifyCallIds = new Set<string>();
-  const probeCallIds = new Set<string>();
+function findLastGreenVerifyTs(
+  facts: readonly FactEvent[],
+  callInfo: ReadonlyMap<string, CallMeta>,
+): number | undefined {
   let lastTs: number | undefined;
   for (const fact of facts) {
-    if (fact.kind === 'action_started') {
-      if (fact.category === 'verify') {
-        verifyCallIds.add(fact.callId);
-      } else if (fact.category === 'probe') {
-        probeCallIds.add(fact.callId);
-      }
-    } else if (
-      fact.kind === 'action_finished' &&
-      !fact.isError &&
-      (verifyCallIds.has(fact.callId) ||
-        (probeCallIds.has(fact.callId) && isVerificationOutputFeature(fact.outputSummary)))
+    if (fact.kind !== 'action_finished' || fact.isError) {
+      continue;
+    }
+    const category = callInfo.get(fact.callId)?.category;
+    if (
+      category === 'verify' ||
+      (category === 'probe' && isVerificationOutputFeature(fact.outputSummary))
     ) {
       if (lastTs === undefined || fact.ts > lastTs) {
         lastTs = fact.ts;

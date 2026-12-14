@@ -718,6 +718,7 @@ struct WaveCard: View {
             if !embedsReceiptInHeader {
                 deliveryReceiptStrip(embeddedInHeader: false)
             }
+            flightPeerConflictStrip
             worktreeSettledActionStrip
             worktreeCreatedQuickAccessStrip
             siblingWorktreeOverlapStrip
@@ -826,6 +827,7 @@ struct WaveCard: View {
             )
 
             liveDistillStrip
+            immuneReadyHintStrip
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
@@ -4499,6 +4501,206 @@ struct WaveCard: View {
         return alive.contains { request in
             guard request.sessionId.isEmpty else { return false }
             return workspaceMatches(request)
+        }
+    }
+
+    @ViewBuilder
+    private var flightPeerConflictStrip: some View {
+        if let conflict = store.pendingFlightPeerConflict,
+           matchesPendingPeerConflict(conflict) {
+            let previewPaths = Array(conflict.peerConflictPaths.prefix(4))
+            let totalConflicts = conflict.peerConflictPaths.count
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .center, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(PulsePalette.amber)
+
+                    Text("检测到另一个活跃任务正在修改 \(totalConflicts) 个重叠文件")
+                        .font(NotchTypography.rowSecondaryStrong)
+                        .monospacedDigit()
+                        .foregroundStyle(PulsePalette.primaryText)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if !previewPaths.isEmpty {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(previewPaths, id: \.self) { path in
+                            Text("· \(path)")
+                                .font(NotchTypography.rowSecondaryMono)
+                                .foregroundStyle(PulsePalette.secondaryText)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        if totalConflicts > previewPaths.count {
+                            Text("等 \(totalConflicts) 个文件")
+                                .font(NotchTypography.rowSecondary)
+                                .monospacedDigit()
+                                .foregroundStyle(PulsePalette.metaText)
+                        }
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    if !conflict.safeRollbackPaths.isEmpty {
+                        Button {
+                            withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
+                                store.confirmSafeExclusiveRollback()
+                            }
+                        } label: {
+                            Text("仅回滚本任务独占文件（\(conflict.safeRollbackPaths.count) 个）")
+                                .font(NotchTypography.microBadge)
+                                .monospacedDigit()
+                                .foregroundStyle(PulsePalette.amber)
+                                .padding(.horizontal, 8)
+                                .frame(height: 22)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(PulsePalette.amber.opacity(0.15))
+                                )
+                                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .fixedSize()
+                        }
+                        .buttonStyle(TactileActionButtonStyle())
+                        .focusable(false)
+                        .focusEffectDisabled()
+                    }
+
+                    Button {
+                        withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
+                            store.dismissPendingFlightPeerConflict()
+                        }
+                    } label: {
+                        Text("取消")
+                            .font(NotchTypography.microBadgeMedium)
+                            .foregroundStyle(PulsePalette.secondaryText)
+                            .padding(.horizontal, 8)
+                            .frame(height: 22)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(Color.white.opacity(0.06))
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .fixedSize()
+                    }
+                    .buttonStyle(TactileActionButtonStyle())
+                    .focusable(false)
+                    .focusEffectDisabled()
+
+                    Spacer(minLength: 0)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(PulsePalette.amber.opacity(0.08))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(PulsePalette.amber.opacity(0.28), lineWidth: 0.5)
+            )
+            .transition(.opacity)
+        }
+    }
+
+    private func matchesPendingPeerConflict(_ conflict: PendingFlightPeerConflict) -> Bool {
+        if let conflictWaveId = conflict.waveId, !conflictWaveId.isEmpty {
+            return conflictWaveId == wave.id
+        }
+        let workspaceCwd = steeringWorkspaceCwd
+        if !workspaceCwd.isEmpty && !conflict.repoRoot.isEmpty {
+            let normalizedWorkspace = PulseStore.normalizedCheckpointCwd(workspaceCwd)
+            let normalizedConflict = PulseStore.normalizedCheckpointCwd(conflict.repoRoot)
+            if normalizedWorkspace == normalizedConflict || workspaceCwd == conflict.repoRoot {
+                return isFocusCard
+            }
+            return false
+        }
+        return isFocusCard
+    }
+
+    @ViewBuilder
+    private var immuneReadyHintStrip: some View {
+        let readyCount = store.immuneReadyCount
+        let hasHigherSeverityPanel = alertReason != nil
+            || wave.deliveryReceipt?.isFailingExit == true
+            || wave.deliveryReceipt?.isSandboxBlocked == true
+            || wave.silentRisk?.hasHighRisk == true
+            || !(wave.policyViolations ?? []).isEmpty
+            || isShowingSessionHygieneRolloverStrip
+            || store.pendingFlightPeerConflict.map(matchesPendingPeerConflict) == true
+            || Self.liveDistillPrompt(for: wave, in: store, isFocusCard: isFocusCard) != nil
+
+        if !wave.isRunning,
+           isFocusCard,
+           readyCount > 0,
+           !store.isJitTriggerSnoozed(.immuneReady),
+           !hasHigherSeverityPanel {
+            HStack(alignment: .center, spacing: 6) {
+                Button {
+                    store.requestOpenSettings(
+                        tab: .rulesAndAudit,
+                        rulesSubtab: .vigilPreGate,
+                        scrollTargetId: "vigil-immune-graduation-section"
+                    )
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "checkmark.shield")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(PulsePalette.sky)
+
+                        Text("有 \(readyCount) 条保护规则已观察达标，可开启自动拦截 → 查看")
+                            .font(NotchTypography.rowSecondary)
+                            .monospacedDigit()
+                            .foregroundStyle(PulsePalette.bodyText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .focusEffectDisabled()
+
+                Button {
+                    withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
+                        store.dismissJitTrigger(.immuneReady)
+                    }
+                } label: {
+                    Text("×")
+                        .font(NotchTypography.microBadgeMedium)
+                        .foregroundStyle(PulsePalette.secondaryText)
+                        .padding(.horizontal, 6)
+                        .frame(height: 20)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(Color.white.opacity(0.055))
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        .fixedSize()
+                }
+                .buttonStyle(TactileActionButtonStyle())
+                .focusable(false)
+                .focusEffectDisabled()
+                .help("7 天内不再提示")
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.white.opacity(0.03))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(PulsePalette.sky.opacity(0.18), lineWidth: 0.5)
+            )
+            .transition(.opacity)
         }
     }
 

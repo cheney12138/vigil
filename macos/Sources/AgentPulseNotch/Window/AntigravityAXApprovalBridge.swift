@@ -10,6 +10,124 @@ public enum NativeAxApprovalChoice: String, Sendable {
     case openPanel
 }
 
+/// 显式追踪 Antigravity AX 探测健康度（权限丢失立即告警，连续 10 次活跃扫描空载降级，恢复即重置）。
+struct AntigravityAXHealthTracker: Sendable, Equatable {
+    static let domMismatchThreshold = 10
+    static let permissionDeniedCode = "AX_PERMISSION_DENIED"
+    static let domMismatchCode = "AX_DOM_MISMATCH"
+    static let permissionDeniedMessage = "辅助功能权限未生效，灵动岛无法读取 Antigravity 窗口审批卡片，请重新授权"
+    static let domMismatchMessage = "连续 10 次扫描未识别到 Antigravity 对话卡片，可能是客户端更新导致界面结构变化；仍可使用一键切回原窗口"
+
+    private(set) var status: AdapterHealthStatus?
+    private(set) var consecutiveEmptyActiveScans: Int = 0
+    private(set) var consecutivePermissionFailures: Int = 0
+    private(set) var lastHealthyAt: Double?
+    private(set) var degradedSince: Double?
+
+    @discardableResult
+    mutating func recordScan(
+        windowsError: AXError,
+        isAccessibilityTrusted: Bool = true,
+        hasRunningAntigravityApp: Bool = true,
+        hasActiveAntigravitySession: Bool,
+        windowCount: Int,
+        mountedConversationCount: Int,
+        matchedCardCount: Int,
+        nowMs: Double = Date().timeIntervalSince1970 * 1000
+    ) -> AdapterHealthStatus? {
+        if windowsError == .apiDisabled || !isAccessibilityTrusted {
+            consecutivePermissionFailures += 1
+            consecutiveEmptyActiveScans = 0
+            if degradedSince == nil {
+                degradedSince = nowMs
+            }
+            let next = AdapterHealthStatus(
+                state: .permissionDenied,
+                code: Self.permissionDeniedCode,
+                message: Self.permissionDeniedMessage,
+                consecutiveFailures: consecutivePermissionFailures,
+                lastHealthyAt: lastHealthyAt,
+                degradedSince: degradedSince
+            )
+            status = next
+            return next
+        }
+
+        // 卡片随用户点击或宿主自动完成卸载时常见的 `.invalidUIElement` / `.cannotComplete` 属正常退场，不计入 AX 降级。
+        if windowsError == .invalidUIElement || windowsError == .cannotComplete {
+            return status
+        }
+
+        let hasValidDomSignal = mountedConversationCount > 0 || matchedCardCount > 0
+        if hasValidDomSignal {
+            consecutiveEmptyActiveScans = 0
+            consecutivePermissionFailures = 0
+            degradedSince = nil
+            lastHealthyAt = nowMs
+            let next = AdapterHealthStatus(
+                state: .healthy,
+                code: nil,
+                message: nil,
+                consecutiveFailures: 0,
+                lastHealthyAt: lastHealthyAt,
+                degradedSince: nil
+            )
+            status = next
+            return next
+        }
+
+        if hasActiveAntigravitySession && hasRunningAntigravityApp && (windowCount == 0 || mountedConversationCount == 0) {
+            consecutivePermissionFailures = 0
+            consecutiveEmptyActiveScans += 1
+            if consecutiveEmptyActiveScans >= Self.domMismatchThreshold {
+                if degradedSince == nil {
+                    degradedSince = nowMs
+                }
+                let next = AdapterHealthStatus(
+                    state: .degraded,
+                    code: Self.domMismatchCode,
+                    message: Self.domMismatchMessage,
+                    consecutiveFailures: consecutiveEmptyActiveScans,
+                    lastHealthyAt: lastHealthyAt,
+                    degradedSince: degradedSince
+                )
+                status = next
+                return next
+            }
+            if status?.state != .degraded {
+                let next = AdapterHealthStatus(
+                    state: .healthy,
+                    code: nil,
+                    message: nil,
+                    consecutiveFailures: 0,
+                    lastHealthyAt: lastHealthyAt,
+                    degradedSince: nil
+                )
+                status = next
+                return next
+            }
+            return status
+        }
+
+        consecutiveEmptyActiveScans = 0
+        consecutivePermissionFailures = 0
+        if status?.state == .permissionDenied {
+            degradedSince = nil
+            let next = AdapterHealthStatus(
+                state: .healthy,
+                code: nil,
+                message: nil,
+                consecutiveFailures: 0,
+                lastHealthyAt: lastHealthyAt,
+                degradedSince: nil
+            )
+            status = next
+            return next
+        }
+        return status
+    }
+}
+
 /// 通过 macOS Accessibility (`AXUIElement`) 实时镜像 Antigravity 原生授权确认框，
 /// 并在用户点击灵动岛按钮时驱动对应的 `AXRadioButton` 与 `Submit` / `Skip` 按钮。
 @MainActor
@@ -42,12 +160,16 @@ final class AntigravityAXApprovalBridge {
         let retryCards: [ExtractedRetryCard]
         let mountedConversationIds: Set<String>
         let isTurboModeDetected: Bool
+        let windowsError: AXError
+        let windowCount: Int
 
         static let empty = ScannedAntigravityCards(
             approvalCards: [],
             retryCards: [],
             mountedConversationIds: [],
-            isTurboModeDetected: false
+            isTurboModeDetected: false,
+            windowsError: .success,
+            windowCount: 0
         )
     }
 
@@ -137,6 +259,8 @@ final class AntigravityAXApprovalBridge {
 
     private var hasMountedPhysicalApprovalCard = false
     private var verifiedPhysicalCardsBySessionId: [String: VerifiedPhysicalApprovalSnapshot] = [:]
+    private var axHealthTracker = AntigravityAXHealthTracker()
+    private var lastPublishedAXHealth: AdapterHealthStatus?
     internal var backgroundSynthesisDwellSeconds: TimeInterval = 2.5
     var skipLiveAXTreeScanForTesting = false
     var mockAccessibilityTrustedForTesting: Bool?
@@ -444,8 +568,13 @@ final class AntigravityAXApprovalBridge {
             ? (mockAccessibilityTrustedForTesting ?? true)
             : AXIsProcessTrusted()
 
+        let resolvedApp = skipLiveAXTreeScanForTesting ? nil : resolveRunningAntigravityApp()
+        let hasRunningAntigravityApp = skipLiveAXTreeScanForTesting
+            ? (mockScanObservationForTesting != nil || !(mockApprovalCardsForTesting ?? []).isEmpty || mockAccessibilityTrustedForTesting != nil)
+            : (resolvedApp != nil)
+
         let scanned: ScannedAntigravityCards
-        if !skipLiveAXTreeScanForTesting, isAccessibilityTrusted, let antigravityApp = resolveRunningAntigravityApp() {
+        if !skipLiveAXTreeScanForTesting, isAccessibilityTrusted, let antigravityApp = resolvedApp {
             let pid = antigravityApp.processIdentifier
             let shouldEnableManualAX = configuredManualAXPids.insert(pid).inserted
             if configuredManualAXPids.count > 1 {
@@ -476,14 +605,18 @@ final class AntigravityAXApprovalBridge {
                     approvalCards: mockCards,
                     retryCards: [],
                     mountedConversationIds: mock.mountedConversationIds,
-                    isTurboModeDetected: mock.isTurboModeDetected
+                    isTurboModeDetected: mock.isTurboModeDetected,
+                    windowsError: .success,
+                    windowCount: mock.mountedConversationIds.isEmpty && mockCards.isEmpty ? 0 : 1
                 )
             } else if !mockCards.isEmpty {
                 scanned = ScannedAntigravityCards(
                     approvalCards: mockCards,
                     retryCards: [],
                     mountedConversationIds: [],
-                    isTurboModeDetected: false
+                    isTurboModeDetected: false,
+                    windowsError: .success,
+                    windowCount: 1
                 )
             } else {
                 scanned = .empty
@@ -903,6 +1036,25 @@ final class AntigravityAXApprovalBridge {
                 || (inFlightCooldowns[key].map { $0 > now } ?? false)
         }
         liveHandles = nextHandles
+        let hasActiveAntigravitySession = latestSessions.contains { session in
+            session.isActive
+                && session.agentType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "antigravity"
+                && (session.liveState.isBusy || session.liveState == .waitingUser)
+        }
+        let nextAxHealth = axHealthTracker.recordScan(
+            windowsError: scanned.windowsError,
+            isAccessibilityTrusted: isAccessibilityTrusted,
+            hasRunningAntigravityApp: hasRunningAntigravityApp,
+            hasActiveAntigravitySession: hasActiveAntigravitySession,
+            windowCount: scanned.windowCount,
+            mountedConversationCount: scanned.mountedConversationIds.count,
+            matchedCardCount: cards.count + retryCards.count,
+            nowMs: nowMs
+        )
+        if nextAxHealth != lastPublishedAXHealth {
+            lastPublishedAXHealth = nextAxHealth
+            store.updateAntigravityAXHealth(nextAxHealth)
+        }
         let mountedCleanSessionIds = scanned.mountedConversationIds.subtracting(coveredSessionIds)
         store.updateAntigravityMountObservation(
             mountedCleanSessionIds: mountedCleanSessionIds,
@@ -1968,7 +2120,8 @@ final class AntigravityAXApprovalBridge {
         var mountedConversationIds = Set<String>()
         var isTurboModeDetected = false
 
-        for (windowIndex, window) in axWindows(of: appElem).enumerated() {
+        let windowsResult = axWindowsWithError(of: appElem)
+        for (windowIndex, window) in windowsResult.windows.enumerated() {
             if visitedNodes >= maxVisitedNodes { break }
             var ancestors: [AXUIElement] = []
             var webAreaURLs: [String] = []
@@ -1992,7 +2145,9 @@ final class AntigravityAXApprovalBridge {
             approvalCards: cards,
             retryCards: retryCards,
             mountedConversationIds: mountedConversationIds,
-            isTurboModeDetected: isTurboModeDetected
+            isTurboModeDetected: isTurboModeDetected,
+            windowsError: windowsResult.error,
+            windowCount: windowsResult.windows.count
         )
     }
 
@@ -2916,11 +3071,12 @@ final class AntigravityAXApprovalBridge {
         return nil
     }
 
-    private nonisolated static func axWindows(of appElem: AXUIElement) -> [AXUIElement] {
+    private nonisolated static func axWindowsWithError(of appElem: AXUIElement) -> (windows: [AXUIElement], error: AXError) {
         var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute as CFString, &value) == .success,
+        let error = AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute as CFString, &value)
+        guard error == .success,
               let windows = value as? [AXUIElement] else {
-            return []
+            return ([], error)
         }
         var standardWindows: [AXUIElement] = []
         var otherWindows: [AXUIElement] = []
@@ -2931,7 +3087,11 @@ final class AntigravityAXApprovalBridge {
                 otherWindows.append(window)
             }
         }
-        return standardWindows + otherWindows
+        return (standardWindows + otherWindows, .success)
+    }
+
+    private nonisolated static func axWindows(of appElem: AXUIElement) -> [AXUIElement] {
+        axWindowsWithError(of: appElem).windows
     }
 
     private nonisolated static func axChildren(_ elem: AXUIElement) -> [AXUIElement] {

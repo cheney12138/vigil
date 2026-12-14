@@ -50,6 +50,7 @@ final class SettingsCopyHygieneTests: XCTestCase {
         "小活护栏",
         "小活直改",
         "小活拉长",
+        "仅当前项目",
     ]
 
     private func settingsViewsDirectoryURL() throws -> URL {

@@ -9,7 +9,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, posix } from 'node:path';
+import { basename, dirname, isAbsolute, join, posix, resolve as resolvePath } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import {
@@ -44,6 +44,7 @@ import type {
   HarnessPlaybookId,
   ImmuneRuleModeMap,
   LegacyMigrationResult,
+  LifecycleState,
   ManagedArtifactCategory,
   ManagedArtifactItem,
   ManagedArtifactsSnapshot,
@@ -421,8 +422,8 @@ const HOOK_VERIFY_INTERVAL_MS = 5 * 60 * 1000;
 const CLIENT_FOCUS_MAX_AGE_MS = 10 * 60 * 1000;
 const MAX_RETAINED_RECORD_FACTS = 600;
 const RETAINED_RECORD_FACTS_TARGET = 400;
-const DEFAULT_EVICT_IDLE_AFTER_MS = 3 * 60 * 60 * 1000;
-const MAX_INACTIVE_RECORDS = 16;
+const DEFAULT_EVICT_IDLE_AFTER_MS = 45 * 60 * 1000;
+const MAX_INACTIVE_RECORDS = 8;
 const WORKBENCH_SNAPSHOT_FRESH_TTL_MS = 15_000;
 
 function isMutatingFileTool(toolName: string | undefined): boolean {
@@ -473,6 +474,11 @@ function normalizeManagedSourceId(agentType: string): ManagedAgentSourceId | und
   if (normalized === 'dsh' || normalized === 'deepseek-harness') return 'dsh';
   if (normalized === 'copilot' || normalized === 'github-copilot') return 'copilot';
   return undefined;
+}
+
+function isKnownAgentType(value: string | undefined): value is string {
+  const clean = nonEmpty(value);
+  return clean !== undefined && clean.toLowerCase() !== 'unknown';
 }
 
 function formatAgentLabel(agentType: string): string {
@@ -741,10 +747,12 @@ export interface LiveDaemonOptions {
   readonly stallTimeoutMs?: number;
   /** No new activity for this long while `thinking` (streaming / large generation) => `stalled`. */
   readonly thinkingStallTimeoutMs?: number;
-  /** Idle unpinned records older than this are evicted during checkStalled (default 90 minutes). */
+  /** Idle unpinned records older than this are evicted during checkStalled (default 45 minutes). */
   readonly evictIdleAfterMs?: number;
-  /** Hard cap on unpinned inactive records retained in memory (default 16, LRU evicted). */
+  /** Hard cap on unpinned inactive records retained in memory (default 8, LRU evicted). */
   readonly maxInactiveRecords?: number;
+  /** Optional trailing debounce window (ms) for coalescing high-frequency `session_update` IPC broadcasts (default 150ms, 0 in Vitest). */
+  readonly broadcastDebounceMs?: number;
   /** Optional historical command duration baselines for dynamic SLO thresholds. */
   readonly commandBaselines?: ReadonlyMap<string, CommandBaselineStats>;
   /** Optional on-demand OS process probe invoked only when a command crosses its SLO. */
@@ -1110,6 +1118,7 @@ const DEFAULT_FOCUS_FILTER: FocusFilterConfig = {
 
 const DINGTALK_EXPLICIT_ISSUE_COMMENT_RE = /^(?:回评|重跑|评论)?\s*([A-Z]{2,10}-\d+)\s+(.+)$/su;
 const DINGTALK_QUICK_COMMENT_RE = /^(?:回评|重跑|评论)\s+(.+)$/su;
+const PENDING_COUNTERFACTUAL_SWEEP_INTERVAL_MS = 60_000;
 
 function sanitizeFocusStringList(raw: unknown): readonly string[] {
   if (!Array.isArray(raw)) {
@@ -1138,6 +1147,10 @@ export class LiveDaemon {
   private readonly stallTimeoutMs: number;
   private readonly thinkingStallTimeoutMs: number;
   private readonly useCommandSlo: boolean;
+  private readonly broadcastDebounceMs: number;
+  private readonly pendingBroadcastRecords = new Map<string, SessionRecord>();
+  private readonly lastBroadcastLiveStateByKey = new Map<string, LifecycleState>();
+  private broadcastDebounceTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly interactions: InteractionBroker;
   private readonly notifyCoordinator: NotifyCoordinator;
   private activeDiagnoser: SemanticDiagnoserPort;
@@ -1177,6 +1190,7 @@ export class LiveDaemon {
   private readonly paneFocusProber: PaneFocusProber;
   private stallTimer: ReturnType<typeof setInterval> | undefined;
   private hookVerifyTimer: ReturnType<typeof setInterval> | undefined;
+  private lastPendingCounterfactualSweepAt: number | undefined;
   private costWorkshopUnsubscribe: (() => void) | undefined;
   private readonly bypassProbeTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly probeSeqByKey = new Map<string, number>();
@@ -1244,6 +1258,12 @@ export class LiveDaemon {
           ? Math.max(1, stall)
           : DEFAULT_THINKING_STALL_TIMEOUT_MS;
     this.useCommandSlo = options.enableCommandSlo ?? options.stallTimeoutMs === undefined;
+    this.broadcastDebounceMs =
+      options.broadcastDebounceMs !== undefined && Number.isFinite(options.broadcastDebounceMs)
+        ? Math.max(0, Math.floor(options.broadcastDebounceMs))
+        : process.env['VITEST'] === 'true'
+          ? 0
+          : 150;
     const budget = options.maxL2PerSession;
     const maxL2PerSession =
       budget === undefined || !Number.isFinite(budget)
@@ -1987,6 +2007,7 @@ export class LiveDaemon {
           return {
             result: {
               ok: false,
+              status: 'error',
               checkpointId: req.checkpointId,
               restoredFiles: [],
               removedNewFiles: [],
@@ -1995,7 +2016,19 @@ export class LiveDaemon {
             },
           };
         }
-        const outcome = await this.checkpointTracker.rollbackToFlightAnchor(req);
+        const excludeSessionIds = await this.checkpointTracker.resolveAnchorSessionIds(
+          req.cwd,
+          req.checkpointId,
+          req.waveId,
+        );
+        const protectedPeerPaths = this.collectActivePeerMutatedPaths({
+          cwd: req.cwd,
+          excludeSessionIds,
+        });
+        const outcome = await this.checkpointTracker.rollbackToFlightAnchor({
+          ...req,
+          ...(protectedPeerPaths.length > 0 ? { protectedPeerPaths } : {}),
+        });
         if (outcome.result.ok) {
           this.refreshAfterCheckpointMutation(req.cwd);
         }
@@ -2290,6 +2323,12 @@ export class LiveDaemon {
       clearTimeout(this.liveSemanticJudgeTimer);
       this.liveSemanticJudgeTimer = undefined;
     }
+    if (this.broadcastDebounceTimer !== undefined) {
+      clearTimeout(this.broadcastDebounceTimer);
+      this.broadcastDebounceTimer = undefined;
+    }
+    this.pendingBroadcastRecords.clear();
+    this.lastBroadcastLiveStateByKey.clear();
     this.assetWorkbenchSnapshotCache = undefined;
     this.assetWorkbenchSnapshotCachedAt = 0;
     this.assetCandidatesCache = [];
@@ -2334,6 +2373,10 @@ export class LiveDaemon {
   refreshAssetCandidates(): void {
     this.refreshAssetWorkbenchSnapshotCache();
     this.broadcastAssetCandidatesUpdate();
+  }
+
+  hasActiveBusySessions(): boolean {
+    return this.hasAnyBusySession();
   }
 
   private hasAnyBusySession(): boolean {
@@ -3421,17 +3464,81 @@ export class LiveDaemon {
   private collectActivePeerMutations(
     request: InteractionRequest,
   ): readonly ActivePeerMutation[] {
-    const now = this.now();
-    const requestCwdKey = normalizeCwdKey(request.cwd);
     const requestSessionId = nonEmpty(request.sessionId);
+    return this.collectPeerSessionMutations({
+      cwd: request.cwd,
+      ...(requestSessionId !== undefined ? { excludeSessionIds: [requestSessionId] } : {}),
+      includeRecentNonRunning: false,
+      excludeChildSessions: false,
+      resolveRelativeAgainstCwd: false,
+    });
+  }
+
+  private collectActivePeerMutatedPaths(params: {
+    readonly cwd: string;
+    readonly excludeSessionIds?: readonly string[];
+  }): readonly string[] {
+    const peerMutations = this.collectPeerSessionMutations({
+      cwd: params.cwd,
+      ...(params.excludeSessionIds !== undefined
+        ? { excludeSessionIds: params.excludeSessionIds }
+        : {}),
+      includeRecentNonRunning: true,
+      excludeChildSessions: true,
+      resolveRelativeAgainstCwd: true,
+    });
+    const siblingPaths =
+      this.checkpointTracker?.collectSiblingObservedFiles({
+        cwd: params.cwd,
+        ...(params.excludeSessionIds !== undefined
+          ? { excludeSessionIds: params.excludeSessionIds }
+          : {}),
+      }) ?? [];
+    const deduped: string[] = [];
+    for (const peer of peerMutations) {
+      for (const filePath of peer.mutatedFiles) {
+        if (!deduped.includes(filePath)) {
+          deduped.push(filePath);
+        }
+      }
+    }
+    for (const filePath of siblingPaths) {
+      if (!deduped.includes(filePath)) {
+        deduped.push(filePath);
+      }
+    }
+    return deduped;
+  }
+
+  private collectPeerSessionMutations(params: {
+    readonly cwd: string;
+    readonly excludeSessionIds?: readonly string[];
+    readonly includeRecentNonRunning: boolean;
+    readonly excludeChildSessions: boolean;
+    readonly resolveRelativeAgainstCwd: boolean;
+  }): readonly ActivePeerMutation[] {
+    const now = this.now();
+    const requestCwdKey = normalizeCwdKey(params.cwd);
+    const excludeIds = new Set(
+      (params.excludeSessionIds ?? [])
+        .map((id) => nonEmpty(id))
+        .filter((id): id is string => id !== undefined),
+    );
     const peers: ActivePeerMutation[] = [];
 
     for (const record of this.records.values()) {
-      if (
-        requestSessionId !== undefined &&
-        (record.sessionId === requestSessionId || record.aliases.has(requestSessionId))
-      ) {
+      const matchesExcludedId =
+        excludeIds.size > 0 &&
+        (excludeIds.has(record.sessionId) ||
+          [...record.aliases].some((alias) => excludeIds.has(alias)));
+      if (matchesExcludedId) {
         continue;
+      }
+      if (params.excludeChildSessions && excludeIds.size > 0) {
+        const parentId = nonEmpty(record.parentSessionId);
+        if (parentId !== undefined && excludeIds.has(parentId)) {
+          continue;
+        }
       }
 
       if (requestCwdKey.length > 0) {
@@ -3456,7 +3563,11 @@ export class LiveDaemon {
       const isRunning =
         isBusyState(record.liveState) ||
         (record.liveState !== 'aborted' && latestTurn?.isRunning === true);
-      if (!isRunning) {
+      const isRecentPeer =
+        params.includeRecentNonRunning &&
+        record.liveState !== 'aborted' &&
+        (record.isActive || now - record.lastActivityAt <= FILE_CONFLICT_WINDOW_MS);
+      if (!isRunning && !isRecentPeer) {
         continue;
       }
 
@@ -3466,8 +3577,12 @@ export class LiveDaemon {
         if (trimmed === undefined) {
           return;
         }
-        if (!mutatedFiles.includes(trimmed)) {
-          mutatedFiles.push(trimmed);
+        const normalized =
+          params.resolveRelativeAgainstCwd && !isAbsolute(trimmed) && record.cwd.trim().length > 0
+            ? resolvePath(record.cwd, trimmed)
+            : trimmed;
+        if (!mutatedFiles.includes(normalized)) {
+          mutatedFiles.push(normalized);
         }
       };
 
@@ -3515,7 +3630,7 @@ export class LiveDaemon {
       peers.push({
         sessionId: record.sessionId,
         agentLabel: formatAgentLabel(record.agentType),
-        isRunning: true,
+        isRunning,
         mutatedFiles,
       });
     }
@@ -3708,7 +3823,7 @@ export class LiveDaemon {
       record.cwd = projection.cwd;
       record.projectName = projectNameOf(projection.cwd);
     }
-    if (nonEmpty(projection.agentType) !== undefined) {
+    if (isKnownAgentType(projection.agentType)) {
       record.agentType = projection.agentType;
     }
     for (const event of batch.events) {
@@ -3807,6 +3922,21 @@ export class LiveDaemon {
       }
       if (!wasBusy && !isBusyState(record.liveState) && hasActionOrCompletion) {
         this.evaluateNonHookShadowStopForRecord(record);
+      }
+      if (hasActionOrCompletion) {
+        const latestTurn = record.engine.getProjection().turns.at(-1);
+        const waveId =
+          latestTurn?.id !== undefined
+            ? `wave:single:${record.sessionId}:${latestTurn.id}`
+            : undefined;
+        this.immuneTraceCoordinator.evaluateStreamShadowLoop({
+          sessionId: record.sessionId,
+          ...(waveId === undefined ? {} : { waveId }),
+          agent: record.agentType,
+          ...(nonEmpty(record.cwd) === undefined ? {} : { projectKey: record.cwd }),
+          facts: record.facts,
+          nowMs: this.now(),
+        });
       }
       this.immuneTraceCoordinator.settlePendingCounterfactuals({
         sessionId: record.sessionId,
@@ -4709,7 +4839,10 @@ export class LiveDaemon {
         record.cwd = beaconCwd;
         record.projectName = projectNameOf(beaconCwd);
       }
-      if (nonEmpty(event.agentType) !== undefined) {
+      if (
+        nonEmpty(event.agentType) !== undefined &&
+        (isKnownAgentType(event.agentType) || !isKnownAgentType(record.agentType))
+      ) {
         record.agentType = event.agentType;
       }
       if (nonEmpty(event.parentSessionId) !== undefined) {
@@ -5397,6 +5530,33 @@ export class LiveDaemon {
           this.removeRecord(candidate.record);
         }
       }
+    }
+    if (
+      this.lastPendingCounterfactualSweepAt === undefined ||
+      now - this.lastPendingCounterfactualSweepAt >= PENDING_COUNTERFACTUAL_SWEEP_INTERVAL_MS
+    ) {
+      this.lastPendingCounterfactualSweepAt = now;
+      const factsBySessionId = new Map<string, readonly FactEvent[]>();
+      const busySessionIds = new Set<string>();
+      for (const record of this.records.values()) {
+        factsBySessionId.set(record.sessionId, record.facts);
+        for (const alias of record.aliases) {
+          if (!factsBySessionId.has(alias)) {
+            factsBySessionId.set(alias, record.facts);
+          }
+        }
+        if (isBusyState(record.liveState)) {
+          busySessionIds.add(record.sessionId);
+          for (const alias of record.aliases) {
+            busySessionIds.add(alias);
+          }
+        }
+      }
+      this.immuneTraceCoordinator.settleAgedPendingCounterfactuals({
+        factsBySessionId,
+        busySessionIds,
+        nowMs: now,
+      });
     }
   }
 
@@ -6209,6 +6369,8 @@ export class LiveDaemon {
       clearTimeout(bypassTimer);
       this.bypassProbeTimers.delete(record.key);
     }
+    this.pendingBroadcastRecords.delete(record.key);
+    this.lastBroadcastLiveStateByKey.delete(record.key);
     this.probeSeqByKey.delete(record.key);
     this.probeMetaByKey.delete(record.key);
     this.interactions.clearSessionAlwaysAllowed(record.sessionId);
@@ -6274,7 +6436,10 @@ export class LiveDaemon {
     this.link(record, batch.sessionId, sourcePath);
     // Layer 1 identity always wins over a beacon-only placeholder id.
     record.sessionId = batch.sessionId;
-    if (nonEmpty(batch.agentType) !== undefined) {
+    if (
+      nonEmpty(batch.agentType) !== undefined &&
+      (isKnownAgentType(batch.agentType) || !isKnownAgentType(record.agentType))
+    ) {
       record.agentType = batch.agentType;
     }
     if (nonEmpty(batch.cwd) !== undefined) {
@@ -6850,17 +7015,79 @@ export class LiveDaemon {
   }
 
   private broadcastUpdate(record: SessionRecord): void {
+    if (this.broadcastDebounceMs <= 0) {
+      this.emitSessionUpdates([record]);
+      return;
+    }
+    this.pendingBroadcastRecords.set(record.key, record);
+    if (!this.started || this.shouldFlushUpdateImmediately(record)) {
+      this.flushPendingBroadcasts();
+      return;
+    }
+    if (this.broadcastDebounceTimer === undefined) {
+      this.broadcastDebounceTimer = setTimeout(() => {
+        this.broadcastDebounceTimer = undefined;
+        this.flushPendingBroadcasts();
+      }, this.broadcastDebounceMs);
+      if (typeof this.broadcastDebounceTimer.unref === 'function') {
+        this.broadcastDebounceTimer.unref();
+      }
+    }
+  }
+
+  private shouldFlushUpdateImmediately(record: SessionRecord): boolean {
+    if (
+      record.liveState === 'waiting_user' ||
+      record.liveState === 'stalled' ||
+      record.liveState === 'aborted' ||
+      record.liveState === 'idle'
+    ) {
+      return true;
+    }
+    const prevState = this.lastBroadcastLiveStateByKey.get(record.key);
+    if (prevState !== record.liveState) {
+      return true;
+    }
+    for (const alert of record.engine.getProjection().alerts) {
+      if (alert.resolved !== true && (alert.severity === 'alert' || alert.severity === 'watch')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private flushPendingBroadcasts(): void {
+    if (this.broadcastDebounceTimer !== undefined) {
+      clearTimeout(this.broadcastDebounceTimer);
+      this.broadcastDebounceTimer = undefined;
+    }
+    if (this.pendingBroadcastRecords.size === 0) {
+      return;
+    }
+    const batch = [...this.pendingBroadcastRecords.values()];
+    this.pendingBroadcastRecords.clear();
+    this.emitSessionUpdates(batch);
+  }
+
+  private emitSessionUpdates(records: readonly SessionRecord[]): void {
+    if (records.length === 0) {
+      return;
+    }
     const workspaces = this.getWorkspaces();
     const notch = this.computeNotchPillState(workspaces);
     const llmUsage = this.getUsageSummary();
-    this.options.ipc.broadcast({
-      type: 'session_update',
-      session: this.compactSnapshotForWire(this.toSnapshot(record)),
-      workspaces,
-      notch,
-      ...(llmUsage === undefined ? {} : { llmUsage }),
-      ts: this.now(),
-    });
+    const ts = this.now();
+    for (const record of records) {
+      this.lastBroadcastLiveStateByKey.set(record.key, record.liveState);
+      this.options.ipc.broadcast({
+        type: 'session_update',
+        session: this.compactSnapshotForWire(this.toSnapshot(record)),
+        workspaces,
+        notch,
+        ...(llmUsage === undefined ? {} : { llmUsage }),
+        ts,
+      });
+    }
   }
 
   /**
@@ -6892,7 +7119,25 @@ export class LiveDaemon {
   }
 
   private toSnapshot(record: SessionRecord): LiveSessionSnapshot {
-    const projection = record.engine.getProjection();
+    const rawProjection = record.engine.getProjection();
+    const needsIdentityBackfill =
+      (!isKnownAgentType(rawProjection.agentType) && isKnownAgentType(record.agentType)) ||
+      (rawProjection.sessionId === 'unknown-session' && nonEmpty(record.sessionId) !== undefined) ||
+      (nonEmpty(rawProjection.cwd) === undefined && nonEmpty(record.cwd) !== undefined);
+    const projection: SessionProjection = needsIdentityBackfill
+      ? {
+          ...rawProjection,
+          sessionId:
+            rawProjection.sessionId === 'unknown-session' && nonEmpty(record.sessionId) !== undefined
+              ? record.sessionId
+              : rawProjection.sessionId,
+          agentType:
+            !isKnownAgentType(rawProjection.agentType) && isKnownAgentType(record.agentType)
+              ? record.agentType
+              : rawProjection.agentType,
+          cwd: nonEmpty(rawProjection.cwd) === undefined ? record.cwd : rawProjection.cwd,
+        }
+      : rawProjection;
     return this.immuneTraceCoordinator.decorateSessionWithAlertTraces({
       sessionId: record.sessionId,
       agentType: record.agentType,
@@ -7128,6 +7373,9 @@ export class LiveDaemon {
     if (record.agentType === 'claude-code' || record.agentType === 'codex') {
       return;
     }
+    if (nonEmpty(record.parentSessionId) !== undefined || nonEmpty(record.subagentType) !== undefined) {
+      return;
+    }
     const latestTurn = record.engine.getProjection().turns.at(-1);
     const waveId =
       latestTurn?.id !== undefined
@@ -7140,6 +7388,7 @@ export class LiveDaemon {
       ...(nonEmpty(record.cwd) === undefined ? {} : { projectKey: record.cwd }),
       facts: record.facts,
       isUserAborted: record.liveState === 'aborted',
+      isSubagent: false,
       nowMs: this.now(),
     });
   }

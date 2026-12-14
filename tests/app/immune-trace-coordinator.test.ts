@@ -734,4 +734,340 @@ describe('ImmuneTraceCoordinator', () => {
       expect(badFbMsg.ok).toBe(false);
     }
   });
+
+  it('skips shadow_unverified_stop when isSubagent is true', () => {
+    const dir = makeTempDir();
+    const dbPath = join(dir, 'trace.db');
+    const store = createImmuneTraceStore({ dbPath });
+    const nowMs = 1_736_000_300_000;
+    const coordinator = new ImmuneTraceCoordinator({
+      store,
+      now: () => nowMs,
+    });
+
+    const subagentFacts: FactEvent[] = [
+      {
+        id: 'u1',
+        parentId: null,
+        ts: nowMs - 5_000,
+        kind: 'user_prompt',
+        text: 'implement helper',
+      },
+      {
+        id: 'e1',
+        parentId: 'u1',
+        ts: nowMs - 2_000,
+        kind: 'action_started',
+        callId: 'c1',
+        tool: 'edit',
+        category: 'mutate',
+        targetPath: 'src/helper.ts',
+      },
+      {
+        id: 'e1-done',
+        parentId: 'e1',
+        ts: nowMs - 1_000,
+        kind: 'action_finished',
+        callId: 'c1',
+        tool: 'edit',
+        isError: false,
+      },
+    ];
+
+    const skipped = coordinator.evaluateSettledWaveShadowStop({
+      sessionId: 'sess-subagent-1',
+      waveId: 'wave-sub-1',
+      agent: 'antigravity',
+      facts: subagentFacts,
+      isSubagent: true,
+      nowMs,
+    });
+    expect(skipped).toBeNull();
+    expect(store.listRecent({ sessionId: 'sess-subagent-1' })).toHaveLength(0);
+  });
+
+  it('sweeps aged pending counterfactuals for idle, busy, and orphan sessions', () => {
+    const dir = makeTempDir();
+    const dbPath = join(dir, 'trace.db');
+    const store = createImmuneTraceStore({ dbPath });
+    const nowMs = 1_736_000_500_000;
+    const coordinator = new ImmuneTraceCoordinator({
+      store,
+      now: () => nowMs,
+    });
+
+    // 1. Busy session aged > 60s -> skipped (remains pending)
+    store.record({
+      traceId: 'it_busy_aged',
+      timestamp: nowMs - 120_000,
+      sessionId: 'sess-busy',
+      agent: 'pi',
+      ruleId: 'shadow_unverified_stop',
+      category: 'immune_shadow',
+      mode: 'shadow',
+      evidence: { citedFactIds: [], summary: 'busy', affectedFiles: ['src/a.ts'] },
+      counterfactual: { status: 'pending' },
+      userFeedback: 'none',
+    });
+
+    // 2. Idle session aged > 60s with no subsequent facts -> settled as inconclusive
+    store.record({
+      traceId: 'it_idle_aged',
+      timestamp: nowMs - 90_000,
+      sessionId: 'sess-idle',
+      agent: 'antigravity',
+      ruleId: 'shadow_unverified_stop',
+      category: 'immune_shadow',
+      mode: 'shadow',
+      evidence: { citedFactIds: [], summary: 'idle', affectedFiles: ['src/b.ts'] },
+      counterfactual: { status: 'pending' },
+      userFeedback: 'none',
+    });
+
+    // 3. Idle session aged > 60s with subsequent verify pass -> self_recovered
+    store.record({
+      traceId: 'it_idle_recovered',
+      timestamp: nowMs - 90_000,
+      sessionId: 'sess-rec',
+      agent: 'pi',
+      ruleId: 'shadow_loop_breaker',
+      category: 'immune_shadow',
+      mode: 'shadow',
+      evidence: {
+        citedFactIds: ['f1'],
+        summary: 'loop',
+        commandNormalized: 'npm test',
+        errorFingerprint: 'typeerror: x',
+      },
+      counterfactual: { status: 'pending' },
+      userFeedback: 'none',
+    });
+
+    // 4. Orphan trace (no session in memory) < 10 min -> remains pending; >= 10 min -> inconclusive
+    store.record({
+      traceId: 'it_orphan_young',
+      timestamp: nowMs - 180_000,
+      sessionId: 'sess-orphan-young',
+      agent: 'codex',
+      ruleId: 'shadow_unverified_stop',
+      category: 'immune_shadow',
+      mode: 'shadow',
+      evidence: { citedFactIds: [], summary: 'young orphan', affectedFiles: ['src/c.ts'] },
+      counterfactual: { status: 'pending' },
+      userFeedback: 'none',
+    });
+    store.record({
+      traceId: 'it_orphan_old',
+      timestamp: nowMs - 11 * 60_000,
+      sessionId: 'sess-orphan-old',
+      agent: 'codex',
+      ruleId: 'shadow_unverified_stop',
+      category: 'immune_shadow',
+      mode: 'shadow',
+      evidence: { citedFactIds: [], summary: 'old orphan', affectedFiles: ['src/d.ts'] },
+      counterfactual: { status: 'pending' },
+      userFeedback: 'none',
+    });
+
+    const factsBySessionId = new Map<string, readonly FactEvent[]>([
+      ['sess-busy', []],
+      ['sess-idle', []],
+      [
+        'sess-rec',
+        [
+          {
+            id: 's-ok',
+            parentId: null,
+            ts: nowMs - 50_000,
+            kind: 'action_started',
+            callId: 'c-ok',
+            tool: 'bash',
+            category: 'verify',
+            command: 'npm test',
+          },
+          {
+            id: 'e-ok',
+            parentId: 's-ok',
+            ts: nowMs - 45_000,
+            kind: 'action_finished',
+            callId: 'c-ok',
+            tool: 'bash',
+            isError: false,
+          },
+        ],
+      ],
+    ]);
+
+    const settled = coordinator.settleAgedPendingCounterfactuals({
+      factsBySessionId,
+      busySessionIds: new Set(['sess-busy']),
+      nowMs,
+    });
+
+    expect(settled).toBe(3);
+    expect(store.getById('it_busy_aged')?.counterfactual.status).toBe('pending');
+    expect(store.getById('it_idle_aged')?.counterfactual.status).toBe('inconclusive');
+    expect(store.getById('it_idle_recovered')?.counterfactual.status).toBe('self_recovered');
+    expect(store.getById('it_orphan_young')?.counterfactual.status).toBe('pending');
+    expect(store.getById('it_orphan_old')?.counterfactual.status).toBe('inconclusive');
+  });
+
+  it('evaluates stream shadow_loop_breaker fallback incrementally and deduplicates against hook traces', () => {
+    const dir = makeTempDir();
+    const dbPath = join(dir, 'trace.db');
+    const store = createImmuneTraceStore({ dbPath });
+    const baseTs = 1_736_000_600_000;
+    const coordinator = new ImmuneTraceCoordinator({
+      store,
+      now: () => baseTs + 30_000,
+    });
+
+    const facts: FactEvent[] = [
+      {
+        id: 'u1',
+        parentId: null,
+        ts: baseTs,
+        kind: 'user_prompt',
+        text: 'fix tests',
+      },
+      {
+        id: 's1',
+        parentId: 'u1',
+        ts: baseTs + 1000,
+        kind: 'action_started',
+        callId: 'c1',
+        tool: 'bash',
+        category: 'verify',
+        command: 'npx vitest run',
+      },
+      {
+        id: 'f1',
+        parentId: 's1',
+        ts: baseTs + 2000,
+        kind: 'action_finished',
+        callId: 'c1',
+        tool: 'bash',
+        isError: true,
+        errorSummary: 'TypeError: Cannot read properties of undefined',
+      },
+      {
+        id: 's2',
+        parentId: 'f1',
+        ts: baseTs + 3000,
+        kind: 'action_started',
+        callId: 'c2',
+        tool: 'bash',
+        category: 'verify',
+        command: 'npx vitest run',
+      },
+      {
+        id: 'f2',
+        parentId: 's2',
+        ts: baseTs + 4000,
+        kind: 'action_finished',
+        callId: 'c2',
+        tool: 'bash',
+        isError: true,
+        errorSummary: 'TypeError: Cannot read properties of undefined',
+      },
+    ];
+
+    // 2 failures -> no trace yet
+    const firstPass = coordinator.evaluateStreamShadowLoop({
+      sessionId: 'sess-stream-pi',
+      waveId: 'wave-1',
+      agent: 'pi',
+      projectKey: '/workspace/demo',
+      facts,
+      nowMs: baseTs + 5000,
+    });
+    expect(firstPass).toHaveLength(0);
+
+    // 3rd identical failure arrives in incremental update
+    const updatedFacts: FactEvent[] = [
+      ...facts,
+      {
+        id: 's3',
+        parentId: 'f2',
+        ts: baseTs + 6000,
+        kind: 'action_started',
+        callId: 'c3',
+        tool: 'bash',
+        category: 'verify',
+        command: 'npx vitest run',
+      },
+      {
+        id: 'f3',
+        parentId: 's3',
+        ts: baseTs + 7000,
+        kind: 'action_finished',
+        callId: 'c3',
+        tool: 'bash',
+        isError: true,
+        errorSummary: 'TypeError: Cannot read properties of undefined',
+      },
+    ];
+    const secondPass = coordinator.evaluateStreamShadowLoop({
+      sessionId: 'sess-stream-pi',
+      waveId: 'wave-1',
+      agent: 'pi',
+      projectKey: '/workspace/demo',
+      facts: updatedFacts,
+      nowMs: baseTs + 8000,
+    });
+    expect(secondPass).toHaveLength(1);
+    expect(secondPass[0]?.ruleId).toBe('shadow_loop_breaker');
+    expect(secondPass[0]?.evidence.commandNormalized).toBe('npx vitest run');
+    expect(store.listRecent({ sessionId: 'sess-stream-pi', ruleId: 'shadow_loop_breaker' })).toHaveLength(1);
+
+    // Re-invoking with same facts does not re-emit
+    const repeatPass = coordinator.evaluateStreamShadowLoop({
+      sessionId: 'sess-stream-pi',
+      waveId: 'wave-1',
+      agent: 'pi',
+      projectKey: '/workspace/demo',
+      facts: updatedFacts,
+      nowMs: baseTs + 9000,
+    });
+    expect(repeatPass).toHaveLength(0);
+
+    // Hook-recorded shadow_loop_breaker trace within 5m deduplicates daemon stream trace
+    const hookErr = 'ReferenceError: missingVar is not defined';
+    const hookCmd = 'npm run check';
+    const hookTrace: ImmuneTraceRecord = {
+      traceId: 'it_hook_loop_1',
+      timestamp: baseTs + 10_000,
+      sessionId: 'sess-hook-dedup',
+      agent: 'antigravity',
+      ruleId: 'shadow_loop_breaker',
+      category: 'immune_shadow',
+      mode: 'shadow',
+      evidence: {
+        citedFactIds: ['h1', 'h2', 'h3'],
+        summary: 'hook recorded loop',
+        commandNormalized: secondPass[0]!.evidence.commandNormalized === 'npx vitest run' ? hookCmd : hookCmd,
+        errorFingerprint: 'referenceerror: missingvar is not defined',
+      },
+      counterfactual: { status: 'pending' },
+      userFeedback: 'none',
+    };
+    store.record(hookTrace);
+
+    const hookStreamFacts: FactEvent[] = [
+      { id: 'hs1', parentId: null, ts: baseTs + 1000, kind: 'action_started', callId: 'hc1', tool: 'run_command', category: 'verify', command: hookCmd },
+      { id: 'hf1', parentId: 'hs1', ts: baseTs + 2000, kind: 'action_finished', callId: 'hc1', tool: 'run_command', isError: true, errorSummary: hookErr },
+      { id: 'hs2', parentId: 'hf1', ts: baseTs + 3000, kind: 'action_started', callId: 'hc2', tool: 'run_command', category: 'verify', command: hookCmd },
+      { id: 'hf2', parentId: 'hs2', ts: baseTs + 4000, kind: 'action_finished', callId: 'hc2', tool: 'run_command', isError: true, errorSummary: hookErr },
+      { id: 'hs3', parentId: 'hf2', ts: baseTs + 5000, kind: 'action_started', callId: 'hc3', tool: 'run_command', category: 'verify', command: hookCmd },
+      { id: 'hf3', parentId: 'hs3', ts: baseTs + 6000, kind: 'action_finished', callId: 'hc3', tool: 'run_command', isError: true, errorSummary: hookErr },
+    ];
+    const dedupedStream = coordinator.evaluateStreamShadowLoop({
+      sessionId: 'sess-hook-dedup',
+      agent: 'antigravity',
+      facts: hookStreamFacts,
+      nowMs: baseTs + 12_000,
+    });
+    expect(dedupedStream).toHaveLength(0);
+    expect(store.listRecent({ sessionId: 'sess-hook-dedup', ruleId: 'shadow_loop_breaker' })).toHaveLength(1);
+  });
 });

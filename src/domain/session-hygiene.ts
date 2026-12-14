@@ -1,4 +1,6 @@
 import type {
+  ArchivedHygieneBaseline,
+  ArchivedHygieneCacheSample,
   FactEvent,
   RuleAlert,
   SessionDiskFootprint,
@@ -125,11 +127,387 @@ const COMPOUND_WATCH_NEAR_ROLLOVER_LATENCY_RATIO = 0.8;
 
 const IMAGE_FILE_EXTENSION_PATTERN = /\.(?:png|jpe?g|webp|gif|heic)$/i;
 
-interface CacheSample {
-  readonly ctx: number;
-  readonly uncached: number;
-  readonly cacheRead: number;
-  readonly hitRatio: number;
+interface HygieneAccumulatorState {
+  firstTs: number | undefined;
+  lastTs: number | undefined;
+  compactionCount: number;
+  awaitingPostCompactionSample: boolean;
+  latestContextTokens: number | undefined;
+  postCompactionFloorTokens: number | undefined;
+  latestModel: string | undefined;
+  latestModelContextWindow: number | undefined;
+  lastCompactionTs: number | undefined;
+  activeWindowImageCount: number;
+  archivedPreCompactionImageCount: number;
+  awaitingCacheColdStart: boolean;
+  lastCacheActivityTs: number | undefined;
+  recentCacheSamples: ArchivedHygieneCacheSample[];
+  totalCacheSamplesCount: number;
+  trailingCacheMissStreak: number;
+  pendingToolCalls: Set<string>;
+  lastTurnAnchorTs: number | undefined;
+  pendingStartAnchoredNote: { readonly startTs: number; readonly out: number } | undefined;
+  earlyLatencySamples: number[];
+  recentLatencySamples: number[];
+  latencySampleCount: number;
+  archivedTotalFacts: number;
+  archivedTurnCount: number;
+  skipFactId: string | undefined;
+}
+
+function createHygieneState(baseline?: ArchivedHygieneBaseline): HygieneAccumulatorState {
+  const compactionCount = baseline?.archivedCompactionCount ?? 0;
+  const earlyLatency = [...(baseline?.earlyLatencySamples ?? [])].slice(0, 4);
+  const recentLatency = [...(baseline?.recentLatencySamples ?? earlyLatency)].slice(-4);
+  const recentCache = [...(baseline?.recentCacheSamples ?? [])].slice(-4);
+  const preCompactionImages = baseline?.archivedPreCompactionImageCount ?? 0;
+  const activeImages =
+    baseline?.activeWindowImageCount ?? (compactionCount === 0 ? preCompactionImages : 0);
+
+  return {
+    firstTs: baseline?.firstTs,
+    lastTs: baseline?.lastTs,
+    compactionCount,
+    awaitingPostCompactionSample: baseline?.awaitingPostCompactionSample ?? false,
+    latestContextTokens: baseline?.latestContextTokens,
+    postCompactionFloorTokens: baseline?.postCompactionFloorTokens,
+    latestModel: baseline?.latestModel,
+    latestModelContextWindow: baseline?.latestModelContextWindow,
+    lastCompactionTs: baseline?.lastCompactionTs,
+    activeWindowImageCount: activeImages,
+    archivedPreCompactionImageCount: preCompactionImages,
+    awaitingCacheColdStart: baseline?.awaitingCacheColdStart ?? true,
+    lastCacheActivityTs: baseline?.lastCacheActivityTs,
+    recentCacheSamples: recentCache,
+    totalCacheSamplesCount: baseline?.totalCacheSamplesCount ?? recentCache.length,
+    trailingCacheMissStreak: baseline?.trailingCacheMissStreak ?? 0,
+    pendingToolCalls: new Set(baseline?.pendingToolCallIds ?? []),
+    lastTurnAnchorTs: baseline?.lastTurnAnchorTs,
+    pendingStartAnchoredNote: baseline?.pendingStartAnchoredNote,
+    earlyLatencySamples: earlyLatency,
+    recentLatencySamples: recentLatency,
+    latencySampleCount: baseline?.latencySampleCount ?? earlyLatency.length,
+    archivedTotalFacts: baseline?.archivedTotalFacts ?? 0,
+    archivedTurnCount: baseline?.archivedTurnCount ?? 0,
+    skipFactId: baseline?.skipFactId,
+  };
+}
+
+function pushNormalizedLatencySample(
+  rawMs: number,
+  out: number,
+  state: HygieneAccumulatorState,
+): void {
+  if (!Number.isFinite(rawMs) || rawMs <= 0 || rawMs > MAX_LATENCY_RAW_MS) {
+    return;
+  }
+  const outputMs = (out / LATENCY_OUTPUT_STREAM_TPS) * 1000;
+  const effectivePrefillMs = Math.max(0, rawMs - outputMs);
+  if (state.earlyLatencySamples.length < 4) {
+    state.earlyLatencySamples.push(effectivePrefillMs);
+  }
+  state.recentLatencySamples.push(effectivePrefillMs);
+  if (state.recentLatencySamples.length > 4) {
+    state.recentLatencySamples.shift();
+  }
+  state.latencySampleCount += 1;
+}
+
+function pushCacheSample(sample: ArchivedHygieneCacheSample, state: HygieneAccumulatorState): void {
+  state.recentCacheSamples.push(sample);
+  if (state.recentCacheSamples.length > 4) {
+    state.recentCacheSamples.shift();
+  }
+  state.totalCacheSamplesCount += 1;
+  if (
+    sample.ctx >= CACHE_THRASHING_MIN_CTX_TOKENS &&
+    sample.hitRatio < CACHE_MISS_HIT_RATIO_THRESHOLD
+  ) {
+    state.trailingCacheMissStreak += 1;
+  } else {
+    state.trailingCacheMissStreak = 0;
+  }
+}
+
+function stepHygieneState(
+  state: HygieneAccumulatorState,
+  facts: readonly FactEvent[],
+  countArchivedFacts: boolean,
+): void {
+  for (const fact of facts) {
+    if (state.skipFactId !== undefined && fact.id === state.skipFactId) {
+      continue;
+    }
+    if (countArchivedFacts) {
+      state.archivedTotalFacts += 1;
+    }
+    if (Number.isFinite(fact.ts)) {
+      state.firstTs = state.firstTs === undefined ? fact.ts : Math.min(state.firstTs, fact.ts);
+      state.lastTs = state.lastTs === undefined ? fact.ts : Math.max(state.lastTs, fact.ts);
+    }
+
+    switch (fact.kind) {
+      case 'session_meta': {
+        state.awaitingCacheColdStart = true;
+        state.pendingStartAnchoredNote = undefined;
+        break;
+      }
+      case 'user_prompt': {
+        const imgDelta = toNonNegativeInt(fact.imageCount);
+        state.activeWindowImageCount += imgDelta;
+        if (state.compactionCount === 0) {
+          state.archivedPreCompactionImageCount += imgDelta;
+        }
+        state.pendingStartAnchoredNote = undefined;
+        if (state.pendingToolCalls.size === 0 && Number.isFinite(fact.ts)) {
+          state.lastTurnAnchorTs = fact.ts;
+        }
+        break;
+      }
+      case 'action_started': {
+        if (typeof fact.callId === 'string' && fact.callId.length > 0) {
+          state.pendingToolCalls.add(fact.callId);
+        }
+        state.lastTurnAnchorTs = undefined;
+        if (isImageReadAction(fact.tool, fact.targetPath)) {
+          state.activeWindowImageCount += 1;
+          if (state.compactionCount === 0) {
+            state.archivedPreCompactionImageCount += 1;
+          }
+        }
+        break;
+      }
+      case 'action_finished': {
+        if (typeof fact.callId === 'string' && fact.callId.length > 0) {
+          state.pendingToolCalls.delete(fact.callId);
+        }
+        if (Number.isFinite(fact.ts)) {
+          if (state.pendingStartAnchoredNote !== undefined) {
+            const pending = state.pendingStartAnchoredNote;
+            state.pendingStartAnchoredNote = undefined;
+            pushNormalizedLatencySample(fact.ts - pending.startTs, pending.out, state);
+          }
+          state.lastCacheActivityTs = fact.ts;
+          if (state.pendingToolCalls.size === 0) {
+            state.lastTurnAnchorTs = fact.ts;
+          }
+        }
+        break;
+      }
+      case 'lifecycle': {
+        if (fact.state === 'waiting_user' || fact.state === 'compacting') {
+          state.lastTurnAnchorTs = undefined;
+          state.pendingStartAnchoredNote = undefined;
+        } else if (
+          fact.state === 'executing_tool' &&
+          state.pendingStartAnchoredNote !== undefined &&
+          Number.isFinite(fact.ts)
+        ) {
+          const pending = state.pendingStartAnchoredNote;
+          state.pendingStartAnchoredNote = undefined;
+          pushNormalizedLatencySample(fact.ts - pending.startTs, pending.out, state);
+        }
+        break;
+      }
+      case 'branch_switched': {
+        state.lastTurnAnchorTs = undefined;
+        state.pendingStartAnchoredNote = undefined;
+        break;
+      }
+      case 'compaction': {
+        if (
+          fact.tokensBefore !== undefined &&
+          Number.isFinite(fact.tokensBefore) &&
+          fact.tokensBefore > 0
+        ) {
+          const estimatedWindow =
+            state.latestModelContextWindow ??
+            (state.latestModel !== undefined ? lookupModelSpec(state.latestModel)?.contextWindow : undefined) ??
+            DEFAULT_WINDOW_TOKENS;
+          if (
+            fact.tokensBefore <
+            Math.min(LIGHTWEIGHT_CHECKPOINT_MAX_TOKENS, estimatedWindow * LIGHTWEIGHT_CHECKPOINT_MAX_RATIO)
+          ) {
+            break;
+          }
+        }
+        state.compactionCount += 1;
+        state.awaitingPostCompactionSample = true;
+        state.latestContextTokens = undefined;
+        state.activeWindowImageCount = 0;
+        state.awaitingCacheColdStart = true;
+        state.recentCacheSamples = [];
+        state.totalCacheSamplesCount = 0;
+        state.trailingCacheMissStreak = 0;
+        state.lastTurnAnchorTs = undefined;
+        state.pendingStartAnchoredNote = undefined;
+        state.pendingToolCalls.clear();
+        if (Number.isFinite(fact.ts)) {
+          state.lastCompactionTs = fact.ts;
+        }
+        break;
+      }
+      case 'assistant_note': {
+        state.pendingStartAnchoredNote = undefined;
+        const prevModel = state.latestModel;
+        const model = nonEmptyText(fact.model);
+        const modelChanged = model !== undefined && prevModel !== undefined && model !== prevModel;
+        if (model !== undefined) {
+          state.latestModel = model;
+        }
+        if (modelChanged) {
+          state.latestModelContextWindow = undefined;
+          state.awaitingCacheColdStart = true;
+          state.recentCacheSamples = [];
+          state.totalCacheSamplesCount = 0;
+          state.trailingCacheMissStreak = 0;
+          state.earlyLatencySamples = [];
+          state.recentLatencySamples = [];
+          state.latencySampleCount = 0;
+          state.lastTurnAnchorTs = undefined;
+        }
+        if (
+          fact.modelContextWindow !== undefined &&
+          Number.isFinite(fact.modelContextWindow) &&
+          fact.modelContextWindow > 0
+        ) {
+          state.latestModelContextWindow = Math.round(fact.modelContextWindow);
+        }
+
+        // Aborted/errored steps (e.g. 300-token error payloads) must not corrupt
+        // context watermarks, post-compaction floors, cache samples, or latency samples.
+        if (fact.stopReason === 'error') {
+          state.lastTurnAnchorTs = undefined;
+          break;
+        }
+
+        const out = toNonNegativeInt(fact.outputTokens);
+        const tot = toNonNegativeInt(fact.totalTokens);
+        const stepInput = tot >= out ? tot - out : 0;
+        const hasCacheSplit =
+          fact.uncachedInputTokens !== undefined || fact.cacheReadTokens !== undefined;
+        const uncached = toNonNegativeInt(fact.uncachedInputTokens);
+        const cacheRead = toNonNegativeInt(fact.cacheReadTokens);
+        const rawCacheCtx = uncached + cacheRead;
+        const contextTok =
+          stepInput > 0 ? stepInput : (tot > 0 ? tot : (hasCacheSplit && rawCacheCtx > 0 ? rawCacheCtx : 0));
+
+        if (contextTok > 0) {
+          state.latestContextTokens = contextTok;
+          if (state.awaitingPostCompactionSample) {
+            state.postCompactionFloorTokens = contextTok;
+            state.awaitingPostCompactionSample = false;
+          }
+        }
+
+        const isIdleGapColdStart =
+          state.lastCacheActivityTs !== undefined &&
+          Number.isFinite(fact.ts) &&
+          fact.ts - state.lastCacheActivityTs > CACHE_IDLE_TTL_MS;
+        const isColdStart = state.awaitingCacheColdStart || isIdleGapColdStart;
+
+        if (hasCacheSplit && !isColdStart) {
+          const ctx = rawCacheCtx > 0 ? rawCacheCtx : (state.latestContextTokens ?? 0);
+          pushCacheSample(
+            {
+              ctx,
+              uncached,
+              cacheRead,
+              hitRatio: ctx > 0 ? clampRatio(cacheRead / ctx) : 1,
+            },
+            state,
+          );
+        }
+        state.awaitingCacheColdStart = false;
+        if (Number.isFinite(fact.ts)) {
+          state.lastCacheActivityTs = fact.ts;
+        }
+
+        const thinkingLen = toNonNegativeInt(fact.thinkingLength);
+        if (fact.responseDurationMs !== undefined && Number.isFinite(fact.responseDurationMs)) {
+          if (out <= LATENCY_MAX_OUTPUT_TOKENS && thinkingLen <= LATENCY_MAX_THINKING_LENGTH) {
+            pushNormalizedLatencySample(fact.responseDurationMs, out, state);
+          }
+        } else if (fact.timestampAnchor === 'start') {
+          if (
+            fact.stopReason === 'tool_use' &&
+            Number.isFinite(fact.ts) &&
+            out <= LATENCY_MAX_OUTPUT_TOKENS &&
+            thinkingLen <= LATENCY_MAX_THINKING_LENGTH
+          ) {
+            state.pendingStartAnchoredNote = { startTs: fact.ts, out };
+          }
+        } else if (
+          state.lastTurnAnchorTs !== undefined &&
+          state.pendingToolCalls.size === 0 &&
+          Number.isFinite(fact.ts)
+        ) {
+          const rawMs = fact.ts - state.lastTurnAnchorTs;
+          if (out <= LATENCY_MAX_OUTPUT_TOKENS && thinkingLen <= LATENCY_MAX_THINKING_LENGTH) {
+            pushNormalizedLatencySample(rawMs, out, state);
+          }
+        }
+        state.lastTurnAnchorTs = undefined;
+        break;
+      }
+      default: {
+        break;
+      }
+    }
+  }
+}
+
+/**
+ * Fold evicted prefix facts into an immutable `ArchivedHygieneBaseline` so bounded
+ * sliding-window telemetry matches an unbounded ledger exactly.
+ */
+export function foldHygieneBaseline(
+  baseline: ArchivedHygieneBaseline | undefined,
+  evictedFacts: readonly FactEvent[],
+  options?: { readonly archivedTurnCount?: number; readonly skipFactId?: string },
+): ArchivedHygieneBaseline {
+  const state = createHygieneState(baseline);
+  stepHygieneState(state, evictedFacts, true);
+  const effectiveArchivedTurnCount = options?.archivedTurnCount ?? state.archivedTurnCount;
+  const effectiveSkipFactId = options?.skipFactId ?? state.skipFactId;
+
+  return {
+    ...(state.firstTs === undefined ? {} : { firstTs: state.firstTs }),
+    ...(state.lastTs === undefined ? {} : { lastTs: state.lastTs }),
+    archivedTurnCount: effectiveArchivedTurnCount,
+    archivedCompactionCount: state.compactionCount,
+    ...(state.lastCompactionTs === undefined ? {} : { lastCompactionTs: state.lastCompactionTs }),
+    ...(state.postCompactionFloorTokens === undefined
+      ? {}
+      : { postCompactionFloorTokens: state.postCompactionFloorTokens }),
+    awaitingPostCompactionSample: state.awaitingPostCompactionSample,
+    ...(state.latestContextTokens === undefined
+      ? {}
+      : { latestContextTokens: state.latestContextTokens }),
+    ...(state.latestModel === undefined ? {} : { latestModel: state.latestModel }),
+    ...(state.latestModelContextWindow === undefined
+      ? {}
+      : { latestModelContextWindow: state.latestModelContextWindow }),
+    earlyLatencySamples: [...state.earlyLatencySamples],
+    recentLatencySamples: [...state.recentLatencySamples],
+    latencySampleCount: state.latencySampleCount,
+    archivedTotalFacts: state.archivedTotalFacts,
+    archivedPreCompactionImageCount: state.archivedPreCompactionImageCount,
+    activeWindowImageCount: state.activeWindowImageCount,
+    awaitingCacheColdStart: state.awaitingCacheColdStart,
+    ...(state.lastCacheActivityTs === undefined
+      ? {}
+      : { lastCacheActivityTs: state.lastCacheActivityTs }),
+    recentCacheSamples: [...state.recentCacheSamples],
+    totalCacheSamplesCount: state.totalCacheSamplesCount,
+    trailingCacheMissStreak: state.trailingCacheMissStreak,
+    pendingToolCallIds: [...state.pendingToolCalls],
+    ...(state.lastTurnAnchorTs === undefined ? {} : { lastTurnAnchorTs: state.lastTurnAnchorTs }),
+    ...(state.pendingStartAnchoredNote === undefined
+      ? {}
+      : { pendingStartAnchoredNote: state.pendingStartAnchoredNote }),
+    ...(effectiveSkipFactId === undefined ? {} : { skipFactId: effectiveSkipFactId }),
+  };
 }
 
 function nonEmptyText(value: string | undefined): string | undefined {
@@ -180,19 +558,6 @@ function isImageReadAction(tool: string, targetPath: string | undefined): boolea
   return IMAGE_FILE_EXTENSION_PATTERN.test(targetPath.trim());
 }
 
-function pushNormalizedLatencySample(
-  rawMs: number,
-  out: number,
-  latencySamples: number[],
-): void {
-  if (!Number.isFinite(rawMs) || rawMs <= 0 || rawMs > MAX_LATENCY_RAW_MS) {
-    return;
-  }
-  const outputMs = (out / LATENCY_OUTPUT_STREAM_TPS) * 1000;
-  const effectivePrefillMs = Math.max(0, rawMs - outputMs);
-  latencySamples.push(effectivePrefillMs);
-}
-
 /**
  * Format a byte count into a compact human-readable string (e.g. `46 MB`, `1.2 GB`, `820 KB`).
  */
@@ -228,228 +593,30 @@ export function extractSessionHygieneTelemetry(input: {
   readonly turns: readonly TurnProjection[];
   readonly alerts: readonly RuleAlert[];
   readonly nowMs?: number;
+  readonly baseline?: ArchivedHygieneBaseline;
 }): SessionHygieneTelemetry {
-  let firstTs: number | undefined;
-  let lastTs: number | undefined;
-  let compactionCount = 0;
-  let awaitingPostCompactionSample = false;
-  let latestContextTokens: number | undefined;
-  let postCompactionFloorTokens: number | undefined;
-  let latestModel: string | undefined;
-  let latestModelContextWindow: number | undefined;
-  let lastCompactionTs: number | undefined;
+  const state = createHygieneState(input.baseline);
+  stepHygieneState(state, input.facts, false);
 
-  let activeWindowImageCount = 0;
-  let awaitingCacheColdStart = true;
-  let lastCacheActivityTs: number | undefined;
-  let cacheSamples: CacheSample[] = [];
-
-  const pendingToolCalls = new Set<string>();
-  let lastTurnAnchorTs: number | undefined;
-  let pendingStartAnchoredNote:
-    | { readonly startTs: number; readonly out: number }
-    | undefined;
-  let latencySamples: number[] = [];
-
-  for (const fact of input.facts) {
-    if (Number.isFinite(fact.ts)) {
-      firstTs = firstTs === undefined ? fact.ts : Math.min(firstTs, fact.ts);
-      lastTs = lastTs === undefined ? fact.ts : Math.max(lastTs, fact.ts);
-    }
-
-    switch (fact.kind) {
-      case 'session_meta': {
-        awaitingCacheColdStart = true;
-        pendingStartAnchoredNote = undefined;
-        break;
-      }
-      case 'user_prompt': {
-        activeWindowImageCount += toNonNegativeInt(fact.imageCount);
-        pendingStartAnchoredNote = undefined;
-        if (pendingToolCalls.size === 0 && Number.isFinite(fact.ts)) {
-          lastTurnAnchorTs = fact.ts;
-        }
-        break;
-      }
-      case 'action_started': {
-        if (typeof fact.callId === 'string' && fact.callId.length > 0) {
-          pendingToolCalls.add(fact.callId);
-        }
-        lastTurnAnchorTs = undefined;
-        if (isImageReadAction(fact.tool, fact.targetPath)) {
-          activeWindowImageCount += 1;
-        }
-        break;
-      }
-      case 'action_finished': {
-        if (typeof fact.callId === 'string' && fact.callId.length > 0) {
-          pendingToolCalls.delete(fact.callId);
-        }
-        if (Number.isFinite(fact.ts)) {
-          if (pendingStartAnchoredNote !== undefined) {
-            const pending = pendingStartAnchoredNote;
-            pendingStartAnchoredNote = undefined;
-            pushNormalizedLatencySample(fact.ts - pending.startTs, pending.out, latencySamples);
-          }
-          lastCacheActivityTs = fact.ts;
-          if (pendingToolCalls.size === 0) {
-            lastTurnAnchorTs = fact.ts;
-          }
-        }
-        break;
-      }
-      case 'lifecycle': {
-        if (fact.state === 'waiting_user' || fact.state === 'compacting') {
-          lastTurnAnchorTs = undefined;
-          pendingStartAnchoredNote = undefined;
-        } else if (
-          fact.state === 'executing_tool' &&
-          pendingStartAnchoredNote !== undefined &&
-          Number.isFinite(fact.ts)
-        ) {
-          const pending = pendingStartAnchoredNote;
-          pendingStartAnchoredNote = undefined;
-          pushNormalizedLatencySample(fact.ts - pending.startTs, pending.out, latencySamples);
-        }
-        break;
-      }
-      case 'branch_switched': {
-        lastTurnAnchorTs = undefined;
-        pendingStartAnchoredNote = undefined;
-        break;
-      }
-      case 'compaction': {
-        if (
-          fact.tokensBefore !== undefined &&
-          Number.isFinite(fact.tokensBefore) &&
-          fact.tokensBefore > 0
-        ) {
-          const estimatedWindow =
-            latestModelContextWindow ??
-            (latestModel !== undefined ? lookupModelSpec(latestModel)?.contextWindow : undefined) ??
-            DEFAULT_WINDOW_TOKENS;
-          if (
-            fact.tokensBefore <
-            Math.min(LIGHTWEIGHT_CHECKPOINT_MAX_TOKENS, estimatedWindow * LIGHTWEIGHT_CHECKPOINT_MAX_RATIO)
-          ) {
-            break;
-          }
-        }
-        compactionCount += 1;
-        awaitingPostCompactionSample = true;
-        latestContextTokens = undefined;
-        activeWindowImageCount = 0;
-        awaitingCacheColdStart = true;
-        cacheSamples = [];
-        lastTurnAnchorTs = undefined;
-        pendingStartAnchoredNote = undefined;
-        pendingToolCalls.clear();
-        if (Number.isFinite(fact.ts)) {
-          lastCompactionTs = fact.ts;
-        }
-        break;
-      }
-      case 'assistant_note': {
-        pendingStartAnchoredNote = undefined;
-        const prevModel = latestModel;
-        const model = nonEmptyText(fact.model);
-        const modelChanged = model !== undefined && prevModel !== undefined && model !== prevModel;
-        if (model !== undefined) {
-          latestModel = model;
-        }
-        if (modelChanged) {
-          latestModelContextWindow = undefined;
-          awaitingCacheColdStart = true;
-          cacheSamples = [];
-          latencySamples = [];
-          lastTurnAnchorTs = undefined;
-        }
-        if (
-          fact.modelContextWindow !== undefined &&
-          Number.isFinite(fact.modelContextWindow) &&
-          fact.modelContextWindow > 0
-        ) {
-          latestModelContextWindow = Math.round(fact.modelContextWindow);
-        }
-
-        // Aborted/errored steps (e.g. 300-token error payloads) must not corrupt
-        // context watermarks, post-compaction floors, cache samples, or latency samples.
-        if (fact.stopReason === 'error') {
-          lastTurnAnchorTs = undefined;
-          break;
-        }
-
-        const out = toNonNegativeInt(fact.outputTokens);
-        const tot = toNonNegativeInt(fact.totalTokens);
-        const stepInput = tot >= out ? tot - out : 0;
-        const hasCacheSplit =
-          fact.uncachedInputTokens !== undefined || fact.cacheReadTokens !== undefined;
-        const uncached = toNonNegativeInt(fact.uncachedInputTokens);
-        const cacheRead = toNonNegativeInt(fact.cacheReadTokens);
-        const rawCacheCtx = uncached + cacheRead;
-        const contextTok =
-          stepInput > 0 ? stepInput : (tot > 0 ? tot : (hasCacheSplit && rawCacheCtx > 0 ? rawCacheCtx : 0));
-
-        if (contextTok > 0) {
-          latestContextTokens = contextTok;
-          if (awaitingPostCompactionSample) {
-            postCompactionFloorTokens = contextTok;
-            awaitingPostCompactionSample = false;
-          }
-        }
-
-        const isIdleGapColdStart =
-          lastCacheActivityTs !== undefined &&
-          Number.isFinite(fact.ts) &&
-          fact.ts - lastCacheActivityTs > CACHE_IDLE_TTL_MS;
-        const isColdStart = awaitingCacheColdStart || isIdleGapColdStart;
-
-        if (hasCacheSplit && !isColdStart) {
-          const ctx = rawCacheCtx > 0 ? rawCacheCtx : (latestContextTokens ?? 0);
-          cacheSamples.push({
-            ctx,
-            uncached,
-            cacheRead,
-            hitRatio: ctx > 0 ? clampRatio(cacheRead / ctx) : 1,
-          });
-        }
-        awaitingCacheColdStart = false;
-        if (Number.isFinite(fact.ts)) {
-          lastCacheActivityTs = fact.ts;
-        }
-
-        const thinkingLen = toNonNegativeInt(fact.thinkingLength);
-        if (fact.responseDurationMs !== undefined && Number.isFinite(fact.responseDurationMs)) {
-          if (out <= LATENCY_MAX_OUTPUT_TOKENS && thinkingLen <= LATENCY_MAX_THINKING_LENGTH) {
-            pushNormalizedLatencySample(fact.responseDurationMs, out, latencySamples);
-          }
-        } else if (fact.timestampAnchor === 'start') {
-          if (
-            fact.stopReason === 'tool_use' &&
-            Number.isFinite(fact.ts) &&
-            out <= LATENCY_MAX_OUTPUT_TOKENS &&
-            thinkingLen <= LATENCY_MAX_THINKING_LENGTH
-          ) {
-            pendingStartAnchoredNote = { startTs: fact.ts, out };
-          }
-        } else if (
-          lastTurnAnchorTs !== undefined &&
-          pendingToolCalls.size === 0 &&
-          Number.isFinite(fact.ts)
-        ) {
-          const rawMs = fact.ts - lastTurnAnchorTs;
-          if (out <= LATENCY_MAX_OUTPUT_TOKENS && thinkingLen <= LATENCY_MAX_THINKING_LENGTH) {
-            pushNormalizedLatencySample(rawMs, out, latencySamples);
-          }
-        }
-        lastTurnAnchorTs = undefined;
-        break;
-      }
-      default: {
-        break;
-      }
-    }
-  }
+  const {
+    firstTs,
+    lastTs,
+    compactionCount,
+    latestContextTokens,
+    postCompactionFloorTokens,
+    latestModel,
+    latestModelContextWindow,
+    lastCompactionTs,
+    activeWindowImageCount,
+    lastCacheActivityTs,
+    recentCacheSamples,
+    totalCacheSamplesCount,
+    trailingCacheMissStreak,
+    earlyLatencySamples,
+    recentLatencySamples,
+    latencySampleCount,
+    archivedTurnCount,
+  } = state;
 
   let sessionAgeHours = 0;
   if (firstTs !== undefined && lastTs !== undefined) {
@@ -479,36 +646,22 @@ export function extractSessionHygieneTelemetry(input: {
   let recentCacheHitRatio: number | undefined;
   let recentUncachedTokens: number | undefined;
   let cacheMissStreak: number | undefined;
-  if (cacheSamples.length > 0) {
-    const last4 = cacheSamples.slice(-4);
-    recentCacheHitRatio = clampRatio(median(last4.map((sample) => sample.hitRatio)));
-    if (cacheSamples.length >= 3) {
-      recentUncachedTokens = cacheSamples
+  if (totalCacheSamplesCount > 0 && recentCacheSamples.length > 0) {
+    recentCacheHitRatio = clampRatio(median(recentCacheSamples.map((sample) => sample.hitRatio)));
+    if (totalCacheSamplesCount >= 3) {
+      recentUncachedTokens = recentCacheSamples
         .slice(-3)
         .reduce((sum, sample) => sum + sample.uncached, 0);
     }
-    let streak = 0;
-    for (let i = cacheSamples.length - 1; i >= 0; i -= 1) {
-      const sample = cacheSamples[i]!;
-      if (
-        sample.ctx >= CACHE_THRASHING_MIN_CTX_TOKENS &&
-        sample.hitRatio < CACHE_MISS_HIT_RATIO_THRESHOLD
-      ) {
-        streak += 1;
-      } else {
-        break;
-      }
-    }
-    cacheMissStreak = streak;
+    cacheMissStreak = trailingCacheMissStreak;
   }
 
-  const latencySampleCount = latencySamples.length;
   let earlyMedianLatencyMs: number | undefined;
   let recentMedianLatencyMs: number | undefined;
   let latencyDegradationRatio: number | undefined;
-  if (latencySamples.length >= DEFAULT_SESSION_HYGIENE_THRESHOLDS.minLatencySamples) {
-    earlyMedianLatencyMs = Math.round(median(latencySamples.slice(0, 4)));
-    recentMedianLatencyMs = Math.round(median(latencySamples.slice(-4)));
+  if (latencySampleCount >= DEFAULT_SESSION_HYGIENE_THRESHOLDS.minLatencySamples) {
+    earlyMedianLatencyMs = Math.round(median(earlyLatencySamples));
+    recentMedianLatencyMs = Math.round(median(recentLatencySamples));
     const effectiveBaselineMs = Math.max(earlyMedianLatencyMs, LATENCY_BASELINE_FLOOR_MS);
     latencyDegradationRatio = Number((recentMedianLatencyMs / effectiveBaselineMs).toFixed(2));
   }
@@ -539,7 +692,7 @@ export function extractSessionHygieneTelemetry(input: {
     ...(cacheMissStreak === undefined ? {} : { cacheMissStreak }),
     ...(activeWindowImageCount > 0 ? { activeWindowImageCount } : {}),
     sessionAgeHours,
-    turnCount: input.turns.length,
+    turnCount: archivedTurnCount + input.turns.length,
     ...(earlyMedianLatencyMs === undefined ? {} : { earlyMedianLatencyMs }),
     ...(recentMedianLatencyMs === undefined ? {} : { recentMedianLatencyMs }),
     ...(latencyDegradationRatio === undefined ? {} : { latencyDegradationRatio }),

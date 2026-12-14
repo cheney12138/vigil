@@ -1096,6 +1096,7 @@ final class NotchPanelController {
         guard VigilWindowPreferenceKeys.isHideInFullscreenEnabled() else {
             if isHiddenForFullscreen {
                 isHiddenForFullscreen = false
+                applyPanelFrame(for: currentPresentation)
                 panel.orderFrontRegardless()
             }
             return
@@ -1105,6 +1106,7 @@ final class NotchPanelController {
         if store.isExpanded || !store.pendingInteractions.isEmpty {
             if isHiddenForFullscreen {
                 isHiddenForFullscreen = false
+                applyPanelFrame(for: currentPresentation)
                 panel.orderFrontRegardless()
             }
             return
@@ -1128,6 +1130,7 @@ final class NotchPanelController {
             }
         } else if isHiddenForFullscreen {
             isHiddenForFullscreen = false
+            applyPanelFrame(for: currentPresentation)
             panel.orderFrontRegardless()
         }
     }

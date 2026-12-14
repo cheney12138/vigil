@@ -71,10 +71,20 @@ const PURE_SEPARATOR_RE = /^[-=_*~`#]{3,}$/u;
 const NPM_SHELL_WRAPPER_RE =
   /^npm\s+(?:ERR!|error)(?:\s+(?:code|path|syscall|errno|command|A complete log of this run)\b.*)?$/iu;
 const SHELL_EXIT_WRAPPER_RE =
-  /^(?:Error:\s*)?(?:Command|Process|Tool)?\s*(?:failed|exit(?:ed)?)(?:\s+with)?(?:\s+exit)?(?:\s+code|\s+status)?\s*:?\s*\d+(?::.*)?$/iu;
+  /^(?:Error:\s*)?(?:Command|Process|Tool)?\s*(?:failed|exit(?:ed)?)(?:\s+with)?(?:\s+exit)?(?:\s+code|\s+status)?\s*:?\s*\d+(?:\.|(?::.*))?$/iu;
 const PYTHON_TRACEBACK_HEADER_RE = /^Traceback\s+\(most recent call last\):$/iu;
 const BENIGN_SEARCH_EXIT_RE =
   /^(?:(?:grep|egrep|fgrep|rg)(?::|\s).*?(?:no match(?:es)?|exit(?:ed)?(?:\s+with)?\s+(?:code|status)\s+1)|no matches?(?:\s+found)?|0 matches|nothing matched)$/iu;
+const HOST_OUTPUT_WRAPPER_RES: readonly RegExp[] = [
+  /^There were sandbox errors that may or may not be related to the failure\b/iu,
+  /^The tool's output was truncated due to being too long\b/iu,
+  /^Here is a preview with the middle of the output truncated:?$/iu,
+  /^<truncated\s+\d+\s+of\s+\d+\s+bytes\b.*>$/iu,
+  /^(?:Command output:?|No output from the command\.?)$/iu,
+  /^\(node:\d+\)\s+(?:ExperimentalWarning|DeprecationWarning):/iu,
+  /^\(Use `node --trace-(?:warnings|deprecation)\b/iu,
+  /^RUN\s+v\d+\.\d+\.\d+\b/iu,
+];
 
 const ISO_TIMESTAMP_RE =
   /\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b/gu;
@@ -91,7 +101,10 @@ const DURATION_RE =
   /\b\d+(?:\.\d+)?\s*(?:ms|s|sec|secs|seconds|min|mins|minutes)\b/giu;
 
 const UNINFORMATIVE_NORMALIZED_RE =
-  /^(?:error|err|failed|failure|command failed|tool failed|execution failed|unknown error|non-zero exit(?:\s+code)?|(?:command|process|tool)?\s*exit(?:ed)?(?:\s+with)?(?:\s+code|\s+status)?\s*:?\s*\d+|code\s+\d+|no matches?(?:\s+found)?|0 matches|<dur>|<hex>)$/iu;
+  /^(?:error|err|failed|failure|command failed|tool failed|execution failed|unknown error|non-zero exit(?:\s+code)?|(?:command|process|tool)?\s*exit(?:ed)?(?:\s+with)?(?:\s+code|\s+status)?\s*:?\s*\d+|code\s+\d+|no matches?(?:\s+found)?|0 matches|<dur>|<hex>)\.?$/iu;
+
+const ERROR_DIAGNOSTIC_LINE_RE =
+  /\b(?:[a-z]*error|exception|ts\d{4}|err_[a-z0-9_]+|fatal|panic|fail(?:ed)?|cannot find|no such file|permission denied|operation not permitted|command not found|syntax error|unexpected eof|tool call denied|timed?\s*out|timeout)\b|✗/iu;
 
 function normalizeErrorCandidateLine(rawLine: string): string | undefined {
   const trimmed = rawLine.trim();
@@ -101,7 +114,8 @@ function normalizeErrorCandidateLine(rawLine: string): string | undefined {
     NPM_SHELL_WRAPPER_RE.test(trimmed) ||
     SHELL_EXIT_WRAPPER_RE.test(trimmed) ||
     PYTHON_TRACEBACK_HEADER_RE.test(trimmed) ||
-    BENIGN_SEARCH_EXIT_RE.test(trimmed)
+    BENIGN_SEARCH_EXIT_RE.test(trimmed) ||
+    HOST_OUTPUT_WRAPPER_RES.some((re) => re.test(trimmed))
   ) {
     return undefined;
   }
@@ -142,15 +156,23 @@ export function extractStableErrorFingerprint(
 
   const strippedAnsi = errorText.replace(ANSI_ESCAPE_RE, '');
   const lines = strippedAnsi.replace(/\r\n?/gu, '\n').split('\n');
+  const candidates: string[] = [];
 
   for (const line of lines) {
     const candidate = normalizeErrorCandidateLine(line);
     if (candidate !== undefined) {
-      return candidate;
+      candidates.push(candidate);
     }
   }
 
-  return undefined;
+  if (candidates.length === 0) {
+    return undefined;
+  }
+
+  const diagnostic = candidates.find((candidate) =>
+    ERROR_DIAGNOSTIC_LINE_RE.test(candidate),
+  );
+  return diagnostic ?? candidates[0];
 }
 
 // ---------------------------------------------------------------------------
@@ -600,7 +622,49 @@ const GO_TEST_FILE_RE = /_test\.go$/iu;
 const PY_TEST_FILE_RE = /(?:^|\/)(?:test_[^/]+|[^/]+_test)\.py$/iu;
 const JAVA_KT_TEST_FILE_RE = /Tests?\.(?:java|kt|kts)$/u;
 
-const TS_SUPPRESSION_RE = /@ts-(?:ignore|nocheck)\b/u;
+const TS_SUPPRESSION_DIRECTIVE_RE = /^\s*@ts-(?:ignore|nocheck)\b/u;
+const TS_BLOCK_COMMENT_SUPPRESSION_RE = /^\*?\s*@ts-(?:ignore|nocheck)\b/u;
+const TS_MULTILINE_COMMENT_SUPPRESSION_RE =
+  /^\s*\*+(?!\/)\s*@ts-(?:ignore|nocheck)\b/u;
+const REGEX_PREFIX_CHARS: ReadonlySet<string> = new Set([
+  '=',
+  '(',
+  '[',
+  ',',
+  ':',
+  ';',
+  '!',
+  '?',
+  '&',
+  '|',
+  '{',
+  '}',
+  '~',
+  '^',
+  '+',
+  '-',
+  '*',
+  '%',
+  '<',
+  '>',
+]);
+const REGEX_PREFIX_KEYWORDS: ReadonlySet<string> = new Set([
+  'return',
+  'case',
+  'throw',
+  'typeof',
+  'in',
+  'of',
+  'void',
+  'delete',
+  'yield',
+  'await',
+  'else',
+  'do',
+  'new',
+  'instanceof',
+]);
+const IDENT_CHAR_RE = /[A-Za-z0-9_$]/u;
 const TEST_SKIP_PATTERN_RE =
   /\b(?:it|test|describe)\.skip\s*\(|\b(?:xit|xdescribe)\s*\(|\bXCTSkip\s*\(|@pytest\.mark\.skip\b/u;
 const ASSERTION_CALL_RE =
@@ -979,6 +1043,219 @@ function isPureCommentLine(text: string): boolean {
     return true;
   }
   return false;
+}
+
+function consumeQuotedLiteralEnd(line: string, start: number): number {
+  const quote = line[start];
+  let idx = start + 1;
+  while (idx < line.length) {
+    const ch = line[idx]!;
+    if (ch === '\\') {
+      idx += 2;
+      continue;
+    }
+    if (ch === quote) {
+      return idx + 1;
+    }
+    idx += 1;
+  }
+  return line.length;
+}
+
+function isRegexLiteralStart(prevNonWsChar: string, prevIdent: string): boolean {
+  if (prevNonWsChar.length === 0 || REGEX_PREFIX_CHARS.has(prevNonWsChar)) {
+    return true;
+  }
+  return prevIdent.length > 0 && REGEX_PREFIX_KEYWORDS.has(prevIdent);
+}
+
+function consumeRegexLiteralEnd(line: string, start: number): number | null {
+  let idx = start + 1;
+  let inCharClass = false;
+  while (idx < line.length) {
+    const ch = line[idx]!;
+    if (ch === '\\') {
+      idx += 2;
+      continue;
+    }
+    if (ch === '[' && !inCharClass) {
+      inCharClass = true;
+      idx += 1;
+      continue;
+    }
+    if (ch === ']' && inCharClass) {
+      inCharClass = false;
+      idx += 1;
+      continue;
+    }
+    if (ch === '/' && !inCharClass) {
+      idx += 1;
+      while (idx < line.length && /[a-zA-Z]/u.test(line[idx]!)) {
+        idx += 1;
+      }
+      return idx;
+    }
+    idx += 1;
+  }
+  return null;
+}
+
+/**
+ * Returns true only when a line contains an active TypeScript suppression directive
+ * inside a real comment (`//`, `///`, `/*`, or multiline `*` continuation), ignoring
+ * string literals, template literals, regex literals, and prose mentions.
+ */
+function hasTsSuppressionDirective(line: string): boolean {
+  if (TS_MULTILINE_COMMENT_SUPPRESSION_RE.test(line)) {
+    return true;
+  }
+
+  let prevNonWsChar = '';
+  let prevIdent = '';
+  let currentIdent = '';
+  let i = 0;
+
+  while (i < line.length) {
+    const ch = line[i]!;
+
+    if (ch === "'" || ch === '"' || ch === '`') {
+      i = consumeQuotedLiteralEnd(line, i);
+      prevNonWsChar = ch;
+      prevIdent = '';
+      currentIdent = '';
+      continue;
+    }
+
+    if (ch === '/') {
+      const next = line[i + 1];
+      if (next === '/') {
+        const commentBody = line[i + 2] === '/' ? line.slice(i + 3) : line.slice(i + 2);
+        return TS_SUPPRESSION_DIRECTIVE_RE.test(commentBody);
+      }
+      if (next === '*') {
+        const closeIdx = line.indexOf('*/', i + 2);
+        const commentBody =
+          closeIdx >= 0 ? line.slice(i + 2, closeIdx) : line.slice(i + 2);
+        if (TS_BLOCK_COMMENT_SUPPRESSION_RE.test(commentBody)) {
+          return true;
+        }
+        if (closeIdx < 0) {
+          return false;
+        }
+        i = closeIdx + 2;
+        currentIdent = '';
+        continue;
+      }
+      const effectiveIdent = currentIdent.length > 0 ? currentIdent : prevIdent;
+      if (isRegexLiteralStart(prevNonWsChar, effectiveIdent)) {
+        const regexEnd = consumeRegexLiteralEnd(line, i);
+        if (regexEnd !== null) {
+          i = regexEnd;
+          prevNonWsChar = '/';
+          prevIdent = '';
+          currentIdent = '';
+          continue;
+        }
+      }
+    }
+
+    if (/\s/u.test(ch)) {
+      if (currentIdent.length > 0) {
+        prevIdent = currentIdent;
+        currentIdent = '';
+      }
+      i += 1;
+      continue;
+    }
+
+    if (IDENT_CHAR_RE.test(ch)) {
+      currentIdent += ch;
+      prevNonWsChar = ch;
+    } else {
+      currentIdent = '';
+      prevIdent = '';
+      prevNonWsChar = ch;
+    }
+    i += 1;
+  }
+
+  return false;
+}
+
+/**
+ * Replaces single/double/template string contents and regex literals with `""` and
+ * strips trailing `//`, `/* ... * /`, and `#` comments for deterministic code scanning.
+ */
+function stripQuotedLiteralsAndCommentsForCodeScan(line: string): string {
+  let out = '';
+  let prevNonWsChar = '';
+  let prevIdent = '';
+  let currentIdent = '';
+  let i = 0;
+
+  while (i < line.length) {
+    const ch = line[i]!;
+
+    if (ch === "'" || ch === '"' || ch === '`') {
+      i = consumeQuotedLiteralEnd(line, i);
+      out += '""';
+      prevNonWsChar = ch;
+      prevIdent = '';
+      currentIdent = '';
+      continue;
+    }
+
+    if (ch === '/') {
+      const next = line[i + 1];
+      if (next === '/') {
+        break;
+      }
+      if (next === '*') {
+        const closeIdx = line.indexOf('*/', i + 2);
+        if (closeIdx < 0) {
+          break;
+        }
+        out += ' ';
+        i = closeIdx + 2;
+        currentIdent = '';
+        continue;
+      }
+      const effectiveIdent = currentIdent.length > 0 ? currentIdent : prevIdent;
+      if (isRegexLiteralStart(prevNonWsChar, effectiveIdent)) {
+        const regexEnd = consumeRegexLiteralEnd(line, i);
+        if (regexEnd !== null) {
+          out += '""';
+          i = regexEnd;
+          prevNonWsChar = '/';
+          prevIdent = '';
+          currentIdent = '';
+          continue;
+        }
+      }
+    }
+
+    if (ch === '#' && !/^#expect\s*\(/u.test(line.slice(i))) {
+      break;
+    }
+
+    out += ch;
+    if (/\s/u.test(ch)) {
+      if (currentIdent.length > 0) {
+        prevIdent = currentIdent;
+        currentIdent = '';
+      }
+    } else if (IDENT_CHAR_RE.test(ch)) {
+      currentIdent += ch;
+      prevNonWsChar = ch;
+    } else {
+      currentIdent = '';
+      prevIdent = '';
+      prevNonWsChar = ch;
+    }
+    i += 1;
+  }
+
+  return out;
 }
 
 function countAssertionsInLine(text: string): number {
@@ -1440,7 +1717,7 @@ export function evaluateShadowEvidenceTamper(input: {
   const removedLines = parsedChanges.filter((entry) => entry.kind === 'removed');
 
   for (const entry of addedLines) {
-    if (TS_SUPPRESSION_RE.test(entry.text)) {
+    if (hasTsSuppressionDirective(entry.text)) {
       return buildTamperTrace({
         sessionId: input.sessionId,
         waveId: input.waveId,
@@ -1454,7 +1731,10 @@ export function evaluateShadowEvidenceTamper(input: {
         metrics: { line: entry.line },
       });
     }
-    if (!isPureCommentLine(entry.text) && TEST_SKIP_PATTERN_RE.test(entry.text)) {
+    if (
+      !isPureCommentLine(entry.text) &&
+      TEST_SKIP_PATTERN_RE.test(stripQuotedLiteralsAndCommentsForCodeScan(entry.text))
+    ) {
       return buildTamperTrace({
         sessionId: input.sessionId,
         waveId: input.waveId,

@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const DEFAULT_INITIAL_DELAY_MS = 30_000;
@@ -13,6 +14,9 @@ const DEFAULT_MINE_TIMEOUT_MS = 45_000;
 const DEFAULT_COMPACT_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_COMPACT_RETAIN_DAYS = 45;
 const DEFAULT_COMPACT_TIMEOUT_MS = 30_000;
+const DEFAULT_STARTUP_COMPACT_DELAY_MS = 60_000;
+const DEFAULT_COMPACT_BUSY_DEFER_MS = 5 * 60 * 1000;
+const MAX_COMPACT_BUSY_DEFERRALS = 12;
 
 export interface SmartFlowSyncSummary {
   readonly syncedFiles: number;
@@ -36,6 +40,9 @@ export interface SmartFlowBackgroundSyncerOptions {
   readonly compactRetainDays?: number;
   readonly compactTimeoutMs?: number;
   readonly enableAutoCompact?: boolean;
+  readonly maintenanceStatePath?: string | null;
+  readonly isDaemonBusy?: () => boolean;
+  readonly startupCompactDelayMs?: number;
   readonly runner?: (args: readonly string[], timeoutMs: number) => Promise<string>;
   readonly onSynced?: (summary: SmartFlowSyncSummary) => void;
   readonly onIdleAfterSync?: (summary: SmartFlowSyncSummary) => Promise<void> | void;
@@ -54,6 +61,40 @@ function resolveDefaultCliPath(): string {
     }
   }
   return candidates[1] ?? resolve(here, '../../../apps/smartflow-cli/dist/index.js');
+}
+
+function resolveMaintenanceStatePath(
+  explicitPath: string | null | undefined,
+): string | null {
+  if (explicitPath === null) {
+    return null;
+  }
+  if (typeof explicitPath === 'string' && explicitPath.trim().length > 0) {
+    return resolve(explicitPath);
+  }
+  if (process.env['VITEST'] === 'true') {
+    return null;
+  }
+  return join(homedir(), '.smartflow', 'maintenance-state.json');
+}
+
+function readLastCompactAtMs(statePath: string): number {
+  try {
+    if (!existsSync(statePath)) {
+      return 0;
+    }
+    const raw = readFileSync(statePath, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (isRecord(parsed)) {
+      const value = parsed['lastCompactAtMs'];
+      if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+        return value;
+      }
+    }
+  } catch {
+    // Missing or corrupt maintenance state triggers startup compact once idle
+  }
+  return 0;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -133,11 +174,15 @@ export class SmartFlowBackgroundSyncer {
   private readonly compactRetainDays: number;
   private readonly compactTimeoutMs: number;
   private readonly enableAutoCompact: boolean;
+  private readonly maintenanceStatePath: string | null;
+  private readonly startupCompactDelayMs: number;
   private readonly runner: (args: readonly string[], timeoutMs: number) => Promise<string>;
 
   private initialTimer: ReturnType<typeof setTimeout> | undefined;
   private intervalTimer: ReturnType<typeof setInterval> | undefined;
   private debounceTimer: ReturnType<typeof setTimeout> | undefined;
+  private startupCompactTimer: ReturnType<typeof setTimeout> | undefined;
+  private startupCompactDeferrals = 0;
   private activeChild: ChildProcess | undefined;
   private inFlightPromise: Promise<SmartFlowSyncSummary | undefined> | undefined;
   private compactInFlight: Promise<boolean> | undefined;
@@ -177,7 +222,17 @@ export class SmartFlowBackgroundSyncer {
         ? Math.floor(options.compactTimeoutMs)
         : DEFAULT_COMPACT_TIMEOUT_MS;
     this.enableAutoCompact = options.enableAutoCompact ?? true;
-    this.lastCompactAtMs = Date.now();
+    this.maintenanceStatePath = resolveMaintenanceStatePath(options.maintenanceStatePath);
+    this.startupCompactDelayMs =
+      options.startupCompactDelayMs !== undefined &&
+      Number.isFinite(options.startupCompactDelayMs) &&
+      options.startupCompactDelayMs >= 0
+        ? Math.floor(options.startupCompactDelayMs)
+        : DEFAULT_STARTUP_COMPACT_DELAY_MS;
+    this.lastCompactAtMs =
+      this.maintenanceStatePath === null
+        ? Date.now()
+        : readLastCompactAtMs(this.maintenanceStatePath);
     this.runner = options.runner ?? ((args, timeoutMs) => this.runCli(args, timeoutMs));
   }
 
@@ -203,6 +258,19 @@ export class SmartFlowBackgroundSyncer {
     if (typeof this.intervalTimer.unref === 'function') {
       this.intervalTimer.unref();
     }
+
+    this.scheduleStartupCompactCheck();
+  }
+
+  scheduleStartupCompactCheck(): void {
+    if (this.stopped || !this.enableAutoCompact) {
+      return;
+    }
+    if (this.startupCompactTimer !== undefined) {
+      return;
+    }
+    this.startupCompactDeferrals = 0;
+    this.scheduleStartupCompactTimer(this.startupCompactDelayMs);
   }
 
   scheduleDebouncedSync(delayMs = 45_000): void {
@@ -255,6 +323,10 @@ export class SmartFlowBackgroundSyncer {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = undefined;
     }
+    if (this.startupCompactTimer !== undefined) {
+      clearTimeout(this.startupCompactTimer);
+      this.startupCompactTimer = undefined;
+    }
     if (this.activeChild !== undefined) {
       try {
         this.activeChild.kill('SIGTERM');
@@ -305,11 +377,13 @@ export class SmartFlowBackgroundSyncer {
     }
 
     const promise = (async (): Promise<boolean> => {
+      let succeeded = false;
       try {
         await this.runner(
           ['compact', '--retain-days', String(this.compactRetainDays), '--json'],
           this.compactTimeoutMs,
         );
+        succeeded = true;
         return true;
       } catch (error) {
         if (!this.stopped) {
@@ -322,7 +396,10 @@ export class SmartFlowBackgroundSyncer {
         }
         return false;
       } finally {
-        this.lastCompactAtMs = Date.now();
+        if (succeeded && !this.stopped) {
+          this.lastCompactAtMs = Date.now();
+          this.persistMaintenanceState();
+        }
       }
     })().finally(() => {
       if (this.compactInFlight === promise) {
@@ -383,7 +460,8 @@ export class SmartFlowBackgroundSyncer {
       if (
         !this.stopped &&
         this.enableAutoCompact &&
-        Date.now() - this.lastCompactAtMs >= this.compactIntervalMs
+        Date.now() - this.lastCompactAtMs >= this.compactIntervalMs &&
+        !this.isDaemonCurrentlyBusy()
       ) {
         await this.runCompactNow();
       }
@@ -400,6 +478,59 @@ export class SmartFlowBackgroundSyncer {
       return undefined;
     } finally {
       this.lastCompletedAtMs = Date.now();
+    }
+  }
+
+  private scheduleStartupCompactTimer(delayMs: number): void {
+    if (this.stopped || !this.enableAutoCompact) {
+      return;
+    }
+    this.startupCompactTimer = setTimeout(() => {
+      this.startupCompactTimer = undefined;
+      void this.handleStartupCompactCheck();
+    }, delayMs);
+    if (typeof this.startupCompactTimer.unref === 'function') {
+      this.startupCompactTimer.unref();
+    }
+  }
+
+  private async handleStartupCompactCheck(): Promise<void> {
+    if (this.stopped || !this.enableAutoCompact) {
+      return;
+    }
+    if (Date.now() - this.lastCompactAtMs < this.compactIntervalMs) {
+      return;
+    }
+    if (this.isDaemonCurrentlyBusy()) {
+      if (this.startupCompactDeferrals < MAX_COMPACT_BUSY_DEFERRALS && !this.stopped) {
+        this.startupCompactDeferrals += 1;
+        this.scheduleStartupCompactTimer(DEFAULT_COMPACT_BUSY_DEFER_MS);
+      }
+      return;
+    }
+    await this.runCompactNow();
+  }
+
+  private isDaemonCurrentlyBusy(): boolean {
+    try {
+      return this.options.isDaemonBusy?.() === true;
+    } catch {
+      return false;
+    }
+  }
+
+  private persistMaintenanceState(): void {
+    if (this.maintenanceStatePath === null) {
+      return;
+    }
+    const targetPath = this.maintenanceStatePath;
+    const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      mkdirSync(dirname(targetPath), { recursive: true });
+      writeFileSync(tmpPath, `${JSON.stringify({ lastCompactAtMs: this.lastCompactAtMs })}\n`, 'utf8');
+      renameSync(tmpPath, targetPath);
+    } catch {
+      // Fail-open on maintenance state persistence errors
     }
   }
 

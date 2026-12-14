@@ -181,7 +181,7 @@ afterEach(async () => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir !== undefined) {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   }
 });
@@ -793,4 +793,194 @@ describe('M7 Stage 2 Track 2A: Flight Recorder, Immune IPC & CLI Diagnostics', (
     ]);
     expect(exitCode).toBe(0);
   });
+
+  it('IPC flight_rollback_anchor blocks on concurrent peer overlap, supports selective safeRollbackPaths, and allows explicit allowPeerOverlap override', async () => {
+    const root = makeTempDir('vigil-m7-peer-ipc-');
+    const repoDir = initTempGitRepo(root);
+    writeFileSync(join(repoDir, 'shared.ts'), 'export const shared = 0;\n', 'utf8');
+    writeFileSync(join(repoDir, 'peer.ts'), 'export const peer = 0;\n', 'utf8');
+    execFileSync('git', ['add', 'shared.ts', 'peer.ts'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'add shared and peer'], { cwd: repoDir, stdio: 'ignore' });
+
+    const socketPath = join(root, 'vigil.sock');
+    let nowMs = 1_736_800_000_000;
+    const ingestion = new ControlledIngestion();
+    const ipc = new UnixSocketServer({ socketPath });
+    const checkpointAdapter = new GitWaveCheckpointAdapter({
+      metadataDir: join(root, 'ckpt-meta'),
+    });
+
+    const daemon = new LiveDaemon({
+      ingestion,
+      ipc,
+      diagnoser: new NoopDiagnoser(),
+      createEngine: () => new SessionEngine(),
+      groundTruth: new GitGroundTruthAdapter(),
+      waveCheckpoint: checkpointAdapter,
+      waveDiffFetcher: false,
+      homeDir: join(root, 'home'),
+      runtimeStateStore: null,
+      now: () => nowMs,
+    });
+    await daemon.start();
+    cleanupFns.push(async () => {
+      await daemon.stop();
+    });
+
+    // Session A starts and captures clean wave_start baseline
+    ingestion.onBatch!({
+      sessionId: 'sess-a',
+      agentType: 'claude-code',
+      cwd: repoDir,
+      sourcePath: join(root, 'sess-a.jsonl'),
+      events: [
+        { id: 'a-prompt', parentId: null, ts: nowMs, kind: 'user_prompt', text: 'modify app.ts' },
+      ],
+      warnings: [],
+    });
+
+    const timelineMsg = await waitFor(async () => {
+      const resp = await sendIpcRequest(
+        socketPath,
+        { type: 'flight_timeline_list', requestId: 'ft-peer-1', cwd: repoDir, sessionId: 'sess-a' },
+        (m): m is Extract<IpcServerMessage, { type: 'flight_timeline_result' }> =>
+          m.type === 'flight_timeline_result' && m.requestId === 'ft-peer-1',
+      );
+      return resp.snapshot.anchors.find((a) => a.anchorKind === 'wave_start');
+    });
+
+    // Session A mutates app.ts & shared.ts (plus a Bash-created bash-side.ts)
+    nowMs += 1000;
+    writeFileSync(join(repoDir, 'app.ts'), 'export const version = 10;\n', 'utf8');
+    writeFileSync(join(repoDir, 'shared.ts'), 'export const shared = 10;\n', 'utf8');
+    writeFileSync(join(repoDir, 'bash-side.ts'), 'export const bashSide = true;\n', 'utf8');
+    ingestion.onBatch!({
+      sessionId: 'sess-a',
+      agentType: 'claude-code',
+      cwd: repoDir,
+      sourcePath: join(root, 'sess-a.jsonl'),
+      events: [
+        {
+          id: 'a-act-1',
+          parentId: 'a-prompt',
+          ts: nowMs,
+          kind: 'action_started',
+          callId: 'a-c1',
+          tool: 'Write',
+          category: 'mutate',
+          targetPath: 'app.ts',
+        },
+        {
+          id: 'a-act-2',
+          parentId: 'a-prompt',
+          ts: nowMs + 10,
+          kind: 'action_started',
+          callId: 'a-c2',
+          tool: 'Write',
+          category: 'mutate',
+          targetPath: 'shared.ts',
+        },
+      ],
+      warnings: [],
+    });
+
+    // Session B concurrently mutates shared.ts & peer.ts in the same repo
+    nowMs += 500;
+    writeFileSync(join(repoDir, 'shared.ts'), 'export const shared = 20;\n', 'utf8');
+    writeFileSync(join(repoDir, 'peer.ts'), 'export const peer = 20;\n', 'utf8');
+    ingestion.onBatch!({
+      sessionId: 'sess-b',
+      agentType: 'codex',
+      cwd: repoDir,
+      sourcePath: join(root, 'sess-b.jsonl'),
+      events: [
+        { id: 'b-prompt', parentId: null, ts: nowMs, kind: 'user_prompt', text: 'modify shared & peer' },
+        {
+          id: 'b-act-1',
+          parentId: 'b-prompt',
+          ts: nowMs + 10,
+          kind: 'action_started',
+          callId: 'b-c1',
+          tool: 'Write',
+          category: 'mutate',
+          targetPath: 'shared.ts',
+        },
+        {
+          id: 'b-act-2',
+          parentId: 'b-prompt',
+          ts: nowMs + 20,
+          kind: 'action_started',
+          callId: 'b-c2',
+          tool: 'Write',
+          category: 'mutate',
+          targetPath: 'peer.ts',
+        },
+      ],
+      warnings: [],
+    });
+
+    // 1) Default IPC flight_rollback_anchor blocks due to peer conflict
+    const blockedResp = await sendIpcRequest(
+      socketPath,
+      {
+        type: 'flight_rollback_anchor',
+        requestId: 'fr-peer-block',
+        cwd: repoDir,
+        checkpointId: timelineMsg.checkpointId,
+        waveId: timelineMsg.waveId,
+      },
+      (m): m is Extract<IpcServerMessage, { type: 'flight_rollback_result' }> =>
+        m.type === 'flight_rollback_result' && m.requestId === 'fr-peer-block',
+    );
+    expect(blockedResp.result.ok).toBe(false);
+    expect(blockedResp.status).toBe('blocked_by_peer_conflict');
+    expect(blockedResp.result.status).toBe('blocked_by_peer_conflict');
+    expect(blockedResp.peerConflictPaths?.slice().sort()).toEqual(['peer.ts', 'shared.ts']);
+    expect(blockedResp.safeRollbackPaths?.slice().sort()).toEqual(['app.ts', 'bash-side.ts']);
+    expect(blockedResp.bashUntrackedPaths).toEqual(['bash-side.ts']);
+    expect(readFileSync(join(repoDir, 'app.ts'), 'utf8')).toBe('export const version = 10;\n');
+    expect(readFileSync(join(repoDir, 'shared.ts'), 'utf8')).toBe('export const shared = 20;\n');
+    expect(readFileSync(join(repoDir, 'peer.ts'), 'utf8')).toBe('export const peer = 20;\n');
+
+    // 2) Selective rollback with safeRollbackPaths rolls back A's files + Bash artifact, preserving B's files
+    const selectiveResp = await sendIpcRequest(
+      socketPath,
+      {
+        type: 'flight_rollback_anchor',
+        requestId: 'fr-peer-selective',
+        cwd: repoDir,
+        checkpointId: timelineMsg.checkpointId,
+        waveId: timelineMsg.waveId,
+        filePaths: blockedResp.safeRollbackPaths,
+      },
+      (m): m is Extract<IpcServerMessage, { type: 'flight_rollback_result' }> =>
+        m.type === 'flight_rollback_result' && m.requestId === 'fr-peer-selective',
+    );
+    expect(selectiveResp.result.ok).toBe(true);
+    expect(selectiveResp.status).toBe('ok');
+    expect(selectiveResp.bashUntrackedPaths).toEqual(['bash-side.ts']);
+    expect(readFileSync(join(repoDir, 'app.ts'), 'utf8')).toBe('export const version = 1;\n');
+    expect(existsSync(join(repoDir, 'bash-side.ts'))).toBe(false);
+    expect(readFileSync(join(repoDir, 'shared.ts'), 'utf8')).toBe('export const shared = 20;\n');
+    expect(readFileSync(join(repoDir, 'peer.ts'), 'utf8')).toBe('export const peer = 20;\n');
+
+    // 3) Explicit allowPeerOverlap: true forces rollback of peer-touched files as well
+    const forcedResp = await sendIpcRequest(
+      socketPath,
+      {
+        type: 'flight_rollback_anchor',
+        requestId: 'fr-peer-force',
+        cwd: repoDir,
+        checkpointId: timelineMsg.checkpointId,
+        waveId: timelineMsg.waveId,
+        allowPeerOverlap: true,
+      },
+      (m): m is Extract<IpcServerMessage, { type: 'flight_rollback_result' }> =>
+        m.type === 'flight_rollback_result' && m.requestId === 'fr-peer-force',
+    );
+    expect(forcedResp.result.ok).toBe(true);
+    expect(forcedResp.status).toBe('ok');
+    expect(readFileSync(join(repoDir, 'shared.ts'), 'utf8')).toBe('export const shared = 0;\n');
+    expect(readFileSync(join(repoDir, 'peer.ts'), 'utf8')).toBe('export const peer = 0;\n');
+  }, 15_000);
 });

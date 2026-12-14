@@ -222,7 +222,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let store: PulseStore
     let accessibilityMonitor = AccessibilityTrustMonitor()
     private let loginItemModel = LoginItemStatusModel()
-    private let navigation = SettingsNavigationModel()
+    let navigation = SettingsNavigationModel()
     let tourController = SettingsTourController()
     let visibilityModel = SettingsWindowVisibilityModel()
 
@@ -328,15 +328,28 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         tourController.start(navigation: navigation, resetCompletion: resetCompletion)
     }
 
-    func show(tab: SettingsTab? = nil, workshopSubtab: HarnessWorkshopSubtab? = nil) {
-        showWindow(tab: tab, workshopSubtab: workshopSubtab)
+    func show(
+        tab: SettingsTab? = nil,
+        workshopSubtab: HarnessWorkshopSubtab? = nil,
+        rulesSubtab: ApprovalRulesSubtab? = nil,
+        rulesCleanupFilter: RulesCleanupTopFilter? = nil
+    ) {
+        showWindow(
+            tab: tab,
+            workshopSubtab: workshopSubtab,
+            rulesSubtab: rulesSubtab,
+            rulesCleanupFilter: rulesCleanupFilter
+        )
     }
 
     func showWindow(
         tab: SettingsTab? = nil,
         workshopSubtab: HarnessWorkshopSubtab? = nil,
+        rulesSubtab: ApprovalRulesSubtab? = nil,
+        rulesCleanupFilter: RulesCleanupTopFilter? = nil,
         suppressAutoTour: Bool = false
     ) {
+        _ = suppressAutoTour
         Self.activeController = self
         var instantTx = Transaction()
         instantTx.disablesAnimations = true
@@ -347,6 +360,12 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
                 } else if let workshopSubtab {
                     navigation.selectWorkshopSubtab(workshopSubtab)
                 }
+                if let rulesSubtab {
+                    navigation.selectRulesSubtab(rulesSubtab)
+                }
+                if let rulesCleanupFilter {
+                    navigation.openRulesCleanup(filter: rulesCleanupFilter)
+                }
             } else {
                 if let tab {
                     navigation.selectedTab = tab
@@ -354,14 +373,15 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
                 if let workshopSubtab {
                     navigation.workshopSubtab = workshopSubtab
                 }
+                if let rulesSubtab {
+                    navigation.rulesSubtab = rulesSubtab
+                }
+                if let rulesCleanupFilter {
+                    navigation.selectedTab = .assets
+                    navigation.workshopSubtab = .activeRules
+                    navigation.stageRulesCleanupFilter(rulesCleanupFilter)
+                }
             }
-        }
-        if !Self.isRunningTests,
-           !suppressAutoTour,
-           !tourController.isActive,
-           (tab == nil || tab == .islandScreen),
-           workshopSubtab == nil {
-            _ = tourController.triggerIfEligible(navigation: navigation)
         }
         let targetWindow = ensureWindow()
         visibilityModel.isVisible = true

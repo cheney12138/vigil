@@ -420,4 +420,41 @@ final class SettingsTourTests: XCTestCase {
             XCTAssertGreaterThan(host.fittingSize.height, 0)
         }
     }
+
+    func testSettingsWindowControllerDoesNotAutoTriggerTourOnFirstOpenAndSupportsDeepLinkRouting() throws {
+        let controllerURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/AgentPulseNotch/Views/Settings/SettingsWindowController.swift")
+        let source = try String(contentsOf: controllerURL, encoding: .utf8)
+        XCTAssertFalse(
+            source.contains("tourController.triggerIfEligible("),
+            "SettingsWindowController.showWindow 不得再自动弹出 10 步导览"
+        )
+
+        let defaults = makeIsolatedDefaults()
+        let store = PulseStore(
+            socketPath: "/tmp/nonexistent-settings-tour-\(UUID().uuidString).sock",
+            userDefaults: defaults
+        )
+        let controller = SettingsWindowController(store: store)
+        addTeardownBlock { @MainActor in
+            controller.windowWillClose(Notification(name: NSWindow.willCloseNotification))
+        }
+
+        controller.showWindow()
+        XCTAssertTrue(controller.isWindowVisible)
+        XCTAssertFalse(controller.tourController.isActive)
+
+        controller.show(tab: .rulesAndAudit, rulesSubtab: .hostNativeForward)
+        XCTAssertEqual(controller.navigation.selectedTab, .rulesAndAudit)
+        XCTAssertEqual(controller.navigation.rulesSubtab, .hostNativeForward)
+
+        controller.show(rulesCleanupFilter: .unused)
+        XCTAssertEqual(controller.navigation.selectedTab, .assets)
+        XCTAssertEqual(controller.navigation.workshopSubtab, .activeRules)
+        XCTAssertEqual(controller.navigation.consumePendingRulesCleanupFilter(), .unused)
+        XCTAssertNil(controller.navigation.consumePendingRulesCleanupFilter())
+    }
 }

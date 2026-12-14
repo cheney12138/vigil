@@ -3753,6 +3753,132 @@ final class ProtocolDecodingTests: XCTestCase {
         )
     }
 
+    func testDecodesAgentSourceStatusWithAndWithoutAdapterHealth() throws {
+        let json = """
+        {
+          "type": "agent_sources_update",
+          "agentSources": [
+            {
+              "id": "claude-code",
+              "monitoringEnabled": true,
+              "detectedOnDisk": true,
+              "activeSessionCount": 1,
+              "hookSupported": true,
+              "hookInstalled": true,
+              "adapterHealth": {
+                "state": "schema_mismatch",
+                "code": "LOG_SCHEMA_CHANGED",
+                "message": "日志格式与预期不符，部分指标可能无法解析",
+                "consecutiveFailures": 3,
+                "lastHealthyAt": 1759260700000,
+                "degradedSince": 1759260710000
+              }
+            },
+            {
+              "id": "antigravity",
+              "monitoringEnabled": true,
+              "detectedOnDisk": true,
+              "activeSessionCount": 0,
+              "hookSupported": true,
+              "hookInstalled": true,
+              "adapterHealth": {
+                "state": "permission_denied",
+                "code": "AX_PERMISSION_DENIED",
+                "message": "辅助功能权限未生效",
+                "consecutiveFailures": 1
+              }
+            },
+            {
+              "id": "codex",
+              "monitoringEnabled": true,
+              "detectedOnDisk": true,
+              "activeSessionCount": 0,
+              "hookSupported": true,
+              "hookInstalled": false,
+              "adapterHealth": {
+                "state": "degraded",
+                "consecutiveFailures": 2
+              }
+            },
+            {
+              "id": "pi",
+              "monitoringEnabled": true,
+              "detectedOnDisk": true,
+              "activeSessionCount": 0,
+              "hookSupported": true,
+              "hookInstalled": true,
+              "adapterHealth": {
+                "state": "healthy",
+                "consecutiveFailures": 0,
+                "lastHealthyAt": 1759260715000
+              }
+            },
+            {
+              "id": "workbuddy",
+              "monitoringEnabled": true,
+              "detectedOnDisk": true,
+              "activeSessionCount": 0,
+              "hookSupported": true,
+              "hookInstalled": false,
+              "adapterHealth": {
+                "state": "unknown_future_state"
+              }
+            },
+            {
+              "id": "dsh",
+              "monitoringEnabled": true,
+              "detectedOnDisk": false,
+              "activeSessionCount": 0,
+              "hookSupported": true,
+              "hookInstalled": false
+            }
+          ],
+          "ts": 1759260720000
+        }
+        """
+
+        let message = try decode(json)
+        guard case let .agentSourcesUpdate(sources, _, _) = message else {
+            return XCTFail("expected .agentSourcesUpdate, got \(message)")
+        }
+        XCTAssertEqual(sources.count, 6)
+
+        let claudeHealth = try XCTUnwrap(sources[0].adapterHealth)
+        XCTAssertEqual(claudeHealth.state, .schemaMismatch)
+        XCTAssertTrue(claudeHealth.isDegraded)
+        XCTAssertEqual(claudeHealth.code, "LOG_SCHEMA_CHANGED")
+        XCTAssertEqual(claudeHealth.message, "日志格式与预期不符，部分指标可能无法解析")
+        XCTAssertEqual(claudeHealth.consecutiveFailures, 3)
+        XCTAssertEqual(claudeHealth.lastHealthyAt, 1_759_260_700_000)
+        XCTAssertEqual(claudeHealth.degradedSince, 1_759_260_710_000)
+
+        let agyHealth = try XCTUnwrap(sources[1].adapterHealth)
+        XCTAssertEqual(agyHealth.state, .permissionDenied)
+        XCTAssertTrue(agyHealth.isDegraded)
+        XCTAssertEqual(agyHealth.code, "AX_PERMISSION_DENIED")
+        XCTAssertEqual(agyHealth.consecutiveFailures, 1)
+
+        let codexHealth = try XCTUnwrap(sources[2].adapterHealth)
+        XCTAssertEqual(codexHealth.state, .degraded)
+        XCTAssertTrue(codexHealth.isDegraded)
+        XCTAssertEqual(codexHealth.consecutiveFailures, 2)
+        XCTAssertNil(codexHealth.code)
+
+        let piHealth = try XCTUnwrap(sources[3].adapterHealth)
+        XCTAssertEqual(piHealth.state, .healthy)
+        XCTAssertFalse(piHealth.isDegraded)
+        XCTAssertEqual(piHealth.consecutiveFailures, 0)
+
+        // 未知状态与缺失计数字段容错降级
+        let unknownHealth = try XCTUnwrap(sources[4].adapterHealth)
+        XCTAssertEqual(unknownHealth.state, .degraded)
+        XCTAssertTrue(unknownHealth.isDegraded)
+        XCTAssertEqual(unknownHealth.consecutiveFailures, 0)
+
+        // 无 adapterHealth 字段向后兼容为 nil
+        XCTAssertNil(sources[5].adapterHealth)
+    }
+
     // MARK: - Helpers
 
     private func decode(_ json: String) throws -> IpcServerMessage {

@@ -374,18 +374,12 @@ enum DistilledObservabilityPresentation {
 
 struct DistilledObservabilityView: View {
     let store: PulseStore
-    var onJumpToExperience: () -> Void
-
-    private enum ViewMode: String, CaseIterable, Identifiable {
-        case rules
-        case audit
-
-        var id: String { rawValue }
-    }
+    var navigation: SettingsNavigationModel? = nil
+    var onJumpToExperience: () -> Void = {}
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.vigilSettingsNavigation) private var settingsNavigation
-    @State private var mode: ViewMode = .rules
+    @State private var topFilter: RulesCleanupTopFilter = .activeRules
     @State private var ruleKindFilter: DistilledObservabilityPresentation.RuleKindFilter = .all
     @State private var onlyAttention: Bool = false
     @State private var expandedAssetIds: Set<String> = []
@@ -445,29 +439,75 @@ struct DistilledObservabilityView: View {
         )
     }
 
+    private var resolvedNavigation: SettingsNavigationModel? {
+        navigation ?? settingsNavigation
+    }
+
+    private var ablationCounts: [ContextAblationFilter: Int] {
+        guard let items = store.contextAblationSnapshot?.items else { return [:] }
+        return ContextAblationView.computeFilterCounts(in: items)
+    }
+
+    private var embeddedAblationFilterBinding: Binding<ContextAblationFilter> {
+        Binding(
+            get: {
+                switch topFilter {
+                case .unused: return .zombie
+                case .convertible: return .mechanical
+                case .archived: return .archived
+                default: return .zombie
+                }
+            },
+            set: { next in
+                switch next {
+                case .zombie: topFilter = .unused
+                case .mechanical: topFilter = .convertible
+                case .archived: topFilter = .archived
+                case .all: topFilter = .unused
+                }
+            }
+        )
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            topSummaryBar
+            topFilterPillBar
 
-            if let notice = store.distillObservabilityNotice {
-                observabilityNoticeBanner(notice)
-            }
-
-            switch mode {
-            case .rules:
+            switch topFilter {
+            case .activeRules:
+                topSummaryBar
+                if let notice = store.distillObservabilityNotice {
+                    observabilityNoticeBanner(notice)
+                }
                 rulesContent
             case .audit:
+                topSummaryBar
+                if let notice = store.distillObservabilityNotice {
+                    observabilityNoticeBanner(notice)
+                }
                 auditContent
+            case .unused, .convertible, .archived:
+                ContextAblationView(
+                    store: store,
+                    navigation: resolvedNavigation,
+                    embeddedFilter: embeddedAblationFilterBinding,
+                    hideTopCategoryPills: true
+                )
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .onAppear {
-            if !store.highlightedNewlyEnabledAssetIds.isEmpty {
-                mode = .rules
+            if applyPendingCleanupFilterIfNeeded() {
+                // Deep-link filter wins over highlighted-asset default.
+            } else if !store.highlightedNewlyEnabledAssetIds.isEmpty {
+                topFilter = .activeRules
                 ruleKindFilter = .all
                 onlyAttention = false
             }
             store.markNewlyEnabledDistilledTabViewed()
+        }
+        .onChange(of: resolvedNavigation?.rulesCleanupFilterNonce ?? 0) { _, _ in
+            _ = applyPendingCleanupFilterIfNeeded()
         }
         .onDisappear {
             copyPreviewResetTask?.cancel()
@@ -475,6 +515,15 @@ struct DistilledObservabilityView: View {
             copiedPreviewAssetId = nil
             store.clearAllHighlightedNewlyEnabledAssets()
         }
+    }
+
+    @discardableResult
+    private func applyPendingCleanupFilterIfNeeded() -> Bool {
+        guard let pending = resolvedNavigation?.consumePendingRulesCleanupFilter() else {
+            return false
+        }
+        topFilter = pending
+        return true
     }
 
     private func observabilityNoticeBanner(_ notice: DistillObservabilityNotice) -> some View {
@@ -531,7 +580,61 @@ struct DistilledObservabilityView: View {
         )
     }
 
-    // MARK: - Top Summary & Mode Bar
+    // MARK: - Top Filter Pill Bar & Summary
+
+    private var topFilterPillBar: some View {
+        let hasAblationSnapshot = store.contextAblationSnapshot != nil
+        let zombieCount = ablationCounts[.zombie] ?? 0
+        let convertibleCount = ablationCounts[.mechanical] ?? 0
+        let archivedCount = ablationCounts[.archived] ?? 0
+
+        return HStack(alignment: .center, spacing: 6) {
+            VigilFilterPill(
+                title: RulesCleanupTopFilter.activeRules.title,
+                count: activeRules.isEmpty ? nil : activeRules.count,
+                isSelected: topFilter == .activeRules
+            ) {
+                topFilter = .activeRules
+            }
+
+            VigilFilterPill(
+                title: RulesCleanupTopFilter.unused.title,
+                count: hasAblationSnapshot && zombieCount > 0 ? zombieCount : nil,
+                dotColor: hasAblationSnapshot && zombieCount > 0 ? PulsePalette.amber : nil,
+                isSelected: topFilter == .unused
+            ) {
+                topFilter = .unused
+            }
+
+            VigilFilterPill(
+                title: RulesCleanupTopFilter.convertible.title,
+                count: hasAblationSnapshot && convertibleCount > 0 ? convertibleCount : nil,
+                dotColor: hasAblationSnapshot && convertibleCount > 0 ? PulsePalette.sky : nil,
+                isSelected: topFilter == .convertible
+            ) {
+                topFilter = .convertible
+            }
+
+            VigilFilterPill(
+                title: RulesCleanupTopFilter.archived.title,
+                count: hasAblationSnapshot && archivedCount > 0 ? archivedCount : nil,
+                isSelected: topFilter == .archived
+            ) {
+                topFilter = .archived
+            }
+
+            Spacer(minLength: 8)
+
+            VigilFilterPill(
+                title: RulesCleanupTopFilter.audit.title,
+                count: auditRecords.isEmpty ? nil : auditRecords.count,
+                isSelected: topFilter == .audit
+            ) {
+                topFilter = .audit
+            }
+        }
+        .padding(.top, 16)
+    }
 
     private var topSummaryBar: some View {
         HStack(alignment: .center, spacing: 10) {
@@ -557,41 +660,17 @@ struct DistilledObservabilityView: View {
 
             Spacer(minLength: 8)
 
-            HStack(spacing: 8) {
-                modeToggle
-
-                VigilActionButton(
-                    title: store.isLocalDistillRefreshing ? "刷新中…" : "刷新",
-                    icon: store.isLocalDistillRefreshing ? "hourglass" : "arrow.clockwise",
-                    tone: .neutral,
-                    compact: true
-                ) {
-                    store.triggerDistillScanNow(includeSemanticJudge: false)
-                }
-                .disabled(store.isDistillScanning)
-                .opacity(store.isDistillScanning ? 0.72 : 1.0)
-                .help("刷新已启用规则表现与近期触发记录")
+            VigilActionButton(
+                title: store.isLocalDistillRefreshing ? "刷新中…" : "刷新",
+                icon: store.isLocalDistillRefreshing ? "hourglass" : "arrow.clockwise",
+                tone: .neutral,
+                compact: true
+            ) {
+                store.triggerDistillScanNow(includeSemanticJudge: false)
             }
-        }
-        .padding(.top, 16)
-    }
-
-    private var modeToggle: some View {
-        VigilSegmentedPicker(
-            options: ViewMode.allCases,
-            selection: mode,
-            titleForOption: { option in
-                switch option {
-                case .rules: return "规则效果"
-                case .audit: return "触发记录"
-                }
-            },
-            badgeForOption: { option in
-                option == .audit && !auditRecords.isEmpty ? "\(auditRecords.count)" : nil
-            },
-            expands: false
-        ) { target in
-            mode = target
+            .disabled(store.isDistillScanning)
+            .opacity(store.isDistillScanning ? 0.72 : 1.0)
+            .help("刷新已启用规则表现与近期触发记录")
         }
     }
 
@@ -936,7 +1015,7 @@ struct DistilledObservabilityView: View {
                                     auditKindFilter = .all
                                     auditOutcomeFilter = .all
                                     auditVisibleLimit = 40
-                                    mode = .audit
+                                    topFilter = .audit
                                 }
                             }
 
@@ -1666,7 +1745,7 @@ struct DistilledObservabilityView: View {
                         onlyAttention = false
                         ruleKindFilter = .all
                         expandedAssetIds.insert(assetId)
-                        mode = .rules
+                        topFilter = .activeRules
                     }
                 }
             }

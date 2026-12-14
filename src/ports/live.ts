@@ -414,6 +414,21 @@ export interface ThirdPartyHookIssue {
   readonly message: string;
 }
 
+export type AdapterHealthState =
+  | 'healthy'
+  | 'degraded'
+  | 'schema_mismatch'
+  | 'permission_denied';
+
+export interface AdapterHealthStatus {
+  readonly state: AdapterHealthState;
+  readonly code?: string;
+  readonly message?: string;
+  readonly consecutiveFailures: number;
+  readonly lastHealthyAt?: number;
+  readonly degradedSince?: number;
+}
+
 export interface AgentSourceStatus {
   readonly id: ManagedAgentSourceId;
   /** True when live JSONL / transcript monitoring is enabled in Vigil (~/.agentpulse/sources.json). */
@@ -440,6 +455,8 @@ export interface AgentSourceStatus {
   readonly hookIssues?: readonly ThirdPartyHookIssue[];
   /** True when Vigil previously observed/installed this source's Hook, the agent is detected on disk, and the Hook is now missing (e.g. overwritten by an external config switcher like CC Switch). */
   readonly hookDrifted?: boolean;
+  /** Anti-silent-blindness probe status for private SQLite / RPC / AX adapters. */
+  readonly adapterHealth?: AdapterHealthStatus;
 }
 
 export type SourceControlOp =
@@ -1184,6 +1201,7 @@ export type IpcClientMessage =
       readonly waveId?: string;
       readonly filePaths?: readonly string[];
       readonly reason?: string;
+      readonly allowPeerOverlap?: boolean;
     };
 
 export type IpcServerMessage =
@@ -1456,6 +1474,10 @@ export type IpcServerMessage =
       readonly type: 'flight_rollback_result';
       readonly requestId: string;
       readonly result: WaveCheckpointRollbackResult;
+      readonly status?: 'ok' | 'blocked_by_peer_conflict' | 'error';
+      readonly peerConflictPaths?: readonly string[];
+      readonly safeRollbackPaths?: readonly string[];
+      readonly bashUntrackedPaths?: readonly string[];
       readonly timeline?: FlightTimelineSnapshot;
       readonly ts: number;
     };
@@ -1964,6 +1986,7 @@ export interface IpcServerHandlers {
     readonly waveId?: string;
     readonly filePaths?: readonly string[];
     readonly reason?: string;
+    readonly allowPeerOverlap?: boolean;
   }) =>
     | Promise<{
         readonly result: WaveCheckpointRollbackResult;
@@ -1980,4 +2003,40 @@ export interface IpcServerPort {
   start(handlers: IpcServerHandlers): Promise<void>;
   broadcast(message: IpcServerMessage): void;
   stop(): Promise<void>;
+}
+
+// ============================================================================
+// Reserved OpenTelemetry GenAI Event Contract (Phase 3.3 #3)
+// ============================================================================
+
+export type NormalizedAgentEventName =
+  | 'gen_ai.session.start'
+  | 'gen_ai.user.prompt'
+  | 'gen_ai.tool.call'
+  | 'gen_ai.tool.result'
+  | 'gen_ai.turn.finish'
+  | (string & {});
+
+export type NormalizedAgentAttributeValue = string | number | boolean | readonly string[];
+
+/**
+ * Reserved OpenTelemetry `gen_ai.*` aligned event contract for future OTLP ingestion.
+ *
+ * Mapping to Vigil Layer-1 `FactEvent` (see `docs/OTEL_EVENT_CONTRACT.md`):
+ * - `gen_ai.session.start` -> `SessionMetaFact` (`kind: 'session_meta'`)
+ * - `gen_ai.user.prompt`   -> `UserPromptFact` (`kind: 'user_prompt'`)
+ * - `gen_ai.tool.call`     -> `ActionStartedFact` (`kind: 'action_started'`)
+ * - `gen_ai.tool.result`   -> `ActionFinishedFact` (`kind: 'action_finished'`)
+ * - `gen_ai.turn.finish`   -> `AssistantNoteFact` / `LifecycleFact`
+ */
+export interface NormalizedAgentEvent {
+  readonly schemaVersion: '1.0';
+  readonly eventName: NormalizedAgentEventName;
+  readonly agentId: ManagedAgentSourceId | (string & {});
+  readonly sessionId: string;
+  readonly timestampMs: number;
+  readonly traceId?: string;
+  readonly spanId?: string;
+  readonly parentSpanId?: string;
+  readonly attributes: Readonly<Record<string, NormalizedAgentAttributeValue>>;
 }

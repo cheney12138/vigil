@@ -13,6 +13,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
+import {
+  classifySqliteReadError,
+  isErrnoMissing,
+  probeSqliteFileReadable,
+  reportAdapterHealthFailure,
+  reportAdapterHealthSuccess,
+} from '../shared/adapter-health.js';
+
 export interface CodexDbReaderOptions {
   readonly codexRoot?: string;
   readonly dbPath?: string;
@@ -54,12 +62,20 @@ export function defaultCodexSessionsDir(codexRoot?: string): string {
   return path.join(codexRoot ?? defaultCodexRoot(), 'sessions');
 }
 
-function resolveStateDbPath(codexRoot: string): string | undefined {
+const CODEX_HEALTH_HINT = 'Codex 主链路 Hook/JSONL 仍正常工作，仅父子关系与桌面线程增强退化';
+
+type ResolveCodexDbResult =
+  | { readonly kind: 'missing' }
+  | { readonly kind: 'found'; readonly dbPath: string }
+  | { readonly kind: 'error'; readonly error: unknown };
+
+function resolveStateDbPath(codexRoot: string): ResolveCodexDbResult {
   let entries: string[];
   try {
     entries = readdirSync(codexRoot);
-  } catch {
-    return undefined;
+  } catch (error) {
+    if (isErrnoMissing(error)) return { kind: 'missing' };
+    return { kind: 'error', error };
   }
 
   const candidates: Array<{ filePath: string; version: number; mtimeMs: number }> = [];
@@ -81,12 +97,42 @@ function resolveStateDbPath(codexRoot: string): string | undefined {
     }
   }
 
-  if (candidates.length === 0) return undefined;
+  if (candidates.length === 0) return { kind: 'missing' };
   candidates.sort((a, b) => {
     if (a.version !== b.version) return b.version - a.version;
     return b.mtimeMs - a.mtimeMs;
   });
-  return candidates[0]?.filePath;
+  const top = candidates[0];
+  return top !== undefined ? { kind: 'found', dbPath: top.filePath } : { kind: 'missing' };
+}
+
+function resolveAndProbeCodexDb(codexRoot: string, explicitDbPath?: string): string | undefined {
+  let dbPath = explicitDbPath;
+  if (dbPath === undefined) {
+    const resolved = resolveStateDbPath(codexRoot);
+    if (resolved.kind === 'missing') return undefined;
+    if (resolved.kind === 'error') {
+      const classified = classifySqliteReadError(resolved.error, {
+        label: 'Codex',
+        detailHint: CODEX_HEALTH_HINT,
+      });
+      reportAdapterHealthFailure('codex', classified);
+      return undefined;
+    }
+    dbPath = resolved.dbPath;
+  }
+
+  const probe = probeSqliteFileReadable(dbPath);
+  if (probe === 'missing') return undefined;
+  if (probe !== 'ok') {
+    const classified = classifySqliteReadError(probe.error, {
+      label: 'Codex',
+      detailHint: CODEX_HEALTH_HINT,
+    });
+    reportAdapterHealthFailure('codex', classified);
+    return undefined;
+  }
+  return dbPath;
 }
 
 /**
@@ -101,7 +147,7 @@ export function readCodexParentEdges(
       ? { codexRoot: codexRootOrOptions }
       : (codexRootOrOptions ?? {});
   const codexRoot = opts.codexRoot ?? defaultCodexRoot();
-  const dbPath = opts.dbPath ?? resolveStateDbPath(codexRoot);
+  const dbPath = resolveAndProbeCodexDb(codexRoot, opts.dbPath);
   if (dbPath === undefined) return new Map();
 
   let db: DatabaseSync | undefined;
@@ -124,8 +170,14 @@ export function readCodexParentEdges(
         edges.set(child, parent);
       }
     }
+    reportAdapterHealthSuccess('codex');
     return edges;
-  } catch {
+  } catch (error) {
+    const classified = classifySqliteReadError(error, {
+      label: 'Codex',
+      detailHint: CODEX_HEALTH_HINT,
+    });
+    reportAdapterHealthFailure('codex', classified);
     return new Map();
   } finally {
     try {
@@ -202,7 +254,7 @@ export function readCodexDesktopThreads(
   options?: CodexDesktopThreadOptions,
 ): CodexDesktopThreadRecord[] {
   const resolvedRoot = codexRoot ?? defaultCodexRoot();
-  const dbPath = options?.dbPath ?? resolveStateDbPath(resolvedRoot);
+  const dbPath = resolveAndProbeCodexDb(resolvedRoot, options?.dbPath);
   if (dbPath === undefined) return [];
 
   const limit =
@@ -222,6 +274,12 @@ export function readCodexDesktopThreads(
     db = new DatabaseSync(dbPath, { open: true, readOnly: true });
     const columns = readTableColumns(db, 'threads');
     if (!columns.has('id')) {
+      reportAdapterHealthFailure('codex', {
+        state: 'schema_mismatch',
+        code: 'SQLITE_SCHEMA_DRIFT',
+        immediate: true,
+        message: `Codex SQLite 缺少 threads 表或 id 列（${CODEX_HEALTH_HINT}）`,
+      });
       return [];
     }
 
@@ -315,8 +373,14 @@ export function readCodexDesktopThreads(
         ...(updatedAt !== undefined ? { updatedAt } : {}),
       });
     }
+    reportAdapterHealthSuccess('codex');
     return results;
-  } catch {
+  } catch (error) {
+    const classified = classifySqliteReadError(error, {
+      label: 'Codex',
+      detailHint: CODEX_HEALTH_HINT,
+    });
+    reportAdapterHealthFailure('codex', classified);
     return [];
   } finally {
     try {

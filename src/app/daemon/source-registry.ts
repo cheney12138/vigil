@@ -82,6 +82,7 @@ import type {
   HarnessAdoptionRecordInput,
   HarnessAdoptionRecorderPort,
 } from '../../adapters/smartflow/harness-adoption-recorder.js';
+import { getAdapterHealthStatus } from '../../adapters/shared/adapter-health.js';
 
 export const MANAGED_SOURCE_IDS: readonly ManagedAgentSourceId[] = [
   'pi',
@@ -662,6 +663,7 @@ export class SourceRegistry implements LiveIngestionPort {
         displayConfigPath: this.hookConfigDisplayPath(id),
         homeDir: this.homeDir,
       });
+      const adapterHealth = getAdapterHealthStatus(id);
       return {
         id,
         monitoringEnabled: this.isMonitoringEnabled(id),
@@ -679,6 +681,7 @@ export class SourceRegistry implements LiveIngestionPort {
         ...(usage === undefined ? {} : { usage }),
         ...(hookIssues.length > 0 ? { hookIssues } : {}),
         ...(hookDrifted ? { hookDrifted: true as const } : {}),
+        ...(adapterHealth === undefined ? {} : { adapterHealth }),
       };
     });
 

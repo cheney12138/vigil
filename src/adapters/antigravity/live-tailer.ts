@@ -15,6 +15,7 @@
 //      这也是本适配器相对纯日志尾随的关键增量价值。
 // ============================================================================
 
+import { statSync } from 'node:fs';
 import { open, readdir, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -35,9 +36,13 @@ import {
   defaultAntigravityDbPath,
   readAntigravityConversations,
   type AntigravityConversationMeta,
+  type AntigravityDbReaderOptions,
 } from './db-reader.js';
 
 const DEFAULT_POLL_INTERVAL_MS = 1200;
+const DEFAULT_IDLE_BACKOFF_START_MS = 5 * 60 * 1000;
+const BACKOFF_STEP_1_MS = 3_000;
+const BACKOFF_STEP_2_MS = 10_000;
 const DEFAULT_ACTIVE_WINDOW_MS = 12 * 60 * 60 * 1000;
 const DEFAULT_MAX_ACTIVE_CONVERSATIONS = 28;
 const STALE_RUNNING_TRANSCRIPT_MS = 45 * 60 * 1000;
@@ -65,12 +70,17 @@ export interface AntigravityLiveTailerOptions {
   readonly dbPath?: string;
   /** 轮询间隔（毫秒），默认 1200。 */
   readonly pollIntervalMs?: number;
+  /** 空闲退避起始阈值（毫秒），默认 5 分钟。 */
+  readonly idleBackoffStartMs?: number;
   /** 只跟踪最近该窗口内修改过的会话，默认 12 小时。 */
   readonly activeWindowMs?: number;
   /** 同时跟踪的活跃会话上限，默认 28。 */
   readonly maxActiveConversations?: number;
   readonly classifyAction?: (tool: string, args?: Record<string, unknown>) => ActionCategory;
   readonly normalizeErrorFingerprint?: (text: string) => string;
+  readonly readConversations?: (
+    options?: AntigravityDbReaderOptions,
+  ) => readonly AntigravityConversationMeta[];
   readonly now?: () => number;
 }
 
@@ -95,6 +105,8 @@ interface ConversationCursor {
   byteOffset: number;
   remainder: Buffer;
   lineCount: number;
+  lastMtimeMs: number;
+  lastSize: number;
   ready: boolean;
   /** 最近一次发射的 lifecycle 状态，用于「状态变化才补事件」。 */
   lastLifecycleState?: LifecycleState;
@@ -282,6 +294,8 @@ function createCursor(target: ConversationTarget, parserOptions: AntigravityPars
     byteOffset: 0,
     remainder: Buffer.alloc(0),
     lineCount: 0,
+    lastMtimeMs: -1,
+    lastSize: -1,
     ready: false,
   };
 }
@@ -290,15 +304,26 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
   private readonly antigravityRoot: string;
   private readonly dbPath: string;
   private readonly pollIntervalMs: number;
+  private readonly idleBackoffStartMs: number;
   private readonly activeWindowMs: number;
   private readonly maxActiveConversations: number;
   private readonly parserOptions: AntigravityParserOptions;
+  private readonly readConversations: (
+    options?: AntigravityDbReaderOptions,
+  ) => readonly AntigravityConversationMeta[];
   private readonly now: () => number;
 
   private readonly tracked = new Map<string, ConversationCursor>();
 
+  private cachedDbSignature: string | undefined;
+  private cachedDbMetas: readonly AntigravityConversationMeta[] | undefined;
+  private hasInitializedDbGate = false;
+
   private onBatch: ((batch: LiveFactsBatch) => void) | undefined;
-  private timer: ReturnType<typeof setInterval> | undefined;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private currentScheduledDelayMs = 0;
+  private lastActivityAtMs = 0;
+  private pendingWake = false;
   private ticking = false;
   private running = false;
 
@@ -309,6 +334,12 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
       options?.pollIntervalMs !== undefined && options.pollIntervalMs > 0
         ? Math.floor(options.pollIntervalMs)
         : DEFAULT_POLL_INTERVAL_MS;
+    this.idleBackoffStartMs =
+      options?.idleBackoffStartMs !== undefined &&
+      Number.isFinite(options.idleBackoffStartMs) &&
+      options.idleBackoffStartMs > 0
+        ? Math.floor(options.idleBackoffStartMs)
+        : DEFAULT_IDLE_BACKOFF_START_MS;
     this.activeWindowMs =
       options?.activeWindowMs !== undefined && options.activeWindowMs > 0
         ? Math.floor(options.activeWindowMs)
@@ -317,6 +348,7 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
       options?.maxActiveConversations !== undefined && options.maxActiveConversations > 0
         ? Math.floor(options.maxActiveConversations)
         : DEFAULT_MAX_ACTIVE_CONVERSATIONS;
+    this.readConversations = options?.readConversations ?? readAntigravityConversations;
     this.now = options?.now ?? (() => Date.now());
     this.parserOptions = {
       ...(options?.classifyAction === undefined ? {} : { classifyAction: options.classifyAction }),
@@ -334,32 +366,101 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
     if (this.running) return;
     this.onBatch = onBatch;
     this.running = true;
+    this.lastActivityAtMs = this.now();
+    this.pendingWake = false;
 
     await this.tick();
 
     if (!this.running) return;
-    this.timer = setInterval(() => {
-      void this.tick();
-    }, this.pollIntervalMs);
-    // 不让轮询定时器把宿主进程（CLI / 测试）钉住不退出。
-    const timer = this.timer as { unref?: () => void };
-    timer.unref?.();
+    this.scheduleNextTick(this.computeNextDelayMs());
   }
 
   async stop(): Promise<void> {
     this.running = false;
     if (this.timer !== undefined) {
-      clearInterval(this.timer);
+      clearTimeout(this.timer);
       this.timer = undefined;
     }
+    this.currentScheduledDelayMs = 0;
+    this.pendingWake = false;
     this.onBatch = undefined;
     this.ticking = false;
     this.tracked.clear();
+    this.cachedDbSignature = undefined;
+    this.cachedDbMetas = undefined;
+    this.hasInitializedDbGate = false;
+  }
+
+  wake(): void {
+    this.recordActivity();
+    if (!this.running) return;
+    if (this.ticking) {
+      this.pendingWake = true;
+      return;
+    }
+    this.scheduleNextTick(0);
+  }
+
+  async watchFile(_filePath: string): Promise<void> {
+    this.recordActivity();
+    if (!this.running) return;
+    if (this.ticking) {
+      this.pendingWake = true;
+      return;
+    }
+    if (this.currentScheduledDelayMs > this.pollIntervalMs) {
+      this.scheduleNextTick(0);
+    }
   }
 
   /** 测试 / 手动触发一次完整轮询（不等待定时器）。 */
   async pollOnce(): Promise<void> {
     await this.tick();
+  }
+
+  private recordActivity(): void {
+    this.lastActivityAtMs = Math.max(this.lastActivityAtMs, this.now());
+  }
+
+  private computeNextDelayMs(): number {
+    const idleMs = Math.max(0, this.now() - this.lastActivityAtMs);
+    if (idleMs >= this.idleBackoffStartMs * 2) {
+      return Math.max(this.pollIntervalMs, BACKOFF_STEP_2_MS);
+    }
+    if (idleMs >= this.idleBackoffStartMs) {
+      return Math.max(this.pollIntervalMs, BACKOFF_STEP_1_MS);
+    }
+    return this.pollIntervalMs;
+  }
+
+  private scheduleNextTick(delayMs: number): void {
+    if (!this.running) return;
+    if (this.timer !== undefined) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    this.currentScheduledDelayMs = delayMs;
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      void this.runScheduledTick();
+    }, delayMs);
+    // 不让轮询定时器把宿主进程（CLI / 测试）钉住不退出。
+    const timer = this.timer as { unref?: () => void };
+    timer.unref?.();
+  }
+
+  private async runScheduledTick(): Promise<void> {
+    if (!this.running) return;
+    await this.tick();
+    if (!this.running) return;
+    if (this.pendingWake) {
+      this.pendingWake = false;
+      this.scheduleNextTick(0);
+      return;
+    }
+    if (this.timer === undefined) {
+      this.scheduleNextTick(this.computeNextDelayMs());
+    }
   }
 
   // --------------------------------------------------------------------------
@@ -398,6 +499,15 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
       // transcript 尚未写入 / 已被删除：不崩溃，也不留无效游标。
       this.tracked.delete(cursor.conversationId);
       return;
+    }
+
+    if (cursor.lastMtimeMs < 0) {
+      cursor.lastMtimeMs = info.mtimeMs;
+      cursor.lastSize = info.size;
+    } else if (info.mtimeMs !== cursor.lastMtimeMs || info.size !== cursor.lastSize) {
+      cursor.lastMtimeMs = info.mtimeMs;
+      cursor.lastSize = info.size;
+      this.recordActivity();
     }
 
     const events: FactEvent[] = [];
@@ -565,13 +675,47 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
   // 目标发现：DB 优先，brain/ 目录兜底
   // --------------------------------------------------------------------------
 
-  private async resolveTargets(): Promise<readonly ConversationTarget[]> {
-    const now = this.now();
-    const threshold = now - this.activeWindowMs;
-    const metas = readAntigravityConversations({
+  private statSignaturePart(filePath: string): string {
+    try {
+      const info = statSync(filePath);
+      return `${info.mtimeMs}:${info.size}`;
+    } catch {
+      return 'missing';
+    }
+  }
+
+  private computeDbStatSignature(): string {
+    const dbPart = this.statSignaturePart(this.dbPath);
+    const walPart = this.statSignaturePart(`${this.dbPath}-wal`);
+    if (dbPart === 'missing' && walPart === 'missing') {
+      const brainPart = this.statSignaturePart(path.join(this.antigravityRoot, 'brain'));
+      return `db:missing|wal:missing|brain:${brainPart}`;
+    }
+    return `db:${dbPart}|wal:${walPart}`;
+  }
+
+  private readConversationsWithStatGate(): readonly AntigravityConversationMeta[] {
+    const sig = this.computeDbStatSignature();
+    if (sig === this.cachedDbSignature && this.cachedDbMetas !== undefined) {
+      return this.cachedDbMetas;
+    }
+    const metas = this.readConversations({
       dbPath: this.dbPath,
       limit: this.maxActiveConversations * 4,
     });
+    this.cachedDbSignature = sig;
+    this.cachedDbMetas = metas;
+    if (this.hasInitializedDbGate) {
+      this.recordActivity();
+    }
+    this.hasInitializedDbGate = true;
+    return metas;
+  }
+
+  private async resolveTargets(): Promise<readonly ConversationTarget[]> {
+    const now = this.now();
+    const threshold = now - this.activeWindowMs;
+    const metas = this.readConversationsWithStatGate();
 
     const metaById = new Map<string, AntigravityConversationMeta>();
     for (const meta of metas) {
@@ -874,6 +1018,7 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
   private emit(batch: LiveFactsBatch): void {
     const onBatch = this.onBatch;
     if (!this.running || onBatch === undefined) return;
+    this.recordActivity();
     try {
       onBatch(batch);
     } catch {

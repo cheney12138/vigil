@@ -1,3 +1,5 @@
+import { isAbsolute, resolve as resolvePath } from 'node:path';
+
 import { assembleFlightTimeline, buildFlightAnchorLabel } from '../../domain/flight-recorder.js';
 import type {
   FlightAnchorDiffResult,
@@ -55,8 +57,21 @@ interface TrackedWaveCheckpoint {
 interface TrackedCwdCheckpoints {
   cwd: string;
   readonly cwdKey: string;
+  repoRootKey?: string;
   latestWaveId?: string;
   readonly waves: Map<string, TrackedWaveCheckpoint>;
+}
+
+function isSameOrNestedWorkspaceKey(leftKey: string, rightKey: string): boolean {
+  if (leftKey.length === 0 || rightKey.length === 0) {
+    return false;
+  }
+  return (
+    leftKey === rightKey ||
+    (leftKey.length > 1 &&
+      rightKey.length > 1 &&
+      (leftKey.startsWith(`${rightKey}/`) || rightKey.startsWith(`${leftKey}/`)))
+  );
 }
 
 function normalizeObservedPath(rawPath: string, cwd: string): string | undefined {
@@ -436,6 +451,10 @@ export class WaveCheckpointTracker {
       }
 
       const cwdEntry = this.getOrCreateCwdEntry(input.cwd, cwdKey);
+      const repoRootKey = normalizeCwdKey(result.repoRoot);
+      if (repoRootKey.length > 0) {
+        cwdEntry.repoRootKey = repoRootKey;
+      }
       let tracked = cwdEntry.waves.get(cleanWaveId);
       if (tracked === undefined && cleanSessionId !== undefined) {
         for (const candidate of cwdEntry.waves.values()) {
@@ -586,12 +605,137 @@ export class WaveCheckpointTracker {
     }
   }
 
+  async resolveAnchorSessionIds(
+    cwd: string,
+    checkpointId: string,
+    waveId?: string,
+  ): Promise<readonly string[]> {
+    const out: string[] = [];
+    const add = (value: string | undefined): void => {
+      const clean = nonEmpty(value);
+      if (clean !== undefined && !out.includes(clean)) {
+        out.push(clean);
+      }
+    };
+    const cwdKey = normalizeCwdKey(cwd);
+    const cwdEntry = cwdKey.length > 0 ? this.entries.get(cwdKey) : undefined;
+    const requestedWaveId = nonEmpty(waveId) ?? '';
+    const tracked = this.findTrackedWave(cwdEntry, requestedWaveId, checkpointId);
+    if (tracked !== undefined) {
+      for (const sid of tracked.sessionIds) {
+        add(sid);
+      }
+      for (const sid of extractSessionIdsFromWaveId(tracked.waveId)) {
+        add(sid);
+      }
+    }
+    if (requestedWaveId.length > 0) {
+      for (const sid of extractSessionIdsFromWaveId(requestedWaveId)) {
+        add(sid);
+      }
+    }
+    if (out.length === 0 && this.checkpointPort.listForRepo !== undefined) {
+      try {
+        const summaries = await this.checkpointPort.listForRepo(cwd);
+        const matched = summaries.find((item) => item.checkpointId === checkpointId);
+        if (matched !== undefined) {
+          add(matched.sessionId);
+          for (const sid of extractSessionIdsFromWaveId(matched.waveId)) {
+            add(sid);
+          }
+        }
+      } catch {
+        /* ignore fallback lookup errors */
+      }
+    }
+    return out;
+  }
+
+  collectSiblingObservedFiles(params: {
+    readonly cwd: string;
+    readonly excludeWaveId?: string;
+    readonly excludeCheckpointId?: string;
+    readonly excludeSessionIds?: readonly string[];
+  }): readonly string[] {
+    const targetCwdKey = normalizeCwdKey(params.cwd);
+    if (targetCwdKey.length === 0) {
+      return [];
+    }
+    const targetRepoRootKey = this.entries.get(targetCwdKey)?.repoRootKey;
+    const excludeWaveId = nonEmpty(params.excludeWaveId);
+    const excludeCheckpointId = nonEmpty(params.excludeCheckpointId);
+    const excludeSessionSet = new Set(
+      (params.excludeSessionIds ?? [])
+        .map((id) => nonEmpty(id))
+        .filter((id): id is string => id !== undefined),
+    );
+
+    const collected: string[] = [];
+    const addFile = (rawPath: string, trackedCwd: string): void => {
+      const trimmed = nonEmpty(rawPath);
+      if (trimmed === undefined) {
+        return;
+      }
+      const trackedKey = normalizeCwdKey(trackedCwd);
+      const resolved =
+        isAbsolute(trimmed) || trackedKey === targetCwdKey || trackedCwd.trim().length === 0
+          ? trimmed
+          : resolvePath(trackedCwd, trimmed);
+      if (!collected.includes(resolved)) {
+        collected.push(resolved);
+      }
+    };
+
+    for (const entry of this.entries.values()) {
+      const sameWorkspace =
+        isSameOrNestedWorkspaceKey(entry.cwdKey, targetCwdKey) ||
+        (targetRepoRootKey !== undefined &&
+          entry.repoRootKey !== undefined &&
+          entry.repoRootKey === targetRepoRootKey);
+      if (!sameWorkspace) {
+        continue;
+      }
+
+      for (const tracked of entry.waves.values()) {
+        if (tracked.status === 'rolled_back') {
+          continue;
+        }
+        if (excludeWaveId !== undefined && tracked.waveId === excludeWaveId) {
+          continue;
+        }
+        if (
+          excludeCheckpointId !== undefined &&
+          tracked.checkpointId === excludeCheckpointId
+        ) {
+          continue;
+        }
+        const trackedSessions =
+          tracked.sessionIds.length > 0
+            ? tracked.sessionIds
+            : extractSessionIdsFromWaveId(tracked.waveId);
+        if (
+          excludeSessionSet.size > 0 &&
+          trackedSessions.some((sid) => excludeSessionSet.has(sid))
+        ) {
+          continue;
+        }
+        for (const filePath of tracked.lastObservedFiles) {
+          addFile(filePath, tracked.cwd);
+        }
+      }
+    }
+
+    return collected;
+  }
+
   async rollbackToFlightAnchor(req: {
     readonly cwd: string;
     readonly checkpointId: string;
     readonly waveId?: string;
     readonly filePaths?: readonly string[];
     readonly reason?: string;
+    readonly allowPeerOverlap?: boolean;
+    readonly protectedPeerPaths?: readonly string[];
   }): Promise<{
     readonly result: WaveCheckpointRollbackResult;
     readonly timeline?: FlightTimelineSnapshot;
@@ -604,13 +748,56 @@ export class WaveCheckpointTracker {
       await tracked.capturePromise;
     }
 
+    const excludeSessionIds: string[] = [];
+    for (const sid of [
+      ...(tracked?.sessionIds ?? []),
+      ...extractSessionIdsFromWaveId(tracked?.waveId ?? requestedWaveId),
+    ]) {
+      const clean = nonEmpty(sid);
+      if (clean !== undefined && !excludeSessionIds.includes(clean)) {
+        excludeSessionIds.push(clean);
+      }
+    }
+
+    const siblingObservedFiles = this.collectSiblingObservedFiles({
+      cwd: req.cwd,
+      ...(tracked?.waveId !== undefined
+        ? { excludeWaveId: tracked.waveId }
+        : requestedWaveId.length > 0
+          ? { excludeWaveId: requestedWaveId }
+          : {}),
+      excludeCheckpointId: req.checkpointId,
+      excludeSessionIds,
+    });
+    const protectedPeerPaths: string[] = [];
+    for (const candidate of [...(req.protectedPeerPaths ?? []), ...siblingObservedFiles]) {
+      const clean = nonEmpty(candidate);
+      if (clean !== undefined && !protectedPeerPaths.includes(clean)) {
+        protectedPeerPaths.push(clean);
+      }
+    }
+    const sessionTouchedPaths = tracked?.lastObservedFiles ?? [];
+
     let result: WaveCheckpointRollbackResult;
     if (this.checkpointPort.rollbackToAnchor !== undefined) {
+      const hasFilePaths = req.filePaths !== undefined && req.filePaths.length > 0;
+      const hasAnyOption =
+        hasFilePaths ||
+        sessionTouchedPaths.length > 0 ||
+        protectedPeerPaths.length > 0 ||
+        req.allowPeerOverlap !== undefined;
       result = await this.checkpointPort.rollbackToAnchor(
         req.cwd,
         req.checkpointId,
-        req.filePaths !== undefined && req.filePaths.length > 0
-          ? { filePaths: req.filePaths }
+        hasAnyOption
+          ? {
+              ...(hasFilePaths ? { filePaths: req.filePaths } : {}),
+              ...(sessionTouchedPaths.length > 0 ? { sessionTouchedPaths } : {}),
+              ...(protectedPeerPaths.length > 0 ? { protectedPeerPaths } : {}),
+              ...(req.allowPeerOverlap !== undefined
+                ? { allowPeerOverlap: req.allowPeerOverlap }
+                : {}),
+            }
           : undefined,
       );
     } else {
@@ -1361,6 +1548,10 @@ export class WaveCheckpointTracker {
         tracked.checkpointId = result.checkpointId;
         tracked.capturedAt = result.capturedAt;
         tracked.status = 'ready';
+        const repoRootKey = normalizeCwdKey(result.repoRoot);
+        if (repoRootKey.length > 0) {
+          cwdEntry.repoRootKey = repoRootKey;
+        }
         tracked.anchorCount = Math.max(1, tracked.anchorCount);
         if (tracked.latestAnchorKind === undefined) {
           tracked.latestAnchorKind = result.anchorKind ?? 'wave_start';

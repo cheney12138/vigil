@@ -1417,14 +1417,7 @@ private enum RuleAddScopeOption: String, CaseIterable, Hashable {
     var title: String {
         switch self {
         case .global: return "全局生效"
-        case .privateProject: return "仅当前项目"
-        }
-    }
-
-    var compactTitle: String {
-        switch self {
-        case .global: return "全局生效"
-        case .privateProject: return "仅当前项目"
+        case .privateProject: return "仅指定项目"
         }
     }
 }
@@ -1529,6 +1522,7 @@ struct RulesAndAuditView: View {
     let navigation: SettingsNavigationModel?
     let accessibilityMonitor: AccessibilityTrustMonitor?
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var localSubtab: ApprovalRulesSubtab
     private let usesExplicitInitialSubtab: Bool
     private let initialPrefillDraft: PolicyRulePrefillDraft?
@@ -1536,6 +1530,8 @@ struct RulesAndAuditView: View {
     @State private var pendingInspectArtifactForLoad: ManagedArtifactItem?
     @State private var pendingInspectRuleIdForLoad: String?
     @State private var isAddingRule = false
+    @State private var isNewRulePopoverPresented = false
+    @State private var hoveredNewRuleOptionIndex: Int? = nil
     @State private var selectedPreGateCategory: PolicyPreGateCategory = .commandGuards
     @State private var pendingCodeRuleDraftForSection: CodeRulePrefillDraft? = nil
     @State private var pendingInspectCodeRuleIdForSection: String? = nil
@@ -1782,6 +1778,8 @@ struct RulesAndAuditView: View {
         }
         .onDisappear {
             isAddingRule = false
+            isNewRulePopoverPresented = false
+            hoveredNewRuleOptionIndex = nil
             isPresetPackExpanded = false
             isRepoRulesExpanded = false
             pendingInspectArtifactForLoad = nil
@@ -1829,6 +1827,7 @@ struct RulesAndAuditView: View {
         }
         .onChange(of: activeSubtab) { _, next in
             if next != .vigilPreGate {
+                isNewRulePopoverPresented = false
                 if isAddingRule {
                     isAddingRule = false
                 }
@@ -1944,24 +1943,8 @@ struct RulesAndAuditView: View {
         builtInPreGateSection
         ImmuneGraduationSection(store: store)
 
-        VigilSegmentedPicker(
-            options: PolicyPreGateCategory.allCases,
-            selection: selectedPreGateCategory,
-            titleForOption: { category in
-                switch category {
-                case .commandGuards:
-                    return "\(category.title)（\(persistedRules.count)）"
-                case .codeRules:
-                    return "\(category.title)（\(store.approvalAudit.persistedCodeRules.count)）"
-                case .deliveryContracts:
-                    return "\(category.title)（\(store.approvalAudit.persistedDeliveryContracts.count)）"
-                }
-            },
-            expands: false
-        ) { next in
-            selectedPreGateCategory = next
-        }
-        .padding(.top, 16)
+        preGateCategoryBar
+            .padding(.top, 16)
 
         switch selectedPreGateCategory {
         case .commandGuards:
@@ -1993,6 +1976,155 @@ struct RulesAndAuditView: View {
                 }
             )
         }
+    }
+
+    private func preGateCategoryCount(for category: PolicyPreGateCategory) -> Int {
+        switch category {
+        case .commandGuards:
+            return persistedRules.count
+        case .codeRules:
+            return store.approvalAudit.persistedCodeRules.count
+        case .deliveryContracts:
+            return store.approvalAudit.persistedDeliveryContracts.count
+        }
+    }
+
+    private var preGateCategoryBar: some View {
+        HStack(alignment: .center, spacing: 8) {
+            HStack(spacing: 6) {
+                ForEach(PolicyPreGateCategory.allCases) { category in
+                    VigilFilterPill(
+                        title: category.title,
+                        count: preGateCategoryCount(for: category),
+                        isSelected: selectedPreGateCategory == category
+                    ) {
+                        selectedPreGateCategory = category
+                    }
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            Button {
+                isNewRulePopoverPresented.toggle()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text("新建规则")
+                        .font(VigilSettingsTypography.captionStrong)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .medium))
+                        .rotationEffect(.degrees(isNewRulePopoverPresented ? 180 : 0))
+                        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isNewRulePopoverPresented)
+                }
+                .foregroundStyle(PulsePalette.sky)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .frame(minHeight: 26)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(PulsePalette.sky.opacity(isNewRulePopoverPresented ? 0.20 : 0.14))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .stroke(PulsePalette.sky.opacity(0.32), lineWidth: 1)
+                        )
+                )
+            }
+            .buttonStyle(VigilSubtlePressButtonStyle(reduceMotion: reduceMotion))
+            .fixedSize(horizontal: true, vertical: false)
+            .focusable(false)
+            .focusEffectDisabled()
+            .popover(isPresented: $isNewRulePopoverPresented, arrowEdge: .bottom) {
+                newRulePopoverContent
+            }
+            .onChange(of: isNewRulePopoverPresented) { _, presented in
+                if !presented {
+                    hoveredNewRuleOptionIndex = nil
+                }
+            }
+        }
+    }
+
+    private var newRulePopoverContent: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            newRulePopoverRow(
+                index: 0,
+                title: "新建命令拦截规则",
+                icon: "terminal"
+            ) {
+                isNewRulePopoverPresented = false
+                selectedPreGateCategory = .commandGuards
+                resetEditRuleForm()
+                isAddingRule = true
+                navigation?.requestScroll(to: "vigil-add-rule-form")
+            }
+
+            newRulePopoverRow(
+                index: 1,
+                title: "新建代码禁写规则",
+                icon: "doc.text.magnifyingglass"
+            ) {
+                isNewRulePopoverPresented = false
+                selectedPreGateCategory = .codeRules
+                pendingCodeRuleDraftForSection = CodeRulePrefillDraft(files: [], reason: "")
+                navigation?.requestScroll(to: "vigil-add-code-rule-form")
+            }
+
+            newRulePopoverRow(
+                index: 2,
+                title: "新建提交前检查",
+                icon: "checkmark.seal"
+            ) {
+                isNewRulePopoverPresented = false
+                selectedPreGateCategory = .deliveryContracts
+                pendingDeliveryContractDraftForSection = DeliveryContractPrefillDraft(whenModified: [], label: "")
+                navigation?.requestScroll(to: "vigil-add-delivery-contract-form")
+            }
+        }
+        .frame(minWidth: 172, alignment: .leading)
+        .padding(6)
+        .presentationBackground(VigilSettingsTheme.popoverBackground)
+    }
+
+    private func newRulePopoverRow(
+        index: Int,
+        title: String,
+        icon: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        let isHovered = hoveredNewRuleOptionIndex == index
+        return Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(PulsePalette.sky)
+                    .frame(width: 14)
+
+                Text(title)
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundStyle(Color.white.opacity(isHovered ? 0.94 : 0.82))
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.white.opacity(isHovered ? 0.08 : 0.0))
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(VigilSubtlePressButtonStyle(reduceMotion: reduceMotion))
+        .focusable(false)
+        .focusEffectDisabled()
+        .onHover { hovering in
+            hoveredNewRuleOptionIndex = hovering ? index : (hoveredNewRuleOptionIndex == index ? nil : hoveredNewRuleOptionIndex)
+        }
+        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: hoveredNewRuleOptionIndex)
     }
 
     private var builtInPreGateSection: some View {
@@ -2222,7 +2354,7 @@ struct RulesAndAuditView: View {
                         }
                         let scopeLabel = targetScope == .global
                             ? "全局生效"
-                            : (knownProjects.first(where: { $0.cwd == targetCwd })?.name ?? "当前项目")
+                            : (knownProjects.first(where: { $0.cwd == targetCwd })?.name ?? "指定项目")
                         store.showToast("已添加\(scopeLabel)常用规则（\(selectedToInstall.count) 条）")
                     }
                     .monospacedDigit()
@@ -2300,26 +2432,21 @@ struct RulesAndAuditView: View {
                     .font(VigilSettingsTypography.captionMedium)
                     .foregroundStyle(VigilSettingsTheme.metaText)
 
-                VigilSegmentedPicker(
-                    options: availableScopeOptions,
-                    selection: packScope,
-                    titleForOption: \.compactTitle,
-                    expands: false
-                ) { next in
-                    packScope = next
-                    if next == .privateProject && packProjectCwd == nil {
-                        packProjectCwd = defaultProjectCwd
-                    }
-                }
-
-                if packScope == .privateProject {
-                    projectScopeMenu(
-                        selectedCwd: Binding(
-                            get: { resolvedPackCwd },
-                            set: { packProjectCwd = $0 }
-                        )
+                ruleScopeMenu(
+                    scope: Binding(
+                        get: { packScope },
+                        set: { next in
+                            packScope = next
+                            if next == .privateProject && packProjectCwd == nil {
+                                packProjectCwd = defaultProjectCwd
+                            }
+                        }
+                    ),
+                    selectedCwd: Binding(
+                        get: { resolvedPackCwd },
+                        set: { packProjectCwd = $0 }
                     )
-                }
+                )
 
                 Spacer(minLength: 0)
             }
@@ -2687,18 +2814,10 @@ struct RulesAndAuditView: View {
                     .foregroundStyle(VigilSettingsTheme.rowDescription)
                     .frame(width: 78, alignment: .leading)
 
-                VigilSegmentedPicker(
-                    options: scopeOptions,
-                    selection: scope.wrappedValue,
-                    titleForOption: \.title,
-                    expands: false
-                ) { next in
-                    scope.wrappedValue = next
-                }
-
-                if scope.wrappedValue == .privateProject {
-                    projectScopeMenu(selectedCwd: selectedProjectCwd)
-                }
+                ruleScopeMenu(
+                    scope: scope,
+                    selectedCwd: selectedProjectCwd
+                )
 
                 Spacer(minLength: 0)
             }
@@ -2988,13 +3107,23 @@ struct RulesAndAuditView: View {
         }
     }
 
-    private func projectScopeMenu(selectedCwd: Binding<String?>) -> some View {
-        VigilDarkProjectScopePicker(
+    private func ruleScopeMenu(
+        scope: Binding<RuleAddScopeOption>,
+        selectedCwd: Binding<String?>
+    ) -> some View {
+        VigilDarkRuleScopePicker(
             knownProjects: knownProjects,
+            isGlobal: Binding(
+                get: { scope.wrappedValue == .global },
+                set: { nextIsGlobal in
+                    scope.wrappedValue = nextIsGlobal ? .global : .privateProject
+                }
+            ),
             selectedCwd: selectedCwd,
             onPickCustomFolder: {
                 pickProjectDirectory(initialPath: selectedCwd.wrappedValue) { picked in
                     selectedCwd.wrappedValue = picked.cwd
+                    scope.wrappedValue = .privateProject
                 }
             }
         )
@@ -3016,9 +3145,9 @@ struct RulesAndAuditView: View {
                 return "全局生效"
             case .privateProject:
                 if let projectLabel, !projectLabel.isEmpty {
-                    return "仅当前项目 · \(projectLabel)"
+                    return "项目 · \(projectLabel)"
                 }
-                return "仅当前项目"
+                return "仅指定项目"
             case .repo:
                 if let projectLabel, !projectLabel.isEmpty {
                     return projectLabel
@@ -3890,6 +4019,20 @@ struct RulesAndAuditView: View {
                     accessibilityTitle: "灵动岛直接作答 Antigravity 提问"
                 ) { enabled in
                     store.setAgyIslandQuestionReplyEnabled(enabled)
+                }
+            }
+
+            VigilSettingsDivider()
+
+            VigilSettingsRow(
+                title: "后台自动切页处理 Antigravity 弹窗",
+                description: "默认关闭（推荐）。开启后会在后台短暂切至对应标签页尝试点击后再切回；关闭时保持零干扰的灵动岛提醒与一键回原窗口。"
+            ) {
+                VigilAnimatedToggle(
+                    isOn: store.allowBackgroundTabSwitchApproval,
+                    accessibilityTitle: "后台自动切页处理 Antigravity 弹窗"
+                ) { enabled in
+                    store.setAllowBackgroundTabSwitchApproval(enabled)
                 }
             }
         }

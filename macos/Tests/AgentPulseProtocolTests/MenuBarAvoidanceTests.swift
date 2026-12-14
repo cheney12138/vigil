@@ -20,13 +20,13 @@ final class MenuBarAvoidanceTests: XCTestCase {
         XCTAssertEqual(VigilWindowPreferenceKeys.hideInFullscreen, "vigil.hideInFullscreen")
         XCTAssertEqual(VigilWindowPreferenceKeys.menuBarIconAvoidance, "vigil.menuBarIconAvoidance")
 
-        XCTAssertFalse(VigilWindowPreferenceKeys.isHideInFullscreenEnabled(defaults: defaults))
+        XCTAssertTrue(VigilWindowPreferenceKeys.isHideInFullscreenEnabled(defaults: defaults))
         XCTAssertTrue(VigilWindowPreferenceKeys.isMenuBarIconAvoidanceEnabled(defaults: defaults))
 
-        defaults.set(true, forKey: VigilWindowPreferenceKeys.hideInFullscreen)
+        defaults.set(false, forKey: VigilWindowPreferenceKeys.hideInFullscreen)
         defaults.set(false, forKey: VigilWindowPreferenceKeys.menuBarIconAvoidance)
 
-        XCTAssertTrue(VigilWindowPreferenceKeys.isHideInFullscreenEnabled(defaults: defaults))
+        XCTAssertFalse(VigilWindowPreferenceKeys.isHideInFullscreenEnabled(defaults: defaults))
         XCTAssertFalse(VigilWindowPreferenceKeys.isMenuBarIconAvoidanceEnabled(defaults: defaults))
     }
 
@@ -258,6 +258,77 @@ final class MenuBarAvoidanceTests: XCTestCase {
                 screenFrame: screenFrame,
                 primaryScreenMaxY: 1117,
                 excludingPid: ownPid
+            )
+        )
+    }
+
+    func testFullscreenDetectorHandlesNotchDisplayNativeFullscreenWithoutFalsePositives() {
+        // 16" MacBook Pro 内建刘海屏：frame=(-1728, -37, 1728, 1117), primaryMaxY=1080, safeTop=32
+        let screenFrame = CGRect(x: -1728, y: -37, width: 1728, height: 1117)
+        let primaryMaxY: CGFloat = 1080
+        let ownPid: pid_t = 9001
+
+        // 落在刘海下方（CG Y = 32, Height = 1085）的窗口
+        let belowNotchWindow: [String: Any] = [
+            kCGWindowLayer as String: 0,
+            kCGWindowOwnerPID as String: 555,
+            kCGWindowOwnerName as String: "Google Chrome",
+            kCGWindowBounds as String: ["X": -1728.0, "Y": 32.0, "Width": 1728.0, "Height": 1085.0]
+        ]
+        let menubarWindow: [String: Any] = [
+            kCGWindowLayer as String: 24,
+            kCGWindowOwnerPID as String: 100,
+            kCGWindowOwnerName as String: "Window Server",
+            kCGWindowName as String: "Menubar",
+            kCGWindowAlpha as String: 1.0,
+            kCGWindowBounds as String: ["X": -1728.0, "Y": 0.0, "Width": 1728.0, "Height": 33.0]
+        ]
+
+        // 1. 普通桌面最大化窗口（有可见菜单栏且无 AX 权威确认）-> false
+        XCTAssertFalse(
+            FullscreenAppDetector.containsFullscreenWindow(
+                in: [belowNotchWindow, menubarWindow],
+                screenFrame: screenFrame,
+                primaryScreenMaxY: primaryMaxY,
+                excludingPid: ownPid,
+                safeTopInset: 32,
+                axFullscreenCheck: { _ in nil }
+            )
+        )
+
+        // 2. 普通桌面最大化窗口（用户开启自动隐藏菜单栏，但 AXFullScreen 明确为 false）-> false
+        XCTAssertFalse(
+            FullscreenAppDetector.containsFullscreenWindow(
+                in: [belowNotchWindow],
+                screenFrame: screenFrame,
+                primaryScreenMaxY: primaryMaxY,
+                excludingPid: ownPid,
+                safeTopInset: 32,
+                axFullscreenCheck: { _ in false }
+            )
+        )
+
+        // 3. 刘海屏原生全屏窗口（AXFullScreen == true，即使鼠标滑到顶部唤出菜单栏）-> true
+        XCTAssertTrue(
+            FullscreenAppDetector.containsFullscreenWindow(
+                in: [belowNotchWindow, menubarWindow],
+                screenFrame: screenFrame,
+                primaryScreenMaxY: primaryMaxY,
+                excludingPid: ownPid,
+                safeTopInset: 32,
+                axFullscreenCheck: { _ in true }
+            )
+        )
+
+        // 4. 刘海屏原生全屏窗口（未授辅助功能权限，菜单栏已隐藏）-> true
+        XCTAssertTrue(
+            FullscreenAppDetector.containsFullscreenWindow(
+                in: [belowNotchWindow],
+                screenFrame: screenFrame,
+                primaryScreenMaxY: primaryMaxY,
+                excludingPid: ownPid,
+                safeTopInset: 32,
+                axFullscreenCheck: { _ in nil }
             )
         )
     }

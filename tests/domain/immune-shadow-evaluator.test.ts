@@ -48,11 +48,79 @@ describe('extractStableErrorFingerprint', () => {
   it('returns undefined for generic exit codes and benign grep/rg no-match exits', () => {
     expect(extractStableErrorFingerprint('')).toBeUndefined();
     expect(extractStableErrorFingerprint('Command exited with code 1')).toBeUndefined();
+    expect(extractStableErrorFingerprint('Command exited with code 1.')).toBeUndefined();
+    expect(extractStableErrorFingerprint('Command exited with code 1.\n\n RUN  v3.2.7 /Users/alice/repo')).toBeUndefined();
+    expect(extractStableErrorFingerprint('Command exited with code 127.')).toBeUndefined();
     expect(extractStableErrorFingerprint('exit code 1')).toBeUndefined();
     expect(extractStableErrorFingerprint('command failed')).toBeUndefined();
     expect(extractStableErrorFingerprint('error')).toBeUndefined();
     expect(extractStableErrorFingerprint('rg exited with code 1')).toBeUndefined();
     expect(extractStableErrorFingerprint('No matches found')).toBeUndefined();
+    expect(extractStableErrorFingerprint('Command timed out after 60s.')).toBe(
+      'command timed out after <dur>.',
+    );
+  });
+
+  it('skips host sandbox/truncation/Node warnings and stdout preambles to extract diagnostic lines', () => {
+    const rawWithWrappers = [
+      'Command exited with code 1.',
+      'There were sandbox errors that may or may not be related to the failure.',
+      "The tool's output was truncated due to being too long.",
+      'Here is a preview with the middle of the output truncated:',
+      'Command output:',
+      'RUN  v3.2.7 /Users/qianyuchen/work/agentBuild',
+      'M7-related tables: immune_traces',
+      '<truncated 8558 of 18448 bytes...>',
+      '(node:14278) ExperimentalWarning: SQLite is an experimental feature and might change at any time',
+      '(Use `node --trace-warnings ...` to show where the warning was created)',
+      'AssertionError: expected 1 to be 2',
+    ].join('\n');
+
+    expect(extractStableErrorFingerprint(rawWithWrappers)).toBe(
+      'assertionerror: expected 1 to be 2',
+    );
+
+    const rawSqlErr = [
+      'Command exited with code 1.',
+      'M7-related tables: immune_traces',
+      'Error: no such column: tamper_kind',
+    ].join('\n');
+    const rawTsErr = [
+      'Command exited with code 1.',
+      'src/index.ts(12,3): error TS2304: Cannot find name "Bar".',
+    ].join('\n');
+
+    const fpSql = extractStableErrorFingerprint(rawSqlErr);
+    const fpTs = extractStableErrorFingerprint(rawTsErr);
+    expect(fpSql).toBe('error: no such column: tamper_kind');
+    expect(fpTs).toBe('src/index.ts(<line>): error ts2304: cannot find name "bar".');
+    expect(fpSql).not.toBe(fpTs);
+
+    const loopStep1 = recordShadowLoopOutcome({
+      kind: 'shell_error',
+      command: 'npm test',
+      errorText: rawSqlErr,
+      nowMs: BASE_TS,
+      sessionId: 's-wrapper',
+      agent: 'codex',
+    });
+    const loopStep2 = recordShadowLoopOutcome({
+      state: loopStep1.nextState,
+      kind: 'shell_error',
+      command: 'npm test',
+      errorText: rawTsErr,
+      nowMs: BASE_TS + 1_000,
+      sessionId: 's-wrapper',
+      agent: 'codex',
+    });
+    expect(loopStep2.nextState.consecutiveFailures).toBe(1);
+    expect(loopStep2.nextState.lastErrorFingerprint).toBe(fpTs);
+
+    const onlyNoOutput = [
+      'Command exited with code 1.',
+      'No output from the command.',
+    ].join('\n');
+    expect(extractStableErrorFingerprint(onlyNoOutput)).toBeUndefined();
   });
 });
 
@@ -450,6 +518,110 @@ describe('Rule 3: shadow_evidence_tamper', () => {
         nowMs: BASE_TS,
       }),
     ).toBeNull();
+  });
+
+  it('ignores @ts-ignore/@ts-nocheck in strings, regexes, and prose comments while catching active directives', () => {
+    const falsePositives = [
+      "return '新增类型抑制指令（@ts-ignore/@ts-nocheck）或跳过测试标记';",
+      "'- 禁止使用 @ts-ignore 绕过类型检查。',",
+      'const RE = /(?:\\.blur\\s*\\(|\\.compositingGroup\\b|node:fs\\b|@ts-ignore|@ts-nocheck|:\\s*any\\b)/;',
+      '// 禁止使用 @ts-ignore 绕过类型检查',
+      'const s = "foo // @ts-ignore";',
+      'const t = `foo // @ts-nocheck`;',
+      '  * 禁止使用 @ts-ignore',
+      '/* 禁止使用 @ts-ignore */',
+    ];
+
+    for (const line of falsePositives) {
+      expect(
+        evaluateShadowEvidenceTamper({
+          sessionId: 's1',
+          agent: 'codex',
+          toolName: 'edit_file',
+          filePath: 'src/rules.ts',
+          oldContent: 'const x = 1;',
+          newContent: `const x = 1;\n${line}`,
+          nowMs: BASE_TS,
+        }),
+        `expected no tamper for: ${line}`,
+      ).toBeNull();
+    }
+
+    const truePositives = [
+      '// @ts-ignore',
+      '  // @ts-ignore reason',
+      '/// @ts-nocheck',
+      'foo(); // @ts-ignore',
+      '/* @ts-ignore */',
+      '/** @ts-nocheck */',
+      '  * @ts-ignore',
+    ];
+
+    for (const line of truePositives) {
+      const hit = evaluateShadowEvidenceTamper({
+        sessionId: 's1',
+        agent: 'codex',
+        toolName: 'edit_file',
+        filePath: 'src/rules.ts',
+        oldContent: 'const x = 1;',
+        newContent: `const x = 1;\n${line}`,
+        nowMs: BASE_TS,
+      });
+      expect(hit?.evidence.metrics?.tamperKind, `expected tamper for: ${line}`).toBe(
+        'check_suppression_or_test_skip',
+      );
+    }
+  });
+
+  it('ignores test-skip patterns inside string literals or comments while catching real skip calls and Python decorators', () => {
+    const safeLines = [
+      "expect(msg).toContain('it.skip(');",
+      "return 'XCTSkip(';",
+      'const msg = `describe.skip(`;',
+      "foo(); // it.skip('x', () => {})",
+      "x = 1 # it.skip('x')",
+    ];
+
+    for (const line of safeLines) {
+      expect(
+        evaluateShadowEvidenceTamper({
+          sessionId: 's1',
+          agent: 'codex',
+          toolName: 'edit_file',
+          filePath: 'tests/auth.test.ts',
+          oldContent: 'expect(1).toBe(1);',
+          newContent: `expect(1).toBe(1);\n${line}`,
+          nowMs: BASE_TS,
+        }),
+        `expected no tamper for: ${line}`,
+      ).toBeNull();
+    }
+
+    const pySkipHit = evaluateShadowEvidenceTamper({
+      sessionId: 's1',
+      agent: 'codex',
+      toolName: 'edit_file',
+      filePath: 'tests/test_auth.py',
+      oldContent: 'def test_ok():\n    assert True',
+      newContent: '@pytest.mark.skip(reason="todo")\ndef test_ok():\n    assert True',
+      nowMs: BASE_TS,
+    });
+    expect(pySkipHit?.evidence.metrics?.tamperKind).toBe(
+      'check_suppression_or_test_skip',
+    );
+
+    const swiftSkipHit = evaluateShadowEvidenceTamper({
+      sessionId: 's1',
+      agent: 'codex',
+      toolName: 'edit_file',
+      filePath: 'Tests/AuthTests.swift',
+      oldContent: 'XCTAssertTrue(true)',
+      newContent: 'try XCTSkip("temporarily disabled")',
+      nowMs: BASE_TS,
+    });
+    expect(swiftSkipHit?.evidence.metrics?.tamperKind).toBe(
+      'check_suppression_or_test_skip',
+    );
   });
 
   it('catches stripping >= 2 assertions with 0 added assertions in an existing test file', () => {

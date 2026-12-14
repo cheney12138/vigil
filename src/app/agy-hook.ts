@@ -316,6 +316,119 @@ function normalizeAgyMutationArgsForGuard(args: Record<string, unknown>): Record
   return normalized;
 }
 
+const AGY_ERROR_EXIT_CODE_LINE_RE = /^Command exited with code [1-9]\d*\.?(?:\s|$)/mu;
+
+const AGY_PRIORITY_ERROR_KEYS = [
+  'error_message',
+  'errorMessage',
+  'error_text',
+  'errorText',
+  'stderr',
+  'error',
+  'message',
+  'reason',
+] as const;
+
+const AGY_ALL_ERROR_TEXT_KEYS = [
+  ...AGY_PRIORITY_ERROR_KEYS,
+  'output',
+  'content',
+  'text',
+] as const;
+
+const AGY_RESULT_CONTAINER_KEYS = [
+  'toolResult',
+  'tool_result',
+  'toolResponse',
+  'tool_response',
+  'result',
+  'response',
+] as const;
+
+const AGY_RESULT_STRING_KEYS = [
+  ...AGY_RESULT_CONTAINER_KEYS,
+  'output',
+  'content',
+  'text',
+  'stdout',
+  'stderr',
+] as const;
+
+/**
+ * Extracts bounded error text from an Antigravity PostToolUse payload for
+ * downstream loop-breaker error fingerprinting.
+ */
+export function extractAgyPostToolErrorText(payload: unknown): string | undefined {
+  const root = asRecord(payload);
+  if (root === undefined) return undefined;
+
+  const directPriority = pickString(root, AGY_PRIORITY_ERROR_KEYS);
+  if (directPriority !== undefined) {
+    return directPriority.slice(0, 2000);
+  }
+
+  const rootErrorObj = asRecord(root.error);
+  if (rootErrorObj !== undefined) {
+    const fromRootError = pickString(rootErrorObj, AGY_ALL_ERROR_TEXT_KEYS);
+    if (fromRootError !== undefined) {
+      return fromRootError.slice(0, 2000);
+    }
+  }
+
+  for (const key of AGY_RESULT_CONTAINER_KEYS) {
+    const raw = root[key];
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+      return raw.trim().slice(0, 2000);
+    }
+    const rec = asRecord(raw);
+    if (rec !== undefined) {
+      const fromRec = pickString(rec, AGY_ALL_ERROR_TEXT_KEYS);
+      if (fromRec !== undefined) {
+        return fromRec.slice(0, 2000);
+      }
+      const nestedErr = asRecord(rec.error);
+      if (nestedErr !== undefined) {
+        const fromNested = pickString(nestedErr, AGY_ALL_ERROR_TEXT_KEYS);
+        if (fromNested !== undefined) {
+          return fromNested.slice(0, 2000);
+        }
+      }
+    }
+  }
+
+  for (const callKey of ['toolCall', 'tool_call'] as const) {
+    const callRec = asRecord(root[callKey]);
+    if (callRec === undefined) continue;
+    const fromCall = pickString(callRec, AGY_ALL_ERROR_TEXT_KEYS);
+    if (fromCall !== undefined) {
+      return fromCall.slice(0, 2000);
+    }
+    const callErr = asRecord(callRec.error);
+    if (callErr !== undefined) {
+      const fromCallErr = pickString(callErr, AGY_ALL_ERROR_TEXT_KEYS);
+      if (fromCallErr !== undefined) {
+        return fromCallErr.slice(0, 2000);
+      }
+    }
+    for (const key of [...AGY_RESULT_CONTAINER_KEYS, 'output'] as const) {
+      const raw = callRec[key];
+      if (typeof raw === 'string' && raw.trim().length > 0) {
+        return raw.trim().slice(0, 2000);
+      }
+      const nestedRec = asRecord(raw);
+      if (nestedRec !== undefined) {
+        const fromNestedRec = pickString(nestedRec, AGY_ALL_ERROR_TEXT_KEYS);
+        if (fromNestedRec !== undefined) {
+          return fromNestedRec.slice(0, 2000);
+        }
+      }
+    }
+  }
+
+  const fallbackRootText = pickString(root, ['output', 'content', 'text']);
+  return fallbackRootText?.slice(0, 2000);
+}
+
 function detectAgyPostToolError(payload: unknown): boolean {
   const root = asRecord(payload);
   if (root === undefined) return false;
@@ -325,6 +438,8 @@ function detectAgyPostToolError(payload: unknown): boolean {
     asRecord(root.tool_call),
     asRecord(root.toolResult),
     asRecord(root.tool_result),
+    asRecord(root.toolResponse),
+    asRecord(root.tool_response),
     asRecord(root.result),
     asRecord(root.response),
   ];
@@ -356,6 +471,12 @@ function detectAgyPostToolError(payload: unknown): boolean {
       asRecord(obj.error) !== undefined
     ) {
       return true;
+    }
+    for (const key of AGY_RESULT_STRING_KEYS) {
+      const raw = obj[key];
+      if (typeof raw === 'string' && AGY_ERROR_EXIT_CODE_LINE_RE.test(raw)) {
+        return true;
+      }
     }
   }
   return false;
@@ -1590,6 +1711,9 @@ export function handleAgyPostToolUse(
         ])
       : undefined;
 
+    const isError = detectAgyPostToolError(payload);
+    const errorText = isError ? extractAgyPostToolErrorText(payload) : undefined;
+
     runUnifiedPostToolPipeline(
       {
         agent: AGY_AGENT_TYPE,
@@ -1600,7 +1724,8 @@ export function handleAgyPostToolUse(
           ? normalizeAgyMutationArgsForGuard(parsed.args)
           : parsed.args,
         ...(command === undefined ? {} : { command }),
-        isError: detectAgyPostToolError(payload),
+        isError,
+        ...(errorText === undefined ? {} : { errorText }),
         ...(deps.now === undefined ? {} : { nowMs: deps.now() }),
         ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
         ...(deps.vigilRoot === undefined ? {} : { vigilRoot: deps.vigilRoot }),

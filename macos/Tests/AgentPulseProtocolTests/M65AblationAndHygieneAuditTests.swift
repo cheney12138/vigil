@@ -999,7 +999,7 @@ final class M65AblationAndHygieneAuditTests: XCTestCase {
         XCTAssertNil(rmDraft.workspaceCwd)
 
         // Navigation handoff -> .rulesAndAudit / .vigilPreGate + pendingPolicyRuleDraft
-        let navigation = SettingsNavigationModel(initialTab: .assets, initialWorkshopSubtab: .contextAblation)
+        let navigation = SettingsNavigationModel(initialTab: .assets, initialWorkshopSubtab: .activeRules)
         navigation.openPolicyRuleDraft(gitCommitPushDraft)
         XCTAssertEqual(navigation.selectedTab, .rulesAndAudit)
         XCTAssertEqual(navigation.rulesSubtab, .vigilPreGate)
@@ -1096,7 +1096,7 @@ final class M65AblationAndHygieneAuditTests: XCTestCase {
         XCTAssertTrue(disabledReport.matchedRules.isEmpty)
 
         // 4. 直达已有规则编辑链路
-        let navigation = SettingsNavigationModel(initialTab: .assets, initialWorkshopSubtab: .contextAblation)
+        let navigation = SettingsNavigationModel(initialTab: .assets, initialWorkshopSubtab: .activeRules)
         navigation.openPersistedPolicyRule("vigil-preset-confirm-git-push")
         XCTAssertEqual(navigation.selectedTab, .rulesAndAudit)
         XCTAssertEqual(navigation.rulesSubtab, .vigilPreGate)
@@ -1233,7 +1233,7 @@ final class M65AblationAndHygieneAuditTests: XCTestCase {
         XCTAssertEqual(coveredReport.matchedRules.map(\.id), ["code-domain-node-io", "code-domain-protect"])
 
         // 4. 导航直达预填与查看已有红线
-        let navigation = SettingsNavigationModel(initialTab: .assets, initialWorkshopSubtab: .contextAblation)
+        let navigation = SettingsNavigationModel(initialTab: .assets, initialWorkshopSubtab: .activeRules)
         navigation.openCodeRuleDraft(domainDraft)
         XCTAssertEqual(navigation.selectedTab, .rulesAndAudit)
         XCTAssertEqual(navigation.rulesSubtab, .vigilPreGate)
@@ -1351,7 +1351,7 @@ final class M65AblationAndHygieneAuditTests: XCTestCase {
         XCTAssertEqual(swiftDraft.requireVerify, [#"swift\s+test"#])
 
         // 5. 导航直达预填与查看已有契约
-        let navigation = SettingsNavigationModel(initialTab: .assets, initialWorkshopSubtab: .contextAblation)
+        let navigation = SettingsNavigationModel(initialTab: .assets, initialWorkshopSubtab: .activeRules)
         navigation.openDeliveryContractDraft(partialDraft)
         XCTAssertEqual(navigation.selectedTab, .rulesAndAudit)
         XCTAssertEqual(navigation.rulesSubtab, .vigilPreGate)
@@ -1489,6 +1489,14 @@ final class M65AblationAndHygieneAuditTests: XCTestCase {
         ))
 
         renderOffscreen(ContextAblationView(store: store, navigation: SettingsNavigationModel()))
+        renderOffscreen(
+            ContextAblationView(
+                store: store,
+                navigation: SettingsNavigationModel(),
+                embeddedFilter: .constant(.zombie),
+                hideTopCategoryPills: true
+            )
+        )
     }
 
     func testContextAblationViewRendersOffscreenWith60AssetsIncludingSymlinkMultiHost() {

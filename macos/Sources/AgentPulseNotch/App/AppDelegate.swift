@@ -56,6 +56,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.panelController.refreshWindowPreferences()
             }
         }
+        store.onOpenSettingsRequested = { [weak self] request in
+            Task { @MainActor [weak self] in
+                self?.handleOpenSettingsRequest(request)
+            }
+        }
         VigilSoundManager.shared.startMonitoring()
         panelController.show()
         store.start()
@@ -235,6 +240,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
     }
 
+    private func handleOpenSettingsRequest(_ request: PendingSettingsOpenRequest) {
+        statusBarPopoverController?.close()
+        settingsWindowController.showWindow(
+            tab: request.tab,
+            workshopSubtab: request.workshopSubtab,
+            rulesSubtab: request.rulesSubtab,
+            rulesCleanupFilter: request.rulesCleanupFilter
+        )
+        if let dataSourcesSubtab = request.dataSourcesSubtab {
+            settingsWindowController.navigation.selectDataSourcesSubtab(dataSourcesSubtab)
+        }
+        if let focusPlaybookId = request.focusPlaybookId, !focusPlaybookId.isEmpty {
+            settingsWindowController.navigation.focusPlaybook(focusPlaybookId)
+        }
+        if let scrollTargetId = request.scrollTargetId, !scrollTargetId.isEmpty {
+            settingsWindowController.navigation.requestScroll(to: scrollTargetId)
+        }
+        store.consumePendingSettingsOpenRequest(nonce: request.nonce)
+    }
+
     private func makeStatusBarPopoverActions() -> StatusBarPopoverActions {
         StatusBarPopoverActions(
             onToggleNotch: { [weak self] in
@@ -251,6 +276,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self else { return }
                 self.statusBarPopoverController?.close()
                 self.settingsWindowController.showWindow(tab: .about)
+            },
+            onOpenImmuneReady: { [weak self] in
+                guard let self else { return }
+                self.statusBarPopoverController?.close()
+                self.settingsWindowController.show(tab: .rulesAndAudit, rulesSubtab: .vigilPreGate)
+                self.settingsWindowController.navigation.requestScroll(to: "vigil-immune-graduation-section")
+            },
+            onOpenUnusedRulesCleanup: { [weak self] filter in
+                guard let self else { return }
+                self.statusBarPopoverController?.close()
+                self.settingsWindowController.show(
+                    tab: .assets,
+                    workshopSubtab: .activeRules,
+                    rulesCleanupFilter: filter
+                )
+            },
+            onOpenWorkflowRecommendation: { [weak self] playbookId in
+                guard let self else { return }
+                self.statusBarPopoverController?.close()
+                self.settingsWindowController.show(tab: .assets, workshopSubtab: .strategies)
+                self.settingsWindowController.navigation.focusPlaybook(playbookId)
             },
             onOpenRulesAndAudit: { [weak self] in
                 guard let self else { return }

@@ -572,4 +572,50 @@ final class CodeAndContractRulesUITests: XCTestCase {
         )
         XCTAssertGreaterThan(contractSectionSize.height, 0)
     }
+
+    func testUnifiedRuleScopePickerTriggerLabelsAndGlobalSearchMatching() {
+        let projects = [
+            KnownProjectOption(cwd: "/Users/dev/work/agentBuild", name: "agentBuild"),
+            KnownProjectOption(cwd: "/Users/dev/work/glance", name: "glance"),
+        ]
+
+        XCTAssertEqual(
+            VigilDarkRuleScopePicker.triggerLabel(
+                isGlobal: true,
+                selectedCwd: "/Users/dev/work/agentBuild",
+                knownProjects: projects
+            ),
+            "全局（所有项目）"
+        )
+        XCTAssertEqual(
+            VigilDarkRuleScopePicker.triggerLabel(
+                isGlobal: false,
+                selectedCwd: "/Users/dev/work/agentBuild",
+                knownProjects: projects
+            ),
+            "仅 agentBuild"
+        )
+        XCTAssertEqual(
+            VigilDarkRuleScopePicker.triggerLabel(
+                isGlobal: false,
+                selectedCwd: "/Users/dev/custom/my-repo",
+                knownProjects: projects
+            ),
+            "仅 my-repo"
+        )
+        XCTAssertEqual(
+            VigilDarkRuleScopePicker.triggerLabel(
+                isGlobal: false,
+                selectedCwd: nil,
+                knownProjects: projects
+            ),
+            "选择指定项目…"
+        )
+
+        XCTAssertTrue(VigilDarkRuleScopePicker.matchesGlobalQuery(""))
+        XCTAssertTrue(VigilDarkRuleScopePicker.matchesGlobalQuery("全局"))
+        XCTAssertTrue(VigilDarkRuleScopePicker.matchesGlobalQuery("所有项目"))
+        XCTAssertTrue(VigilDarkRuleScopePicker.matchesGlobalQuery("GLOBAL"))
+        XCTAssertFalse(VigilDarkRuleScopePicker.matchesGlobalQuery("agentBuild"))
+    }
 }

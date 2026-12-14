@@ -14,7 +14,7 @@
 
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { accessSync, constants, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -27,6 +27,8 @@ import type {
   InteractionResponse,
   TerminalRoutingHint,
 } from '../../ports/live.js';
+import { reportAdapterHealthFailure, reportAdapterHealthSuccess } from '../shared/adapter-health.js';
+import { defaultCodexRoot } from './db-reader.js';
 import { CODEX_AGENT_TYPE } from './parser.js';
 
 const execFileAsync = promisify(execFile);
@@ -39,6 +41,7 @@ export const CODEX_DESKTOP_TERMINAL_HINT: TerminalRoutingHint = {
 };
 
 const DEFAULT_POLL_INTERVAL_MS = 5_000;
+const DEFAULT_UNINSTALLED_BACKOFF_MS = 60_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 0;
 const DEFAULT_RECONNECT_BASE_DELAY_MS = 500;
 const DEFAULT_RECONNECT_MAX_DELAY_MS = 10_000;
@@ -69,6 +72,8 @@ export interface CodexAppServerBridgeOptions {
   readonly codexRoot?: string;
   readonly codexBinary?: string;
   readonly pollIntervalMs?: number;
+  readonly uninstalledBackoffMs?: number;
+  readonly detectInstalled?: () => boolean;
   readonly requestTimeoutMs?: number;
   readonly reconnectBaseDelayMs?: number;
   readonly reconnectMaxDelayMs?: number;
@@ -225,6 +230,17 @@ export async function defaultIsCodexDesktopRunning(): Promise<boolean> {
         return true;
       }
     }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function defaultDetectCodexInstalled(codexRoot: string): boolean {
+  try {
+    if (existsSync(codexRoot)) return true;
+    if (existsSync('/Applications/Codex.app')) return true;
+    if (existsSync(path.join(os.homedir(), 'Applications', 'Codex.app'))) return true;
     return false;
   } catch {
     return false;
@@ -402,7 +418,10 @@ function isNativeDeferralReason(reason: string | undefined): boolean {
  */
 export class CodexAppServerBridge {
   private readonly options: CodexAppServerBridgeOptions;
+  private readonly codexRoot: string;
   private readonly pollIntervalMs: number;
+  private readonly uninstalledBackoffMs: number;
+  private readonly detectInstalled: (() => boolean) | undefined;
   private readonly requestTimeoutMs: number;
   private readonly reconnectBaseDelayMs: number;
   private readonly reconnectMaxDelayMs: number;
@@ -412,7 +431,9 @@ export class CodexAppServerBridge {
 
   private running = false;
   private polling = false;
-  private pollTimer: ReturnType<typeof setInterval> | undefined;
+  private lastPollWasUninstalled = false;
+  private wakePending = false;
+  private pollTimer: ReturnType<typeof setTimeout> | undefined;
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   private reconnectDelayMs: number;
   private connectionSeq = 0;
@@ -424,10 +445,22 @@ export class CodexAppServerBridge {
 
   constructor(options: CodexAppServerBridgeOptions) {
     this.options = options;
+    this.codexRoot = nonEmptyString(options.codexRoot) ?? defaultCodexRoot();
     this.pollIntervalMs =
       options.pollIntervalMs !== undefined && options.pollIntervalMs > 0
         ? Math.floor(options.pollIntervalMs)
         : DEFAULT_POLL_INTERVAL_MS;
+    this.uninstalledBackoffMs =
+      options.uninstalledBackoffMs !== undefined && options.uninstalledBackoffMs > 0
+        ? Math.floor(options.uninstalledBackoffMs)
+        : DEFAULT_UNINSTALLED_BACKOFF_MS;
+    if (options.detectInstalled !== undefined) {
+      this.detectInstalled = options.detectInstalled;
+    } else if (options.isDesktopRunning === undefined && options.spawnProcess === undefined) {
+      this.detectInstalled = () => defaultDetectCodexInstalled(this.codexRoot);
+    } else {
+      this.detectInstalled = undefined;
+    }
     this.requestTimeoutMs =
       options.requestTimeoutMs !== undefined && options.requestTimeoutMs > 0
         ? Math.floor(options.requestTimeoutMs)
@@ -465,26 +498,56 @@ export class CodexAppServerBridge {
 
     await this.pollCycle();
     if (!this.running) return;
-
-    this.pollTimer = setInterval(() => {
-      void this.pollCycle();
-    }, this.pollIntervalMs);
-    (this.pollTimer as { unref?: () => void }).unref?.();
+    this.scheduleNextPoll();
   }
 
   async stop(): Promise<void> {
     if (!this.running && this.activeConnection === undefined) return;
     this.running = false;
+    this.wakePending = false;
     this.clearTimers();
     this.clearPendingRequests(true);
     this.knownThreads.clear();
     this.teardownActiveConnection();
   }
 
+  /**
+   * 收到外部 Codex Hook 事件时立即取消退避定时器并在 0ms 内触发探测。
+   */
+  wakeNow(): void {
+    if (!this.running) return;
+    this.clearPollTimer();
+    this.lastPollWasUninstalled = false;
+    if (this.polling) {
+      this.wakePending = true;
+      return;
+    }
+    void this.runScheduledPoll();
+  }
+
   async pollCycle(): Promise<void> {
     if (!this.running || this.polling) return;
     this.polling = true;
     try {
+      if (this.detectInstalled !== undefined) {
+        let installed = false;
+        try {
+          installed = this.detectInstalled() === true;
+        } catch {
+          installed = false;
+        }
+        if (!installed) {
+          this.lastPollWasUninstalled = true;
+          this.clearReconnectTimer();
+          this.reconnectDelayMs = this.reconnectBaseDelayMs;
+          if (this.activeConnection !== undefined || this.knownThreads.size > 0) {
+            this.handleDesktopStopped();
+          }
+          return;
+        }
+      }
+      this.lastPollWasUninstalled = false;
+
       let desktopAlive = false;
       try {
         desktopAlive = (await this.isDesktopRunning()) === true;
@@ -505,9 +568,41 @@ export class CodexAppServerBridge {
 
       if (this.activeConnection === undefined && this.reconnectTimer === undefined) {
         this.connect();
+      } else if (this.isConnected()) {
+        reportAdapterHealthSuccess('codex', this.now());
       }
     } finally {
       this.polling = false;
+    }
+  }
+
+  private async runScheduledPoll(): Promise<void> {
+    do {
+      this.wakePending = false;
+      await this.pollCycle();
+    } while (this.running && this.wakePending);
+
+    if (this.running && this.pollTimer === undefined) {
+      this.scheduleNextPoll();
+    }
+  }
+
+  private scheduleNextPoll(): void {
+    if (!this.running) return;
+    this.clearPollTimer();
+    const delay = this.lastPollWasUninstalled ? this.uninstalledBackoffMs : this.pollIntervalMs;
+    this.pollTimer = setTimeout(() => {
+      this.pollTimer = undefined;
+      if (!this.running) return;
+      void this.runScheduledPoll();
+    }, delay);
+    (this.pollTimer as { unref?: () => void }).unref?.();
+  }
+
+  private clearPollTimer(): void {
+    if (this.pollTimer !== undefined) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = undefined;
     }
   }
 
@@ -519,10 +614,7 @@ export class CodexAppServerBridge {
   }
 
   private clearTimers(): void {
-    if (this.pollTimer !== undefined) {
-      clearInterval(this.pollTimer);
-      this.pollTimer = undefined;
-    }
+    this.clearPollTimer();
     this.clearReconnectTimer();
   }
 
@@ -549,7 +641,15 @@ export class CodexAppServerBridge {
     try {
       proc = this.spawnProcess(binary, ['app-server']);
     } catch (error) {
-      this.options.onLog?.(`启动 codex app-server 失败: ${(error as Error).message}`);
+      const msg = `启动 codex app-server 失败: ${(error as Error).message}`;
+      this.options.onLog?.(msg);
+      reportAdapterHealthFailure('codex', {
+        state: 'degraded',
+        code: 'RPC_PROTOCOL_MISMATCH',
+        message: msg,
+        immediate: false,
+        nowMs: this.now(),
+      });
       this.scheduleReconnect();
       return;
     }
@@ -651,6 +751,15 @@ export class CodexAppServerBridge {
 
     if (!this.running) return;
     if (desktopAlive) {
+      if (!conn.handshakeDone) {
+        reportAdapterHealthFailure('codex', {
+          state: 'degraded',
+          code: 'RPC_PROTOCOL_MISMATCH',
+          message: 'codex app-server 在完成初始化握手前异常退出',
+          immediate: false,
+          nowMs: this.now(),
+        });
+      }
       this.scheduleReconnect();
     } else {
       for (const thread of [...this.knownThreads.values()]) {
@@ -744,6 +853,13 @@ export class CodexAppServerBridge {
       if (errorObj !== undefined) {
         const message = nonEmptyString(errorObj['message']) ?? 'initialize failed';
         this.options.onLog?.(`codex app-server initialize 失败: ${message}`);
+        reportAdapterHealthFailure('codex', {
+          state: 'degraded',
+          code: 'RPC_PROTOCOL_MISMATCH',
+          message: `Codex app-server JSON-RPC 协议握手失败：${message}`,
+          immediate: true,
+          nowMs: this.now(),
+        });
         this.teardownActiveConnection();
         this.scheduleReconnect();
         return;
@@ -751,6 +867,7 @@ export class CodexAppServerBridge {
 
       conn.handshakeDone = true;
       this.reconnectDelayMs = this.reconnectBaseDelayMs;
+      reportAdapterHealthSuccess('codex', this.now());
 
       this.writeMessage(conn, {
         jsonrpc: '2.0',

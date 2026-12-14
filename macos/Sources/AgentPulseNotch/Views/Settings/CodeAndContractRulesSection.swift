@@ -8,7 +8,7 @@ import SwiftUI
 // 设计与渲染红线：
 // 1. 严禁使用 `.blur(...)`、`.compositingGroup()`、`.transition(.move(edge: .top))`、
 //    `matchedGeometryEffect`、渐变文字或 emoji 图标；
-// 2. 项目选择器统一使用自定义深色 Popover（`VigilDarkProjectScopePicker`），
+// 2. 生效范围选择器统一使用自定义深色 Popover（`VigilDarkRuleScopePicker`），
 //    不使用系统亮雾玻璃 `Menu`；
 // 3. 按钮统一 `.focusable(false).focusEffectDisabled()` 与 `VigilSubtlePressButtonStyle`；
 // 4. 所有动效响应 `@Environment(\.accessibilityReduceMotion)`。
@@ -517,10 +517,11 @@ private struct DeliveryContractFormState: Equatable {
     }
 }
 
-// MARK: - 深色项目选择 Popover（替代系统亮雾玻璃 Menu）
+// MARK: - 深色生效范围选择 Popover（全局 + 指定项目统一入口，替代两段式隐藏下拉框）
 
-struct VigilDarkProjectScopePicker: View {
+struct VigilDarkRuleScopePicker: View {
     let knownProjects: [KnownProjectOption]
+    @Binding var isGlobal: Bool
     @Binding var selectedCwd: String?
     let onPickCustomFolder: () -> Void
 
@@ -530,19 +531,50 @@ struct VigilDarkProjectScopePicker: View {
     @State private var searchQuery = ""
     @State private var hoveredOptionId: String? = nil
 
+    static func triggerLabel(
+        isGlobal: Bool,
+        selectedCwd: String?,
+        knownProjects: [KnownProjectOption]
+    ) -> String {
+        if isGlobal {
+            return "全局（所有项目）"
+        }
+        let normalized = selectedCwd.map(CodeAndContractPolicyValidator.normalizedProjectPath) ?? ""
+        if let matched = knownProjects.first(where: { $0.cwd == normalized }) {
+            return "仅 \(matched.name)"
+        }
+        if !normalized.isEmpty {
+            let last = URL(fileURLWithPath: normalized).lastPathComponent
+            let name = last.isEmpty ? normalized : last
+            return "仅 \(name)"
+        }
+        return "选择指定项目…"
+    }
+
+    static func matchesGlobalQuery(_ rawQuery: String) -> Bool {
+        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return true }
+        return "全局（所有项目）".contains(trimmed)
+            || "所有项目".contains(trimmed)
+            || "全部项目".contains(trimmed)
+            || "global".contains(trimmed)
+            || "all".contains(trimmed)
+    }
+
     private var normalizedSelectedCwd: String {
         selectedCwd.map(CodeAndContractPolicyValidator.normalizedProjectPath) ?? ""
     }
 
     private var displayName: String {
-        if let matched = knownProjects.first(where: { $0.cwd == normalizedSelectedCwd }) {
-            return matched.name
-        }
-        if !normalizedSelectedCwd.isEmpty {
-            let last = URL(fileURLWithPath: normalizedSelectedCwd).lastPathComponent
-            return last.isEmpty ? normalizedSelectedCwd : last
-        }
-        return "选择项目…"
+        Self.triggerLabel(
+            isGlobal: isGlobal,
+            selectedCwd: selectedCwd,
+            knownProjects: knownProjects
+        )
+    }
+
+    private var showGlobalOption: Bool {
+        Self.matchesGlobalQuery(searchQuery)
     }
 
     private var filteredProjects: [KnownProjectOption] {
@@ -555,13 +587,22 @@ struct VigilDarkProjectScopePicker: View {
     }
 
     var body: some View {
-        let hasSelection = !normalizedSelectedCwd.isEmpty
+        let hasSelection = isGlobal || !normalizedSelectedCwd.isEmpty
+        let helpText: String = {
+            if isGlobal {
+                return "当前对本机所有项目生效；点击可切换为仅对指定项目生效"
+            }
+            if !normalizedSelectedCwd.isEmpty {
+                return "仅对 \(normalizedSelectedCwd) 生效；点击可切换其他项目或全局"
+            }
+            return "点击选择该规则对所有项目或指定项目生效"
+        }()
 
         Button {
             isPresented.toggle()
         } label: {
             HStack(spacing: 6) {
-                Image(systemName: "folder")
+                Image(systemName: isGlobal ? "globe" : "folder")
                     .font(VigilSettingsTypography.captionMedium)
                     .foregroundStyle(PulsePalette.sky)
 
@@ -608,7 +649,7 @@ struct VigilDarkProjectScopePicker: View {
         .focusEffectDisabled()
         .onHover { isTriggerHovered = $0 }
         .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isTriggerHovered)
-        .help(hasSelection ? normalizedSelectedCwd : "选择该规则生效的项目文件夹")
+        .help(helpText)
         .onChange(of: isPresented) { _, presented in
             if !presented {
                 searchQuery = ""
@@ -623,6 +664,19 @@ struct VigilDarkProjectScopePicker: View {
 
     private var popoverContent: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if showGlobalOption {
+                globalScopeRow
+
+                Rectangle()
+                    .fill(VigilSettingsTheme.rowDivider)
+                    .frame(height: 1)
+            }
+
+            Text("仅对指定项目生效")
+                .font(VigilSettingsTypography.captionMedium)
+                .foregroundStyle(VigilSettingsTheme.metaText)
+                .padding(.horizontal, 4)
+
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
                     .font(VigilSettingsTypography.caption)
@@ -662,7 +716,7 @@ struct VigilDarkProjectScopePicker: View {
                         }
                     }
                 }
-                .frame(maxHeight: 220)
+                .frame(maxHeight: 210)
             }
 
             Rectangle()
@@ -700,16 +754,68 @@ struct VigilDarkProjectScopePicker: View {
             }
         }
         .padding(10)
-        .frame(width: 310)
+        .frame(width: 316)
+    }
+
+    private var globalScopeRow: some View {
+        let isHovered = hoveredOptionId == "__global__"
+
+        return Button {
+            isGlobal = true
+            isPresented = false
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "globe")
+                    .font(VigilSettingsTypography.control)
+                    .foregroundStyle(isGlobal ? PulsePalette.sky : VigilSettingsTheme.metaText)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("全局（所有项目）")
+                        .font(isGlobal ? VigilSettingsTypography.controlStrong : VigilSettingsTypography.control)
+                        .foregroundStyle(isGlobal ? VigilSettingsTheme.cardTitle : VigilSettingsTheme.rowTitle)
+                        .lineLimit(1)
+
+                    Text("对本机所有项目生效")
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if isGlobal {
+                    Image(systemName: "checkmark")
+                        .font(VigilSettingsTypography.captionStrong)
+                        .foregroundStyle(PulsePalette.sky)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                    .fill(
+                        isGlobal
+                            ? PulsePalette.sky.opacity(0.14)
+                            : Color.white.opacity(isHovered ? 0.06 : 0.0)
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous))
+        }
+        .buttonStyle(VigilSubtlePressButtonStyle(reduceMotion: reduceMotion))
+        .focusable(false)
+        .focusEffectDisabled()
+        .onHover { hovering in
+            hoveredOptionId = hovering ? "__global__" : (hoveredOptionId == "__global__" ? nil : hoveredOptionId)
+        }
     }
 
     private func projectRow(_ project: KnownProjectOption) -> some View {
-        let isSelected = project.cwd == normalizedSelectedCwd
+        let isSelected = !isGlobal && project.cwd == normalizedSelectedCwd
         let isHovered = hoveredOptionId == project.cwd
         let abbreviated = CodeAndContractPolicyValidator.abbreviatedPath(project.cwd)
 
         return Button {
             selectedCwd = project.cwd
+            isGlobal = false
             isPresented = false
         } label: {
             HStack(spacing: 8) {
@@ -772,32 +878,28 @@ private struct PolicyScopePickerRow: View {
                 .foregroundStyle(VigilSettingsTheme.rowDescription)
                 .frame(width: 78, alignment: .leading)
 
-            VigilSegmentedPicker(
-                options: PolicyScopeOption.allCases,
-                selection: scope,
-                titleForOption: \.title,
-                expands: false
-            ) { next in
-                scope = next
-                if next == .privateProject && projectCwd == nil {
-                    projectCwd = defaultProjectCwd
-                }
-            }
-
-            if scope == .privateProject {
-                VigilDarkProjectScopePicker(
-                    knownProjects: knownProjects,
-                    selectedCwd: Binding(
-                        get: { resolvedCwd },
-                        set: { projectCwd = $0 }
-                    ),
-                    onPickCustomFolder: {
-                        onPickProjectFolder(resolvedCwd) { picked in
-                            projectCwd = picked.cwd
+            VigilDarkRuleScopePicker(
+                knownProjects: knownProjects,
+                isGlobal: Binding(
+                    get: { scope == .global },
+                    set: { nextIsGlobal in
+                        scope = nextIsGlobal ? .global : .privateProject
+                        if !nextIsGlobal && projectCwd == nil {
+                            projectCwd = defaultProjectCwd
                         }
                     }
-                )
-            }
+                ),
+                selectedCwd: Binding(
+                    get: { resolvedCwd },
+                    set: { projectCwd = $0 }
+                ),
+                onPickCustomFolder: {
+                    onPickProjectFolder(resolvedCwd) { picked in
+                        projectCwd = picked.cwd
+                        scope = .privateProject
+                    }
+                }
+            )
 
             Spacer(minLength: 0)
         }

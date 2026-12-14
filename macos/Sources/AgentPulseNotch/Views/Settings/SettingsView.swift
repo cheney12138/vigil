@@ -11,34 +11,44 @@ import SwiftUI
 
 enum HarnessWorkshopSubtab: String, CaseIterable, Identifiable, Sendable {
     case strategies
-    case costAudit
     case experience
     case activeRules
-    case contextAblation
-
-    static var allCases: [HarnessWorkshopSubtab] {
-        [.strategies, .experience, .activeRules, .contextAblation]
-    }
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .strategies: return "工作流建议"
-        case .costAudit: return "消耗分析"
         case .experience: return "经验提取"
-        case .activeRules: return "已启用规则"
-        case .contextAblation: return "冗余清理"
+        case .activeRules: return "规则资产与清理"
         }
     }
 
     var icon: String {
         switch self {
         case .strategies: return "bolt.badge.checkmark"
-        case .costAudit: return "gauge.with.needle"
         case .experience: return "sparkles"
         case .activeRules: return "checkmark.seal"
-        case .contextAblation: return "scissors"
+        }
+    }
+}
+
+enum RulesCleanupTopFilter: String, CaseIterable, Identifiable, Sendable {
+    case activeRules
+    case unused
+    case convertible
+    case archived
+    case audit
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .activeRules: return "已启用规则"
+        case .unused: return "长期未用"
+        case .convertible: return "可转拦截规则"
+        case .archived: return "已归档"
+        case .audit: return "触发记录"
         }
     }
 }
@@ -84,6 +94,8 @@ final class SettingsNavigationModel {
 
     private static let maxHistoryDepth = 40
     private static var pendingWorkshopSubtab: HarnessWorkshopSubtab?
+    private static var pendingRulesSubtab: ApprovalRulesSubtab?
+    private static var pendingRulesCleanupFilter: RulesCleanupTopFilter?
     private static var pendingDataSourcesSubtab: DataSourcesSubtab?
     private static var pendingScrollTargetId: String?
     private static var pendingPolicyRuleDraftRequest: PolicyRulePrefillDraft?
@@ -96,6 +108,24 @@ final class SettingsNavigationModel {
     static func consumePendingWorkshopSubtab() -> HarnessWorkshopSubtab? {
         defer { pendingWorkshopSubtab = nil }
         return pendingWorkshopSubtab
+    }
+
+    static func requestPendingRulesSubtab(_ subtab: ApprovalRulesSubtab?) {
+        pendingRulesSubtab = subtab
+    }
+
+    static func consumePendingRulesSubtab() -> ApprovalRulesSubtab? {
+        defer { pendingRulesSubtab = nil }
+        return pendingRulesSubtab
+    }
+
+    static func requestPendingRulesCleanupFilter(_ filter: RulesCleanupTopFilter?) {
+        pendingRulesCleanupFilter = filter
+    }
+
+    static func consumePendingRulesCleanupFilter() -> RulesCleanupTopFilter? {
+        defer { pendingRulesCleanupFilter = nil }
+        return pendingRulesCleanupFilter
     }
 
     static func requestPendingDataSourcesSubtab(_ subtab: DataSourcesSubtab?) {
@@ -153,6 +183,8 @@ final class SettingsNavigationModel {
     var pendingDeliveryContractDraft: DeliveryContractPrefillDraft? = nil
     var pendingInspectDeliveryContractId: String? = nil
     var policyRuleHandoffNonce: Int = 0
+    private(set) var pendingRulesCleanupFilter: RulesCleanupTopFilter? = nil
+    var rulesCleanupFilterNonce: Int = 0
 
     private(set) var backStack: [SettingsRoute] = []
     private(set) var forwardStack: [SettingsRoute] = []
@@ -237,8 +269,37 @@ final class SettingsNavigationModel {
 
     func selectRulesSubtab(_ subtab: ApprovalRulesSubtab) {
         let previous = currentRoute
+        selectedTab = .rulesAndAudit
         rulesSubtab = subtab
+        focusedPlaybookId = nil
+        focusedSourceId = nil
         pushHistoryIfChanged(from: previous)
+    }
+
+    func openRulesCleanup(filter: RulesCleanupTopFilter = .unused) {
+        let previous = currentRoute
+        selectedTab = .assets
+        workshopSubtab = .activeRules
+        focusedPlaybookId = nil
+        focusedSourceId = nil
+        pendingRulesCleanupFilter = filter
+        rulesCleanupFilterNonce &+= 1
+        pushHistoryIfChanged(from: previous)
+        requestScroll(to: "settingsTopAnchor")
+    }
+
+    func stageRulesCleanupFilter(_ filter: RulesCleanupTopFilter) {
+        pendingRulesCleanupFilter = filter
+        rulesCleanupFilterNonce &+= 1
+    }
+
+    func consumePendingRulesCleanupFilter() -> RulesCleanupTopFilter? {
+        if let instance = pendingRulesCleanupFilter {
+            pendingRulesCleanupFilter = nil
+            _ = Self.consumePendingRulesCleanupFilter()
+            return instance
+        }
+        return Self.consumePendingRulesCleanupFilter()
     }
 
     func openPolicyRuleDraft(_ draft: PolicyRulePrefillDraft) {
@@ -499,6 +560,7 @@ final class SettingsNavigationModel {
         pendingInspectCodeRuleId = nil
         pendingDeliveryContractDraft = nil
         pendingInspectDeliveryContractId = nil
+        pendingRulesCleanupFilter = nil
     }
 
     func applyTourRoute(_ route: SettingsRoute, scrollTo targetId: String? = "settingsTopAnchor") {
@@ -673,6 +735,7 @@ struct SettingsView: View {
         .onAppear {
             applyPendingWorkshopSubtabIfNeeded()
             applyPendingDataSourcesSubtabIfNeeded()
+            applyPendingRulesSubtabIfNeeded()
             applyPendingRulesDraftIfNeeded()
         }
         .onChange(of: navigation.selectedTab) { _, nextTab in
@@ -681,6 +744,7 @@ struct SettingsView: View {
             } else if nextTab == .dataSources {
                 applyPendingDataSourcesSubtabIfNeeded()
             } else if nextTab == .rulesAndAudit {
+                applyPendingRulesSubtabIfNeeded()
                 applyPendingRulesDraftIfNeeded()
             }
         }
@@ -699,11 +763,22 @@ struct SettingsView: View {
     }
 
     private func applyPendingWorkshopSubtabIfNeeded() {
-        guard navigation.selectedTab == .assets,
-              let subtab = SettingsNavigationModel.consumePendingWorkshopSubtab() else {
+        guard navigation.selectedTab == .assets else { return }
+        if let subtab = SettingsNavigationModel.consumePendingWorkshopSubtab() {
+            navigation.selectWorkshopSubtab(subtab)
+        }
+        if let cleanupFilter = SettingsNavigationModel.consumePendingRulesCleanupFilter() {
+            navigation.selectWorkshopSubtab(.activeRules)
+            navigation.stageRulesCleanupFilter(cleanupFilter)
+        }
+    }
+
+    private func applyPendingRulesSubtabIfNeeded() {
+        guard navigation.selectedTab == .rulesAndAudit,
+              let subtab = SettingsNavigationModel.consumePendingRulesSubtab() else {
             return
         }
-        navigation.selectWorkshopSubtab(subtab)
+        navigation.selectRulesSubtab(subtab)
     }
 
     private func applyPendingDataSourcesSubtabIfNeeded() {
@@ -1216,7 +1291,7 @@ private struct IslandScreenSettingsTab: View {
     @State private var showPreviewToast = false
     @State private var previewResetTask: Task<Void, Never>?
     @AppStorage(VigilWindowPreferenceKeys.hideInFullscreen)
-    private var hideInFullscreen: Bool = false
+    private var hideInFullscreen: Bool = true
     @AppStorage(VigilWindowPreferenceKeys.menuBarIconAvoidance)
     private var menuBarIconAvoidance: Bool = true
     @AppStorage(VigilSoundPreferenceKeys.enabled)
@@ -1263,7 +1338,7 @@ private struct IslandScreenSettingsTab: View {
             )
         }
 
-        VigilSettingsSection("多显示器停靠", isFirst: true) {
+        VigilSettingsSection("屏幕停靠与全屏", isFirst: true) {
             VigilSettingsStackedRow(title: "屏幕停靠位置") {
                 VigilSegmentedPicker(
                     options: ScreenPlacementMode.allCases,
@@ -1283,6 +1358,21 @@ private struct IslandScreenSettingsTab: View {
                         .lineSpacing(3)
                 }
                 .padding(.top, 2)
+            }
+
+            VigilSettingsDivider()
+
+            VigilSettingsRow(
+                title: "全屏应用时自动隐藏灵动岛",
+                description: "看视频或全屏写代码时自动收起，有待处理审批时仍会弹出"
+            ) {
+                VigilAnimatedToggle(
+                    isOn: hideInFullscreen,
+                    accessibilityTitle: "全屏应用时自动隐藏灵动岛"
+                ) { enabled in
+                    hideInFullscreen = enabled
+                    store.notifyWindowPreferencesChanged()
+                }
             }
         }
         .id("tour-island-placement")
@@ -1573,21 +1663,6 @@ private struct IslandScreenSettingsTab: View {
                     accessibilityTitle: "外接屏自动避让菜单栏图标"
                 ) { enabled in
                     menuBarIconAvoidance = enabled
-                    store.notifyWindowPreferencesChanged()
-                }
-            }
-
-            VigilSettingsDivider()
-
-            VigilSettingsRow(
-                title: "全屏应用时自动隐藏灵动岛",
-                description: "有待处理审批时仍会自动弹出"
-            ) {
-                VigilAnimatedToggle(
-                    isOn: hideInFullscreen,
-                    accessibilityTitle: "全屏应用时自动隐藏灵动岛"
-                ) { enabled in
-                    hideInFullscreen = enabled
                     store.notifyWindowPreferencesChanged()
                 }
             }
@@ -3163,6 +3238,10 @@ private struct DataSourcesSettingsTab: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.vigilSettingsWindowVisible) private var settingsWindowVisible
 
+    @State private var copiedDiagnosticsBanner = false
+    @State private var copiedDiagnosticSourceId: String?
+    @State private var diagnosticCopyResetTask: Task<Void, Never>?
+
     @AppStorage(VigilPreferenceKeys.claudeMascotVariant)
     private var claudeVariantRaw: String = ClaudeMascotVariant.auto.rawValue
     @AppStorage(VigilPreferenceKeys.piMascotVariant)
@@ -3213,6 +3292,14 @@ private struct DataSourcesSettingsTab: View {
             )
 
             let driftedSources = sources.filter { $0.hookDrifted && !$0.hookInstalled }
+            let degradedHealthItems: [(source: AgentSourceStatus, health: AdapterHealthStatus)] = sources.compactMap { source in
+                guard (source.monitoringEnabled || source.detectedOnDisk || source.activeSessionCount > 0),
+                      let health = store.effectiveAdapterHealth(for: source),
+                      health.isDegraded else {
+                    return nil
+                }
+                return (source, health)
+            }
             let installedOrFocused = sources.filter {
                 $0.detectedOnDisk || $0.activeSessionCount > 0 || navigation.focusedSourceId == $0.id
             }
@@ -3225,6 +3312,11 @@ private struct DataSourcesSettingsTab: View {
             fleetSummaryBar(sources: sources, usageBySourceId: resolvedUsageBySourceId)
                 .id("tour-agent-fleet")
                 .padding(.top, 16)
+
+            if !degradedHealthItems.isEmpty {
+                adapterHealthBanner(degradedHealthItems)
+                    .padding(.top, 12)
+            }
 
             if !driftedSources.isEmpty {
                 agentHookDriftBanner(driftedSources)
@@ -3553,9 +3645,95 @@ private struct DataSourcesSettingsTab: View {
         )
     }
 
+    private func adapterHealthBadgeTitle(for health: AdapterHealthStatus) -> String {
+        switch health.state {
+        case .permissionDenied:
+            return "权限不足"
+        case .schemaMismatch:
+            return "格式变动"
+        case .degraded:
+            return "连接降级"
+        case .healthy:
+            return "正常"
+        }
+    }
+
+    private func adapterHealthDisplayMessage(for health: AdapterHealthStatus) -> String {
+        if let msg = health.message?.trimmingCharacters(in: .whitespacesAndNewlines), !msg.isEmpty {
+            return msg
+        }
+        switch health.state {
+        case .permissionDenied:
+            return "权限不足，请检查系统授权状态"
+        case .schemaMismatch:
+            return "数据格式变动，部分监控字段可能无法解析"
+        case .degraded:
+            return "状态异常，连接稳定性下降"
+        case .healthy:
+            return "运行正常"
+        }
+    }
+
+    private func buildAdapterHealthDiagnosticSummary(
+        for items: [(source: AgentSourceStatus, health: AdapterHealthStatus)]
+    ) -> String {
+        let timestamp = ISO8601DateFormatter().string(from: Date())
+        let entries: [[String: Any]] = items.map { item in
+            var dict: [String: Any] = [
+                "sourceId": item.source.id,
+                "state": item.health.state.rawValue,
+                "message": adapterHealthDisplayMessage(for: item.health),
+                "consecutiveFailures": item.health.consecutiveFailures,
+                "timestamp": timestamp,
+            ]
+            if let code = item.health.code, !code.isEmpty {
+                dict["code"] = code
+            }
+            return dict
+        }
+        let payload: [String: Any] = [
+            "timestamp": timestamp,
+            "sources": entries,
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
+           let formatted = String(data: data, encoding: .utf8) {
+            return formatted
+        }
+        return items.map { item in
+            "\(item.source.id) | \(item.health.state.rawValue) | \(item.health.code ?? "-") | failures=\(item.health.consecutiveFailures) | \(adapterHealthDisplayMessage(for: item.health)) | \(timestamp)"
+        }.joined(separator: "\n")
+    }
+
+    private func copyAdapterHealthDiagnostics(
+        _ items: [(source: AgentSourceStatus, health: AdapterHealthStatus)],
+        sourceId: String? = nil
+    ) {
+        let text = buildAdapterHealthDiagnosticSummary(for: items)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+
+        if let sourceId {
+            copiedDiagnosticSourceId = sourceId
+            copiedDiagnosticsBanner = false
+        } else {
+            copiedDiagnosticsBanner = true
+            copiedDiagnosticSourceId = nil
+        }
+
+        diagnosticCopyResetTask?.cancel()
+        diagnosticCopyResetTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
+            copiedDiagnosticsBanner = false
+            copiedDiagnosticSourceId = nil
+        }
+    }
+
     private func gridAgentSourceCard(_ source: AgentSourceStatus, usage: ResolvedAgentUsage) -> some View {
         let meta = metadata(for: source)
         let badge = sourceStatusBadge(for: source)
+        let health = store.effectiveAdapterHealth(for: source)
+        let degradedHealth = (health?.isDegraded == true) ? health : nil
         let brand = AgentBrand(agentType: source.id)
         let isProcessing = source.activeSessionCount > 0 && source.monitoringEnabled
         let isHookInFlight = store.inFlightSourceIds.contains(source.id)
@@ -3570,6 +3748,7 @@ private struct DataSourcesSettingsTab: View {
                 source: source,
                 brand: brand,
                 badge: badge,
+                degradedHealth: degradedHealth,
                 isProcessing: isProcessing,
                 showStatusBadge: true
             )
@@ -3616,6 +3795,34 @@ private struct DataSourcesSettingsTab: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .frame(height: 15)
                 .help(meta.description)
+
+                if let degradedHealth {
+                    let message = adapterHealthDisplayMessage(for: degradedHealth)
+                    let isCardCopied = copiedDiagnosticSourceId == source.id
+                    HStack(alignment: .center, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(VigilSettingsTypography.caption)
+                            .foregroundStyle(PulsePalette.amber)
+                        Text(message)
+                            .font(VigilSettingsTypography.caption)
+                            .foregroundStyle(PulsePalette.amber.opacity(0.95))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button {
+                            copyAdapterHealthDiagnostics([(source: source, health: degradedHealth)], sourceId: source.id)
+                        } label: {
+                            Text(isCardCopied ? "已复制" : "复制诊断信息")
+                                .font(VigilSettingsTypography.captionMedium)
+                                .foregroundStyle(isCardCopied ? PulsePalette.emerald : VigilSettingsTheme.metaText)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .buttonStyle(.plain)
+                        .focusable(false)
+                        .focusEffectDisabled()
+                    }
+                    .help(message)
+                }
 
                 // 克制微操作底栏：左小号中性 Hook 微按钮，右模型名或反馈
                 HStack(alignment: .center, spacing: 8) {
@@ -3747,6 +3954,51 @@ private struct DataSourcesSettingsTab: View {
         ) {
             store.toggleAgentSourceHook(sourceId: source.id, install: !source.hookInstalled)
         }
+    }
+
+    private func adapterHealthBanner(
+        _ items: [(source: AgentSourceStatus, health: AdapterHealthStatus)]
+    ) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(VigilSettingsTypography.controlStrong)
+                .foregroundStyle(PulsePalette.amber)
+                .padding(.top, 2)
+
+            VStack(alignment: .leading, spacing: 3) {
+                ForEach(Array(items.enumerated()), id: \.element.source.id) { _, item in
+                    let title = metadata(for: item.source).title
+                    let stateBadge = adapterHealthBadgeTitle(for: item.health)
+                    let message = adapterHealthDisplayMessage(for: item.health)
+                    Text("\(title)（\(stateBadge)）：\(message)")
+                        .font(VigilSettingsTypography.body)
+                        .foregroundStyle(VigilSettingsTheme.rowTitle)
+                        .lineSpacing(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            VigilActionButton(
+                title: copiedDiagnosticsBanner ? "已复制" : "复制诊断信息",
+                icon: copiedDiagnosticsBanner ? "checkmark" : "doc.on.doc",
+                tone: copiedDiagnosticsBanner ? .emerald : .neutral,
+                compact: true
+            ) {
+                copyAdapterHealthDiagnostics(items)
+            }
+            .layoutPriority(1)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(
+            RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                .fill(PulsePalette.amber.opacity(0.08))
+                .overlay(
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                        .stroke(PulsePalette.amber.opacity(0.28), lineWidth: 1)
+                )
+        )
     }
 
     private func agentHookDriftBanner(_ sources: [AgentSourceStatus]) -> some View {
@@ -4020,6 +4272,7 @@ private struct DataSourcesSettingsTab: View {
         source: AgentSourceStatus,
         brand: AgentBrand,
         badge: (title: String, tint: Color),
+        degradedHealth: AdapterHealthStatus?,
         isProcessing: Bool,
         showStatusBadge: Bool
     ) -> some View {
@@ -4124,8 +4377,33 @@ private struct DataSourcesSettingsTab: View {
             }
             .padding(.top, 8)
 
-            // 左上无框极轻状态微标（不画笨重灰胶囊，绝不抢手办主角位）
-            if showStatusBadge {
+            // 左上无框极轻状态微标（不画笨重灰胶囊，绝不抢手办主角位；状态异常时切换为琥珀色胶囊提示）
+            if let degradedHealth {
+                let badgeTitle = adapterHealthBadgeTitle(for: degradedHealth)
+                let tooltip = adapterHealthDisplayMessage(for: degradedHealth)
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(PulsePalette.amber)
+                        .frame(width: 5.5, height: 5.5)
+                    Text(badgeTitle)
+                        .font(VigilSettingsTypography.captionStrong)
+                        .foregroundStyle(PulsePalette.amber)
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(PulsePalette.amber.opacity(0.14))
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .stroke(PulsePalette.amber.opacity(0.35), lineWidth: 0.75)
+                        )
+                )
+                .help(tooltip)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .padding(.top, 8)
+                .padding(.leading, 9)
+            } else if showStatusBadge {
                 HStack(spacing: 5) {
                     Circle()
                         .fill(badge.tint)

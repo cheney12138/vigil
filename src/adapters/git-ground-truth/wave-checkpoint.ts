@@ -54,17 +54,29 @@ const DEFAULT_DIFF_MAX_PATCH_CHARS = 12_000;
 const DIFF_FROM_PREV_SAMPLE_LIMIT = 6;
 const MAX_TEXT_OUTPUT_BYTES = 16 * 1024 * 1024;
 const MAX_BLOB_BYTES = 50 * 1024 * 1024;
+const DEFAULT_MAX_UNTRACKED_FILE_BYTES = 5 * 1024 * 1024;
+const MAX_RECORDED_SKIPPED_UNTRACKED = 50;
 const LS_TREE_CHUNK_SIZE = 100;
 const CHECKPOINT_REF_PREFIX = 'refs/vigil/checkpoints/';
 const METADATA_LOCK_WAIT_TIMEOUT_MS = 3_000;
 const METADATA_LOCK_POLL_MS = 30;
 const METADATA_LOCK_STALE_MS = 30_000;
+const DEFAULT_EXCLUDED_UNTRACKED_SEGMENTS: ReadonlySet<string> = new Set([
+  'node_modules',
+  '.build',
+  'dist',
+  'target',
+  'DerivedData',
+]);
+const DEFAULT_EXCLUDED_UNTRACKED_EXTENSIONS = ['.dmg', '.zip'] as const;
 
 export interface GitWaveCheckpointAdapterOptions {
   /** 快照元数据 JSON 落盘目录，默认 `~/.agentpulse/checkpoints`。 */
   readonly metadataDir?: string;
   /** 每个仓库最多保留的常规波次快照数，默认 40。 */
   readonly maxRetainedCheckpoints?: number;
+  /** 未跟踪普通文件允许进入快照的最大字节数，默认 5 MB。 */
+  readonly maxUntrackedFileBytes?: number;
   /** 单条 git 子进程命令超时（毫秒），默认 15000。 */
   readonly timeoutMs?: number;
   /** 可注入时钟（测试用）。 */
@@ -98,6 +110,7 @@ interface PersistedCheckpointRecord {
   readonly factRange?: FlightAnchorFactRange;
   readonly topologySummary?: FlightAnchorTopologySummary;
   readonly diffFromPrev?: FlightAnchorDiffSummary;
+  readonly skippedOversizedUntracked?: readonly string[];
 }
 
 interface PersistedRepoMetadataFile {
@@ -265,6 +278,59 @@ function runGitCheckIgnore(
     });
     child.stdin?.end(`${paths.join('\0')}\0`, 'utf8');
   });
+}
+
+function runGitWithStdin(
+  cwd: string,
+  args: readonly string[],
+  stdinData: Buffer | string,
+  timeoutMs: number,
+  extraEnv?: Readonly<Record<string, string>>,
+): Promise<GitTextResult> {
+  return new Promise<GitTextResult>((resolve) => {
+    const child = execFile(
+      GIT_BINARY,
+      [...args],
+      {
+        cwd,
+        timeout: timeoutMs,
+        maxBuffer: MAX_TEXT_OUTPUT_BYTES,
+        encoding: 'utf8',
+        windowsHide: true,
+        env: buildBaseGitEnv(extraEnv),
+      },
+      (error, stdout, stderr) => {
+        if (error) {
+          resolve({
+            ok: false,
+            stdout: typeof stdout === 'string' ? stdout : '',
+            stderr: typeof stderr === 'string' ? stderr : '',
+          });
+          return;
+        }
+        resolve({
+          ok: true,
+          stdout: typeof stdout === 'string' ? stdout : String(stdout),
+          stderr: typeof stderr === 'string' ? stderr : String(stderr),
+        });
+      },
+    );
+    child.stdin?.on('error', () => {
+      /* ignore EPIPE if git exits early */
+    });
+    child.stdin?.end(stdinData);
+  });
+}
+
+function isDefaultExcludedUntrackedPath(relPath: string): boolean {
+  const normalized = relPath.replace(/\\/gu, '/');
+  for (const seg of normalized.split('/')) {
+    if (DEFAULT_EXCLUDED_UNTRACKED_SEGMENTS.has(seg)) {
+      return true;
+    }
+  }
+  const lower = normalized.toLowerCase();
+  return DEFAULT_EXCLUDED_UNTRACKED_EXTENSIONS.some((ext) => lower.endsWith(ext));
 }
 
 async function resolveDiskRelativeCasePath(
@@ -596,6 +662,7 @@ function formatUndoSummary(restoredCount: number, removedCount: number): string 
 export class GitWaveCheckpointAdapter implements WaveCheckpointPort {
   private readonly metadataDir: string;
   private readonly maxRetainedCheckpoints: number;
+  private readonly maxUntrackedFileBytes: number;
   private readonly timeoutMs: number;
   private readonly nowFn: () => number;
   private readonly memoryRecords = new Map<string, PersistedCheckpointRecord>();
@@ -609,6 +676,10 @@ export class GitWaveCheckpointAdapter implements WaveCheckpointPort {
     this.maxRetainedCheckpoints = positiveIntOrDefault(
       options.maxRetainedCheckpoints,
       DEFAULT_MAX_RETAINED_CHECKPOINTS,
+    );
+    this.maxUntrackedFileBytes = positiveIntOrDefault(
+      options.maxUntrackedFileBytes,
+      DEFAULT_MAX_UNTRACKED_FILE_BYTES,
     );
     this.timeoutMs = positiveIntOrDefault(options.timeoutMs, DEFAULT_TIMEOUT_MS);
     this.nowFn = options.now ?? (() => Date.now());
@@ -640,10 +711,11 @@ export class GitWaveCheckpointAdapter implements WaveCheckpointPort {
 
     return await this.withRepoLock(repoRoot, async () => {
       const checkpointId = sanitizeRefId(`ckpt-${cleanWaveId}-${randomUUID().slice(0, 8)}`);
-      const treeSha = await this.captureWorkingTreeSha(repoRoot);
-      if (treeSha === null) {
+      const capturedTree = await this.captureWorkingTreeSha(repoRoot);
+      if (capturedTree === null) {
         return null;
       }
+      const { treeSha, skippedOversizedUntracked } = capturedTree;
       const capturedAt = this.nowFn();
 
       const existingStore = await this.loadRepoMetadata(repoRoot);
@@ -722,6 +794,7 @@ export class GitWaveCheckpointAdapter implements WaveCheckpointPort {
             ? {}
             : { topologySummary: options.topologySummary }),
           ...(diffFromPrev === undefined ? {} : { diffFromPrev }),
+          ...(skippedOversizedUntracked.length > 0 ? { skippedOversizedUntracked } : {}),
         };
 
         const pruned = await this.withMetadataFileLock(repoRoot, async () => {
@@ -744,6 +817,7 @@ export class GitWaveCheckpointAdapter implements WaveCheckpointPort {
           ...(cleanLabel === undefined ? {} : { label: cleanLabel }),
           ...(noCodeDiff === undefined ? {} : { noCodeDiff }),
           ...(diffFromPrev === undefined ? {} : { diffFromPrev }),
+          ...(skippedOversizedUntracked.length > 0 ? { skippedOversizedUntracked } : {}),
         };
       } catch (error) {
         if (createdNewRef) {
@@ -1397,8 +1471,8 @@ export class GitWaveCheckpointAdapter implements WaveCheckpointPort {
         fromTreeSha = compareRecord.treeSha;
         toTreeSha = anchorRecord.treeSha;
       } else {
-        const currentTreeSha = await this.captureWorkingTreeSha(repoRoot);
-        if (currentTreeSha === null) {
+        const currentTree = await this.captureWorkingTreeSha(repoRoot);
+        if (currentTree === null) {
           return {
             ok: false,
             checkpointId,
@@ -1411,7 +1485,7 @@ export class GitWaveCheckpointAdapter implements WaveCheckpointPort {
           };
         }
         fromTreeSha = anchorRecord.treeSha;
-        toTreeSha = currentTreeSha;
+        toTreeSha = currentTree.treeSha;
       }
 
       if (fromTreeSha === toTreeSha) {
@@ -1535,20 +1609,18 @@ export class GitWaveCheckpointAdapter implements WaveCheckpointPort {
   async rollbackToAnchor(
     cwd: string,
     checkpointId: string,
-    options?: { readonly filePaths?: readonly string[] },
+    options?: {
+      readonly filePaths?: readonly string[];
+      readonly sessionTouchedPaths?: readonly string[];
+      readonly protectedPeerPaths?: readonly string[];
+      readonly allowPeerOverlap?: boolean;
+    },
   ): Promise<WaveCheckpointRollbackResult> {
-    if (options?.filePaths !== undefined && options.filePaths.length > 0) {
-      return await this.rollback({
-        checkpointId,
-        cwd,
-        filePaths: options.filePaths,
-      });
-    }
-
     const cleanId = checkpointId.trim();
     if (cleanId.length === 0) {
       return {
         ok: false,
+        status: 'error',
         checkpointId,
         restoredFiles: [],
         removedNewFiles: [],
@@ -1561,6 +1633,7 @@ export class GitWaveCheckpointAdapter implements WaveCheckpointPort {
     if (record === undefined) {
       return {
         ok: false,
+        status: 'error',
         checkpointId,
         restoredFiles: [],
         removedNewFiles: [],
@@ -1573,6 +1646,7 @@ export class GitWaveCheckpointAdapter implements WaveCheckpointPort {
     if (!(await isExistingDirectory(repoRoot))) {
       return {
         ok: false,
+        status: 'error',
         checkpointId,
         restoredFiles: [],
         removedNewFiles: [],
@@ -1581,10 +1655,11 @@ export class GitWaveCheckpointAdapter implements WaveCheckpointPort {
       };
     }
 
-    const currentTreeSha = await this.captureWorkingTreeSha(repoRoot);
-    if (currentTreeSha === null) {
+    const currentSnapshot = await this.captureWorkingTreeSha(repoRoot);
+    if (currentSnapshot === null) {
       return {
         ok: false,
+        status: 'error',
         checkpointId,
         restoredFiles: [],
         removedNewFiles: [],
@@ -1592,10 +1667,34 @@ export class GitWaveCheckpointAdapter implements WaveCheckpointPort {
         error: 'TREE_INSPECT_FAILED',
       };
     }
+    const currentTreeSha = currentSnapshot.treeSha;
 
-    if (currentTreeSha === record.treeSha) {
+    const hasExplicitFilePaths =
+      options?.filePaths !== undefined && options.filePaths.length > 0;
+
+    let computedPaths: readonly string[] = [];
+    if (currentTreeSha !== record.treeSha) {
+      const diffEntries = await this.queryDiffEntriesBetweenTrees(
+        repoRoot,
+        record.treeSha,
+        currentTreeSha,
+      );
+      if (diffEntries === null) {
+        return {
+          ok: false,
+          status: 'error',
+          checkpointId,
+          restoredFiles: [],
+          removedNewFiles: [],
+          summary: '计算锚点差异文件失败，已中止回滚',
+          error: 'TREE_DIFF_FAILED',
+        };
+      }
+      computedPaths = diffEntries.map((entry) => entry.path);
+    } else if (!hasExplicitFilePaths) {
       return {
         ok: true,
+        status: 'ok',
         checkpointId,
         restoredFiles: [],
         removedNewFiles: [],
@@ -1603,26 +1702,32 @@ export class GitWaveCheckpointAdapter implements WaveCheckpointPort {
       };
     }
 
-    const diffEntries = await this.queryDiffEntriesBetweenTrees(
-      repoRoot,
-      record.treeSha,
-      currentTreeSha,
-    );
-    if (diffEntries === null) {
+    const computedSet = new Set(computedPaths);
+    const normalizedFilePaths = hasExplicitFilePaths
+      ? await this.normalizeRollbackCandidatePaths(
+          repoRoot,
+          cwd,
+          options.filePaths!,
+          computedSet,
+        )
+      : [];
+    if (hasExplicitFilePaths && normalizedFilePaths.length === 0) {
       return {
         ok: false,
+        status: 'error',
         checkpointId,
         restoredFiles: [],
         removedNewFiles: [],
-        summary: '计算锚点差异文件失败，已中止回滚',
-        error: 'TREE_DIFF_FAILED',
+        summary: '本轮无可回退的工作区文件',
+        error: 'NO_VALID_FILES',
       };
     }
 
-    const computedPaths = diffEntries.map((entry) => entry.path);
-    if (computedPaths.length === 0) {
+    const candidatePaths = hasExplicitFilePaths ? normalizedFilePaths : computedPaths;
+    if (candidatePaths.length === 0) {
       return {
         ok: true,
+        status: 'ok',
         checkpointId,
         restoredFiles: [],
         removedNewFiles: [],
@@ -1630,11 +1735,71 @@ export class GitWaveCheckpointAdapter implements WaveCheckpointPort {
       };
     }
 
-    return await this.rollback({
+    const normalizedProtectedPeerPaths =
+      options?.protectedPeerPaths !== undefined && options.protectedPeerPaths.length > 0
+        ? await this.normalizeRollbackCandidatePaths(
+            repoRoot,
+            cwd,
+            options.protectedPeerPaths,
+            computedSet,
+          )
+        : [];
+    const normalizedSessionTouchedPaths =
+      options?.sessionTouchedPaths !== undefined && options.sessionTouchedPaths.length > 0
+        ? await this.normalizeRollbackCandidatePaths(
+            repoRoot,
+            cwd,
+            options.sessionTouchedPaths,
+            computedSet,
+          )
+        : [];
+
+    const peerSet = new Set(normalizedProtectedPeerPaths);
+    const peerConflictPaths = candidatePaths.filter((p) => peerSet.has(p));
+    const safeRollbackPaths = candidatePaths.filter((p) => !peerSet.has(p));
+    const touchedSet = new Set(normalizedSessionTouchedPaths);
+    const bashUntrackedPaths =
+      normalizedSessionTouchedPaths.length > 0
+        ? safeRollbackPaths.filter((p) => !touchedSet.has(p))
+        : [];
+
+    if (peerConflictPaths.length > 0 && options?.allowPeerOverlap !== true) {
+      return {
+        ok: false,
+        status: 'blocked_by_peer_conflict',
+        checkpointId,
+        restoredFiles: [],
+        removedNewFiles: [],
+        summary: `检测到同仓另有活跃会话正在修改 ${peerConflictPaths.length} 个重叠文件，已阻止全量回滚以避免覆盖队友改动`,
+        error: 'PEER_CONFLICT_BLOCKED',
+        peerConflictPaths,
+        safeRollbackPaths,
+        ...(bashUntrackedPaths.length > 0 ? { bashUntrackedPaths } : {}),
+      };
+    }
+
+    const rbResult = await this.rollback({
       checkpointId,
       cwd: repoRoot,
-      filePaths: computedPaths,
+      filePaths: candidatePaths,
     });
+    if (!rbResult.ok) {
+      return {
+        ...rbResult,
+        status: 'error',
+        ...(bashUntrackedPaths.length > 0 ? { bashUntrackedPaths } : {}),
+      };
+    }
+    return {
+      ...rbResult,
+      status: 'ok',
+      ...(bashUntrackedPaths.length > 0
+        ? {
+            bashUntrackedPaths,
+            summary: `${rbResult.summary}（含 ${bashUntrackedPaths.length} 个终端脚本改动文件）`,
+          }
+        : {}),
+    };
   }
 
   async listForRepo(cwd: string): Promise<readonly WaveCheckpointPersistedSummary[]> {
@@ -1673,6 +1838,10 @@ export class GitWaveCheckpointAdapter implements WaveCheckpointPort {
         ...(record.lastRollback?.safetyCheckpointId !== undefined
           ? { safetyCheckpointId: record.lastRollback.safetyCheckpointId }
           : {}),
+        ...(record.skippedOversizedUntracked !== undefined &&
+        record.skippedOversizedUntracked.length > 0
+          ? { skippedOversizedUntracked: record.skippedOversizedUntracked }
+          : {}),
       }));
   }
 
@@ -1704,23 +1873,125 @@ export class GitWaveCheckpointAdapter implements WaveCheckpointPort {
   }
 
   /**
-   * 零污染捕获当前工作区树 SHA：使用独占临时 GIT_INDEX_FILE 执行 `git add -A` + `git write-tree`。
+   * 零污染捕获当前工作区树 SHA：使用独占临时 GIT_INDEX_FILE 分别装入已跟踪文件
+   * (`git read-tree HEAD` + `git add -u`) 与过滤后的未跟踪文件 (`git update-index --add -z --stdin`)，
+   * 再执行 `git write-tree`。跳过默认构建/缓存目录与超大未跟踪文件以防 `.git/objects` 膨胀。
    * 绝不触碰真实 `.git/index`，并立即销毁临时索引文件。
    */
-  private async captureWorkingTreeSha(repoRoot: string): Promise<string | null> {
+  private async captureWorkingTreeSha(repoRoot: string): Promise<{
+    readonly treeSha: string;
+    readonly skippedOversizedUntracked: readonly string[];
+  } | null> {
     // 重要：不要预先创建空 0 字节文件，Git 会拒绝 0 字节的 index 文件。
     const tmpIdx = path.join(os.tmpdir(), `vigil-ckpt-idx-${randomUUID()}`);
+    const idxEnv = { GIT_INDEX_FILE: tmpIdx };
+    const skippedOversizedUntracked: string[] = [];
+    const recordSkipped = (relPath: string): void => {
+      if (skippedOversizedUntracked.length < MAX_RECORDED_SKIPPED_UNTRACKED) {
+        skippedOversizedUntracked.push(relPath);
+      }
+    };
+
     try {
-      const addRes = await runGitText(repoRoot, ['add', '-A'], this.timeoutMs, {
-        GIT_INDEX_FILE: tmpIdx,
-      });
-      if (!addRes.ok) {
+      const headRes = await runGitText(
+        repoRoot,
+        ['rev-parse', '--verify', 'HEAD'],
+        this.timeoutMs,
+      );
+      if (headRes.ok) {
+        const readTreeRes = await runGitText(
+          repoRoot,
+          ['read-tree', 'HEAD'],
+          this.timeoutMs,
+          idxEnv,
+        );
+        if (!readTreeRes.ok) {
+          return null;
+        }
+        const addUpdateRes = await runGitText(
+          repoRoot,
+          ['add', '-u'],
+          this.timeoutMs,
+          idxEnv,
+        );
+        if (!addUpdateRes.ok) {
+          return null;
+        }
+      } else {
+        // 无 HEAD 的空/未提交仓库：若真实索引中已有暂存文件，先将其存在工作区的条目装入 tmpIdx
+        const stagedRes = await runGitText(repoRoot, ['ls-files', '-z'], this.timeoutMs);
+        if (stagedRes.ok && stagedRes.stdout.length > 0) {
+          const stagedPaths: string[] = [];
+          for (const rawPath of stagedRes.stdout.split('\0')) {
+            if (rawPath.length === 0 || rawPath.endsWith('/')) {
+              continue;
+            }
+            const st = await lstat(path.resolve(repoRoot, rawPath)).catch(() => null);
+            if (st !== null && !st.isDirectory()) {
+              stagedPaths.push(rawPath);
+            }
+          }
+          if (stagedPaths.length > 0) {
+            const seedRes = await runGitWithStdin(
+              repoRoot,
+              ['update-index', '--add', '-z', '--stdin'],
+              Buffer.from(`${stagedPaths.join('\0')}\0`, 'utf8'),
+              this.timeoutMs,
+              idxEnv,
+            );
+            if (!seedRes.ok) {
+              return null;
+            }
+          }
+        }
+      }
+
+      const othersRes = await runGitText(
+        repoRoot,
+        ['ls-files', '--others', '--exclude-standard', '-z'],
+        this.timeoutMs,
+        idxEnv,
+      );
+      if (!othersRes.ok) {
         return null;
       }
 
-      const treeRes = await runGitText(repoRoot, ['write-tree'], this.timeoutMs, {
-        GIT_INDEX_FILE: tmpIdx,
-      });
+      const allowedUntracked: string[] = [];
+      if (othersRes.stdout.length > 0) {
+        for (const rawPath of othersRes.stdout.split('\0')) {
+          if (rawPath.length === 0 || rawPath.endsWith('/')) {
+            continue;
+          }
+          if (isDefaultExcludedUntrackedPath(rawPath)) {
+            recordSkipped(rawPath);
+            continue;
+          }
+          const st = await lstat(path.resolve(repoRoot, rawPath)).catch(() => null);
+          if (st === null || st.isDirectory()) {
+            continue;
+          }
+          if (st.isFile() && st.size > this.maxUntrackedFileBytes) {
+            recordSkipped(rawPath);
+            continue;
+          }
+          allowedUntracked.push(rawPath);
+        }
+      }
+
+      if (allowedUntracked.length > 0) {
+        const addOthersRes = await runGitWithStdin(
+          repoRoot,
+          ['update-index', '--add', '-z', '--stdin'],
+          Buffer.from(`${allowedUntracked.join('\0')}\0`, 'utf8'),
+          this.timeoutMs,
+          idxEnv,
+        );
+        if (!addOthersRes.ok) {
+          return null;
+        }
+      }
+
+      const treeRes = await runGitText(repoRoot, ['write-tree'], this.timeoutMs, idxEnv);
       if (!treeRes.ok) {
         return null;
       }
@@ -1728,7 +1999,10 @@ export class GitWaveCheckpointAdapter implements WaveCheckpointPort {
       if (!/^[0-9a-f]{40,64}$/iu.test(treeSha)) {
         return null;
       }
-      return treeSha;
+      return {
+        treeSha,
+        skippedOversizedUntracked,
+      };
     } finally {
       await rm(tmpIdx, { force: true }).catch(() => undefined);
     }
@@ -1866,10 +2140,11 @@ export class GitWaveCheckpointAdapter implements WaveCheckpointPort {
     readonly refName: string;
     readonly capturedAt: number;
   } | null> {
-    const treeSha = await this.captureWorkingTreeSha(repoRoot);
-    if (treeSha === null) {
+    const capturedTree = await this.captureWorkingTreeSha(repoRoot);
+    if (capturedTree === null) {
       return null;
     }
+    const { treeSha } = capturedTree;
     const pinned = await this.pinTreeCommitAndRef(repoRoot, checkpointId, treeSha, isSafety);
     if (pinned === null) {
       return null;
@@ -1961,6 +2236,62 @@ export class GitWaveCheckpointAdapter implements WaveCheckpointPort {
     } catch {
       return relPaths;
     }
+  }
+
+  private async normalizeRollbackCandidatePaths(
+    repoRoot: string,
+    cwd: string,
+    rawPaths: readonly string[],
+    computedSet: ReadonlySet<string>,
+  ): Promise<string[]> {
+    const result: string[] = [];
+    const seen = new Set<string>();
+
+    for (const rawPath of rawPaths) {
+      if (typeof rawPath !== 'string') {
+        continue;
+      }
+      const trimmed = rawPath.trim();
+      if (trimmed.length === 0 || trimmed.includes('\0')) {
+        continue;
+      }
+
+      const slashPath = trimmed.replace(/\\/gu, '/');
+      const isAbsoluteInput =
+        slashPath.startsWith('/') || /^[A-Za-z]:\//u.test(slashPath);
+
+      let resolvedList: string[];
+      if (isAbsoluteInput) {
+        resolvedList = await this.normalizeAndValidateFilePaths(repoRoot, repoRoot, [trimmed]);
+      } else {
+        resolvedList = await this.normalizeAndValidateFilePaths(repoRoot, cwd, [trimmed]);
+        let stripped = slashPath;
+        while (stripped.startsWith('./')) {
+          stripped = stripped.slice(2);
+        }
+        const posixNorm = path.posix.normalize(stripped);
+        const cwdMapped = resolvedList[0];
+        if (
+          posixNorm.length > 0 &&
+          posixNorm !== '.' &&
+          !posixNorm.startsWith('..') &&
+          !posixNorm.startsWith('/') &&
+          computedSet.has(posixNorm) &&
+          (cwdMapped === undefined || !computedSet.has(cwdMapped))
+        ) {
+          resolvedList = await this.normalizeAndValidateFilePaths(repoRoot, repoRoot, [posixNorm]);
+        }
+      }
+
+      for (const normalized of resolvedList) {
+        if (!seen.has(normalized)) {
+          seen.add(normalized);
+          result.push(normalized);
+        }
+      }
+    }
+
+    return result;
   }
 
   private async normalizeAndValidateFilePaths(

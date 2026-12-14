@@ -15,6 +15,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
+import type { AdapterHealthStatus } from '../../ports/live.js';
+import {
+  classifySqliteReadError,
+  probeSqliteFileReadable,
+  reportAdapterHealthFailure,
+  reportAdapterHealthSuccess,
+} from '../shared/adapter-health.js';
+
 export interface AntigravityConversationMeta {
   readonly conversationId: string;
   readonly title: string;
@@ -34,6 +42,8 @@ export interface AntigravityDbReaderOptions {
   readonly antigravityRoot?: string;
   /** 最多返回多少条会话（默认 64），避免一次拉全量历史。 */
   readonly limit?: number;
+  /** 可选的健康探测状态回调。 */
+  readonly onHealth?: (status: AdapterHealthStatus) => void;
 }
 
 const RUNNING_STATUS = 'CASCADE_RUN_STATUS_RUNNING';
@@ -177,6 +187,20 @@ export function readAntigravityConversations(
       ? Math.floor(options.limit)
       : DEFAULT_LIMIT;
 
+  const probe = probeSqliteFileReadable(dbPath);
+  if (probe === 'missing') {
+    return EMPTY;
+  }
+  if (probe !== 'ok') {
+    const classified = classifySqliteReadError(probe.error, {
+      label: 'Antigravity',
+      detailHint: 'Antigravity 仍可通过 brain 目录扫描继续观测，仅状态增强退化',
+    });
+    const health = reportAdapterHealthFailure('antigravity', classified);
+    options?.onHealth?.(health);
+    return EMPTY;
+  }
+
   let db: DatabaseSync | undefined;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
@@ -197,9 +221,17 @@ export function readAntigravityConversations(
       const meta = toMeta(row);
       if (meta !== undefined) metas.push(meta);
     }
+    const health = reportAdapterHealthSuccess('antigravity');
+    options?.onHealth?.(health);
     return metas.length === 0 ? EMPTY : metas;
-  } catch {
-    // 只读观测绝不能把宿主（CLI / 测试）拖崩。
+  } catch (error) {
+    // 只读观测绝不能把宿主（CLI / 测试）拖崩，但必须上报结构漂移或权限异常。
+    const classified = classifySqliteReadError(error, {
+      label: 'Antigravity',
+      detailHint: 'Antigravity 仍可通过 brain 目录扫描继续观测，仅状态增强退化',
+    });
+    const health = reportAdapterHealthFailure('antigravity', classified);
+    options?.onHealth?.(health);
     return EMPTY;
   } finally {
     try {

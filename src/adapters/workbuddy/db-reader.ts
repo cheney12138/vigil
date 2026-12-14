@@ -5,10 +5,16 @@
 // 本模块仅以 readOnly 模式读取，缺失文件、缺表或锁表时优雅降级为空 Map。
 // ============================================================================
 
-import { statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+
+import {
+  classifySqliteReadError,
+  probeSqliteFileReadable,
+  reportAdapterHealthFailure,
+  reportAdapterHealthSuccess,
+} from '../shared/adapter-health.js';
 
 export interface WorkBuddyDbSessionMeta {
   readonly id: string;
@@ -41,6 +47,8 @@ function nonEmptyString(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+const WORKBUDDY_HEALTH_HINT = 'WorkBuddy 主链路 JSONL 仍可继续扫描，仅数据库元数据增强退化';
+
 /**
  * 读取 `<workBuddyRoot>/workbuddy.db` 中的 `sessions` 表（只读）。
  * 返回 `sessionId -> WorkBuddyDbSessionMeta` 映射；异常时静默返回空 Map。
@@ -55,10 +63,16 @@ export function readWorkBuddySessions(
   const workBuddyRoot = opts.workBuddyRoot ?? defaultWorkBuddyRoot();
   const dbPath = opts.dbPath ?? path.join(workBuddyRoot, 'workbuddy.db');
 
-  try {
-    const info = statSync(dbPath);
-    if (!info.isFile()) return new Map();
-  } catch {
+  const probe = probeSqliteFileReadable(dbPath);
+  if (probe === 'missing') {
+    return new Map();
+  }
+  if (probe !== 'ok') {
+    const classified = classifySqliteReadError(probe.error, {
+      label: 'WorkBuddy',
+      detailHint: WORKBUDDY_HEALTH_HINT,
+    });
+    reportAdapterHealthFailure('workbuddy', classified);
     return new Map();
   }
 
@@ -87,8 +101,14 @@ export function readWorkBuddySessions(
         ...(model !== undefined ? { model } : {}),
       });
     }
+    reportAdapterHealthSuccess('workbuddy');
     return sessions;
-  } catch {
+  } catch (error) {
+    const classified = classifySqliteReadError(error, {
+      label: 'WorkBuddy',
+      detailHint: WORKBUDDY_HEALTH_HINT,
+    });
+    reportAdapterHealthFailure('workbuddy', classified);
     return new Map();
   } finally {
     try {

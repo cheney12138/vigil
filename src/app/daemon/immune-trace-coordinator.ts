@@ -7,6 +7,8 @@ import {
 import {
   evaluateShadowCounterfactual,
   evaluateShadowUnverifiedStop,
+  recordShadowLoopOutcome,
+  type ShadowLoopLedgerState,
 } from '../../domain/immune-shadow-evaluator.js';
 import {
   buildDeterministicTraceId,
@@ -15,6 +17,7 @@ import {
 import { DEFAULT_SESSION_HYGIENE_THRESHOLDS } from '../../domain/session-hygiene.js';
 import { evaluateTopologyShadowTraces } from '../../domain/subagent-reconciler.js';
 import type {
+  ActionStartedFact,
   AgentTopologyNode,
   Episode,
   FactEvent,
@@ -32,8 +35,11 @@ import type { ImmuneTraceStorePort, LiveSessionSnapshot } from '../../ports/inde
 import { isFileMutationToolName } from '../policy-pretool-guard.js';
 
 const MAX_SEEN_CACHE_ENTRIES = 2000;
+const MAX_LOOP_SESSION_STATES = 256;
 const RECENT_UNVERIFIED_STOP_DEDUP_MS = 15_000;
+const SHADOW_LOOP_DEDUP_WINDOW_MS = 5 * 60_000;
 const INCONCLUSIVE_SETTLE_MIN_AGE_MS = 60_000;
+const DEFAULT_ORPHAN_COUNTERFACTUAL_MIN_AGE_MS = 10 * 60_000;
 const DAY_MS = 86_400_000;
 
 export interface ImmuneTraceCoordinatorOptions {
@@ -51,6 +57,7 @@ export interface EvaluateSettledWaveShadowStopInput {
   readonly projectKey?: string;
   readonly facts: readonly FactEvent[];
   readonly isUserAborted?: boolean;
+  readonly isSubagent?: boolean;
   readonly nowMs?: number;
 }
 
@@ -60,6 +67,28 @@ export interface SettlePendingCounterfactualsInput {
   readonly nextUserPromptText?: string;
   readonly waveSettled?: boolean;
   readonly nowMs?: number;
+}
+
+export interface SettleAgedPendingCounterfactualsInput {
+  readonly factsBySessionId?: ReadonlyMap<string, readonly FactEvent[]>;
+  readonly busySessionIds?: ReadonlySet<string>;
+  readonly nowMs?: number;
+  readonly limit?: number;
+  readonly orphanMinAgeMs?: number;
+}
+
+export interface EvaluateStreamShadowLoopInput {
+  readonly sessionId: string;
+  readonly waveId?: string;
+  readonly agent: string;
+  readonly projectKey?: string;
+  readonly facts: readonly FactEvent[];
+  readonly nowMs?: number;
+}
+
+interface SessionStreamLoopState {
+  lastProcessedFactId?: string;
+  loopState?: ShadowLoopLedgerState;
 }
 
 function sliceLatestTurnFacts(facts: readonly FactEvent[]): readonly FactEvent[] {
@@ -170,6 +199,7 @@ export class ImmuneTraceCoordinator {
   private readonly recordedTraceIds = new Set<string>();
   private readonly evaluatedWaveIds = new Set<string>();
   private readonly recentUnverifiedStopBySession = new Map<string, number>();
+  private readonly streamLoopStateBySession = new Map<string, SessionStreamLoopState>();
 
   constructor(options: ImmuneTraceCoordinatorOptions = {}) {
     this.store = options.store ?? createImmuneTraceStore();
@@ -508,6 +538,9 @@ export class ImmuneTraceCoordinator {
     input: EvaluateSettledWaveShadowStopInput,
   ): ImmuneTraceRecord | null {
     try {
+      if (input.isSubagent === true) {
+        return null;
+      }
       if (this.evaluatedWaveIds.has(input.waveId)) {
         return null;
       }
@@ -665,6 +698,203 @@ export class ImmuneTraceCoordinator {
     } catch (error) {
       this.logError('settlePendingCounterfactuals', error);
       return 0;
+    }
+  }
+
+  /**
+   * Periodically sweeps aged `pending` counterfactual traces across sessions,
+   * skipping actively busy sessions and settling orphan/idle traces so they
+   * do not linger indefinitely as `pending`.
+   */
+  settleAgedPendingCounterfactuals(
+    input?: SettleAgedPendingCounterfactualsInput,
+  ): number {
+    try {
+      const nowMs = input?.nowMs ?? this.now();
+      const orphanMinAgeMs =
+        input?.orphanMinAgeMs ?? DEFAULT_ORPHAN_COUNTERFACTUAL_MIN_AGE_MS;
+      const limit = input?.limit ?? 50;
+      const pending = this.store.listPendingCounterfactuals({
+        olderThanMs: nowMs - INCONCLUSIVE_SETTLE_MIN_AGE_MS,
+        limit,
+      });
+      if (pending.length === 0) {
+        return 0;
+      }
+
+      let settledCount = 0;
+
+      for (const trace of pending) {
+        if (input?.busySessionIds?.has(trace.sessionId)) {
+          continue;
+        }
+
+        const sessionFacts = input?.factsBySessionId?.get(trace.sessionId);
+        if (sessionFacts !== undefined) {
+          if (trace.category === 'hygiene') {
+            const result = evaluateHygieneCounterfactual(trace, sessionFacts, nowMs);
+            if (result.status === 'confirmed_waste' || result.status === 'self_recovered') {
+              if (this.store.updateCounterfactual(trace.traceId, result)) {
+                settledCount += 1;
+              }
+            } else if (nowMs - trace.timestamp >= orphanMinAgeMs) {
+              if (
+                this.store.updateCounterfactual(trace.traceId, {
+                  status: 'inconclusive',
+                  evaluatedAt: nowMs,
+                  note: '会话已结束或离线，无后续验证事实，自动归档为无法判定',
+                })
+              ) {
+                settledCount += 1;
+              }
+            }
+            continue;
+          }
+
+          let latestFollowUpPrompt: string | undefined;
+          for (let index = sessionFacts.length - 1; index >= 0; index -= 1) {
+            const fact = sessionFacts[index];
+            if (
+              fact !== undefined &&
+              fact.kind === 'user_prompt' &&
+              fact.ts > trace.timestamp &&
+              fact.text.trim().length > 0
+            ) {
+              latestFollowUpPrompt = fact.text.trim();
+              break;
+            }
+          }
+
+          const result = evaluateShadowCounterfactual({
+            trace,
+            subsequentFacts: sessionFacts,
+            ...(latestFollowUpPrompt !== undefined
+              ? { nextUserPromptText: latestFollowUpPrompt }
+              : {}),
+            evaluatedAt: nowMs,
+          });
+          if (
+            result.status === 'confirmed_waste' ||
+            result.status === 'self_recovered' ||
+            result.status === 'inconclusive'
+          ) {
+            if (this.store.updateCounterfactual(trace.traceId, result)) {
+              settledCount += 1;
+            }
+          }
+          continue;
+        }
+
+        if (nowMs - trace.timestamp >= orphanMinAgeMs) {
+          if (
+            this.store.updateCounterfactual(trace.traceId, {
+              status: 'inconclusive',
+              evaluatedAt: nowMs,
+              note: '会话已结束或离线，无后续验证事实，自动归档为无法判定',
+            })
+          ) {
+            settledCount += 1;
+          }
+        }
+      }
+
+      return settledCount;
+    } catch (error) {
+      this.logError('settleAgedPendingCounterfactuals', error);
+      return 0;
+    }
+  }
+
+  /**
+   * Stream-based fallback for `shadow_loop_breaker` on non-hook hosts (Pi / WorkBuddy / DSH)
+   * and as a transcript safety net for Antigravity, deduplicated against hook-recorded traces.
+   */
+  evaluateStreamShadowLoop(
+    input: EvaluateStreamShadowLoopInput,
+  ): readonly ImmuneTraceRecord[] {
+    try {
+      if (input.facts.length === 0) {
+        return [];
+      }
+
+      const nowMs = input.nowMs ?? this.now();
+      const startedByCallId = new Map<string, ActionStartedFact>();
+      for (const fact of input.facts) {
+        if (fact.kind === 'action_started') {
+          startedByCallId.set(fact.callId, fact);
+        }
+      }
+
+      const prevState = this.streamLoopStateBySession.get(input.sessionId);
+      let factsToProcess: readonly FactEvent[];
+      if (prevState?.lastProcessedFactId !== undefined) {
+        const lastIndex = input.facts.findIndex(
+          (fact) => fact.id === prevState.lastProcessedFactId,
+        );
+        factsToProcess =
+          lastIndex >= 0
+            ? input.facts.slice(lastIndex + 1)
+            : sliceLatestTurnFacts(input.facts);
+      } else {
+        factsToProcess = sliceLatestTurnFacts(input.facts);
+      }
+
+      let loopState = prevState?.loopState;
+      const emitted: ImmuneTraceRecord[] = [];
+
+      for (const fact of factsToProcess) {
+        if (fact.kind !== 'action_finished') {
+          continue;
+        }
+        const started = startedByCallId.get(fact.callId);
+        const command = nonEmpty(started?.command);
+        if (command === undefined) {
+          continue;
+        }
+
+        const errorText = nonEmpty(fact.errorSummary) ?? nonEmpty(fact.outputSummary);
+        const outcome = recordShadowLoopOutcome({
+          ...(loopState === undefined ? {} : { state: loopState }),
+          kind: fact.isError ? 'shell_error' : 'shell_success',
+          command,
+          ...(errorText !== undefined ? { errorText } : {}),
+          factId: fact.id,
+          nowMs: fact.ts || nowMs,
+          sessionId: input.sessionId,
+          ...(input.waveId !== undefined ? { waveId: input.waveId } : {}),
+          agent: input.agent,
+          ...(input.projectKey !== undefined ? { projectKey: input.projectKey } : {}),
+        });
+        loopState = outcome.nextState;
+
+        if (outcome.shadowTrace !== undefined) {
+          const trace = outcome.shadowTrace;
+          if (
+            !this.recordedTraceIds.has(trace.traceId) &&
+            !this.hasRecentShadowLoop(
+              input.sessionId,
+              trace.evidence.commandNormalized,
+              trace.evidence.errorFingerprint,
+              trace.timestamp,
+            )
+          ) {
+            this.markSeen(this.recordedTraceIds, trace.traceId);
+            this.safeRecord(trace);
+            emitted.push(trace);
+          }
+        }
+      }
+
+      const latestFactId = input.facts[input.facts.length - 1]?.id;
+      this.setStreamLoopSessionState(input.sessionId, {
+        ...(latestFactId !== undefined ? { lastProcessedFactId: latestFactId } : {}),
+        ...(loopState !== undefined ? { loopState } : {}),
+      });
+
+      return emitted;
+    } catch (error) {
+      this.logError('evaluateStreamShadowLoop', error);
+      return [];
     }
   }
 
@@ -878,6 +1108,40 @@ export class ImmuneTraceCoordinator {
       return true;
     }
     return false;
+  }
+
+  private hasRecentShadowLoop(
+    sessionId: string,
+    commandNormalized: string | undefined,
+    errorFingerprint: string | undefined,
+    ts: number,
+  ): boolean {
+    if (commandNormalized === undefined || errorFingerprint === undefined) {
+      return false;
+    }
+    const recent = this.store.listRecent({
+      sessionId,
+      ruleId: 'shadow_loop_breaker',
+      sinceMs: Math.max(0, ts - SHADOW_LOOP_DEDUP_WINDOW_MS),
+      limit: 10,
+    });
+    return recent.some(
+      (entry) =>
+        entry.evidence.commandNormalized === commandNormalized &&
+        entry.evidence.errorFingerprint === errorFingerprint,
+    );
+  }
+
+  private setStreamLoopSessionState(sessionId: string, state: SessionStreamLoopState): void {
+    if (this.streamLoopStateBySession.has(sessionId)) {
+      this.streamLoopStateBySession.delete(sessionId);
+    } else if (this.streamLoopStateBySession.size >= MAX_LOOP_SESSION_STATES) {
+      const oldestKey = this.streamLoopStateBySession.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.streamLoopStateBySession.delete(oldestKey);
+      }
+    }
+    this.streamLoopStateBySession.set(sessionId, state);
   }
 
   private safeRecord(entry: ImmuneTraceRecord): void {

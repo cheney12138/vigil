@@ -38,6 +38,51 @@ public struct HarnessPlaybookBatchTarget: Sendable, Equatable {
     }
 }
 
+public struct PendingFlightPeerConflict: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let repoRoot: String
+    public let anchorId: String
+    public let waveId: String?
+    public let sessionId: String?
+    public let peerConflictPaths: [String]
+    public let safeRollbackPaths: [String]
+    public let bashUntrackedPaths: [String]
+    public let message: String
+
+    public init(
+        id: String = UUID().uuidString,
+        repoRoot: String,
+        anchorId: String,
+        waveId: String? = nil,
+        sessionId: String? = nil,
+        peerConflictPaths: [String],
+        safeRollbackPaths: [String],
+        bashUntrackedPaths: [String] = [],
+        message: String
+    ) {
+        self.id = id
+        self.repoRoot = repoRoot
+        self.anchorId = anchorId
+        self.waveId = waveId
+        self.sessionId = sessionId
+        self.peerConflictPaths = peerConflictPaths
+        self.safeRollbackPaths = safeRollbackPaths
+        self.bashUntrackedPaths = bashUntrackedPaths
+        self.message = message
+    }
+}
+
+struct PendingSettingsOpenRequest: Equatable, Sendable {
+    let tab: SettingsTab
+    let dataSourcesSubtab: DataSourcesSubtab?
+    let workshopSubtab: HarnessWorkshopSubtab?
+    let rulesSubtab: ApprovalRulesSubtab?
+    let rulesCleanupFilter: RulesCleanupTopFilter?
+    let scrollTargetId: String?
+    let focusPlaybookId: String?
+    let nonce: Int
+}
+
 public struct DistillObservabilityNotice: Equatable, Sendable {
     public let id: UUID
     public let ok: Bool
@@ -407,6 +452,7 @@ public final class PulseStore {
         ),
     ]
     public private(set) var agentSources: [AgentSourceStatus] = PulseStore.defaultAgentSources
+    public private(set) var antigravityAXHealth: AdapterHealthStatus? = nil
     public private(set) var lastSourceControlResult: SourceControlResult?
     public private(set) var inFlightSourceIds: Set<String> = []
     public private(set) var inFlightHarnessPackIds: Set<String> = []
@@ -505,8 +551,37 @@ public final class PulseStore {
     public var flightAnchorDiffsById: [String: FlightAnchorDiffResult] = [:]
     public var flightBusyAnchorIds: Set<String> = []
     public var flightLastFeedbackMessage: String?
+    public var pendingFlightPeerConflict: PendingFlightPeerConflict? = nil
     public var immuneAuditSummary: ImmuneAuditSummarySnapshotDTO?
     public var immuneRuleModes: ImmuneRuleModeMapDTO = .allShadow
+
+    /// Phase 1.4: 情境轻提示 7 天静默状态与后台节流预水合时间戳。
+    public private(set) var jitSnoozeUntilByKind: [JitTriggerKind: TimeInterval] = [:]
+    public internal(set) var lastContextAblationPrehydrateAt: Date? = nil
+    public internal(set) var lastImmuneAuditPrehydrateAt: Date? = nil
+    internal var pendingSettingsOpenRequest: PendingSettingsOpenRequest? = nil
+
+    internal static let contextAblationPrehydrateIntervalSeconds: TimeInterval = 6 * 3600
+    internal static let immuneAuditPrehydrateIntervalSeconds: TimeInterval = 30 * 60
+
+    public var pendingWorkflowRecommendations: [HarnessPlaybookItem] {
+        let targets = HarnessWorkshopRecommendationHelper.pendingRecommendations(from: harnessWorkshop)
+        let recommendedIds = Set(targets.map(\.playbookId))
+        guard !recommendedIds.isEmpty, let playbooks = harnessWorkshop?.playbooks else {
+            return []
+        }
+        return playbooks.filter { item in
+            recommendedIds.contains(item.id) && !(item.cases ?? []).isEmpty
+        }
+    }
+
+    public var immuneReadyCount: Int {
+        guard let summary = immuneAuditSummary else { return 0 }
+        return ImmuneGraduationPresentation.ruleMetas.filter { meta in
+            immuneRuleModes[meta.ruleId] == .shadow
+                && (ImmuneGraduationPresentation.stats(for: meta.ruleId, in: summary)?.readyForGraduation == true)
+        }.count
+    }
 
     private static let maxCachedFlightTimelines = 20
     private static let maxCachedFlightDiffs = 16
@@ -520,6 +595,9 @@ public final class PulseStore {
     @ObservationIgnored private let localNotificationManager: LocalNotificationManager
     @ObservationIgnored public var idleSecondsProvider: () -> Double
     @ObservationIgnored public var onNotificationActivated: (() -> Void)?
+    @ObservationIgnored internal var onOpenSettingsRequested: ((PendingSettingsOpenRequest) -> Void)?
+    @ObservationIgnored private var settingsOpenRequestNonce: Int = 0
+    @ObservationIgnored nonisolated(unsafe) private var backgroundPrehydrationTask: Task<Void, Never>?
     @ObservationIgnored private let guardConfigURL: URL?
     @ObservationIgnored private(set) var isRunning = false
     @ObservationIgnored private var presenceTimerTask: Task<Void, Never>?
@@ -568,6 +646,7 @@ public final class PulseStore {
     @ObservationIgnored private var flightDiffCacheOrder: [String] = []
     @ObservationIgnored private var flightRollbackCallbacksByRequestId: [String: (WaveCheckpointRollbackResultDTO) -> Void] = [:]
     @ObservationIgnored private var flightRollbackAnchorIdByRequestId: [String: String] = [:]
+    @ObservationIgnored private var flightRollbackRequestMetaById: [String: (cwd: String, waveId: String?, checkpointId: String)] = [:]
     @ObservationIgnored private var flightRollbackTimeoutTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var pendingPlaybookBatchQueue: [HarnessPlaybookBatchTarget] = []
     @ObservationIgnored private var activeBatchPlaybookKey: String?
@@ -814,6 +893,14 @@ public final class PulseStore {
             : FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent(".agentpulse/guard-config.json", isDirectory: false))
         self.immuneRuleModes = Self.readImmuneRuleModes(from: initialGuardConfigURL)
+        var initialJitSnooze: [JitTriggerKind: TimeInterval] = [:]
+        for kind in JitTriggerKind.allCases {
+            let until = userDefaults.double(forKey: kind.userDefaultsKey)
+            if until > 0 {
+                initialJitSnooze[kind] = until
+            }
+        }
+        self.jitSnoozeUntilByKind = initialJitSnooze
         self.axApprovalBridge = AntigravityAXApprovalBridge(store: self)
         if localNotificationManager != nil {
             self.localNotificationManager.onNotificationActivated = { [weak self] workspaceId, cwd, sessionId, requestId in
@@ -828,6 +915,7 @@ public final class PulseStore {
     }
 
     deinit {
+        backgroundPrehydrationTask?.cancel()
         if let frontmostAppObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(frontmostAppObserver)
         }
@@ -918,8 +1006,12 @@ public final class PulseStore {
             refreshLlmConfig()
             refreshLlmUsageAudit()
             refreshRemoteNotifyConfig()
+            scheduleBackgroundPrehydrationIfNeeded()
         } else {
+            backgroundPrehydrationTask?.cancel()
+            backgroundPrehydrationTask = nil
             notchState = nil
+            pendingFlightPeerConflict = nil
             inFlightAssetIds.removeAll()
             inFlightAssetActions.removeAll()
             optimisticRemovedAssets.removeAll()
@@ -987,6 +1079,9 @@ public final class PulseStore {
         clearInFlightNotifyRequests()
         clearInFlightWorktreeRequests()
         clearInFlightFlightRollbackRequests()
+        backgroundPrehydrationTask?.cancel()
+        backgroundPrehydrationTask = nil
+        pendingFlightPeerConflict = nil
         resetCompletionPeekTracking()
         resetRedAlertSoundTracking()
         resetPendingSteeringTracking()
@@ -1713,12 +1808,15 @@ public final class PulseStore {
         userDefaults.set(true, forKey: VigilPreferenceKeys.preventRunawayCommandEnabled)
         userDefaults.set(true, forKey: VigilPreferenceKeys.coldCacheAlertEnabled)
         userDefaults.set(false, forKey: VigilPreferenceKeys.showSessionTokenUsage)
+        userDefaults.set(true, forKey: VigilWindowPreferenceKeys.hideInFullscreen)
+        userDefaults.set(true, forKey: VigilWindowPreferenceKeys.menuBarIconAvoidance)
         writeGuardConfigFile()
 
         pushClientFocusState()
         pushWorkspaceDisplayConfig(force: true)
         pushRuntimeGuardrailConfig(force: true)
         onScreenPlacementChanged?()
+        notifyWindowPreferencesChanged()
         syncAxApprovalBridgePolling()
     }
 
@@ -2918,19 +3016,64 @@ public final class PulseStore {
         }
     }
 
-    func requestOpenSettings(tab: SettingsTab, dataSourcesSubtab: DataSourcesSubtab? = nil) {
+    func requestOpenSettings(
+        tab: SettingsTab,
+        dataSourcesSubtab: DataSourcesSubtab? = nil,
+        workshopSubtab: HarnessWorkshopSubtab? = nil,
+        rulesSubtab: ApprovalRulesSubtab? = nil,
+        rulesCleanupFilter: RulesCleanupTopFilter? = nil,
+        scrollTargetId: String? = nil,
+        focusPlaybookId: String? = nil
+    ) {
         AppTraceRecorder.shared.record(
             "user_action",
             data: [
                 "action": "request_open_settings",
                 "tab": tab.rawValue,
-                "subtab": dataSourcesSubtab?.rawValue ?? "",
+                "subtab": dataSourcesSubtab?.rawValue
+                    ?? workshopSubtab?.rawValue
+                    ?? rulesSubtab?.rawValue
+                    ?? "",
             ]
         )
         if let dataSourcesSubtab {
             SettingsNavigationModel.requestPendingDataSourcesSubtab(dataSourcesSubtab)
         }
-        SettingsWindowController.open(tab: tab, store: self)
+        if let workshopSubtab {
+            SettingsNavigationModel.requestPendingWorkshopSubtab(workshopSubtab)
+        }
+        if let rulesSubtab {
+            SettingsNavigationModel.requestPendingRulesSubtab(rulesSubtab)
+        }
+        if let rulesCleanupFilter {
+            SettingsNavigationModel.requestPendingRulesCleanupFilter(rulesCleanupFilter)
+        }
+        if let scrollTargetId, !scrollTargetId.isEmpty {
+            SettingsNavigationModel.requestPendingScrollTarget(scrollTargetId)
+        }
+        settingsOpenRequestNonce &+= 1
+        let request = PendingSettingsOpenRequest(
+            tab: tab,
+            dataSourcesSubtab: dataSourcesSubtab,
+            workshopSubtab: workshopSubtab,
+            rulesSubtab: rulesSubtab,
+            rulesCleanupFilter: rulesCleanupFilter,
+            scrollTargetId: scrollTargetId,
+            focusPlaybookId: focusPlaybookId,
+            nonce: settingsOpenRequestNonce
+        )
+        pendingSettingsOpenRequest = request
+        if let onOpenSettingsRequested {
+            onOpenSettingsRequested(request)
+        } else {
+            SettingsWindowController.open(tab: tab, store: self)
+        }
+    }
+
+    func consumePendingSettingsOpenRequest(nonce: Int) {
+        if pendingSettingsOpenRequest?.nonce == nonce {
+            pendingSettingsOpenRequest = nil
+        }
     }
 
     func requestOpenPolicyRuleDraft(_ draft: PolicyRulePrefillDraft) {
@@ -4446,7 +4589,7 @@ public final class PulseStore {
 
     // MARK: - Phase 3 (P5): Wave Checkpoint Rollback & Undo
 
-    private static func normalizedCheckpointCwd(_ raw: String?) -> String {
+    internal static func normalizedCheckpointCwd(_ raw: String?) -> String {
         guard let raw else { return "" }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
@@ -5046,6 +5189,23 @@ public final class PulseStore {
             }
         }
         userRespondedInteractionIds.insert(requestId)
+    }
+
+    public func updateAntigravityAXHealth(_ status: AdapterHealthStatus?) {
+        guard antigravityAXHealth != status else { return }
+        antigravityAXHealth = status
+    }
+
+    public func effectiveAdapterHealth(for source: AgentSourceStatus) -> AdapterHealthStatus? {
+        guard source.id == ManagedAgentSourceId.antigravity.rawValue else {
+            return source.adapterHealth
+        }
+        if let axHealth = antigravityAXHealth, axHealth.isDegraded {
+            if axHealth.state == .permissionDenied || source.adapterHealth?.isDegraded != true {
+                return axHealth
+            }
+        }
+        return source.adapterHealth ?? antigravityAXHealth
     }
 
     func updateAntigravityMountObservation(
@@ -6196,6 +6356,9 @@ public final class PulseStore {
             isContextAblationLoading = false
             if ok, let snapshot {
                 contextAblationSnapshot = snapshot
+                if lastContextAblationPrehydrateAt == nil {
+                    lastContextAblationPrehydrateAt = Date()
+                }
             } else {
                 let msg = (error ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 contextAblationBannerMessage = msg.isEmpty ? "冗余清理扫描失败，请稍后重试" : msg
@@ -6239,6 +6402,7 @@ public final class PulseStore {
         case let .flightRollbackResult(requestId, result, timeline, _):
             flightRollbackTimeoutTasks.removeValue(forKey: requestId)?.cancel()
             let trackedAnchorId = flightRollbackAnchorIdByRequestId.removeValue(forKey: requestId)
+            let trackedMeta = flightRollbackRequestMetaById.removeValue(forKey: requestId)
             let trimmedCheckpointId = result.checkpointId.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmedCheckpointId.isEmpty {
                 flightBusyAnchorIds.remove(trimmedCheckpointId)
@@ -6249,9 +6413,43 @@ public final class PulseStore {
             if let timeline {
                 cacheFlightTimeline(timeline)
             }
-            if result.ok {
+            let isPeerConflictBlocked = result.status == "blocked_by_peer_conflict"
+                || result.code == "PEER_CONFLICT_BLOCKED"
+                || result.error == "PEER_CONFLICT_BLOCKED"
+            if isPeerConflictBlocked {
+                let conflictPaths = result.peerConflictPaths ?? []
+                let safePaths = result.safeRollbackPaths ?? []
+                let bashUntrackedPaths = result.bashUntrackedPaths ?? []
+                let resolvedRepoRoot = (trackedMeta?.cwd.isEmpty == false ? trackedMeta?.cwd : nil)
+                    ?? timeline?.repoRoot
+                    ?? timeline?.cwd
+                    ?? selectedWorkspace?.cwd
+                    ?? ""
+                let resolvedAnchorId = !trimmedCheckpointId.isEmpty
+                    ? trimmedCheckpointId
+                    : (trackedAnchorId ?? trackedMeta?.checkpointId ?? "")
+                let trimmedSummary = result.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+                let conflictMessage = trimmedSummary.isEmpty
+                    ? "检测到另一个活跃任务正在修改 \(conflictPaths.count) 个重叠文件"
+                    : trimmedSummary
+                pendingFlightPeerConflict = PendingFlightPeerConflict(
+                    repoRoot: resolvedRepoRoot,
+                    anchorId: resolvedAnchorId,
+                    waveId: trackedMeta?.waveId ?? timeline?.waveId,
+                    sessionId: timeline?.sessionId,
+                    peerConflictPaths: conflictPaths,
+                    safeRollbackPaths: safePaths,
+                    bashUntrackedPaths: bashUntrackedPaths,
+                    message: conflictMessage
+                )
+            } else if result.ok {
+                pendingFlightPeerConflict = nil
                 let summary = result.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-                let message = summary.isEmpty ? "已回退到该检查点" : summary
+                var message = summary.isEmpty ? "已回退到该检查点" : summary
+                let bashUntrackedCount = result.bashUntrackedPaths?.count ?? 0
+                if bashUntrackedCount > 0 && !message.contains("终端脚本改动文件") {
+                    message += "（含 \(bashUntrackedCount) 个终端脚本改动文件）"
+                }
                 flightLastFeedbackMessage = message
                 showToast(message)
                 refreshSnapshot()
@@ -6268,6 +6466,9 @@ public final class PulseStore {
         case let .immuneAuditSummaryResult(_, ok, summary, _):
             if ok {
                 immuneAuditSummary = summary
+                if lastImmuneAuditPrehydrateAt == nil {
+                    lastImmuneAuditPrehydrateAt = Date()
+                }
                 if let activeModes = summary.activeModes {
                     immuneRuleModes = activeModes
                 }
@@ -8463,6 +8664,7 @@ public final class PulseStore {
         waveId: String? = nil,
         filePaths: [String]? = nil,
         reason: String? = nil,
+        allowPeerOverlap: Bool? = nil,
         onCompleted: ((WaveCheckpointRollbackResultDTO) -> Void)? = nil
     ) {
         let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -8490,6 +8692,11 @@ public final class PulseStore {
         flightLastFeedbackMessage = nil
         flightBusyAnchorIds.insert(trimmedCheckpointId)
         flightRollbackAnchorIdByRequestId[requestId] = trimmedCheckpointId
+        flightRollbackRequestMetaById[requestId] = (
+            cwd: trimmedCwd,
+            waveId: resolvedWaveId,
+            checkpointId: trimmedCheckpointId
+        )
         if let onCompleted {
             flightRollbackCallbacksByRequestId[requestId] = onCompleted
         }
@@ -8498,6 +8705,7 @@ public final class PulseStore {
             try? await Task.sleep(nanoseconds: 30_000_000_000)
             guard !Task.isCancelled, let self else { return }
             self.flightRollbackTimeoutTasks.removeValue(forKey: requestId)
+            self.flightRollbackRequestMetaById.removeValue(forKey: requestId)
             let anchorId = self.flightRollbackAnchorIdByRequestId.removeValue(forKey: requestId) ?? trimmedCheckpointId
             self.flightBusyAnchorIds.remove(anchorId)
             let timeoutMessage = "回退检查点超时，请稍后重试"
@@ -8522,9 +8730,93 @@ public final class PulseStore {
                 checkpointId: trimmedCheckpointId,
                 waveId: resolvedWaveId,
                 filePaths: filePaths,
-                reason: resolvedReason
+                reason: resolvedReason,
+                allowPeerOverlap: allowPeerOverlap
             )
         )
+    }
+
+    public func confirmSafeExclusiveRollback() {
+        guard let conflict = pendingFlightPeerConflict else { return }
+        let safePaths = conflict.safeRollbackPaths
+        guard !safePaths.isEmpty else {
+            pendingFlightPeerConflict = nil
+            return
+        }
+        let resolvedCwd = conflict.repoRoot.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cwd = resolvedCwd.isEmpty
+            ? (selectedWorkspace?.cwd.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+            : resolvedCwd
+        guard !cwd.isEmpty else { return }
+        let anchorId = conflict.anchorId
+        let waveId = conflict.waveId
+        pendingFlightPeerConflict = nil
+        rollbackToFlightAnchor(
+            cwd: cwd,
+            checkpointId: anchorId,
+            waveId: waveId,
+            filePaths: safePaths,
+            reason: "仅回滚本任务独占文件"
+        )
+    }
+
+    public func dismissPendingFlightPeerConflict() {
+        pendingFlightPeerConflict = nil
+    }
+
+    // MARK: - Phase 1.4 情境轻提示静默与后台节流预水合
+
+    public func dismissJitTrigger(_ kind: JitTriggerKind, snoozeDays: Int = 7, now: Date = Date()) {
+        let days = max(1, snoozeDays)
+        let until = now.addingTimeInterval(TimeInterval(days) * 86_400).timeIntervalSince1970
+        userDefaults.set(until, forKey: kind.userDefaultsKey)
+        jitSnoozeUntilByKind[kind] = until
+    }
+
+    public func isJitTriggerSnoozed(_ kind: JitTriggerKind, now: Date = Date()) -> Bool {
+        let memUntil = jitSnoozeUntilByKind[kind] ?? 0
+        let diskUntil = userDefaults.double(forKey: kind.userDefaultsKey)
+        let until = max(memUntil, diskUntil)
+        return until > now.timeIntervalSince1970
+    }
+
+    private func scheduleBackgroundPrehydrationIfNeeded() {
+        guard !Self.isRunningUnderXCTest, isConnected else { return }
+        backgroundPrehydrationTask?.cancel()
+        backgroundPrehydrationTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard !Task.isCancelled, let self, self.isConnected else { return }
+            self.performBackgroundPrehydrationIfNeeded(now: Date())
+        }
+    }
+
+    @discardableResult
+    internal func performBackgroundPrehydrationIfNeeded(now: Date = Date()) -> (refreshedContextAblation: Bool, refreshedImmuneAudit: Bool) {
+        guard isConnected else { return (false, false) }
+        var refreshedContext = false
+        var refreshedImmune = false
+
+        let shouldRefreshContext: Bool = {
+            guard let last = lastContextAblationPrehydrateAt else { return true }
+            return now.timeIntervalSince(last) > Self.contextAblationPrehydrateIntervalSeconds
+        }()
+        if shouldRefreshContext {
+            lastContextAblationPrehydrateAt = now
+            refreshContextAblation(windowDays: 30)
+            refreshedContext = true
+        }
+
+        let shouldRefreshImmune: Bool = {
+            guard let last = lastImmuneAuditPrehydrateAt else { return true }
+            return now.timeIntervalSince(last) > Self.immuneAuditPrehydrateIntervalSeconds
+        }()
+        if shouldRefreshImmune {
+            lastImmuneAuditPrehydrateAt = now
+            fetchImmuneAuditSummary(sinceDays: 30)
+            refreshedImmune = true
+        }
+
+        return (refreshedContext, refreshedImmune)
     }
 
     public func fetchImmuneAuditSummary(sinceDays: Int = 30) {
@@ -8588,6 +8880,7 @@ public final class PulseStore {
         flightRollbackTimeoutTasks.removeAll()
         flightRollbackCallbacksByRequestId.removeAll()
         flightRollbackAnchorIdByRequestId.removeAll()
+        flightRollbackRequestMetaById.removeAll()
         flightBusyAnchorIds.removeAll()
     }
 

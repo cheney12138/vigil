@@ -530,4 +530,186 @@ final class StatusBarPopoverTests: XCTestCase {
         )
         XCTAssertEqual(StatusBarPopoverView.resolveExperienceBadge(for: store).text, "1 待审")
     }
+
+    // MARK: - Phase 1.4 JIT Contextual Trigger & 7-Day Snooze Tests
+
+    func testResolveLiveBannerJitTriggersRespectPriorityOrderAndThresholds() throws {
+        let store = makeIsolatedStore(connected: true)
+        store.handle(.agentSourcesUpdate(
+            agentSources: [
+                AgentSourceStatus(id: "claude-code", monitoringEnabled: true, detectedOnDisk: true, activeSessionCount: 0, hookSupported: true, hookInstalled: false),
+            ],
+            lastResult: nil,
+            ts: 1_759_260_000_000
+        ))
+
+        // Below threshold context ablation -> falls through to readySources > 0
+        store.handle(.contextAblationSnapshot(
+            requestId: "r-low",
+            ok: true,
+            snapshot: ContextAblationSnapshot(
+                zombieCount: 2,
+                zombieEstimatedTokens: 6_000,
+                mechanicalCandidateCount: 1
+            ),
+            error: nil,
+            ts: 100
+        ))
+        XCTAssertEqual(StatusBarPopoverView.resolveLiveBanner(for: store).title, "运行中 · 监听 1 个工具")
+
+        // Zombie count >= 3 but tokens < 5000 -> still below threshold
+        store.handle(.contextAblationSnapshot(
+            requestId: "r-low-tok",
+            ok: true,
+            snapshot: ContextAblationSnapshot(
+                zombieCount: 3,
+                zombieEstimatedTokens: 4_999,
+                mechanicalCandidateCount: 1
+            ),
+            error: nil,
+            ts: 101
+        ))
+        XCTAssertEqual(StatusBarPopoverView.resolveLiveBanner(for: store).title, "运行中 · 监听 1 个工具")
+
+        // Meet zombie threshold (3 files, 5000 tokens) in idle state -> shows unusedRules JIT banner
+        store.handle(.contextAblationSnapshot(
+            requestId: "r-zombie",
+            ok: true,
+            snapshot: ContextAblationSnapshot(
+                zombieCount: 3,
+                zombieEstimatedTokens: 5_000,
+                mechanicalCandidateCount: 0
+            ),
+            error: nil,
+            ts: 102
+        ))
+        let zombieBanner = StatusBarPopoverView.resolveLiveBanner(for: store)
+        XCTAssertEqual(zombieBanner.title, "发现 3 个长期未用指令文件，可省约 5k Token")
+        XCTAssertEqual(zombieBanner.actionLabel, "查看")
+        XCTAssertEqual(zombieBanner.action, .openUnusedRulesCleanup(.unused))
+        XCTAssertEqual(zombieBanner.snoozeKind, .unusedRules)
+
+        // Busy workspace (tier 7) MUST override JIT banner
+        let busyWorkspace = try makeWorkspace(id: "ws-busy", isBusy: true, hasRedAlert: false)
+        store.workspaces = [busyWorkspace]
+        let busyBanner = StatusBarPopoverView.resolveLiveBanner(for: store)
+        XCTAssertEqual(busyBanner.title, "运行中 · 1 个项目")
+        XCTAssertEqual(busyBanner.action, .expandNotch)
+
+        // Back to idle + add immuneReady -> immuneReady takes priority over unusedRules
+        store.workspaces = []
+        store.handle(.immuneAuditSummaryResult(
+            requestId: "r-immune",
+            ok: true,
+            summary: ImmuneAuditSummarySnapshotDTO(
+                generatedAt: 1000,
+                sinceMs: 0,
+                totalTraces: 12,
+                rules: [
+                    ImmuneRuleAuditStatsDTO(
+                        ruleId: "shadow_loop_breaker",
+                        category: "loop_breaker",
+                        totalHits: 12,
+                        confirmedWaste: 11,
+                        readyForGraduation: true,
+                        executionMode: .shadow
+                    ),
+                ],
+                activeModes: .allShadow
+            ),
+            ts: 103
+        ))
+        let immuneBanner = StatusBarPopoverView.resolveLiveBanner(for: store)
+        XCTAssertEqual(immuneBanner.title, "有 1 条保护规则已观察达标，可开启自动拦截")
+        XCTAssertEqual(immuneBanner.action, .openImmuneReady)
+        XCTAssertEqual(immuneBanner.snoozeKind, .immuneReady)
+
+        // Snooze immuneReady -> falls back to unusedRules
+        store.dismissJitTrigger(.immuneReady, snoozeDays: 7)
+        XCTAssertTrue(store.isJitTriggerSnoozed(.immuneReady))
+        XCTAssertEqual(
+            StatusBarPopoverView.resolveLiveBanner(for: store).action,
+            .openUnusedRulesCleanup(.unused)
+        )
+
+        // Snooze unusedRules -> falls back to readySources > 0
+        store.dismissJitTrigger(.unusedRules, snoozeDays: 7)
+        XCTAssertTrue(store.isJitTriggerSnoozed(.unusedRules))
+        XCTAssertEqual(
+            StatusBarPopoverView.resolveLiveBanner(for: store).title,
+            "运行中 · 监听 1 个工具"
+        )
+    }
+
+    func testResolveLiveBannerMechanicalCandidatesAndSnoozeExpiry() {
+        let store = makeIsolatedStore(connected: true)
+        store.handle(.contextAblationSnapshot(
+            requestId: "r-mech",
+            ok: true,
+            snapshot: ContextAblationSnapshot(
+                zombieCount: 1,
+                zombieEstimatedTokens: 800,
+                mechanicalCandidateCount: 2
+            ),
+            error: nil,
+            ts: 200
+        ))
+
+        let banner = StatusBarPopoverView.resolveLiveBanner(for: store)
+        XCTAssertEqual(banner.title, "发现 2 条可转为自动拦截的规则")
+        XCTAssertEqual(banner.action, .openUnusedRulesCleanup(.convertible))
+        XCTAssertEqual(banner.snoozeKind, .unusedRules)
+
+        // Offscreen render check with JIT banner active
+        let renderer = ImageRenderer(content: StatusBarPopoverView(store: store))
+        renderer.scale = 2.0
+        XCTAssertNotNil(renderer.cgImage)
+
+        // Deterministic 7-day snooze expiration check
+        let t0 = Date(timeIntervalSince1970: 1_760_000_000)
+        store.dismissJitTrigger(.unusedRules, snoozeDays: 7, now: t0)
+        XCTAssertTrue(store.isJitTriggerSnoozed(.unusedRules, now: t0.addingTimeInterval(6 * 86_400)))
+        XCTAssertFalse(store.isJitTriggerSnoozed(.unusedRules, now: t0.addingTimeInterval(7 * 86_400 + 1)))
+    }
+
+    func testWorkflowRecommendationBadgeRequiresCasesAndRespectsSnooze() {
+        let store = makeIsolatedStore(connected: true)
+        let noCasesPlaybook = HarnessPlaybookItem(
+            id: "pb-no-case",
+            title: "无案例策略",
+            agents: [HarnessPlaybookAgentState(sourceId: "claude-code", enabled: false, recommended: true)],
+            cases: []
+        )
+        let withCasesPlaybook = HarnessPlaybookItem(
+            id: "pb-with-case",
+            title: "分批检索减少返工",
+            agents: [HarnessPlaybookAgentState(sourceId: "claude-code", enabled: false, recommended: true)],
+            cases: [
+                HarnessPlaybookCase(
+                    id: "case-1",
+                    agent: "claude-code",
+                    projectName: "Vigil",
+                    occurredAt: 1000,
+                    summary: "连续全量读大文件导致耗时增加"
+                ),
+            ]
+        )
+
+        store.handle(.harnessWorkshopUpdate(
+            workshop: HarnessWorkshopSnapshot(status: .ready, playbooks: [noCasesPlaybook]),
+            ts: 100
+        ))
+        XCTAssertTrue(store.pendingWorkflowRecommendations.isEmpty)
+        XCTAssertEqual(StatusBarPopoverView.resolveExperienceBadge(for: store).text, "已同步")
+
+        store.handle(.harnessWorkshopUpdate(
+            workshop: HarnessWorkshopSnapshot(status: .ready, playbooks: [noCasesPlaybook, withCasesPlaybook]),
+            ts: 101
+        ))
+        XCTAssertEqual(store.pendingWorkflowRecommendations.map(\.id), ["pb-with-case"])
+        XCTAssertEqual(StatusBarPopoverView.resolveExperienceBadge(for: store).text, "1 条新建议")
+
+        store.dismissJitTrigger(.workflowRecommendation, snoozeDays: 7)
+        XCTAssertEqual(StatusBarPopoverView.resolveExperienceBadge(for: store).text, "已同步")
+    }
 }

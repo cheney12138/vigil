@@ -31,6 +31,8 @@ enum ContextAblationFilter: String, CaseIterable, Identifiable, Hashable {
 struct ContextAblationView: View {
     let store: PulseStore
     let navigation: SettingsNavigationModel?
+    private let embeddedFilter: Binding<ContextAblationFilter>?
+    private let hideTopCategoryPills: Bool
 
     private static let defaultPageSize = 24
     private static let loadMoreStepSize = 30
@@ -41,7 +43,7 @@ struct ContextAblationView: View {
     static let neutralTagFillColor = Color.white.opacity(0.055)
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var selectedFilter: ContextAblationFilter = .all
+    @State private var localSelectedFilter: ContextAblationFilter = .all
     @State private var selectedAgentFilter: String? = nil
     @State private var visibleItemLimit: Int = 24
     @State private var hasCompletedProgressiveMount: Bool = false
@@ -54,9 +56,24 @@ struct ContextAblationView: View {
     @State private var candidateCopyResetTask: Task<Void, Never>? = nil
     @State private var docCopyResetTask: Task<Void, Never>? = nil
 
-    init(store: PulseStore, navigation: SettingsNavigationModel? = nil) {
+    init(
+        store: PulseStore,
+        navigation: SettingsNavigationModel? = nil,
+        embeddedFilter: Binding<ContextAblationFilter>? = nil,
+        hideTopCategoryPills: Bool = false
+    ) {
         self.store = store
         self.navigation = navigation
+        self.embeddedFilter = embeddedFilter
+        self.hideTopCategoryPills = hideTopCategoryPills
+    }
+
+    private var activeFilter: ContextAblationFilter {
+        embeddedFilter?.wrappedValue ?? localSelectedFilter
+    }
+
+    private var activeFilterBinding: Binding<ContextAblationFilter> {
+        embeddedFilter ?? $localSelectedFilter
     }
 
     private var expandCollapseAnimation: Animation? {
@@ -82,7 +99,7 @@ struct ContextAblationView: View {
     }
 
     private var filteredItems: [ContextAssetAuditItem] {
-        Self.filterItems(agentScopedItems, filter: selectedFilter)
+        Self.filterItems(agentScopedItems, filter: activeFilter)
     }
 
     private var canCopyGlobalPrompt: Bool {
@@ -100,17 +117,21 @@ struct ContextAblationView: View {
             }
 
             if let snapshot {
+                let agentOptions = Self.availableAgentFilters(in: allItems)
                 overviewCard(for: snapshot)
-                ContextAblationToolbar(
-                    counts: Self.computeFilterCounts(in: agentScopedItems),
-                    agentOptions: Self.availableAgentFilters(in: allItems),
-                    totalAllCount: allItems.count,
-                    defaultPageSize: Self.defaultPageSize,
-                    reduceMotion: reduceMotion,
-                    selectedFilter: $selectedFilter,
-                    selectedAgentFilter: $selectedAgentFilter,
-                    visibleItemLimit: $visibleItemLimit
-                )
+                if !hideTopCategoryPills || agentOptions.count > 1 {
+                    ContextAblationToolbar(
+                        counts: Self.computeFilterCounts(in: agentScopedItems),
+                        agentOptions: agentOptions,
+                        totalAllCount: allItems.count,
+                        defaultPageSize: Self.defaultPageSize,
+                        reduceMotion: reduceMotion,
+                        hideCategoryPills: hideTopCategoryPills,
+                        selectedFilter: activeFilterBinding,
+                        selectedAgentFilter: $selectedAgentFilter,
+                        visibleItemLimit: $visibleItemLimit
+                    )
+                }
                 assetListSection(snapshot: snapshot)
             } else if store.isContextAblationLoading {
                 loadingCard
@@ -119,7 +140,10 @@ struct ContextAblationView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.top, 16)
+        .padding(.top, hideTopCategoryPills ? 0 : 16)
+        .onChange(of: activeFilter) { _, _ in
+            visibleItemLimit = Self.defaultPageSize
+        }
         .task {
             await Task.yield()
             if !hasCompletedProgressiveMount {
@@ -418,7 +442,7 @@ struct ContextAblationView: View {
             emptySnapshotItemsCard(archivedCount: snapshot.archivedCount)
         } else if filteredItems.isEmpty {
             emptyFilteredCard
-        } else if selectedFilter == .all {
+        } else if activeFilter == .all {
             let actionableItems = filteredItems.filter(isActionableAsset)
             let routineItems = filteredItems.filter { !isActionableAsset($0) }
 
@@ -1415,19 +1439,21 @@ struct ContextAblationView: View {
                 .font(VigilSettingsTypography.rowTitle)
                 .foregroundStyle(Color.white.opacity(0.46))
 
-            Text("当前筛选「\(selectedFilter.title)」下暂无配置文件")
+            Text("当前筛选「\(activeFilter.title)」下暂无配置文件")
                 .font(VigilSettingsTypography.body)
                 .foregroundStyle(Color.white.opacity(0.62))
 
             Spacer(minLength: 0)
 
-            if selectedFilter != .all || selectedAgentFilter != nil {
+            if (!hideTopCategoryPills && activeFilter != .all) || selectedAgentFilter != nil {
                 Button {
                     visibleItemLimit = Self.defaultPageSize
-                    selectedFilter = .all
+                    if !hideTopCategoryPills {
+                        activeFilterBinding.wrappedValue = .all
+                    }
                     selectedAgentFilter = nil
                 } label: {
-                    Text("查看全部")
+                    Text(hideTopCategoryPills ? "重置 Agent 筛选" : "查看全部")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(PulsePalette.sky)
                 }
@@ -2811,6 +2837,7 @@ private struct ContextAblationToolbar: View {
     let totalAllCount: Int
     let defaultPageSize: Int
     let reduceMotion: Bool
+    var hideCategoryPills: Bool = false
 
     @Binding var selectedFilter: ContextAblationFilter
     @Binding var selectedAgentFilter: String?
@@ -2823,47 +2850,49 @@ private struct ContextAblationToolbar: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 10) {
-            HStack(spacing: 2) {
-                ForEach(ContextAblationFilter.allCases) { option in
-                    let count = counts[option] ?? 0
-                    let isSelected = selectedFilter == option
-                    let isHovered = hoveredFilter == option
-                    Button {
-                        visibleItemLimit = defaultPageSize
-                        selectedFilter = option
-                    } label: {
-                        Text("\(option.title) \(count)")
-                            .font(.system(size: 12, weight: isSelected ? .medium : .regular))
-                            .monospacedDigit()
-                            .foregroundStyle(Color.white.opacity(isSelected ? 0.94 : (isHovered ? 0.84 : 0.62)))
-                            .lineLimit(1)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(Color.white.opacity(isSelected ? 0.11 : (isHovered ? 0.05 : 0.0)))
-                            )
-                    }
-                    .buttonStyle(VigilSubtlePressButtonStyle(reduceMotion: reduceMotion))
-                    .fixedSize(horizontal: true, vertical: false)
-                    .focusable(false)
-                    .focusEffectDisabled()
-                    .onHover { hovering in
-                        hoveredFilter = hovering ? option : (hoveredFilter == option ? nil : hoveredFilter)
+            if !hideCategoryPills {
+                HStack(spacing: 2) {
+                    ForEach(ContextAblationFilter.allCases) { option in
+                        let count = counts[option] ?? 0
+                        let isSelected = selectedFilter == option
+                        let isHovered = hoveredFilter == option
+                        Button {
+                            visibleItemLimit = defaultPageSize
+                            selectedFilter = option
+                        } label: {
+                            Text("\(option.title) \(count)")
+                                .font(.system(size: 12, weight: isSelected ? .medium : .regular))
+                                .monospacedDigit()
+                                .foregroundStyle(Color.white.opacity(isSelected ? 0.94 : (isHovered ? 0.84 : 0.62)))
+                                .lineLimit(1)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(Color.white.opacity(isSelected ? 0.11 : (isHovered ? 0.05 : 0.0)))
+                                )
+                        }
+                        .buttonStyle(VigilSubtlePressButtonStyle(reduceMotion: reduceMotion))
+                        .fixedSize(horizontal: true, vertical: false)
+                        .focusable(false)
+                        .focusEffectDisabled()
+                        .onHover { hovering in
+                            hoveredFilter = hovering ? option : (hoveredFilter == option ? nil : hoveredFilter)
+                        }
                     }
                 }
+                .padding(3)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.white.opacity(0.04))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(VigilSettingsTheme.groupBorder, lineWidth: 1)
+                        )
+                )
+                .animation(reduceMotion ? nil : VigilSettingsMotion.stateChange, value: selectedFilter)
+                .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: hoveredFilter)
             }
-            .padding(3)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.white.opacity(0.04))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .stroke(VigilSettingsTheme.groupBorder, lineWidth: 1)
-                    )
-            )
-            .animation(reduceMotion ? nil : VigilSettingsMotion.stateChange, value: selectedFilter)
-            .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: hoveredFilter)
 
             Spacer(minLength: 0)
 

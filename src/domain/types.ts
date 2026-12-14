@@ -484,6 +484,47 @@ export interface SessionDiskFootprint {
   readonly measuredAt: number;
 }
 
+/** Compact cache sample tail preserved across sliding-window ledger evictions. */
+export interface ArchivedHygieneCacheSample {
+  readonly ctx: number;
+  readonly uncached: number;
+  readonly cacheRead: number;
+  readonly hitRatio: number;
+}
+
+/**
+ * Immutable folded baseline capturing session-hygiene telemetry from evicted
+ * prefix facts so bounded sliding-window evaluation matches an unbounded ledger.
+ */
+export interface ArchivedHygieneBaseline {
+  readonly firstTs?: number;
+  readonly lastTs?: number;
+  readonly archivedTurnCount: number;
+  readonly archivedCompactionCount: number;
+  readonly lastCompactionTs?: number;
+  readonly postCompactionFloorTokens?: number;
+  readonly awaitingPostCompactionSample?: boolean;
+  readonly latestContextTokens?: number;
+  readonly latestModel?: string;
+  readonly latestModelContextWindow?: number;
+  readonly earlyLatencySamples: readonly number[];
+  readonly recentLatencySamples?: readonly number[];
+  readonly latencySampleCount?: number;
+  readonly archivedTotalFacts: number;
+  readonly archivedPreCompactionImageCount?: number;
+  readonly activeWindowImageCount?: number;
+  readonly awaitingCacheColdStart?: boolean;
+  readonly lastCacheActivityTs?: number;
+  readonly recentCacheSamples?: readonly ArchivedHygieneCacheSample[];
+  readonly totalCacheSamplesCount?: number;
+  readonly trailingCacheMissStreak?: number;
+  readonly pendingToolCallIds?: readonly string[];
+  readonly lastTurnAnchorTs?: number;
+  readonly pendingStartAnchoredNote?: { readonly startTs: number; readonly out: number };
+  /** Fact ID of an opening prompt kept in ledger[0] after already being folded. */
+  readonly skipFactId?: string;
+}
+
 /** Pure session-level longevity & bloat metrics derived from FactEvent[] (zero Node I/O). */
 export interface SessionHygieneTelemetry {
   readonly compactionCount: number;
@@ -813,6 +854,7 @@ export interface SessionProjection {
   readonly lifecycleState: LifecycleState;
   readonly health: HealthLevel;
   readonly currentTurnPrompt: string;
+  readonly firstPrompt?: string;
   readonly episodes: readonly Episode[];
   readonly turns: readonly TurnProjection[];
   readonly alerts: readonly RuleAlert[];

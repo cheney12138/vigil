@@ -4123,12 +4123,14 @@ export class UnixSocketServer implements IpcServerPort {
         requestId,
         result: {
           ok: false,
+          status: 'error',
           checkpointId: checkpointId ?? '',
           restoredFiles: [],
           removedNewFiles: [],
           summary: 'flight_rollback_anchor 缺少 cwd 或 checkpointId',
           error: 'INVALID_REQUEST',
         },
+        status: 'error',
         ts: Date.now(),
       });
       return;
@@ -4141,12 +4143,14 @@ export class UnixSocketServer implements IpcServerPort {
         requestId,
         result: {
           ok: false,
+          status: 'error',
           checkpointId,
           restoredFiles: [],
           removedNewFiles: [],
           summary: '飞行黑匣子锚点回滚服务未启用',
           error: 'NOT_ENABLED',
         },
+        status: 'error',
         ts: Date.now(),
       });
       return;
@@ -4157,6 +4161,8 @@ export class UnixSocketServer implements IpcServerPort {
       ? raw.filePaths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
       : undefined;
     const reason = nonEmptyString(raw.reason);
+    const allowPeerOverlap =
+      typeof raw.allowPeerOverlap === 'boolean' ? raw.allowPeerOverlap : undefined;
 
     void Promise.resolve()
       .then(() =>
@@ -4166,6 +4172,7 @@ export class UnixSocketServer implements IpcServerPort {
           ...(waveId === undefined ? {} : { waveId }),
           ...(filePaths === undefined ? {} : { filePaths }),
           ...(reason === undefined ? {} : { reason }),
+          ...(allowPeerOverlap === undefined ? {} : { allowPeerOverlap }),
         }),
       )
       .then((outcome) => {
@@ -4173,6 +4180,16 @@ export class UnixSocketServer implements IpcServerPort {
           type: 'flight_rollback_result',
           requestId,
           result: outcome.result,
+          ...(outcome.result.status !== undefined ? { status: outcome.result.status } : {}),
+          ...(outcome.result.peerConflictPaths !== undefined
+            ? { peerConflictPaths: outcome.result.peerConflictPaths }
+            : {}),
+          ...(outcome.result.safeRollbackPaths !== undefined
+            ? { safeRollbackPaths: outcome.result.safeRollbackPaths }
+            : {}),
+          ...(outcome.result.bashUntrackedPaths !== undefined
+            ? { bashUntrackedPaths: outcome.result.bashUntrackedPaths }
+            : {}),
           ...(outcome.timeline === undefined ? {} : { timeline: outcome.timeline }),
           ts: Date.now(),
         });
@@ -4183,12 +4200,14 @@ export class UnixSocketServer implements IpcServerPort {
           requestId,
           result: {
             ok: false,
+            status: 'error',
             checkpointId,
             restoredFiles: [],
             removedNewFiles: [],
             summary: error instanceof Error ? error.message : String(error),
             error: 'HANDLER_FAILED',
           },
+          status: 'error',
           ts: Date.now(),
         });
       });

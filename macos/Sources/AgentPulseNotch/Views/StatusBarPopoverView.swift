@@ -44,6 +44,8 @@ enum StatusBarBannerAction: Equatable, Sendable {
     case expandNotch
     case openExperience
     case openLegacyAudit
+    case openImmuneReady
+    case openUnusedRulesCleanup(RulesCleanupTopFilter)
     case none
 }
 
@@ -52,12 +54,30 @@ struct StatusBarLiveBanner: Equatable, Sendable {
     let actionLabel: String?
     let tone: StatusBarBannerTone
     let action: StatusBarBannerAction
+    let snoozeKind: JitTriggerKind?
+
+    init(
+        title: String,
+        actionLabel: String?,
+        tone: StatusBarBannerTone,
+        action: StatusBarBannerAction,
+        snoozeKind: JitTriggerKind? = nil
+    ) {
+        self.title = title
+        self.actionLabel = actionLabel
+        self.tone = tone
+        self.action = action
+        self.snoozeKind = snoozeKind
+    }
 }
 
 struct StatusBarPopoverActions {
     var onToggleNotch: () -> Void
     var onOpenExperience: () -> Void
     var onOpenLegacyAudit: () -> Void
+    var onOpenImmuneReady: () -> Void
+    var onOpenUnusedRulesCleanup: (RulesCleanupTopFilter) -> Void
+    var onOpenWorkflowRecommendation: (String) -> Void
     var onOpenRulesAndAudit: () -> Void
     var onOpenCostAudit: () -> Void
     var onOpenDataSources: () -> Void
@@ -77,6 +97,9 @@ struct StatusBarPopoverActions {
         onToggleNotch: @escaping () -> Void = {},
         onOpenExperience: @escaping () -> Void = {},
         onOpenLegacyAudit: @escaping () -> Void = {},
+        onOpenImmuneReady: @escaping () -> Void = {},
+        onOpenUnusedRulesCleanup: @escaping (RulesCleanupTopFilter) -> Void = { _ in },
+        onOpenWorkflowRecommendation: @escaping (String) -> Void = { _ in },
         onOpenRulesAndAudit: @escaping () -> Void = {},
         onOpenCostAudit: @escaping () -> Void = {},
         onOpenDataSources: @escaping () -> Void = {},
@@ -95,6 +118,9 @@ struct StatusBarPopoverActions {
         self.onToggleNotch = onToggleNotch
         self.onOpenExperience = onOpenExperience
         self.onOpenLegacyAudit = onOpenLegacyAudit
+        self.onOpenImmuneReady = onOpenImmuneReady
+        self.onOpenUnusedRulesCleanup = onOpenUnusedRulesCleanup
+        self.onOpenWorkflowRecommendation = onOpenWorkflowRecommendation
         self.onOpenRulesAndAudit = onOpenRulesAndAudit
         self.onOpenCostAudit = onOpenCostAudit
         self.onOpenDataSources = onOpenDataSources
@@ -203,6 +229,39 @@ struct StatusBarPopoverView: View {
             )
         }
 
+        let immuneReadyCount = store.immuneReadyCount
+        if immuneReadyCount > 0 && !store.isJitTriggerSnoozed(.immuneReady) {
+            return StatusBarLiveBanner(
+                title: "有 \(immuneReadyCount) 条保护规则已观察达标，可开启自动拦截",
+                actionLabel: "查看",
+                tone: .accentSubtle,
+                action: .openImmuneReady,
+                snoozeKind: .immuneReady
+            )
+        }
+
+        if let ablation = store.contextAblationSnapshot, !store.isJitTriggerSnoozed(.unusedRules) {
+            if ablation.zombieCount >= 3 && ablation.zombieEstimatedTokens >= 5_000 {
+                let formattedK = formatTokenShortK(ablation.zombieEstimatedTokens)
+                return StatusBarLiveBanner(
+                    title: "发现 \(ablation.zombieCount) 个长期未用指令文件，可省约 \(formattedK) Token",
+                    actionLabel: "查看",
+                    tone: .accentSubtle,
+                    action: .openUnusedRulesCleanup(.unused),
+                    snoozeKind: .unusedRules
+                )
+            }
+            if ablation.mechanicalCandidateCount >= 2 {
+                return StatusBarLiveBanner(
+                    title: "发现 \(ablation.mechanicalCandidateCount) 条可转为自动拦截的规则",
+                    actionLabel: "查看",
+                    tone: .accentSubtle,
+                    action: .openUnusedRulesCleanup(.convertible),
+                    snoozeKind: .unusedRules
+                )
+            }
+        }
+
         let readySources = store.agentSources.filter {
             $0.monitoringEnabled && ($0.detectedOnDisk || $0.activeSessionCount > 0)
         }.count
@@ -221,6 +280,14 @@ struct StatusBarPopoverView: View {
             tone: .idle,
             action: .none
         )
+    }
+
+    private static func formatTokenShortK(_ tokens: Int) -> String {
+        let k = Double(max(0, tokens)) / 1000.0
+        if k >= 10 || abs(k - k.rounded()) < 0.05 {
+            return "\(Int(k.rounded()))k"
+        }
+        return String(format: "%.1fk", k)
     }
 
     // MARK: - Derived View State
@@ -285,9 +352,17 @@ struct StatusBarPopoverView: View {
         }
         if !store.legacyAssetAuditFindings.isEmpty {
             return (
-                "\(store.legacyAssetAuditFindings.count) 复检",
+                "\(store.legacyAssetAuditFindings.count) 条复检",
                 PulsePalette.amber,
                 PulsePalette.amber.opacity(0.16)
+            )
+        }
+        let workflowRecommendations = store.pendingWorkflowRecommendations
+        if !workflowRecommendations.isEmpty && !store.isJitTriggerSnoozed(.workflowRecommendation) {
+            return (
+                "\(workflowRecommendations.count) 条新建议",
+                PulsePalette.sky,
+                PulsePalette.sky.opacity(0.16)
             )
         }
         if store.activeDistilledRuleCount > 0 {
@@ -331,6 +406,9 @@ struct StatusBarPopoverView: View {
         }
         if !store.assetCandidates.isEmpty {
             return "经验提取 · \(store.assetCandidates.count) 条待审"
+        }
+        if !store.pendingWorkflowRecommendations.isEmpty && !store.isJitTriggerSnoozed(.workflowRecommendation) {
+            return "工作流建议 · 点击查看"
         }
         if store.activeDistilledRuleCount > 0 {
             return "项目复盘 · 已启用 \(store.activeDistilledRuleCount) 条"
@@ -508,7 +586,14 @@ struct StatusBarPopoverView: View {
         let shape = RoundedRectangle(cornerRadius: StatusBarPopoverLayout.bannerCornerRadius, style: .continuous)
 
         return Group {
-            if isInteractive {
+            if let snoozeKind = banner.snoozeKind, isInteractive {
+                jitSnoozableBannerContent(
+                    banner: banner,
+                    style: style,
+                    snoozeKind: snoozeKind,
+                    isHovered: isBannerHovered
+                )
+            } else if isInteractive {
                 Button {
                     triggerBannerAction(banner.action)
                 } label: {
@@ -574,6 +659,90 @@ struct StatusBarPopoverView: View {
         .contentShape(Rectangle())
     }
 
+    private func jitSnoozableBannerContent(
+        banner: StatusBarLiveBanner,
+        style: (dot: Color, fill: Color, hoverFill: Color, border: Color, hoverBorder: Color, pillText: Color, pillFill: Color),
+        snoozeKind: JitTriggerKind,
+        isHovered: Bool
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                triggerBannerAction(banner.action)
+            } label: {
+                HStack(alignment: .top, spacing: 8) {
+                    ZStack {
+                        Circle()
+                            .fill(style.dot.opacity(0.22))
+                            .frame(width: 12, height: 12)
+                        Circle()
+                            .fill(style.dot)
+                            .frame(width: 6, height: 6)
+                    }
+                    .padding(.top, 3)
+
+                    Text(banner.title)
+                        .font(NotchTypography.rowPrimaryStrong)
+                        .monospacedDigit()
+                        .foregroundStyle(PulsePalette.primaryText)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .focusEffectDisabled()
+            .onHover { hovering in
+                isBannerHovered = hovering
+            }
+
+            HStack(spacing: 6) {
+                Spacer(minLength: 0)
+
+                Button {
+                    withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
+                        store.dismissJitTrigger(snoozeKind)
+                    }
+                } label: {
+                    Text("忽略 7 天")
+                        .font(NotchTypography.microBadge)
+                        .foregroundStyle(PulsePalette.secondaryText)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(
+                            Capsule()
+                                .fill(Color.white.opacity(0.06))
+                        )
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .focusEffectDisabled()
+
+                Button {
+                    triggerBannerAction(banner.action)
+                } label: {
+                    Text(banner.actionLabel ?? "查看")
+                        .font(NotchTypography.rowSecondaryStrong)
+                        .foregroundStyle(isHovered ? PulsePalette.primaryText : style.pillText)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            Capsule()
+                                .fill(style.pillFill)
+                        )
+                        .fixedSize()
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .focusEffectDisabled()
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+    }
+
     private func triggerBannerAction(_ action: StatusBarBannerAction) {
         switch action {
         case .startDaemon:
@@ -584,6 +753,10 @@ struct StatusBarPopoverView: View {
             actions.onOpenExperience()
         case .openLegacyAudit:
             actions.onOpenLegacyAudit()
+        case .openImmuneReady:
+            actions.onOpenImmuneReady()
+        case .openUnusedRulesCleanup(let filter):
+            actions.onOpenUnusedRulesCleanup(filter)
         case .none:
             break
         }
@@ -692,17 +865,34 @@ struct StatusBarPopoverView: View {
                 action: actions.onToggleNotch
             )
 
+            let hasPendingWorkflowRec = store.retrospectivePendingItemCount == 0
+                && store.unreadDistillCandidateCount == 0
+                && store.assetCandidates.isEmpty
+                && store.legacyAssetAuditFindings.isEmpty
+                && !store.isJitTriggerSnoozed(.workflowRecommendation)
+            let firstRecommendedPlaybookId = hasPendingWorkflowRec
+                ? store.pendingWorkflowRecommendations.first?.id
+                : nil
+
             StatusBarQuickCard(
                 icon: "square.stack.3d.up",
-                iconTint: store.unreadDistillCandidateCount > 0 ? PulsePalette.sky : PulsePalette.bodyText,
-                title: "经验提取",
+                iconTint: (store.unreadDistillCandidateCount > 0 || firstRecommendedPlaybookId != nil)
+                    ? PulsePalette.sky
+                    : PulsePalette.bodyText,
+                title: "规则与经验",
                 subtitle: experienceSubtitle,
                 badgeText: expBadge.text,
                 badgeTint: expBadge.tint,
                 badgeFill: expBadge.fill,
                 isPrimaryAccent: false,
                 isMonospaceBadge: false,
-                action: actions.onOpenExperience
+                action: {
+                    if let playbookId = firstRecommendedPlaybookId {
+                        actions.onOpenWorkflowRecommendation(playbookId)
+                    } else {
+                        actions.onOpenExperience()
+                    }
+                }
             )
 
             StatusBarQuickCard(

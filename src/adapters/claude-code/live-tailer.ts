@@ -26,6 +26,9 @@ import {
 } from './session-discovery.js';
 
 const DEFAULT_POLL_INTERVAL_MS = 800;
+const DEFAULT_IDLE_BACKOFF_START_MS = 5 * 60 * 1000;
+const BACKOFF_STEP_1_MS = 3_000;
+const BACKOFF_STEP_2_MS = 10_000;
 const DEFAULT_MAX_ACTIVE_FILES = 16;
 const DEFAULT_ACTIVE_WINDOW_MS = 12 * 60 * 60 * 1000;
 const MAX_WALK_DEPTH = 4;
@@ -35,6 +38,8 @@ export interface ClaudeCodeLiveTailerOptions extends ClaudeCodeParserOptions {
   readonly claudeRoot?: string;
   readonly projectsDir?: string;
   readonly pollIntervalMs?: number;
+  readonly idleBackoffStartMs?: number;
+  readonly now?: () => number;
   readonly maxActiveFiles?: number;
   readonly activeWindowMs?: number;
   readonly onLog?: (message: string) => void;
@@ -45,12 +50,16 @@ interface FileCursor {
   parser: ClaudeCodeSessionParser;
   byteOffset: number;
   remainder: Buffer;
+  lastMtimeMs: number;
+  lastSize: number;
   ready: boolean;
 }
 
 export class ClaudeCodeLiveTailer implements LiveIngestionPort {
   private readonly projectsDir: string;
   private readonly pollIntervalMs: number;
+  private readonly idleBackoffStartMs: number;
+  private readonly now: () => number;
   private readonly maxActiveFiles: number;
   private readonly activeWindowMs: number;
   private readonly parserOptions: ClaudeCodeParserOptions;
@@ -60,7 +69,10 @@ export class ClaudeCodeLiveTailer implements LiveIngestionPort {
   private readonly pendingWatch = new Set<string>();
 
   private onBatch: ((batch: LiveFactsBatch) => void) | undefined;
-  private timer: ReturnType<typeof setInterval> | undefined;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private currentScheduledDelayMs = 0;
+  private lastActivityAtMs = 0;
+  private pendingWake = false;
   private ticking = false;
   private running = false;
 
@@ -71,6 +83,13 @@ export class ClaudeCodeLiveTailer implements LiveIngestionPort {
       options?.pollIntervalMs !== undefined && options.pollIntervalMs > 0
         ? Math.floor(options.pollIntervalMs)
         : DEFAULT_POLL_INTERVAL_MS;
+    this.idleBackoffStartMs =
+      options?.idleBackoffStartMs !== undefined &&
+      Number.isFinite(options.idleBackoffStartMs) &&
+      options.idleBackoffStartMs > 0
+        ? Math.floor(options.idleBackoffStartMs)
+        : DEFAULT_IDLE_BACKOFF_START_MS;
+    this.now = options?.now ?? (() => Date.now());
     this.maxActiveFiles =
       options?.maxActiveFiles !== undefined && options.maxActiveFiles > 0
         ? Math.floor(options.maxActiveFiles)
@@ -95,33 +114,44 @@ export class ClaudeCodeLiveTailer implements LiveIngestionPort {
     if (this.running) return;
     this.onBatch = onBatch;
     this.running = true;
+    this.lastActivityAtMs = this.now();
+    this.pendingWake = false;
 
     await this.loadExplicitFiles(this.pendingWatch);
     this.pendingWatch.clear();
     await this.discoverNewFiles();
 
     if (!this.running) return;
-    this.timer = setInterval(() => {
-      void this.tick();
-    }, this.pollIntervalMs);
-    const timer = this.timer as { unref?: () => void };
-    timer.unref?.();
+    this.scheduleNextTick(this.computeNextDelayMs());
   }
 
   async stop(): Promise<void> {
     this.running = false;
     if (this.timer !== undefined) {
-      clearInterval(this.timer);
+      clearTimeout(this.timer);
       this.timer = undefined;
     }
+    this.currentScheduledDelayMs = 0;
+    this.pendingWake = false;
     this.onBatch = undefined;
     this.ticking = false;
     this.tracked.clear();
     this.pendingWatch.clear();
   }
 
+  wake(): void {
+    this.recordActivity();
+    if (!this.running) return;
+    if (this.ticking) {
+      this.pendingWake = true;
+      return;
+    }
+    this.scheduleNextTick(0);
+  }
+
   async watchFile(filePath: string): Promise<void> {
     const resolved = path.resolve(filePath);
+    this.recordActivity();
     if (!this.running) {
       this.pendingWatch.add(resolved);
       return;
@@ -129,11 +159,62 @@ export class ClaudeCodeLiveTailer implements LiveIngestionPort {
     const existing = this.tracked.get(resolved);
     if (existing !== undefined) {
       await this.refresh(existing);
+    } else {
+      const cursor = this.createCursor(resolved);
+      this.tracked.set(resolved, cursor);
+      await this.replayFull(cursor);
+    }
+    if (this.running) {
+      if (this.ticking) {
+        this.pendingWake = true;
+      } else if (this.currentScheduledDelayMs > this.pollIntervalMs) {
+        this.scheduleNextTick(0);
+      }
+    }
+  }
+
+  private recordActivity(): void {
+    this.lastActivityAtMs = Math.max(this.lastActivityAtMs, this.now());
+  }
+
+  private computeNextDelayMs(): number {
+    const idleMs = Math.max(0, this.now() - this.lastActivityAtMs);
+    if (idleMs >= this.idleBackoffStartMs * 2) {
+      return Math.max(this.pollIntervalMs, BACKOFF_STEP_2_MS);
+    }
+    if (idleMs >= this.idleBackoffStartMs) {
+      return Math.max(this.pollIntervalMs, BACKOFF_STEP_1_MS);
+    }
+    return this.pollIntervalMs;
+  }
+
+  private scheduleNextTick(delayMs: number): void {
+    if (!this.running) return;
+    if (this.timer !== undefined) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    this.currentScheduledDelayMs = delayMs;
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      void this.runScheduledTick();
+    }, delayMs);
+    const timer = this.timer as { unref?: () => void };
+    timer.unref?.();
+  }
+
+  private async runScheduledTick(): Promise<void> {
+    if (!this.running) return;
+    await this.tick();
+    if (!this.running) return;
+    if (this.pendingWake) {
+      this.pendingWake = false;
+      this.scheduleNextTick(0);
       return;
     }
-    const cursor = this.createCursor(resolved);
-    this.tracked.set(resolved, cursor);
-    await this.replayFull(cursor);
+    if (this.timer === undefined) {
+      this.scheduleNextTick(this.computeNextDelayMs());
+    }
   }
 
   private createCursor(filePath: string): FileCursor {
@@ -142,6 +223,8 @@ export class ClaudeCodeLiveTailer implements LiveIngestionPort {
       parser: this.createParser(filePath),
       byteOffset: 0,
       remainder: Buffer.alloc(0),
+      lastMtimeMs: -1,
+      lastSize: -1,
       ready: false,
     };
   }
@@ -177,6 +260,15 @@ export class ClaudeCodeLiveTailer implements LiveIngestionPort {
     } catch {
       this.tracked.delete(cursor.filePath);
       return;
+    }
+
+    if (cursor.lastMtimeMs < 0) {
+      cursor.lastMtimeMs = info.mtimeMs;
+      cursor.lastSize = info.size;
+    } else if (info.mtimeMs !== cursor.lastMtimeMs || info.size !== cursor.lastSize) {
+      cursor.lastMtimeMs = info.mtimeMs;
+      cursor.lastSize = info.size;
+      this.recordActivity();
     }
 
     const consumedEnd = cursor.byteOffset + cursor.remainder.length;
@@ -224,12 +316,13 @@ export class ClaudeCodeLiveTailer implements LiveIngestionPort {
   }
 
   private async discoverNewFiles(): Promise<void> {
-    const candidates = await this.scanActiveFiles(Date.now());
+    const candidates = await this.scanActiveFiles(this.now());
     for (const filePath of candidates) {
       if (!this.running) return;
       const resolved = path.resolve(filePath);
       if (this.tracked.has(resolved)) continue;
       if (this.tracked.size >= this.maxActiveFiles) return;
+      this.recordActivity();
       const cursor = this.createCursor(resolved);
       this.tracked.set(resolved, cursor);
       await this.replayFull(cursor);
@@ -342,6 +435,7 @@ export class ClaudeCodeLiveTailer implements LiveIngestionPort {
   ): void {
     const onBatch = this.onBatch;
     if (!this.running || onBatch === undefined) return;
+    this.recordActivity();
     const batch: LiveFactsBatch = {
       sessionId: cursor.parser.knownSessionId,
       agentType: CLAUDE_CODE_AGENT_TYPE,

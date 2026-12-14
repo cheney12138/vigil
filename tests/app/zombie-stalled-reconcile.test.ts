@@ -176,7 +176,7 @@ function makeProjection(overrides: Partial<SessionProjection> = {}): SessionProj
 describe('僵尸停滞与孤儿工具清理（LiveDaemon + WorkWave）', () => {
   it('初始回放超龄且未写 action_finished 的崩溃 JSONL 会话直接收口为 aborted/inactive，不触发 stalled，新事件追加后正常复活', async () => {
     const staleTs = TS;
-    let now = staleTs + 2 * 60 * 60 * 1000; // 2 hours later (> IDLE_INACTIVE_AFTER_MS)
+    let now = staleTs + IDLE_INACTIVE_AFTER_MS + 5 * 60 * 1000; // 35m later (> IDLE_INACTIVE_AFTER_MS, < 45m eviction window)
     const trace = new RecordingTrace();
     const stalledNotices: string[] = [];
 

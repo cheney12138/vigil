@@ -676,4 +676,159 @@ final class M7FlightRecorderAndImmuneStoreTests: XCTestCase {
         XCTAssertFalse(handoff.contains("deadbeef12345678"))
         XCTAssertFalse(handoff.contains("treeSha"))
     }
+
+    // MARK: - 5. Phase 2.2 Peer Rollback Conflict & Phase 1.4 Pre-Hydration Throttling
+
+    func testPeerConflictRollbackResultDecodingAndClientAllowPeerOverlapEncoding() throws {
+        let json = """
+        {
+          "ok": false,
+          "status": "blocked_by_peer_conflict",
+          "checkpointId": "cp-peer-1",
+          "restoredFiles": [],
+          "removedNewFiles": [],
+          "peerConflictPaths": ["src/shared.ts", "src/router.ts"],
+          "safeRollbackPaths": ["src/mine.ts"],
+          "bashUntrackedPaths": ["scripts/gen.sh"],
+          "summary": "检测到同仓另有活跃会话正在修改 2 个重叠文件",
+          "error": "PEER_CONFLICT_BLOCKED"
+        }
+        """
+        let dto = try JSONDecoder().decode(WaveCheckpointRollbackResultDTO.self, from: Data(json.utf8))
+        XCTAssertFalse(dto.ok)
+        XCTAssertEqual(dto.status, "blocked_by_peer_conflict")
+        XCTAssertEqual(dto.peerConflictPaths, ["src/shared.ts", "src/router.ts"])
+        XCTAssertEqual(dto.safeRollbackPaths, ["src/mine.ts"])
+        XCTAssertEqual(dto.bashUntrackedPaths, ["scripts/gen.sh"])
+        XCTAssertEqual(dto.error, "PEER_CONFLICT_BLOCKED")
+
+        let encoded = try JSONEncoder().encode(
+            IpcClientMessage.flightRollbackAnchor(
+                requestId: "req-overlap",
+                cwd: "/tmp/repo",
+                checkpointId: "cp-peer-1",
+                allowPeerOverlap: true
+            )
+        )
+        let encodedObj = try decodeJsonObject(try XCTUnwrap(String(data: encoded, encoding: .utf8)))
+        XCTAssertEqual(encodedObj["allowPeerOverlap"] as? Bool, true)
+    }
+
+    func testPulseStorePeerRollbackConflictFlowAndBashUntrackedSuffix() throws {
+        let (store, _, recorder) = makeIsolatedStore()
+
+        store.rollbackToFlightAnchor(
+            cwd: "/tmp/repo-peer",
+            checkpointId: "cp-anchor-peer",
+            waveId: "wave-peer",
+            reason: "回退误改"
+        )
+        let firstSent = try decodeJsonObject(try XCTUnwrap(recorder.snapshot().last))
+        let req1 = try XCTUnwrap(firstSent["requestId"] as? String)
+
+        let conflictResult = WaveCheckpointRollbackResultDTO(
+            ok: false,
+            checkpointId: "cp-anchor-peer",
+            summary: "检测到另一个活跃任务正在修改 2 个重叠文件",
+            error: "PEER_CONFLICT_BLOCKED",
+            status: "blocked_by_peer_conflict",
+            peerConflictPaths: ["src/a.ts", "src/b.ts"],
+            safeRollbackPaths: ["src/only-mine.ts"],
+            bashUntrackedPaths: ["tmp-script-out.txt"]
+        )
+        store.handle(.flightRollbackResult(requestId: req1, result: conflictResult, timeline: nil, ts: 2000))
+
+        // Must populate pendingFlightPeerConflict instead of generic red error toast
+        XCTAssertNil(store.flightLastFeedbackMessage)
+        let conflict = try XCTUnwrap(store.pendingFlightPeerConflict)
+        XCTAssertEqual(conflict.repoRoot, "/tmp/repo-peer")
+        XCTAssertEqual(conflict.anchorId, "cp-anchor-peer")
+        XCTAssertEqual(conflict.waveId, "wave-peer")
+        XCTAssertEqual(conflict.peerConflictPaths, ["src/a.ts", "src/b.ts"])
+        XCTAssertEqual(conflict.safeRollbackPaths, ["src/only-mine.ts"])
+        XCTAssertEqual(conflict.bashUntrackedPaths, ["tmp-script-out.txt"])
+
+        // Dismiss clears conflict
+        store.dismissPendingFlightPeerConflict()
+        XCTAssertNil(store.pendingFlightPeerConflict)
+
+        // Re-trigger and confirm safe exclusive rollback -> sends safeRollbackPaths
+        store.rollbackToFlightAnchor(
+            cwd: "/tmp/repo-peer",
+            checkpointId: "cp-anchor-peer",
+            waveId: "wave-peer",
+            reason: "再次回退"
+        )
+        let retrySent = try decodeJsonObject(try XCTUnwrap(recorder.snapshot().last))
+        let reqRetry = try XCTUnwrap(retrySent["requestId"] as? String)
+        store.handle(.flightRollbackResult(requestId: reqRetry, result: conflictResult, timeline: nil, ts: 2001))
+        XCTAssertNotNil(store.pendingFlightPeerConflict)
+
+        store.confirmSafeExclusiveRollback()
+        XCTAssertNil(store.pendingFlightPeerConflict)
+
+        let safeSent = try decodeJsonObject(try XCTUnwrap(recorder.snapshot().last))
+        XCTAssertEqual(safeSent["type"] as? String, "flight_rollback_anchor")
+        XCTAssertEqual(safeSent["filePaths"] as? [String], ["src/only-mine.ts"])
+        let req2 = try XCTUnwrap(safeSent["requestId"] as? String)
+
+        let okResult = WaveCheckpointRollbackResultDTO(
+            ok: true,
+            checkpointId: "cp-anchor-peer",
+            restoredFiles: ["src/only-mine.ts"],
+            summary: "已恢复 1 个文件",
+            status: "ok",
+            bashUntrackedPaths: ["script-a.sh", "script-b.sh"]
+        )
+        store.handle(.flightRollbackResult(requestId: req2, result: okResult, timeline: nil, ts: 2002))
+        XCTAssertNil(store.pendingFlightPeerConflict)
+        XCTAssertEqual(store.flightLastFeedbackMessage, "已恢复 1 个文件（含 2 个终端脚本改动文件）")
+    }
+
+    func testPulseStoreBackgroundPrehydrationThrottlingAndSettingsOpenRequest() throws {
+        let (store, _, recorder) = makeIsolatedStore()
+        store.setConnectedRunningForTesting(true)
+
+        let t0 = Date(timeIntervalSince1970: 1_765_000_000)
+        let first = store.performBackgroundPrehydrationIfNeeded(now: t0)
+        XCTAssertTrue(first.refreshedContextAblation)
+        XCTAssertTrue(first.refreshedImmuneAudit)
+        XCTAssertEqual(recorder.snapshot().count, 2)
+
+        // Within 30 minutes: neither refreshes
+        let within30m = store.performBackgroundPrehydrationIfNeeded(now: t0.addingTimeInterval(29 * 60))
+        XCTAssertFalse(within30m.refreshedContextAblation)
+        XCTAssertFalse(within30m.refreshedImmuneAudit)
+        XCTAssertEqual(recorder.snapshot().count, 2)
+
+        // At +31m: only immune audit refreshes (6h window still blocks context ablation)
+        let after31m = store.performBackgroundPrehydrationIfNeeded(now: t0.addingTimeInterval(31 * 60))
+        XCTAssertFalse(after31m.refreshedContextAblation)
+        XCTAssertTrue(after31m.refreshedImmuneAudit)
+        let latestSent = try decodeJsonObject(try XCTUnwrap(recorder.snapshot().last))
+        XCTAssertEqual(latestSent["type"] as? String, "immune_audit_summary")
+
+        // At +6h01m: both refresh again
+        let after6h = store.performBackgroundPrehydrationIfNeeded(now: t0.addingTimeInterval(6 * 3600 + 60))
+        XCTAssertTrue(after6h.refreshedContextAblation)
+        XCTAssertTrue(after6h.refreshedImmuneAudit)
+
+        // Extended requestOpenSettings routing payload
+        var captured: PendingSettingsOpenRequest?
+        store.onOpenSettingsRequested = { req in
+            captured = req
+        }
+        store.requestOpenSettings(
+            tab: .assets,
+            workshopSubtab: .activeRules,
+            rulesCleanupFilter: .unused,
+            scrollTargetId: "target-1",
+            focusPlaybookId: "pb-1"
+        )
+        XCTAssertEqual(captured?.tab, .assets)
+        XCTAssertEqual(captured?.workshopSubtab, .activeRules)
+        XCTAssertEqual(captured?.rulesCleanupFilter, .unused)
+        XCTAssertEqual(captured?.scrollTargetId, "target-1")
+        XCTAssertEqual(captured?.focusPlaybookId, "pb-1")
+    }
 }

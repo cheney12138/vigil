@@ -58,6 +58,11 @@ export interface TurnProjectionOptions {
    * 不传则退化为旧行为（只有轮次统计），绝不引入 I/O。
    */
   readonly facts?: readonly FactEvent[];
+  /**
+   * 0-based turn index of the first `user_prompt` present in `facts` when
+   * earlier turns were evicted from a bounded ledger (defaults to `0`).
+   */
+  readonly baseTurnIndex?: number;
   /** 项目根目录（用于范围对齐与相对路径格式化，纯字符串处理无 I/O）。 */
   readonly cwd?: string;
 }
@@ -1400,12 +1405,14 @@ interface PromptTurnSlice {
 
 function sliceFactsByPromptTurn(
   facts: readonly FactEvent[] | undefined,
+  baseTurnIndex = 0,
 ): ReadonlyMap<number, PromptTurnSlice> {
   const byTurn = new Map<number, PromptTurnSlice>();
   if (facts === undefined || facts.length === 0) {
     return byTurn;
   }
-  let currentTurn = -1;
+  const normalizedBase = Number.isFinite(baseTurnIndex) && baseTurnIndex > 0 ? Math.floor(baseTurnIndex) : 0;
+  let currentTurn = normalizedBase - 1;
   for (const fact of facts) {
     if (fact.kind === 'user_prompt') {
       currentTurn += 1;
@@ -1429,6 +1436,13 @@ function sliceFactsByPromptTurn(
           facts: existing.facts,
         });
       }
+    } else {
+      // Facts trailing after an evicted `user_prompt` belong to `currentTurn` (`normalizedBase - 1`).
+      byTurn.set(currentTurn, {
+        startedAt: fact.ts,
+        endedAt: fact.ts,
+        facts: [fact],
+      });
     }
   }
   return byTurn;
@@ -1583,7 +1597,7 @@ export function buildTurnProjections(
       finishedByCallId.set(fact.callId, fact);
     }
   }
-  const promptSlices = sliceFactsByPromptTurn(options?.facts);
+  const promptSlices = sliceFactsByPromptTurn(options?.facts, options?.baseTurnIndex);
   const turnGroups = groupByTurn(episodes);
   const hasAnyUserPrompt = ledgerFacts.some((fact) => fact.kind === 'user_prompt');
   const fallbackTurn0Slice: PromptTurnSlice | undefined =

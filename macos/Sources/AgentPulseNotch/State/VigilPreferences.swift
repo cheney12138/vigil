@@ -357,4 +357,25 @@ public enum VigilPreferenceKeys {
     public static let hasCompletedSettingsTour = "vigil.hasCompletedSettingsTour"
     public static let showSessionTokenUsage = "vigil.showSessionTokenUsage"
     public static let agyIslandQuestionReplyEnabled = "vigil.agyIslandQuestionReplyEnabled"
+    public static let jitSnoozeUnusedRulesUntil = "vigil.jitSnoozeUnusedRulesUntil"
+    public static let jitSnoozeImmuneReadyUntil = "vigil.jitSnoozeImmuneReadyUntil"
+    public static let jitSnoozePlaybookUntil = "vigil.jitSnoozePlaybookUntil"
+}
+
+/// 情境触发轻提示类别（支持 7 天静默持久化）。
+public enum JitTriggerKind: String, CaseIterable, Equatable, Sendable {
+    case unusedRules
+    case immuneReady
+    case workflowRecommendation
+
+    public var userDefaultsKey: String {
+        switch self {
+        case .unusedRules:
+            return VigilPreferenceKeys.jitSnoozeUnusedRulesUntil
+        case .immuneReady:
+            return VigilPreferenceKeys.jitSnoozeImmuneReadyUntil
+        case .workflowRecommendation:
+            return VigilPreferenceKeys.jitSnoozePlaybookUntil
+        }
+    }
 }

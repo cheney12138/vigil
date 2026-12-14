@@ -248,15 +248,15 @@ describe('Track 1C: Daemon & Tailer Memory Slim-Down', () => {
       expect(longRecord!.facts.length).toBeLessThanOrEqual(600);
       expect(longRecord!.facts.length).toBe(400);
 
-      // 2) Create 20 inactive unpinned sessions + 1 pinned inactive session + keep sess-long active
+      // 2) Create 12 inactive unpinned sessions + 1 pinned inactive session + keep sess-long active
       // Mark mountedAntigravitySessionIds so sess-pinned is pinned
       ipc.handlers?.onClientFocusState?.({
         updatedAt: nowMs,
         mountedAntigravitySessionIds: ['sess-pinned'],
       });
 
-      const oldActivityBase = nowMs - 40 * 60 * 1000; // 40m ago (> 30m IDLE_INACTIVE_AFTER_MS, < 90m evictIdleAfterMs)
-      for (let i = 0; i < 20; i += 1) {
+      const oldActivityBase = nowMs - 40 * 60 * 1000; // 40m ago (> 30m IDLE_INACTIVE_AFTER_MS, < 45m evictIdleAfterMs)
+      for (let i = 0; i < 12; i += 1) {
         const sid = `sess-old-${i}`;
         const ts = oldActivityBase + i * 1_000;
         daemon.handleBatch({
@@ -315,7 +315,7 @@ describe('Track 1C: Daemon & Tailer Memory Slim-Down', () => {
         warnings: [],
       });
 
-      // Run checkStalled() -> evicts oldest 4 of the 20 unpinned inactive sessions (leaving 16)
+      // Run checkStalled() -> evicts oldest 4 of the 12 unpinned inactive sessions (leaving default cap 8)
       daemon.checkStalled();
 
       const remainingIds = new Set(
@@ -323,15 +323,72 @@ describe('Track 1C: Daemon & Tailer Memory Slim-Down', () => {
       );
       expect(remainingIds.has('sess-long')).toBe(true);
       expect(remainingIds.has('sess-pinned')).toBe(true);
-      // Oldest 4 unpinned (0, 1, 2, 3) must be evicted; newest 16 (4..19) must remain
+      // Oldest 4 unpinned (0, 1, 2, 3) must be evicted; newest 8 (4..11) must remain
       for (let i = 0; i < 4; i += 1) {
         expect(remainingIds.has(`sess-old-${i}`)).toBe(false);
       }
-      for (let i = 4; i < 20; i += 1) {
+      for (let i = 4; i < 12; i += 1) {
         expect(remainingIds.has(`sess-old-${i}`)).toBe(true);
       }
     } finally {
       await daemon.stop();
+    }
+
+    // 3) Verify custom maxInactiveRecords override works cleanly
+    const customDaemon = new LiveDaemon({
+      ingestion: new StubIngestion(),
+      ipc: new StubIpc(),
+      diagnoser: new StubDiagnoser(),
+      createEngine: () => new SessionEngine(),
+      homeDir: home,
+      vigilRoot,
+      runtimeStateStore: null,
+      codexAppServerBridge: null,
+      maxInactiveRecords: 3,
+      now: () => nowMs,
+    });
+    await customDaemon.start();
+    try {
+      const oldBase = nowMs - 40 * 60 * 1000;
+      for (let i = 0; i < 5; i += 1) {
+        const sid = `sess-custom-${i}`;
+        const ts = oldBase + i * 1_000;
+        customDaemon.handleBatch({
+          sessionId: sid,
+          agentType: 'claude-code',
+          cwd: path.join(home, `repo-custom-${i}`),
+          sourcePath: path.join(home, `custom-${i}.jsonl`),
+          events: [
+            {
+              id: `${sid}-meta`,
+              parentId: null,
+              ts,
+              kind: 'session_meta',
+              sessionId: sid,
+              cwd: path.join(home, `repo-custom-${i}`),
+              agentType: 'claude-code',
+            },
+            {
+              id: `${sid}-idle`,
+              parentId: `${sid}-meta`,
+              ts: ts + 100,
+              kind: 'lifecycle',
+              state: 'idle',
+            },
+          ],
+          reset: true,
+          warnings: [],
+        });
+      }
+      customDaemon.checkStalled();
+      const customIds = new Set(customDaemon.getSnapshots().map((s) => s.sessionId));
+      expect(customIds.has('sess-custom-0')).toBe(false);
+      expect(customIds.has('sess-custom-1')).toBe(false);
+      expect(customIds.has('sess-custom-2')).toBe(true);
+      expect(customIds.has('sess-custom-3')).toBe(true);
+      expect(customIds.has('sess-custom-4')).toBe(true);
+    } finally {
+      await customDaemon.stop();
     }
   });
 

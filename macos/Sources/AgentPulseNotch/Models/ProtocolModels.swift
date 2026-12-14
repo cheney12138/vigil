@@ -8423,6 +8423,64 @@ public struct ThirdPartyHookIssue: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
+public enum AdapterHealthState: String, Codable, Equatable, Sendable {
+    case healthy
+    case degraded
+    case schemaMismatch = "schema_mismatch"
+    case permissionDenied = "permission_denied"
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = AdapterHealthState(rawValue: raw) ?? .degraded
+    }
+}
+
+public struct AdapterHealthStatus: Codable, Equatable, Sendable {
+    public let state: AdapterHealthState
+    public let code: String?
+    public let message: String?
+    public let consecutiveFailures: Int
+    public let lastHealthyAt: Double?
+    public let degradedSince: Double?
+
+    public var isDegraded: Bool { state != .healthy }
+
+    public init(
+        state: AdapterHealthState,
+        code: String? = nil,
+        message: String? = nil,
+        consecutiveFailures: Int = 0,
+        lastHealthyAt: Double? = nil,
+        degradedSince: Double? = nil
+    ) {
+        self.state = state
+        self.code = code
+        self.message = message
+        self.consecutiveFailures = consecutiveFailures
+        self.lastHealthyAt = lastHealthyAt
+        self.degradedSince = degradedSince
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case state
+        case code
+        case message
+        case consecutiveFailures
+        case lastHealthyAt
+        case degradedSince
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        state = container.tolerant(AdapterHealthState.self, forKey: .state) ?? .degraded
+        code = container.tolerant(String.self, forKey: .code)
+        message = container.tolerant(String.self, forKey: .message)
+        consecutiveFailures = container.tolerant(Int.self, forKey: .consecutiveFailures) ?? 0
+        lastHealthyAt = container.tolerant(Double.self, forKey: .lastHealthyAt)
+        degradedSince = container.tolerant(Double.self, forKey: .degradedSince)
+    }
+}
+
 public struct AgentSourceStatus: Codable, Sendable, Identifiable, Equatable {
     public let id: String
     public var monitoringEnabled: Bool
@@ -8437,6 +8495,7 @@ public struct AgentSourceStatus: Codable, Sendable, Identifiable, Equatable {
     public let usage: AgentSourceUsage?
     public let hookIssues: [ThirdPartyHookIssue]
     public let hookDrifted: Bool
+    public let adapterHealth: AdapterHealthStatus?
 
     public init(
         id: String,
@@ -8451,7 +8510,8 @@ public struct AgentSourceStatus: Codable, Sendable, Identifiable, Equatable {
         harnessPackPath: String? = nil,
         usage: AgentSourceUsage? = nil,
         hookIssues: [ThirdPartyHookIssue] = [],
-        hookDrifted: Bool = false
+        hookDrifted: Bool = false,
+        adapterHealth: AdapterHealthStatus? = nil
     ) {
         self.id = id
         self.monitoringEnabled = monitoringEnabled
@@ -8466,13 +8526,14 @@ public struct AgentSourceStatus: Codable, Sendable, Identifiable, Equatable {
         self.usage = usage
         self.hookIssues = hookIssues
         self.hookDrifted = hookDrifted
+        self.adapterHealth = adapterHealth
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, monitoringEnabled, detectedOnDisk, activeSessionCount
         case hookSupported, hookInstalled, hookConfigPath
         case harnessPackSupported, harnessPackInstalled, harnessPackPath
-        case usage, hookIssues, hookDrifted
+        case usage, hookIssues, hookDrifted, adapterHealth
     }
 
     public init(from decoder: Decoder) throws {
@@ -8490,6 +8551,7 @@ public struct AgentSourceStatus: Codable, Sendable, Identifiable, Equatable {
         usage = container.tolerant(AgentSourceUsage.self, forKey: .usage)
         hookIssues = container.lossyArray(ThirdPartyHookIssue.self, forKey: .hookIssues)
         hookDrifted = container.tolerant(Bool.self, forKey: .hookDrifted) ?? false
+        adapterHealth = container.tolerant(AdapterHealthStatus.self, forKey: .adapterHealth)
     }
 
     public var parsedSourceId: ManagedAgentSourceId? {
@@ -12059,17 +12121,24 @@ public struct FlightAnchorDiffResult: Codable, Equatable, Sendable {
 /// 回退至指定锚点的执行结果（对齐 TS WaveCheckpointRollbackResult）。
 public struct WaveCheckpointRollbackResultDTO: Codable, Equatable, Sendable {
     public let ok: Bool
+    public let status: String?
+    public let code: String?
     public let checkpointId: String
     public let restoredFiles: [String]
     public let removedNewFiles: [String]
     public let skippedIgnoredFiles: [String]?
     public let safetyCheckpointId: String?
+    public let peerConflictPaths: [String]?
+    public let safeRollbackPaths: [String]?
+    public let bashUntrackedPaths: [String]?
     public let summary: String
     public let error: String?
 
     private enum CodingKeys: String, CodingKey {
-        case ok, checkpointId, restoredFiles, removedNewFiles
-        case skippedIgnoredFiles, safetyCheckpointId, summary, error
+        case ok, status, code, checkpointId, restoredFiles, removedNewFiles
+        case skippedIgnoredFiles, safetyCheckpointId
+        case peerConflictPaths, safeRollbackPaths, bashUntrackedPaths
+        case summary, error
     }
 
     public init(
@@ -12080,14 +12149,24 @@ public struct WaveCheckpointRollbackResultDTO: Codable, Equatable, Sendable {
         skippedIgnoredFiles: [String]? = nil,
         safetyCheckpointId: String? = nil,
         summary: String = "",
-        error: String? = nil
+        error: String? = nil,
+        status: String? = nil,
+        code: String? = nil,
+        peerConflictPaths: [String]? = nil,
+        safeRollbackPaths: [String]? = nil,
+        bashUntrackedPaths: [String]? = nil
     ) {
         self.ok = ok
+        self.status = status
+        self.code = code
         self.checkpointId = checkpointId
         self.restoredFiles = restoredFiles
         self.removedNewFiles = removedNewFiles
         self.skippedIgnoredFiles = skippedIgnoredFiles
         self.safetyCheckpointId = safetyCheckpointId
+        self.peerConflictPaths = peerConflictPaths
+        self.safeRollbackPaths = safeRollbackPaths
+        self.bashUntrackedPaths = bashUntrackedPaths
         self.summary = summary
         self.error = error
     }
@@ -12095,11 +12174,16 @@ public struct WaveCheckpointRollbackResultDTO: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         ok = container.tolerant(Bool.self, forKey: .ok) ?? false
+        status = container.tolerant(String.self, forKey: .status)
+        code = container.tolerant(String.self, forKey: .code)
         checkpointId = container.tolerant(String.self, forKey: .checkpointId) ?? ""
         restoredFiles = container.tolerant([String].self, forKey: .restoredFiles) ?? []
         removedNewFiles = container.tolerant([String].self, forKey: .removedNewFiles) ?? []
         skippedIgnoredFiles = container.tolerant([String].self, forKey: .skippedIgnoredFiles)
         safetyCheckpointId = container.tolerant(String.self, forKey: .safetyCheckpointId)
+        peerConflictPaths = container.tolerant([String].self, forKey: .peerConflictPaths)
+        safeRollbackPaths = container.tolerant([String].self, forKey: .safeRollbackPaths)
+        bashUntrackedPaths = container.tolerant([String].self, forKey: .bashUntrackedPaths)
         summary = container.tolerant(String.self, forKey: .summary) ?? ""
         error = container.tolerant(String.self, forKey: .error)
     }
@@ -13141,7 +13225,8 @@ public enum IpcClientMessage: Sendable, Encodable {
         checkpointId: String,
         waveId: String? = nil,
         filePaths: [String]? = nil,
-        reason: String? = nil
+        reason: String? = nil,
+        allowPeerOverlap: Bool? = nil
     )
 
     private enum CodingKeys: String, CodingKey {
@@ -13153,7 +13238,7 @@ public enum IpcClientMessage: Sendable, Encodable {
         case preventRepeatLargeReadEnabled, preventRunawayCommandEnabled, coldCacheAlertEnabled
         case agyIslandQuestionReplyEnabled, immuneRuleModes
         case ruleKey, clearAll
-        case cwd, waveId, checkpointId, compareToCheckpointId, filePaths
+        case cwd, waveId, checkpointId, compareToCheckpointId, filePaths, allowPeerOverlap
         case scope, ruleId, pattern, action, reason, filePath
         case files, exclude, forbidPattern, protectPath, ignoreCommentLines, severity, fixHint
         case whenModified, requireVerify, label, verifyHint
@@ -13524,7 +13609,7 @@ public enum IpcClientMessage: Sendable, Encodable {
             try container.encode(cwd, forKey: .cwd)
             try container.encode(checkpointId, forKey: .checkpointId)
             try container.encodeIfPresent(compareToCheckpointId, forKey: .compareToCheckpointId)
-        case let .flightRollbackAnchor(requestId, cwd, checkpointId, waveId, filePaths, reason):
+        case let .flightRollbackAnchor(requestId, cwd, checkpointId, waveId, filePaths, reason, allowPeerOverlap):
             try container.encode("flight_rollback_anchor", forKey: .type)
             try container.encode(requestId, forKey: .requestId)
             try container.encode(cwd, forKey: .cwd)
@@ -13535,6 +13620,7 @@ public enum IpcClientMessage: Sendable, Encodable {
                !trimmedReason.isEmpty {
                 try container.encode(trimmedReason, forKey: .reason)
             }
+            try container.encodeIfPresent(allowPeerOverlap, forKey: .allowPeerOverlap)
         }
     }
 }
